@@ -1,0 +1,1007 @@
+//! End-to-end tests: an in-process `vibed` server on a temp state dir, driven
+//! through `vibe-transport`'s `Client` (and a raw codec where needed).
+//!
+//! Every test gets its own temp dir holding the state dir and the projects
+//! root, so nothing touches the real `~/.vibe` or `~/vibed`. Git is pointed
+//! at an empty global config, as in vibe-core's tests.
+
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::codec::Framed;
+use vibe_proto::{
+    ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, Message,
+    PROTOCOL_VERSION, ServerMsg, SessionInfo, SessionStatus,
+};
+use vibe_transport::{Client, ClientEvent, TransportError};
+
+static ENV: Once = Once::new();
+
+fn setup() {
+    ENV.call_once(|| {
+        // SAFETY: every test calls `setup()` before spawning anything, and
+        // `Once` blocks all other callers until this closure finishes.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        }
+    });
+}
+
+const T: Duration = Duration::from_secs(15);
+
+/// Lines (100 bytes each on the wire) printed by the "volume" agent: ~6.5 MB,
+/// below the 8 MiB replay ring so nothing is evicted.
+const VOLUME_LINES: usize = 65_000;
+
+/// `config.toml` for a temp state dir; `{root}` is the projects root.
+fn config_toml(root: &Path) -> String {
+    format!(
+        r#"projects_root = "{root}"
+default_agent = "fake"
+
+[agents.fake]
+command = "sh"
+args = ["-c", '''printf 'hello\n'; exec cat''']
+
+[agents.exit3]
+command = "sh"
+args = ["-c", "printf bye; exit 3"]
+
+[agents.volume]
+command = "sh"
+args = ["-c", '''printf 'ready\n'; read x; i=0; while [ $i -lt {VOLUME_LINES} ]; do printf '%098d\n' $i; i=$((i+1)); done; exec cat''']
+
+[agents.argv]
+command = "sh"
+args = ["-c", '''printf 'ARGS:%s|\n' "$*"; exec cat''', "argv0"]
+"#,
+        root = root.display(),
+        VOLUME_LINES = VOLUME_LINES,
+    )
+}
+
+/// Temp dir with `state/config.toml` and an empty `projects/` root.
+struct Dirs {
+    tmp: TempDir,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        setup();
+        let tmp = TempDir::new().unwrap();
+        let d = Self { tmp };
+        std::fs::create_dir_all(d.state()).unwrap();
+        std::fs::write(d.state().join("config.toml"), config_toml(&d.root())).unwrap();
+        d
+    }
+
+    fn state(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    fn root(&self) -> PathBuf {
+        self.tmp.path().join("projects")
+    }
+}
+
+/// An in-process daemon.
+struct Daemon {
+    dirs: Dirs,
+    sock: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Daemon {
+    async fn start() -> Self {
+        let dirs = Dirs::new();
+        let server = vibed::Server::bind(&dirs.state()).await.unwrap();
+        let sock = server.socket_path().to_path_buf();
+        let (stop, rx) = oneshot::channel();
+        let join = tokio::spawn(server.run(async {
+            let _ = rx.await;
+        }));
+        Self {
+            dirs,
+            sock,
+            stop: Some(stop),
+            join: Some(join),
+        }
+    }
+
+    /// Connected, handshaken client plus its event stream.
+    async fn client(&self) -> (Client, mpsc::Receiver<ClientEvent>) {
+        let c = Client::connect_unix(&self.sock).await.unwrap();
+        let ev = c.events().unwrap();
+        let welcome = c.handshake().await.unwrap();
+        assert!(matches!(welcome, ServerMsg::Welcome { .. }));
+        (c, ev)
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        let join = self.join.take().unwrap();
+        tokio::time::timeout(T, join)
+            .await
+            .expect("daemon shut down in time")
+            .unwrap()
+            .unwrap();
+        assert!(!self.sock.exists(), "socket removed on shutdown");
+    }
+}
+
+async fn create_project(c: &Client, name: &str) {
+    let r = c
+        .request(ClientMsg::CreateProject { name: name.into() })
+        .await
+        .unwrap();
+    assert!(
+        matches!(r, ServerMsg::ProjectOpened(ref p) if p.id == name),
+        "{r:?}"
+    );
+}
+
+async fn create_session(c: &Client, project: &str, agent: Option<&str>) -> SessionInfo {
+    create_session_with(c, project, agent, None).await
+}
+
+async fn create_session_with(
+    c: &Client,
+    project: &str,
+    agent: Option<&str>,
+    prompt: Option<&str>,
+) -> SessionInfo {
+    match c
+        .request(ClientMsg::CreateSession {
+            project_id: project.into(),
+            base: None,
+            agent: agent.map(Into::into),
+            prompt: prompt.map(Into::into),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::SessionCreated(info) => info,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    }
+}
+
+/// Returns `(channel, replay_from, snapshot)`.
+async fn attach(c: &Client, sid: &str, since: Option<u64>) -> (u32, u64, Option<Vec<u8>>) {
+    match c
+        .request(ClientMsg::Attach {
+            session_id: sid.into(),
+            since_offset: since,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Attached {
+            session_id,
+            channel,
+            replay_from,
+            snapshot,
+        } => {
+            assert_eq!(session_id, sid);
+            (channel, replay_from, snapshot)
+        }
+        other => panic!("expected Attached, got {other:?}"),
+    }
+}
+
+/// Accumulates one channel's PTY stream and checks it is gap-free.
+struct PtyLog {
+    channel: u32,
+    start: Option<u64>,
+    end: u64,
+    data: Vec<u8>,
+}
+
+impl PtyLog {
+    fn new(channel: u32, replay_from: u64) -> Self {
+        Self {
+            channel,
+            start: None,
+            end: replay_from,
+            data: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, offset: u64, bytes: &[u8]) {
+        assert_eq!(offset, self.end, "PTY stream must be contiguous");
+        self.start.get_or_insert(offset);
+        self.end = offset + bytes.len() as u64;
+        self.data.extend_from_slice(bytes);
+    }
+
+    fn push_on(&mut self, channel: u32, offset: u64, bytes: &[u8]) {
+        assert_eq!(channel, self.channel);
+        self.push(offset, bytes);
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.data).into_owned()
+    }
+
+    /// Read events until `done(text so far)` holds.
+    async fn until(&mut self, ev: &mut mpsc::Receiver<ClientEvent>, done: impl Fn(&str) -> bool) {
+        let deadline = Instant::now() + T;
+        while !done(&self.text()) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, ev.recv()).await {
+                Ok(Some(ClientEvent::Pty {
+                    channel,
+                    offset,
+                    bytes,
+                })) if channel == self.channel => self.push(offset, &bytes),
+                Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+                Ok(Some(_)) => {}
+                Err(_) => panic!("timed out; output so far: {:?}", self.text()),
+            }
+        }
+    }
+
+    /// Read whatever arrives within `d`.
+    async fn drain(&mut self, ev: &mut mpsc::Receiver<ClientEvent>, d: Duration) {
+        let deadline = Instant::now() + d;
+        while let Ok(Some(e)) = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            ev.recv(),
+        )
+        .await
+        {
+            if let ClientEvent::Pty {
+                channel,
+                offset,
+                bytes,
+            } = e
+                && channel == self.channel
+            {
+                self.push(offset, &bytes);
+            }
+        }
+    }
+}
+
+fn server_code(r: Result<ServerMsg, TransportError>) -> ErrorCode {
+    match r {
+        Err(e) => e
+            .code()
+            .unwrap_or_else(|| panic!("not a server error: {e}")),
+        Ok(m) => panic!("expected an error, got {m:?}"),
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handshake_returns_welcome_and_ping_pongs() {
+    let d = Daemon::start().await;
+    let c = Client::connect_unix(&d.sock).await.unwrap();
+    match c.handshake().await.unwrap() {
+        ServerMsg::Welcome {
+            version,
+            daemon_version,
+            host,
+            projects_root,
+        } => {
+            assert_eq!(version, PROTOCOL_VERSION);
+            assert_eq!(daemon_version, env!("CARGO_PKG_VERSION"));
+            assert!(!host.is_empty());
+            assert_eq!(projects_root, d.dirs.root().to_string_lossy());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(c.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
+
+    // A second Hello and not-yet-implemented requests are errors, and the
+    // connection stays usable.
+    let again = c
+        .request(ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        })
+        .await;
+    assert_eq!(server_code(again), ErrorCode::InvalidRequest);
+    let r = c
+        .request(ClientMsg::Interrupt {
+            session_id: "x".into(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    assert_eq!(c.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
+
+    let mode = std::fs::metadata(&d.sock).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn version_mismatch_is_an_error_and_closes() {
+    let d = Daemon::start().await;
+    let c = Client::connect_unix(&d.sock).await.unwrap();
+    let mut ev = c.events().unwrap();
+    let r = c
+        .request(ClientMsg::Hello {
+            version: PROTOCOL_VERSION + 1,
+            token: None,
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::VersionMismatch);
+    let e = tokio::time::timeout(T, ev.recv()).await.unwrap();
+    assert_eq!(e, Some(ClientEvent::Disconnected));
+    assert!(!c.is_connected());
+    assert!(matches!(
+        c.request(ClientMsg::Ping).await,
+        Err(TransportError::Disconnected)
+    ));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn projects_create_list_open() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    assert_eq!(
+        c.request(ClientMsg::ListProjects).await.unwrap(),
+        ServerMsg::Projects(vec![])
+    );
+    create_project(&c, "demo").await;
+    assert!(d.dirs.root().join("demo/.git").exists());
+
+    let ServerMsg::Projects(list) = c.request(ClientMsg::ListProjects).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "demo");
+    assert_eq!(list[0].branch.as_deref(), Some("master"));
+    assert_eq!(list[0].active_sessions, 0);
+
+    let dup = c
+        .request(ClientMsg::CreateProject {
+            name: "demo".into(),
+        })
+        .await;
+    assert_eq!(server_code(dup), ErrorCode::AlreadyExists);
+    let missing = c
+        .request(ClientMsg::OpenProject {
+            project_id: "nope".into(),
+        })
+        .await;
+    assert_eq!(server_code(missing), ErrorCode::NotFound);
+
+    create_session(&c, "demo", None).await;
+    let ServerMsg::Projects(list) = c.request(ClientMsg::ListProjects).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(list[0].active_sessions, 1);
+    let ServerMsg::ProjectOpened(p) = c
+        .request(ClientMsg::OpenProject {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(p.active_sessions, 1);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_streams_output_and_resumes_after_reconnect() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    assert_eq!(info.agent, "fake");
+    assert!(info.branch.starts_with("vibe/"));
+    assert!(Path::new(&info.worktree_path).is_dir());
+
+    let (channel, replay_from, snapshot) = attach(&c, &info.id, None).await;
+    assert_eq!((channel, replay_from), (1, 0));
+    assert!(snapshot.is_none());
+    let mut log = PtyLog::new(channel, replay_from);
+    log.until(&mut ev, |t| t.contains("hello")).await;
+
+    let r = c
+        .request(ClientMsg::PtyInput {
+            session_id: info.id.clone(),
+            bytes: b"ping\n".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+    // Once from the tty echo, once from `cat`.
+    log.until(&mut ev, |t| t.matches("ping").count() >= 2).await;
+    log.drain(&mut ev, Duration::from_millis(300)).await;
+    let resume_at = log.end;
+
+    let r = c
+        .request(ClientMsg::PtyResize {
+            session_id: info.id.clone(),
+            cols: 100,
+            rows: 30,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+
+    // Reconnect and resume: only bytes after `resume_at`.
+    drop(c);
+    drop(ev);
+    let (c, mut ev) = d.client().await;
+    let (channel, replay_from, snapshot) = attach(&c, &info.id, Some(resume_at)).await;
+    assert_eq!(channel, 1, "channels are per connection");
+    assert_eq!(replay_from, resume_at);
+    assert!(snapshot.is_none());
+    let mut log = PtyLog::new(channel, replay_from);
+    log.drain(&mut ev, Duration::from_millis(500)).await;
+    assert!(!log.text().contains("hello"), "{:?}", log.text());
+    c.request(ClientMsg::PtyInput {
+        session_id: info.id.clone(),
+        bytes: b"pong\n".to_vec(),
+    })
+    .await
+    .unwrap();
+    log.until(&mut ev, |t| t.contains("pong")).await;
+    assert!(log.start.unwrap() >= resume_at);
+    assert!(!log.text().contains("hello"));
+
+    // Re-attaching replaces the pump on a new channel; Detach stops it.
+    let (ch2, from2, _) = attach(&c, &info.id, None).await;
+    assert_eq!((ch2, from2), (2, 0));
+    let mut full = PtyLog::new(ch2, 0);
+    full.until(&mut ev, |t| t.contains("hello") && t.contains("pong"))
+        .await;
+    let r = c
+        .request(ClientMsg::Detach {
+            session_id: info.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+
+    let missing = c
+        .request(ClientMsg::Attach {
+            session_id: "nope".into(),
+            since_offset: None,
+        })
+        .await;
+    assert_eq!(server_code(missing), ErrorCode::NotFound);
+    d.shutdown().await;
+}
+
+/// A client that stops reading makes the daemon's pump fall behind the
+/// session's broadcast (it lags); the pump must re-attach from its last
+/// offset so the stream the client finally reads is complete and gap-free.
+/// Uses a raw connection so no client-side buffering absorbs the stall.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_reader_gets_a_gap_free_stream() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", Some("volume")).await;
+
+    let mut raw = Framed::new(
+        UnixStream::connect(&d.sock).await.unwrap(),
+        FrameCodec::new(),
+    );
+    raw_send(
+        &mut raw,
+        1,
+        ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        },
+    )
+    .await;
+    raw_send(
+        &mut raw,
+        2,
+        ClientMsg::Attach {
+            session_id: info.id.clone(),
+            since_offset: None,
+        },
+    )
+    .await;
+    // Trigger the flood through the other connection, then don't read.
+    c.request(ClientMsg::PtyInput {
+        session_id: info.id.clone(),
+        bytes: b"go\n".to_vec(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let last = format!("{:098}", VOLUME_LINES - 1);
+    let mut log: Option<PtyLog> = None;
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some(l) = &log
+            && l.text().contains(&last)
+        {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, raw.next())
+            .await
+            .expect("timed out")
+        {
+            Some(Ok(Frame::PtyData {
+                channel,
+                offset,
+                bytes,
+            })) => log
+                .as_mut()
+                .expect("Attached first")
+                .push_on(channel, offset, &bytes),
+            Some(Ok(Frame::Control(Envelope {
+                req_id,
+                msg: Message::Server(m),
+                ..
+            }))) => match m {
+                ServerMsg::Attached {
+                    channel,
+                    replay_from,
+                    snapshot,
+                    ..
+                } => {
+                    assert_eq!(req_id, Some(2), "no reset: nothing was evicted");
+                    assert!(snapshot.is_none());
+                    log = Some(PtyLog::new(channel, replay_from));
+                }
+                ServerMsg::Welcome { .. } | ServerMsg::SessionUpdated(_) => {}
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let log = log.unwrap();
+    assert_eq!(log.start, Some(0));
+    let lines = log
+        .text()
+        .lines()
+        .filter(|l| l.len() >= 98 && l.bytes().take(98).all(|b| b.is_ascii_digit()))
+        .count();
+    assert_eq!(lines, VOLUME_LINES);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompt_is_passed_as_final_argument() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session_with(&c, "demo", Some("argv"), Some("fix the bug")).await;
+    assert_eq!(info.agent, "argv");
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("ARGS:fix the bug|"))
+        .await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_dir_and_read_file_stay_inside_the_root() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    let wt = PathBuf::from(&info.worktree_path);
+    std::fs::create_dir(wt.join("src")).unwrap();
+    std::fs::write(wt.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(wt.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(wt.join("blob.bin"), b"ab\0cd").unwrap();
+    let scope = FileScope::Session {
+        session_id: info.id.clone(),
+    };
+
+    let ServerMsg::DirListing { path, entries } = c
+        .request(ClientMsg::ListDir {
+            scope: scope.clone(),
+            path: "".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(path, "");
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.is_dir))
+        .collect();
+    assert_eq!(
+        names,
+        vec![("src", true), ("README.md", false), ("blob.bin", false)],
+        ".git is hidden, dirs first"
+    );
+
+    let ServerMsg::DirListing { entries, .. } = c
+        .request(ClientMsg::ListDir {
+            scope: scope.clone(),
+            path: "src".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].size, 13);
+
+    let r = c
+        .request(ClientMsg::ReadFile {
+            scope: scope.clone(),
+            path: "src/main.rs".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        ServerMsg::FileContent {
+            path: "src/main.rs".into(),
+            bytes: b"fn main() {}\n".to_vec(),
+            is_binary: false,
+        }
+    );
+    let ServerMsg::FileContent { is_binary, .. } = c
+        .request(ClientMsg::ReadFile {
+            scope: scope.clone(),
+            path: "blob.bin".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(is_binary);
+
+    for bad in ["..", "../..", "src/../../..", "/etc"] {
+        let r = c
+            .request(ClientMsg::ListDir {
+                scope: scope.clone(),
+                path: bad.into(),
+            })
+            .await;
+        assert_eq!(server_code(r), ErrorCode::InvalidRequest, "ListDir {bad}");
+    }
+    let r = c
+        .request(ClientMsg::ReadFile {
+            scope: scope.clone(),
+            path: "../../../../state/config.toml".into(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    assert!(
+        d.dirs.state().join("config.toml").exists(),
+        "the target exists"
+    );
+    let r = c
+        .request(ClientMsg::ReadFile {
+            scope: scope.clone(),
+            path: "missing.txt".into(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+
+    // Project scope resolves against the main checkout.
+    std::fs::write(d.dirs.root().join("demo/top.txt"), "x").unwrap();
+    let ServerMsg::DirListing { entries, .. } = c
+        .request(ClientMsg::ListDir {
+            scope: FileScope::Project {
+                project_id: "demo".into(),
+            },
+            path: "".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["top.txt"]);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_session_removes_worktree() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    assert!(Path::new(&info.worktree_path).is_dir());
+    let r = c
+        .request(ClientMsg::EndSession {
+            session_id: info.id.clone(),
+            cleanup: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+    assert!(!Path::new(&info.worktree_path).exists());
+    let ServerMsg::Sessions(list) = c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(list.is_empty());
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_updated_when_agent_exits() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", Some("exit3")).await;
+    let deadline = Instant::now() + T;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::SessionUpdated(s)))) if s.id == info.id => {
+                if s.status == (SessionStatus::Exited { code: Some(3) }) {
+                    break;
+                }
+            }
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => panic!("no SessionUpdated with Exited(3)"),
+        }
+    }
+    let ServerMsg::Sessions(list) = c
+        .request(ClientMsg::ListSessions {
+            project_id: Some("demo".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].status, SessionStatus::Exited { code: Some(3) });
+    d.shutdown().await;
+}
+
+type Raw = Framed<UnixStream, FrameCodec>;
+
+async fn raw_send(raw: &mut Raw, req_id: u64, msg: ClientMsg) {
+    raw.send(Frame::Control(Envelope {
+        channel: GLOBAL_CHANNEL,
+        req_id: Some(req_id),
+        msg: Message::Client(msg),
+    }))
+    .await
+    .unwrap();
+}
+
+async fn raw_recv(raw: &mut Raw) -> Option<(Option<u64>, ServerMsg)> {
+    match tokio::time::timeout(T, raw.next()).await.unwrap() {
+        Some(Ok(Frame::Control(Envelope {
+            req_id,
+            msg: Message::Server(m),
+            ..
+        }))) => Some((req_id, m)),
+        None => None,
+        other => panic!("unexpected frame {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undecodable_frame_gets_error_and_connection_survives() {
+    let d = Daemon::start().await;
+    let mut raw = Framed::new(
+        UnixStream::connect(&d.sock).await.unwrap(),
+        FrameCodec::new(),
+    );
+    raw_send(
+        &mut raw,
+        1,
+        ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        },
+    )
+    .await;
+    let (id, m) = raw_recv(&mut raw).await.unwrap();
+    assert_eq!(id, Some(1));
+    assert!(matches!(m, ServerMsg::Welcome { .. }));
+
+    // Control frame: req_id = Some(7) (postcard: 01 07), then junk.
+    let payload = [0x01, 0x07, 0xFF, 0xFF, 0xFF];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&((5 + payload.len()) as u32).to_be_bytes());
+    bytes.push(0); // FrameKind::Control
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&payload);
+    raw.get_mut().write_all(&bytes).await.unwrap();
+    let (id, m) = raw_recv(&mut raw).await.unwrap();
+    assert_eq!(id, Some(7));
+    assert!(
+        matches!(
+            m,
+            ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "{m:?}"
+    );
+
+    raw_send(&mut raw, 8, ClientMsg::Ping).await;
+    assert_eq!(raw_recv(&mut raw).await, Some((Some(8), ServerMsg::Pong)));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_frame_must_be_hello_and_is_size_limited() {
+    let d = Daemon::start().await;
+    let mut raw = Framed::new(
+        UnixStream::connect(&d.sock).await.unwrap(),
+        FrameCodec::new(),
+    );
+    raw_send(&mut raw, 3, ClientMsg::Ping).await;
+    let (id, m) = raw_recv(&mut raw).await.unwrap();
+    assert_eq!(id, Some(3));
+    assert!(matches!(
+        m,
+        ServerMsg::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(raw_recv(&mut raw).await, None, "closed after the error");
+
+    // A pre-auth frame above the 64 KiB limit is rejected outright.
+    let mut raw = Framed::new(
+        UnixStream::connect(&d.sock).await.unwrap(),
+        FrameCodec::new(),
+    );
+    raw_send(
+        &mut raw,
+        4,
+        ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: Some("x".repeat(vibed::PRE_AUTH_MAX_FRAME)),
+        },
+    )
+    .await;
+    let (_, m) = raw_recv(&mut raw).await.unwrap();
+    assert!(matches!(
+        m,
+        ServerMsg::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(raw_recv(&mut raw).await, None);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_daemon_on_same_state_dir_fails() {
+    let d = Daemon::start().await;
+    let err = match vibed::Server::bind(&d.dirs.state()).await {
+        Ok(_) => panic!("second bind must fail"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains("already running"), "{err}");
+    // The first daemon is unaffected.
+    let (c, _ev) = d.client().await;
+    assert_eq!(c.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
+    d.shutdown().await;
+}
+
+/// Kills a stray daemon if a test fails before shutting it down.
+struct KillGuard(Option<i32>);
+
+impl Drop for KillGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: plain syscall.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// True while `pid` exists and is not a zombie.
+fn alive(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            // State is the field after the parenthesised command name.
+            let state = stat.rsplit_once(')').map(|(_, r)| r.trim_start());
+            !matches!(state.and_then(|s| s.chars().next()), Some('Z') | None)
+        }
+        Err(_) => false,
+    }
+}
+
+fn pgrep(pattern: &str) -> Vec<i32> {
+    let out = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg(pattern)
+        .output()
+        .expect("pgrep");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .filter(|&p| alive(p))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_bridge_starts_daemon() {
+    let dirs = Dirs::new();
+    let state = dirs.state();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibed"));
+    cmd.arg("attach").arg("--state-dir").arg(&state);
+    let c = Client::connect_command(cmd).await.unwrap();
+    let mut guard = KillGuard(None);
+
+    let welcome = tokio::time::timeout(T, c.handshake())
+        .await
+        .unwrap()
+        .unwrap();
+    let ServerMsg::Welcome { projects_root, .. } = welcome else {
+        panic!()
+    };
+    assert_eq!(projects_root, dirs.root().to_string_lossy());
+
+    let pid: i32 = std::fs::read_to_string(state.join(vibed::LOCK_FILE))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    guard.0 = Some(pid);
+    assert!(alive(pid));
+    assert_eq!(
+        c.request(ClientMsg::ListProjects).await.unwrap(),
+        ServerMsg::Projects(vec![])
+    );
+
+    // A second bridge reuses the running daemon.
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibed"));
+    cmd.arg("attach").arg("--state-dir").arg(&state);
+    let c2 = Client::connect_command(cmd).await.unwrap();
+    tokio::time::timeout(T, c2.handshake())
+        .await
+        .unwrap()
+        .unwrap();
+    let pid2: i32 = std::fs::read_to_string(state.join(vibed::LOCK_FILE))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(pid, pid2);
+    drop(c2);
+    drop(c);
+
+    // SIGTERM shuts it down gracefully: socket removed, process gone.
+    // SAFETY: plain syscall.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = Instant::now() + T;
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "daemon {pid} did not exit");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    guard.0 = None;
+    assert!(!vibed::socket_path(&state).exists());
+    assert!(
+        pgrep(&state.to_string_lossy()).is_empty(),
+        "no vibed left running for this state dir"
+    );
+    let log = std::fs::read_to_string(state.join(vibed::bridge::LOG_FILE)).unwrap();
+    assert!(log.contains("listening on"), "{log}");
+}

@@ -2,5 +2,28 @@
 name = "vibed"
 version.workspace = true
 edition.workspace = true
+description = "Headless Vibe IDE daemon: projects, sessions and PTYs over a unix socket"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibed"
+path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+vibe-core.workspace = true
+vibe-git.workspace = true
+vibe-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+vibe-transport.workspace = true

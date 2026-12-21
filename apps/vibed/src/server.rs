@@ -1,0 +1,269 @@
+//! The daemon: lock, socket, accept loop, session-update poller, shutdown.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use std::{fs, io};
+
+use anyhow::Context;
+use tokio::net::UnixListener;
+use tokio::sync::broadcast;
+use tokio::task::JoinSet;
+use vibe_core::{Config, CoreError, ProjectManager, SessionManager};
+use vibe_git::{CliGit, GitError};
+use vibe_proto::{ChangedFile, ErrorCode, SessionInfo, SessionStatus};
+
+use crate::conn;
+use crate::lock::DaemonLock;
+
+/// File name of the socket inside the state dir.
+pub const SOCKET_FILE: &str = "vibed.sock";
+/// How often sessions are polled for status/title/file changes.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// `SessionUpdated` events buffered per connection before it lags.
+const UPDATES_CAPACITY: usize = 256;
+
+/// `<state_dir>/vibed.sock`.
+pub fn socket_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(SOCKET_FILE)
+}
+
+/// Everything a connection needs. Shared behind an `Arc`.
+pub(crate) struct State {
+    pub config: Config,
+    pub projects: Arc<ProjectManager>,
+    pub sessions: Arc<SessionManager>,
+    pub host: String,
+    /// Effective uid of the daemon; only peers with the same uid may connect.
+    pub uid: u32,
+    /// `SessionUpdated` fan-out to every authenticated connection.
+    pub updates: broadcast::Sender<SessionInfo>,
+    /// Changed files per session from the last poll (fills `ListSessions`).
+    pub files: Mutex<HashMap<String, Vec<ChangedFile>>>,
+}
+
+impl State {
+    pub fn files(&self) -> MutexGuard<'_, HashMap<String, Vec<ChangedFile>>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A bound, not-yet-running daemon. See [`Server::bind`] and [`Server::run`].
+pub struct Server {
+    state: Arc<State>,
+    listener: UnixListener,
+    socket_path: PathBuf,
+    lock: DaemonLock,
+}
+
+impl Server {
+    /// Load the config from `state_dir`, take the single-instance lock and
+    /// bind `<state_dir>/vibed.sock` (mode 0600). Fails if another daemon
+    /// holds the lock.
+    pub async fn bind(state_dir: &Path) -> anyhow::Result<Self> {
+        let state_dir = state_dir.to_path_buf();
+        let (config, lock) = tokio::task::spawn_blocking(move || {
+            let config = Config::load(&state_dir)
+                .with_context(|| format!("loading config from {}", state_dir.display()))?;
+            let lock = DaemonLock::acquire(&state_dir)?;
+            anyhow::Ok((config, lock))
+        })
+        .await??;
+
+        let socket_path = socket_path(&config.state_dir);
+        // We hold the lock, so any socket file left behind is stale.
+        match fs::remove_file(&socket_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("removing {}", socket_path.display()));
+            }
+        }
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("binding {}", socket_path.display()))?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod {}", socket_path.display()))?;
+
+        let cfg = config.clone();
+        let (projects, sessions) = tokio::task::spawn_blocking(move || {
+            let git = Arc::new(CliGit);
+            let projects = Arc::new(ProjectManager::new(cfg.clone(), git.clone())?);
+            let sessions = Arc::new(SessionManager::new(cfg, Arc::clone(&projects), git)?);
+            Ok::<_, CoreError>((projects, sessions))
+        })
+        .await??;
+
+        let (updates, _) = broadcast::channel(UPDATES_CAPACITY);
+        let state = Arc::new(State {
+            config,
+            projects,
+            sessions,
+            host: hostname(),
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            uid: unsafe { libc::geteuid() },
+            updates,
+            files: Mutex::new(HashMap::new()),
+        });
+        Ok(Self {
+            state,
+            listener,
+            socket_path,
+            lock,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        self.lock.path()
+    }
+
+    /// Serve until `shutdown` resolves, then close every connection, hang
+    /// up all agents, remove the socket and release the lock.
+    pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
+        let Server {
+            state,
+            listener,
+            socket_path,
+            lock,
+        } = self;
+        let poller = tokio::spawn(poll_sessions(Arc::clone(&state)));
+        let mut conns = JoinSet::new();
+        tokio::pin!(shutdown);
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        conns.spawn(conn::handle(Arc::clone(&state), stream));
+                    }
+                    Err(e) => {
+                        eprintln!("vibed: accept failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                },
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            }
+        }
+
+        drop(listener);
+        poller.abort();
+        conns.shutdown().await;
+        let sessions = Arc::clone(&state.sessions);
+        let _ = tokio::task::spawn_blocking(move || sessions.shutdown()).await;
+        let _ = fs::remove_file(&socket_path);
+        drop(lock);
+        Ok(())
+    }
+}
+
+/// Every [`POLL_INTERVAL`], compare each session's status, title and changed
+/// files with the previous poll and broadcast `SessionUpdated` on change.
+/// Sessions that disappeared are announced once with status `Ended`.
+///
+/// Phase 1 stopgap: Phase 3/4 replace polling with file watchers and hooks.
+async fn poll_sessions(state: Arc<State>) {
+    let mut last: HashMap<String, SessionInfo> = HashMap::new();
+    let mut tick = tokio::time::interval(POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let st = Arc::clone(&state);
+        let prev_files: HashMap<String, Vec<ChangedFile>> = last
+            .iter()
+            .map(|(id, s)| (id.clone(), s.files.clone()))
+            .collect();
+        let Ok(current) = tokio::task::spawn_blocking(move || {
+            let mut out = st.sessions.list(None);
+            for s in &mut out {
+                s.files = if is_live(&s.status) {
+                    st.sessions.changed_files(&s.id).unwrap_or_default()
+                } else {
+                    // Not running: nothing changes the worktree; keep the last view.
+                    prev_files.get(&s.id).cloned().unwrap_or_default()
+                };
+            }
+            out
+        })
+        .await
+        else {
+            continue;
+        };
+
+        let mut seen = HashMap::with_capacity(current.len());
+        for info in current {
+            let changed = last.get(&info.id).is_none_or(|old| {
+                old.status != info.status || old.title != info.title || old.files != info.files
+            });
+            if changed {
+                let _ = state.updates.send(info.clone());
+            }
+            seen.insert(info.id.clone(), info);
+        }
+        for (id, mut gone) in last.drain() {
+            if !seen.contains_key(&id) {
+                gone.status = SessionStatus::Ended;
+                let _ = state.updates.send(gone);
+            }
+        }
+        *state.files() = seen
+            .iter()
+            .map(|(id, s)| (id.clone(), s.files.clone()))
+            .collect();
+        last = seen;
+    }
+}
+
+fn is_live(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Starting
+            | SessionStatus::Working
+            | SessionStatus::NeedsInput
+            | SessionStatus::Idle
+    )
+}
+
+/// Map a core error onto the wire's error categories.
+pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
+    match e {
+        CoreError::InvalidName(_)
+        | CoreError::NotAGitRepo(_)
+        | CoreError::InvalidPath { .. }
+        | CoreError::UnknownAgent(_) => ErrorCode::InvalidRequest,
+        CoreError::AlreadyExists(_) => ErrorCode::AlreadyExists,
+        CoreError::NotFound(_) | CoreError::SessionNotFound(_) => ErrorCode::NotFound,
+        CoreError::AlreadyRunning(_) | CoreError::NotRunning(_) => ErrorCode::Conflict,
+        CoreError::Io(_) | CoreError::Pty(_) => ErrorCode::Io,
+        CoreError::Git(g) => match g {
+            GitError::Conflicts(_)
+            | GitError::DirtyWorktree(_)
+            | GitError::BranchExists(_)
+            | GitError::BranchNotMerged(_)
+            | GitError::WrongBranch { .. } => ErrorCode::Conflict,
+            GitError::NotARepo(_) | GitError::RelativePath(_) => ErrorCode::InvalidRequest,
+            _ => ErrorCode::Io,
+        },
+        CoreError::Config(_) | CoreError::Registry(_) | CoreError::SessionState(_) => {
+            ErrorCode::Internal
+        }
+    }
+}
+
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is valid for buf.len() bytes; gethostname NUL-terminates
+    // on success when the name fits (we cap at the first NUL either way).
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return "localhost".into();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}

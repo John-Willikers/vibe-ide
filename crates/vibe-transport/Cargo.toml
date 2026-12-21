@@ -2,5 +2,12 @@
 name = "vibe-transport"
 version.workspace = true
 edition.workspace = true
+description = "Client side of the vibed wire protocol: unix socket or child-process stdio"
 
 [dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+vibe-proto.workspace = true

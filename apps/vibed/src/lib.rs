@@ -1,0 +1,20 @@
+//! `vibed`: the headless Vibe IDE daemon.
+//!
+//! The daemon owns projects (folders under the projects root, `~/vibed` by
+//! default) and sessions (a git worktree plus an agent CLI in a PTY), and
+//! serves them to clients over `<state_dir>/vibed.sock` using the
+//! [`vibe_proto`] framing. Remote clients reach the same socket through
+//! `ssh host vibed attach` ([`bridge`]).
+//!
+//! The binary is a thin CLI over [`Server`] and [`bridge::run`]; tests run
+//! the server in-process.
+
+pub mod bridge;
+mod conn;
+pub mod files;
+pub mod lock;
+pub mod server;
+
+pub use conn::PRE_AUTH_MAX_FRAME;
+pub use lock::{DaemonLock, LOCK_FILE, LockError};
+pub use server::{SOCKET_FILE, Server, socket_path};
