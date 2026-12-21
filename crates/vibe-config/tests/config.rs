@@ -161,3 +161,43 @@ fn updates_section_defaults_and_overrides() {
         Err(ConfigError::Invalid(_))
     ));
 }
+
+#[test]
+fn usage_section_defaults_and_price_overrides() {
+    let state = Path::new("/state");
+    let c = Config::parse(state, "").unwrap();
+    assert!(c.usage.prices.is_empty());
+    assert_eq!(c.usage.ntfy_topic, None);
+
+    let c = Config::parse(
+        state,
+        "[usage]\nntfy_topic = \"abc\"\n\
+         [usage.prices.claude-opus-5-5]\ninput = 3.0\noutput = 15.0\n\
+         [usage.prices.claude-haiku]\ninput = 1\noutput = 5\ncache_read = 0.2\n",
+    )
+    .unwrap();
+    assert_eq!(c.usage.ntfy_topic.as_deref(), Some("abc"));
+    let opus = c.usage.prices["claude-opus-5-5"];
+    assert_eq!((opus.input, opus.output), (3.0, 15.0));
+    assert_eq!(
+        (opus.cache_read, opus.cache_write_5m, opus.cache_write_1h),
+        (None, None, None)
+    );
+    // Integers are fine too.
+    let haiku = c.usage.prices["claude-haiku"];
+    assert_eq!((haiku.input, haiku.cache_read), (1.0, Some(0.2)));
+
+    // A price needs input and output.
+    assert!(matches!(
+        Config::parse(state, "[usage.prices.x]\ninput = 1.0\n"),
+        Err(ConfigError::Invalid(_))
+    ));
+    // And no negative ones.
+    assert!(matches!(
+        Config::parse(
+            state,
+            "[usage.prices.x]\ninput = 1.0\noutput = 2.0\ncache_read = -1.0\n"
+        ),
+        Err(ConfigError::Invalid(_))
+    ));
+}

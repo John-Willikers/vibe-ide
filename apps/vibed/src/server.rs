@@ -89,6 +89,8 @@ pub(crate) struct State {
     /// Server readiness, setup terminals and connectors (see
     /// `crate::setup`).
     pub setup: Arc<crate::setup::Setup>,
+    /// Plan limits agents reported (see `crate::limits`).
+    pub limits: Arc<crate::limits::Limits>,
 }
 
 /// Something every client should hear about.
@@ -375,6 +377,7 @@ impl Server {
             Arc::clone(sessions.tools()),
             updates.clone(),
         );
+        let limits = Arc::new(crate::limits::Limits::open(&config.state_dir));
         let state = Arc::new(State {
             config,
             projects,
@@ -393,6 +396,7 @@ impl Server {
             config_edit: Mutex::new(()),
             updater,
             setup,
+            limits,
         });
         Ok(Self {
             state,
@@ -621,6 +625,20 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 }
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
+            }
+            Ok(ChatNotice::RateLimit { session_id, limit }) => {
+                let st = Arc::clone(&state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    // Keyed by the session's agent; for a session gone by
+                    // now, the default agent's.
+                    let agent = st
+                        .sessions
+                        .get(&session_id)
+                        .map(|i| i.agent)
+                        .unwrap_or_else(|_| st.config.default_agent.clone());
+                    st.limits.apply(&agent, &limit, crate::limits::now_secs());
+                })
+                .await;
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");

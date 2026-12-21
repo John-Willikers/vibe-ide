@@ -15,5 +15,6 @@ pub mod settings;
 pub mod title;
 pub mod tracker;
 
+pub use chat::{RateLimit, RateWindow};
 pub use hook::{Hook, HookKind};
 pub use tracker::{BashSnapshot, Outcome, Snapshot, SnapshotNeed, Touched, Tracker, next_status};

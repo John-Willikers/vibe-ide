@@ -413,6 +413,13 @@ pub enum ClientMsg {
         provider: String,
         host: String,
     },
+    /// Token usage in `[from_hour, to_hour)` (hours since the Unix epoch,
+    /// UTC), after the daemon reads what's new in the agents' logs.
+    /// Replies [`ServerMsg::UsageHistory`].
+    GetUsageHistory {
+        from_hour: u64,
+        to_hour: u64,
+    },
 }
 
 /// Bytes per [`ServerMsg::UpdateChunk`].
@@ -536,6 +543,11 @@ pub enum ServerMsg {
     ToolUpdated(ToolTerminal),
     /// Reply to the connector requests; pushed when an account changes.
     Connectors(Vec<ConnectorStatus>),
+    /// The latest plan limits per agent account. Pushed on connect and
+    /// whenever a running agent reports new ones.
+    UsageLimits(UsageLimits),
+    /// Reply to [`ClientMsg::GetUsageHistory`] (boxed: it's large).
+    UsageHistory(Box<UsageHistory>),
 }
 
 /// What the daemon knows about updates, for one client.
@@ -591,6 +603,127 @@ pub enum UpdateProgress {
         done: u64,
         total: u64,
     },
+}
+
+/// Plan limits, as agents last reported them ([`ServerMsg::UsageLimits`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimits {
+    pub accounts: Vec<AccountLimits>,
+}
+
+/// One agent account's limits (for Claude: the logged-in plan).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLimits {
+    /// Agent name, e.g. `claude`.
+    pub agent: String,
+    /// Each window the agent reported, e.g. `five_hour`, `seven_day`,
+    /// `seven_day_opus`, sorted by kind.
+    pub windows: Vec<LimitWindow>,
+    /// `allowed`, `allowed_warning`, `rejected`...
+    pub status: String,
+    pub overage_status: Option<String>,
+    pub overage_disabled_reason: Option<String>,
+    /// Usage past the plan is being billed as extra usage right now.
+    pub using_overage: bool,
+    /// When `using_overage` last turned on (unix seconds).
+    pub overage_since: Option<u64>,
+    /// When the agent last reported (unix seconds).
+    pub seen_at: u64,
+}
+
+/// One rate-limit window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    pub kind: String,
+    /// Utilization in basis points (1900 = 19%; may exceed 10000).
+    pub used_bp: u32,
+    pub resets_at: Option<u64>,
+    /// Recent `(unix seconds, used_bp)` readings, oldest first, the last
+    /// 3 hours at most: the pace estimate.
+    pub samples: Vec<(u64, u32)>,
+}
+
+/// Reply to [`ClientMsg::GetUsageHistory`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageHistory {
+    pub rows: Vec<UsageRow>,
+    /// Log lines that couldn't be read (all time).
+    pub skipped_lines: u64,
+    /// Models seen in `rows` with no price.
+    pub unpriced_models: Vec<String>,
+    pub scanned_at: u64,
+}
+
+/// Usage of one (hour, agent, model, project, overage).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    /// Hours since the Unix epoch (UTC).
+    pub hour: u64,
+    pub agent: String,
+    pub model: String,
+    /// Project folder name (the transcript's cwd basename).
+    pub project: String,
+    /// Used while the account was in overage.
+    pub overage: bool,
+    pub messages: u64,
+    pub tokens: TokenCounts,
+    /// API-equivalent cost; `None` if the model has no price.
+    pub cost_usd_micros: Option<u64>,
+}
+
+/// Token counts by kind, as the agent's transcript reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCounts {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+}
+
+impl TokenCounts {
+    /// Every kind, cache reads included (they usually dominate).
+    /// Saturates: counts come from logs we don't control.
+    pub fn total(&self) -> u64 {
+        [
+            self.output,
+            self.cache_read,
+            self.cache_write_5m,
+            self.cache_write_1h,
+        ]
+        .into_iter()
+        .fold(self.input, u64::saturating_add)
+    }
+
+    /// Add `o`'s counts, saturating.
+    pub fn add(&mut self, o: &TokenCounts) {
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+    }
+}
+
+#[cfg(test)]
+mod token_counts_tests {
+    use super::TokenCounts;
+
+    #[test]
+    fn add_and_total_saturate() {
+        let mut t = TokenCounts {
+            input: u64::MAX - 1,
+            output: 5,
+            ..Default::default()
+        };
+        t.add(&TokenCounts {
+            input: 10,
+            output: 1,
+            ..Default::default()
+        });
+        assert_eq!((t.input, t.output), (u64::MAX, 6));
+        assert_eq!(t.total(), u64::MAX);
+    }
 }
 
 /// Machine-readable error categories for [`ServerMsg::Error`].

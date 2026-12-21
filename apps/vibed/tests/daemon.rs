@@ -652,7 +652,9 @@ async fn slow_reader_gets_a_gap_free_stream() {
                     assert!(snapshot.is_none());
                     log = Some(PtyLog::new(channel, replay_from));
                 }
-                ServerMsg::Welcome { .. } | ServerMsg::SessionUpdated(_) => {}
+                ServerMsg::Welcome { .. }
+                | ServerMsg::SessionUpdated(_)
+                | ServerMsg::UsageLimits(_) => {}
                 other => panic!("unexpected {other:?}"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1155,15 +1157,24 @@ async fn raw_send(raw: &mut Raw, req_id: u64, msg: ClientMsg) {
     .unwrap();
 }
 
+/// The next control message, skipping `UsageLimits` pushes (one comes
+/// right after `Welcome`).
 async fn raw_recv(raw: &mut Raw) -> Option<(Option<u64>, ServerMsg)> {
-    match tokio::time::timeout(T, raw.next()).await.unwrap() {
-        Some(Ok(Frame::Control(Envelope {
-            req_id,
-            msg: Message::Server(m),
-            ..
-        }))) => Some((req_id, m)),
-        None => None,
-        other => panic!("unexpected frame {other:?}"),
+    loop {
+        match tokio::time::timeout(T, raw.next()).await.unwrap() {
+            Some(Ok(Frame::Control(Envelope {
+                req_id: None,
+                msg: Message::Server(ServerMsg::UsageLimits(_)),
+                ..
+            }))) => {}
+            Some(Ok(Frame::Control(Envelope {
+                req_id,
+                msg: Message::Server(m),
+                ..
+            }))) => return Some((req_id, m)),
+            None => return None,
+            other => panic!("unexpected frame {other:?}"),
+        }
     }
 }
 
