@@ -10,7 +10,6 @@ use gpui::{Context, Task, Window};
 use vibe_voice::{LevelMeter, Recorder};
 
 use super::ChatView;
-use crate::settings::Settings;
 
 /// Meter refresh while recording.
 const TICK: Duration = Duration::from_millis(60);
@@ -85,7 +84,7 @@ impl ChatView {
             let _ = other.update(cx, |c, cx| c.cancel_voice(cx));
         }
         cx.set_global(ActiveRecording(Some(me)));
-        let device = Settings::load().voice.input_device;
+        let device = crate::app_settings::get(cx).voice.input_device.clone();
         self.voice.token += 1;
         let token = self.voice.token;
         self.voice.state = VoiceState::Starting;
@@ -156,7 +155,7 @@ impl ChatView {
         self.voice._tick = None;
         self.voice.state = VoiceState::Transcribing;
         let token = self.voice.token;
-        let cfg = Settings::load().voice;
+        let cfg = crate::app_settings::get(cx).voice.clone();
         let job = cx.background_executor().spawn(async move {
             let audio = recorder.stop()?;
             let stt = vibe_voice::transcriber(&cfg)?;

@@ -8,11 +8,13 @@
 //! - [`effective`]: defaults plus the user's overrides from the settings
 //!   (`keybindings`: command id → chord, `""` = unbound); [`conflicts`].
 //!
-//! Terminal keys: a focused terminal sends every Ctrl combination to the
-//! program, except the bindings of [`Scope::Global`] commands (by default
-//! Ctrl+Shift+P, Ctrl+P, Ctrl+, and Ctrl+Shift+J), which the app keeps.
-//! [`Scope::App`] bindings (e.g. Ctrl+B) don't apply inside a terminal.
-//! Unbinding a global command gives its keys back to the terminal.
+//! Terminal keys: a focused terminal sends every key to the program,
+//! except the bindings of [`Scope::Global`] commands, which the app keeps.
+//! Their defaults are keys programs don't use (Ctrl+Shift+P, Ctrl+Shift+O,
+//! Ctrl+Shift+J; Cmd chords on macOS): no default takes a readline key
+//! such as Ctrl+P (history). [`Scope::App`] bindings (Ctrl+P, Ctrl+B,
+//! Ctrl+,) don't apply inside a terminal. A user may still bind a global
+//! command to a terminal key; [`terminal_lost`] lists those.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -102,8 +104,12 @@ macro_rules! commands {
 
 commands! {
     CommandPalette = "Show all commands", "General", Global, "ctrl-shift-p", "cmd-shift-p", false;
-    OpenFile = "Open file…", "Go", Global, "ctrl-p", "cmd-p", true;
-    OpenSettings = "Open settings", "General", Global, "ctrl-,", "cmd-,", true;
+    OpenFile = "Open file…", "Go", App, "ctrl-p", "", true;
+    /// The file finder from anywhere, a focused terminal included.
+    OpenFileAnywhere = "Open file… (also from a terminal)", "Go", Global, "ctrl-shift-o", "cmd-p", false;
+    OpenSettings = "Open settings", "General", App, "ctrl-,", "", true;
+    /// Settings from anywhere (macOS: Cmd+,).
+    OpenSettingsAnywhere = "Open settings (also from a terminal)", "General", Global, "", "cmd-,", false;
     ToggleChatView = "Switch Console ⇄ Chat", "Session", Global, "ctrl-shift-j", "cmd-shift-j", true;
     ToggleExplorer = "Toggle explorer", "View", App, "ctrl-b", "cmd-b", true;
     NewSession = "New session", "Session", App, "ctrl-shift-t", "cmd-t", true;
@@ -145,6 +151,27 @@ pub fn by_category(bindings: &[(Command, Option<Chord>)]) -> Vec<(Command, Optio
 impl Command {
     pub fn from_id(id: &str) -> Option<Command> {
         Command::ALL.iter().copied().find(|c| c.id() == id)
+    }
+
+    /// The command this one runs (the "also from a terminal" variants run
+    /// their App-scoped twin).
+    pub fn canonical(self) -> Command {
+        match self {
+            Command::OpenFileAnywhere => Command::OpenFile,
+            Command::OpenSettingsAnywhere => Command::OpenSettings,
+            c => c,
+        }
+    }
+
+    /// The other binding of the same command, if any.
+    pub fn twin(self) -> Option<Command> {
+        match self {
+            Command::OpenFile => Some(Command::OpenFileAnywhere),
+            Command::OpenFileAnywhere => Some(Command::OpenFile),
+            Command::OpenSettings => Some(Command::OpenSettingsAnywhere),
+            Command::OpenSettingsAnywhere => Some(Command::OpenSettings),
+            _ => None,
+        }
     }
 
     pub fn default_chord(self, os: Os) -> Option<Chord> {
@@ -465,6 +492,50 @@ pub fn terminal_reserved(bindings: &[(Command, Option<Chord>)]) -> Vec<(Command,
         .collect()
 }
 
+/// Terminal keys programs genuinely lose: global chords that pass
+/// [`Chord::is_terminal_key`] (only when the user binds one).
+pub fn terminal_lost(bindings: &[(Command, Option<Chord>)]) -> Vec<(Command, Chord)> {
+    terminal_reserved(bindings)
+        .into_iter()
+        .filter(|(_, k)| k.is_terminal_key())
+        .collect()
+}
+
+/// What a key pressed while recording a shortcut does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Capture {
+    /// Not a key of its own (a modifier): keep waiting.
+    Ignore,
+    /// Plain Escape: stop recording, nothing changes.
+    Cancel,
+    /// Not usable as a shortcut; keep waiting.
+    Reject(String),
+    Accept(Chord),
+}
+
+/// Decide what the recorder does with `chord` (gpui key names; the
+/// modifier keys alone are "shift", "control", "alt", "platform",
+/// "function").
+pub fn capture(chord: Chord, os: Os) -> Capture {
+    if matches!(
+        chord.key.as_str(),
+        "shift" | "control" | "alt" | "platform" | "function"
+    ) {
+        return Capture::Ignore;
+    }
+    let plain = !(chord.ctrl || chord.alt || chord.shift || chord.cmd);
+    if plain && chord.key == "escape" {
+        return Capture::Cancel;
+    }
+    if !known_key(&chord.key) {
+        return Capture::Reject(format!("\"{}\" can't be bound", chord.key));
+    }
+    match chord.check_shortcut() {
+        Ok(()) => Capture::Accept(chord),
+        Err(e) => Capture::Reject(format!("{}: {e}.", chord.display(os))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,16 +684,90 @@ mod tests {
             .iter()
             .map(|(_, k)| k.to_gpui())
             .collect();
+        assert_eq!(reserved, ["ctrl-shift-p", "ctrl-shift-o", "ctrl-shift-j"]);
+        let mac: Vec<String> = terminal_reserved(&effective(Os::Mac, &BTreeMap::new()))
+            .iter()
+            .map(|(_, k)| k.to_gpui())
+            .collect();
+        assert_eq!(mac, ["shift-cmd-p", "cmd-p", "cmd-,", "shift-cmd-j"]);
+        // By default the terminal loses nothing; binding a global command
+        // to Ctrl+P takes ^P (history) from it.
+        assert!(terminal_lost(&eff).is_empty());
+        let mut o = BTreeMap::new();
+        o.insert("OpenFileAnywhere".to_string(), "ctrl-p".to_string());
+        let eff = effective(Os::Other, &o);
         assert_eq!(
-            reserved,
-            ["ctrl-shift-p", "ctrl-p", "ctrl-,", "ctrl-shift-j"]
+            terminal_lost(&eff),
+            [(Command::OpenFileAnywhere, ch("ctrl-p"))]
         );
         // Unbinding one hands it back to the terminal.
-        let mut o = BTreeMap::new();
-        o.insert("OpenFile".to_string(), String::new());
-        assert_eq!(terminal_reserved(&effective(Os::Other, &o)).len(), 3);
+        o.insert("OpenFileAnywhere".to_string(), String::new());
+        assert_eq!(terminal_reserved(&effective(Os::Other, &o)).len(), 2);
         assert_eq!(Scope::App.context(), Some("!VibeTerminal"));
         assert_eq!(Scope::Global.context(), None);
+    }
+
+    /// Global defaults never take a key terminal programs use (readline's
+    /// ^P history, ^R search, Alt+B…): on Windows/Linux they're Shift
+    /// chords or other keys that fail `is_terminal_key`.
+    #[test]
+    fn global_defaults_leave_terminal_keys_alone() {
+        for os in [Os::Other, Os::Mac] {
+            for c in Command::ALL.iter().filter(|c| c.scope() == Scope::Global) {
+                if let Some(k) = c.default_chord(os) {
+                    assert!(!k.is_terminal_key(), "{c:?} {os:?}: {k}");
+                    if os == Os::Other {
+                        assert!(k.shift || !k.is_terminal_key(), "{c:?}: {k}");
+                    }
+                }
+            }
+        }
+        // The readline keys stay App-scoped.
+        assert_eq!(Command::OpenFile.scope(), Scope::App);
+        assert_eq!(Command::OpenSettings.scope(), Scope::App);
+    }
+
+    #[test]
+    fn twins_run_the_same_command() {
+        assert_eq!(Command::OpenFileAnywhere.canonical(), Command::OpenFile);
+        assert_eq!(Command::OpenFile.canonical(), Command::OpenFile);
+        for c in Command::ALL {
+            if let Some(t) = c.twin() {
+                assert_eq!(t.twin(), Some(*c));
+                assert_eq!(t.canonical(), c.canonical());
+            }
+        }
+    }
+
+    #[test]
+    fn capture_decisions() {
+        let os = Os::Other;
+        let k = |s: &str| ch(s);
+        assert_eq!(capture(k("ctrl-k"), os), Capture::Accept(k("ctrl-k")));
+        assert_eq!(capture(k("f5"), os), Capture::Accept(k("f5")));
+        assert_eq!(capture(k("escape"), os), Capture::Cancel);
+        // Escape with a modifier is a shortcut like any other.
+        assert_eq!(
+            capture(k("ctrl-escape"), os),
+            Capture::Accept(k("ctrl-escape"))
+        );
+        assert!(matches!(capture(k("k"), os), Capture::Reject(_)));
+        assert!(matches!(capture(k("shift-k"), os), Capture::Reject(_)));
+        let bare_mod = Chord {
+            ctrl: true,
+            key: "control".into(),
+            ..Default::default()
+        };
+        assert_eq!(capture(bare_mod, os), Capture::Ignore);
+        let weird = Chord {
+            ctrl: true,
+            key: "audiovolumeup".into(),
+            ..Default::default()
+        };
+        assert!(matches!(capture(weird, os), Capture::Reject(_)));
+        if let Capture::Reject(msg) = capture(k("q"), os) {
+            assert!(msg.starts_with("Q:"), "{msg}");
+        }
     }
 
     #[test]

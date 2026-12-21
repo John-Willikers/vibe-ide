@@ -16,10 +16,7 @@ use gpui_kit_assets::IconName as Lucide;
 use super::SettingsView;
 use crate::app_settings;
 use crate::logic::fuzzy;
-use crate::logic::keymap::{self, Chord, Command, Os, Scope};
-
-/// Keys that are only modifiers (never a binding on their own).
-const MODIFIER_KEYS: &[&str] = &["shift", "control", "alt", "platform", "function"];
+use crate::logic::keymap::{self, Capture, Chord, Command, Os, Scope};
 
 /// A gpui keystroke as a chord.
 pub fn chord_of(ks: &Keystroke) -> Chord {
@@ -42,9 +39,6 @@ impl SettingsView {
         // don't also trigger their current command.
         self.capture_sub = Some(cx.intercept_keystrokes(move |ev, _window, cx| {
             let ks = ev.keystroke.clone();
-            if MODIFIER_KEYS.contains(&ks.key.as_str()) {
-                return;
-            }
             let handled = weak
                 .update(cx, |this, cx| this.on_capture_key(&ks, cx))
                 .unwrap_or(false);
@@ -68,22 +62,25 @@ impl SettingsView {
         let Some(cmd) = self.capturing else {
             return false;
         };
-        let chord = chord_of(ks);
-        let plain = !(chord.ctrl || chord.alt || chord.shift || chord.cmd);
-        if plain && chord.key == "escape" {
-            self.stop_capture(cx);
-            return true;
+        match keymap::capture(chord_of(ks), Os::current()) {
+            Capture::Ignore => false,
+            Capture::Cancel => {
+                self.stop_capture(cx);
+                true
+            }
+            Capture::Reject(e) => {
+                self.capture_error = Some(e.into());
+                cx.notify();
+                true
+            }
+            Capture::Accept(chord) => {
+                app_settings::change(cx, |s| {
+                    keymap::set_override(&mut s.keybindings, cmd, Some(&chord), Os::current())
+                });
+                self.stop_capture(cx);
+                true
+            }
         }
-        if let Err(e) = chord.check_shortcut() {
-            self.capture_error = Some(format!("{}: {e}.", chord.display(Os::current())).into());
-            cx.notify();
-            return true;
-        }
-        app_settings::change(cx, |s| {
-            keymap::set_override(&mut s.keybindings, cmd, Some(&chord), Os::current())
-        });
-        self.stop_capture(cx);
-        true
     }
 
     fn set_binding(cmd: Command, chord: Option<Chord>, cx: &mut App) {
@@ -102,6 +99,10 @@ impl SettingsView {
         let eff = keymap::by_category(&keymap::effective(os, &overrides));
         let conflicts = keymap::conflicts(&eff);
         let reserved: Vec<String> = keymap::terminal_reserved(&eff)
+            .iter()
+            .map(|(_, k)| k.display(os))
+            .collect();
+        let lost: Vec<String> = keymap::terminal_lost(&eff)
             .iter()
             .map(|(_, k)| k.display(os))
             .collect();
@@ -307,15 +308,21 @@ impl SettingsView {
                     .child("No command matches."),
             );
         }
-        let reserved_text = if reserved.is_empty() {
+        let mut reserved_text = if reserved.is_empty() {
             "A focused terminal sends every key to its program.".to_string()
         } else {
             format!(
-                "A focused terminal sends Ctrl and Alt keys to its program, except: {}. \
-                 Unbind those to give them back to the terminal.",
+                "A focused terminal sends every key to its program (Ctrl+P, Ctrl+R, Alt+B…); \
+                 only these app shortcuts work there too: {}.",
                 reserved.join(" · ")
             )
         };
+        if !lost.is_empty() {
+            reserved_text.push_str(&format!(
+                " Terminal programs lose {}: unbind or change it to give it back.",
+                lost.join(", ")
+            ));
+        }
         let any_override = !overrides.is_empty();
         v_flex()
             .child(

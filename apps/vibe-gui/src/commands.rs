@@ -10,8 +10,9 @@
 //! unbinds), so a change in the settings applies right away.
 //!
 //! Reserved keys: inside a focused terminal only [`Scope::Global`]
-//! bindings fire (by default Ctrl+Shift+P, Ctrl+P, Ctrl+, and
-//! Ctrl+Shift+J); every other Ctrl/Alt combination goes to the program.
+//! bindings fire (by default Ctrl+Shift+P, Ctrl+Shift+O and Ctrl+Shift+J;
+//! Cmd chords on macOS); every other key, Ctrl+P and Ctrl+, included,
+//! goes to the program. See [`crate::logic::keymap`].
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -27,7 +28,11 @@ actions!(
         CommandPalette,
         /// Fuzzy-find a file of the current scope.
         OpenFile,
+        /// The file finder, also from a focused terminal.
+        OpenFileAnywhere,
         OpenSettings,
+        /// Settings, also from a focused terminal (macOS: Cmd+,).
+        OpenSettingsAnywhere,
         /// Show or hide the explorer sidebar.
         ToggleExplorer,
         NewSession,
@@ -54,7 +59,9 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
     match cmd {
         Command::CommandPalette => Box::new(CommandPalette),
         Command::OpenFile => Box::new(OpenFile),
+        Command::OpenFileAnywhere => Box::new(OpenFileAnywhere),
         Command::OpenSettings => Box::new(OpenSettings),
+        Command::OpenSettingsAnywhere => Box::new(OpenSettingsAnywhere),
         Command::ToggleChatView => Box::new(crate::chat::ToggleChatView),
         Command::ToggleExplorer => Box::new(ToggleExplorer),
         Command::NewSession => Box::new(NewSession),
@@ -128,9 +135,22 @@ pub fn chord(cmd: Command, cx: &App) -> Option<Chord> {
     )
 }
 
-/// "Ctrl+Shift+P" (or "⇧⌘P") for `cmd`, if bound.
+/// "Ctrl+Shift+P" (or "⇧⌘P") for `cmd`, if bound (else its twin's).
 pub fn chord_label(cmd: Command, cx: &App) -> Option<String> {
-    chord(cmd, cx).map(|c| c.display(Os::current()))
+    chord(cmd, cx)
+        .or_else(|| cmd.twin().and_then(|t| chord(t, cx)))
+        .map(|c| c.display(Os::current()))
+}
+
+/// Every chord that runs `cmd` (its own, then its twin's), for the palette:
+/// "Ctrl+P · Ctrl+Shift+O".
+pub fn all_chords_label(cmd: Command, cx: &App) -> Option<String> {
+    let keys: Vec<String> = std::iter::once(cmd)
+        .chain(cmd.twin())
+        .filter_map(|c| chord(c, cx))
+        .map(|c| c.display(Os::current()))
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(" · "))
 }
 
 /// "Ctrl+Shift+J" style suffix for tooltips: " (Ctrl+Shift+J)" or "".

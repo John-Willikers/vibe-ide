@@ -158,6 +158,41 @@ mod tests {
     }
 
     #[test]
+    fn errors_skip_the_folder_and_finish() {
+        // The root itself fails: done, empty.
+        let mut c = FileCrawl::default();
+        c.next_dirs(4);
+        c.on_error("");
+        assert!(c.done() && c.files().is_empty() && !c.truncated);
+        // A failing subfolder doesn't stall the rest.
+        let mut c = FileCrawl::default();
+        c.next_dirs(4);
+        c.on_listing("", &[e("a", true), e("b", true), e("top.txt", false)]);
+        assert_eq!(c.next_dirs(1), ["a"], "one in flight at a time");
+        assert!(c.next_dirs(1).is_empty());
+        c.on_error("a");
+        assert_eq!(c.next_dirs(1), ["b"]);
+        c.on_listing("b", &[e("x.rs", false)]);
+        assert!(c.done());
+        assert_eq!(c.files(), ["top.txt", "b/x.rs"]);
+        // A stray error never underflows the in-flight count.
+        c.on_error("nope");
+        assert!(c.done());
+    }
+
+    #[test]
+    fn the_default_caps() {
+        let mut c = FileCrawl::default();
+        c.next_dirs(IN_FLIGHT);
+        let many: Vec<DirEntry> = (0..MAX_FILES + 5)
+            .map(|i| e(&format!("f{i:05}"), false))
+            .collect();
+        c.on_listing("", &many);
+        assert!(c.truncated && c.done());
+        assert_eq!(c.files().len(), MAX_FILES);
+    }
+
+    #[test]
     fn stops_at_the_caps() {
         let mut c = FileCrawl::with_caps(3, 100);
         c.next_dirs(1);

@@ -196,6 +196,10 @@ impl CommandPalette {
         self.note = note;
     }
 
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
     pub fn item_count(&self) -> usize {
         self.items.len()
     }

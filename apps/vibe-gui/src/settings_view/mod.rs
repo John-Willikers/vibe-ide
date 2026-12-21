@@ -498,7 +498,7 @@ impl SettingsView {
             ))
             .child(Self::row(
                 "Scrollback",
-                Some("Lines kept above the screen (0 to 100 000). Applies to terminals opened after the change.".into()),
+                Some("Lines kept above the screen (0 to 100 000); saved on Enter or when you leave the field. Applies to new sessions.".into()),
                 div().w(px(120.)).child(Input::new(&self.scrollback).small()),
                 cx,
             ))

@@ -888,7 +888,8 @@ impl VibeApp {
             | Command::NewSessionWithOptions
             | Command::GoToSession
             | Command::BackToProjects
-            | Command::OpenFile => ws.is_some(),
+            | Command::OpenFile
+            | Command::OpenFileAnywhere => ws.is_some(),
             Command::OpenProject => {
                 self.backend.is_some() && !matches!(self.screen, Screen::Picker)
             }
@@ -896,6 +897,7 @@ impl VibeApp {
             Command::Reconnect => self.target.is_some() && self.link != Link::Up && !self.busy(),
             Command::CommandPalette
             | Command::OpenSettings
+            | Command::OpenSettingsAnywhere
             | Command::VoiceSettings
             | Command::ToggleDiffLayout
             | Command::ToggleVoice => true,
@@ -904,6 +906,7 @@ impl VibeApp {
 
     /// Run an app command (key binding, palette, top bar).
     pub fn run_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = cmd.canonical();
         // Commands about the workspace close the settings screen first.
         if !matches!(
             cmd,
@@ -924,7 +927,7 @@ impl VibeApp {
         };
         match cmd {
             Command::CommandPalette => self.open_palette(PaletteMode::Commands, window, cx),
-            Command::OpenFile => {
+            Command::OpenFile | Command::OpenFileAnywhere => {
                 if need_ws(self, window, cx).is_some() {
                     self.open_palette(PaletteMode::Files, window, cx)
                 }
@@ -941,7 +944,7 @@ impl VibeApp {
                     self.toast("Not connected to vibed.", window, cx);
                 }
             }
-            Command::OpenSettings => {
+            Command::OpenSettings | Command::OpenSettingsAnywhere => {
                 if self.settings.is_some() {
                     self.close_settings(window, cx);
                 } else {
@@ -1065,7 +1068,7 @@ impl VibeApp {
                     .map(|c| palette::Item {
                         text: c.label().into(),
                         detail: Some(c.category().into()),
-                        hint: cmds::chord_label(c, cx).map(Into::into),
+                        hint: cmds::all_chords_label(c, cx).map(Into::into),
                         icon: command_icon(c),
                         pick: Pick::Command(c),
                     })
@@ -1195,6 +1198,10 @@ impl VibeApp {
                         .unwrap_or_default();
                     let q = q.trim_start_matches('>').trim_start().to_string();
                     this.palette = None;
+                    this.palette_task = None;
+                    if let Some(ws) = this.workspace() {
+                        ws.update(cx, |ws, _| ws.pause_file_index());
+                    }
                     this.open_palette_with(*m, &q, window, cx);
                 }
                 PaletteEvent::Pick(pick) => {
@@ -1239,7 +1246,8 @@ impl VibeApp {
         let idx = ws.read(cx).file_index_snapshot();
         let count = p.read(cx).item_count();
         let loading = !idx.done;
-        if idx.files.len() == count && loading {
+        // Nothing new (a notify for something else): no re-rank.
+        if idx.files.len() == count && loading == p.read(cx).loading() {
             return;
         }
         let data = self.palette_items(PaletteMode::Files, cx);
@@ -1254,6 +1262,9 @@ impl VibeApp {
         }
         self._palette_subs.clear();
         self.palette_task = None;
+        if let Some(ws) = self.workspace() {
+            ws.update(cx, |ws, _| ws.pause_file_index());
+        }
         match (&self.settings, self.palette_return.take()) {
             (Some(s), _) => {
                 let f = s.read(cx).focus_handle(cx);
@@ -1313,8 +1324,10 @@ impl PaletteData {
 
 fn command_icon(c: Command) -> Lucide {
     match c {
-        Command::OpenFile => Lucide::File,
-        Command::OpenSettings | Command::VoiceSettings => Lucide::Settings,
+        Command::OpenFile | Command::OpenFileAnywhere => Lucide::File,
+        Command::OpenSettings | Command::OpenSettingsAnywhere | Command::VoiceSettings => {
+            Lucide::Settings
+        }
         Command::ToggleChatView | Command::SwitchToChat => Lucide::MessageSquare,
         Command::SwitchToConsole | Command::FocusTerminal => Lucide::SquareTerminal,
         Command::ToggleExplorer => Lucide::PanelLeft,
@@ -1406,7 +1419,9 @@ macro_rules! with_command_actions {
         $m!($($args)*;
             cmds::CommandPalette => CommandPalette,
             cmds::OpenFile => OpenFile,
+            cmds::OpenFileAnywhere => OpenFileAnywhere,
             cmds::OpenSettings => OpenSettings,
+            cmds::OpenSettingsAnywhere => OpenSettingsAnywhere,
             crate::chat::ToggleChatView => ToggleChatView,
             cmds::ToggleExplorer => ToggleExplorer,
             cmds::NewSession => NewSession,

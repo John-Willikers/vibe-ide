@@ -212,6 +212,13 @@ pub struct Settings {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Where an unparseable settings file is copied (`gui.json.bak`).
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
 /// `<config dir>/vibe-ide/gui.json`; `None` when there is no config dir.
 pub fn default_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("vibe-ide").join("gui.json"))
@@ -222,7 +229,19 @@ impl Settings {
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("ignoring invalid settings {}: {e}", path.display());
+                // The next save replaces the file: keep the user's copy.
+                let bak = backup_path(path);
+                match std::fs::write(&bak, &bytes) {
+                    Ok(()) => log::warn!(
+                        "ignoring invalid settings {} ({e}); saved a copy as {}",
+                        path.display(),
+                        bak.display()
+                    ),
+                    Err(be) => log::warn!(
+                        "ignoring invalid settings {} ({e}); no backup: {be}",
+                        path.display()
+                    ),
+                }
                 Self::default()
             }),
             Err(e) => {
@@ -334,6 +353,13 @@ mod tests {
         assert_eq!(Settings::default().diff_layout, DiffLayout::Split);
         std::fs::write(&p, b"{ not json").unwrap();
         assert_eq!(Settings::load_from(&p), Settings::default());
+        // The broken file is kept next to it before anything overwrites it.
+        let bak = dir.path().join("gui.json.bak");
+        assert_eq!(backup_path(&p), bak);
+        assert_eq!(std::fs::read(&bak).unwrap(), b"{ not json");
+        Settings::update_at(&p, |s| s.diff_layout = DiffLayout::Unified).unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), b"{ not json");
+        assert_eq!(Settings::load_from(&p).diff_layout, DiffLayout::Unified);
     }
 
     #[test]

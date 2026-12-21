@@ -39,6 +39,8 @@ pub(super) struct ScopeCrawl {
     crawl: FileCrawl,
     started: Instant,
     generation: u64,
+    /// The file finder closed: no new requests until it opens again.
+    paused: bool,
 }
 
 impl Workspace {
@@ -158,16 +160,30 @@ impl Workspace {
             c.generation != self.generation.current()
                 || (c.crawl.done() && c.started.elapsed() > INDEX_FRESH)
         });
-        if stale && self.backend.is_some() {
+        if self.backend.is_none() {
+            return;
+        }
+        if stale {
             self.crawls.insert(
                 scope.clone(),
                 ScopeCrawl {
                     crawl: FileCrawl::default(),
                     started: Instant::now(),
                     generation: self.generation.current(),
+                    paused: false,
                 },
             );
-            self.pump_crawl(scope, cx);
+        } else if let Some(c) = self.crawls.get_mut(&scope) {
+            c.paused = false;
+        }
+        self.pump_crawl(scope, cx);
+    }
+
+    /// The file finder closed: stop walking (listings in flight still
+    /// land); [`Self::start_file_index`] resumes.
+    pub fn pause_file_index(&mut self) {
+        for c in self.crawls.values_mut() {
+            c.paused = true;
         }
     }
 
@@ -194,6 +210,9 @@ impl Workspace {
         let Some(c) = self.crawls.get_mut(&scope) else {
             return;
         };
+        if c.paused {
+            return;
+        }
         let started = c.started;
         for dir in c.crawl.next_dirs(crawl::IN_FLIGHT) {
             let fut = b.request(ClientMsg::ListDir {
