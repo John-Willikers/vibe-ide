@@ -340,6 +340,10 @@ impl SessionView {
         if self.run_shown != shown {
             self.run_shown = shown;
             self.focus_pending = true;
+            if shown {
+                // Pick up edits to .vibe/run.toml.
+                self.run.update(cx, |r, cx| r.refresh(cx));
+            }
             cx.notify();
         }
     }
