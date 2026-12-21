@@ -120,6 +120,7 @@ pub struct SettingsView {
     capture_error: Option<SharedString>,
     capture_sub: Option<Subscription>,
     voice: VoiceForm,
+    agents: agents::AgentsPane,
     /// Last validation error (shown under the section title).
     error: Option<SharedString>,
     _subs: Vec<Subscription>,
@@ -155,7 +156,12 @@ fn font_items(window: &Window, s: &Settings) -> (Vec<SharedString>, usize) {
 }
 
 impl SettingsView {
-    pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        section: Section,
+        backend: Option<crate::backend::Backend>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let s = app_settings::get(cx).clone();
         let (fonts, selected) = font_items(window, &s);
         let font_select = cx.new(|cx| {
@@ -216,6 +222,7 @@ impl SettingsView {
             capture_sub: None,
             voice,
             error: None,
+            agents: agents::AgentsPane::new(backend),
             _subs: subs,
         }
     }
@@ -775,7 +782,7 @@ impl Render for SettingsView {
             Section::Voice => self.render_voice(cx),
             Section::Connection => self.render_connection(cx),
             Section::Keybindings => self.render_keybindings(window, cx),
-            Section::Agents => agents::render(cx),
+            Section::Agents => self.render_agents(cx),
         };
         let theme = cx.theme();
         let section = self.section;

@@ -351,6 +351,10 @@ impl VibeApp {
                 );
                 self.welcome = Some(backend.welcome().clone());
                 self.backend = Some(backend.clone());
+                if let Some(v) = &self.settings {
+                    let b = Some(backend.clone());
+                    v.update(cx, |v, cx| v.set_backend(b, cx));
+                }
                 self.link = Link::Up;
                 self.attempt = 0;
                 self.progress = None;
@@ -444,6 +448,9 @@ impl VibeApp {
             log::warn!("disconnected from vibed");
             self.link = Link::Down;
             self.backend = None;
+            if let Some(v) = &self.settings {
+                v.update(cx, |v, cx| v.set_backend(None, cx));
+            }
             self.projects
                 .update(cx, |list, cx| list.set_backend(None, cx));
             if let Screen::Workspace(ws) = &self.screen {
@@ -1026,7 +1033,8 @@ impl VibeApp {
             window.focus(&focus, cx);
             return;
         }
-        let view = cx.new(|cx| SettingsView::new(section, window, cx));
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| SettingsView::new(section, backend, window, cx));
         let sub = cx.subscribe_in(
             &view,
             window,
