@@ -1,7 +1,10 @@
 //! Client side of the `vibed` wire protocol.
 //!
 //! A [`Client`] speaks [`vibe_proto`] frames over any byte stream:
-//! - [`Client::connect_unix`]: the daemon's unix socket (`~/.vibe/vibed.sock`);
+//! - [`Client::connect_unix`]: the daemon's unix socket. Resolve its path
+//!   with `vibe_core::prepare_socket_path(state_dir)` (normally
+//!   `~/.vibe/vibed.sock`, but a short fallback path when that would be too
+//!   long for a unix socket); don't build it by hand;
 //! - [`Client::connect_command`]: the stdio of a child process, e.g.
 //!   `vibed attach` locally or `ssh host ~/.vibe/bin/vibed attach` remotely.
 //!
@@ -30,10 +33,19 @@
 //!
 //! # Events
 //!
-//! Take the [`Events`] receiver once with [`Client::events`] and drain it
-//! from a dedicated task, forwarding what the UI needs to the UI thread
-//! (e.g. through a channel the UI polls, or by notifying its executor);
-//! don't process PTY bytes on the reader's thread or block the drain loop.
+//! **The caller MUST continuously drain [`Client::events`] from a dedicated
+//! task.** There is one reader per connection: once [`EVENT_CAPACITY`]
+//! (1024) PTY events are buffered and unread, it stops reading the socket,
+//! so the replies to [`Client::request`] (including `handshake`) stall
+//! behind them until the buffer drains. A client that only sends requests
+//! and never reads events will hang as soon as an attached session prints
+//! enough output.
+//!
+//! Take the [`Events`] receiver once, right after connecting, and drain it
+//! in its own task, forwarding what the UI needs to the UI thread (e.g.
+//! through a channel the UI polls, or by notifying its executor). Don't
+//! process PTY bytes on the reader's thread, and never block the drain loop
+//! or await a `request` from inside it.
 
 use std::collections::HashMap;
 use std::io;
@@ -165,7 +177,9 @@ impl Drop for PendingGuard<'_> {
 }
 
 impl Client {
-    /// Connect to a daemon's unix socket.
+    /// Connect to a daemon's unix socket. Get `path` from
+    /// `vibe_core::prepare_socket_path(state_dir)` (the daemon resolves its
+    /// socket the same way). Drain [`events`](Self::events) continuously.
     pub async fn connect_unix(path: impl AsRef<Path>) -> io::Result<Self> {
         let stream = UnixStream::connect(path).await?;
         Ok(Self::new(stream))
@@ -248,9 +262,10 @@ impl Client {
 
     /// Take the event receiver. Returns `None` after the first call.
     ///
-    /// Drain it continuously: once [`EVENT_CAPACITY`] PTY events are
-    /// buffered the reader pauses, which also delays responses to
-    /// [`request`](Self::request) until the buffer drains.
+    /// The caller MUST drain it continuously from a dedicated task: once
+    /// [`EVENT_CAPACITY`] PTY events are buffered the reader pauses, and
+    /// responses to [`request`](Self::request) stall until the buffer
+    /// drains. See the crate docs.
     pub fn events(&self) -> Option<Events> {
         self.inner
             .events
@@ -280,6 +295,9 @@ impl Client {
 
     /// Send a request and wait for its response. A `ServerMsg::Error` reply
     /// is returned as [`TransportError::Server`]; every other reply is `Ok`.
+    ///
+    /// Stalls while the [`events`](Self::events) buffer is full, so keep it
+    /// drained (see the crate docs).
     pub async fn request(&self, msg: ClientMsg) -> Result<ServerMsg> {
         let shared = &*self.inner.shared;
         let (tx, rx) = oneshot::channel();
