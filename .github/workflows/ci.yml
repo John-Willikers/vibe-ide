@@ -319,18 +319,20 @@ jobs:
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
       # TEMPORARY (removed before merge): vibe-gui link time, rust-lld vs
-      # MSVC link.exe. Each pass rebuilds only the vibe-gui crate (the extra
-      # -C linker arg applies to it alone), so the difference is the link.
+      # MSVC link.exe. Each pass touches main.rs so only the vibe-gui crate
+      # recompiles (same codegen each time); the difference is the link.
       - name: Linker A/B (temporary)
         shell: pwsh
         run: |
-          $link = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\link.exe" | Select-Object -First 1
+          $link = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\link.exe" | Sort-Object -Descending | Select-Object -First 1
           "MSVC link.exe: $link"
-          foreach ($l in @('rust-lld', $link, 'rust-lld', $link)) {
+          foreach ($l in @('rust-lld', $link, 'rust-lld', $link, 'rust-lld', $link)) {
+            (Get-Item apps/vibe-gui/src/main.rs).LastWriteTime = Get-Date
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            cargo rustc --locked --profile ci-release -p vibe-gui --bin vibe-gui -- -C "linker=$l" 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) { "FAILED with $l"; exit 1 }
-            "{0,-10} vibe-gui compile+link {1:N1} s" -f (Split-Path -Leaf $l), $sw.Elapsed.TotalSeconds
+            $out = cargo rustc --locked --profile ci-release -p vibe-gui --bin vibe-gui -- -C "linker=$l" 2>&1
+            if ($LASTEXITCODE -ne 0) { $out; "FAILED with $l"; exit 1 }
+            $compiled = ($out | Select-String -Pattern 'Compiling.*vibe-gui').Count
+            "{0,-10} vibe-gui compile+link {1,6:N1} s (Compiling lines: {2})" -f (Split-Path -Leaf $l), $sw.Elapsed.TotalSeconds, $compiled
           }
 
   # macOS and Linux GUI builds: manual runs only. Tagged releases build
