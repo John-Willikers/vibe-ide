@@ -84,14 +84,17 @@ gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 [profile.dev.package.wgpu-types]
 debug-assertions = false
 
-# CI test builds (per-PR Windows installer, manual CI runs): same speed as
-# release at runtime, but built in parallel across more codegen units and
-# stripped. Tagged releases (release.yml) keep the plain release profile.
-# Output lands in target/ci-release/.
+# CI test builds (per-PR Windows installer, manual CI runs), in
+# target/ci-release/ with their own CI cache. Tagged releases (release.yml)
+# keep the plain release profile.
+# Measured on vibe-gui (Dec 2026): codegen-units = 256 and opt-level = 2
+# built no faster than release (the build is bound by whisper.cpp and other
+# C/C++ build scripts, then by the vibe-gui crate on its own), so both stay at
+# release's values and the terminal runs at release speed. Stripping makes
+# the exe ~18% smaller (installer, upload).
 [profile.ci-release]
 inherits = "release"
 debug = 0
 strip = true
-codegen-units = 256
 lto = false
 incremental = false
