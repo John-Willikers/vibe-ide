@@ -2,5 +2,11 @@
 name = "vibe-git"
 version.workspace = true
 edition.workspace = true
+description = "Git layer for vibed: repos, worktrees, changed files, merges"
 
 [dependencies]
+thiserror.workspace = true
+vibe-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

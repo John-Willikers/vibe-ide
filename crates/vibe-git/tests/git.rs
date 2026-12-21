@@ -1,0 +1,454 @@
+//! Integration tests for `CliGit`. Every test works in its own temp dir.
+//!
+//! The test process points git at an empty global config (no identity, no
+//! commit signing) so the library's identity fallback is exercised and the
+//! developer's real config can't leak in.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+
+use tempfile::TempDir;
+use vibe_git::{CliGit, GitBackend, GitError, MergeCheck};
+use vibe_proto::{ChangedFile, FileStatus};
+
+static ENV: Once = Once::new();
+
+/// Must be called first in every test, before any git process is spawned.
+fn setup() {
+    ENV.call_once(|| {
+        // SAFETY: every test calls `setup()` before spawning anything, and
+        // `Once` blocks all other callers until this closure finishes, so no
+        // other thread reads the environment concurrently.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        }
+    });
+}
+
+/// Run git in `dir` with a test identity; panic on failure; return stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn write(dir: &Path, rel: &str, content: impl AsRef<[u8]>) {
+    let p = dir.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, content).unwrap();
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", msg]);
+}
+
+/// A fresh repo initialised by the library, at `<tmp>/repo`.
+fn new_repo() -> (TempDir, PathBuf) {
+    setup();
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    CliGit.init_repo(&repo).unwrap();
+    (tmp, repo)
+}
+
+/// Repo with a base commit on master plus a worktree on branch `s1`.
+fn repo_with_worktree() -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, repo) = new_repo();
+    write(&repo, "keep.txt", "a\nb\nc\n");
+    write(&repo, "modify.txt", "1\n2\n3\n");
+    write(&repo, "delete.txt", "x\ny\n");
+    write(&repo, "rename_me.txt", "one\ntwo\nthree\nfour\nfive\n");
+    write(&repo, ".gitignore", "*.log\n");
+    commit_all(&repo, "base");
+    let wt = tmp.path().join("worktrees").join("s1");
+    CliGit.create_worktree(&repo, &wt, "s1", "master").unwrap();
+    (tmp, repo, wt)
+}
+
+fn find<'a>(files: &'a [ChangedFile], path: &str) -> &'a ChangedFile {
+    files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} not in {files:#?}"))
+}
+
+#[test]
+fn init_creates_master_with_one_commit() {
+    let (_tmp, repo) = new_repo();
+    let g = CliGit;
+    assert!(g.is_repo(&repo));
+    assert_eq!(g.current_branch(&repo).unwrap().as_deref(), Some("master"));
+    assert_eq!(g.default_branch(&repo).unwrap(), "master");
+    assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%s|%an"]).trim(),
+        "Initial commit|Vibe IDE",
+        "no global identity -> fallback identity is used"
+    );
+}
+
+#[test]
+fn is_repo_false_for_plain_dir_and_subdir() {
+    setup();
+    let tmp = TempDir::new().unwrap();
+    assert!(!CliGit.is_repo(tmp.path()));
+    let (_t, repo) = new_repo();
+    fs::create_dir(repo.join("sub")).unwrap();
+    assert!(!CliGit.is_repo(&repo.join("sub")));
+}
+
+#[test]
+fn not_a_repo_error() {
+    setup();
+    let tmp = TempDir::new().unwrap();
+    let err = CliGit.current_branch(tmp.path()).unwrap_err();
+    assert!(matches!(err, GitError::NotARepo(_)), "{err:?}");
+}
+
+#[test]
+fn current_branch_none_when_detached() {
+    let (_tmp, repo) = new_repo();
+    git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(CliGit.current_branch(&repo).unwrap(), None);
+}
+
+#[test]
+fn default_branch_prefers_master_then_main_then_current() {
+    let (_tmp, repo) = new_repo();
+    git(&repo, &["branch", "main"]);
+    assert_eq!(CliGit.default_branch(&repo).unwrap(), "master");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "-D", "master"]);
+    assert_eq!(CliGit.default_branch(&repo).unwrap(), "main");
+    git(&repo, &["checkout", "-q", "-b", "trunk"]);
+    git(&repo, &["branch", "-D", "main"]);
+    assert_eq!(CliGit.default_branch(&repo).unwrap(), "trunk");
+}
+
+#[test]
+fn create_worktree_makes_dir_and_branch() {
+    let (tmp, repo) = new_repo();
+    let wt = tmp.path().join("deep").join("nested").join("s1");
+    CliGit.create_worktree(&repo, &wt, "s1", "master").unwrap();
+    assert!(wt.join(".git").exists());
+    assert_eq!(CliGit.current_branch(&wt).unwrap().as_deref(), Some("s1"));
+    assert!(CliGit.is_repo(&wt));
+    git(&repo, &["show-ref", "--verify", "refs/heads/s1"]);
+}
+
+#[test]
+fn create_worktree_errors_if_branch_exists() {
+    let (tmp, repo) = new_repo();
+    git(&repo, &["branch", "s1"]);
+    let err = CliGit
+        .create_worktree(&repo, &tmp.path().join("wt"), "s1", "master")
+        .unwrap_err();
+    assert!(
+        matches!(err, GitError::BranchExists(ref b) if b == "s1"),
+        "{err:?}"
+    );
+    assert!(!tmp.path().join("wt").exists());
+}
+
+#[test]
+fn remove_worktree_removes_dir_and_branch() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    write(&wt, "new.txt", "hi\n");
+    commit_all(&wt, "work");
+    // Untracked junk needs force.
+    write(&wt, "junk.txt", "junk\n");
+    assert!(
+        CliGit
+            .remove_worktree(&repo, &wt, Some("s1"), false)
+            .is_err()
+    );
+    // Unmerged branch: force also uses -D.
+    CliGit
+        .remove_worktree(&repo, &wt, Some("s1"), true)
+        .unwrap();
+    assert!(!wt.exists());
+    assert!(git(&repo, &["branch", "--list", "s1"]).trim().is_empty());
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn remove_worktree_keeps_branch_when_not_asked() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    CliGit.remove_worktree(&repo, &wt, None, false).unwrap();
+    assert!(!wt.exists());
+    git(&repo, &["show-ref", "--verify", "refs/heads/s1"]);
+}
+
+#[test]
+fn remove_worktree_tolerates_missing_dir() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    fs::remove_dir_all(&wt).unwrap();
+    CliGit
+        .remove_worktree(&repo, &wt, Some("s1"), false)
+        .unwrap();
+    assert!(git(&repo, &["branch", "--list", "s1"]).trim().is_empty());
+}
+
+#[test]
+fn changed_files_reports_everything_since_merge_base() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    // master moves on after the fork: must NOT show up.
+    write(&repo, "master_only.txt", "m\n");
+    commit_all(&repo, "master moves");
+
+    // Committed on the branch.
+    write(&wt, "added.txt", "l1\nl2\nl3\n");
+    git(&wt, &["mv", "rename_me.txt", "renamed.txt"]);
+    commit_all(&wt, "branch work");
+    // Uncommitted: unstaged modify, staged delete, binary, untracked, ignored.
+    write(&wt, "modify.txt", "1\nTWO\n3\n4\n");
+    git(&wt, &["rm", "-q", "delete.txt"]);
+    write(&wt, "bin.dat", [0u8, 1, 2, 0, 255, 10, 0]);
+    git(&wt, &["add", "bin.dat"]);
+    write(&wt, "untracked/u.txt", "u1\nu2");
+    write(&wt, "untracked/u.bin", [0u8, 0, 10, 10]);
+    write(&wt, "debug.log", "ignored\n");
+
+    let files = CliGit.changed_files(&wt, "master").unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "added.txt",
+            "bin.dat",
+            "delete.txt",
+            "modify.txt",
+            "renamed.txt",
+            "untracked/u.bin",
+            "untracked/u.txt"
+        ]
+    );
+
+    let f = find(&files, "added.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Added, 3, 0)
+    );
+    let f = find(&files, "modify.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Modified, 2, 1)
+    );
+    let f = find(&files, "delete.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Deleted, 0, 2)
+    );
+    let f = find(&files, "renamed.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (
+            &FileStatus::Renamed {
+                from: "rename_me.txt".into()
+            },
+            0,
+            0
+        )
+    );
+    let f = find(&files, "bin.dat");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Added, 0, 0)
+    );
+    let f = find(&files, "untracked/u.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Untracked, 2, 0)
+    );
+    let f = find(&files, "untracked/u.bin");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Untracked, 0, 0)
+    );
+    assert!(files.iter().all(|f| f.agents.is_empty() && !f.uncertain));
+}
+
+#[test]
+fn changed_files_empty_for_fresh_worktree() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    assert!(CliGit.changed_files(&wt, "master").unwrap().is_empty());
+}
+
+#[test]
+fn changed_files_handles_odd_paths() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    write(&wt, "sp ace/tab\there.txt", "x\n");
+    write(&wt, "ünï.txt", "y\n");
+    commit_all(&wt, "odd");
+    write(&wt, "new line\nname.txt", "z\n");
+    let files = CliGit.changed_files(&wt, "master").unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["new line\nname.txt", "sp ace/tab\there.txt", "ünï.txt"]
+    );
+}
+
+#[test]
+fn file_at_and_merge_base() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&wt, "keep.txt", "changed\n");
+    commit_all(&wt, "change");
+    write(&repo, "other.txt", "o\n");
+    commit_all(&repo, "master moves");
+
+    assert_eq!(CliGit.merge_base(&wt, "master", "HEAD").unwrap(), base);
+    assert_eq!(
+        CliGit.file_at(&wt, &base, "keep.txt").unwrap().as_deref(),
+        Some(&b"a\nb\nc\n"[..])
+    );
+    assert_eq!(
+        CliGit.file_at(&wt, "HEAD", "keep.txt").unwrap().as_deref(),
+        Some(&b"changed\n"[..])
+    );
+    assert_eq!(CliGit.file_at(&wt, "HEAD", "nope.txt").unwrap(), None);
+    assert!(CliGit.file_at(&wt, "no-such-rev", "keep.txt").is_err());
+}
+
+/// Branch `s1` changes keep.txt line 1; optionally master does too.
+fn diverge(repo: &Path, wt: &Path, conflict: bool) {
+    write(wt, "keep.txt", "BRANCH\nb\nc\n");
+    write(wt, "branch_new.txt", "n\n");
+    commit_all(wt, "branch change");
+    if conflict {
+        write(repo, "keep.txt", "MASTER\nb\nc\n");
+    } else {
+        write(repo, "master_new.txt", "m\n");
+    }
+    commit_all(repo, "master change");
+}
+
+#[test]
+fn merge_check_clean() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    diverge(&repo, &wt, false);
+    assert_eq!(
+        CliGit.merge_check(&repo, "master", "s1").unwrap(),
+        MergeCheck {
+            clean: true,
+            conflicts: vec![]
+        }
+    );
+}
+
+#[test]
+fn merge_check_conflicting() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    diverge(&repo, &wt, true);
+    assert_eq!(
+        CliGit.merge_check(&repo, "master", "s1").unwrap(),
+        MergeCheck {
+            clean: false,
+            conflicts: vec!["keep.txt".into()]
+        }
+    );
+}
+
+#[test]
+fn merge_local_success_creates_merge_commit() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    diverge(&repo, &wt, false);
+    let branch_head = git(&repo, &["rev-parse", "s1"]).trim().to_string();
+    CliGit.merge_local(&repo, "s1", "Merge session s1").unwrap();
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%s"]).trim(),
+        "Merge session s1"
+    );
+    let parents = git(&repo, &["log", "-1", "--format=%P"]);
+    assert_eq!(parents.split_whitespace().count(), 2);
+    assert!(parents.contains(&branch_head));
+    assert!(repo.join("branch_new.txt").exists());
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn merge_local_fast_forwardable_still_creates_merge_commit() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    write(&wt, "x.txt", "x\n");
+    commit_all(&wt, "x");
+    CliGit.merge_local(&repo, "s1", "Merge s1").unwrap();
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%P"])
+            .split_whitespace()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn merge_local_conflicts_aborts_and_leaves_master_clean() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    diverge(&repo, &wt, true);
+    let before = git(&repo, &["rev-parse", "HEAD"]);
+    let err = CliGit.merge_local(&repo, "s1", "Merge s1").unwrap_err();
+    match err {
+        GitError::Conflicts(c) => assert_eq!(c, vec!["keep.txt".to_string()]),
+        other => panic!("expected Conflicts, got {other:?}"),
+    }
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn merge_local_refuses_dirty_main_checkout() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    diverge(&repo, &wt, false);
+    write(&repo, "keep.txt", "dirty\n");
+    let err = CliGit.merge_local(&repo, "s1", "Merge s1").unwrap_err();
+    assert!(matches!(err, GitError::DirtyWorktree(_)), "{err:?}");
+    assert_eq!(
+        fs::read_to_string(repo.join("keep.txt")).unwrap(),
+        "dirty\n"
+    );
+}
+
+#[test]
+fn merge_local_refuses_wrong_branch() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    diverge(&repo, &wt, false);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    let err = CliGit.merge_local(&repo, "s1", "Merge s1").unwrap_err();
+    assert!(matches!(err, GitError::WrongBranch { .. }), "{err:?}");
+}
+
+#[test]
+fn changed_files_ignores_user_color_config() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    git(&wt, &["config", "color.ui", "always"]);
+    git(&wt, &["config", "color.diff", "always"]);
+    write(&wt, "modify.txt", "1\n2\n3\n4\n");
+    let files = CliGit.changed_files(&wt, "master").unwrap();
+    assert_eq!(files.len(), 1, "{files:#?}");
+    let f = &files[0];
+    assert_eq!(
+        (f.path.as_str(), &f.status, f.additions, f.deletions),
+        ("modify.txt", &FileStatus::Modified, 1, 0)
+    );
+}

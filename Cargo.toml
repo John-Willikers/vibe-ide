@@ -32,3 +32,4 @@ bytes = "=1.12.2"
 serde_bytes = "=0.11.19"
 anyhow = "=1.0.105"
 tempfile = "=3.27.0"
+vibe-proto = { path = "crates/vibe-proto" }
