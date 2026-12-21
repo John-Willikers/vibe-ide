@@ -13,7 +13,11 @@ pub struct Cli {
     #[arg(long, value_name = "DIR", conflicts_with = "remote")]
     pub state_dir: Option<PathBuf>,
 
-    /// Connect to the daemon on HOST over ssh (`ssh -T -- HOST ~/.vibe/bin/vibed attach`).
+    /// Connect to the daemon on HOST over ssh (`ssh -T -o BatchMode=yes --
+    /// HOST ~/.vibe/bin/vibed attach`). HOST is anything ssh accepts:
+    /// `user@box`, or a Host alias from your ssh config (~/.ssh/config;
+    /// on Windows C:\Users\<you>\.ssh\config), the same name you use
+    /// with VS Code Remote-SSH. Needs key-based auth (no password prompts).
     #[arg(long, value_name = "HOST")]
     pub remote: Option<String>,
 

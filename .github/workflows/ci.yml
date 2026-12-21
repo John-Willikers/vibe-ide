@@ -31,23 +31,46 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Downloadable build (glibc of ubuntu-latest; tagged releases use an
+      # older glibc, see release.yml).
+      - run: cargo build --release -p vibe-gui -p vibed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-gui-linux-x86_64
+          path: |
+            target/release/vibe-gui
+            target/release/vibed
+          if-no-files-found: error
 
-  # The GUI and the daemon (Linux & macOS); tests for the portable crates.
+  # The GUI and the daemon (release, uploaded); tests for the portable crates.
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p vibe-gui -p vibed
+      - run: cargo build --release -p vibe-gui -p vibed
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-gui-macos-arm64
+          path: |
+            target/release/vibe-gui
+            target/release/vibed
+          if-no-files-found: error
 
   # The GUI only (no local daemon on Windows; it connects with --remote).
+  # Release build, uploaded as an artifact.
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p vibe-gui
+      - run: cargo build --release -p vibe-gui
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-gui-windows-x86_64
+          path: target/release/vibe-gui.exe
+          if-no-files-found: error
