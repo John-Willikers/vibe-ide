@@ -8,7 +8,7 @@
 ### 🏗️ Data sources (vibed)
 - **Live limits come from Claude Code's `rate_limit_event`.** It shows up in stream-json on every run. A real sample:
   `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798203600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798203600}}}}`
-  - `crates/vibe-agent/src/chat.rs` parses it into `ChatEvent::RateLimit`. Today the parser drops it.
+  - `crates/vibe-agent/src/chat.rs` reports it in `LineInfo.rate_limit` (not a chat log entry). Today the parser drops it.
   - vibed keeps one latest snapshot per account. The snapshot holds each window's utilization and reset time, plus `status`, `overageStatus`, `overageDisabledReason`, `isUsingOverage` and `seen_at`.
   - The snapshot is published on a watch channel. Each connection relays it to its GUI, the same pattern as `updates.rs`.
   - The snapshot is saved to `~/.vibe/usage/limits.json`, so it survives restarts.
@@ -16,7 +16,7 @@
 - **History comes from the agents' own local logs (the user picked option A).**
   - Claude: `~/.claude/projects/**/*.jsonl`, the assistant messages. For each message we take the timestamp, model, input, output, cache-write and cache-read tokens, and the project dir.
   - Messages are deduplicated by message id (+ request id), because a streamed message is written more than once.
-  - Usage rolls up into **daily buckets** (America/Chicago days) of agent × model × project, cached at `~/.vibe/usage/daily.json`.
+  - Usage rolls up into **hourly UTC buckets** of agent × model × project × overage, cached at `~/.vibe/usage/claude.json`. The GUI rolls the hours up into local days (the user's PC is on Chicago time), so the server needs no tz database.
   - Each file keeps a read offset, so a rescan reads only the new lines.
   - A scan runs when a GUI asks, and every ~2 min while the panel is open.
   - The `UsageSource` trait lets Codex (`~/.codex/sessions`) and others plug in later. Codex and Gemini are not installed on the server today, so Claude ships first.
@@ -25,8 +25,8 @@
 
 ### 📡 Protocol (append-only, bump 13 → 14)
 - `UsageLimits { accounts: Vec<AccountLimits> }`: vibed pushes it on every change and on connect.
-- `GetUsageHistory { from, to }` returns `UsageHistory { days: Vec<DayUsage>, skipped_lines, unpriced_models }`.
-- Plan price: `[usage] plan_name, plan_monthly_usd` in `config.toml`. It is edited through the existing config-edit path.
+- `GetUsageHistory { from_hour, to_hour }` returns `UsageHistory { rows: Vec<UsageRow>, skipped_lines, unpriced_models, scanned_at }`.
+- Plan name and price are a GUI setting (`Settings.usage`). `[usage]` in `config.toml` holds price overrides and the ntfy topic.
 
 ### 🚦 Quick view (GUI top bar)
 - The pill sits next to the update pill and reads `Claude  5h 62% · wk 19%`. Its color follows the fullest window: 🟢 < 75%, 🟡 75–90%, 🔴 > 90%. The pill dims when the data is stale, and its tooltip says "as of …".
@@ -46,7 +46,7 @@
 - **Errors**: lines that fail to parse are skipped and counted in the footer. Unpriced models show "—" with a "set price" hint. With no `~/.claude`, the panel shows an empty state that explains why.
 
 ### ✅ Testing
-- Scanner fixtures cover dedup, resuming from an offset, Chicago-midnight bucketing and cost math.
+- Scanner fixtures cover dedup, resuming from an offset, local-midnight day rollup in the GUI and cost math.
 - A recorded `rate_limit_event` drives the parser and the overage-ledger tests.
 - The pill color, pace math and staleness live in pure `logic/` functions, with unit tests.
 - Finally, a manual run on the user's Windows PC with the per-PR installer.
@@ -54,9 +54,9 @@
 ## 🗂️ Tasks
 | # | Task | Status |
 |---|---|---|
-| M.1 | 🧩 `rate_limit_event` → `ChatEvent::RateLimit` (vibe-agent) + tests | ⬜ |
+| M.1 | 🧩 `rate_limit_event` → `LineInfo.rate_limit` (vibe-agent) + tests | ⬜ |
 | M.2 | 🛰️ vibed limits store: per-account snapshot, watch channel, `limits.json`, overage ledger | ⬜ |
-| M.3 | 📜 vibed usage scanner: Claude jsonl reader, dedup, offsets, daily buckets, price table, config | ⬜ |
+| M.3 | 📜 vibed usage scanner: Claude jsonl reader, dedup, offsets, hourly buckets, price table, config | ⬜ |
 | M.4 | 📡 Protocol 14: `UsageLimits`, `GetUsageHistory`/`UsageHistory`, transport + codec tests | ⬜ |
 | M.5 | 🚦 GUI pill + drop-down (bars, resets, pace, overage, sessions working) + 90%/overage notifications | ⬜ |
 | M.6 | 📊 GUI Settings → Usage (range, tiles, chart, breakdowns, plan price) | ⬜ |
