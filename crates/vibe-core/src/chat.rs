@@ -153,7 +153,8 @@ struct Inner {
     generation: u64,
     /// The launch the current process was started with.
     launch: Option<ChatLaunch>,
-    /// User messages sent whose turn hasn't reported its `result` yet.
+    /// Turns still owed a `result`: user messages sent, plus a turn
+    /// Claude started itself (see `read_stdout`).
     unanswered: u32,
     /// When the last `result` arrived.
     last_result: Option<Instant>,
@@ -553,14 +554,23 @@ impl ChatRuntime {
                 });
             }
             let mut emit = events;
-            // A queued message's turn starting after the previous result.
+            // A turn starting after the previous result: a queued message's,
+            // or one Claude started itself.
             let queued_turn;
             {
-                let mut inner = lock(&self.inner);
+                let mut guard = lock(&self.inner);
+                let inner = &mut *guard;
                 let Some(proc) = inner.proc.as_mut().filter(|p| p.generation == generation) else {
                     return;
                 };
                 if info.init {
+                    // A later turn with nothing of ours unanswered is one
+                    // Claude started itself (a background task finished:
+                    // `task_notification`, then `init`). It ends with a
+                    // `result` like any other, so it counts.
+                    if proc.init_seen && inner.unanswered == 0 {
+                        inner.unanswered = 1;
+                    }
                     proc.init_seen = true;
                     proc.pending.clear();
                 }
@@ -1356,6 +1366,64 @@ mod tests {
             ),
             "{page:?}"
         );
+        rt.stop().unwrap();
+    }
+
+    /// Waits up to 5 s for the runtime's status to become `want`.
+    fn wait_status(rt: &ChatRuntime, want: SessionStatus) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rt.status() != want {
+            assert!(Instant::now() < deadline, "status stayed {:?}", rt.status());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    const INIT: &str = r#"{"type":"system","subtype":"init","model":"m"}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false}"#;
+    const TASK_DONE: &str = r#"{"type":"system","subtype":"task_notification"}"#;
+
+    #[test]
+    fn a_turn_claude_starts_itself_is_working() {
+        // A background task finishing makes Claude start a turn with no
+        // message from us (Claude Code 2.1.280: `task_notification`, then
+        // `init`).
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let script = format!(
+            "read -r l\necho '{INIT}'\necho '{RESULT}'\nsleep 0.5\necho '{TASK_DONE}'\necho '{INIT}'\nwhile read -r l; do :; done"
+        );
+        rt.start(&fake(dir.path(), &script)).unwrap();
+        rt.send("hi").unwrap();
+        wait_status(&rt, SessionStatus::Working);
+        wait_status(&rt, SessionStatus::Idle);
+        wait_status(&rt, SessionStatus::Working);
+        assert!(rt.turn_active());
+        rt.stop().unwrap();
+    }
+
+    #[test]
+    fn a_message_sent_during_a_turn_claude_started_gets_its_own_turn() {
+        // The self-started turn's result must not use up the message's
+        // count: the message's own turn is Working too.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let script = format!(
+            "read -r l\necho '{INIT}'\necho '{RESULT}'\necho '{TASK_DONE}'\necho '{INIT}'\nread -r l\necho '{RESULT}'\necho '{INIT}'\nwhile read -r l; do :; done"
+        );
+        rt.start(&fake(dir.path(), &script)).unwrap();
+        rt.send("first").unwrap();
+        // Wait for the self-started turn (the fake blocks on its next line).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&rt.inner).last_result.is_none() {
+            assert!(Instant::now() < deadline, "no first result");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(200));
+        rt.send("second").unwrap();
+        // Let the self-started turn end and the message's turn begin.
+        thread::sleep(Duration::from_millis(500));
+        wait_status(&rt, SessionStatus::Working);
+        assert_eq!(lock(&rt.inner).unanswered, 1);
         rt.stop().unwrap();
     }
 
