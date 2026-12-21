@@ -15,6 +15,7 @@ pub mod font;
 pub mod geometry;
 pub mod glyphs;
 pub mod keys;
+pub mod palette;
 mod router;
 pub mod runs;
 pub mod settings;
