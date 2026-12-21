@@ -320,6 +320,10 @@ fn client_samples() -> Vec<ClientMsg> {
             build: 58,
             offset: 3 * 1024 * 1024,
         },
+        ClientMsg::GetUsageHistory {
+            from_hour: 499_000,
+            to_hour: 499_744,
+        },
     ]
 }
 
@@ -850,6 +854,44 @@ fn server_samples() -> Vec<ServerMsg> {
         bytes: vec![],
         total: 4,
     });
+    v.push(ServerMsg::UsageLimits(UsageLimits {
+        accounts: vec![AccountLimits {
+            agent: "claude".into(),
+            windows: vec![LimitWindow {
+                kind: "seven_day".into(),
+                used_bp: 1900,
+                resets_at: Some(1_798_203_600),
+                samples: vec![(1_798_000_000, 1800), (1_798_000_600, 1900)],
+            }],
+            status: "allowed".into(),
+            overage_status: Some("rejected".into()),
+            overage_disabled_reason: Some("out_of_credits".into()),
+            using_overage: false,
+            overage_since: None,
+            seen_at: 1_798_000_600,
+        }],
+    }));
+    v.push(ServerMsg::UsageHistory(Box::new(UsageHistory {
+        rows: vec![UsageRow {
+            hour: 1_798_000_000 / 3600,
+            agent: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            project: "vibe-ide".into(),
+            overage: false,
+            messages: 3,
+            tokens: TokenCounts {
+                input: 10,
+                output: 1725,
+                cache_read: 213_443,
+                cache_write_5m: 0,
+                cache_write_1h: 51_170,
+            },
+            cost_usd_micros: Some(486_589),
+        }],
+        skipped_lines: 2,
+        unpriced_models: vec!["mystery-1".into()],
+        scanned_at: 1_798_000_700,
+    })));
     v
 }
 
@@ -1269,7 +1311,7 @@ fn version_check() {
 
 #[test]
 fn protocol_version_is_13() {
-    assert_eq!(PROTOCOL_VERSION, 13);
+    assert_eq!(PROTOCOL_VERSION, 14);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
