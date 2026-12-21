@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +18,7 @@ use vibe_proto::{ChangedFile, SessionInfo, SessionStatus, ViewMode};
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
+use crate::fsutil::write_atomic;
 use crate::projects::ProjectManager;
 use crate::pty::{Runtime, SpawnSpec};
 use crate::ring::DEFAULT_RING_CAPACITY;
@@ -41,6 +41,11 @@ pub struct CreateOpts {
     pub agent: Option<String>,
     /// Appended to the agent's arguments (persisted, reused on restart).
     pub extra_args: Vec<String>,
+    /// Initial prompt, passed once as the last positional argument after a
+    /// `--` separator (so a prompt starting with `-` can't be parsed as an
+    /// agent flag). Not persisted: a restart resumes the conversation
+    /// instead of sending the prompt again.
+    pub prompt: Option<String>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -51,6 +56,7 @@ impl Default for CreateOpts {
             base: None,
             agent: None,
             extra_args: Vec::new(),
+            prompt: None,
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
         }
@@ -201,7 +207,11 @@ impl SessionManager {
             created_at: now(),
             title: None,
         };
-        let args = spec.render_args(&id, false, &record.extra_args);
+        let mut args = spec.render_args(&id, false, &record.extra_args);
+        if let Some(prompt) = opts.prompt {
+            args.push("--".to_string());
+            args.push(prompt);
+        }
         if let Err(e) = rt.spawn(SpawnSpec {
             command: &spec.command,
             args: &args,
@@ -396,16 +406,7 @@ impl SessionManager {
             .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         let json = serde_json::to_vec_pretty(&file)
             .map_err(|e| CoreError::SessionState(format!("serialize: {e}")))?;
-        let dir = &self.config.state_dir;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&json)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(dir.join(SESSIONS_FILE))
-            .map_err(|e| CoreError::Io(e.error))?;
-        // Make the rename itself durable (best effort).
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        write_atomic(&self.config.state_dir.join(SESSIONS_FILE), &json)?;
         Ok(())
     }
 }

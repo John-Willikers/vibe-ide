@@ -1012,3 +1012,30 @@ fn output_offset_is_the_ring_end() {
         CoreError::SessionNotFound(_)
     ));
 }
+
+/// The initial prompt follows a `--` separator (so a prompt like `--help`
+/// can't be read as an agent flag) and is not sent again on restart.
+#[test]
+fn prompt_follows_separator_and_is_not_resent_on_restart() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                extra_args: vec!["--settings".into(), "x.json".into()],
+                prompt: Some("--help me".into()),
+                ..opts("argv")
+            },
+        )
+        .unwrap()
+        .id;
+    wait_output(
+        &sm,
+        &sid,
+        &format!("ARGS:fresh {sid} --settings x.json -- --help me|"),
+    );
+    sm.stop(&sid).unwrap();
+    sm.restart(&sid).unwrap();
+    wait_output(&sm, &sid, &format!("ARGS:resume {sid} --settings x.json|"));
+}

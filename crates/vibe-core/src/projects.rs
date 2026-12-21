@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +20,7 @@ use vibe_proto::ProjectInfo;
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
+use crate::fsutil::write_atomic;
 
 const REGISTRY_FILE: &str = "projects.json";
 const EXTERNAL_PREFIX: &str = "ext-";
@@ -310,16 +310,11 @@ impl ProjectManager {
             .expect("unbounded suffix search")
     }
 
-    /// Atomically replace `projects.json`: temp file in the same dir + rename.
+    /// Atomically replace `projects.json` (see [`write_atomic`]).
     fn persist(&self, reg: &Registry) -> Result<()> {
-        let dir = &self.config.state_dir;
         let json = serde_json::to_vec_pretty(reg)
             .map_err(|e| CoreError::Registry(format!("serialize: {e}")))?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&json)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(dir.join(REGISTRY_FILE))
-            .map_err(|e| CoreError::Io(e.error))?;
+        write_atomic(&self.config.state_dir.join(REGISTRY_FILE), &json)?;
         Ok(())
     }
 }

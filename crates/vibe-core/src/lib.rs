@@ -6,6 +6,7 @@
 pub mod agents;
 pub mod config;
 pub mod error;
+pub mod fsutil;
 pub mod projects;
 pub mod pty;
 pub mod ring;
