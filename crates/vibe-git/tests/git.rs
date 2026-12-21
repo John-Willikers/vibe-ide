@@ -596,3 +596,64 @@ fn remove_worktree_merge_precheck_uses_branch_not_same_named_tag() {
     assert!(matches!(err, GitError::BranchNotMerged(_)), "{err:?}");
     assert!(wt.join("new.txt").exists());
 }
+
+/// Client-influenced revs/branches that look like options must never reach
+/// git's option parser.
+#[test]
+fn create_worktree_rejects_option_like_base_and_branch() {
+    let (tmp, repo) = new_repo();
+    for base in ["--detach", "-f"] {
+        let wt = tmp.path().join("wt-base");
+        let err = CliGit.create_worktree(&repo, &wt, "s1", base).unwrap_err();
+        assert!(
+            matches!(err, GitError::InvalidRef(ref r) if r == base),
+            "{err:?}"
+        );
+        assert!(!wt.exists());
+    }
+    let err = CliGit
+        .create_worktree(&repo, &tmp.path().join("wt-br"), "-f", "master")
+        .unwrap_err();
+    assert!(matches!(err, GitError::InvalidRef(_)), "{err:?}");
+    // Nothing was created behind our back.
+    assert_eq!(git(&repo, &["branch", "--list", "s1"]).trim(), "");
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn create_worktree_rejects_base_that_is_not_a_commit() {
+    let (tmp, repo) = new_repo();
+    let wt = tmp.path().join("wt");
+    let err = CliGit
+        .create_worktree(&repo, &wt, "s1", "no-such-rev")
+        .unwrap_err();
+    assert!(
+        matches!(err, GitError::InvalidRef(ref r) if r == "no-such-rev"),
+        "{err:?}"
+    );
+    assert!(!wt.exists());
+    assert_eq!(git(&repo, &["branch", "--list", "s1"]).trim(), "");
+}
+
+#[test]
+fn rev_arguments_starting_with_dash_are_rejected() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    let bad = |e: GitError| matches!(e, GitError::InvalidRef(_));
+    assert!(bad(CliGit.merge_base(&wt, "--all", "HEAD").unwrap_err()));
+    assert!(bad(CliGit.merge_base(&wt, "HEAD", "-f").unwrap_err()));
+    assert!(bad(CliGit
+        .changed_files(&wt, "--output=/tmp/x")
+        .unwrap_err()));
+    assert!(bad(CliGit.file_at(&wt, "-p", "keep.txt").unwrap_err()));
+    assert!(bad(CliGit.merge_check(&repo, "-x", "s1").unwrap_err()));
+    assert!(bad(CliGit
+        .merge_check(&repo, "master", "--stdin")
+        .unwrap_err()));
+    assert!(bad(CliGit
+        .merge_local(&repo, "--abort", "msg")
+        .unwrap_err()));
+    assert!(bad(CliGit
+        .remove_worktree(&repo, &wt, Some("-D"), false)
+        .unwrap_err()));
+    assert!(wt.exists(), "rejected remove must not touch the worktree");
+}

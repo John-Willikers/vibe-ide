@@ -58,6 +58,10 @@ pub enum GitError {
     BranchNotMerged(String),
     #[error("unexpected git output: {0}")]
     Parse(String),
+    /// A rev or branch argument that is empty, looks like a command-line
+    /// option, or (for worktree bases) does not name a commit.
+    #[error("invalid ref: {0:?}")]
+    InvalidRef(String),
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -189,6 +193,16 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
+}
+
+/// Reject a client-influenced rev/branch that git could parse as an option.
+/// Defence in depth: callers also put `--end-of-options` in front of revs
+/// where git supports it.
+fn check_ref(r: &str) -> Result<()> {
+    if r.is_empty() || r.starts_with('-') {
+        return Err(GitError::InvalidRef(r.to_string()));
+    }
+    Ok(())
 }
 
 fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
@@ -425,6 +439,25 @@ impl GitBackend for CliGit {
         if !worktree_path.is_absolute() {
             return Err(GitError::RelativePath(worktree_path.to_path_buf()));
         }
+        check_ref(branch)?;
+        check_ref(base)?;
+        // Resolve `base` to a commit up front so it can only ever be a
+        // revision, never an option or a pathspec.
+        let peeled = format!("{base}^{{commit}}");
+        let verify = run_raw(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &peeled,
+            ],
+        )?;
+        if !verify.status.success() {
+            return Err(GitError::InvalidRef(base.to_string()));
+        }
+        let base_oid = String::from_utf8_lossy(&verify.stdout).trim().to_string();
         if branch_exists(repo, branch)? {
             return Err(GitError::BranchExists(branch.to_string()));
         }
@@ -438,7 +471,7 @@ impl GitBackend for CliGit {
             "-b".as_ref(),
             branch.as_ref(),
             worktree_path.as_os_str(),
-            base.as_ref(),
+            base_oid.as_ref(),
         ];
         run(repo, &args)?;
         Ok(())
@@ -451,6 +484,9 @@ impl GitBackend for CliGit {
         delete_branch: Option<&str>,
         force: bool,
     ) -> Result<()> {
+        if let Some(branch) = delete_branch {
+            check_ref(branch)?;
+        }
         // Check `-d` would succeed before destroying anything, so a refused
         // safe delete leaves both the worktree and the branch intact.
         if let (Some(branch), false) = (delete_branch, force) {
@@ -483,6 +519,7 @@ impl GitBackend for CliGit {
     }
 
     fn changed_files(&self, worktree: &Path, base: &str) -> Result<Vec<ChangedFile>> {
+        check_ref(base)?;
         let mb = self.merge_base(worktree, base, "HEAD")?;
         // One invocation for statuses and counts so they describe the same
         // instant even while an agent is editing.
@@ -539,6 +576,7 @@ impl GitBackend for CliGit {
     }
 
     fn file_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        check_ref(rev)?;
         let object = format!("{rev}:{path}");
         let out = run_raw(dir, &["cat-file", "blob", &object])?;
         if out.status.success() {
@@ -546,9 +584,18 @@ impl GitBackend for CliGit {
         }
         // Distinguish "path not in rev" from "rev doesn't exist".
         let tree = format!("{rev}^{{tree}}");
-        let rev_ok = run_raw(dir, &["rev-parse", "--verify", "--quiet", &tree])?
-            .status
-            .success();
+        let rev_ok = run_raw(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &tree,
+            ],
+        )?
+        .status
+        .success();
         if rev_ok {
             Ok(None)
         } else {
@@ -557,7 +604,9 @@ impl GitBackend for CliGit {
     }
 
     fn merge_base(&self, dir: &Path, a: &str, b: &str) -> Result<String> {
-        let args = ["merge-base", a, b];
+        check_ref(a)?;
+        check_ref(b)?;
+        let args = ["merge-base", "--end-of-options", a, b];
         let out = run_raw(dir, &args)?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
@@ -573,12 +622,15 @@ impl GitBackend for CliGit {
     }
 
     fn merge_check(&self, repo: &Path, target: &str, branch: &str) -> Result<MergeCheck> {
+        check_ref(target)?;
+        check_ref(branch)?;
         let args = [
             "merge-tree",
             "--write-tree",
             "--name-only",
             "--no-messages",
             "-z",
+            "--end-of-options",
             target,
             branch,
         ];
@@ -602,6 +654,7 @@ impl GitBackend for CliGit {
     }
 
     fn merge_local(&self, repo: &Path, branch: &str, message: &str) -> Result<()> {
+        check_ref(branch)?;
         let target = self.default_branch(repo)?;
         let current = self.current_branch(repo)?;
         if current.as_deref() != Some(target.as_str()) {
@@ -620,7 +673,15 @@ impl GitBackend for CliGit {
             return Err(GitError::DirtyWorktree(repo.to_path_buf()));
         }
 
-        let args = ["merge", "--no-ff", "--no-edit", "-m", message, branch];
+        let args = [
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            message,
+            "--end-of-options",
+            branch,
+        ];
         let out = run_with_identity(repo, &args)?;
         if out.status.success() {
             return Ok(());
