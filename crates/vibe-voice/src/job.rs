@@ -31,7 +31,7 @@ use crate::capture::Recorder;
 use crate::config::VoiceConfig;
 use crate::error::{Result, VoiceError};
 use crate::recording::Recording;
-use crate::transcribe::Transcriber;
+use crate::transcribe::{Segment, Transcriber};
 
 /// A step of the pipeline, as shown to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -408,27 +408,51 @@ pub fn stop_mic(recorder: Recorder) -> Job<Recording> {
 /// loads it when it isn't in memory yet, then runs speech-to-text.
 /// [`VoiceError::ModelMissing`] means: offer the download.
 pub fn transcribe(cfg: VoiceConfig, audio: Arc<Recording>) -> Job<String> {
+    let (limits, loaded) = limits_for(&cfg, audio.duration());
+    transcribe_with(audio, limits, loaded, move |ctx| {
+        make_transcriber(&cfg, ctx)
+    })
+}
+
+/// Like [`transcribe`], but whisper's timed segments (live dictation's
+/// final pass, see [`crate::live`]).
+pub fn transcribe_segments(cfg: VoiceConfig, samples: Vec<f32>) -> Job<Vec<Segment>> {
+    let secs = samples.len() as f64 / f64::from(crate::SAMPLE_RATE);
+    let (limits, loaded) = limits_for(&cfg, Duration::from_secs_f64(secs));
+    run_stt(
+        "transcribe",
+        limits,
+        loaded,
+        move |ctx| make_transcriber(&cfg, ctx),
+        move |stt| stt.segments(&samples),
+    )
+}
+
+fn limits_for(cfg: &VoiceConfig, audio: Duration) -> (Limits, bool) {
     let model_bytes = match crate::config::local_model_file(&cfg.provider) {
         Some(Ok(p)) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
         _ => 0,
     };
-    let limits = Limits::for_transcription(audio.duration(), model_bytes);
-    let loaded = cfg.model_loaded();
-    transcribe_with(audio, limits, loaded, move |ctx| {
-        if let Some(found) = crate::config::local_model_file(&cfg.provider) {
-            match &found {
-                Ok(p) => log::info!(
-                    "voice: model {} ({}, {})",
-                    p.display(),
-                    if p.is_file() { "exists" } else { "missing" },
-                    crate::models::size_label(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                ),
-                Err(e) => log::warn!("voice: model check: {e}"),
-            }
-            found?;
+    (
+        Limits::for_transcription(audio, model_bytes),
+        cfg.model_loaded(),
+    )
+}
+
+fn make_transcriber(cfg: &VoiceConfig, ctx: &JobCtx) -> Result<Box<dyn Transcriber>> {
+    if let Some(found) = crate::config::local_model_file(&cfg.provider) {
+        match &found {
+            Ok(p) => log::info!(
+                "voice: model {} ({}, {})",
+                p.display(),
+                if p.is_file() { "exists" } else { "missing" },
+                crate::models::size_label(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            ),
+            Err(e) => log::warn!("voice: model check: {e}"),
         }
-        crate::config::transcriber_with_cancel(&cfg, ctx.cancel_flag())
-    })
+        found?;
+    }
+    crate::config::transcriber_with_cancel(cfg, ctx.cancel_flag())
 }
 
 /// [`transcribe`] with any transcriber: `make` builds it (loading a model
@@ -439,16 +463,7 @@ pub fn transcribe_with(
     loaded: bool,
     make: impl FnOnce(&JobCtx) -> Result<Box<dyn Transcriber>> + Send + 'static,
 ) -> Job<String> {
-    Job::spawn("transcribe", Step::CheckingModel, limits, move |ctx| {
-        if !loaded {
-            ctx.step(Step::LoadingModel);
-        }
-        let t = Instant::now();
-        let stt = make(ctx)?;
-        if !loaded {
-            log::info!("voice: model ready in {:.2?}", t.elapsed());
-        }
-        ctx.step(Step::Transcribing);
+    run_stt("transcribe", limits, loaded, make, move |stt| {
         let t = Instant::now();
         let text = stt.transcribe(&audio)?;
         log::info!(
@@ -458,6 +473,27 @@ pub fn transcribe_with(
             text.chars().count()
         );
         Ok(text)
+    })
+}
+
+fn run_stt<T: Send + 'static>(
+    name: &'static str,
+    limits: Limits,
+    loaded: bool,
+    make: impl FnOnce(&JobCtx) -> Result<Box<dyn Transcriber>> + Send + 'static,
+    run: impl FnOnce(&dyn Transcriber) -> Result<T> + Send + 'static,
+) -> Job<T> {
+    Job::spawn(name, Step::CheckingModel, limits, move |ctx| {
+        if !loaded {
+            ctx.step(Step::LoadingModel);
+        }
+        let t = Instant::now();
+        let stt = make(ctx)?;
+        if !loaded {
+            log::info!("voice: model ready in {:.2?}", t.elapsed());
+        }
+        ctx.step(Step::Transcribing);
+        run(stt.as_ref())
     })
 }
 

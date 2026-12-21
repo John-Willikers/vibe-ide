@@ -102,7 +102,7 @@ impl ModelKind {
             Self::Base => "Base (multilingual)",
             Self::SmallEn => "Small (English)",
             Self::Small => "Small (multilingual)",
-            Self::LargeV3TurboQ5 => "Large v3 Turbo, quantized (multilingual)",
+            Self::LargeV3TurboQ5 => "Large v3 Turbo q5 (multilingual)",
             Self::LargeV3Turbo => "Large v3 Turbo (multilingual)",
         }
     }

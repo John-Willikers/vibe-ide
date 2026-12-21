@@ -312,6 +312,7 @@ impl ChatView {
     }
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.flush_ghost_clear(window, cx);
         let input = self.ensure_input(window, cx);
         let weak = cx.entity().downgrade();
         let connected = self.backend.is_some();
@@ -326,6 +327,8 @@ impl ChatView {
         let textarea = Textarea::new(&input)
             .appearance(false)
             .disabled(!connected)
+            // Live dictation writes here meanwhile.
+            .readonly(self.voice.state.live_active())
             .on_paste(move |item, _, cx| {
                 weak.update(cx, |this, cx| this.on_paste(item, cx))
                     .unwrap_or(false)

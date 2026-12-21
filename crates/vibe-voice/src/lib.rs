@@ -23,6 +23,7 @@ mod cpal_source;
 pub mod dsp;
 mod error;
 pub mod job;
+pub mod live;
 pub mod models;
 mod recording;
 mod transcribe;

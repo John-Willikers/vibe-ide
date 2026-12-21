@@ -15,19 +15,26 @@
 //! keeps the recording meanwhile, and transcribes it once the model is
 //! ready.
 
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnimationExt as _, AnyElement, Context, SharedString, Task, Window, div};
+use gpui::{
+    AnimationExt as _, AnyElement, Context, FontStyle, HighlightStyle, SharedString, Task, Window,
+    div,
+};
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
+    input::TextDecoration,
 };
 use vibe_voice::job::{self, Job, Progress, Step};
+use vibe_voice::live::{LiveConfig, LiveDictation};
 use vibe_voice::models::ModelKind;
-use vibe_voice::{LevelMeter, Recorder, Recording, VoiceError};
+use vibe_voice::{LevelMeter, Recorder, Recording, Segment, Transcriber, VoiceError};
 
 use super::ChatView;
 use crate::model_downloads::{self, ModelStatus};
@@ -46,6 +53,8 @@ struct ActiveRecording(Option<gpui::WeakEntity<ChatView>>);
 
 impl gpui::Global for ActiveRecording {}
 
+// One per chat view, moved around by value: the size difference is fine.
+#[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 pub enum VoiceState {
     #[default]
@@ -57,10 +66,20 @@ pub enum VoiceState {
         meter: LevelMeter,
         started: Instant,
         /// Loading the local model meanwhile (it stays cached).
-        preload: Option<Job<()>>,
+        preload: Option<Job<Arc<dyn Transcriber>>>,
+        /// Live dictation, when on.
+        live: Option<LiveRun>,
     },
     /// Taking the audio from the device.
-    Stopping { job: Job<Recording> },
+    Stopping {
+        job: Job<Recording>,
+        live: Option<LiveFinal>,
+    },
+    /// Live dictation's final pass over the last window.
+    FinalPass {
+        job: Job<Vec<Segment>>,
+        live: LiveFinal,
+    },
     /// Loading the model and/or transcribing `audio`.
     Transcribing {
         job: Job<String>,
@@ -86,6 +105,7 @@ impl VoiceState {
             Self::Starting { .. } => "starting",
             Self::Recording { .. } => "recording",
             Self::Stopping { .. } => "stopping",
+            Self::FinalPass { .. } => "final-pass",
             Self::Transcribing { .. } => "transcribing",
             Self::NeedsModel { .. } => "needs-model",
             Self::Downloading { .. } => "downloading",
@@ -98,10 +118,69 @@ impl VoiceState {
             self,
             Self::Starting { .. }
                 | Self::Stopping { .. }
+                | Self::FinalPass { .. }
                 | Self::Transcribing { .. }
                 | Self::Downloading { .. }
         )
     }
+
+    /// Live dictation owns the composer's text (it is read-only).
+    pub fn live_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Recording { live: Some(_), .. }
+                | Self::Stopping { live: Some(_), .. }
+                | Self::FinalPass { .. }
+        )
+    }
+}
+
+/// Where the ghost text sits in the composer (bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GhostRegion {
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Live dictation while recording.
+pub struct LiveRun {
+    dict: LiveDictation,
+    /// The loaded model (from the preload).
+    stt: Option<Arc<dyn Transcriber>>,
+    /// Stops a running pass (set on stop).
+    cancel: Arc<AtomicBool>,
+    pass: Option<(Range<usize>, Job<Vec<Segment>>)>,
+    last_pass: Instant,
+    region: GhostRegion,
+    /// A pass failed: no more passes this recording (the final pass still
+    /// runs).
+    off: bool,
+}
+
+/// What the final pass needs from a live run.
+pub struct LiveFinal {
+    dict: LiveDictation,
+    region: GhostRegion,
+}
+
+/// The style of provisional (ghost) text.
+fn ghost_style(cx: &gpui::App) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(cx.theme().muted_foreground.opacity(0.9)),
+        font_style: Some(FontStyle::Italic),
+        ..Default::default()
+    }
+}
+
+/// The text replacing a ghost region (`before`/`after` are the composer
+/// text around it): `commit` as final text, then `ghost`, separated by
+/// spaces as needed. Returns (committed part, ghost part).
+pub fn ghost_edit(before: &str, after: &str, commit: &str, ghost: &str) -> (String, String) {
+    let ghost = ghost.trim();
+    let c = super::voice::insertion(before, if ghost.is_empty() { after } else { "" }, commit)
+        .unwrap_or_default();
+    let g = super::voice::insertion(&format!("{before}{c}"), after, ghost).unwrap_or_default();
+    (c, g)
 }
 
 /// What the running job reported at the last poll.
@@ -123,6 +202,9 @@ pub struct VoiceUi {
     pub error: Option<SharedString>,
     /// A neutral note ("no speech recognized", "model ready").
     pub notice: Option<SharedString>,
+    /// A ghost region to remove at the next render (a cancelled live
+    /// dictation; removing needs the window).
+    pub(super) clear_ghost: Option<GhostRegion>,
     /// While recording: the input is all zeros (OS privacy block, mute).
     pub silent_input: bool,
     /// The local model is in memory (no "Loading" while recording).
@@ -176,7 +258,9 @@ impl ChatView {
     pub(super) fn toggle_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match std::mem::take(&mut self.voice.state) {
             VoiceState::Idle => self.start_recording(window, cx),
-            VoiceState::Recording { recorder, .. } => self.stop_recording(recorder, window, cx),
+            VoiceState::Recording { recorder, live, .. } => {
+                self.stop_recording(recorder, live, window, cx)
+            }
             VoiceState::NeedsModel { kind, audio } => self.download_model(kind, audio, window, cx),
             // Busy: the status line has Cancel.
             other => self.voice.state = other,
@@ -232,13 +316,28 @@ impl ChatView {
         self.ensure_ticking(window, cx);
     }
 
-    fn stop_recording(&mut self, recorder: Recorder, window: &mut Window, cx: &mut Context<Self>) {
+    fn stop_recording(
+        &mut self,
+        recorder: Recorder,
+        live: Option<LiveRun>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         log::info!(
             "voice ui: stop pressed after {:.1?} of audio",
             recorder.recorded()
         );
+        let live = live.map(|l| {
+            // Abort a pass still running: the final pass replaces it.
+            l.cancel.store(true, Ordering::SeqCst);
+            LiveFinal {
+                dict: l.dict,
+                region: l.region,
+            }
+        });
         self.set_state(VoiceState::Stopping {
             job: job::stop_mic(recorder),
+            live,
         });
         self.ensure_ticking(window, cx);
     }
@@ -312,15 +411,39 @@ impl ChatView {
                 Progress::Done(Ok(recorder)) => {
                     let meter = recorder.meter();
                     let cfg = crate::app_settings::get(cx).voice.clone();
-                    // Load the local model while the user talks.
-                    let preload = (!self.voice.model_ready
-                        && vibe_voice::local_model_file(&cfg.provider).is_some())
-                    .then(|| preload_model(cfg));
+                    let local = vibe_voice::local_model_file(&cfg.provider).is_some();
+                    let live = (local && cfg.live_enabled()).then(|| LiveRun {
+                        dict: LiveDictation::new(LiveConfig::default()),
+                        stt: None,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        pass: None,
+                        last_pass: Instant::now(),
+                        region: GhostRegion {
+                            start: self.composer_cursor(window, cx),
+                            len: 0,
+                        },
+                        off: false,
+                    });
+                    log::info!(
+                        "voice ui: live dictation {}",
+                        if live.is_some() { "on" } else { "off" }
+                    );
+                    // Load the local model while the user talks (live
+                    // dictation needs the transcriber itself).
+                    let preload =
+                        (local && (live.is_some() || !self.voice.model_ready)).then(|| {
+                            let cancel = live.as_ref().map_or_else(
+                                || Arc::new(AtomicBool::new(false)),
+                                |l| l.cancel.clone(),
+                            );
+                            preload_model(cfg, cancel)
+                        });
                     self.set_state(VoiceState::Recording {
                         recorder,
                         meter,
                         started: Instant::now(),
                         preload,
+                        live,
                     });
                     true
                 }
@@ -334,11 +457,16 @@ impl ChatView {
                 meter,
                 started,
                 mut preload,
+                mut live,
             } => {
                 if self.drawn_at.elapsed() > HIDDEN_CANCEL {
                     // Not on screen any more.
                     log::info!("voice ui: chat hidden, recording dropped");
                     recorder.cancel();
+                    if let Some(l) = live {
+                        l.cancel.store(true, Ordering::SeqCst);
+                        self.voice.clear_ghost = Some(l.region);
+                    }
                     self.set_state(VoiceState::Idle);
                     return false;
                 }
@@ -347,14 +475,25 @@ impl ChatView {
                 {
                     preload = None;
                     match r {
-                        Ok(()) => self.voice.model_ready = true,
+                        Ok(stt) => {
+                            self.voice.model_ready = true;
+                            if let Some(l) = live.as_mut() {
+                                l.stt = Some(stt);
+                            }
+                        }
                         // Surfaces now, not after the user finished talking.
                         Err(e) => {
                             recorder.cancel();
+                            if let Some(l) = live {
+                                self.voice.clear_ghost = Some(l.region);
+                            }
                             self.fail("Voice", e, cx);
                             return false;
                         }
                     }
+                }
+                if let Some(l) = live.as_mut() {
+                    self.pump_live(l, &recorder, window, cx);
                 }
                 let silent = meter.only_zeros();
                 if silent != self.voice.silent_input {
@@ -365,7 +504,7 @@ impl ChatView {
                 }
                 if meter.limit_reached() {
                     // Keep what fits: transcribe it.
-                    self.stop_recording(recorder, window, cx);
+                    self.stop_recording(recorder, live, window, cx);
                     return true;
                 }
                 self.voice.state = VoiceState::Recording {
@@ -373,23 +512,78 @@ impl ChatView {
                     meter,
                     started,
                     preload,
+                    live,
                 };
                 true
             }
-            VoiceState::Stopping { mut job } => match job.poll() {
+            VoiceState::Stopping { mut job, live } => match job.poll() {
                 Progress::Running {
                     step, step_elapsed, ..
                 } => {
                     self.voice.busy = Some(BusyInfo { step, step_elapsed });
-                    self.voice.state = VoiceState::Stopping { job };
+                    self.voice.state = VoiceState::Stopping { job, live };
                     true
                 }
                 Progress::Done(Ok(audio)) => {
-                    self.transcribe(Arc::new(audio), window, cx);
+                    match live {
+                        Some(live) => {
+                            let range = live.dict.final_range(audio.samples().len());
+                            log::info!(
+                                "voice ui: final pass over {:.1} s (committed so far: {} chars)",
+                                range.len() as f32 / vibe_voice::SAMPLE_RATE as f32,
+                                live.dict.committed().len()
+                            );
+                            let cfg = crate::app_settings::get(cx).voice.clone();
+                            let samples = audio.samples()[range].to_vec();
+                            self.set_state(VoiceState::FinalPass {
+                                job: job::transcribe_segments(cfg, samples),
+                                live,
+                            });
+                        }
+                        None => self.transcribe(Arc::new(audio), window, cx),
+                    }
                     true
                 }
                 Progress::Done(Err(e)) => {
+                    if let Some(mut live) = live {
+                        // Keep what was heard as plain text.
+                        let ghost = live.dict.ghost().to_string();
+                        self.ghost_apply(&mut live.region, &ghost, "", window, cx);
+                    }
                     self.fail("Voice", e, cx);
+                    false
+                }
+            },
+            VoiceState::FinalPass { mut job, mut live } => match job.poll() {
+                Progress::Running {
+                    step, step_elapsed, ..
+                } => {
+                    self.voice.busy = Some(BusyInfo { step, step_elapsed });
+                    self.voice.state = VoiceState::FinalPass { job, live };
+                    true
+                }
+                Progress::Done(Ok(segments)) => {
+                    let text = live.dict.on_final(segments);
+                    self.ghost_apply(&mut live.region, &text, "", window, cx);
+                    self.set_state(VoiceState::Idle);
+                    let all = live.dict.committed();
+                    log::info!(
+                        "voice ui: live dictation done, {} chars",
+                        all.chars().count()
+                    );
+                    if all.trim().is_empty() {
+                        self.voice.notice = Some("Didn't catch that: no speech recognized.".into());
+                    }
+                    false
+                }
+                Progress::Done(Err(e)) => {
+                    let ghost = live.dict.ghost().to_string();
+                    self.ghost_apply(&mut live.region, &ghost, "", window, cx);
+                    if !matches!(e, VoiceError::Cancelled) {
+                        self.fail("Voice", e, cx);
+                    } else {
+                        self.set_state(VoiceState::Idle);
+                    }
                     false
                 }
             },
@@ -471,6 +665,115 @@ impl ChatView {
                     self.insert_text(&t, window, cx);
                 }
             }
+        }
+    }
+
+    /// Live dictation's share of a recording tick: collect a finished pass
+    /// (commit text, update the ghost), or start the next one (never two at
+    /// once; a tick is skipped while one runs).
+    fn pump_live(
+        &mut self,
+        l: &mut LiveRun,
+        recorder: &Recorder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((range, mut job)) = l.pass.take() {
+            match job.poll() {
+                Progress::Running { .. } => {
+                    l.pass = Some((range, job));
+                    return;
+                }
+                Progress::Done(Ok(segments)) => {
+                    let u = l.dict.on_partial(range, segments);
+                    if !u.commit.is_empty() {
+                        log::info!("voice ui: live commit {} chars", u.commit.chars().count());
+                    }
+                    self.ghost_apply(&mut l.region, &u.commit, &u.ghost, window, cx);
+                }
+                Progress::Done(Err(VoiceError::Cancelled)) => {}
+                Progress::Done(Err(e)) => {
+                    log::warn!("voice ui: live pass failed, live preview off: {e}");
+                    l.off = true;
+                    self.voice.notice = Some(format!("Live preview stopped: {e}").into());
+                }
+            }
+        }
+        let Some(stt) = l.stt.clone() else { return };
+        if l.off || l.last_pass.elapsed() < l.dict.config().interval {
+            return;
+        }
+        let Some(range) = l.dict.next_pass(recorder.meter().captured_samples(), false) else {
+            return;
+        };
+        l.dict.started(&range);
+        l.last_pass = Instant::now();
+        let mut samples = recorder.snapshot(range.start);
+        samples.truncate(range.len());
+        let limits = job::Limits {
+            transcribe: Duration::from_secs(30),
+            ..job::Limits::default()
+        };
+        let job = Job::spawn("live-pass", Step::Transcribing, limits, move |_| {
+            stt.segments(&samples)
+        });
+        l.pass = Some((range, job));
+    }
+
+    /// The composer's cursor (byte offset).
+    fn composer_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let input = self.ensure_input(window, cx);
+        let i = input.read(cx);
+        i.cursor().min(i.value().len())
+    }
+
+    /// Replace the ghost text in `region` with `commit` (final text) and a
+    /// new `ghost` (provisional, greyed), and move the region after it.
+    pub(super) fn ghost_apply(
+        &mut self,
+        region: &mut GhostRegion,
+        commit: &str,
+        ghost: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.ensure_input(window, cx);
+        let style = ghost_style(cx);
+        input.update(cx, |i, cx| {
+            let v = i.value().to_string();
+            let mut start = region.start.min(v.len());
+            while !v.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (start + region.len).min(v.len());
+            while !v.is_char_boundary(end) {
+                end += 1;
+            }
+            let (c, g) = ghost_edit(&v[..start], &v[end..], commit, ghost);
+            let new = format!("{c}{g}");
+            if start != end || !new.is_empty() {
+                i.set_selected_range(start..end, cx);
+                i.replace(new, window, cx);
+            }
+            region.start = start + c.len();
+            region.len = g.len();
+            let deco = if g.is_empty() {
+                Vec::new()
+            } else {
+                vec![TextDecoration::new(
+                    region.start..region.start + g.len(),
+                    style,
+                )]
+            };
+            i.set_decorations(deco, cx);
+        });
+        cx.notify();
+    }
+
+    /// Remove a cancelled dictation's ghost (from render: needs the window).
+    pub(super) fn flush_ghost_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut region) = self.voice.clear_ghost.take() {
+            self.ghost_apply(&mut region, "", "", window, cx);
         }
     }
 
@@ -577,11 +880,13 @@ impl ChatView {
             }
             VoiceState::Starting { .. }
             | VoiceState::Stopping { .. }
+            | VoiceState::FinalPass { .. }
             | VoiceState::Transcribing { .. } => {
                 let info = self.voice.busy.unwrap_or(BusyInfo {
                     step: match &self.voice.state {
                         VoiceState::Starting { job } => job.step(),
-                        VoiceState::Stopping { job } => job.step(),
+                        VoiceState::Stopping { job, .. } => job.step(),
+                        VoiceState::FinalPass { job, .. } => job.step(),
                         VoiceState::Transcribing { job, .. } => job.step(),
                         _ => Step::Transcribing,
                     },
@@ -603,13 +908,22 @@ impl ChatView {
                         .into_any_element(),
                 )
             }
-            VoiceState::Recording { preload, .. } => {
+            VoiceState::Recording { preload, live, .. } => {
                 let text: SharedString = if self.voice.silent_input {
                     format!(
                         "The microphone sends only silence: {}.",
                         vibe_voice::silent_input_hint()
                     )
                     .into()
+                } else if preload.is_some() && live.is_some() {
+                    format!(
+                        "Loading the {} model\u{2026} your words appear once it's ready",
+                        model.as_deref().unwrap_or("speech")
+                    )
+                    .into()
+                } else if live.is_some() {
+                    "Listening \u{b7} words appear as you speak \u{b7} click the mic to finish \u{b7} Esc discards"
+                        .into()
                 } else if preload.is_some() {
                     format!(
                         "Recording \u{b7} loading the {} model meanwhile (first use)\u{2026}",
@@ -716,10 +1030,26 @@ impl ChatView {
         self.voice.token += 1;
         self.voice._tick = None;
         match std::mem::take(&mut self.voice.state) {
-            VoiceState::Recording { recorder, .. } => recorder.cancel(),
+            VoiceState::Recording { recorder, live, .. } => {
+                recorder.cancel();
+                if let Some(l) = live {
+                    // Committed text stays; the provisional rest goes.
+                    l.cancel.store(true, Ordering::SeqCst);
+                    self.voice.clear_ghost = Some(l.region);
+                }
+            }
             // Dropping a job cancels it.
             VoiceState::Starting { job } => job.cancel(),
-            VoiceState::Stopping { job } => job.cancel(),
+            VoiceState::Stopping { job, live } => {
+                job.cancel();
+                if let Some(l) = live {
+                    self.voice.clear_ghost = Some(l.region);
+                }
+            }
+            VoiceState::FinalPass { job, live } => {
+                job.cancel();
+                self.voice.clear_ghost = Some(live.region);
+            }
             VoiceState::Transcribing { job, .. } => job.cancel(),
             _ => {}
         }
@@ -741,16 +1071,20 @@ fn spinner(cx: &Context<ChatView>) -> impl IntoElement {
 
 /// Loads the local model in the background (it stays cached), bounded
 /// like any other step.
-fn preload_model(cfg: vibe_voice::VoiceConfig) -> Job<()> {
+/// `cancel` stops the returned transcriber's runs (live passes).
+fn preload_model(
+    cfg: vibe_voice::VoiceConfig,
+    cancel: Arc<AtomicBool>,
+) -> Job<Arc<dyn Transcriber>> {
     Job::spawn(
         "preload",
         Step::LoadingModel,
         job::Limits::default(),
-        move |ctx| {
+        move |_| {
             let t = Instant::now();
-            vibe_voice::transcriber_with_cancel(&cfg, ctx.cancel_flag())?;
+            let stt = vibe_voice::transcriber_with_cancel(&cfg, cancel)?;
             log::info!("voice: model preloaded in {:.2?}", t.elapsed());
-            Ok(())
+            Ok(Arc::from(stt))
         },
     )
 }
@@ -825,6 +1159,26 @@ mod tests {
                 .unwrap()
                 .contains("try base.en")
         );
+    }
+
+    #[test]
+    fn ghost_edits_keep_spacing() {
+        // First ghost after "Next:".
+        assert_eq!(
+            ghost_edit("Next:", "", "", "Hello"),
+            ("".into(), " Hello".into())
+        );
+        // A commit plus the rest as ghost.
+        assert_eq!(
+            ghost_edit("Next:", "", "Fix it.", "Then"),
+            (" Fix it.".into(), " Then".into())
+        );
+        // The final text before more text: a space after it.
+        assert_eq!(
+            ghost_edit("", "world", "Hello", ""),
+            ("Hello ".into(), "".into())
+        );
+        assert_eq!(ghost_edit("a ", "", "", ""), ("".into(), "".into()));
     }
 
     #[test]
