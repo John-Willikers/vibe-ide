@@ -8,6 +8,9 @@
 //! Conventions follow xterm (legacy encoding, `CSI 1;<mods>X` modifier
 //! parameters, X10/SGR mouse) and the kitty keyboard protocol
 //! (`CSI <code>;<mods>u`) as implemented by alacritty.
+//!
+//! Only key presses are encoded: no key-release or repeat events are ever
+//! produced, even when the program requests kitty event types.
 
 use std::fmt::Write as _;
 
@@ -182,6 +185,9 @@ pub fn encode_key(key: Key, mods: Modifiers, mode: TermModeSnapshot) -> Option<V
                 let mut m = mods;
                 // Shift is only reported for keys where it changes a
                 // letter; for symbols the shifted char is the key code.
+                // Approximation: kitty wants the unshifted key (Shift+1 ->
+                // code '1'), but without the keyboard layout we cannot map
+                // '!' back to '1', so we send code '!' without Shift.
                 if !c.is_alphabetic() {
                     m.shift = false;
                 }
@@ -622,6 +628,12 @@ mod tests {
             kitty(Key::Char(' '), Modifiers::CTRL, DISAMBIG),
             b"\x1b[32;5u"
         );
+    }
+
+    #[test]
+    fn shift_tab_legacy_and_kitty() {
+        assert_eq!(key(Key::Tab, Modifiers::SHIFT), b"\x1b[Z");
+        assert_eq!(kitty(Key::Tab, Modifiers::SHIFT, DISAMBIG), b"\x1b[9;2u");
     }
 
     #[test]

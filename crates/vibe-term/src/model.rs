@@ -338,6 +338,10 @@ impl TermModel {
     /// Replace all state with a fresh terminal of the current size, then
     /// feed `snapshot` (ANSI bytes from the daemon that redraw the screen).
     /// The title is kept; scrollback and selection are lost.
+    ///
+    /// The daemon's snapshot also restores the kitty keyboard flags
+    /// (`CSI < 65535 u` then `CSI > flags u`), so key encoding stays in
+    /// kitty mode across reconnects.
     pub fn reset_with_snapshot(&mut self, snapshot: &[u8]) {
         let size = TermSize {
             cols: self.term.columns(),
@@ -375,6 +379,9 @@ impl TermModel {
     }
 
     /// Text the program asked to copy (OSC 52), since the last call.
+    ///
+    /// This is untrusted program output: the GUI must apply a policy (or ask
+    /// the user to confirm) before writing it to the system clipboard.
     pub fn take_clipboard_store(&mut self) -> Option<String> {
         self.listener.state().clipboard.take()
     }
@@ -489,6 +496,11 @@ impl TermModel {
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 let underline_color = c.underline_color().map_or(fg, |u| pal.resolve(u, colors));
+                let underline_color = if fl.contains(Flags::HIDDEN) {
+                    bg
+                } else {
+                    underline_color
+                };
                 if fl.contains(Flags::HIDDEN) {
                     fg = bg;
                 }

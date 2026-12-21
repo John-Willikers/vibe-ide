@@ -520,3 +520,13 @@ fn frame_selection_is_clipped_to_viewport() {
     );
     assert_eq!(m.selection_text().as_deref(), Some("ne 14\nline 15\nline"));
 }
+
+#[test]
+fn hidden_cells_hide_underline_too() {
+    // Colored underline (SGR 58) + underline + hidden.
+    let f = fed(10, 2, b"\x1b[4;58;2;255;0;0;8mH").render();
+    let h = f.cell(0, 0);
+    assert!(h.flags.hidden);
+    assert_eq!(h.fg, h.bg);
+    assert_eq!(h.underline_color, h.bg);
+}
