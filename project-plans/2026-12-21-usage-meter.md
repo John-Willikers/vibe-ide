@@ -54,15 +54,16 @@
 ## 🗂️ Tasks
 | # | Task | Status |
 |---|---|---|
-| M.1 | 🧩 `rate_limit_event` → `LineInfo.rate_limit` (vibe-agent) + tests | ⬜ |
-| M.2 | 🛰️ vibed limits store: per-account snapshot, watch channel, `limits.json`, overage ledger | ⬜ |
+| M.1 | 🧩 `rate_limit_event` → `LineInfo.rate_limit` (vibe-agent) + tests | ✅ |
+| M.2 | 🛰️ vibed limits store: per-account snapshot, watch channel, `limits.json`, overage ledger | ✅ |
 | M.3 | 📜 vibed usage scanner: Claude jsonl reader, dedup, offsets, hourly buckets, price table, config | ⬜ |
-| M.4 | 📡 Protocol 14: `UsageLimits`, `GetUsageHistory`/`UsageHistory`, transport + codec tests | 🟡 (types ✅; relay pending) |
+| M.4 | 📡 Protocol 14: `UsageLimits`, `GetUsageHistory`/`UsageHistory`, transport + codec tests | 🟡 (types + limits push ✅; history handler pending) |
 | M.5 | 🚦 GUI pill + drop-down (bars, resets, pace, overage, sessions working) + 90%/overage notifications | ⬜ |
 | M.6 | 📊 GUI Settings → Usage (range, tiles, chart, breakdowns, plan price) | ⬜ |
 | M.7 | ✅ Full test pass, clippy/fmt, screenshots, PR installer on the user's PC | ⬜ |
 
 ## 🔎 Progress checks
+- 2026-12-21 16:45 CST: 🛰️ Tasks 2–5 done and reviewed. Claude's rate-limit events are parsed (empty or junk events are ignored, readings capped), the chat runtime announces them, and vibed keeps a per-account limits store (`limits.json`, overage ledger, 3 h of samples that reset with the window) and pushes `UsageLimits` to every client on connect and on change. Now on Tasks 6+7 (price table + transcript scanner).
 - 2026-12-21 15:45 CST: 🧱 Task 1 (protocol 14 types) done, spec + quality reviewed; TokenCounts math made saturating. Now on Tasks 2+3 (parse `rate_limit_event`, chat notice).
 - 2026-12-21 15:20 CST: 🗺️ implementation plan written: [2026-12-21-usage-meter-implementation.md](2026-12-21-usage-meter-implementation.md) (13 TDD tasks). Changed one design detail: buckets are hourly UTC, and the GUI rolls them up into local days. Waiting on the user to pick how to execute.
 - 2026-12-21 14:52 CST: 📝 the design was agreed with the user in brainstorming (plan limits + overage in the quick view, history + API-equivalent cost in Settings, logs as the history source, passive limits only). Plan written. Next: M.1.
