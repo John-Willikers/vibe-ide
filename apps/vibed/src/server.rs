@@ -607,6 +607,7 @@ mod tests {
             deletions: 0,
             agents: vec![],
             uncertain: false,
+            stamp: 1,
         }
     }
 
@@ -650,5 +651,23 @@ mod tests {
         idle.status = SessionStatus::Idle;
         let sent = announce(&mut published, &cache, idle).expect("status change");
         assert_eq!(sent.files, vec![file("new.rs")]);
+    }
+
+    /// An edit that keeps the line counts (or any binary edit) only moves
+    /// the stamp: that alone must be announced.
+    #[test]
+    fn stamp_only_changes_are_announced() {
+        let mut cache = FilesCache::default();
+        let mut published = HashMap::new();
+        let seq = cache.begin();
+        cache.store("s", seq, vec![file("a.png")]);
+        assert!(announce(&mut published, &cache, info(vec![])).is_some());
+        assert_eq!(announce(&mut published, &cache, info(vec![])), None);
+        let mut edited = file("a.png");
+        edited.stamp = 2;
+        let seq = cache.begin();
+        cache.store("s", seq, vec![edited.clone()]);
+        let sent = announce(&mut published, &cache, info(vec![])).expect("stamp change");
+        assert_eq!(sent.files, vec![edited]);
     }
 }

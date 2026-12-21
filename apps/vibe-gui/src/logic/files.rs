@@ -140,6 +140,7 @@ mod tests {
             deletions: 0,
             agents: vec![],
             uncertain: false,
+            stamp: 0,
         }
     }
 

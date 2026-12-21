@@ -704,3 +704,44 @@ fn rev_arguments_starting_with_dash_are_rejected() {
         .unwrap_err()));
     assert!(wt.exists(), "rejected remove must not touch the worktree");
 }
+
+/// Re-editing a line (same +/- counts) or re-saving a binary moves the
+/// stamp; a deleted file's stamp is 0.
+#[test]
+fn changed_files_stamp_tracks_content_edits() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    write(&wt, "modify.txt", "1\nTWO\n3\n");
+    write(&wt, "img.bin", [0u8, 1, 2, 3]);
+    fs::remove_file(wt.join("delete.txt")).unwrap();
+    let g = CliGit;
+    let before = g.changed_files(&wt, "master").unwrap();
+    assert_eq!(find(&before, "delete.txt").stamp, 0);
+    assert_ne!(find(&before, "modify.txt").stamp, 0);
+
+    // Same counts (+1 -1), different content and size; an mtime in the
+    // future so coarse filesystem timestamps can't hide the edit.
+    write(&wt, "modify.txt", "1\ntwo!\n3\n");
+    write(&wt, "img.bin", [0u8, 9, 9, 9]);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    for f in ["modify.txt", "img.bin"] {
+        fs::File::options()
+            .write(true)
+            .open(wt.join(f))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    }
+    let after = g.changed_files(&wt, "master").unwrap();
+    for f in ["modify.txt", "img.bin"] {
+        let (a, b) = (find(&before, f), find(&after, f));
+        assert_eq!(
+            (a.additions, a.deletions),
+            (b.additions, b.deletions),
+            "{f}"
+        );
+        assert_ne!(a.stamp, b.stamp, "{f}");
+    }
+    // Nothing touched: stable.
+    let again = g.changed_files(&wt, "master").unwrap();
+    assert_eq!(after, again);
+}

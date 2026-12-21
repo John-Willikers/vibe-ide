@@ -60,6 +60,7 @@ fn session() -> SessionInfo {
                 deletions: 3,
                 agents: vec![agent("main"), agent("sub-1")],
                 uncertain: true,
+                stamp: 0x1234_5678_9abc_def0,
             },
             ChangedFile {
                 path: "b.txt".into(),
@@ -68,6 +69,7 @@ fn session() -> SessionInfo {
                 deletions: 0,
                 agents: vec![],
                 uncertain: false,
+                stamp: 0,
             },
         ],
         created_at: 1_766_300_123,
@@ -925,8 +927,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_3() {
-    assert_eq!(PROTOCOL_VERSION, 4);
+fn protocol_version_is_5() {
+    assert_eq!(PROTOCOL_VERSION, 5);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

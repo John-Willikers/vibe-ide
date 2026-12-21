@@ -310,6 +310,10 @@ pub struct ChangedFile {
     pub agents: Vec<AgentRef>,
     /// True when attribution is a guess.
     pub uncertain: bool,
+    /// Changes whenever the working-tree file does (a hash of its mtime
+    /// and size; 0 when it doesn't exist, e.g. deleted). Lets clients see
+    /// edits that keep the line counts (and binary files, always 0/0).
+    pub stamp: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

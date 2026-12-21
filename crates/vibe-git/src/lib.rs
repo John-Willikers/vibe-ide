@@ -316,7 +316,18 @@ fn untracked_line_count(path: &Path) -> u32 {
     u32::try_from(newlines + trailing).unwrap_or(u32::MAX)
 }
 
-fn changed(path: String, status: FileStatus, additions: u32, deletions: u32) -> ChangedFile {
+fn changed(
+    worktree: &Path,
+    path: String,
+    status: FileStatus,
+    additions: u32,
+    deletions: u32,
+) -> ChangedFile {
+    let stamp = if status == FileStatus::Deleted {
+        0
+    } else {
+        file_stamp(&worktree.join(&path))
+    };
     ChangedFile {
         path,
         status,
@@ -324,7 +335,31 @@ fn changed(path: String, status: FileStatus, additions: u32, deletions: u32) -> 
         deletions,
         agents: Vec::new(),
         uncertain: false,
+        stamp,
     }
+}
+
+/// [`ChangedFile::stamp`] of a working-tree file: FNV-1a of its mtime (ns)
+/// and size, never 0; 0 when it can't be stat'ed. Symlinks are not followed.
+pub fn file_stamp(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in mtime_ns
+        .to_le_bytes()
+        .into_iter()
+        .chain(meta.len().to_le_bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h.max(1)
 }
 
 /// True if the working-tree file at `path` hashes to blob `oid`.
@@ -602,11 +637,11 @@ impl GitBackend for CliGit {
                     additions = untracked_line_count(&worktree.join(&path));
                 }
             }
-            files.push(changed(path, status, additions, deletions));
+            files.push(changed(worktree, path, status, additions, deletions));
         }
         for path in untracked {
             let additions = untracked_line_count(&worktree.join(&path));
-            files.push(changed(path, FileStatus::Untracked, additions, 0));
+            files.push(changed(worktree, path, FileStatus::Untracked, additions, 0));
         }
 
         files.sort_by(|a, b| a.path.cmp(&b.path));
