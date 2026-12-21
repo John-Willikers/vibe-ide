@@ -933,7 +933,9 @@ pub enum RunPhase {
     Ready,
     /// Finished on its own with exit code 0.
     Succeeded,
-    Failed { code: Option<i32> },
+    Failed {
+        code: Option<i32>,
+    },
     /// Stopped by a user (or the session ended).
     Stopped,
 }
@@ -977,6 +979,8 @@ pub struct RunInfo {
     pub args: Vec<String>,
     /// Unix seconds.
     pub started_at: i64,
+    /// Why it failed when the log can't say (e.g. an artifact is missing).
+    pub note: Option<String>,
 }
 
 /// A setup terminal (see [`ClientMsg::RunSetupAction`]).

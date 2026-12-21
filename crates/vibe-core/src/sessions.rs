@@ -42,7 +42,7 @@ use crate::fsutil::write_atomic;
 use crate::projects::ProjectManager;
 use crate::pty::{Runtime, SpawnSpec};
 use crate::ring::DEFAULT_RING_CAPACITY;
-use crate::tools::{ToolTerminals, is_tool_id};
+use crate::tools::{RUN_PREFIX, ToolTerminals, is_run_id, is_tool_id};
 
 pub use crate::pty::{Attachment, BROADCAST_CAPACITY, Chunk};
 
@@ -368,6 +368,9 @@ pub struct SessionManager {
     /// Setup terminals; ids passing [`crate::tools::is_tool_id`] are
     /// routed there by `attach`, `write_input`, `resize`...
     tools: Arc<ToolTerminals>,
+    /// Run terminals (the Run button's logs), routed like `tools` for ids
+    /// passing [`crate::tools::is_run_id`].
+    runs: Arc<ToolTerminals>,
 }
 
 impl SessionManager {
@@ -414,6 +417,7 @@ impl SessionManager {
             acp_notices_rx: Mutex::new(Some(acp_notices_rx)),
             transcript_root: RwLock::new(None),
             tools: Arc::new(ToolTerminals::default()),
+            runs: Arc::new(ToolTerminals::with_prefix(RUN_PREFIX)),
         };
         if manager.lock().len() != total {
             manager.persist(&manager.lock())?;
@@ -745,27 +749,43 @@ impl SessionManager {
         &self.tools
     }
 
+    /// The daemon's run terminals.
+    pub fn runs(&self) -> &Arc<ToolTerminals> {
+        &self.runs
+    }
+
+    /// The setup or run terminals `id` belongs to, if it's one of theirs.
+    fn terminals_for(&self, id: &str) -> Option<&Arc<ToolTerminals>> {
+        if is_tool_id(id) {
+            Some(&self.tools)
+        } else if is_run_id(id) {
+            Some(&self.runs)
+        } else {
+            None
+        }
+    }
+
     /// Subscribe to a session's (or setup terminal's) output. See
     /// [`Attachment`].
     pub fn attach(&self, session_id: &str, since_offset: Option<u64>) -> Result<Attachment> {
-        if is_tool_id(session_id) {
-            return self.tools.attach(session_id, since_offset);
+        if let Some(t) = self.terminals_for(session_id) {
+            return t.attach(session_id, since_offset);
         }
         Ok(self.session(session_id)?.rt.attach(since_offset))
     }
 
     /// Bytes to the agent's PTY (keyboard input, pastes).
     pub fn write_input(&self, session_id: &str, bytes: &[u8]) -> Result<()> {
-        if is_tool_id(session_id) {
-            return self.tools.write_input(session_id, bytes);
+        if let Some(t) = self.terminals_for(session_id) {
+            return t.write_input(session_id, bytes);
         }
         self.session(session_id)?.rt.write_input(bytes)
     }
 
     /// Resize the PTY and the headless terminal.
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()> {
-        if is_tool_id(session_id) {
-            return self.tools.resize(session_id, cols, rows);
+        if let Some(t) = self.terminals_for(session_id) {
+            return t.resize(session_id, cols, rows);
         }
         self.session(session_id)?.rt.resize(cols, rows)
     }
@@ -773,16 +793,16 @@ impl SessionManager {
     /// Total bytes of output the session has produced so far (the ring's
     /// end offset). Cheap: one lock, no copying.
     pub fn output_offset(&self, session_id: &str) -> Result<u64> {
-        if is_tool_id(session_id) {
-            return self.tools.output_offset(session_id);
+        if let Some(t) = self.terminals_for(session_id) {
+            return t.output_offset(session_id);
         }
         Ok(self.session(session_id)?.rt.output_offset())
     }
 
     /// Current `(cols, rows)` of the session's terminal.
     pub fn term_size(&self, session_id: &str) -> Result<(u16, u16)> {
-        if is_tool_id(session_id) {
-            return self.tools.term_size(session_id);
+        if let Some(t) = self.terminals_for(session_id) {
+            return t.term_size(session_id);
         }
         Ok(self.session(session_id)?.rt.size())
     }
@@ -1736,6 +1756,7 @@ impl SessionManager {
     /// Also run on drop.
     pub fn shutdown(&self) {
         self.tools.shutdown(SHUTDOWN_GRACE);
+        self.runs.shutdown(SHUTDOWN_GRACE);
         let sessions: Vec<_> = self.lock().values().cloned().collect();
         for s in &sessions {
             s.rt.hangup();

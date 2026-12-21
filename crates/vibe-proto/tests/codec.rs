@@ -1086,6 +1086,7 @@ fn server_samples() -> Vec<ServerMsg> {
         }],
         args: vec!["--x".into()],
         started_at: 1_798_000_000,
+        note: Some("artifact missing".into()),
     };
     v.push(ServerMsg::RunUpdated(run.clone()));
     v.push(ServerMsg::Runs(vec![run]));

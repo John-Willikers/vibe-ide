@@ -1,0 +1,552 @@
+//! The Run button end to end, against a fake `docker` on the agent `PATH`
+//! (it runs the container's command right in the worktree), so these tests
+//! never need or touch a real Docker.
+#![cfg(unix)] // the daemon is unix-only
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use vibe_proto::{ClientMsg, ErrorCode, RunInfo, RunPhase, RunPlace, ServerMsg};
+use vibe_transport::{Client, ClientEvent, Events, TransportError};
+
+const T: Duration = Duration::from_secs(15);
+
+/// A fake `docker`: logs its argv; `run` cds to the `/work` mount and
+/// runs the trailing `sh -c CMD`; everything else succeeds quietly
+/// (`image inspect` fails, as for an uncached image).
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/docker.log"
+case "$1" in
+  run)
+    shift
+    work=""
+    while [ $# -gt 4 ]; do
+      case "$1" in
+        -v) case "$2" in *:/work) work="${2%:/work}" ;; esac; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    shift
+    cd "$work" && exec sh -c "$3"
+    ;;
+  image) exit 1 ;;
+  *) exit 0 ;;
+esac
+"#;
+
+struct Daemon {
+    tmp: TempDir,
+    sock: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Daemon {
+    async fn start() -> Self {
+        // SAFETY: set before the daemon (and any thread reading env) starts;
+        // every test sets the same values.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            std::env::set_var("VIBED_UPDATES", "off");
+        }
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let root = tmp.path().join("projects");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            state.join("config.toml"),
+            format!(
+                r#"projects_root = "{}"
+default_agent = "fake"
+trust_projects = false
+
+[agents.fake]
+command = "sh"
+args = ["-c", "exec cat"]
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        let docker = bin.join("docker");
+        std::fs::write(&docker, FAKE_DOCKER).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = OsString::from(&bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let server = vibed::Server::bind_with_agent_path(&state, move || Some(path))
+            .await
+            .unwrap();
+        let sock = server.socket_path().to_path_buf();
+        let (stop, rx) = oneshot::channel();
+        let join = tokio::spawn(server.run(async {
+            let _ = rx.await;
+        }));
+        Self {
+            tmp,
+            sock,
+            stop: Some(stop),
+            join: Some(join),
+        }
+    }
+
+    fn docker_log(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("bin/docker.log")).unwrap_or_default()
+    }
+
+    async fn client(&self) -> (Client, Events) {
+        let c = Client::connect_unix(&self.sock).await.unwrap();
+        let ev = c.events().unwrap();
+        c.handshake().await.unwrap();
+        (c, ev)
+    }
+
+    /// A project with one session; returns `(session id, worktree)`.
+    async fn session(&self, c: &Client) -> (String, PathBuf) {
+        c.request(ClientMsg::CreateProject { name: "p".into() })
+            .await
+            .unwrap();
+        match c
+            .request(ClientMsg::CreateSession {
+                project_id: "p".into(),
+                base: None,
+                agent: None,
+                prompt: None,
+            })
+            .await
+            .unwrap()
+        {
+            ServerMsg::SessionCreated(s) => (s.id, PathBuf::from(s.worktree_path)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(T, self.join.take().unwrap())
+            .await
+            .expect("daemon shut down in time")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn write_profile(worktree: &Path, text: &str) {
+    std::fs::create_dir_all(worktree.join(".vibe")).unwrap();
+    std::fs::write(worktree.join(".vibe/run.toml"), text).unwrap();
+}
+
+async fn start(c: &Client, sid: &str, target: &str) -> RunInfo {
+    match c
+        .request(ClientMsg::StartRun {
+            session_id: sid.into(),
+            target: target.into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::RunUpdated(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The next pushed `RunUpdated` for `run_id` matching `pred`.
+async fn wait_run(ev: &mut Events, run_id: &str, pred: impl Fn(&RunInfo) -> bool) -> RunInfo {
+    tokio::time::timeout(T, async {
+        loop {
+            match ev.recv().await {
+                Some(ClientEvent::Server(ServerMsg::RunUpdated(r)))
+                    if r.id == run_id && pred(&r) =>
+                {
+                    return r;
+                }
+                Some(ClientEvent::Disconnected) | None => panic!("disconnected"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("run update in time")
+}
+
+/// Attach to the run's log and read until it contains `needle`.
+async fn read_log_until(c: &Client, ev: &mut Events, run_id: &str, needle: &str) -> String {
+    let channel = match c
+        .request(ClientMsg::Attach {
+            session_id: run_id.into(),
+            since_offset: Some(0),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Attached { channel, .. } => channel,
+        other => panic!("{other:?}"),
+    };
+    let mut log = Vec::new();
+    tokio::time::timeout(T, async {
+        loop {
+            match ev.recv().await {
+                Some(ClientEvent::Pty {
+                    channel: ch, bytes, ..
+                }) if ch == channel => {
+                    log.extend_from_slice(&bytes);
+                    if String::from_utf8_lossy(&log).contains(needle) {
+                        return;
+                    }
+                }
+                Some(ClientEvent::Disconnected) | None => panic!("disconnected"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{needle:?} in the log; got {:?}",
+            String::from_utf8_lossy(&log)
+        )
+    });
+    String::from_utf8_lossy(&log).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_lists_targets_or_suggestions() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+
+    let ServerMsg::RunProfile(p) = c
+        .request(ClientMsg::GetRunProfile {
+            session_id: sid.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(p.detected && p.targets.is_empty() && p.error.is_none());
+    assert_eq!(p.disabled, None, "the fake docker is found");
+
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"web\"\nrun = \"true\"\nports = [{port = 3000}]\n\n\
+         [[target]]\nname = \"bad\"\nrun_on = \"client\"\nbuild = \"make\"\n",
+    );
+    let ServerMsg::RunProfile(p) = c
+        .request(ClientMsg::GetRunProfile {
+            session_id: sid.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!p.detected);
+    assert_eq!(p.targets.len(), 2);
+    assert_eq!(p.targets[0].run_on, RunPlace::Server);
+    assert_eq!(p.targets[0].error, None);
+    assert!(p.targets[1].error.as_deref().unwrap().contains("artifacts"));
+
+    write_profile(&wt, "[[target]]\nname = \"x\"\nbuidl = \"oops\"\n");
+    let ServerMsg::RunProfile(p) = c
+        .request(ClientMsg::GetRunProfile { session_id: sid })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(p.error.unwrap().contains("buidl"));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_run_streams_its_log_and_stops() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"web\"\nbuild = \"echo building-$((40+2))\"\n\
+         run = \"echo serving; sleep 30\"\nports = [{port = 3000, label = \"App\"}]\n",
+    );
+
+    let run = start(&c, &sid, "web").await;
+    assert!(run.id.starts_with("run-"));
+    assert_eq!(run.phase, RunPhase::Running);
+    assert_eq!(run.ports.len(), 1);
+    assert_eq!(run.ports[0].container, 3000);
+    assert!(run.ports[0].host > 0 && !run.ports[0].ready);
+
+    let log = read_log_until(&c, &mut ev, &run.id, "serving").await;
+    assert!(log.contains("building-42"), "{log}");
+    let docker = d.docker_log();
+    assert!(
+        docker.contains(&format!("-p 127.0.0.1:{}:3000", run.ports[0].host)),
+        "{docker}"
+    );
+    assert!(docker.contains("--label vibe.run.owner="), "{docker}");
+
+    let ServerMsg::RunUpdated(stopped) = c
+        .request(ClientMsg::StopRun {
+            session_id: sid.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(stopped.phase, RunPhase::Stopped);
+    assert!(
+        d.docker_log().contains("rm -f vibe-run-"),
+        "container removed"
+    );
+
+    let ServerMsg::Runs(all) = c.request(ClientMsg::ListRuns).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].phase, RunPhase::Stopped);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_build_reports_its_exit_code() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"t\"\nbuild = \"echo nope; exit 7\"\nrun = \"true\"\n",
+    );
+    let run = start(&c, &sid, "t").await;
+    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(done.phase, RunPhase::Failed { code: Some(7) });
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_run_ships_its_artifacts() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"app\"\nrun_on = \"client\"\n\
+         build = \"mkdir -p dist && printf 'MZ-fake-exe' > dist/app.exe && head -c 3000000 /dev/zero > dist/data.bin\"\n\
+         artifacts = [\"dist/app.exe\", \"dist/data.bin\"]\nargs = [\"--hello\"]\n",
+    );
+    let run = start(&c, &sid, "app").await;
+    assert_eq!(run.run_on, RunPlace::Client);
+    let ready = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(ready.phase, RunPhase::Ready, "{ready:?}");
+    assert_eq!(ready.args, vec!["--hello"]);
+    assert_eq!(ready.artifacts.len(), 2);
+    assert_eq!(ready.artifacts[0].name, "app.exe");
+    assert_eq!(ready.artifacts[0].size, 11);
+    assert_eq!(ready.artifacts[1].size, 3_000_000);
+
+    // The second artifact spans several chunks.
+    let mut got = Vec::new();
+    loop {
+        let ServerMsg::ArtifactChunk {
+            bytes,
+            total,
+            offset,
+            ..
+        } = c
+            .request(ClientMsg::DownloadArtifact {
+                run_id: run.id.clone(),
+                index: 1,
+                offset: got.len() as u64,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(offset, got.len() as u64);
+        got.extend_from_slice(&bytes);
+        if got.len() as u64 == total {
+            break;
+        }
+    }
+    let sha: String = Sha256::digest(&got)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(sha, ready.artifacts[1].sha256);
+
+    // A rebuild in the worktree doesn't change what's served.
+    std::fs::write(wt.join("dist/app.exe"), "changed").unwrap();
+    let ServerMsg::ArtifactChunk { bytes, .. } = c
+        .request(ClientMsg::DownloadArtifact {
+            run_id: run.id.clone(),
+            index: 0,
+            offset: 0,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(bytes, b"MZ-fake-exe");
+
+    let e = c
+        .request(ClientMsg::DownloadArtifact {
+            run_id: run.id.clone(),
+            index: 9,
+            offset: 0,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            TransportError::Server {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_artifact_fails_with_a_note() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"app\"\nrun_on = \"client\"\nbuild = \"true\"\nartifacts = [\"dist/nope.exe\"]\n",
+    );
+    let run = start(&c, &sid, "app").await;
+    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(done.phase, RunPhase::Failed { code: None });
+    assert!(done.note.unwrap().contains("dist/nope.exe"));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_session_removes_its_run() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(&wt, "[[target]]\nname = \"t\"\nrun = \"sleep 30\"\n");
+    start(&c, &sid, "t").await;
+    c.request(ClientMsg::EndSession {
+        session_id: sid,
+        cleanup: true,
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Runs(all) = c.request(ClientMsg::ListRuns).await.unwrap() else {
+        panic!()
+    };
+    assert!(all.is_empty());
+    assert!(d.docker_log().contains("network rm vibe-run-"));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_targets_and_sessions_are_errors() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (sid, _wt) = d.session(&c).await;
+    let e = c
+        .request(ClientMsg::StartRun {
+            session_id: sid.clone(),
+            target: "nope".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            TransportError::Server {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    let e = c
+        .request(ClientMsg::StopRun { session_id: sid })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            TransportError::Server {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(d.docker_log().is_empty(), "never touched docker");
+    d.shutdown().await;
+}
+
+/// Against the real Docker (`cargo test -p vibed --test runs -- --ignored`):
+/// a busybox web server comes up, its port is marked ready and answers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and pulls busybox"]
+async fn real_docker_serves_a_port() {
+    let d = Daemon::start().await;
+    // Drop the fake: use the real docker from PATH.
+    std::fs::remove_file(d.tmp.path().join("bin/docker")).unwrap();
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"web\"\nimage = \"busybox\"\n\
+         build = \"mkdir -p site && echo hello-from-run > site/index.html\"\n\
+         run = \"httpd -f -p 8080 -h /work/site\"\nports = [{port = 8080}]\n",
+    );
+    let run = start(&c, &sid, "web").await;
+    let up = tokio::time::timeout(
+        Duration::from_secs(120),
+        wait_run(&mut ev, &run.id, |r| {
+            r.ports[0].ready || r.phase != RunPhase::Running
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(up.ports[0].ready, "{up:?}");
+    let body = std::process::Command::new("curl")
+        .args(["-s", &format!("http://127.0.0.1:{}/", up.ports[0].host)])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body.stdout).trim(),
+        "hello-from-run"
+    );
+    // Files written in the worktree belong to the user, not root.
+    let meta = std::fs::metadata(wt.join("site/index.html")).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&meta), unsafe {
+        libc::getuid()
+    });
+    c.request(ClientMsg::StopRun { session_id: sid })
+        .await
+        .unwrap();
+    d.shutdown().await;
+    let left = std::process::Command::new("docker")
+        .args(["ps", "-aq", "--filter", "name=vibe-run-"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&left.stdout).trim().is_empty(),
+        "containers removed"
+    );
+}

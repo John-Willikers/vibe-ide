@@ -8048,6 +8048,7 @@ dependencies = [
  "vibe-git",
  "vibe-hook",
  "vibe-proto",
+ "vibe-run",
  "vibe-transport",
  "vibe-watch",
 ]

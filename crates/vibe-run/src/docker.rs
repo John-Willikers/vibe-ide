@@ -224,7 +224,7 @@ mod tests {
             "{run}"
         );
         assert!(
-            run.contains("-p 127.0.0.1:41000:3000 node:22 sh -c 'set -e\nexec npm start'"),
+            run.contains("-p 127.0.0.1:41000:3000 node:22 sh -c 'set -e\nnpm start'"),
             "{run}"
         );
         assert!(run.contains("--label vibe.run.owner=own1"), "{run}");
@@ -273,7 +273,7 @@ mod tests {
         assert!(
             s.contains(
                 r#"sh -c 'set -e
-exec echo '\''$HOME'\''; true'"#
+echo '\''$HOME'\''; true'"#
             ),
             "{s}"
         );

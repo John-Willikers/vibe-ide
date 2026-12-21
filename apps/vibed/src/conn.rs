@@ -52,7 +52,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::codec::{FramedRead, FramedWrite};
-use vibe_core::tools::is_tool_id;
+use vibe_core::tools::{is_run_id, is_tool_id};
 use vibe_core::{Attachment, CoreError, CreateOpts};
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
@@ -547,6 +547,11 @@ impl Conn {
                         )
                     });
                 }
+                if is_run_id(&sid) {
+                    return st.sessions.runs().get(&sid).map(|_| ()).ok_or_else(|| {
+                        Fail::new(ErrorCode::NotFound, format!("run {sid} not found"))
+                    });
+                }
                 Ok(st.sessions.get(&sid).map(|_| ())?)
             })
             .await?;
@@ -705,6 +710,8 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         } => {
             // Never pull the worktree out from under a running merge.
             let _merging = state.merging.session(&session_id)?;
+            // Its container has the worktree mounted.
+            state.runs.end_session(&session_id);
             let (_, notes) = sessions.end_with_notes(&session_id, cleanup)?;
             if notes.is_empty() {
                 ServerMsg::Ok
@@ -947,6 +954,52 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             files::delete_path(&root, &path)?;
             ServerMsg::Ok
         }
+        ClientMsg::GetRunProfile { session_id } => {
+            let info = sessions.get(&session_id)?;
+            ServerMsg::RunProfile(Box::new(
+                state
+                    .runs
+                    .profile(&session_id, std::path::Path::new(&info.worktree_path)),
+            ))
+        }
+        ClientMsg::StartRun { session_id, target } => {
+            let info = sessions.get(&session_id)?;
+            ServerMsg::RunUpdated(
+                state
+                    .runs
+                    .start(
+                        &session_id,
+                        &info.project_id,
+                        std::path::Path::new(&info.worktree_path),
+                        &target,
+                    )
+                    .map_err(|(code, m)| Fail::new(code, m))?,
+            )
+        }
+        ClientMsg::StopRun { session_id } => ServerMsg::RunUpdated(
+            state
+                .runs
+                .stop(&session_id)
+                .map_err(|(code, m)| Fail::new(code, m))?,
+        ),
+        ClientMsg::ListRuns => ServerMsg::Runs(state.runs.list()),
+        ClientMsg::DownloadArtifact {
+            run_id,
+            index,
+            offset,
+        } => {
+            let (bytes, total) = state
+                .runs
+                .chunk(&run_id, index, offset)
+                .map_err(|(code, m)| Fail::new(code, m))?;
+            ServerMsg::ArtifactChunk {
+                run_id,
+                index,
+                offset,
+                bytes,
+                total,
+            }
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -1071,6 +1124,24 @@ async fn pump(state: Arc<State>, out: Out, session_id: String, channel: u32, mut
 async fn pump_ended(state: &Arc<State>, out: &Out, session_id: &str, channel: u32) {
     let st = Arc::clone(state);
     let sid = session_id.to_string();
+    if is_run_id(session_id) {
+        // The run's phase settles (and is pushed) when its terminal's exit
+        // is seen; here, just say where it is now.
+        let msg = match st.runs.list().into_iter().find(|r| r.id == sid) {
+            Some(info) => ServerMsg::RunUpdated(info),
+            None => ServerMsg::Error {
+                code: ErrorCode::NotFound,
+                message: format!("stream for {session_id} ended: the run is gone"),
+            },
+        };
+        out.send(Frame::Control(Envelope {
+            channel,
+            req_id: None,
+            msg: Message::Server(msg),
+        }))
+        .await;
+        return;
+    }
     if is_tool_id(session_id) {
         let msg = match blocking(move || {
             let deadline = std::time::Instant::now() + EXIT_STATUS_GRACE;
@@ -1235,6 +1306,7 @@ where
             Ok(Push::Readiness(r)) => ServerMsg::Readiness(r),
             Ok(Push::Connectors(list)) => ServerMsg::Connectors(list),
             Ok(Push::Tool(info)) => ServerMsg::ToolUpdated(info),
+            Ok(Push::Run(info)) => ServerMsg::RunUpdated(info),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

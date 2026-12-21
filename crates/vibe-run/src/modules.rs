@@ -38,7 +38,9 @@ pub struct RunPlan {
 
 impl RunPlan {
     /// The container's shell command: the build, then (server targets)
-    /// `exec` the program. `None` when there is nothing to do.
+    /// the program. Not `exec`ed: `run` may be a compound command
+    /// (`a && b`); the container's `--init` forwards signals either way.
+    /// `None` when there is nothing to do.
     pub fn command(&self) -> Option<String> {
         let mut parts = vec!["set -e".to_string()];
         if let Some(b) = &self.build {
@@ -47,7 +49,7 @@ impl RunPlan {
         if self.run_on == RunOn::Server
             && let Some(r) = &self.run
         {
-            parts.push(format!("exec {r}"));
+            parts.push(r.clone());
         }
         (parts.len() > 1).then(|| parts.join("\n"))
     }
@@ -290,7 +292,7 @@ mod tests {
     fn command_runs_build_then_execs_run() {
         let p = one("[[target]]\nname = \"w\"\nbuild = \"npm ci\"\nrun = \"npm start\"\n").unwrap();
         assert_eq!(p.image, DEFAULT_IMAGE);
-        assert_eq!(p.command().unwrap(), "set -e\nnpm ci\nexec npm start");
+        assert_eq!(p.command().unwrap(), "set -e\nnpm ci\nnpm start");
     }
 
     #[test]

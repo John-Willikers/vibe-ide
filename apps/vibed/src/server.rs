@@ -91,6 +91,8 @@ pub(crate) struct State {
     pub setup: Arc<crate::setup::Setup>,
     /// Plan limits agents reported (see `crate::limits`).
     pub limits: Arc<crate::limits::Limits>,
+    /// Sessions' runs (the Run button; see `crate::runs`).
+    pub runs: Arc<crate::runs::Runs>,
 }
 
 /// Something every client should hear about.
@@ -113,6 +115,8 @@ pub(crate) enum Push {
     Connectors(Vec<vibe_proto::ConnectorStatus>),
     /// `ServerMsg::ToolUpdated`.
     Tool(vibe_proto::ToolTerminal),
+    /// `ServerMsg::RunUpdated`.
+    Run(vibe_proto::RunInfo),
 }
 
 impl State {
@@ -378,6 +382,12 @@ impl Server {
             updates.clone(),
         );
         let limits = Arc::new(crate::limits::Limits::open(&config.state_dir));
+        let runs = crate::runs::Runs::new(
+            crate::runs::RunOptions::from_config(&config.run, &config.state_dir),
+            sessions.agent_path().map(|p| p.to_os_string()),
+            Arc::clone(sessions.runs()),
+            updates.clone(),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -397,6 +407,7 @@ impl Server {
             updater,
             setup,
             limits,
+            runs,
         });
         Ok(Self {
             state,
@@ -545,6 +556,7 @@ impl Server {
         ));
         let syncer = tokio::spawn(sync_watches(Arc::clone(&state), poll_interval));
         let update_task = state.updater.spawn_loop();
+        let probe_task = tokio::spawn(probe_runs(Arc::clone(&state)));
         let watch_task = watch_events.map(|rx| {
             // Bridge the watcher's std channel into tokio. The thread ends
             // when the watcher (owned by `state`) is dropped.
@@ -587,6 +599,7 @@ impl Server {
         }
         poller.abort();
         syncer.abort();
+        probe_task.abort();
         if let Some(t) = update_task {
             t.abort();
         }
@@ -594,6 +607,8 @@ impl Server {
             t.abort();
         }
         conns.shutdown().await;
+        let runs = Arc::clone(&state.runs);
+        let _ = tokio::task::spawn_blocking(move || runs.shutdown()).await;
         let sessions = Arc::clone(&state.sessions);
         let _ = tokio::task::spawn_blocking(move || sessions.shutdown()).await;
         let _ = fs::remove_file(&socket_path);
@@ -727,6 +742,18 @@ async fn forward_acp(state: Arc<State>, mut rx: mpsc::UnboundedReceiver<AcpNotic
 /// (changes the watcher can't see, e.g. past its watch budget, or with the
 /// watcher off). Sessions that aren't running keep their last view unless
 /// the watcher reports a change.
+/// Probe live runs' ports every second until each accepts connections
+/// (see `crate::runs::Runs::probe`).
+async fn probe_runs(state: Arc<State>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let runs = Arc::clone(&state.runs);
+        let _ = tokio::task::spawn_blocking(move || runs.probe()).await;
+    }
+}
+
 async fn poll_sessions(state: Arc<State>, interval: Duration, files_refresh: Duration) {
     // Session id -> (output offset, when) at its last `changed_files`.
     let mut read_at: HashMap<String, (u64, Instant)> = HashMap::new();
