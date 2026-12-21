@@ -19,6 +19,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Stamps the commit into the binaries (build-support/stamp.rs). No
+  # VIBE_BUILD: run numbers count per workflow, and only ci.yml's (the
+  # master builds the in-app updater offers) are build numbers.
+  VIBE_COMMIT: ${{ github.sha }}
 
 permissions:
   contents: write

@@ -41,3 +41,9 @@ pub mod settings;
 pub mod settings_view;
 pub mod terminal;
 pub mod workspace;
+
+/// This GUI's build: version, CI build number, commit (see
+/// `build-support/stamp.rs`).
+pub fn vibe_build_info() -> vibe_proto::BuildInfo {
+    vibe_proto::build_info!()
+}

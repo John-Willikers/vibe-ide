@@ -7966,6 +7966,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -8012,6 +8013,7 @@ dependencies = [
  "libc",
  "postcard",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
