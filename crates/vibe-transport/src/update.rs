@@ -43,7 +43,88 @@ pub async fn download_update(
     build: u64,
     sha256: &str,
     dest: &Path,
+    progress: impl FnMut(u64, u64),
+) -> Result<u64, DownloadError> {
+    download_chunks(
+        client,
+        sha256,
+        dest,
+        progress,
+        |offset| ClientMsg::DownloadUpdate { build, offset },
+        |reply, offset| {
+            let ServerMsg::UpdateChunk {
+                build: b,
+                offset: o,
+                bytes,
+                total,
+            } = reply
+            else {
+                return Err(DownloadError::Protocol(format!("{reply:?}")));
+            };
+            if b != build || o != offset {
+                return Err(DownloadError::Protocol(format!(
+                    "chunk of build {b} at {o}, asked for build {build} at {offset}"
+                )));
+            }
+            Ok((bytes, total))
+        },
+    )
+    .await
+}
+
+/// Download artifact `index` of run `run_id` (a client run's file, see
+/// [`vibe_proto::RunInfo::artifacts`]) to `dest` like [`download_update`]:
+/// resumable, checked against `sha256`.
+pub async fn download_artifact(
+    client: &Client,
+    run_id: &str,
+    index: u32,
+    sha256: &str,
+    dest: &Path,
+    progress: impl FnMut(u64, u64),
+) -> Result<u64, DownloadError> {
+    download_chunks(
+        client,
+        sha256,
+        dest,
+        progress,
+        |offset| ClientMsg::DownloadArtifact {
+            run_id: run_id.to_string(),
+            index,
+            offset,
+        },
+        |reply, offset| {
+            let ServerMsg::ArtifactChunk {
+                run_id: r,
+                index: i,
+                offset: o,
+                bytes,
+                total,
+            } = reply
+            else {
+                return Err(DownloadError::Protocol(format!("{reply:?}")));
+            };
+            if r != run_id || i != index || o != offset {
+                return Err(DownloadError::Protocol(format!(
+                    "chunk of {r}#{i} at {o}, asked for {run_id}#{index} at {offset}"
+                )));
+            }
+            Ok((bytes, total))
+        },
+    )
+    .await
+}
+
+/// The resumable, checked chunk loop behind both downloads: `request`
+/// asks for the chunk at an offset, `unpack` checks the reply and returns
+/// `(bytes, total)`.
+async fn download_chunks(
+    client: &Client,
+    sha256: &str,
+    dest: &Path,
     mut progress: impl FnMut(u64, u64),
+    request: impl Fn(u64) -> ClientMsg,
+    unpack: impl Fn(ServerMsg, u64) -> Result<(Vec<u8>, u64), DownloadError>,
 ) -> Result<u64, DownloadError> {
     let part = partial_path(dest);
     let mut file = tokio::fs::OpenOptions::new()
@@ -54,10 +135,7 @@ pub async fn download_update(
     let mut offset = file.metadata().await?.len();
     let mut restarted = false;
     let total = loop {
-        let reply = match client
-            .request(ClientMsg::DownloadUpdate { build, offset })
-            .await
-        {
+        let reply = match client.request(request(offset)).await {
             // The partial file is longer than the installer (a leftover
             // of something else): start over, once.
             Err(e) if e.code() == Some(ErrorCode::InvalidRequest) && offset > 0 && !restarted => {
@@ -68,20 +146,7 @@ pub async fn download_update(
             }
             r => r?,
         };
-        let ServerMsg::UpdateChunk {
-            build: b,
-            offset: o,
-            bytes,
-            total,
-        } = reply
-        else {
-            return Err(DownloadError::Protocol(format!("{reply:?}")));
-        };
-        if b != build || o != offset {
-            return Err(DownloadError::Protocol(format!(
-                "chunk of build {b} at {o}, asked for build {build} at {offset}"
-            )));
-        }
+        let (bytes, total) = unpack(reply, offset)?;
         if offset > total {
             // A leftover from some other file: start over.
             file.set_len(0).await?;

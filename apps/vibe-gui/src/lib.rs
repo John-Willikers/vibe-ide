@@ -38,6 +38,7 @@ pub mod modal;
 pub mod model_downloads;
 pub mod palette;
 pub mod project_list;
+pub mod run_view;
 pub mod session_view;
 pub mod settings;
 pub mod settings_view;

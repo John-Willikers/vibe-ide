@@ -318,6 +318,15 @@ impl Workspace {
                         v.update(cx, |v, cx| v.on_chat_event(*seq, event.clone(), cx));
                     }
                 }
+                ServerMsg::RunUpdated(run) => {
+                    if let Some(v) = self.session_views.get(&run.session_id) {
+                        let run = run.clone();
+                        v.update(cx, |v, cx| {
+                            v.run_view().update(cx, |r, cx| r.on_run(run, cx))
+                        });
+                        cx.notify();
+                    }
+                }
                 _ => {}
             }
         }
@@ -615,11 +624,55 @@ impl Workspace {
         if !matches!(self.center, Center::Session) {
             self.center = Center::Session;
         }
-        v.update(cx, |v, cx| match to {
-            Some(to) => v.request_view(to, cx),
-            None => v.toggle_view(cx),
+        v.update(cx, |v, cx| {
+            // Leaving the Run view: back to the agent as it was.
+            if v.run_shown() {
+                v.set_run_shown(false, cx);
+                if to.is_none_or(|to| to == v.view_switch().shown()) {
+                    return;
+                }
+            }
+            match to {
+                Some(to) => v.request_view(to, cx),
+                None => v.toggle_view(cx),
+            }
         });
         cx.notify();
+    }
+
+    /// Show or hide the selected session's Run view (the header's Run
+    /// button, the palette). `start`: also run its target.
+    pub(super) fn toggle_run_view(&mut self, start: bool, cx: &mut Context<Self>) {
+        let Some(v) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.session_views.get(id))
+            .cloned()
+        else {
+            return;
+        };
+        self.center = Center::Session;
+        v.update(cx, |v, cx| {
+            if start {
+                v.set_run_shown(true, cx);
+                v.run_view().update(cx, |r, cx| r.start(cx));
+            } else {
+                let shown = v.run_shown();
+                v.set_run_shown(!shown, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Stop the selected session's run.
+    pub(super) fn stop_selected_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.session_views.get(id))
+        {
+            v.update(cx, |v, cx| v.run_view().update(cx, |r, cx| r.stop(cx)));
+        }
     }
 
     /// Show an error toast. Works from any context (deferred to the window).

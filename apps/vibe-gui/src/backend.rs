@@ -84,6 +84,8 @@ pub struct Backend {
     rt: Handle,
     client: Client,
     welcome: Arc<Welcome>,
+    /// The ssh host of a remote connection (for port forwards).
+    ssh_host: Option<Arc<str>>,
 }
 
 /// When [`Backend::connect_with`] runs the remote bootstrap
@@ -202,6 +204,52 @@ impl Backend {
         &self.welcome
     }
 
+    /// The ssh host when connected to a remote daemon; `None` when local.
+    pub fn ssh_host(&self) -> Option<&str> {
+        self.ssh_host.as_deref()
+    }
+
+    /// Download artifact `index` of client run `run_id` to `dest`
+    /// (resumable, checked against `sha256`), on the backend runtime.
+    /// Progress goes to `progress` as `(done, total)`.
+    pub fn download_artifact(
+        &self,
+        run_id: String,
+        index: u32,
+        sha256: String,
+        dest: PathBuf,
+        progress: async_channel::Sender<(u64, u64)>,
+    ) -> impl Future<Output = Result<u64, String>> + Send + 'static {
+        let client = self.client.clone();
+        let task = self.rt.spawn(async move {
+            let mut last = std::time::Instant::now() - Duration::from_secs(1);
+            vibe_transport::download_artifact(
+                &client,
+                &run_id,
+                index,
+                &sha256,
+                &dest,
+                |done, total| {
+                    if done >= total || last.elapsed() >= Duration::from_millis(100) {
+                        last = std::time::Instant::now();
+                        let _ = progress.try_send((done, total));
+                    }
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                vibe_transport::DownloadError::Transport(t) => error_text(&t),
+                other => other.to_string(),
+            })
+        });
+        let mut task = AbortOnDrop(task);
+        async move {
+            (&mut task.0)
+                .await
+                .unwrap_or_else(|e| Err(format!("download task failed: {e}")))
+        }
+    }
+
     /// Send `msg` on the backend runtime and wait for the reply. Safe to
     /// await from any executor (e.g. inside gpui's `cx.spawn`).
     pub fn request(
@@ -308,6 +356,10 @@ async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Resul
             rt: rt.clone(),
             client,
             welcome: Arc::new(welcome),
+            ssh_host: match target {
+                Target::Remote { host } => Some(host.as_str().into()),
+                Target::Local { .. } => None,
+            },
         },
         events,
         warning: None,

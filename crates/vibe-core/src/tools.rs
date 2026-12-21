@@ -26,6 +26,9 @@ use crate::pty::{Attachment, Runtime, SpawnSpec};
 
 /// Ids of setup terminals start with this; session ids never do.
 pub const TOOL_PREFIX: &str = "tool-";
+/// Ids of run terminals (the Run button's build/run logs; see
+/// [`ToolTerminals::with_prefix`]) start with this.
+pub const RUN_PREFIX: &str = "run-";
 /// Output kept per setup terminal.
 const TOOL_RING: usize = 1024 * 1024;
 /// Finished setup terminals kept for re-attaching; older ones are dropped.
@@ -39,6 +42,11 @@ const ROWS: u16 = 32;
 /// Is `id` a setup terminal's?
 pub fn is_tool_id(id: &str) -> bool {
     id.starts_with(TOOL_PREFIX)
+}
+
+/// Is `id` a run terminal's?
+pub fn is_run_id(id: &str) -> bool {
+    id.starts_with(RUN_PREFIX)
 }
 
 /// What to run.
@@ -87,14 +95,38 @@ struct Table {
     seq: u64,
 }
 
-/// The daemon's setup terminals.
-#[derive(Default)]
+/// The daemon's setup terminals (or, [`with_prefix`](Self::with_prefix)
+/// [`RUN_PREFIX`], its run terminals).
 pub struct ToolTerminals {
+    prefix: &'static str,
+    /// Finished terminals kept ([`KEEP_FINISHED`] by default).
+    keep: std::sync::atomic::AtomicUsize,
     table: Mutex<Table>,
     on_exit: Mutex<Option<OnExit>>,
 }
 
+impl Default for ToolTerminals {
+    fn default() -> Self {
+        Self::with_prefix(TOOL_PREFIX)
+    }
+}
+
 impl ToolTerminals {
+    /// Terminals whose ids start with `prefix`.
+    pub fn with_prefix(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            keep: std::sync::atomic::AtomicUsize::new(KEEP_FINISHED),
+            table: Mutex::default(),
+            on_exit: Mutex::default(),
+        }
+    }
+
+    /// Keep up to `n` finished terminals (and their output).
+    pub fn set_keep_finished(&self, n: usize) {
+        self.keep.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Called (on a watcher thread) when a run found its link and when it
     /// exited (with its final status).
     pub fn set_on_exit(&self, f: impl Fn(ToolTerminal) + Send + Sync + 'static) {
@@ -104,7 +136,8 @@ impl ToolTerminals {
     /// Start `spec` in a fresh PTY.
     pub fn start(self: &Arc<Self>, spec: ToolSpec<'_>) -> Result<ToolTerminal> {
         let id = format!(
-            "{TOOL_PREFIX}{}",
+            "{}{}",
+            self.prefix,
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
         let rt = Runtime::new(&id, TOOL_RING, COLS, ROWS, SessionStatus::Working)?;
@@ -130,7 +163,7 @@ impl ToolTerminals {
             };
             let info = entry.info(&id);
             t.entries.insert(id.clone(), entry);
-            prune(&mut t);
+            prune(&mut t, self.keep.load(std::sync::atomic::Ordering::Relaxed));
             info
         };
         let me = Arc::downgrade(self);
@@ -294,18 +327,18 @@ impl LinkScanner {
 }
 
 /// Drop the oldest finished runs beyond [`KEEP_FINISHED`].
-fn prune(t: &mut Table) {
+fn prune(t: &mut Table, keep: usize) {
     let mut finished: Vec<(u64, String)> = t
         .entries
         .iter()
         .filter(|(_, e)| !e.rt.is_running())
         .map(|(id, e)| (e.seq, id.clone()))
         .collect();
-    if finished.len() <= KEEP_FINISHED {
+    if finished.len() <= keep {
         return;
     }
     finished.sort();
-    let drop_n = finished.len() - KEEP_FINISHED;
+    let drop_n = finished.len() - keep;
     for (_, id) in finished.into_iter().take(drop_n) {
         t.entries.remove(&id);
     }

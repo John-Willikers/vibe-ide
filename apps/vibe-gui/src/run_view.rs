@@ -1,0 +1,858 @@
+//! The Run view of a session: build and run the session's worktree with
+//! one click (see `vibed`'s `runs` and `.vibe/run.toml`).
+//!
+//! - A toolbar: the target picker, ▶ Run / ↻ Run again, ■ Stop, the status,
+//!   and **Send to agent** (pastes the end of the log into the chat).
+//! - Ports of a server run, each with **Open**: the port is forwarded to
+//!   this machine (`ssh -L` over the connection's host when remote) and
+//!   opened in the browser.
+//! - A client run's artifacts: downloaded when the build is done and
+//!   launched here ([`vibe_launch`]), output in the log.
+//! - The log: the daemon's run terminal (attached like a session), or the
+//!   local program's output.
+
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Entity, EventEmitter, Render, Window, div, px};
+use gpui_component::{
+    ActiveTheme, Disableable, Icon, Sizable,
+    button::{Button, ButtonVariants, DropdownButton},
+    h_flex,
+    menu::{PopupMenu, PopupMenuItem},
+    spinner::Spinner,
+    v_flex,
+};
+use gpui_kit_assets::IconName as Lucide;
+use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, ServerMsg};
+
+use crate::backend::error_text;
+use crate::logic::run::{self as logic, ClientPhase, Tone};
+use crate::terminal::{TerminalRouter, TerminalView};
+
+/// Emitted to the session view.
+#[derive(Debug, Clone)]
+pub enum RunViewEvent {
+    /// Put this text in the session's chat composer.
+    SendToAgent(String),
+    Error(String),
+}
+
+/// The prompt **Set up Run** sends when the repo has no profile.
+const SETUP_PROMPT: &str = "Please add a `.vibe/run.toml` to this repo so Vibe IDE's Run button can build and run it. \
+Format: one or more `[[target]]` tables with `name`, optional `module` (\"command\" or \"cargo\"), `run_on` \
+(\"server\": runs in a Docker container on the server, or \"client\": built on the server and the `artifacts` \
+are shipped to my machine and the first one is launched), `image` (Docker image), `setup` (commands baked into \
+the image as root), `build` and `run` (shell commands run in /work, the worktree), `ports` \
+(`[{ port = 3000, path = \"/\", label = \"App\" }]`; servers must listen on 0.0.0.0), `env`, `artifacts`, `args`. \
+The cargo module takes `package`, `bin`, `triple`, `profile`, `features` instead of build/run. Pick what fits \
+this project, then tell me what you chose.";
+
+/// A forwarded port.
+struct Tunnel {
+    local: u16,
+    /// The `ssh -L` (remote connections only).
+    _ssh: Option<vibe_launch::Process>,
+}
+
+pub struct RunView {
+    session_id: String,
+    router: TerminalRouter,
+    profile: Option<RunProfileInfo>,
+    loading: bool,
+    selected: Option<String>,
+    run: Option<RunInfo>,
+    /// The daemon's log for `run`.
+    server_log: Option<(String, Entity<TerminalView>)>,
+    /// The local program's output (client runs).
+    client_log: Entity<TerminalView>,
+    client: ClientPhase,
+    /// The run this window started (client runs launch only here).
+    requested: Option<String>,
+    process: Option<Arc<vibe_launch::Process>>,
+    /// The client run's download/launch/watch task: dropping it cancels
+    /// a download in progress (Stop, Run again, the view going away).
+    launch_task: Option<gpui::Task<()>>,
+    /// By the run's host port.
+    tunnels: HashMap<u16, Tunnel>,
+    starting: bool,
+}
+
+impl EventEmitter<RunViewEvent> for RunView {}
+
+impl RunView {
+    pub fn new(session_id: String, router: TerminalRouter, cx: &mut Context<Self>) -> Self {
+        let client_log = cx.new(|cx| TerminalView::log(router.clone(), cx));
+        let mut v = Self {
+            session_id,
+            router,
+            profile: None,
+            loading: false,
+            selected: None,
+            run: None,
+            server_log: None,
+            client_log,
+            client: ClientPhase::Idle,
+            requested: None,
+            process: None,
+            launch_task: None,
+            tunnels: HashMap::new(),
+            starting: false,
+        };
+        v.refresh(cx);
+        v
+    }
+
+    /// The run, as the daemon last said.
+    pub fn run(&self) -> Option<&RunInfo> {
+        self.run.as_ref()
+    }
+
+    /// Running on the server or here.
+    pub fn is_live(&self) -> bool {
+        logic::is_live(self.run.as_ref(), &self.client)
+    }
+
+    /// Re-read the profile (and the current run) from the daemon.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.router.backend() else {
+            return;
+        };
+        self.loading = true;
+        let profile = b.request(ClientMsg::GetRunProfile {
+            session_id: self.session_id.clone(),
+        });
+        let runs = b.request(ClientMsg::ListRuns);
+        cx.spawn(async move |this, cx| {
+            let (profile, runs) = (profile.await, runs.await);
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match profile {
+                    Ok(ServerMsg::RunProfile(p)) => {
+                        this.selected = logic::pick_target(&p, this.selected.as_deref());
+                        this.profile = Some(*p);
+                    }
+                    Ok(_) => {}
+                    Err(e) => cx.emit(RunViewEvent::Error(format!("Run: {}", error_text(&e)))),
+                }
+                if let Ok(ServerMsg::Runs(all)) = runs {
+                    match all.into_iter().find(|r| r.session_id == this.session_id) {
+                        Some(r) => this.on_run(r, cx),
+                        // The daemon has none (it restarted): forget ours,
+                        // unless the program still runs here.
+                        None if this.process.is_none() && this.launch_task.is_none() => {
+                            this.run = None;
+                            this.server_log = None;
+                        }
+                        None => {}
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A new connection (or none): re-read everything.
+    pub fn set_backend(&mut self, cx: &mut Context<Self>) {
+        self.tunnels.clear();
+        self.refresh(cx);
+    }
+
+    /// The daemon pushed (or replied) this run of our session.
+    pub fn on_run(&mut self, info: RunInfo, cx: &mut Context<Self>) {
+        if info.session_id != self.session_id {
+            return;
+        }
+        // Replies and pushes travel separately: never go back to Running.
+        if let Some(r) = &self.run
+            && r.id == info.id
+            && r.phase != RunPhase::Running
+            && info.phase == RunPhase::Running
+        {
+            return;
+        }
+        let new_run = self.run.as_ref().is_none_or(|r| r.id != info.id);
+        if new_run {
+            self.tunnels.clear();
+            let id = info.id.clone();
+            let router = self.router.clone();
+            let view = cx.new(|cx| TerminalView::new(id.clone(), router, false, cx));
+            self.server_log = Some((id, view));
+        }
+        let became_ready = info.phase == RunPhase::Ready
+            && self
+                .run
+                .as_ref()
+                .is_none_or(|r| r.id != info.id || r.phase != RunPhase::Ready);
+        let mine = self.requested.as_deref() == Some(info.id.as_str());
+        self.run = Some(info);
+        if became_ready && mine {
+            self.launch(cx);
+        }
+        cx.notify();
+    }
+
+    /// ▶: run the selected target (replacing the current run).
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.router.backend() else {
+            cx.emit(RunViewEvent::Error("Not connected to vibed.".into()));
+            return;
+        };
+        let Some(target) = self.selected.clone() else {
+            cx.emit(RunViewEvent::Error(
+                "Nothing to run: this repo has no runnable target in .vibe/run.toml.".into(),
+            ));
+            return;
+        };
+        self.kill_local();
+        self.client = ClientPhase::Idle;
+        self.client_log = cx.new(|cx| TerminalView::log(self.router.clone(), cx));
+        self.starting = true;
+        let fut = b.request(ClientMsg::StartRun {
+            session_id: self.session_id.clone(),
+            target,
+        });
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                this.starting = false;
+                match reply {
+                    Ok(ServerMsg::RunUpdated(info)) => {
+                        this.requested = Some(info.id.clone());
+                        // Pushes may have overtaken this reply: never go
+                        // back to an older phase, but launch a client run
+                        // that is already built.
+                        match &this.run {
+                            Some(r) if r.id == info.id => {
+                                if r.phase == RunPhase::Ready {
+                                    this.launch(cx);
+                                }
+                            }
+                            _ => this.on_run(info, cx),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => cx.emit(RunViewEvent::Error(format!("Run: {}", error_text(&e)))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// ■: stop the run (here and on the server).
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.kill_local();
+        let server_live = self
+            .run
+            .as_ref()
+            .is_some_and(|r| r.phase == RunPhase::Running);
+        if !server_live {
+            cx.notify();
+            return;
+        }
+        let Some(b) = self.router.backend() else {
+            return;
+        };
+        let fut = b.request(ClientMsg::StopRun {
+            session_id: self.session_id.clone(),
+        });
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| match reply {
+                Ok(ServerMsg::RunUpdated(info)) => this.on_run(info, cx),
+                Ok(_) => {}
+                Err(e) => cx.emit(RunViewEvent::Error(format!("Stop: {}", error_text(&e)))),
+            });
+        })
+        .detach();
+    }
+
+    fn kill_local(&mut self) {
+        let downloading = self.launch_task.take().is_some() && self.process.is_none();
+        if let Some(p) = self.process.take() {
+            p.kill();
+            self.client = ClientPhase::Exited { code: None };
+        } else if downloading {
+            self.client = ClientPhase::Exited { code: None };
+        }
+    }
+
+    /// The end of the log, with what was run, for the chat.
+    pub fn agent_message(&self, cx: &gpui::App) -> Option<String> {
+        let run = self.run.as_ref()?;
+        let log = if self.showing_client_log() {
+            self.client_log.read(cx).screen_text()
+        } else {
+            self.server_log.as_ref()?.1.read(cx).screen_text()
+        };
+        Some(logic::agent_message(run, &log))
+    }
+
+    fn showing_client_log(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.phase == RunPhase::Ready && self.client != ClientPhase::Idle)
+    }
+
+    // ---- client runs ----------------------------------------------------
+
+    /// Download the run's artifacts and start the program here.
+    fn launch(&mut self, cx: &mut Context<Self>) {
+        let (Some(b), Some(run)) = (self.router.backend(), self.run.clone()) else {
+            return;
+        };
+        if run.artifacts.is_empty() {
+            return;
+        }
+        self.kill_local();
+        let base = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Vibe IDE");
+        let dir = logic::artifact_dir(&base, &run.id);
+        // Earlier runs' copies (a running program's files stay: Windows
+        // won't delete them).
+        if let Ok(old) = std::fs::read_dir(base.join("runs")) {
+            for e in old.flatten() {
+                if e.path() != dir {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        let total: u64 = run.artifacts.iter().map(|a| a.size).sum();
+        self.client = ClientPhase::Downloading { done: 0, total };
+        cx.notify();
+        let log = self.client_log.clone();
+        self.launch_task = Some(cx.spawn(async move |this, cx| {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                let _ = this.update(cx, |this, cx| {
+                    this.client =
+                        ClientPhase::Failed(format!("can't create {}: {e}", dir.display()));
+                    cx.notify();
+                });
+                return;
+            }
+            let mut before = 0u64;
+            for (i, a) in run.artifacts.iter().enumerate() {
+                let dest = dir.join(logic::safe_file_name(&a.name));
+                let (tx, rx) = async_channel::bounded::<(u64, u64)>(4);
+                let fut = b.download_artifact(run.id.clone(), i as u32, a.sha256.clone(), dest, tx);
+                let progress = {
+                    let this = this.clone();
+                    let cx = cx.clone();
+                    let mut cx = cx;
+                    async move {
+                        while let Ok((done, _)) = rx.recv().await {
+                            let _ = this.update(&mut cx, |this, cx| {
+                                this.client = ClientPhase::Downloading {
+                                    done: before + done,
+                                    total,
+                                };
+                                cx.notify();
+                            });
+                        }
+                    }
+                };
+                let (result, ()) = futures_join(fut, progress).await;
+                if let Err(e) = result {
+                    let _ = this.update(cx, |this, cx| {
+                        this.client = ClientPhase::Failed(format!("download failed: {e}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                before += a.size;
+            }
+            let program = dir.join(logic::safe_file_name(&run.artifacts[0].name));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
+            }
+            let (tx, rx) = async_channel::unbounded::<Vec<u8>>();
+            let on_output: vibe_launch::OnOutput = Arc::new(move |d: &[u8]| {
+                let _ = tx.try_send(d.to_vec());
+            });
+            let header = format!(
+                "\x1b[1m▶ {} {}\x1b[0m\r\n",
+                program.display(),
+                run.args.join(" ")
+            );
+            log.update(cx, |l, cx| l.feed(header.as_bytes(), cx));
+            let process = match vibe_launch::Process::spawn(&program, &run.args, &dir, on_output) {
+                Ok(p) => Arc::new(p),
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.client = ClientPhase::Failed(format!(
+                            "can't start {}: {e}",
+                            run.artifacts[0].name
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.process = Some(Arc::clone(&process));
+                this.client = ClientPhase::Running;
+                cx.notify();
+            });
+            // Output until the program and its pipes are done, then the
+            // exit status.
+            let log2 = log.clone();
+            let mut cx2 = cx.clone();
+            let feed = async move {
+                while let Ok(bytes) = rx.recv().await {
+                    let bytes = logic::crlf(&bytes);
+                    log2.update(&mut cx2, |l, cx| l.feed(&bytes, cx));
+                }
+            };
+            let exited = {
+                let cx = cx.clone();
+                let process = Arc::clone(&process);
+                async move {
+                    loop {
+                        if let Ok(Some(s)) = process.try_wait() {
+                            return s.code();
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(300))
+                            .await;
+                    }
+                }
+            };
+            let ((), code) = futures_join(feed, exited).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &process))
+                {
+                    this.process = None;
+                    this.launch_task = None;
+                    this.client = ClientPhase::Exited { code };
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    // ---- ports ------------------------------------------------------------
+
+    /// Forward the run's `host` port here if needed, then open the browser.
+    fn open_port(&mut self, host: u16, path: String, cx: &mut Context<Self>) {
+        let Some(b) = self.router.backend() else {
+            return;
+        };
+        if let Some(t) = self.tunnels.get(&host) {
+            cx.open_url(&logic::url(t.local, &path));
+            return;
+        }
+        let Some(ssh_host) = b.ssh_host().map(str::to_string) else {
+            // Same machine: the port is right here.
+            self.tunnels.insert(
+                host,
+                Tunnel {
+                    local: host,
+                    _ssh: None,
+                },
+            );
+            cx.open_url(&logic::url(host, &path));
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move { forward(&ssh_host, host) })
+                .await;
+            let _ = this.update(cx, |this, cx| match opened {
+                Ok((local, ssh)) => {
+                    this.tunnels.insert(
+                        host,
+                        Tunnel {
+                            local,
+                            _ssh: Some(ssh),
+                        },
+                    );
+                    cx.open_url(&logic::url(local, &path));
+                    cx.notify();
+                }
+                Err(e) => cx.emit(RunViewEvent::Error(format!("Forwarding port {host}: {e}"))),
+            });
+        })
+        .detach();
+    }
+
+    // ---- render -----------------------------------------------------------
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let connected = self.router.backend().is_some();
+        let live = self.is_live();
+        let (text, tone) = logic::status(self.run.as_ref(), &self.client);
+        let color = match tone {
+            Tone::Muted => theme.muted_foreground,
+            Tone::Busy => theme.warning,
+            Tone::Good => theme.success,
+            Tone::Bad => theme.danger,
+        };
+        let targets: Vec<(String, String, Option<String>)> = self
+            .profile
+            .as_ref()
+            .map(|p| {
+                p.targets
+                    .iter()
+                    .map(|t| (t.name.clone(), t.summary.clone(), t.error.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let selected = self.selected.clone();
+        let weak = cx.entity().downgrade();
+        let can_run = connected
+            && selected.is_some()
+            && self
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.disabled.is_none() && p.error.is_none());
+        let run_label = match (&self.run, &selected) {
+            (Some(r), Some(s)) if &r.target == s => "Run again",
+            _ => "Run",
+        };
+        let picker = DropdownButton::new("run-target")
+            .small()
+            .button(
+                Button::new("run-start")
+                    .primary()
+                    .small()
+                    .icon(Lucide::Play)
+                    .label(match &selected {
+                        Some(s) => format!("{run_label} {s}"),
+                        None => "Run".into(),
+                    })
+                    .loading(self.starting)
+                    .disabled(!can_run)
+                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+            )
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                let mut menu = menu;
+                for (name, summary, error) in &targets {
+                    let pick = {
+                        let weak = weak.clone();
+                        let name = name.clone();
+                        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.selected = Some(name.clone());
+                                cx.notify();
+                            });
+                        }
+                    };
+                    let label = match error {
+                        Some(e) => format!("{name} — can't run: {e}"),
+                        None => format!("{name} — {summary}"),
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(selected.as_deref() == Some(name.as_str()))
+                            .disabled(error.is_some())
+                            .on_click(pick),
+                    );
+                }
+                menu
+            });
+        h_flex()
+            .flex_shrink_0()
+            .h(px(40.))
+            .px_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(picker)
+            .when(live, |el| {
+                el.child(
+                    Button::new("run-stop")
+                        .small()
+                        .outline()
+                        .icon(Lucide::Square)
+                        .label("Stop")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .text_sm()
+                    .when(tone == Tone::Busy, |el| el.child(Spinner::new().xsmall()))
+                    .child(div().truncate().text_color(color).child(text)),
+            )
+            .child(
+                Button::new("run-refresh")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::RefreshCw)
+                    .loading(self.loading)
+                    .tooltip("Re-read .vibe/run.toml")
+                    .disabled(!connected)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(
+                Button::new("run-send-agent")
+                    .small()
+                    .outline()
+                    .icon(Lucide::SendHorizontal)
+                    .label("Send to agent")
+                    .tooltip("Paste what was run and the end of its output into the chat")
+                    .disabled(self.run.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(m) = this.agent_message(cx) {
+                            cx.emit(RunViewEvent::SendToAgent(m));
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Notes about the profile, ports and artifacts.
+    fn render_details(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let note = |icon: Lucide, text: String, color| {
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(color)
+                .child(Icon::new(icon).small())
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        if let Some(p) = &self.profile {
+            if let Some(why) = &p.disabled {
+                rows.push(
+                    note(Lucide::TriangleAlert, why.clone(), theme.warning).into_any_element(),
+                );
+            }
+            if let Some(err) = &p.error {
+                rows.push(note(Lucide::CircleAlert, err.clone(), theme.danger).into_any_element());
+            } else if p.detected && p.targets.is_empty() {
+                rows.push(
+                    note(
+                        Lucide::Sparkles,
+                        "This repo has no .vibe/run.toml yet, so there's nothing to run.".into(),
+                        theme.muted_foreground,
+                    )
+                    .child(
+                        Button::new("run-setup")
+                            .small()
+                            .primary()
+                            .icon(Lucide::Sparkles)
+                            .label("Ask the agent to set it up")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(RunViewEvent::SendToAgent(SETUP_PROMPT.into()))
+                            })),
+                    )
+                    .into_any_element(),
+                );
+            } else if p.detected {
+                rows.push(
+                    note(
+                        Lucide::Sparkles,
+                        "Suggested targets (no .vibe/run.toml yet). Commit one to make them yours."
+                            .into(),
+                        theme.muted_foreground,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        if let Some(run) = &self.run {
+            let live = run.phase == RunPhase::Running;
+            for p in &run.ports {
+                let host = p.host;
+                let path = p.path.clone();
+                let label = p
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("Port {}", p.container));
+                let local = self
+                    .tunnels
+                    .get(&host)
+                    .map(|t| logic::url(t.local, &p.path));
+                rows.push(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(Lucide::Server)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(label))
+                        .child(div().text_color(theme.muted_foreground).child(
+                            match (&local, p.ready && live) {
+                                (Some(u), _) => u.clone(),
+                                (None, true) => format!("ready on :{}", p.container),
+                                (None, false) if live => "waiting for it to listen…".into(),
+                                (None, false) => "not running".into(),
+                            },
+                        ))
+                        .child(
+                            Button::new(("run-open", host as usize))
+                                .xsmall()
+                                .outline()
+                                .icon(Lucide::ExternalLink)
+                                .label("Open")
+                                .disabled(!(p.ready && live))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_port(host, path.clone(), cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if run.run_on == RunPlace::Client && !run.artifacts.is_empty() {
+                let names: Vec<String> = run
+                    .artifacts
+                    .iter()
+                    .map(|a| format!("{} ({:.1} MB)", a.name, a.size as f64 / 1_048_576.0))
+                    .collect();
+                let busy = matches!(
+                    self.client,
+                    ClientPhase::Downloading { .. } | ClientPhase::Running
+                );
+                rows.push(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(Lucide::Package)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(names.join(", ")))
+                        .child(
+                            Button::new("run-launch")
+                                .xsmall()
+                                .outline()
+                                .icon(Lucide::Monitor)
+                                .label("Launch here")
+                                .tooltip("Download (if needed) and start it on this computer")
+                                .disabled(busy || run.phase != RunPhase::Ready)
+                                .on_click(cx.listener(|this, _, _, cx| this.launch(cx))),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        (!rows.is_empty()).then(|| {
+            v_flex()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .bg(theme.secondary.opacity(0.4))
+                .border_b_1()
+                .border_color(theme.border)
+                .children(rows)
+                .into_any_element()
+        })
+    }
+}
+
+impl Render for RunView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let toolbar = self.render_toolbar(cx);
+        let details = self.render_details(cx);
+        let theme = cx.theme();
+        let log: AnyElement = if self.showing_client_log() {
+            self.client_log.clone().into_any_element()
+        } else if let Some((_, view)) = &self.server_log {
+            view.clone().into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Press Run to build and run this session's worktree.")
+                .into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .child(toolbar)
+            .children(details)
+            .child(div().flex_1().min_h_0().child(log))
+    }
+}
+
+/// Run two futures to completion together.
+async fn futures_join<A: std::future::Future, B: std::future::Future>(
+    a: A,
+    b: B,
+) -> (A::Output, B::Output) {
+    futures_util::future::join(a, b).await
+}
+
+/// `ssh -N -L 127.0.0.1:<free>:127.0.0.1:<port> <host>` until the local
+/// port accepts connections (blocking). Returns the local port.
+fn forward(host: &str, port: u16) -> Result<(u16, vibe_launch::Process), String> {
+    let local = TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    let args: Vec<String> = vec![
+        "-N".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=15".into(),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-L".into(),
+        format!("127.0.0.1:{local}:127.0.0.1:{port}"),
+        "--".into(),
+        host.into(),
+    ];
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&errors);
+    let ssh = vibe_launch::Process::spawn(
+        std::path::Path::new(&crate::bootstrap::ssh_program()),
+        &args,
+        &std::env::temp_dir(),
+        Arc::new(move |d: &[u8]| {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(d)
+        }),
+    )
+    .map_err(|e| format!("can't start ssh: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let addr = SocketAddr::from(([127, 0, 0, 1], local));
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return Ok((local, ssh));
+        }
+        if let Ok(Some(_)) = ssh.try_wait() {
+            let text = String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
+                .trim()
+                .to_string();
+            return Err(if text.is_empty() {
+                "ssh exited".into()
+            } else {
+                text
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err("ssh didn't open the forward in time".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

@@ -1045,6 +1045,9 @@ impl VibeApp {
             | Command::Merge
             | Command::RestartSession
             | Command::StopSession
+            | Command::StartRun
+            | Command::StopRun
+            | Command::ToggleRunView
             | Command::EndSession => session,
             Command::ToggleExplorer
             | Command::NewSession
@@ -1180,6 +1183,15 @@ impl VibeApp {
                     && let Err(e) = ws.update(cx, |ws, cx| ws.open_merge(window, cx))
                 {
                     self.toast(e, window, cx);
+                }
+            }
+            Command::StartRun | Command::StopRun | Command::ToggleRunView => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| match cmd {
+                        Command::StartRun => ws.toggle_run_view(true, cx),
+                        Command::StopRun => ws.stop_selected_run(cx),
+                        _ => ws.toggle_run_view(false, cx),
+                    });
                 }
             }
             Command::RestartSession | Command::StopSession | Command::EndSession => {
@@ -1613,6 +1625,8 @@ fn command_icon(c: Command) -> Lucide {
         Command::Merge => Lucide::GitMerge,
         Command::RestartSession => Lucide::RotateCcw,
         Command::StopSession => Lucide::Square,
+        Command::StartRun | Command::ToggleRunView => Lucide::Play,
+        Command::StopRun => Lucide::Square,
         Command::EndSession => Lucide::X,
         Command::SwitchHost => Lucide::Server,
         Command::Reconnect => Lucide::RefreshCw,
@@ -1749,6 +1763,9 @@ macro_rules! with_command_actions {
             cmds::Merge => Merge,
             cmds::RestartSession => RestartSession,
             cmds::StopSession => StopSession,
+            cmds::StartRun => StartRun,
+            cmds::StopRun => StopRun,
+            cmds::ToggleRunView => ToggleRunView,
             cmds::EndSession => EndSession,
             cmds::SwitchHost => SwitchHost,
             cmds::Reconnect => Reconnect,

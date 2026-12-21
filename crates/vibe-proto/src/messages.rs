@@ -420,6 +420,31 @@ pub enum ClientMsg {
         from_hour: u64,
         to_hour: u64,
     },
+    /// The session's run targets: its `.vibe/run.toml`, or suggestions
+    /// when it has none. Replies [`ServerMsg::RunProfile`].
+    GetRunProfile {
+        session_id: String,
+    },
+    /// Build and run `target` of the session's profile, replacing the
+    /// session's current run. Replies [`ServerMsg::RunUpdated`]; attach to
+    /// [`RunInfo::id`] for the live log. Changes are pushed.
+    StartRun {
+        session_id: String,
+        target: String,
+    },
+    /// Stop the session's run. Replies [`ServerMsg::RunUpdated`].
+    StopRun {
+        session_id: String,
+    },
+    /// Every session's current run. Replies [`ServerMsg::Runs`].
+    ListRuns,
+    /// `index` of [`RunInfo::artifacts`] from `offset`. Replies
+    /// [`ServerMsg::ArtifactChunk`] (at most [`UPDATE_CHUNK`] bytes).
+    DownloadArtifact {
+        run_id: String,
+        index: u32,
+        offset: u64,
+    },
 }
 
 /// Bytes per [`ServerMsg::UpdateChunk`].
@@ -548,6 +573,23 @@ pub enum ServerMsg {
     UsageLimits(UsageLimits),
     /// Reply to [`ClientMsg::GetUsageHistory`] (boxed: it's large).
     UsageHistory(Box<UsageHistory>),
+    /// Reply to [`ClientMsg::GetRunProfile`].
+    RunProfile(Box<RunProfileInfo>),
+    /// Reply to [`ClientMsg::StartRun`] / [`ClientMsg::StopRun`]; pushed
+    /// to every connection whenever a run changes.
+    RunUpdated(RunInfo),
+    /// Reply to [`ClientMsg::ListRuns`].
+    Runs(Vec<RunInfo>),
+    /// Reply to [`ClientMsg::DownloadArtifact`]. Empty only at
+    /// `offset == total`.
+    ArtifactChunk {
+        run_id: String,
+        index: u32,
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        total: u64,
+    },
 }
 
 /// What the daemon knows about updates, for one client.
@@ -844,6 +886,101 @@ pub enum SetupAction {
     ShareGitHubWithGit,
     /// [`ClientMsg::SetGitIdentity`] (the client asks for name and email).
     SetGitIdentity,
+}
+
+/// Where a run target's program runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunPlace {
+    /// In the session's container on the server; its ports are reachable
+    /// on the server's loopback ([`RunPort::host`]).
+    Server,
+    /// Built on the server; the client downloads [`RunInfo::artifacts`]
+    /// and runs the first one.
+    Client,
+}
+
+/// One target of a session's run profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTargetInfo {
+    pub name: String,
+    pub module: String,
+    pub run_on: RunPlace,
+    /// One line for menus, e.g. `cargo · rust:bookworm`.
+    pub summary: String,
+    /// Why it can't run (a planning error), if it can't.
+    pub error: Option<String>,
+}
+
+/// Reply to [`ClientMsg::GetRunProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunProfileInfo {
+    pub session_id: String,
+    pub targets: Vec<RunTargetInfo>,
+    /// The targets are suggestions: the worktree has no `.vibe/run.toml`.
+    pub detected: bool,
+    /// The profile exists but is broken (shown instead of the targets).
+    pub error: Option<String>,
+    /// Runs are turned off on this server (no Docker, or `[run]` off).
+    pub disabled: Option<String>,
+}
+
+/// Where a run is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunPhase {
+    /// Building (and, for server targets, running) in the container.
+    Running,
+    /// A client target built: its artifacts are ready to download.
+    Ready,
+    /// Finished on its own with exit code 0.
+    Succeeded,
+    Failed {
+        code: Option<i32>,
+    },
+    /// Stopped by a user (or the session ended).
+    Stopped,
+}
+
+/// A port a server run publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPort {
+    /// The port inside the container.
+    pub container: u16,
+    /// Where it's published on the server's 127.0.0.1.
+    pub host: u16,
+    /// What **Open** shows, e.g. `/`.
+    pub path: String,
+    pub label: Option<String>,
+    /// Something accepts connections on it.
+    pub ready: bool,
+}
+
+/// A file a client run ships.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunArtifact {
+    /// File name (no directories).
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// A session's run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    /// Attach to this (like a session id) for the build/run log.
+    pub id: String,
+    pub session_id: String,
+    pub target: String,
+    pub run_on: RunPlace,
+    pub phase: RunPhase,
+    pub ports: Vec<RunPort>,
+    /// Client runs, once [`RunPhase::Ready`]: the first is the program.
+    pub artifacts: Vec<RunArtifact>,
+    /// Arguments for the client program.
+    pub args: Vec<String>,
+    /// Unix seconds.
+    pub started_at: i64,
+    /// Why it failed when the log can't say (e.g. an artifact is missing).
+    pub note: Option<String>,
 }
 
 /// A setup terminal (see [`ClientMsg::RunSetupAction`]).

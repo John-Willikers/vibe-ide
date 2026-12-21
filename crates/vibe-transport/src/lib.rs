@@ -74,7 +74,7 @@ use vibe_proto::{
 };
 
 pub mod update;
-pub use update::{DownloadError, download_update};
+pub use update::{DownloadError, download_artifact, download_update};
 
 /// PTY events buffered for [`Client::events`] before the reader applies
 /// backpressure (it stops reading the stream until the buffer drains).

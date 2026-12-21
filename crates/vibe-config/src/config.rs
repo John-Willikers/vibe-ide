@@ -51,6 +51,34 @@ pub struct Config {
     pub updates: UpdatesConfig,
     /// `[usage]`: the usage meter's price overrides and alerts.
     pub usage: UsageConfig,
+    /// `[run]`: the Run button's Docker sandboxes.
+    pub run: RunConfig,
+}
+
+/// `[run]` in `config.toml`: sessions' **Run** button builds and runs the
+/// worktree in a Docker container.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RunConfig {
+    /// Allow runs at all. Default `true`.
+    pub enabled: bool,
+    /// The `docker` to run; default: `docker` on the agent `PATH`.
+    pub docker: Option<String>,
+    /// CPUs per run container (`--cpus`); none: no limit. Default `"8"`.
+    pub cpus: Option<String>,
+    /// Memory per run container (`--memory`); none: no limit. Default `"16g"`.
+    pub memory: Option<String>,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            docker: None,
+            cpus: Some("8".into()),
+            memory: Some("16g".into()),
+        }
+    }
 }
 
 /// `[updates]` in `config.toml`: the daemon polls a GitHub Actions
@@ -163,6 +191,7 @@ struct ConfigFile {
     agents: BTreeMap<String, AgentOverride>,
     updates: Option<UpdatesConfig>,
     usage: Option<UsageConfig>,
+    run: Option<RunConfig>,
 }
 
 impl Config {
@@ -178,6 +207,7 @@ impl Config {
             acp_auto_approve: true,
             updates: UpdatesConfig::default(),
             usage: UsageConfig::default(),
+            run: RunConfig::default(),
         }
     }
 
@@ -244,6 +274,19 @@ impl Config {
                 }
             }
             config.usage = usage;
+        }
+        if let Some(run) = file.run {
+            let bad = |v: &Option<String>| {
+                v.as_deref().is_some_and(|v| {
+                    v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+                })
+            };
+            if bad(&run.cpus) || bad(&run.memory) {
+                return Err(ConfigError::Invalid(
+                    "[run] cpus and memory must look like \"4\", \"1.5\" or \"8g\"".into(),
+                ));
+            }
+            config.run = run;
         }
         if !config.agents.contains_key(&config.default_agent) {
             return Err(ConfigError::Invalid(format!(
