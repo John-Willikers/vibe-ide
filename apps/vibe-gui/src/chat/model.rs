@@ -527,6 +527,20 @@ impl ChatLog {
             for e in page {
                 if first.is_none_or(|f| e.seq < f) {
                     self.entries.insert(e.seq, e.event);
+                } else if let Some((kind, id)) = delta_key(&e.event) {
+                    // A merged delta run reaching into what we hold: it
+                    // carries the run's last seq, so it already contains
+                    // our deltas of that message up to it. Keep it alone.
+                    let covered: Vec<u64> = self
+                        .entries
+                        .range(first.unwrap_or(0)..=e.seq)
+                        .filter(|(_, ev)| delta_key(ev) == Some((kind, id)))
+                        .map(|(s, _)| *s)
+                        .collect();
+                    for s in covered {
+                        self.entries.remove(&s);
+                    }
+                    self.entries.insert(e.seq, e.event);
                 }
             }
             self.has_more = has_more;
@@ -586,6 +600,15 @@ impl ChatLog {
             Rebuilt::Reset
         };
         (rebuilt, gap)
+    }
+}
+
+/// `(is_thinking, message id)` of a text or thinking delta.
+fn delta_key(e: &ChatEvent) -> Option<(bool, &str)> {
+    match e {
+        ChatEvent::TextDelta { id, .. } => Some((false, id)),
+        ChatEvent::ThinkingDelta { id, .. } => Some((true, id)),
+        _ => None,
     }
 }
 
@@ -947,6 +970,48 @@ mod tests {
             panic!()
         };
         assert_eq!(f.cost_delta_micros, Some(2));
+    }
+
+    #[test]
+    fn an_older_page_merged_delta_does_not_double_loaded_text() {
+        let mut log = ChatLog::default();
+        // We hold raw deltas 10 and 11 of message m (its start is older).
+        log.load_page(
+            entries(vec![text("m", "c"), text("m", "d"), end("m")], 10),
+            true,
+            false,
+        );
+        // The older page merged m's run 9..=11 into one entry with seq 11.
+        let page = vec![
+            ChatEntry {
+                seq: 6,
+                event: start("m", None),
+            },
+            // An earlier run of the same message (before a tool call).
+            ChatEntry {
+                seq: 7,
+                event: text("m", "a"),
+            },
+            ChatEntry {
+                seq: 8,
+                event: tool("m", "t", "Bash", None),
+            },
+            ChatEntry {
+                seq: 11,
+                event: text("m", "bcd"),
+            },
+        ];
+        log.load_page(page, false, true);
+        assert_eq!(
+            log.transcript().message("m").unwrap().parts,
+            [
+                Part::Text("a".into()),
+                Part::Tool("t".into()),
+                Part::Text("bcd".into())
+            ]
+        );
+        assert_eq!(log.first_seq(), Some(6));
+        assert_eq!(log.last_seq(), Some(12));
     }
 
     #[test]

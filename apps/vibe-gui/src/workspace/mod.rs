@@ -62,6 +62,8 @@ use sessions::SessionAction;
 
 /// Delay before the second `ListSessions` after a reconnect.
 const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
+/// After a Console ⇄ Chat switch, no attention toasts for this long.
+const SWITCH_QUIET: Duration = Duration::from_secs(6);
 pub(crate) const MONO: &str = "DejaVu Sans Mono";
 
 /// Emitted to the app shell.
@@ -114,6 +116,9 @@ pub struct Workspace {
     /// The agent's latest notification text per session (e.g. "Claude
     /// needs your permission to use Bash"), for the attention toast.
     notices: HashMap<String, String>,
+    /// When the user last switched a session's view (Console ⇄ Chat): the
+    /// status changes that follow (the old agent stopping) are no news.
+    view_switched: HashMap<String, std::time::Instant>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -175,6 +180,7 @@ impl Workspace {
             archived: Vec::new(),
             archived_open: false,
             notices: HashMap::new(),
+            view_switched: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -409,6 +415,14 @@ impl Workspace {
         let Some(why) = agents::attention(before, &s.status) else {
             return;
         };
+        if self
+            .view_switched
+            .get(id)
+            .is_some_and(|t| t.elapsed() < SWITCH_QUIET)
+        {
+            // The agent of the view we left stopped: not a finished turn.
+            return;
+        }
         let label = self.numbers.label(s);
         let text = agents::attention_text(&label, why, self.notices.get(id).map(String::as_str));
         let visible = self.selected.as_deref() == Some(id);
@@ -458,6 +472,7 @@ impl Workspace {
             self.merge_panel = None;
         }
         self.notices.remove(id);
+        self.view_switched.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
         };
@@ -545,6 +560,10 @@ impl Workspace {
         to: Option<vibe_proto::ViewMode>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(id) = &self.selected {
+            self.view_switched
+                .insert(id.clone(), std::time::Instant::now());
+        }
         let Some(v) = self
             .selected
             .as_ref()

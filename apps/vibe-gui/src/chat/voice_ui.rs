@@ -302,10 +302,12 @@ impl ChatView {
     }
 }
 
-/// Open the microphone: the shot scripts set `VIBE_VOICE_FAKE_MIC=1` to
-/// record a tone instead (no audio device under Xvfb).
+/// Open the microphone: in debug builds the shot scripts set
+/// `VIBE_VOICE_FAKE_MIC=1` to record a tone instead (no audio device under
+/// Xvfb).
 fn start_recorder(device: Option<String>) -> vibe_voice::Result<Recorder> {
-    if std::env::var_os("VIBE_VOICE_FAKE_MIC").is_some() {
+    // Debug builds only: a release build never fakes the microphone.
+    if cfg!(debug_assertions) && std::env::var_os("VIBE_VOICE_FAKE_MIC").is_some() {
         return Recorder::start_with_source(
             Box::new(vibe_voice::ToneSource {
                 amplitude: 0.2,

@@ -32,6 +32,8 @@ pub const PAGE: u32 = 200;
 /// Give up re-syncing after this many gaps in a row (a daemon bug would
 /// otherwise make us refetch forever).
 const MAX_RESYNCS: u32 = 5;
+/// The Stop spinner gives up after this long without the turn's result.
+const STOP_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Emitted to the session view / workspace.
 #[derive(Debug, Clone)]
@@ -287,6 +289,9 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let (rebuilt, gap) = self.log.load_page(events, has_more, older);
+        if !self.is_running() {
+            self.stopping = false;
+        }
         let rows = self.log.transcript().rows().len() + 1;
         self.scroller.update(cx, |s, cx| match rebuilt {
             Rebuilt::Prepended(n) => {
@@ -336,6 +341,9 @@ impl ChatView {
 
     /// Tell the scroller about rows added or changed by live events.
     pub(super) fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running() {
+            self.stopping = false;
+        }
         let dirty = self.log.transcript_mut().take_dirty();
         let rows = self.log.transcript().rows().len() + 1;
         let old = self.list_rows;
@@ -376,6 +384,13 @@ impl ChatView {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
+        // Stop following the tail: pin the view where it is, so the card
+        // grows downwards from where it was clicked instead of pushing the
+        // conversation up.
+        self.scroller.update(cx, |s, cx| {
+            let top = s.logical_scroll_top();
+            s.scroll_to_offset(top, cx);
+        });
         self.remeasure_row(row, cx);
         cx.notify();
     }
@@ -590,10 +605,10 @@ impl ChatView {
         if text.is_none() && self.attachments.is_empty() {
             return;
         }
-        let attachments = std::mem::take(&mut self.attachments);
-        if let Some(i) = &self.input {
-            i.update(cx, |i, cx| i.set_value("", window, cx));
-        }
+        // The draft and attachments stay until the daemon took the message
+        // (a failed upload or ChatSend keeps them for another try).
+        let attachments = &self.attachments;
+        let sent_ids: Vec<u64> = attachments.iter().map(|a| a.id).collect();
         self.sending = true;
         cx.notify();
         let session_id = self.session_id.clone();
@@ -661,17 +676,17 @@ impl ChatView {
                 }
                 this.sending = false;
                 match result {
-                    Ok(()) => this.jump_to_latest(cx),
-                    Err(e) => {
-                        // Give the message back for another try.
-                        if this.draft(cx).trim().is_empty()
+                    Ok(()) => {
+                        // Clear what was sent (not what was typed since).
+                        if this.draft(cx) == raw
                             && let Some(i) = &this.input
                         {
-                            i.update(cx, |i, cx| i.set_value(raw, window, cx));
+                            i.update(cx, |i, cx| i.set_value("", window, cx));
                         }
-                        let mut back = attachments;
-                        back.append(&mut this.attachments);
-                        this.attachments = back;
+                        this.attachments.retain(|a| !sent_ids.contains(&a.id));
+                        this.jump_to_latest(cx);
+                    }
+                    Err(e) => {
                         window.push_notification(Notification::error(format!("Not sent: {e}")), cx);
                     }
                 }
@@ -698,11 +713,24 @@ impl ChatView {
                 if !this.generation.is_current(token) {
                     return;
                 }
-                this.stopping = false;
-                if let Err(e) = reply {
-                    this.toast(format!("Stop: {}", error_text(&e)), cx);
+                match reply {
+                    // The spinner stays until the turn's (interrupted)
+                    // result arrives: the daemon ends it within seconds.
+                    Ok(_) => this.stopping = this.is_running(),
+                    Err(e) => {
+                        this.stopping = false;
+                        this.toast(format!("Stop: {}", error_text(&e)), cx);
+                    }
                 }
                 cx.notify();
+            });
+            // Never spin forever (a lost result: a resync shows the truth).
+            cx.background_executor().timer(STOP_GIVE_UP).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation.is_current(token) && this.stopping {
+                    this.stopping = false;
+                    cx.notify();
+                }
             });
         })
         .detach();

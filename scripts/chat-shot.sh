@@ -222,11 +222,12 @@ shot 04b-edit-opens-diff.png
 click 318 $TABS_Y
 sleep 1
 
-# Open the Task's sub-agent thread ("4 steps") and the last Bash card;
-# the list keeps its bottom in place, so cards grow upwards.
-click "${STEPS_X:-590}" "${STEPS_Y:-317}"
-sleep 1
+# Open the last Bash card and the Task's sub-agent thread ("4 steps"):
+# expanding stops following the tail, so cards grow downwards from where
+# they were clicked (the lower one first).
 click "${BASH_X:-650}" "${BASH_Y:-453}"
+sleep 1
+click "${STEPS_X:-590}" "${STEPS_Y:-317}"
 sleep 1
 shot 05-chat-expanded.png
 

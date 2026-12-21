@@ -77,43 +77,54 @@ pub fn check_count(current: usize) -> Result<(), AttachError> {
     }
 }
 
-/// A file name safe in any worktree: path separators, control and
-/// Windows-reserved characters become `_`, leading dots are dropped, at
-/// most 100 characters (the extension kept).
+/// Longest attachment file name the daemon keeps, in bytes.
+pub const MAX_NAME_BYTES: usize = 200;
+
+/// The base name of `name` (a dropped or picked path may carry folders).
+pub fn base_name(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// The daemon's attachment name rule (`vibed::files::sanitize_attachment_name`),
+/// so the `File` block names the file the daemon really wrote: control
+/// characters dropped, `/` and `\` made `_`, surrounding whitespace and
+/// leading dots dropped, at most [`MAX_NAME_BYTES`] bytes (cut on a
+/// character boundary) with an extension of up to 32 bytes kept.
 pub fn sanitize_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let mut s: String = base
+    let cleaned: String = name
         .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
         .collect();
-    s = s
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches(['.', ' '])
-        .to_string();
-    if s.is_empty() {
-        s = "file".into();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    let cleaned = if cleaned.is_empty() {
+        "attachment"
+    } else {
+        cleaned
+    };
+    if cleaned.len() <= MAX_NAME_BYTES {
+        return cleaned.to_string();
     }
-    if s.chars().count() > 100 {
-        let (stem, ext) = match s.rfind('.') {
-            Some(i) if s.len() - i <= 10 => (&s[..i], &s[i..]),
-            _ => (s.as_str(), ""),
-        };
-        let keep = 100 - ext.chars().count();
-        s = stem.chars().take(keep).collect::<String>() + ext;
+    let (stem, ext) = match cleaned.rfind('.') {
+        Some(i) if i > 0 && cleaned.len() - i <= 32 => (&cleaned[..i], &cleaned[i..]),
+        _ => (cleaned, ""),
+    };
+    let mut end = MAX_NAME_BYTES - ext.len();
+    while !stem.is_char_boundary(end) {
+        end -= 1;
     }
-    s
+    format!("{}{ext}", &stem[..end])
 }
 
 /// The upload path for `name`: under [`ATTACH_DIR`], prefixed with `stamp`
 /// (e.g. a time-based id) so attachments of different messages never
-/// overwrite each other.
+/// overwrite each other. The whole file name goes through
+/// [`sanitize_name`], so the daemon keeps it as is.
 pub fn upload_path(stamp: &str, name: &str) -> String {
-    format!("{ATTACH_DIR}/{stamp}-{}", sanitize_name(name))
+    format!(
+        "{ATTACH_DIR}/{}",
+        sanitize_name(&format!("{stamp}-{}", base_name(name)))
+    )
 }
 
 /// The name for a pasted image: `pasted-<n>.<ext>`.
@@ -178,16 +189,35 @@ mod tests {
     }
 
     #[test]
-    fn names_are_sanitized() {
-        assert_eq!(sanitize_name("C:\\Users\\me\\shot 1.png"), "shot 1.png");
-        assert_eq!(sanitize_name("../../etc/passwd"), "passwd");
+    fn names_are_sanitized_like_the_daemon() {
+        assert_eq!(base_name("C:\\Users\\me\\shot 1.png"), "shot 1.png");
+        assert_eq!(base_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_name(".env"), "env");
-        assert_eq!(sanitize_name("a<b>:c?.txt"), "a_b__c_.txt");
-        assert_eq!(sanitize_name("..."), "file");
+        assert_eq!(sanitize_name("a/b\\c.txt"), "a_b_c.txt");
+        assert_eq!(sanitize_name("line\nbreak.txt"), "linebreak.txt");
+        assert_eq!(sanitize_name(" ..."), "attachment");
+        assert_eq!(sanitize_name("a<b>:c?.txt"), "a<b>:c?.txt");
         let long = format!("{}.tar.gz", "n".repeat(300));
         let s = sanitize_name(&long);
-        assert_eq!(s.chars().count(), 100);
+        assert_eq!(s.len(), MAX_NAME_BYTES);
         assert!(s.ends_with(".gz"));
+    }
+
+    #[test]
+    fn long_non_ascii_names_are_cut_on_a_char_boundary() {
+        // 3-byte characters: the 196 bytes left for the stem are no boundary.
+        let long = format!("{}.png", "日本語".repeat(40));
+        let s = sanitize_name(&long);
+        assert!(s.len() <= MAX_NAME_BYTES, "{}", s.len());
+        assert!(s.ends_with(".png"));
+        // 196 bytes of stem room, cut back to 195 (65 characters).
+        assert_eq!(s.len(), 199);
+        // Idempotent: the daemon keeps what we send.
+        assert_eq!(sanitize_name(&s), s);
+        let path = upload_path("k3", &long);
+        let name = path.strip_prefix(".vibe/attachments/").unwrap();
+        assert_eq!(sanitize_name(name), name);
+        assert!(name.len() <= MAX_NAME_BYTES && name.starts_with("k3-"));
     }
 
     #[test]
