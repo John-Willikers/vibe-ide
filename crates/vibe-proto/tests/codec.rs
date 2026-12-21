@@ -245,6 +245,16 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::ListArchived {
             project_id: "my-app".into(),
         },
+        ClientMsg::ChatHistory {
+            session_id: sid(),
+            before: None,
+            limit: 200,
+        },
+        ClientMsg::ChatHistory {
+            session_id: sid(),
+            before: Some(42),
+            limit: 50,
+        },
     ]
 }
 
@@ -620,6 +630,87 @@ fn server_samples() -> Vec<ServerMsg> {
         additions: 40,
         deletions: 2,
     }]));
+    let chat = vec![
+        ChatEvent::UserMessage {
+            id: "u1".into(),
+            blocks: vec![
+                ContentBlock::Text("look".into()),
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: vec![0x89, b'P', b'N', b'G'],
+                },
+                ContentBlock::File {
+                    name: "a.log".into(),
+                    path: ".vibe/attachments/a.log".into(),
+                },
+            ],
+        },
+        ChatEvent::AssistantStart {
+            id: "msg_1".into(),
+            parent_tool_use_id: None,
+            model: "claude-opus-5-5".into(),
+        },
+        ChatEvent::ThinkingDelta {
+            id: "msg_1".into(),
+            text: String::new(),
+        },
+        ChatEvent::TextDelta {
+            id: "msg_1".into(),
+            text: "pine".into(),
+        },
+        ChatEvent::ToolUse {
+            id: "msg_1".into(),
+            tool_use_id: "toolu_1".into(),
+            name: "Read".into(),
+            input_json: r#"{"file_path":"/a"}"#.into(),
+            parent_tool_use_id: Some("toolu_0".into()),
+        },
+        ChatEvent::ToolResult {
+            tool_use_id: "toolu_1".into(),
+            is_error: false,
+            content_text: "ok".into(),
+            parent_tool_use_id: None,
+        },
+        ChatEvent::AssistantEnd { id: "msg_1".into() },
+        ChatEvent::TurnResult(TurnResult {
+            is_error: false,
+            subtype: "success".into(),
+            interrupted: false,
+            duration_ms: 3343,
+            cost_usd_micros: Some(251_392),
+            input_tokens: 2,
+            output_tokens: 6,
+            cache_read_tokens: 100,
+            cache_creation_tokens: 3,
+            num_turns: 1,
+            text: "pineapple".into(),
+        }),
+        ChatEvent::Error {
+            message: "boom".into(),
+        },
+        ChatEvent::Status {
+            text: "retrying".into(),
+        },
+    ];
+    for (i, event) in chat.iter().enumerate() {
+        v.push(ServerMsg::ChatEvent {
+            session_id: sid(),
+            seq: i as u64,
+            event: event.clone(),
+        });
+    }
+    v.push(ServerMsg::ChatHistory {
+        session_id: sid(),
+        events: chat
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| ChatEntry {
+                seq: i as u64 + 1,
+                event,
+            })
+            .collect(),
+        has_more: true,
+    });
     v
 }
 
