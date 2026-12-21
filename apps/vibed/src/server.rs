@@ -69,6 +69,8 @@ pub(crate) struct State {
     pub stats: Arc<Stats>,
     /// Recently diffed file text, for `ExpandDiff`.
     pub diff_cache: crate::diff::DiffCache,
+    /// Sessions with a merge in flight (one at a time per session).
+    pub merging: crate::merge::MergeLocks,
 }
 
 impl State {
@@ -256,6 +258,7 @@ impl Server {
             watcher,
             stats: Arc::new(Stats::default()),
             diff_cache: Default::default(),
+            merging: Default::default(),
         });
         Ok(Self {
             state,

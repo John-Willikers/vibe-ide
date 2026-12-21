@@ -556,7 +556,7 @@ fn server_samples() -> Vec<ServerMsg> {
         session_id: sid(),
         event,
     }));
-    v.push(ServerMsg::MergePreview(MergePreview {
+    v.push(ServerMsg::MergePreview(Box::new(MergePreview {
         session_id: sid(),
         base: "master".into(),
         branch: "vibe/0b6c3a0e".into(),
@@ -572,7 +572,7 @@ fn server_samples() -> Vec<ServerMsg> {
         suggested_body: "Generated in Vibe IDE".into(),
         pr_url: None,
         merged: false,
-    }));
+    })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),
         (PrState::Merged, PrMergeable::Unknown),

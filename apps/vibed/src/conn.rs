@@ -55,6 +55,7 @@ use vibe_proto::{
 
 use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
+use crate::merge;
 use crate::server::{State, error_code};
 
 /// Inbound frame limit until a valid `Hello`.
@@ -111,6 +112,12 @@ impl From<FileError> for Fail {
 
 impl From<DiffError> for Fail {
     fn from(e: DiffError) -> Self {
+        Self::new(e.code, e.message)
+    }
+}
+
+impl From<crate::merge::MergeFail> for Fail {
+    fn from(e: crate::merge::MergeFail) -> Self {
         Self::new(e.code, e.message)
     }
 }
@@ -658,6 +665,22 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             paths,
             mode,
         } => diff::get_diff_files(state, &session_id, &paths, mode)?,
+        ClientMsg::MergePreview { session_id } => {
+            ServerMsg::MergePreview(Box::new(merge::preview(state, &session_id)?))
+        }
+        ClientMsg::Merge {
+            session_id,
+            strategy,
+        } => ServerMsg::MergeResult(merge::merge(state, &session_id, strategy)?),
+        ClientMsg::PrStatus { session_id } => {
+            ServerMsg::PrStatus(merge::pr_status(state, &session_id)?)
+        }
+        ClientMsg::MergePr { session_id, method } => {
+            ServerMsg::MergeResult(merge::merge_pr(state, &session_id, method)?)
+        }
+        ClientMsg::ListArchived { project_id } => {
+            ServerMsg::Archived(merge::archived(state, &project_id)?)
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -680,7 +703,6 @@ fn request_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::Interrupt { .. } => "Interrupt",
         ClientMsg::SwitchView { .. } => "SwitchView",
         ClientMsg::PermissionReply { .. } => "PermissionReply",
-        ClientMsg::Merge { .. } => "Merge",
         ClientMsg::UploadFile { .. } => "UploadFile",
         _ => "request",
     }

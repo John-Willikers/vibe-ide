@@ -254,8 +254,9 @@ pub enum ServerMsg {
         rows: Vec<DiffRow>,
         split: Vec<SplitRow>,
     },
-    /// Reply to [`ClientMsg::MergePreview`].
-    MergePreview(MergePreview),
+    /// Reply to [`ClientMsg::MergePreview`] (boxed: it's large, and boxing
+    /// doesn't change the encoding).
+    MergePreview(Box<MergePreview>),
     /// Reply to [`ClientMsg::PrStatus`].
     PrStatus(PrStatus),
     /// Reply to [`ClientMsg::ListArchived`], newest first.

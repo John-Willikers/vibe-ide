@@ -19,6 +19,7 @@ mod conn;
 mod diff;
 pub mod files;
 pub mod lock;
+pub mod merge;
 pub mod server;
 
 pub use conn::PRE_AUTH_MAX_FRAME;

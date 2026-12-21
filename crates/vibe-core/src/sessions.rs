@@ -542,11 +542,8 @@ impl SessionManager {
     fn archive_record(&self, record: ArchiveRecord) -> Result<()> {
         let _guard = self.archive.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.config.state_dir.join(ARCHIVE_FILE);
-        let mut file = match load_archive(&path) {
-            Ok(f) => f,
-            // Never overwrite a file we can't read; keep it for the user.
-            Err(e) => return Err(e),
-        };
+        // A file we can't read is never overwritten; keep it for the user.
+        let mut file = load_archive(&path)?;
         file.sessions.retain(|r| r.id != record.id);
         file.sessions.push(record);
         if file.sessions.len() > ARCHIVE_MAX {
