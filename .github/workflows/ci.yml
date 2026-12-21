@@ -1,8 +1,12 @@
 name: CI
 
-# Pull requests get fast checks only (fmt, clippy, tests, and a type-check of
-# the GUI on macOS/Windows). Release builds for download run on master pushes
-# and by hand (Actions → CI → Run workflow).
+# Every PR and master push gets:
+#   - checks: fmt, clippy, tests (Linux), type-check + portable tests
+#     (macOS, Windows), the Whisper speech test on all three;
+#   - a Windows installer, built in parallel with the checks, uploaded as
+#     artifacts and linked from a sticky PR comment.
+# macOS/Linux GUI builds run only by hand (Actions → CI → Run workflow) and
+# for tagged releases (release.yml).
 on:
   push:
     branches: [master]
@@ -11,9 +15,14 @@ on:
 
 # A new push to the same PR cancels the run still in progress. Master and
 # manual runs always finish, so every master commit gets its build artifacts.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# This is set per job, not for the whole workflow: with one workflow-level
+# group the new run stays pending until every job of the old one has
+# stopped, and a macOS job cancelled just as it got a runner once held the
+# next Windows installer back for 5 minutes. Each job's group names the job
+# literally (github.job is empty when job-level concurrency is evaluated).
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,11 +33,25 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
 
+# Caching (Swatinem/rust-cache): each job has a fixed `shared-key`, so a PR
+# restores master's cache for the same job (PRs can read the default
+# branch's caches). Check jobs save only on master: PR copies of the same
+# ~1 GB caches were pushing the repo past GitHub's 10 GB limit and evicting
+# master's. The installer and vibed-linux jobs may also save on a PR, which
+# only happens when the PR changes dependencies (an exact key hit never
+# saves), so later pushes to that PR stay warm.
+# rust-cache keys on Cargo.lock and member manifests but not on the root
+# Cargo.toml's [profile.*] tables: after a profile change it would restore
+# stale artifacts as a "full match" and never save a fresh cache. The "Hash
+# Cargo profiles" step puts a hash of those tables in its key (env-vars).
 jobs:
   # Everything: the daemon, the GUI and all tests. The Xvfb screenshot
   # scripts (scripts/*-shot.sh) need a Vulkan-capable X server and are not
   # run here.
   linux:
+    concurrency:
+      group: ci-${{ github.ref }}-linux
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +66,15 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: rui314/setup-mold@v1
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
+          shared-key: linux
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -60,15 +91,24 @@ jobs:
 
   # Type-check the GUI and daemon on macOS; test the portable crates.
   macos:
+    concurrency:
+      group: ci-${{ github.ref }}-macos
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
+          shared-key: macos
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check -p vibe-gui -p vibed
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-agent -p vibe-voice
-      # Local Whisper end to end: download tiny.en (cached, hash-checked)
-      # and transcribe a speech clip with the whisper.cpp built here.
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/whisper-models
@@ -81,20 +121,28 @@ jobs:
   # Type-check the GUI on Windows (no local daemon there; it connects with
   # --remote); test the portable crates.
   windows:
+    concurrency:
+      group: ci-${{ github.ref }}-windows
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
       - name: libclang for bindgen
-        if: runner.os == 'Windows'
         shell: pwsh
         run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
+          shared-key: windows
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check -p vibe-gui
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
-      # Local Whisper end to end: download tiny.en (cached, hash-checked)
-      # and transcribe a speech clip with the whisper.cpp built here.
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/whisper-models
@@ -107,18 +155,27 @@ jobs:
   # The Linux daemon that ships inside every GUI artifact: the GUI uploads
   # it to servers that lack a matching one (apps/vibe-gui/src/bootstrap.rs).
   # cargo-zigbuild against glibc 2.31 (Ubuntu 20.04+), x86_64 and aarch64.
-  # Master pushes and manual runs only, like `build`.
+  # Runs on every event: the Windows installer bundles it. It is short
+  # (~3 min) and the installer job only picks it up after its own, much
+  # longer, compile, so nothing waits on it.
   vibed-linux:
-    if: github.event_name != 'pull_request'
+    concurrency:
+      group: ci-${{ github.ref }}-vibed-linux
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: vibed-linux
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
+          shared-key: vibed-linux
+          cache-on-failure: true
       - name: Install cargo-zigbuild
         run: |
           pip3 install --user cargo-zigbuild
@@ -131,18 +188,163 @@ jobs:
             cp "target/$arch-unknown-linux-gnu/release/vibed" "dist/vibed-linux-$arch"
           done
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vibed-linux
           path: dist/*
           if-no-files-found: error
 
-  # Downloadable release builds: master pushes and manual runs only. Each
-  # holds the GUI, vibed-linux-x86_64 and vibed-linux-aarch64 (uploaded to
-  # servers by the GUI) and, on Linux/macOS, a local `vibed`.
-  build:
-    if: github.event_name != 'pull_request'
-    needs: [linux, macos, windows, vibed-linux]
+  # The Windows installer for every PR and master push, built alongside the
+  # checks (not after them) with the ci-release profile (Cargo.toml) and
+  # rust-lld. It waits for vibed-linux only after compiling, by polling for
+  # that job's artifact, so the two never run back to back.
+  windows-installer:
+    concurrency:
+      group: ci-${{ github.ref }}-windows-installer
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read # poll this run's artifacts / jobs
+      pull-requests: write # the sticky PR comment
+    env:
+      # LLVM's linker, shipped with rustup. Measured on the runner: links
+      # vibe-gui.exe in ~2.7 s vs ~3.6 s for MSVC link.exe, and every build
+      # script / proc macro links faster on a cold build. CI only; local
+      # builds and tagged releases keep link.exe.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@v4
+      # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
+      - name: libclang for bindgen
+        shell: pwsh
+        run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
+          shared-key: windows-ci-release
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --locked --profile ci-release -p vibe-gui
+      # Starts (all DLLs resolve) and prints its version, no window.
+      - name: Smoke test
+        shell: bash
+        run: target/ci-release/vibe-gui.exe --version
+      - name: Wait for vibed-linux
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for _ in $(seq 1 120); do
+            n=$(gh api "$api/artifacts" --jq '[.artifacts[] | select(.name == "vibed-linux")] | length')
+            if [ "$n" -gt 0 ]; then echo "vibed-linux is ready"; exit 0; fi
+            state=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+              --jq '.jobs[] | select(.name == "vibed-linux") | .conclusion // ""')
+            case "$state" in
+              failure|cancelled|skipped) echo "::error::vibed-linux $state"; exit 1 ;;
+            esac
+            echo "waiting for vibed-linux..."
+            sleep 10
+          done
+          echo "::error::timed out waiting for vibed-linux"
+          exit 1
+      - uses: actions/download-artifact@v8
+        with:
+          name: vibed-linux
+          path: vibed-linux
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging/windows/package.sh target/ci-release vibed-linux
+          echo "setup=$(ls dist/VibeIDE-Setup-*.exe)" >> "$GITHUB_OUTPUT"
+          echo "portable=$(ls dist/vibe-ide-*-portable.zip)" >> "$GITHUB_OUTPUT"
+      # The installer as a plain .exe (no zip around it): one click on
+      # Windows. Named after the file, e.g. VibeIDE-Setup-0.1.0-x86_64.exe.
+      - uses: actions/upload-artifact@v7
+        id: setup-exe
+        with:
+          path: ${{ steps.package.outputs.setup }}
+          archive: false
+          if-no-files-found: error
+      # The same installer under the fixed name links and scripts use.
+      - uses: actions/upload-artifact@v7
+        id: installer
+        with:
+          name: vibe-ide-windows-installer
+          path: ${{ steps.package.outputs.setup }}
+          compression-level: 0 # already lzma2-compressed
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        id: portable
+        with:
+          path: ${{ steps.package.outputs.portable }}
+          archive: false
+          if-no-files-found: error
+      # One comment per PR, edited in place on every push.
+      - name: PR comment
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true # read-only token on fork PRs
+        uses: actions/github-script@v9
+        env:
+          JOB_STATUS: ${{ job.status }}
+          SETUP_URL: ${{ steps.setup-exe.outputs.artifact-url }}
+          INSTALLER_URL: ${{ steps.installer.outputs.artifact-url }}
+          PORTABLE_URL: ${{ steps.portable.outputs.artifact-url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const marker = '<!-- vibe-ide-windows-installer -->';
+            const e = process.env;
+            const sha = e.HEAD_SHA.slice(0, 7);
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const when = new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', dateStyle: 'medium', timeStyle: 'short' });
+            let body;
+            if (e.JOB_STATUS === 'success' && e.SETUP_URL) {
+              body = [
+                marker,
+                `### Windows installer for ${sha}`,
+                '',
+                `**[Download the installer](${e.SETUP_URL})** (VibeIDE-Setup .exe)`,
+                '',
+                `Also: [portable zip](${e.PORTABLE_URL}) · [vibe-ide-windows-installer](${e.INSTALLER_URL}) · [run](${run})`,
+                '',
+                `<sub>Built ${when} (America/Chicago), ci-release profile. Sign in to GitHub to download. This comment updates on every push.</sub>`,
+              ].join('\n');
+            } else {
+              body = [
+                marker,
+                `### Windows installer for ${sha}: ${e.JOB_STATUS}`,
+                '',
+                `No installer for this commit. See the [run](${run}).`,
+              ].join('\n');
+            }
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const mine = comments.find(c => c.body && c.body.includes(marker));
+            if (mine) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  # macOS and Linux GUI builds: manual runs only. Tagged releases build
+  # every platform with the full release profile (release.yml).
+  gui-builds:
+    concurrency:
+      group: ci-${{ github.ref }}-gui-builds-${{ matrix.name }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    if: github.event_name == 'workflow_dispatch'
+    needs: vibed-linux
     strategy:
       fail-fast: false
       matrix:
@@ -154,17 +356,9 @@ jobs:
           - os: macos-latest
             name: vibe-gui-macos-arm64
             packages: -p vibe-gui -p vibed
-          - os: windows-latest
-            name: vibe-gui-windows-x86_64
-            packages: -p vibe-gui
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
-      - name: libclang for bindgen
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - name: System libraries for gpui
         if: runner.os == 'Linux'
         run: |
@@ -174,27 +368,28 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libasound2-dev \
             libx11-xcb-dev libxcb-xkb-dev
       - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release
-      - run: cargo build --release ${{ matrix.packages }}
-      # Starts (all DLLs/dylibs resolve) and prints its version, no window.
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
+          shared-key: ${{ runner.os }}-ci-release
+          cache-on-failure: true
+      - run: cargo build --locked --profile ci-release ${{ matrix.packages }}
       - name: Smoke test
-        shell: bash
-        run: |
-          ls -l target/release/vibe-gui target/release/vibe-gui.exe 2>/dev/null || true
-          target/release/vibe-gui --version
-      - uses: actions/download-artifact@v4
+        run: target/ci-release/vibe-gui --version
+      - uses: actions/download-artifact@v8
         with:
           name: vibed-linux
           path: dist
       - name: Collect files
-        shell: bash
         run: |
           set -euo pipefail
-          bin=target/release
+          bin=target/ci-release
           case "${{ runner.os }}" in
-            Windows) cp "$bin/vibe-gui.exe" dist/ ;;
             macOS) cp "$bin/vibe-gui" "$bin/vibed" dist/ ;;
             Linux)
               cp "$bin/vibe-gui" dist/
@@ -202,20 +397,8 @@ jobs:
               ;;
           esac
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: dist/*
-          if-no-files-found: error
-      # The Windows installer (Inno Setup, packaging/windows/), so the
-      # latest master build can be installed like a release.
-      - name: Windows installer
-        if: runner.os == 'Windows'
-        shell: bash
-        run: DIST=installer packaging/windows/package.sh target/release dist
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: vibe-ide-windows-installer
-          path: installer/VibeIDE-Setup-*.exe
           if-no-files-found: error
