@@ -20,6 +20,7 @@ mod conn;
 mod diff;
 pub mod files;
 mod hooks;
+mod limits;
 pub mod lock;
 pub mod merge;
 pub mod server;

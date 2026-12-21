@@ -86,6 +86,8 @@ pub(crate) struct State {
     pub config_edit: Mutex<()>,
     /// New app builds for the clients (see `crate::updates`).
     pub updater: Arc<crate::updates::Updater>,
+    /// Plan limits agents reported (see `crate::limits`).
+    pub limits: Arc<crate::limits::Limits>,
 }
 
 /// Something every client should hear about.
@@ -361,6 +363,7 @@ impl Server {
             update_opts,
             sessions.agent_path().map(|p| p.to_os_string()),
         );
+        let limits = Arc::new(crate::limits::Limits::open(&config.state_dir));
         let state = Arc::new(State {
             config,
             projects,
@@ -378,6 +381,7 @@ impl Server {
             telemetry: Telemetry::new(hooks::default_transcript_root()),
             config_edit: Mutex::new(()),
             updater,
+            limits,
         });
         Ok(Self {
             state,
@@ -607,7 +611,20 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
             }
-            Ok(ChatNotice::RateLimit { .. }) => {}
+            Ok(ChatNotice::RateLimit { session_id, limit }) => {
+                let st = Arc::clone(&state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    // Keyed by the session's agent; a session gone by now
+                    // was most likely Claude (the only agent that reports).
+                    let agent = st
+                        .sessions
+                        .get(&session_id)
+                        .map(|i| i.agent)
+                        .unwrap_or_else(|_| "claude".into());
+                    st.limits.apply(&agent, &limit, crate::limits::now_secs());
+                })
+                .await;
+            }
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
             }
