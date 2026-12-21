@@ -1358,3 +1358,61 @@ async fn input_order_survives_detach_with_a_single_writer() {
     assert_eq!(d.stats.input_writers_started(), 1);
     d.shutdown().await;
 }
+
+/// The poller only re-reads git for a session whose output moved, except
+/// for a periodic refresh that catches changes made without any output.
+#[tokio::test(flavor = "multi_thread")]
+async fn poller_skips_quiet_sessions_until_the_periodic_refresh() {
+    let refresh = Duration::from_secs(3);
+    let dirs = Dirs::new();
+    let server = vibed::Server::bind(&dirs.state())
+        .await
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(50))
+        .with_files_refresh(refresh);
+    let sock = server.socket_path().to_path_buf();
+    let stats = server.stats();
+    let (stop, rx) = oneshot::channel();
+    let join = tokio::spawn(server.run(async {
+        let _ = rx.await;
+    }));
+    let d = Daemon {
+        dirs,
+        sock,
+        stats,
+        stop: Some(stop),
+        join: Some(join),
+    };
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    // Prints "hi" once, then stays silent.
+    let info = create_session(&c, "demo", Some("deaf")).await;
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("hi")).await;
+    // Let the poller see the final offset.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let written = Instant::now();
+    std::fs::write(Path::new(&info.worktree_path).join("quiet.txt"), "x\n").unwrap();
+    let deadline = written + T;
+    let seen = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::SessionUpdated(s))))
+                if s.id == info.id && s.files.iter().any(|f| f.path == "quiet.txt") =>
+            {
+                break written.elapsed();
+            }
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => panic!("quiet change never reported"),
+        }
+    };
+    assert!(
+        seen >= Duration::from_millis(1500),
+        "change without output must wait for the refresh, seen after {seen:?}"
+    );
+    assert!(seen <= refresh + Duration::from_secs(2), "{seen:?}");
+    d.shutdown().await;
+}

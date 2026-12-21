@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use anyhow::Context;
@@ -24,6 +24,10 @@ use crate::lock::DaemonLock;
 pub const SOCKET_FILE: &str = "vibed.sock";
 /// How often sessions are polled for status/title/file changes.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// A live session whose output hasn't moved still has its changed files
+/// re-read this often, so changes made without terminal output (e.g. a
+/// commit from another shell) show up.
+pub const FILES_REFRESH: Duration = Duration::from_secs(10);
 /// `SessionUpdated` events buffered per connection before it lags.
 const UPDATES_CAPACITY: usize = 256;
 
@@ -75,6 +79,7 @@ impl State {
 pub struct Server {
     state: Arc<State>,
     poll_interval: Duration,
+    files_refresh: Duration,
     listener: UnixListener,
     socket_path: PathBuf,
     lock: DaemonLock,
@@ -139,6 +144,7 @@ impl Server {
         Ok(Self {
             state,
             poll_interval: POLL_INTERVAL,
+            files_refresh: FILES_REFRESH,
             listener,
             socket_path,
             lock,
@@ -149,6 +155,13 @@ impl Server {
     /// [`POLL_INTERVAL`]). Mostly for tests.
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Change how long a live session with no new output may go without
+    /// its changed files being re-read (default [`FILES_REFRESH`]).
+    pub fn with_files_refresh(mut self, refresh: Duration) -> Self {
+        self.files_refresh = refresh;
         self
     }
 
@@ -171,11 +184,16 @@ impl Server {
         let Server {
             state,
             poll_interval,
+            files_refresh,
             listener,
             socket_path,
             lock,
         } = self;
-        let poller = tokio::spawn(poll_sessions(Arc::clone(&state), poll_interval));
+        let poller = tokio::spawn(poll_sessions(
+            Arc::clone(&state),
+            poll_interval,
+            files_refresh,
+        ));
         let mut conns = JoinSet::new();
         tokio::pin!(shutdown);
 
@@ -210,40 +228,63 @@ impl Server {
 /// files with the previous poll and broadcast `SessionUpdated` on change.
 /// Sessions that disappeared are announced once with status `Ended`.
 ///
-/// Phase 1 stopgap: Phase 3/4 replace polling with file watchers and hooks.
+/// `changed_files` costs a few git calls, so a live session is only re-read
+/// when its PTY output offset moved since its last read (agents print while
+/// they work), when it just stopped running (a final read), or at least
+/// every `files_refresh` (changes made without output, e.g. from another
+/// shell). Sessions that aren't running keep their last view.
 ///
-/// TODO: skip `changed_files` (a git call per live session per tick) for
-/// sessions whose PTY output offset hasn't advanced since the last poll.
-/// vibe-core doesn't expose the current offset cheaply yet (only through
-/// `attach`, which may build a snapshot); add e.g.
-/// `SessionManager::output_offset(id)` and use it here.
-async fn poll_sessions(state: Arc<State>, interval: Duration) {
+/// Phase 1 stopgap: Phase 3/4 replace polling with file watchers and hooks.
+async fn poll_sessions(state: Arc<State>, interval: Duration, files_refresh: Duration) {
     let mut last: HashMap<String, SessionInfo> = HashMap::new();
+    // Session id -> (output offset, when) at its last `changed_files`.
+    let mut read_at: HashMap<String, (u64, Instant)> = HashMap::new();
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let st = Arc::clone(&state);
-        let prev_files: HashMap<String, Vec<ChangedFile>> = last
+        let prev: HashMap<String, (bool, Vec<ChangedFile>)> = last
             .iter()
-            .map(|(id, s)| (id.clone(), s.files.clone()))
+            .map(|(id, s)| (id.clone(), (is_live(&s.status), s.files.clone())))
             .collect();
-        let Ok(current) = tokio::task::spawn_blocking(move || {
+        let mut marks = std::mem::take(&mut read_at);
+        let Ok((current, marks)) = tokio::task::spawn_blocking(move || {
             let mut out = st.sessions.list(None);
+            let mut next_marks = HashMap::with_capacity(out.len());
             for s in &mut out {
-                s.files = if is_live(&s.status) {
-                    st.sessions.changed_files(&s.id).unwrap_or_default()
-                } else {
-                    // Not running: nothing changes the worktree; keep the last view.
-                    prev_files.get(&s.id).cloned().unwrap_or_default()
+                let (was_live, old_files) = match prev.get(&s.id) {
+                    Some((live, files)) => (Some(*live), Some(files)),
+                    None => (None, None),
                 };
+                let live = is_live(&s.status);
+                let offset = st.sessions.output_offset(&s.id).unwrap_or(0);
+                let mark = marks.remove(&s.id);
+                let due = match (mark, old_files) {
+                    (Some((at, when)), Some(_)) => {
+                        (live && (at != offset || when.elapsed() >= files_refresh))
+                            || (was_live == Some(true) && !live)
+                    }
+                    // First sight of the session: read once whatever its state.
+                    _ => true,
+                };
+                if due {
+                    s.files = st.sessions.changed_files(&s.id).unwrap_or_default();
+                    next_marks.insert(s.id.clone(), (offset, Instant::now()));
+                } else {
+                    s.files = old_files.cloned().unwrap_or_default();
+                    if let Some(m) = mark {
+                        next_marks.insert(s.id.clone(), m);
+                    }
+                }
             }
-            out
+            (out, next_marks)
         })
         .await
         else {
             continue;
         };
+        read_at = marks;
 
         let mut seen = HashMap::with_capacity(current.len());
         for info in current {
