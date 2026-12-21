@@ -68,30 +68,59 @@ jobs:
       - run: cargo check -p vibe-gui
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff
 
-  # Downloadable release builds: master pushes and manual runs only.
+  # The Linux daemon that ships inside every GUI artifact: the GUI uploads
+  # it to servers that lack a matching one (apps/vibe-gui/src/bootstrap.rs).
+  # cargo-zigbuild against glibc 2.31 (Ubuntu 20.04+), x86_64 and aarch64.
+  # Master pushes and manual runs only, like `build`.
+  vibed-linux:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vibed-linux
+      - name: Install cargo-zigbuild
+        run: |
+          pip3 install --user cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          mkdir -p dist
+          for arch in x86_64 aarch64; do
+            cargo zigbuild --release --locked --target "$arch-unknown-linux-gnu.2.31" -p vibed
+            cp "target/$arch-unknown-linux-gnu/release/vibed" "dist/vibed-linux-$arch"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibed-linux
+          path: dist/*
+          if-no-files-found: error
+
+  # Downloadable release builds: master pushes and manual runs only. Each
+  # holds the GUI, vibed-linux-x86_64 and vibed-linux-aarch64 (uploaded to
+  # servers by the GUI) and, on Linux/macOS, a local `vibed`.
   build:
     if: github.event_name != 'pull_request'
-    needs: [linux, macos, windows]
+    needs: [linux, macos, windows, vibed-linux]
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The local vibed is the portable vibed-linux-x86_64.
           - os: ubuntu-latest
             name: vibe-gui-linux-x86_64
-            packages: -p vibe-gui -p vibed
-            files: |
-              target/release/vibe-gui
-              target/release/vibed
+            packages: -p vibe-gui
           - os: macos-latest
             name: vibe-gui-macos-arm64
             packages: -p vibe-gui -p vibed
-            files: |
-              target/release/vibe-gui
-              target/release/vibed
           - os: windows-latest
             name: vibe-gui-windows-x86_64
             packages: -p vibe-gui
-            files: target/release/vibe-gui.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -108,8 +137,27 @@ jobs:
         with:
           key: release
       - run: cargo build --release ${{ matrix.packages }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: vibed-linux
+          path: dist
+      - name: Collect files
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=target/release
+          case "${{ runner.os }}" in
+            Windows) cp "$bin/vibe-gui.exe" dist/ ;;
+            macOS) cp "$bin/vibe-gui" "$bin/vibed" dist/ ;;
+            Linux)
+              cp "$bin/vibe-gui" dist/
+              cp dist/vibed-linux-x86_64 dist/vibed
+              ;;
+          esac
+          chmod 755 dist/vibed-linux-* dist/vibed 2>/dev/null || true
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.files }}
+          path: dist/*
           if-no-files-found: error
