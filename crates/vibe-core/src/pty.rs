@@ -363,6 +363,7 @@ fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
 }
 
 /// Close-on-exec pipe as (read end, write end).
+#[cfg(target_os = "linux")]
 fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` is a valid 2-element array for pipe2 to fill.
@@ -371,6 +372,28 @@ fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: both are freshly created descriptors owned by us.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Close-on-exec pipe as (read end, write end). No `pipe2` here (macOS):
+/// `pipe` then `FD_CLOEXEC`. Not atomic against a concurrent fork+exec in
+/// another thread, which could inherit the fds for that instant; harmless
+/// here (the pipe only wakes a poll loop).
+#[cfg(not(target_os = "linux"))]
+fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe to fill.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both are freshly created descriptors owned by us.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [&r, &w] {
+        // SAFETY: fcntl on a valid owned fd; takes no pointers.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((r, w))
 }
 
 /// Block until `pid` has exited, without reaping it.

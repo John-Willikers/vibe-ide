@@ -9,6 +9,10 @@
 //!
 //! The binary is a thin CLI over [`Server`] and [`bridge::run`]; tests run
 //! the server in-process.
+//!
+//! Platforms: Linux and macOS. The library is empty elsewhere and the
+//! binary only prints that the platform is unsupported.
+#![cfg(unix)]
 
 pub mod bridge;
 mod conn;
@@ -19,4 +23,4 @@ pub mod server;
 pub use conn::PRE_AUTH_MAX_FRAME;
 pub use lock::{DaemonLock, LOCK_FILE, LockError};
 pub use server::Server;
-pub use vibe_core::socket::{SOCKET_FILE, prepare_socket_path, socket_path};
+pub use vibe_core::socket::{MAX_SOCKET_PATH, SOCKET_FILE, prepare_socket_path, socket_path};

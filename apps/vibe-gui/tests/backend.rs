@@ -1,5 +1,6 @@
 //! The GUI's backend bridge against an in-process `vibed` on a temp state
-//! dir (never the real `~/.vibe` or `~/vibed`).
+//! dir (never the real `~/.vibe` or `~/vibed`). Unix only: so is the daemon.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

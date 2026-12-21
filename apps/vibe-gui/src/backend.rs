@@ -212,6 +212,15 @@ fn handshake_error(target: &Target, e: TransportError) -> anyhow::Error {
 /// Open the byte stream to the daemon (no handshake yet).
 async fn open(target: &Target, vibed: &Path) -> anyhow::Result<Client> {
     match target {
+        #[cfg(not(unix))]
+        Target::Local { .. } => {
+            let _ = vibed;
+            anyhow::bail!(
+                "a local daemon is not supported on this platform yet; \
+                 connect to one over ssh with `--remote HOST`"
+            )
+        }
+        #[cfg(unix)]
         Target::Local { state_dir } => {
             match local_socket(state_dir) {
                 Ok(sock) => match Client::connect_unix(&sock).await {
@@ -248,7 +257,7 @@ pub fn local_socket(state_dir: &Path) -> anyhow::Result<PathBuf> {
         Err(e) => return Err(e.into()),
     };
     // `parse`, not `load`: the GUI must not create the daemon's directories.
-    let config = vibe_core::Config::parse(state_dir, &text)?;
+    let config = vibe_config::Config::parse(state_dir, &text)?;
     Ok(config.socket_path()?)
 }
 

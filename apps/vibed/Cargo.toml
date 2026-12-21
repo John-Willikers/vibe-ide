@@ -13,7 +13,8 @@ path = "src/lib.rs"
 name = "vibed"
 path = "src/main.rs"
 
-[dependencies]
+# The daemon is unix-only (Linux, macOS); elsewhere the binary is a stub.
+[target.'cfg(unix)'.dependencies]
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
@@ -26,6 +27,6 @@ vibe-core.workspace = true
 vibe-git.workspace = true
 vibe-proto.workspace = true
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 tempfile.workspace = true
 vibe-transport.workspace = true

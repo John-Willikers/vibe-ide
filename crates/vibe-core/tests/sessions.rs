@@ -2,6 +2,7 @@
 //! running small `sh` scripts as fake agents.
 //!
 //! Like `tests/projects.rs`, git is pointed at an empty global config.
+#![cfg(unix)] // the daemon is unix-only
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -717,48 +718,6 @@ fn corrupted_sessions_file_is_an_error() {
     let fx = Fixture::new();
     std::fs::write(fx.state.path().join("sessions.json"), "{nope").unwrap();
     assert!(SessionManager::new(fx.config(), fx.projects.clone(), Arc::new(CliGit)).is_err());
-}
-
-// ------------------------------------------------------------------ config
-
-#[test]
-fn default_config_launches_claude_skipping_permissions() {
-    let c = Config::for_dirs("/r".into(), "/s".into());
-    assert_eq!(c.default_agent, "claude");
-    let args = c.agents["claude"].render_args("SID", false, &[]);
-    assert_eq!(c.agents["claude"].command, "claude");
-    assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
-    let i = args.iter().position(|a| a == "--session-id").unwrap();
-    assert_eq!(args[i + 1], "SID");
-}
-
-#[test]
-fn config_toml_agents_merge_over_builtins() {
-    let text = r#"
-        projects_root = "/tmp/x"
-        default_agent = "aider"
-
-        [agents.aider]
-        command = "aider"
-        args = ["--yes", "{session_id}"]
-
-        [agents.claude]
-        command = "/opt/bin/claude"
-    "#;
-    let c = Config::parse(Path::new("/s"), text).unwrap();
-    assert_eq!(c.default_agent, "aider");
-    assert_eq!(
-        c.agents["aider"].render_args("S", false, &[]),
-        ["--yes", "S"]
-    );
-    assert_eq!(c.agents["claude"].command, "/opt/bin/claude");
-    assert_eq!(c.agents["claude"].args, AgentSpec::claude().args);
-}
-
-#[test]
-fn config_rejects_unknown_default_agent_and_commandless_agent() {
-    assert!(Config::parse(Path::new("/s"), "default_agent = \"ghost\"").is_err());
-    assert!(Config::parse(Path::new("/s"), "[agents.x]\nargs = []").is_err());
 }
 
 // ------------------------------------------------- terminal query replies

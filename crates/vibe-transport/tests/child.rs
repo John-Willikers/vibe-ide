@@ -1,6 +1,7 @@
 //! `Client::connect_command` owns its child: dropping the last client
 //! kills it, so a closed GUI connection never leaks a `vibed attach` / ssh.
 
+#![cfg(target_os = "linux")] // checks liveness via /proc
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;

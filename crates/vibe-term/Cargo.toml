@@ -7,5 +7,6 @@ description = "GUI-independent terminal model for the Vibe IDE client: grid, col
 [dependencies]
 alacritty_terminal.workspace = true
 
-[dev-dependencies]
+# Cross-checks against the daemon's snapshot (vibe-core is unix-only).
+[target.'cfg(unix)'.dev-dependencies]
 vibe-core.workspace = true

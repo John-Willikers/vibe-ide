@@ -39,3 +39,14 @@ pub enum CoreError {
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+impl From<vibe_config::ConfigError> for CoreError {
+    fn from(e: vibe_config::ConfigError) -> Self {
+        match e {
+            vibe_config::ConfigError::Io(e) => CoreError::Io(e),
+            vibe_config::ConfigError::Invalid(m) | vibe_config::ConfigError::Unsupported(m) => {
+                CoreError::Config(m)
+            }
+        }
+    }
+}

@@ -43,6 +43,7 @@ anyhow = "=1.0.105"
 tempfile = "=3.27.0"
 vibe-proto = { path = "crates/vibe-proto" }
 vibe-git = { path = "crates/vibe-git" }
+vibe-config = { path = "crates/vibe-config" }
 vibe-core = { path = "crates/vibe-core" }
 vibe-transport = { path = "crates/vibe-transport" }
 vibe-term = { path = "crates/vibe-term" }

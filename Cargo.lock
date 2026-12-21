@@ -7084,12 +7084,23 @@ name = "vibe-agent"
 version = "0.1.0"
 
 [[package]]
+name = "vibe-config"
+version = "0.1.0"
+dependencies = [
+ "dirs 7.0.0",
+ "libc",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "vibe-core"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "bytes",
- "dirs 7.0.0",
  "libc",
  "portable-pty",
  "serde",
@@ -7097,8 +7108,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml 1.2.3+spec-1.1.0",
  "uuid",
+ "vibe-config",
  "vibe-git",
  "vibe-proto",
 ]
@@ -7133,7 +7144,7 @@ dependencies = [
  "log",
  "tempfile",
  "tokio",
- "vibe-core",
+ "vibe-config",
  "vibe-proto",
  "vibe-term",
  "vibe-transport",

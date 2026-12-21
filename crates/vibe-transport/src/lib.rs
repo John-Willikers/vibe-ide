@@ -1,8 +1,8 @@
 //! Client side of the `vibed` wire protocol.
 //!
 //! A [`Client`] speaks [`vibe_proto`] frames over any byte stream:
-//! - [`Client::connect_unix`]: the daemon's unix socket. Resolve its path
-//!   with `vibe_core::prepare_socket_path(state_dir)` (normally
+//! - [`Client::connect_unix`] (unix only): the daemon's unix socket.
+//!   Resolve its path with `vibe_config::prepare_socket_path(state_dir)` (normally
 //!   `~/.vibe/vibed.sock`, but a short fallback path when that would be too
 //!   long for a unix socket); don't build it by hand;
 //! - [`Client::connect_command`]: the stdio of a child process, e.g.
@@ -49,6 +49,7 @@
 
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,6 +58,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -178,8 +180,10 @@ impl Drop for PendingGuard<'_> {
 
 impl Client {
     /// Connect to a daemon's unix socket. Get `path` from
-    /// `vibe_core::prepare_socket_path(state_dir)` (the daemon resolves its
+    /// `vibe_config::prepare_socket_path(state_dir)` (the daemon resolves its
     /// socket the same way). Drain [`events`](Self::events) continuously.
+    /// Unix only.
+    #[cfg(unix)]
     pub async fn connect_unix(path: impl AsRef<Path>) -> io::Result<Self> {
         let stream = UnixStream::connect(path).await?;
         Ok(Self::new(stream))

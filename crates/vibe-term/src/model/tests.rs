@@ -440,6 +440,7 @@ fn synchronized_update_flush() {
 
 // ---------- snapshot reset ----------
 
+#[cfg(unix)] // vibe-core (the daemon) is unix-only
 #[test]
 fn reset_with_snapshot_reproduces_screen() {
     use alacritty_terminal::event::VoidListener;

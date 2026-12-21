@@ -45,12 +45,14 @@ gpui-component = { workspace = true, features = [
 gpui-kit-assets.workspace = true
 log.workspace = true
 tokio.workspace = true
-vibe-core.workspace = true
+vibe-config.workspace = true
 vibe-proto.workspace = true
 vibe-term.workspace = true
 vibe-transport.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# In-process daemon for the backend integration test.
+
+# In-process daemon for the backend integration test (the daemon is unix-only).
+[target.'cfg(unix)'.dev-dependencies]
 vibed.workspace = true

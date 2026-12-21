@@ -1,10 +1,6 @@
 //! Replays a real Claude Code session recorded with `fixtures/record.py`
 //! (120x40, TERM=xterm-256color: folder-trust dialog accepted, then `/help`).
 
-use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::term::Config;
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use vibe_term::{Frame, TermMode, TermModel};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/claude_startup.pty");
@@ -83,8 +79,14 @@ fn chunked_feed_matches_whole_feed() {
     }
 }
 
+#[cfg(unix)] // vibe-core (the daemon) is unix-only
 #[test]
 fn daemon_snapshot_restores_claude_screen() {
+    use alacritty_terminal::Term;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
     // Daemon side: vibed's headless term + snapshot of the same stream.
     let dims = vibe_core::snapshot::TermDims {
         cols: 120,
