@@ -731,12 +731,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::UploadFile { scope, path, bytes } => {
             let root = scope_root(state, &scope)?;
-            if let FileScope::Session { session_id } = &scope
-                && std::path::Path::new(&path).starts_with(".vibe")
-            {
-                // Before writing, so the attachment never shows as a change.
-                sessions.exclude_vibe_dir(session_id)?;
-            }
+            let path = match &scope {
+                FileScope::Session { session_id } => {
+                    // Only chat attachments, under a sanitized name.
+                    let path = files::attachment_upload_path(&path)?;
+                    // Before writing, so the attachment never shows as a change.
+                    sessions.exclude_vibe_dir(session_id)?;
+                    path
+                }
+                FileScope::Project { .. } => path,
+            };
             files::write_file(&root, &path, &bytes)?;
             ServerMsg::Ok
         }

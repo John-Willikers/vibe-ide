@@ -742,9 +742,10 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
         | CoreError::AgentNotFound { .. } => ErrorCode::InvalidRequest,
         CoreError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         CoreError::NotFound(_) | CoreError::SessionNotFound(_) => ErrorCode::NotFound,
-        CoreError::AlreadyRunning(_) | CoreError::NotRunning(_) | CoreError::WrongView(_) => {
-            ErrorCode::Conflict
-        }
+        CoreError::AlreadyRunning(_)
+        | CoreError::NotRunning(_)
+        | CoreError::WrongView(_)
+        | CoreError::Busy(_) => ErrorCode::Conflict,
         CoreError::Invalid(_) => ErrorCode::InvalidRequest,
         CoreError::Io(_) | CoreError::Pty(_) => ErrorCode::Io,
         CoreError::Git(g) => match g {

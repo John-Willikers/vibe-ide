@@ -814,6 +814,7 @@ impl SessionManager {
     /// starts it again).
     pub fn stop(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
         s.chat.stop()?;
         s.rt.stop()?;
         Ok(info(&s))
@@ -1234,6 +1235,7 @@ impl SessionManager {
     /// in the console. Fine when nothing runs.
     pub fn interrupt(&self, session_id: &str) -> Result<()> {
         let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
         if s.chat_view() {
             s.chat.interrupt();
         } else if s.rt.is_running() {
@@ -1335,7 +1337,8 @@ impl SessionManager {
                 offset: 0,
             };
         }
-        let (text, offset) = crate::chat::read_new_lines(&path, state.offset)?;
+        let (text, offset) =
+            crate::chat::read_new_lines(&path, state.offset, crate::chat::IMPORT_TAIL_BYTES)?;
         let events = vibe_agent::chat::import_transcript(text.lines());
         s.chat.record_quietly(events)?;
         state.offset = offset;
@@ -1355,7 +1358,7 @@ impl SessionManager {
             state.path = Some(path.clone());
             state.offset = 0;
         }
-        if let Ok((_, offset)) = crate::chat::read_new_lines(&path, state.offset) {
+        if let Ok((_, offset)) = crate::chat::read_new_lines(&path, state.offset, 1 << 20) {
             state.offset = offset;
             if let Err(e) = state.save(&dir) {
                 eprintln!("vibe-core: chat import state of {id}: {e}");

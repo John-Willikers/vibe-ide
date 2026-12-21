@@ -7,7 +7,11 @@
 //! by [`vibe_agent::chat::StreamParser`]; every event is appended to
 //! `<state>/sessions/<id>/chat.jsonl` with a sequence number and announced
 //! as a [`ChatNotice`]. The process runs in its own process group, so
-//! stopping it also stops the tools it started.
+//! stopping it also stops the tools it started (background jobs such as
+//! dev servers included, like the console's
+//! [`crate::pty::Runtime::stop`]). Its stdin is written by a dedicated
+//! thread fed through a bounded queue, so a process that stops reading
+//! never blocks a request or [`ChatRuntime::stop`].
 //!
 //! Resuming a conversation that doesn't exist yet (a session whose console
 //! never got a prompt) fails with "No conversation found": the process is
@@ -23,6 +27,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,13 +50,21 @@ pub const CHAT_BROADCAST_CAPACITY: usize = 4096;
 pub const HISTORY_BUDGET: usize = 8 * 1024 * 1024;
 /// What Claude says on stderr when `--resume` names no conversation.
 const NO_CONVERSATION: &str = "No conversation found";
-/// How long a stopping process may take to exit after stdin closes, then
-/// after SIGTERM, then after SIGKILL.
-const STOP_GRACE: [Duration; 3] = [
-    Duration::from_secs(5),
-    Duration::from_secs(2),
-    Duration::from_secs(2),
-];
+/// How long a stopping process gets to exit by itself once its stdin is
+/// closed (Claude exits at end of input when idle).
+const STOP_EOF_GRACE: Duration = Duration::from_secs(2);
+/// After SIGHUP to its process group(s), how long before SIGKILL; and
+/// after SIGKILL, how long before giving up.
+const STOP_SIGNAL_GRACE: Duration = Duration::from_secs(1);
+/// How often group liveness is polled while stopping.
+const GROUP_POLL: Duration = Duration::from_millis(20);
+/// Stdin lines queued for the writer thread before sends fail.
+const INPUT_QUEUE: usize = 64;
+/// Longest stdout line read from Claude; longer ones are dropped.
+pub const MAX_LINE: usize = 64 * 1024 * 1024;
+/// At most this much of a transcript's new part is read for an import
+/// (from its end); the import keeps the newest events anyway.
+pub const IMPORT_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 /// How long the exit handler waits for stdout/stderr to drain.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// Stderr kept for error messages.
@@ -90,6 +103,11 @@ pub struct ChatRuntime {
     inner: Mutex<Inner>,
     exited: Condvar,
     notices: broadcast::Sender<ChatNotice>,
+    /// Process groups of every chat process started (pgid == its pid),
+    /// kept after the leader exits so `stop` still kills background jobs
+    /// it left behind. Forgotten once `kill(-pgid, 0)` reports ESRCH; see
+    /// the PTY's `Proc::groups` for why signalling them is safe.
+    groups: Mutex<Vec<u32>>,
     /// Held while switching views or starting a process, so the PTY agent
     /// and the chat process never run together.
     pub(crate) op: Mutex<()>,
@@ -105,8 +123,8 @@ struct Inner {
 
 struct Proc {
     generation: u64,
-    pgid: u32,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// Lines for the stdin writer thread; `None` once closed (stopping).
+    input: Option<SyncSender<String>>,
     parser: Arc<Mutex<StreamParser>>,
     /// Lines sent before the session was found (`system/init`): sent again
     /// if the process has to be restarted fresh.
@@ -144,6 +162,7 @@ impl ChatRuntime {
             }),
             exited: Condvar::new(),
             notices,
+            groups: Mutex::new(Vec::new()),
             op: Mutex::new(()),
         })
     }
@@ -158,13 +177,20 @@ impl ChatRuntime {
         lock(&self.inner).proc.is_some()
     }
 
-    /// Status from the agent's hooks; ignored without a process. Idle is
-    /// left to the stream (a turn's `result`): the headless process's
-    /// `SessionStart` hook would otherwise flash Idle mid-turn. True if it
-    /// changed.
+    /// Status from the agent's hooks; ignored without a process. Working
+    /// and Idle come from the stream (a send, a turn's `result`): hooks
+    /// arrive asynchronously, so a late one could otherwise flash Idle
+    /// mid-turn (the headless `SessionStart`) or leave Working after the
+    /// result. Hooks may only raise NeedsInput, and end it with Working.
+    /// True if it changed.
     pub fn set_agent_status(&self, status: SessionStatus) -> bool {
         let mut inner = lock(&self.inner);
-        if inner.proc.is_none() || inner.status == status || status == SessionStatus::Idle {
+        let allowed = match status {
+            SessionStatus::NeedsInput => inner.status == SessionStatus::Working,
+            SessionStatus::Working => inner.status == SessionStatus::NeedsInput,
+            _ => false,
+        };
+        if inner.proc.is_none() || !allowed {
             return false;
         }
         inner.status = status;
@@ -228,51 +254,62 @@ impl ChatRuntime {
 
     /// Send a user message line to the running process.
     pub(crate) fn send(&self, line: &str) -> Result<()> {
-        let (stdin, before_init) = {
+        let (input, before_init) = {
             let mut inner = lock(&self.inner);
             let Some(proc) = inner.proc.as_mut() else {
+                return Err(CoreError::NotRunning(self.session_id.clone()));
+            };
+            let Some(input) = proc.input.clone() else {
                 return Err(CoreError::NotRunning(self.session_id.clone()));
             };
             if !proc.init_seen {
                 proc.pending.push(line.to_string());
             }
-            (Arc::clone(&proc.stdin), !proc.init_seen)
+            (input, !proc.init_seen)
         };
-        self.set_status(SessionStatus::Working);
-        match write_line(&stdin, line) {
-            Ok(()) => Ok(()),
+        match input.try_send(line.to_string()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                return Err(CoreError::Busy(format!(
+                    "Claude isn't reading its input (session {})",
+                    self.session_id
+                )));
+            }
             // Not started yet (e.g. a failed resume exiting): the line is
             // pending, and the exit handler sends it again or reports.
-            Err(_) if before_init => Ok(()),
-            Err(e) => Err(CoreError::Io(std::io::Error::new(
-                e.kind(),
-                format!("sending to Claude: {e}"),
-            ))),
+            Err(TrySendError::Disconnected(_)) if before_init => {}
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(CoreError::NotRunning(self.session_id.clone()));
+            }
         }
+        self.set_status(SessionStatus::Working);
+        Ok(())
     }
 
     /// Ask Claude to stop the current turn. False when there is nothing
     /// to interrupt.
     pub fn interrupt(&self) -> bool {
-        let (stdin, line) = {
-            let mut inner = lock(&self.inner);
-            if !matches!(
-                inner.status,
-                SessionStatus::Working | SessionStatus::NeedsInput
-            ) {
-                return false;
-            }
-            let Some(proc) = inner.proc.as_mut() else {
-                return false;
-            };
-            proc.next_request += 1;
-            lock(&proc.parser).mark_interrupted();
-            (
-                Arc::clone(&proc.stdin),
-                interrupt_line(&format!("vibe-interrupt-{}", proc.next_request)),
-            )
+        let mut inner = lock(&self.inner);
+        if !matches!(
+            inner.status,
+            SessionStatus::Working | SessionStatus::NeedsInput
+        ) {
+            return false;
+        }
+        let Some(proc) = inner.proc.as_mut() else {
+            return false;
         };
-        write_line(&stdin, &line).is_ok()
+        let Some(input) = &proc.input else {
+            return false;
+        };
+        proc.next_request += 1;
+        let line = interrupt_line(&format!("vibe-interrupt-{}", proc.next_request));
+        if input.try_send(line).is_err() {
+            return false;
+        }
+        // Applies only to a turn that is running (see the parser).
+        lock(&proc.parser).mark_interrupted();
+        true
     }
 
     /// Start a process (`fresh`: with the fresh-session arguments) and
@@ -326,11 +363,18 @@ impl ChatRuntime {
         inner.generation += 1;
         let generation = inner.generation;
         let parser = Arc::new(Mutex::new(StreamParser::new()));
-        let stdin = Arc::new(Mutex::new(stdin));
+        lock(&self.groups).push(child.id());
+        let input = match stdin.map(spawn_writer).transpose() {
+            Ok(input) => input,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        };
         inner.proc = Some(Proc {
             generation,
-            pgid: child.id(),
-            stdin: Arc::clone(&stdin),
+            input: input.clone(),
             parser: Arc::clone(&parser),
             pending: resend.clone(),
             init_seen: false,
@@ -372,14 +416,16 @@ impl ChatRuntime {
             .spawn(move || rt.wait_exit(generation, child, out_done, err_done, stderr_buf));
         if let Err(e) = waiter {
             // Can't watch it: don't keep it.
-            self.kill_group(libc::SIGKILL);
+            self.signal_groups(libc::SIGKILL);
             lock(&self.inner).proc = None;
             self.exited.notify_all();
             return Err(e.into());
         }
-        for line in &resend {
-            if write_line(&stdin, line).is_err() {
-                break; // the exit handler reports it
+        if let Some(input) = input {
+            for line in resend {
+                if input.try_send(line).is_err() {
+                    break; // the exit handler reports it
+                }
             }
         }
         Ok(())
@@ -389,10 +435,15 @@ impl ChatRuntime {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
+            match read_line_capped(&mut reader, &mut line, MAX_LINE) {
+                Ok(Some(false)) => {}
+                Ok(Some(true)) => {
+                    let _ = self.record(vec![ChatEvent::Status {
+                        text: format!("Skipped a message from Claude larger than {MAX_LINE} bytes"),
+                    }]);
+                    continue;
+                }
+                Ok(None) | Err(_) => return,
             }
             let text = String::from_utf8_lossy(&line);
             let text = text.trim();
@@ -502,11 +553,26 @@ impl ChatRuntime {
         self.notify_status();
     }
 
-    fn kill_group(&self, sig: libc::c_int) {
-        if let Some(p) = &lock(&self.inner).proc {
-            // SAFETY: plain syscall; the group is ours (process_group(0))
-            // and its leader isn't reaped while `proc` is set.
-            unsafe { libc::kill(-(p.pgid as libc::pid_t), sig) };
+    /// Signal every process group this session's chat processes ever
+    /// had (and forget the ones that are gone); `0` just probes.
+    fn signal_groups(&self, sig: libc::c_int) {
+        crate::pty::signal_groups(&mut lock(&self.groups), sig);
+    }
+
+    /// Wait until no process runs and no group is left, up to `deadline`.
+    fn wait_all_gone(&self, deadline: Instant) -> bool {
+        if !self.wait_stopped(deadline) {
+            return false;
+        }
+        loop {
+            self.signal_groups(0);
+            if lock(&self.groups).is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(GROUP_POLL);
         }
     }
 
@@ -526,69 +592,111 @@ impl ChatRuntime {
         true
     }
 
-    /// Stop the process (if any) and wait for it: interrupt a running
-    /// turn, close stdin, then SIGTERM and SIGKILL its process group.
-    pub fn stop(&self) -> Result<()> {
-        let stdin = {
-            let mut inner = lock(&self.inner);
-            let Some(proc) = inner.proc.as_mut() else {
-                return Ok(());
-            };
-            proc.stopping = true;
-            Arc::clone(&proc.stdin)
-        };
+    /// Mark the process as stopping and close its input queue (the writer
+    /// thread closes stdin once it has written what's queued). False if
+    /// no process runs.
+    fn close_input(&self) -> bool {
+        // Interrupt first, so a running turn ends before end of input.
         self.interrupt();
-        // Closing stdin ends the process once it is idle.
-        lock(&stdin).take();
-        for (i, grace) in STOP_GRACE.into_iter().enumerate() {
-            if i == 1 {
-                self.kill_group(libc::SIGTERM);
-            } else if i == 2 {
-                self.kill_group(libc::SIGKILL);
+        let mut inner = lock(&self.inner);
+        match inner.proc.as_mut() {
+            Some(p) => {
+                p.stopping = true;
+                p.input = None;
+                true
             }
-            if self.wait_stopped(Instant::now() + grace) {
+            None => false,
+        }
+    }
+
+    /// Stop the process (if any) and everything it left running: interrupt
+    /// a running turn and close stdin, give Claude [`STOP_EOF_GRACE`] to
+    /// exit, then SIGHUP and (after [`STOP_SIGNAL_GRACE`]) SIGKILL every
+    /// process group the session's chat processes had. Never waits on the
+    /// stdin writer: a process that doesn't read is killed on schedule.
+    pub fn stop(&self) -> Result<()> {
+        if self.close_input() {
+            self.wait_stopped(Instant::now() + STOP_EOF_GRACE);
+        }
+        for sig in [libc::SIGHUP, libc::SIGKILL] {
+            self.signal_groups(sig);
+            if self.wait_all_gone(Instant::now() + STOP_SIGNAL_GRACE) {
                 return Ok(());
             }
         }
-        Err(CoreError::Pty(format!(
-            "chat process of session {} did not exit",
-            self.session_id
-        )))
+        if self.is_running() {
+            return Err(CoreError::Pty(format!(
+                "chat process of session {} did not exit",
+                self.session_id
+            )));
+        }
+        Ok(()) // only unkillable stragglers remain
     }
 
-    /// Like [`stop`](Self::stop) without waiting (daemon shutdown).
+    /// Like [`stop`](Self::stop) without waiting (daemon shutdown): close
+    /// stdin and SIGHUP the process groups.
     pub fn hangup(&self) {
-        let stdin = match lock(&self.inner).proc.as_mut() {
-            Some(p) => {
-                p.stopping = true;
-                Arc::clone(&p.stdin)
-            }
-            None => return,
-        };
-        lock(&stdin).take();
-        self.kill_group(libc::SIGTERM);
+        self.close_input();
+        self.signal_groups(libc::SIGHUP);
     }
 
-    /// Wait up to `deadline` for the process to exit; SIGKILL it after.
+    /// After [`hangup`](Self::hangup): wait up to `deadline`, then SIGKILL
+    /// whatever is left.
     pub fn reap(&self, deadline: Instant) {
-        if !self.wait_stopped(deadline) {
-            self.kill_group(libc::SIGKILL);
-            self.wait_stopped(Instant::now() + Duration::from_secs(1));
+        if !self.wait_all_gone(deadline) {
+            self.signal_groups(libc::SIGKILL);
+            self.wait_all_gone(Instant::now() + STOP_SIGNAL_GRACE);
         }
     }
 }
 
-fn write_line(stdin: &Mutex<Option<ChildStdin>>, line: &str) -> std::io::Result<()> {
-    let mut guard = lock(stdin);
-    let Some(w) = guard.as_mut() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "the chat process is stopping",
-        ));
-    };
-    w.write_all(line.as_bytes())?;
-    w.write_all(b"\n")?;
-    w.flush()
+/// Start the thread that writes queued lines to Claude's stdin. It ends
+/// (closing stdin) when the queue closes or a write fails (the process
+/// exited); a write blocked on a process that doesn't read ends when the
+/// process is killed.
+fn spawn_writer(mut stdin: ChildStdin) -> std::io::Result<SyncSender<String>> {
+    let (tx, rx) = mpsc::sync_channel::<String>(INPUT_QUEUE);
+    thread::Builder::new()
+        .name("vibe-chat-in".into())
+        .spawn(move || {
+            for line in rx {
+                let written = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.write_all(b"\n"))
+                    .and_then(|()| stdin.flush());
+                if written.is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+/// Read one line (with its `\n`) into `buf`, at most `max` bytes.
+/// `Some(true)`: the line was longer; it was skipped up to its end and
+/// `buf` is empty. `None` at end of input.
+fn read_line_capped(
+    r: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let n = r.by_ref().take(max as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() <= max || buf.last() == Some(&b'\n') {
+        return Ok(Some(false));
+    }
+    buf.clear();
+    let mut skip = Vec::new();
+    loop {
+        skip.clear();
+        let n = r.by_ref().take(64 * 1024).read_until(b'\n', &mut skip)?;
+        if n == 0 || skip.last() == Some(&b'\n') {
+            return Ok(Some(true));
+        }
+    }
 }
 
 fn read_stderr(mut stderr: impl Read, buf: &Mutex<Vec<u8>>) {
@@ -643,6 +751,11 @@ impl LogLine {
         Self { seq, event, images }
     }
 
+    /// Approximate encoded size (images at their decoded size).
+    fn approx_size(&self) -> usize {
+        approx_size(&self.event) + self.images.iter().map(|i| i.len() / 4 * 3).sum::<usize>()
+    }
+
     fn into_entry(self) -> ChatEntry {
         let LogLine {
             seq,
@@ -664,6 +777,10 @@ impl LogLine {
 }
 
 /// The append-only chat log of a session.
+///
+/// TODO: rotate or compact `chat.jsonl` (every delta is a line, images
+/// are inline); for now it grows for the session's lifetime and is removed
+/// with the session.
 struct ChatLog {
     path: PathBuf,
     /// Seq of the next entry; `None` until the file was read.
@@ -680,7 +797,8 @@ impl ChatLog {
         }
     }
 
-    fn read_all(&self) -> Result<Vec<ChatEntry>> {
+    /// Every line, images still base64-encoded.
+    fn read_all(&self) -> Result<Vec<LogLine>> {
         let text = match fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -690,7 +808,6 @@ impl ChatLog {
         Ok(text
             .lines()
             .filter_map(|l| serde_json::from_str::<LogLine>(l).ok())
-            .map(LogLine::into_entry)
             .collect())
     }
 
@@ -743,8 +860,9 @@ impl ChatLog {
     /// Up to `limit` entries with `seq < before` (the newest when `None`),
     /// oldest first, and whether older ones exist. Runs of deltas of one
     /// message are merged into one entry with the run's last `seq`.
+    /// Only the returned entries' images are decoded.
     fn history(&self, before: Option<u64>, limit: u32) -> Result<(Vec<ChatEntry>, bool)> {
-        let merged = merge_deltas(self.read_all()?);
+        let mut merged = merge_deltas(self.read_all()?);
         let end = match before {
             Some(b) => merged.partition_point(|e| e.seq < b),
             None => merged.len(),
@@ -755,14 +873,19 @@ impl ChatLog {
         let mut size = 0usize;
         let mut i = end;
         while i > start {
-            size += approx_size(&merged[i - 1].event);
+            size += merged[i - 1].approx_size();
             if size > HISTORY_BUDGET && i < end {
                 start = i;
                 break;
             }
             i -= 1;
         }
-        Ok((merged[start..end].to_vec(), start > 0))
+        merged.truncate(end);
+        let page = merged.split_off(start);
+        Ok((
+            page.into_iter().map(LogLine::into_entry).collect(),
+            start > 0,
+        ))
     }
 }
 
@@ -787,8 +910,8 @@ fn approx_size(e: &ChatEvent) -> usize {
 }
 
 /// Merge consecutive `TextDelta`s (and `ThinkingDelta`s) of one message.
-pub fn merge_deltas(entries: Vec<ChatEntry>) -> Vec<ChatEntry> {
-    let mut out: Vec<ChatEntry> = Vec::with_capacity(entries.len());
+fn merge_deltas(entries: Vec<LogLine>) -> Vec<LogLine> {
+    let mut out: Vec<LogLine> = Vec::with_capacity(entries.len());
     for e in entries {
         if let Some(last) = out.last_mut() {
             match (&mut last.event, &e.event) {
@@ -836,22 +959,32 @@ impl ImportState {
     }
 }
 
-/// The complete lines of `path` from byte `offset`, and the offset after
-/// the last complete line.
-pub(crate) fn read_new_lines(path: &Path, offset: u64) -> Result<(String, u64)> {
+/// The complete lines of `path` from byte `offset` (only the last
+/// `max_tail` bytes' worth of them, starting at a line), and the offset
+/// after the last complete line.
+pub(crate) fn read_new_lines(path: &Path, offset: u64, max_tail: u64) -> Result<(String, u64)> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     if len <= offset {
         return Ok((String::new(), offset.min(len)));
     }
-    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(offset))?;
-    let mut buf = Vec::with_capacity((len - offset) as usize);
-    f.take(len - offset).read_to_end(&mut buf)?;
+    let start = offset.max(len.saturating_sub(max_tail));
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.take(len - start).read_to_end(&mut buf)?;
     let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     buf.truncate(complete);
+    if start > offset {
+        // Cut mid-file: drop the partial first line.
+        let first = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |p| p + 1);
+        buf.drain(..first);
+    }
     Ok((
         String::from_utf8_lossy(&buf).into_owned(),
-        offset + complete as u64,
+        start + complete as u64,
     ))
 }
 
@@ -941,8 +1074,120 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
         fs::write(&path, "a\nb\nparti").unwrap();
-        assert_eq!(read_new_lines(&path, 0).unwrap(), ("a\nb\n".into(), 4));
-        assert_eq!(read_new_lines(&path, 4).unwrap(), (String::new(), 4));
-        assert_eq!(read_new_lines(&path, 100).unwrap(), (String::new(), 9));
+        assert_eq!(read_new_lines(&path, 0, 100).unwrap(), ("a\nb\n".into(), 4));
+        assert_eq!(read_new_lines(&path, 4, 100).unwrap(), (String::new(), 4));
+        assert_eq!(read_new_lines(&path, 100, 100).unwrap(), (String::new(), 9));
+        // Only the tail: the cut line is dropped.
+        fs::write(&path, "first line\nsecond\nthird\n").unwrap();
+        assert_eq!(
+            read_new_lines(&path, 0, 10).unwrap(),
+            ("third\n".into(), 24)
+        );
+    }
+
+    fn fake(dir: &Path, script: &str) -> ChatLaunch {
+        use std::os::unix::fs::PermissionsExt;
+        let cmd = dir.join("fake-claude");
+        fs::write(&cmd, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        ChatLaunch {
+            command: cmd,
+            resume_args: vec![],
+            fresh_args: vec![],
+            cwd: dir.to_path_buf(),
+            path_env: None,
+            env: vec![],
+        }
+    }
+
+    fn runtime(dir: &Path) -> Arc<ChatRuntime> {
+        ChatRuntime::new("s", dir.join("state"), broadcast::channel(16).0)
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: probe only (signal 0).
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn stop_never_waits_on_a_process_that_doesnt_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        rt.start(&fake(dir.path(), "exec sleep 60")).unwrap();
+        // ~6.7 MB, like a 5 MB image: far more than a pipe holds.
+        let line = format!("{{\"x\":\"{}\"}}", "A".repeat(6_700_000));
+        rt.send(&line).unwrap();
+        thread::sleep(Duration::from_millis(100)); // the writer is blocked now
+        let t = Instant::now();
+        rt.stop().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(!rt.is_running());
+    }
+
+    #[test]
+    fn stop_kills_background_jobs_that_ignore_hangup() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let pidfile = dir.path().join("bg.pid");
+        rt.start(&fake(
+            dir.path(),
+            &format!(
+                "(trap '' HUP; exec sleep 30) </dev/null >/dev/null 2>&1 &\necho $! > {}\nwhile read -r l; do :; done",
+                pidfile.display()
+            ),
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(p) = fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "no background job");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(alive(pid));
+        rt.stop().unwrap();
+        assert!(!alive(pid), "background job survived stop");
+        assert!(lock(&rt.groups).is_empty());
+    }
+
+    #[test]
+    fn oversized_lines_are_skipped() {
+        let input = b"short\nthis line is far too long\nnext\n";
+        let mut r = BufReader::new(&input[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(false));
+        assert_eq!(buf, b"short\n");
+        assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(true));
+        assert!(buf.is_empty());
+        assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(false));
+        assert_eq!(buf, b"next\n");
+        assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), None);
+        // Exactly at the cap, newline included or not.
+        let mut r = BufReader::new(&b"0123456789\n0123456789"[..]);
+        assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(false));
+        assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(false));
+        assert_eq!(buf, b"0123456789");
+    }
+
+    #[test]
+    fn hooks_cant_override_stream_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        rt.start(&fake(dir.path(), "while read -r l; do :; done"))
+            .unwrap();
+        assert_eq!(rt.status(), SessionStatus::Idle);
+        // A late hook after the result: still idle.
+        assert!(!rt.set_agent_status(SessionStatus::Working));
+        assert!(!rt.set_agent_status(SessionStatus::NeedsInput));
+        rt.send("{}").unwrap();
+        assert_eq!(rt.status(), SessionStatus::Working);
+        assert!(!rt.set_agent_status(SessionStatus::Idle));
+        assert!(rt.set_agent_status(SessionStatus::NeedsInput));
+        assert!(rt.set_agent_status(SessionStatus::Working));
+        rt.stop().unwrap();
     }
 }

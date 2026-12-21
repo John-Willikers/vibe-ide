@@ -26,6 +26,9 @@ pub enum CoreError {
     AlreadyRunning(String),
     #[error("session {0} has no running agent")]
     NotRunning(String),
+    /// The agent can't take the request now (e.g. not reading its input).
+    #[error("{0}")]
+    Busy(String),
     /// The request doesn't fit the session's current view.
     #[error("{0}")]
     WrongView(String),

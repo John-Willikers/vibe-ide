@@ -63,6 +63,8 @@ pub struct StreamParser {
     tools: HashSet<String>,
     /// The current turn was interrupted.
     interrupted: bool,
+    /// A turn is running: between its `system/init` and its `result`.
+    in_turn: bool,
 }
 
 impl StreamParser {
@@ -70,10 +72,13 @@ impl StreamParser {
         Self::default()
     }
 
-    /// The current turn is being interrupted on purpose (its result gets
-    /// `interrupted: true`).
+    /// The running turn is being interrupted on purpose (its result gets
+    /// `interrupted: true`). Ignored between turns, so an interrupt that
+    /// raced a `result` can't mark the next turn.
     pub fn mark_interrupted(&mut self) {
-        self.interrupted = true;
+        if self.in_turn {
+            self.interrupted = true;
+        }
     }
 
     /// Model from the last `system/init` (empty before).
@@ -100,6 +105,7 @@ impl StreamParser {
                 self.close_all(&mut out);
                 out.push(ChatEvent::TurnResult(self.turn_result(&v)));
                 self.interrupted = false;
+                self.in_turn = false;
             }
             _ => {}
         }
@@ -117,6 +123,7 @@ impl StreamParser {
         match v.get("subtype").and_then(Value::as_str) {
             Some("init") => {
                 info.init = true;
+                self.in_turn = true;
                 if let Some(m) = str_field(v, "model") {
                     self.model = m;
                 }
@@ -906,7 +913,10 @@ mod tests {
     #[test]
     fn mark_interrupted_flags_result_once() {
         let mut p = StreamParser::new();
+        let init = r#"{"type":"system","subtype":"init","model":"m"}"#;
+        // Between turns (e.g. racing the last result): ignored.
         p.mark_interrupted();
+        p.feed(init);
         let r = |p: &mut StreamParser| match p
             .feed(r#"{"type":"result","subtype":"success","is_error":false}"#)
             .0
@@ -915,7 +925,11 @@ mod tests {
             Some(ChatEvent::TurnResult(r)) => r,
             other => panic!("{other:?}"),
         };
+        assert!(!r(&mut p).interrupted);
+        p.feed(init);
+        p.mark_interrupted();
         assert!(r(&mut p).interrupted);
+        p.feed(init);
         assert!(!r(&mut p).interrupted);
     }
 

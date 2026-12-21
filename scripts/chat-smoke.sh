@@ -4,6 +4,11 @@
 #
 # usage: scripts/chat-smoke.sh [TIMEOUT_SECS]     (default 300)
 #
+# NOTE: this modifies your real ~/.claude.json: the daemon adds trust
+# entries for this run's temp project, and at the end the script backs the
+# file up to ~/.claude.json.chat-smoke.bak and removes those entries again
+# (nothing else is changed). See below.
+#
 # Starts a throwaway vibed (temp state dir and projects root; your real
 # HOME, so `claude` finds its credentials) with the built-in `claude`
 # agent, then runs the chat_smoke client: a console turn ("ready"), a
