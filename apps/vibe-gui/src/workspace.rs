@@ -39,12 +39,14 @@ use gpui_component::{
 use vibe_proto::{ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo, SessionStatus};
 
 use crate::backend::{Backend, error_text};
+use crate::events::PtyChunk;
 use crate::logic::explorer::{ExplorerTree, Row, Toggle};
 use crate::logic::files::{self, FileTone, Preview};
 use crate::logic::sessions::{self, SessionNumbers, UpdateClock};
 use crate::logic::{Debounce, Generation};
 use crate::modal;
 use crate::session_view::{SessionView, SessionViewEvent, status_dot};
+use crate::terminal::TerminalRouter;
 
 /// Coalesces explorer refreshes triggered by `SessionUpdated`.
 const EXPLORER_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -151,6 +153,8 @@ pub struct Workspace {
     /// One lazily loaded tree per scope key.
     trees: HashMap<String, ExplorerTree>,
     session_views: HashMap<String, Entity<SessionView>>,
+    /// Routes PTY channels to the session views' terminals.
+    terminals: TerminalRouter,
     dialog: Option<Dialog>,
     next_dialog_id: u64,
     creating: bool,
@@ -196,6 +200,7 @@ impl Workspace {
                 .map(|a| SharedString::from(a.name.clone()))
                 .collect(),
             default_agent: welcome.default_agent.clone().into(),
+            terminals: TerminalRouter::new(Some(backend.clone())),
             backend: Some(backend),
             project,
             sessions: Vec::new(),
@@ -240,6 +245,8 @@ impl Workspace {
         }
         let reconnected = backend.is_some();
         self.backend = backend;
+        // Terminals re-attach from their last offsets.
+        self.terminals.set_backend(self.backend.clone(), cx);
         self.resync_task = None;
         if reconnected {
             self.load_sessions(cx);
@@ -292,6 +299,17 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// PTY output for one channel (one batch): to its session's terminal.
+    pub fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, cx: &mut Context<Self>) {
+        self.terminals.dispatch(channel, chunks, cx);
+    }
+
+    /// Stream resets (unsolicited `Attached`) in `msgs`. The app applies
+    /// these before the batch's PTY bytes.
+    pub fn reset_streams(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
+        self.terminals.on_server_msgs(msgs, cx);
     }
 
     /// Unsolicited daemon messages routed here by the app.
@@ -400,12 +418,11 @@ impl Workspace {
 
     fn after_sessions_changed(&mut self, prev: &[String], cx: &mut Context<Self>) {
         self.numbers.assign(&self.sessions);
-        for s in &self.sessions {
-            if let Some(view) = self.session_views.get(&s.id) {
-                let label = self.numbers.label(s);
-                let info = s.clone();
-                view.update(cx, |v, cx| v.set_info(info, label, cx));
-            }
+        for s in self.sessions.clone() {
+            // Views (and their terminals) exist as soon as the session does.
+            let view = self.session_view(&s, cx);
+            let label = self.numbers.label(&s);
+            view.update(cx, |v, cx| v.set_info(s, label, cx));
         }
         let next = sessions::reselect(self.selected.as_deref(), prev, &self.sessions);
         if next != self.selected {
@@ -423,6 +440,9 @@ impl Workspace {
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(v) = self.session_views.get(&id) {
+            v.update(cx, |v, cx| v.request_focus(cx));
+        }
         self.selected = Some(id);
         self.center = Center::Session;
         self.ensure_explorer(cx);
@@ -435,10 +455,16 @@ impl Workspace {
         }
         let label = self.numbers.label(s);
         let info = s.clone();
-        let view = cx.new(|_| SessionView::new(info, label));
+        let router = self.terminals.clone();
+        let view = cx.new(|cx| SessionView::new(info, label, router, cx));
         cx.subscribe(&view, |this, _, ev: &SessionViewEvent, cx| match ev {
             SessionViewEvent::Restart(id) => {
                 this.session_action(SessionAction::Restart, id.clone(), cx)
+            }
+            SessionViewEvent::Title(id, title) => {
+                if this.numbers.set_term_title(id, title.as_deref()) {
+                    cx.notify();
+                }
             }
         })
         .detach();

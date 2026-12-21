@@ -47,6 +47,7 @@ log.workspace = true
 tokio.workspace = true
 vibe-core.workspace = true
 vibe-proto.workspace = true
+vibe-term.workspace = true
 vibe-transport.workspace = true
 
 [dev-dependencies]

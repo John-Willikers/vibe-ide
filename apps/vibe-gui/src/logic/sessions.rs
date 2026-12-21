@@ -209,6 +209,18 @@ pub fn files_changed(old: Option<&SessionInfo>, new: &SessionInfo) -> bool {
 pub struct SessionNumbers {
     numbers: HashMap<String, u32>,
     next: u32,
+    /// Titles the programs set in their terminals (OSC 0/2), cleaned.
+    term_titles: HashMap<String, String>,
+}
+
+/// A terminal title as a tab label: leading status glyphs (Claude Code
+/// prefixes a spinner like "✳ ") and surrounding whitespace removed;
+/// `None` when nothing readable is left.
+pub fn clean_terminal_title(title: &str) -> Option<String> {
+    let t = title
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim();
+    (!t.is_empty()).then(|| t.chars().take(80).collect())
 }
 
 impl SessionNumbers {
@@ -223,14 +235,25 @@ impl SessionNumbers {
         }
     }
 
-    /// Tab label: the session's title, else "Session N".
+    /// Tab label: the session's title, else the title its program set in
+    /// the terminal, else "Session N".
     pub fn label(&self, s: &SessionInfo) -> String {
         match s.title.as_deref().map(str::trim) {
             Some(t) if !t.is_empty() => t.to_string(),
-            _ => match self.numbers.get(&s.id) {
-                Some(n) => format!("Session {n}"),
-                None => "Session".into(),
+            _ => match (self.term_titles.get(&s.id), self.numbers.get(&s.id)) {
+                (Some(t), _) => t.clone(),
+                (None, Some(n)) => format!("Session {n}"),
+                (None, None) => "Session".into(),
             },
+        }
+    }
+
+    /// The program in `id`'s terminal set its title (`None`: reset).
+    /// Returns true when the stored title changed.
+    pub fn set_term_title(&mut self, id: &str, title: Option<&str>) -> bool {
+        match title.and_then(clean_terminal_title) {
+            Some(t) => self.term_titles.insert(id.to_string(), t.clone()) != Some(t),
+            None => self.term_titles.remove(id).is_some(),
         }
     }
 }
@@ -421,5 +444,39 @@ pub(crate) mod tests {
         assert_eq!(n.label(&titled), "Fix login");
         titled.title = Some("  ".into());
         assert_eq!(n.label(&titled), "Session 3");
+    }
+
+    #[test]
+    fn terminal_titles_fill_in_for_untitled_sessions() {
+        let mut n = SessionNumbers::default();
+        let a = session("a", "p", 1);
+        n.assign(std::slice::from_ref(&a));
+        assert!(n.set_term_title("a", Some("✳ Fix the login bug")));
+        assert!(
+            !n.set_term_title("a", Some("⠂ Fix the login bug")),
+            "same text"
+        );
+        assert_eq!(n.label(&a), "Fix the login bug");
+        // A daemon-provided title still wins.
+        let mut titled = a.clone();
+        titled.title = Some("From daemon".into());
+        assert_eq!(n.label(&titled), "From daemon");
+        // Reset, or nothing readable: back to the number.
+        assert!(n.set_term_title("a", Some("✳ ")));
+        assert_eq!(n.label(&a), "Session 1");
+        n.set_term_title("a", Some("bash"));
+        assert!(n.set_term_title("a", None));
+        assert_eq!(n.label(&a), "Session 1");
+    }
+
+    #[test]
+    fn clean_titles() {
+        assert_eq!(
+            clean_terminal_title("✳ Claude Code").as_deref(),
+            Some("Claude Code")
+        );
+        assert_eq!(clean_terminal_title("  * x  ").as_deref(), Some("x"));
+        assert_eq!(clean_terminal_title("⠐ ").as_deref(), None);
+        assert_eq!(clean_terminal_title(&"y".repeat(200)).unwrap().len(), 80);
     }
 }

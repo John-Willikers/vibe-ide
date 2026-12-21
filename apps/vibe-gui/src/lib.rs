@@ -8,6 +8,7 @@
 //! - [`app`]: window, top bar, screens;
 //! - [`events`]: batching daemon events into one UI update;
 //! - [`project_list`]: the Project list screen;
+//! - [`terminal`]: the live session terminal (Task 2.4);
 //! - [`logic`]: pure helpers (filtering, labels), unit tested.
 
 pub mod app;
@@ -18,4 +19,5 @@ pub mod logic;
 pub mod modal;
 pub mod project_list;
 pub mod session_view;
+pub mod terminal;
 pub mod workspace;

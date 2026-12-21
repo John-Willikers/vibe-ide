@@ -196,6 +196,11 @@ impl VibeApp {
 
     /// Apply one batch of daemon events (see [`events`]).
     fn on_events(&mut self, batch: EventBatch, cx: &mut Context<Self>) {
+        // Stream resets first: control events overtake PTY bytes, so bytes
+        // in this batch from before a reset are stale (see vibe-transport).
+        if let Screen::Workspace(ws) = &self.screen {
+            ws.update(cx, |ws, cx| ws.reset_streams(&batch.server, cx));
+        }
         for (channel, chunks) in batch.pty {
             self.dispatch_pty(channel, chunks, cx);
         }
@@ -228,15 +233,13 @@ impl VibeApp {
         }
     }
 
-    /// PTY output for one attached session, already batched: the hook for
-    /// the terminal views (Task 2.4). Route `chunks` to the terminal entity
-    /// attached on `channel` and notify it once. No terminals exist yet, so
-    /// this drops the bytes.
-    fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, _cx: &mut Context<Self>) {
-        log::trace!(
-            "pty channel {channel}: {} chunk(s), no terminal attached yet",
-            chunks.len()
-        );
+    /// PTY output for one attached session, already batched: to the open
+    /// workspace's terminal on `channel` (notified once per batch).
+    fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, cx: &mut Context<Self>) {
+        match &self.screen {
+            Screen::Workspace(ws) => ws.update(cx, |ws, cx| ws.dispatch_pty(channel, chunks, cx)),
+            _ => log::trace!("pty channel {channel}: no workspace open, dropped"),
+        }
     }
 
     fn open_workspace(
@@ -449,6 +452,7 @@ pub fn run(rt: Handle, target: Target, vibed: PathBuf) {
         .with_assets(gpui_kit_assets::Assets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            crate::terminal::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
             cx.open_window(
