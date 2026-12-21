@@ -652,7 +652,9 @@ async fn slow_reader_gets_a_gap_free_stream() {
                     assert!(snapshot.is_none());
                     log = Some(PtyLog::new(channel, replay_from));
                 }
-                ServerMsg::Welcome { .. } | ServerMsg::SessionUpdated(_) => {}
+                ServerMsg::Welcome { .. }
+                | ServerMsg::SessionUpdated(_)
+                | ServerMsg::UsageLimits(_) => {}
                 other => panic!("unexpected {other:?}"),
             },
             other => panic!("unexpected {other:?}"),
@@ -955,6 +957,134 @@ async fn list_dir_and_read_file_stay_inside_the_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn file_edits_in_a_session_and_never_in_the_checkout() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    let wt = PathBuf::from(&info.worktree_path);
+    std::fs::write(wt.join("a.txt"), "one").unwrap();
+    let scope = FileScope::Session {
+        session_id: info.id.clone(),
+    };
+    let ok = |r: Result<ServerMsg, TransportError>| assert_eq!(r.unwrap(), ServerMsg::Ok);
+
+    let one = sha256_hex(b"one");
+    let write = |bytes: &[u8], expected_sha: Option<String>| ClientMsg::WriteFile {
+        scope: scope.clone(),
+        path: "a.txt".into(),
+        bytes: bytes.to_vec(),
+        expected_sha,
+    };
+    ok(c.request(write(b"two", Some(one.clone()))).await);
+    assert_eq!(std::fs::read(wt.join("a.txt")).unwrap(), b"two");
+    let r = c.request(write(b"three", Some(one))).await;
+    assert_eq!(server_code(r), ErrorCode::Conflict, "stale sha");
+    assert_eq!(std::fs::read(wt.join("a.txt")).unwrap(), b"two");
+
+    ok(c.request(ClientMsg::CreatePath {
+        scope: scope.clone(),
+        path: "docs/notes".into(),
+        dir: true,
+    })
+    .await);
+    ok(c.request(ClientMsg::CreatePath {
+        scope: scope.clone(),
+        path: "docs/notes/todo.md".into(),
+        dir: false,
+    })
+    .await);
+    let r = c
+        .request(ClientMsg::CreatePath {
+            scope: scope.clone(),
+            path: "a.txt".into(),
+            dir: false,
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::AlreadyExists);
+    ok(c.request(ClientMsg::RenamePath {
+        scope: scope.clone(),
+        from: "docs/notes/todo.md".into(),
+        to: "todo.md".into(),
+    })
+    .await);
+    assert!(wt.join("todo.md").is_file());
+    ok(c.request(ClientMsg::DeletePath {
+        scope: scope.clone(),
+        path: "docs".into(),
+    })
+    .await);
+    assert!(!wt.join("docs").exists());
+    for bad in ["", "..", ".git", "../escape"] {
+        let r = c
+            .request(ClientMsg::DeletePath {
+                scope: scope.clone(),
+                path: bad.into(),
+            })
+            .await;
+        assert_eq!(server_code(r), ErrorCode::InvalidRequest, "delete {bad:?}");
+    }
+
+    // The main checkout is read-only, whatever the request.
+    let checkout = d.dirs.root().join("demo");
+    std::fs::write(checkout.join("top.txt"), "x").unwrap();
+    let project = FileScope::Project {
+        project_id: "demo".into(),
+    };
+    let edits = [
+        ClientMsg::WriteFile {
+            scope: project.clone(),
+            path: "top.txt".into(),
+            bytes: b"y".to_vec(),
+            expected_sha: None,
+        },
+        ClientMsg::UploadFile {
+            scope: project.clone(),
+            path: "up.txt".into(),
+            bytes: b"y".to_vec(),
+        },
+        ClientMsg::CreatePath {
+            scope: project.clone(),
+            path: "new".into(),
+            dir: true,
+        },
+        ClientMsg::RenamePath {
+            scope: project.clone(),
+            from: "top.txt".into(),
+            to: "moved.txt".into(),
+        },
+        ClientMsg::DeletePath {
+            scope: project.clone(),
+            path: "top.txt".into(),
+        },
+    ];
+    for msg in edits {
+        let name = format!("{msg:?}");
+        assert_eq!(
+            server_code(c.request(msg).await),
+            ErrorCode::InvalidRequest,
+            "{name}"
+        );
+    }
+    let names: Vec<_> = std::fs::read_dir(&checkout)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != ".git")
+        .collect();
+    assert_eq!(names, vec!["top.txt"]);
+    assert_eq!(std::fs::read(checkout.join("top.txt")).unwrap(), b"x");
+    d.shutdown().await;
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn end_session_removes_worktree() {
     let d = Daemon::start().await;
     let (c, _ev) = d.client().await;
@@ -1027,15 +1157,24 @@ async fn raw_send(raw: &mut Raw, req_id: u64, msg: ClientMsg) {
     .unwrap();
 }
 
+/// The next control message, skipping `UsageLimits` pushes (one comes
+/// right after `Welcome`).
 async fn raw_recv(raw: &mut Raw) -> Option<(Option<u64>, ServerMsg)> {
-    match tokio::time::timeout(T, raw.next()).await.unwrap() {
-        Some(Ok(Frame::Control(Envelope {
-            req_id,
-            msg: Message::Server(m),
-            ..
-        }))) => Some((req_id, m)),
-        None => None,
-        other => panic!("unexpected frame {other:?}"),
+    loop {
+        match tokio::time::timeout(T, raw.next()).await.unwrap() {
+            Some(Ok(Frame::Control(Envelope {
+                req_id: None,
+                msg: Message::Server(ServerMsg::UsageLimits(_)),
+                ..
+            }))) => {}
+            Some(Ok(Frame::Control(Envelope {
+                req_id,
+                msg: Message::Server(m),
+                ..
+            }))) => return Some((req_id, m)),
+            None => return None,
+            other => panic!("unexpected frame {other:?}"),
+        }
     }
 }
 

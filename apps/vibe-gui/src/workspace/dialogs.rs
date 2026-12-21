@@ -1,4 +1,5 @@
-//! The New session and End session dialogs.
+//! The workspace's dialogs: New session, End session, unsaved changes,
+//! "master is read-only" and delete confirmation.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, Window, div};
@@ -10,12 +11,14 @@ use gpui_component::{
     select::{Select, SelectItem, SelectState},
     tooltip::Tooltip,
 };
-use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, ServerMsg};
+use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, FileScope, ServerMsg};
 
 use crate::logic::agents;
+use crate::logic::editor as edit;
 use crate::modal;
 
 use super::Workspace;
+use super::center::FileKey;
 
 /// One agent in the New session dialog: unavailable ones (not installed
 /// on the daemon's host) are shown greyed out with the reason.
@@ -104,9 +107,35 @@ pub(super) struct EndSessionDialog {
     pub(super) error: Option<SharedString>,
 }
 
+/// Closing a tab with unsaved changes.
+pub(super) struct UnsavedDialog {
+    pub(super) id: u64,
+    pub(super) key: FileKey,
+}
+
+/// An edit was tried on the read-only main checkout.
+pub(super) struct MasterDialog {
+    pub(super) id: u64,
+    /// The file to open in the new session.
+    pub(super) path: Option<String>,
+}
+
+/// "Delete <path>?" from the explorer.
+pub(super) struct DeleteDialog {
+    pub(super) id: u64,
+    pub(super) scope: FileScope,
+    pub(super) path: String,
+    pub(super) is_dir: bool,
+    pub(super) busy: bool,
+    pub(super) error: Option<SharedString>,
+}
+
 pub(super) enum Dialog {
     NewSession(NewSessionDialog),
     EndSession(EndSessionDialog),
+    Unsaved(UnsavedDialog),
+    Master(MasterDialog),
+    Delete(DeleteDialog),
 }
 
 impl Dialog {
@@ -114,6 +143,9 @@ impl Dialog {
         match self {
             Dialog::NewSession(d) => d.id,
             Dialog::EndSession(d) => d.id,
+            Dialog::Unsaved(d) => d.id,
+            Dialog::Master(d) => d.id,
+            Dialog::Delete(d) => d.id,
         }
     }
 }
@@ -332,6 +364,101 @@ impl Workspace {
                             .label("End session")
                             .loading(d.busy)
                             .on_click(cx.listener(|this, _, _, cx| this.end_session(cx))),
+                    ),
+            ),
+            Dialog::Unsaved(d) => modal::card(
+                460.,
+                format!("Save changes to {}?", edit::file_name(&d.key.path)),
+                Some("Your changes are lost if you don't save them.".into()),
+                cx,
+            )
+            .id("unsaved-dialog")
+            .child(
+                modal::footer()
+                    .child(
+                        Button::new("unsaved-cancel").ghost().label("Cancel").on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new("unsaved-discard")
+                            .danger()
+                            .label("Don't save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_after_prompt(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("unsaved-save")
+                            .primary()
+                            .label("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_after_prompt(true, window, cx)
+                            })),
+                    ),
+            ),
+            Dialog::Master(d) => modal::card(
+                480.,
+                format!("{} is read-only", self.master_label()),
+                Some(
+                    match &d.path {
+                        Some(p) => format!(
+                            "Edits happen in a session, on its own branch. Start a new session from {} with {} open?",
+                            self.master_label(),
+                            edit::file_name(p)
+                        ),
+                        None => format!(
+                            "Edits happen in a session, on its own branch. Start a new session from {}?",
+                            self.master_label()
+                        ),
+                    }
+                    .into(),
+                ),
+                cx,
+            )
+            .id("master-dialog")
+            .child(
+                modal::footer()
+                    .child(
+                        Button::new("master-cancel").ghost().label("Cancel").on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new("master-start")
+                            .primary()
+                            .label("Start session")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_master_session(cx))),
+                    ),
+            ),
+            Dialog::Delete(d) => modal::card(
+                460.,
+                format!("Delete {}?", edit::file_name(&d.path)),
+                Some(
+                    if d.is_dir {
+                        format!("{} and everything in it will be deleted. Anything committed is still in git.", d.path)
+                    } else {
+                        format!("{} will be deleted. If it was committed, git still has it.", d.path)
+                    }
+                    .into(),
+                ),
+                cx,
+            )
+            .id("delete-dialog")
+            .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
+            .child(
+                modal::footer()
+                    .child(
+                        Button::new("delete-cancel").ghost().label("Cancel").on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new("delete-confirm")
+                            .danger()
+                            .label("Delete")
+                            .loading(d.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_delete(cx))),
                     ),
             ),
         };

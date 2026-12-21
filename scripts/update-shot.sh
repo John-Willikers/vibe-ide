@@ -174,7 +174,7 @@ key() { xdotool key --delay 80 "$@"; }
 # ---- Settings → Updates & about: up to date ----------------------------------
 click 1572 21               # the gear
 sleep 1
-click 100 386               # Updates & about
+click 100 454               # Updates & about
 sleep "$WAIT"
 shot 01-settings-up-to-date.png
 

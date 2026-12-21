@@ -36,6 +36,8 @@ use vibe_voice::live::{LiveConfig, LiveDictation};
 use vibe_voice::models::ModelKind;
 use vibe_voice::{LevelMeter, Recorder, Recording, Segment, Transcriber, VoiceError};
 
+use vibe_proto::{ClientMsg, ServerMsg};
+
 use super::ChatView;
 use super::voice_live::{self, FeedNews, StreamFeed};
 use crate::model_downloads::{self, ModelStatus};
@@ -85,6 +87,14 @@ pub enum VoiceState {
         /// Kept as plain text if the final step fails.
         fallback: String,
     },
+    /// Claude (on the server) cleaning up the final text, shown as ghost
+    /// text in `region` meanwhile; `raw` is kept if that fails.
+    Tidying {
+        region: GhostRegion,
+        raw: String,
+        started: Instant,
+        _task: Task<()>,
+    },
     /// Loading the model and/or transcribing `audio`.
     Transcribing {
         job: Job<String>,
@@ -111,6 +121,7 @@ impl VoiceState {
             Self::Recording { .. } => "recording",
             Self::Stopping { .. } => "stopping",
             Self::FinalPass { .. } => "final-pass",
+            Self::Tidying { .. } => "tidying",
             Self::Transcribing { .. } => "transcribing",
             Self::NeedsModel { .. } => "needs-model",
             Self::Downloading { .. } => "downloading",
@@ -124,6 +135,7 @@ impl VoiceState {
             Self::Starting { .. }
                 | Self::Stopping { .. }
                 | Self::FinalPass { .. }
+                | Self::Tidying { .. }
                 | Self::Transcribing { .. }
                 | Self::Downloading { .. }
         )
@@ -136,6 +148,7 @@ impl VoiceState {
             Self::Recording { live: Some(_), .. }
                 | Self::Stopping { live: Some(_), .. }
                 | Self::FinalPass { .. }
+                | Self::Tidying { .. }
         )
     }
 }
@@ -250,6 +263,11 @@ pub struct VoiceUi {
     /// A ghost region to remove at the next render (a cancelled live
     /// dictation; removing needs the window).
     pub(super) clear_ghost: Option<GhostRegion>,
+    /// A ghost region to commit as this text at the next render (a
+    /// cancelled clean-up keeps the words as heard).
+    pub(super) commit_ghost: Option<(GhostRegion, String)>,
+    /// Send was pressed while tidying: send once the clean text is in.
+    pub(super) send_after_tidy: bool,
     /// While recording: the input is all zeros (OS privacy block, mute).
     pub silent_input: bool,
     /// The local model is in memory (no "Loading" while recording).
@@ -282,6 +300,20 @@ pub fn busy_label(step: Step, elapsed: Duration, model: Option<&str>) -> String 
         (s, _) => s.label().to_string(),
     };
     format!("{what}\u{2026} {:.1} s", elapsed.as_secs_f32())
+}
+
+/// The status line while Claude tidies: "Claude is tidying your words… 1.2 s".
+pub fn tidy_label(elapsed: Duration) -> String {
+    format!(
+        "Claude is tidying your words\u{2026} {:.1} s",
+        elapsed.as_secs_f32()
+    )
+}
+
+/// Whether a final text goes to Claude: at least two words (a lone "yes"
+/// isn't worth a round trip).
+pub fn worth_tidying(text: &str) -> bool {
+    text.split_whitespace().nth(1).is_some()
 }
 
 /// The hint once transcription takes long: point at a faster model unless
@@ -587,8 +619,6 @@ impl ChatView {
                     true
                 }
                 Progress::Done(Ok(text)) => {
-                    self.ghost_apply(&mut region, &text, "", window, cx);
-                    self.set_state(VoiceState::Idle);
                     self.voice.model_ready = true;
                     log::info!(
                         "voice ui: live dictation done, {} chars",
@@ -597,7 +627,7 @@ impl ChatView {
                     if text.trim().is_empty() && region.start == 0 && fallback.trim().is_empty() {
                         self.voice.notice = Some("Didn't catch that: no speech recognized.".into());
                     }
-                    false
+                    self.finish_text(region, text, window, cx)
                 }
                 Progress::Done(Err(e)) => {
                     self.ghost_apply(&mut region, &fallback, "", window, cx);
@@ -609,6 +639,12 @@ impl ChatView {
                     false
                 }
             },
+            // The request task finishes it (`on_tidied`); the tick only
+            // redraws the elapsed time.
+            state @ VoiceState::Tidying { .. } => {
+                self.voice.state = state;
+                true
+            }
             VoiceState::Transcribing { mut job, audio } => match job.poll() {
                 Progress::Running {
                     step, step_elapsed, ..
@@ -683,8 +719,12 @@ impl ChatView {
                     log::info!("voice ui: no speech recognized");
                     self.voice.notice = Some("Didn't catch that: no speech recognized.".into());
                 } else {
-                    log::info!("voice ui: inserted {} chars", t.chars().count());
-                    self.insert_text(&t, window, cx);
+                    log::info!("voice ui: transcribed {} chars", t.chars().count());
+                    let region = GhostRegion {
+                        start: self.composer_cursor(window, cx),
+                        len: 0,
+                    };
+                    self.finish_text(region, t, window, cx);
                 }
             }
         }
@@ -869,7 +909,7 @@ impl ChatView {
     ) {
         let LiveFinal {
             mode,
-            mut region,
+            region,
             final_pass,
         } = live;
         let fallback = mode.ghost();
@@ -891,8 +931,8 @@ impl ChatView {
                 })
             }
             (LiveMode::Whisper(_), FinalPass::LiveText) => {
-                self.ghost_apply(&mut region, &fallback, "", window, cx);
-                self.set_state(VoiceState::Idle);
+                // The caller keeps ticking while not idle.
+                self.finish_text(region, fallback, window, cx);
                 return;
             }
             (LiveMode::Streaming(mut feed), FinalPass::Whisper) => {
@@ -907,6 +947,114 @@ impl ChatView {
             region,
             fallback,
         });
+    }
+
+    /// Put a dictation's final `text` into `region`: committed at once,
+    /// or (with "Tidy with Claude" on and a server to ask) as ghost text
+    /// that Claude's clean-up replaces. True while tidying (keep ticking).
+    fn finish_text(
+        &mut self,
+        mut region: GhostRegion,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let input = self.ensure_input(window, cx);
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let cfg = crate::app_settings::get(cx).voice.clone();
+        let backend = self.backend.clone().filter(|_| cfg.tidy);
+        let Some(b) = backend.filter(|_| worth_tidying(&text)) else {
+            self.ghost_apply(&mut region, &text, "", window, cx);
+            self.set_state(VoiceState::Idle);
+            self.after_tidy(window, cx);
+            return false;
+        };
+        self.ghost_apply(&mut region, "", &text, window, cx);
+        let raw = text.trim().to_string();
+        let fut = b.request(ClientMsg::TidyDictation {
+            text: raw.clone(),
+            vocabulary: cfg.vocabulary_words().map(str::to_string).collect(),
+            context: self.log.transcript().last_assistant_text(),
+            model: cfg.tidy_model.clone().unwrap_or_default(),
+        });
+        let token = self.voice.token;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let r = fut.await;
+            let _ = this.update_in(cx, |this, window, cx| this.on_tidied(token, r, window, cx));
+        });
+        log::info!(
+            "voice ui: tidying {} chars with Claude",
+            raw.chars().count()
+        );
+        self.set_state(VoiceState::Tidying {
+            region,
+            raw,
+            started: Instant::now(),
+            _task: task,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Claude's clean-up came back: its text replaces the ghost, or on any
+    /// failure the words as heard are kept (with a quiet note).
+    fn on_tidied(
+        &mut self,
+        token: u64,
+        r: vibe_transport::Result<ServerMsg>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice.token != token || !matches!(self.voice.state, VoiceState::Tidying { .. }) {
+            return;
+        }
+        let VoiceState::Tidying {
+            mut region,
+            raw,
+            started,
+            ..
+        } = std::mem::take(&mut self.voice.state)
+        else {
+            return;
+        };
+        let text = match r {
+            Ok(ServerMsg::TidiedDictation { text }) if !text.trim().is_empty() => {
+                log::info!(
+                    "voice ui: tidied {} chars to {} in {:.1?}",
+                    raw.chars().count(),
+                    text.chars().count(),
+                    started.elapsed()
+                );
+                text
+            }
+            other => {
+                let why = match other {
+                    Ok(ServerMsg::TidiedDictation { .. }) => "it came back empty".to_string(),
+                    Ok(m) => format!("unexpected reply {m:?}"),
+                    Err(e) => crate::backend::error_text(&e),
+                };
+                log::warn!(
+                    "voice ui: tidy failed after {:.1?}: {why}",
+                    started.elapsed()
+                );
+                self.voice.notice = Some(
+                    format!("Kept your words as heard: Claude couldn't tidy them ({why}).").into(),
+                );
+                raw
+            }
+        };
+        self.ghost_apply(&mut region, &text, "", window, cx);
+        self.set_state(VoiceState::Idle);
+        self.after_tidy(window, cx);
+        cx.notify();
+    }
+
+    /// A send pressed while tidying goes out now.
+    fn after_tidy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.voice.send_after_tidy) {
+            log::info!("voice ui: sending the dictation (send was pressed while tidying)");
+            self.send(window, cx);
+        }
     }
 
     /// The composer's cursor (byte offset).
@@ -963,6 +1111,9 @@ impl ChatView {
     pub(super) fn flush_ghost_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut region) = self.voice.clear_ghost.take() {
             self.ghost_apply(&mut region, "", "", window, cx);
+        }
+        if let Some((mut region, text)) = self.voice.commit_ghost.take() {
+            self.ghost_apply(&mut region, &text, "", window, cx);
         }
     }
 
@@ -1063,6 +1214,25 @@ impl ChatView {
                                     model_downloads::cancel(kind, cx);
                                     this.cancel_voice(cx);
                                 })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            VoiceState::Tidying { started, .. } => {
+                let then = if self.voice.send_after_tidy {
+                    " \u{b7} sends when done"
+                } else {
+                    ""
+                };
+                Some(
+                    row.child(spinner(cx))
+                        .child(div().child(format!("{}{then}", tidy_label(started.elapsed()))))
+                        .child(
+                            Button::new("voice-tidy-skip")
+                                .ghost()
+                                .xsmall()
+                                .label("Keep as heard")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_voice(cx))),
                         )
                         .into_any_element(),
                 )
@@ -1236,8 +1406,13 @@ impl ChatView {
                 self.voice.clear_ghost = Some(region);
             }
             VoiceState::Transcribing { job, .. } => job.cancel(),
+            // Dropping the task drops the request; the words stay as heard.
+            VoiceState::Tidying { region, raw, .. } => {
+                self.voice.commit_ghost = Some((region, raw));
+            }
             _ => {}
         }
+        self.voice.send_after_tidy = false;
         self.voice.busy = None;
         cx.notify();
     }
@@ -1294,6 +1469,17 @@ fn start_recorder(device: Option<String>) -> vibe_voice::Result<Recorder> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidy_only_for_more_than_a_word() {
+        assert!(!worth_tidying(""));
+        assert!(!worth_tidying("  yes. "));
+        assert!(worth_tidying("hey cloud"));
+        assert_eq!(
+            tidy_label(Duration::from_millis(1250)),
+            "Claude is tidying your words\u{2026} 1.2 s"
+        );
+    }
 
     #[test]
     fn labels_say_which_step_and_how_long() {

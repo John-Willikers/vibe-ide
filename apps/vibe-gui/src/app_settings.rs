@@ -1,11 +1,11 @@
 //! The live settings: the loaded [`Settings`] as a gpui global, and the
 //! one write path ([`change`]) that saves them and applies what changed
 //! right away (theme, UI font size, key bindings; views read the rest
-//! when they draw).
+//! when they draw). Themes themselves live in [`crate::themes`].
 
 use std::sync::LazyLock;
 
-use gpui::{App, Global, Window, px};
+use gpui::{App, Global, SharedString, Window, px};
 use gpui_component::{Theme, ThemeMode};
 
 use crate::settings::Settings;
@@ -34,11 +34,13 @@ pub fn init(cx: &mut App) {
         settings = Settings::update(|s| s.voice = voice);
     }
     init_with(settings, cx);
+    crate::themes::watch_user_dir(cx);
 }
 
 /// [`init`] with given settings (tests, previews).
 pub fn init_with(settings: Settings, cx: &mut App) {
     cx.set_global(AppSettings(settings));
+    crate::themes::init(cx);
     apply_theme(None, cx);
     let keys = get(cx).keybindings.clone();
     crate::commands::apply(&keys, cx);
@@ -63,43 +65,28 @@ pub fn change(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     cx.refresh_windows();
 }
 
-/// Whether the UI is dark per the settings (`system_dark`: the OS
-/// appearance, if known; else the app's).
-pub fn wants_dark(system_dark: Option<bool>, cx: &App) -> bool {
+/// The theme to show per the settings (`system_dark`: the OS appearance,
+/// if known; else the app's). A theme being previewed wins.
+pub fn wanted_theme(system_dark: Option<bool>, cx: &App) -> SharedString {
+    if let Some(name) = crate::themes::preview(cx) {
+        return name;
+    }
     let system = system_dark.unwrap_or_else(|| ThemeMode::from(cx.window_appearance()).is_dark());
-    get(cx).appearance.theme.is_dark(system)
+    get(cx).appearance.theme_name(system).to_string().into()
 }
 
 /// Apply the theme and UI font size of the current settings.
 pub fn apply_theme(system_dark: Option<bool>, cx: &mut App) {
-    let dark = wants_dark(system_dark, cx);
+    let name = wanted_theme(system_dark, cx);
     let size = get(cx).appearance.ui_font_size();
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    if !cx.has_global::<Theme>() || cx.theme_mode() != mode {
-        Theme::change(mode, None, cx);
-    }
+    crate::themes::apply(&name, cx);
     if Theme::global(cx).font_size != px(size) {
         Theme::update(cx, |t| t.font_size = px(size));
     }
-    crate::diff_view::palette::set_dark(dark);
 }
 
 /// The OS appearance changed: follow it when the theme is "System".
 pub fn on_appearance_changed(window: &mut Window, cx: &mut App) {
     let system_dark = ThemeMode::from(window.appearance()).is_dark();
     apply_theme(Some(system_dark), cx);
-}
-
-trait ThemeModeExt {
-    fn theme_mode(&self) -> ThemeMode;
-}
-
-impl ThemeModeExt for App {
-    fn theme_mode(&self) -> ThemeMode {
-        Theme::global(self).mode
-    }
 }

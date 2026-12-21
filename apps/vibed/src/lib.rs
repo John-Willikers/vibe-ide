@@ -17,13 +17,19 @@
 mod agents;
 pub mod bridge;
 mod conn;
+mod dictation;
 mod diff;
 pub mod files;
 mod hooks;
+mod limits;
 pub mod lock;
 pub mod merge;
 pub mod server;
+mod setup;
 pub mod updates;
+// Nothing serves the usage history yet (the connection wiring comes next).
+#[cfg_attr(not(test), allow(dead_code))]
+mod usage;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
 pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT};

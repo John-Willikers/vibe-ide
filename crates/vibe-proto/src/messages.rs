@@ -146,6 +146,8 @@ pub enum ClientMsg {
     /// Write `bytes` to `path` (creating parent dirs; at most 8 MiB).
     /// Chat attachments go to `.vibe/attachments/<name>` of the session
     /// worktree; the daemon keeps `.vibe/` out of git. Replies `Ok`.
+    /// Session scope only (since protocol 14): the main checkout is
+    /// read-only.
     UploadFile {
         scope: FileScope,
         path: String,
@@ -307,6 +309,117 @@ pub enum ClientMsg {
         build: u64,
         offset: u64,
     },
+    /// Save `bytes` to the file `path` (replacing it atomically, creating
+    /// missing parent dirs; at most 8 MiB). With `expected_sha` (the
+    /// lowercase hex sha256 of what the client last read) the write is
+    /// refused with `Conflict` when the file on disk is different or gone,
+    /// so an editor never overwrites an agent's change unseen. Replies `Ok`.
+    ///
+    /// This and the other file edits below are session-scope only: the
+    /// project's main checkout is read-only (`InvalidRequest`). `.git` is
+    /// off-limits, and no path may contain `..` or go through a symlink.
+    WriteFile {
+        scope: FileScope,
+        path: String,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        expected_sha: Option<String>,
+    },
+    /// Create an empty file, or a directory when `dir` (missing parents
+    /// are created either way). `AlreadyExists` if `path` exists. Replies
+    /// `Ok`.
+    CreatePath {
+        scope: FileScope,
+        path: String,
+        dir: bool,
+    },
+    /// Rename or move `from` to `to` (creating `to`'s missing parents).
+    /// `AlreadyExists` if `to` exists. Replies `Ok`.
+    RenamePath {
+        scope: FileScope,
+        from: String,
+        to: String,
+    },
+    /// Delete the file or (recursively) the directory `path`; never the
+    /// root itself. Replies `Ok`.
+    DeletePath {
+        scope: FileScope,
+        path: String,
+    },
+    /// Clean up a voice dictation's transcript (misheard words,
+    /// punctuation, filler) with the server's agent CLI. Replies
+    /// [`ServerMsg::TidiedDictation`]; an error leaves the text as heard.
+    TidyDictation {
+        text: String,
+        /// Words the speaker uses (names, jargon), as spelled.
+        vocabulary: Vec<String>,
+        /// The end of the conversation so far (the agent's last reply),
+        /// to tell misheard words apart; may be empty.
+        context: String,
+        /// The model alias, e.g. `sonnet` or `haiku`; empty: the default.
+        model: String,
+    },
+    /// What this server still needs before sessions can run (Claude Code
+    /// installed and logged in, git set up, GitHub connected...). Replies
+    /// [`ServerMsg::Readiness`]; from then on the daemon pushes a fresh
+    /// `Readiness` (`req_id` none) whenever it re-checks, e.g. after a
+    /// setup terminal exits or a connector login finishes. `refresh`
+    /// re-checks now instead of answering from the last check.
+    GetReadiness {
+        refresh: bool,
+    },
+    /// Run a [`SetupAction`] that needs a terminal (installing or logging
+    /// in to Claude Code) as a setup terminal: a PTY on the server with no
+    /// project or worktree. Replies [`ServerMsg::ToolStarted`]; `Attach`,
+    /// `PtyInput` and `PtyResize` take its id like a session id. When it
+    /// exits the daemon pushes [`ServerMsg::ToolUpdated`] and re-checks
+    /// readiness. `ShareGitHubWithGit` runs without a terminal and replies
+    /// `Readiness`; `ConnectGitHub` is [`ClientMsg::ConnectorLogin`].
+    RunSetupAction {
+        action: SetupAction,
+    },
+    /// Kill a setup terminal's process. Replies `Ok`; `NotFound` for an
+    /// unknown id.
+    StopTool {
+        id: String,
+    },
+    /// `git config --global user.name` / `user.email` on the server.
+    /// Replies [`ServerMsg::Readiness`]; `InvalidRequest` when either is
+    /// empty.
+    SetGitIdentity {
+        name: String,
+        email: String,
+    },
+    /// Accounts of every connector (GitHub today). Replies
+    /// [`ServerMsg::Connectors`]; the daemon pushes a fresh list (`req_id`
+    /// none) whenever one changes.
+    ListConnectors,
+    /// Start logging in to `provider` on `host` (its default host when
+    /// `None`) with the device flow. Replies [`ServerMsg::Connectors`] with
+    /// that account in [`ConnectorState::LoggingIn`] (the code to enter and
+    /// where); the outcome is pushed. `NotFound` for an unknown provider.
+    ConnectorLogin {
+        provider: String,
+        host: Option<String>,
+    },
+    /// Give up a login in progress. Replies [`ServerMsg::Connectors`].
+    ConnectorCancelLogin {
+        provider: String,
+        host: String,
+    },
+    /// Log out of the account (for GitHub: `gh auth logout`, so the
+    /// server's `gh` and git lose it too). Replies [`ServerMsg::Connectors`].
+    ConnectorLogout {
+        provider: String,
+        host: String,
+    },
+    /// Token usage in `[from_hour, to_hour)` (hours since the Unix epoch,
+    /// UTC), after the daemon reads what's new in the agents' logs.
+    /// Replies [`ServerMsg::UsageHistory`].
+    GetUsageHistory {
+        from_hour: u64,
+        to_hour: u64,
+    },
 }
 
 /// Bytes per [`ServerMsg::UpdateChunk`].
@@ -414,6 +527,27 @@ pub enum ServerMsg {
         bytes: Vec<u8>,
         total: u64,
     },
+    /// Reply to [`ClientMsg::TidyDictation`].
+    TidiedDictation {
+        text: String,
+    },
+    /// Reply to [`ClientMsg::GetReadiness`], `SetGitIdentity` and
+    /// `RunSetupAction { ShareGitHubWithGit }`; also pushed after every
+    /// re-check once the client asked.
+    Readiness(Box<Readiness>),
+    /// Reply to [`ClientMsg::RunSetupAction`]: attach to `id` for its
+    /// output.
+    ToolStarted(ToolTerminal),
+    /// A setup terminal changed (it printed a link, or exited), pushed to
+    /// every connection.
+    ToolUpdated(ToolTerminal),
+    /// Reply to the connector requests; pushed when an account changes.
+    Connectors(Vec<ConnectorStatus>),
+    /// The latest plan limits per agent account. Pushed on connect and
+    /// whenever a running agent reports new ones.
+    UsageLimits(UsageLimits),
+    /// Reply to [`ClientMsg::GetUsageHistory`] (boxed: it's large).
+    UsageHistory(Box<UsageHistory>),
 }
 
 /// What the daemon knows about updates, for one client.
@@ -471,6 +605,127 @@ pub enum UpdateProgress {
     },
 }
 
+/// Plan limits, as agents last reported them ([`ServerMsg::UsageLimits`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimits {
+    pub accounts: Vec<AccountLimits>,
+}
+
+/// One agent account's limits (for Claude: the logged-in plan).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLimits {
+    /// Agent name, e.g. `claude`.
+    pub agent: String,
+    /// Each window the agent reported, e.g. `five_hour`, `seven_day`,
+    /// `seven_day_opus`, sorted by kind.
+    pub windows: Vec<LimitWindow>,
+    /// `allowed`, `allowed_warning`, `rejected`...
+    pub status: String,
+    pub overage_status: Option<String>,
+    pub overage_disabled_reason: Option<String>,
+    /// Usage past the plan is being billed as extra usage right now.
+    pub using_overage: bool,
+    /// When `using_overage` last turned on (unix seconds).
+    pub overage_since: Option<u64>,
+    /// When the agent last reported (unix seconds).
+    pub seen_at: u64,
+}
+
+/// One rate-limit window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    pub kind: String,
+    /// Utilization in basis points (1900 = 19%; may exceed 10000).
+    pub used_bp: u32,
+    pub resets_at: Option<u64>,
+    /// Recent `(unix seconds, used_bp)` readings, oldest first, the last
+    /// 3 hours at most: the pace estimate.
+    pub samples: Vec<(u64, u32)>,
+}
+
+/// Reply to [`ClientMsg::GetUsageHistory`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageHistory {
+    pub rows: Vec<UsageRow>,
+    /// Log lines that couldn't be read (all time).
+    pub skipped_lines: u64,
+    /// Models seen in `rows` with no price.
+    pub unpriced_models: Vec<String>,
+    pub scanned_at: u64,
+}
+
+/// Usage of one (hour, agent, model, project, overage).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    /// Hours since the Unix epoch (UTC).
+    pub hour: u64,
+    pub agent: String,
+    pub model: String,
+    /// Project folder name (the transcript's cwd basename).
+    pub project: String,
+    /// Used while the account was in overage.
+    pub overage: bool,
+    pub messages: u64,
+    pub tokens: TokenCounts,
+    /// API-equivalent cost; `None` if the model has no price.
+    pub cost_usd_micros: Option<u64>,
+}
+
+/// Token counts by kind, as the agent's transcript reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCounts {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+}
+
+impl TokenCounts {
+    /// Every kind, cache reads included (they usually dominate).
+    /// Saturates: counts come from logs we don't control.
+    pub fn total(&self) -> u64 {
+        [
+            self.output,
+            self.cache_read,
+            self.cache_write_5m,
+            self.cache_write_1h,
+        ]
+        .into_iter()
+        .fold(self.input, u64::saturating_add)
+    }
+
+    /// Add `o`'s counts, saturating.
+    pub fn add(&mut self, o: &TokenCounts) {
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+    }
+}
+
+#[cfg(test)]
+mod token_counts_tests {
+    use super::TokenCounts;
+
+    #[test]
+    fn add_and_total_saturate() {
+        let mut t = TokenCounts {
+            input: u64::MAX - 1,
+            output: 5,
+            ..Default::default()
+        };
+        t.add(&TokenCounts {
+            input: 10,
+            output: 1,
+            ..Default::default()
+        });
+        assert_eq!((t.input, t.output), (u64::MAX, 6));
+        assert_eq!(t.total(), u64::MAX);
+    }
+}
+
 /// Machine-readable error categories for [`ServerMsg::Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorCode {
@@ -515,6 +770,135 @@ pub enum AgentProtocol {
     Claude,
     /// An Agent Client Protocol agent: chat view only.
     Acp,
+}
+
+/// What a server still needs, from [`ClientMsg::GetReadiness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Readiness {
+    /// In display order: git, Claude Code, GitHub CLI, GitHub account,
+    /// Node.js.
+    pub items: Vec<ReadinessItem>,
+    /// When it was checked (unix seconds).
+    pub checked_at: u64,
+}
+
+impl Readiness {
+    /// Something the user should fix (not merely optional).
+    pub fn needs_attention(&self) -> bool {
+        self.items.iter().any(|i| i.state.needs_attention())
+    }
+}
+
+/// One thing a server needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessItem {
+    /// Stable id: `git`, `git-identity`, `claude`, `claude-login`, `gh`,
+    /// `github`, `github-git`, `node`.
+    pub id: String,
+    pub title: String,
+    pub state: ReadinessState,
+    /// One line: the version, the account, or what's wrong.
+    pub detail: String,
+    /// What fixes it, the recommended one first.
+    pub actions: Vec<SetupAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReadinessState {
+    Ok,
+    /// Not installed (or not set up) and needed.
+    Missing,
+    /// Installed but not logged in.
+    NeedsLogin,
+    /// Works, but something is off (e.g. git name unset).
+    Warning,
+    /// Not installed, but only some features need it.
+    Optional,
+}
+
+impl ReadinessState {
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            ReadinessState::Missing | ReadinessState::NeedsLogin | ReadinessState::Warning
+        )
+    }
+}
+
+/// A fix the daemon knows how to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetupAction {
+    /// The official native installer (`curl -fsSL https://claude.ai/install.sh | bash`).
+    InstallClaude,
+    /// `claude update`.
+    UpdateClaude,
+    /// `claude auth login` (Claude subscription).
+    LoginClaude,
+    /// `claude auth login --console` (Anthropic Console, API billing).
+    LoginClaudeConsole,
+    /// `claude setup-token` (a long-lived token).
+    ClaudeSetupToken,
+    /// [`ClientMsg::ConnectorLogin`] for GitHub.
+    ConnectGitHub,
+    /// `gh auth setup-git`: git over HTTPS uses the GitHub login.
+    ShareGitHubWithGit,
+    /// [`ClientMsg::SetGitIdentity`] (the client asks for name and email).
+    SetGitIdentity,
+}
+
+/// A setup terminal (see [`ClientMsg::RunSetupAction`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTerminal {
+    /// Attach to this like a session id.
+    pub id: String,
+    pub title: String,
+    /// The command line, for display.
+    pub command: String,
+    /// `Working` while it runs, then `Exited`.
+    pub status: SessionStatus,
+    /// The first link it printed (a sign-in page), for an "Open" button:
+    /// long URLs wrap in the terminal and are hard to click.
+    pub link: Option<String>,
+}
+
+/// One account of a connector (a git hosting provider).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorStatus {
+    /// `github`, later `gitlab`...
+    pub provider: String,
+    /// `GitHub`.
+    pub provider_name: String,
+    /// `github.com`, or a self-hosted instance.
+    pub host: String,
+    /// The connector can work on this server (e.g. `gh` is installed).
+    pub available: bool,
+    /// Why not, when `available` is false.
+    pub reason: Option<String>,
+    pub state: ConnectorState,
+    pub account: Option<ConnectorAccount>,
+    /// git on the server authenticates to `host` with this account.
+    pub shared_with_git: bool,
+    /// Why the last login or check failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectorState {
+    LoggedOut,
+    /// Waiting for the user to enter `user_code` at `verification_uri`.
+    LoggingIn {
+        user_code: String,
+        verification_uri: String,
+    },
+    LoggedIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorAccount {
+    pub login: String,
+    pub name: Option<String>,
+    /// OAuth scopes granted.
+    pub scopes: Vec<String>,
 }
 
 /// An agent's spec as stored in `config.toml` (`[agents.<name>]`).

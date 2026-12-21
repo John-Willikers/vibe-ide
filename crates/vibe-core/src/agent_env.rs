@@ -37,14 +37,17 @@ pub const PARENT_SESSION_ENV: [&str; 10] = [
 pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `PATH` for agents: the login shell's entries first, then the
-/// daemon's own, then common user bin dirs that exist. Falls back to the
+/// daemon's own, then common user bin dirs that exist, and always
+/// `~/.local/bin` (where Claude Code's installer puts it, so a Claude
+/// installed after the daemon started is found). Falls back to the
 /// daemon's `PATH` alone if the login shell fails.
 pub fn resolve_agent_path() -> OsString {
     let login = login_shell_path(LOGIN_SHELL_TIMEOUT);
     let own = std::env::var_os("PATH");
+    let local_bin = local_bin_dir();
     let extras: Vec<PathBuf> = common_bin_dirs()
         .into_iter()
-        .filter(|d| d.is_dir())
+        .filter(|d| d.is_dir() || Some(d) == local_bin.as_ref())
         .collect();
     merge_paths(login.as_deref(), own.as_deref(), &extras)
 }
@@ -140,6 +143,13 @@ pub fn merge_paths(login: Option<&OsStr>, own: Option<&OsStr>, extras: &[PathBuf
     }
     extras.iter().cloned().for_each(&mut push);
     std::env::join_paths(out).unwrap_or_default()
+}
+
+/// `~/.local/bin`, Claude Code's install dir.
+pub fn local_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/bin"))
 }
 
 /// Common per-user bin dirs (existing or not): `~/.local/bin`,
