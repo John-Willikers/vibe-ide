@@ -3,8 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, ExternalPaths, FocusHandle, Focusable, FontWeight, Render, SharedString,
-    Window, div, img, px, relative,
+    Animation, AnimationExt, AnyElement, Context, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Render, SharedString, Window, div, img, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -23,7 +23,7 @@ use super::logic;
 use super::render::{claude_tint, column, file_chip};
 use super::voice;
 use super::voice_ui::VoiceState;
-use super::{ChatView, ToggleVoice};
+use super::{ChatView, ChatViewEvent, ToggleVoice};
 
 impl Focusable for ChatView {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
@@ -86,6 +86,56 @@ impl ChatView {
                 el.child(div().text_sm().text_color(theme.danger).child(e))
             })
             .into_any_element()
+    }
+
+    /// The session moves to the console when this turn ends: say so, and
+    /// offer to switch now (stopping Claude) or to stay.
+    fn render_switch_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.switch_after_turn {
+            return None;
+        }
+        let theme = cx.theme();
+        let text = if self.is_running() || self.sending {
+            "Claude is still working — switching to Console when this turn ends."
+        } else {
+            "Switching to Console…"
+        };
+        Some(
+            column(
+                h_flex()
+                    .id("chat-switch-banner")
+                    .w_full()
+                    .mb_2()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(theme.info.opacity(0.1))
+                    .border_1()
+                    .border_color(theme.info.opacity(0.35))
+                    .text_xs()
+                    .child(Spinner::new().xsmall().color(theme.info))
+                    .child(div().flex_1().min_w_0().child(text))
+                    .child(
+                        Button::new("switch-now")
+                            .danger()
+                            .outline()
+                            .xsmall()
+                            .label("Switch now (stops Claude)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::SwitchNow))),
+                    )
+                    .child(
+                        Button::new("stay-in-chat")
+                            .ghost()
+                            .xsmall()
+                            .label("Stay in Chat")
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::StayInChat)),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+        )
     }
 
     /// "Claude is working…" above the composer while a turn runs.
@@ -267,6 +317,7 @@ impl ChatView {
         let has_content = self.has_content(cx);
         let buttons =
             logic::composer_buttons(self.is_running(), has_content, connected, self.sending);
+        let stop_visible = buttons.stop && self.stop_guard.visible(std::time::Instant::now());
         let attachments = self.render_attachments(cx);
         let mic = self.render_mic(cx);
         let theme = cx.theme();
@@ -293,17 +344,32 @@ impl ChatView {
             )
             .child(mic)
             .child(div().flex_1())
-            .when(buttons.stop, |el| {
+            // Stop never takes Send's place under the pointer at once: it
+            // fades in a moment after a send (and only acts after a
+            // second, see `logic::StopGuard`), outlined in red.
+            .when(stop_visible, |el| {
                 el.child(
-                    Button::new("stop")
-                        .small()
-                        .rounded(px(999.))
-                        .icon(Lucide::Square)
-                        .label("Stop")
-                        .loading(self.stopping)
-                        .disabled(!connected)
-                        .tooltip("Stop Claude (Esc)")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                    div()
+                        .child(
+                            Button::new("stop")
+                                .danger()
+                                .outline()
+                                .small()
+                                .rounded(px(999.))
+                                .icon(Lucide::Square)
+                                .label("Stop")
+                                .loading(self.stopping)
+                                .disabled(!connected)
+                                .tooltip("Stop Claude (Esc with an empty message)")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.stop("Stop button", cx)),
+                                ),
+                        )
+                        .with_animation(
+                            ("stop-fade-in", self.sends as usize),
+                            Animation::new(std::time::Duration::from_millis(250)),
+                            |el, delta| el.opacity(delta),
+                        ),
                 )
             })
             .when(buttons.send, |el| {
@@ -405,6 +471,7 @@ impl Render for ChatView {
             .into_any_element()
         };
         let working = self.render_working(cx);
+        let switch_banner = self.render_switch_banner(cx);
         let composer = self.render_composer(window, cx);
         let theme = cx.theme();
         v_flex()
@@ -420,8 +487,13 @@ impl Render for ChatView {
                 if ev.keystroke.key == "escape" {
                     if matches!(this.voice.state, VoiceState::Recording { .. }) {
                         this.cancel_voice(cx);
-                    } else if this.is_running() {
-                        this.stop(cx);
+                    } else if logic::escape_action(
+                        this.is_running(),
+                        !this.has_content(cx),
+                        this.stop_guard.armed(std::time::Instant::now()),
+                    ) == logic::EscapeAction::Interrupt
+                    {
+                        this.stop("Escape", cx);
                     }
                 }
             }))
@@ -431,6 +503,7 @@ impl Render for ChatView {
             )
             .child(div().flex_1().min_h_0().w_full().child(list))
             .children(working)
+            .children(switch_banner)
             .child(
                 div()
                     .w_full()

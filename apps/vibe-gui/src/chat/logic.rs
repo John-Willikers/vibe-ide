@@ -1,6 +1,8 @@
 //! Small pure rules of the chat view: footer labels, composer decisions
 //! and the Console/Chat switch state.
 
+use std::time::{Duration, Instant};
+
 use vibe_proto::{TurnResult, ViewMode};
 
 // ---- footer labels -----------------------------------------------------------
@@ -129,6 +131,66 @@ pub fn composer_buttons(
     }
 }
 
+/// Stop shows only this long after a send: Send turns into Stop under the
+/// pointer otherwise, and a double click (or a late second click) stops
+/// the turn that was just sent.
+pub const STOP_REVEAL_DELAY: Duration = Duration::from_millis(600);
+/// Stop (button or Escape) does nothing for this long after a send.
+pub const STOP_ARM_DELAY: Duration = Duration::from_millis(1000);
+
+/// Keeps a send from being stopped by the click (or key) that sent it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StopGuard {
+    last_send: Option<Instant>,
+}
+
+impl StopGuard {
+    /// A message was sent (clicked, or the daemon took it) at `now`.
+    pub fn sent(&mut self, now: Instant) {
+        self.last_send = Some(now);
+    }
+
+    fn since(&self, now: Instant) -> Duration {
+        self.last_send
+            .map_or(Duration::MAX, |t| now.saturating_duration_since(t))
+    }
+
+    /// Stop may act (see [`STOP_ARM_DELAY`]).
+    pub fn armed(&self, now: Instant) -> bool {
+        self.since(now) >= STOP_ARM_DELAY
+    }
+
+    /// Stop is drawn (see [`STOP_REVEAL_DELAY`]).
+    pub fn visible(&self, now: Instant) -> bool {
+        self.since(now) >= STOP_REVEAL_DELAY
+    }
+
+    /// How long until Stop is armed (`None`: it is).
+    pub fn arms_in(&self, now: Instant) -> Option<Duration> {
+        STOP_ARM_DELAY
+            .checked_sub(self.since(now))
+            .filter(|d| !d.is_zero())
+    }
+}
+
+/// What Escape in the chat does (after closing the voice popups).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeAction {
+    /// Stop the running turn.
+    Interrupt,
+    Ignore,
+}
+
+/// Escape stops a running turn only with an empty composer (with a draft
+/// it is too easy to press while editing) and once Stop is armed.
+pub fn escape_action(running: bool, composer_empty: bool, armed: bool) -> EscapeAction {
+    if running && composer_empty && armed {
+        EscapeAction::Interrupt
+    } else {
+        EscapeAction::Ignore
+    }
+}
+
 /// What a press of Enter in the composer does. The textarea already turns
 /// Shift+Enter into a newline; plain Enter and Ctrl/Cmd+Enter submit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +224,26 @@ pub struct ViewSwitch {
     pub current: ViewMode,
     /// Asked for, not confirmed yet.
     pub pending: Option<ViewMode>,
+    /// The daemon's switch waiting for the chat turn to end
+    /// (`SessionInfo.pending_view`).
+    pub after_turn: Option<ViewMode>,
+    /// A request setting (`Some(Some(v))`) or cancelling (`Some(None)`)
+    /// that wait is in flight (optimistic).
+    pub deferring: Option<Option<ViewMode>>,
+}
+
+/// How to carry out a request for a view (see [`ViewSwitch::plan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchPlan {
+    /// Already there (or on the way): nothing to send.
+    Nothing,
+    /// `SwitchView`, shown right away.
+    Now,
+    /// `SwitchView` to the console while a chat turn runs: the daemon
+    /// switches when the turn ends; the chat stays until then.
+    AfterTurn,
+    /// `SwitchView` back to the chat: cancels the wait.
+    CancelAfterTurn,
 }
 
 impl ViewSwitch {
@@ -169,7 +251,50 @@ impl ViewSwitch {
         Self {
             current,
             pending: None,
+            after_turn: None,
+            deferring: None,
         }
+    }
+
+    /// The view the session moves to once its chat turn ends, if any.
+    pub fn waiting(&self) -> Option<ViewMode> {
+        self.deferring.unwrap_or(self.after_turn)
+    }
+
+    /// How to go to `to`, given whether a chat turn runs.
+    pub fn plan(&self, to: ViewMode, chat_running: bool) -> SwitchPlan {
+        if to == ViewMode::Chat && self.waiting() == Some(ViewMode::Console) {
+            return SwitchPlan::CancelAfterTurn;
+        }
+        if self.shown() == to || self.waiting() == Some(to) {
+            return SwitchPlan::Nothing;
+        }
+        if to == ViewMode::Console
+            && self.current == ViewMode::Chat
+            && self.pending.is_none()
+            && chat_running
+        {
+            return SwitchPlan::AfterTurn;
+        }
+        SwitchPlan::Now
+    }
+
+    /// A request to wait for the turn (`Some`) or to stop waiting (`None`)
+    /// goes out.
+    pub fn defer(&mut self, to: Option<ViewMode>) {
+        self.deferring = Some(to);
+    }
+
+    /// That request was answered (or failed): the daemon's word counts.
+    pub fn deferred_done(&mut self, to: Option<ViewMode>) {
+        if self.deferring == Some(to) {
+            self.deferring = None;
+        }
+    }
+
+    /// The daemon's `pending_view` changed.
+    pub fn set_after_turn(&mut self, view: Option<ViewMode>) {
+        self.after_turn = view;
     }
 
     /// What the center shows: the pending view right away (optimistic).
@@ -181,8 +306,12 @@ impl ViewSwitch {
         self.pending.is_some()
     }
 
-    /// The other view than the one shown.
+    /// The other view than the one shown (back to the chat while a
+    /// switch waits for the turn: that cancels it).
     pub fn toggled(&self) -> ViewMode {
+        if self.waiting() == Some(ViewMode::Console) {
+            return ViewMode::Chat;
+        }
         match self.shown() {
             ViewMode::Console => ViewMode::Chat,
             ViewMode::Chat => ViewMode::Console,
@@ -207,6 +336,9 @@ impl ViewSwitch {
     pub fn on_info(&mut self, view: ViewMode) -> bool {
         let moved = view != self.current;
         self.current = view;
+        if moved {
+            self.deferring = None;
+        }
         if self.pending == Some(view) {
             self.pending = None;
         }
@@ -216,6 +348,7 @@ impl ViewSwitch {
     /// The request failed: back to what the daemon has.
     pub fn fail(&mut self) {
         self.pending = None;
+        self.deferring = None;
     }
 
     /// The request for `to` was answered; clears the pending mark if it is
@@ -368,6 +501,86 @@ mod tests {
         v.done(ViewMode::Console);
         assert_eq!(v.shown(), ViewMode::Console);
         assert!(!v.is_switching());
+    }
+
+    #[test]
+    fn stop_waits_after_a_send() {
+        let t0 = Instant::now();
+        let mut g = StopGuard::default();
+        assert!(g.armed(t0) && g.visible(t0), "nothing sent yet");
+        assert_eq!(g.arms_in(t0), None);
+        g.sent(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // A double click lands well inside the guard.
+        assert!(!g.armed(at(0)) && !g.visible(at(0)));
+        assert!(!g.armed(at(250)) && !g.visible(at(250)));
+        assert!(!g.armed(at(599)) && !g.visible(at(599)));
+        // Stop fades in before it arms.
+        assert!(g.visible(at(600)) && !g.armed(at(600)));
+        assert!(!g.armed(at(999)));
+        assert!(g.armed(at(1000)) && g.armed(at(5000)));
+        assert_eq!(g.arms_in(at(400)), Some(Duration::from_millis(600)));
+        assert_eq!(g.arms_in(at(1000)), None);
+        // The daemon taking the message (an upload took a while) restarts it.
+        g.sent(at(3000));
+        assert!(!g.armed(at(3500)));
+        assert!(g.armed(at(4000)));
+        // A clock that went backwards never panics: still guarded.
+        assert!(!g.armed(t0));
+    }
+
+    #[test]
+    fn escape_interrupts_only_with_an_empty_composer() {
+        use EscapeAction::*;
+        assert_eq!(escape_action(true, true, true), Interrupt);
+        assert_eq!(escape_action(true, false, true), Ignore, "a draft");
+        assert_eq!(escape_action(true, true, false), Ignore, "just sent");
+        assert_eq!(escape_action(false, true, true), Ignore, "nothing runs");
+    }
+
+    #[test]
+    fn console_waits_for_the_turn_and_chat_cancels() {
+        let mut v = ViewSwitch::new(ViewMode::Chat);
+        assert_eq!(v.plan(ViewMode::Console, false), SwitchPlan::Now);
+        assert_eq!(v.plan(ViewMode::Chat, true), SwitchPlan::Nothing);
+        assert_eq!(v.plan(ViewMode::Console, true), SwitchPlan::AfterTurn);
+        v.defer(Some(ViewMode::Console));
+        // The chat stays; the toggle offers going back.
+        assert_eq!(v.shown(), ViewMode::Chat);
+        assert_eq!(v.waiting(), Some(ViewMode::Console));
+        assert_eq!(v.toggled(), ViewMode::Chat);
+        assert_eq!(v.plan(ViewMode::Console, true), SwitchPlan::Nothing);
+        // The reply: the daemon waits too.
+        v.set_after_turn(Some(ViewMode::Console));
+        v.deferred_done(Some(ViewMode::Console));
+        assert_eq!(v.waiting(), Some(ViewMode::Console));
+        // "Stay in Chat".
+        assert_eq!(v.plan(ViewMode::Chat, true), SwitchPlan::CancelAfterTurn);
+        v.defer(None);
+        assert_eq!(v.waiting(), None, "optimistic");
+        assert_eq!(v.toggled(), ViewMode::Console);
+        v.set_after_turn(None);
+        v.deferred_done(None);
+        assert_eq!(v.waiting(), None);
+
+        // Waiting again; the turn ends and the daemon switches.
+        v.defer(Some(ViewMode::Console));
+        v.set_after_turn(Some(ViewMode::Console));
+        v.deferred_done(Some(ViewMode::Console));
+        v.set_after_turn(None);
+        assert!(v.on_info(ViewMode::Console));
+        assert_eq!(v.shown(), ViewMode::Console);
+        assert_eq!(v.waiting(), None);
+        assert_eq!(v.toggled(), ViewMode::Chat);
+    }
+
+    #[test]
+    fn a_failed_deferred_switch_shows_the_daemons_state() {
+        let mut v = ViewSwitch::new(ViewMode::Chat);
+        v.defer(Some(ViewMode::Console));
+        v.fail();
+        assert_eq!(v.waiting(), None);
+        assert_eq!(v.shown(), ViewMode::Chat);
     }
 
     #[test]
