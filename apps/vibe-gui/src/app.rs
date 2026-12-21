@@ -983,7 +983,14 @@ impl VibeApp {
             | Command::GoToSession
             | Command::BackToProjects
             | Command::OpenFile
-            | Command::OpenFileAnywhere => ws.is_some(),
+            | Command::OpenFileAnywhere
+            | Command::NewFile
+            | Command::NewFolder
+            | Command::ExplorerShowMaster
+            | Command::ExplorerFollowSession => ws.is_some(),
+            Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
+                ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
+            }
             Command::OpenProject => {
                 self.backend.is_some() && !matches!(self.screen, Screen::Picker)
             }
@@ -996,6 +1003,7 @@ impl VibeApp {
             | Command::ToggleDiffLayout
             | Command::ToggleVoice => true,
             Command::CheckForUpdates => self.backend.is_some(),
+            Command::SwitchTheme => true,
         }
     }
 
@@ -1010,6 +1018,7 @@ impl VibeApp {
                 | Command::VoiceSettings
                 | Command::ToggleDiffLayout
                 | Command::CheckForUpdates
+                | Command::SwitchTheme
         ) && self.settings.is_some()
         {
             self.close_settings(window, cx);
@@ -1114,10 +1123,34 @@ impl VibeApp {
                     ws.update(cx, |ws, cx| ws.selected_action(what, cx));
                 }
             }
+            Command::SaveFile => {
+                if let Some(ws) = &ws {
+                    ws.update(cx, |ws, cx| ws.save_active_file(window, cx));
+                }
+            }
+            Command::SendToChat | Command::SendToConsole => {
+                if let Some(ws) = &ws {
+                    let console = cmd == Command::SendToConsole;
+                    ws.update(cx, |ws, cx| ws.send_selection(console, window, cx));
+                }
+            }
+            Command::NewFile | Command::NewFolder => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let dir = cmd == Command::NewFolder;
+                    ws.update(cx, |ws, cx| ws.new_entry(dir, window, cx));
+                }
+            }
+            Command::ExplorerShowMaster | Command::ExplorerFollowSession => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let master = cmd == Command::ExplorerShowMaster;
+                    ws.update(cx, |ws, cx| ws.explorer_show_master(master, cx));
+                }
+            }
             Command::SwitchHost => self.show_picker(window, cx),
             Command::Reconnect => self.reconnect_now(cx),
             // Handled by the chat composer (its key context).
             Command::ToggleVoice => {}
+            Command::SwitchTheme => self.open_palette(PaletteMode::Themes, window, cx),
         }
         cx.notify();
     }
@@ -1229,6 +1262,36 @@ impl VibeApp {
                     .collect();
                 PaletteData::done(items)
             }
+            PaletteMode::Themes => {
+                let themes = crate::themes::get(cx);
+                let system = palette::Item {
+                    text: "System".into(),
+                    detail: Some("Vibe Dark or Vibe Light, following the OS".into()),
+                    hint: None,
+                    icon: Lucide::Monitor,
+                    pick: Pick::Theme(None),
+                };
+                let items = std::iter::once(system)
+                    .chain(themes.entries().iter().map(|t| {
+                        palette::Item {
+                            text: t.name.clone(),
+                            detail: Some(
+                                match (t.dark, t.builtin) {
+                                    (true, true) => "Dark",
+                                    (false, true) => "Light",
+                                    (true, false) => "Dark  ·  themes folder",
+                                    (false, false) => "Light  ·  themes folder",
+                                }
+                                .into(),
+                            ),
+                            hint: None,
+                            icon: if t.dark { Lucide::Moon } else { Lucide::Sun },
+                            pick: Pick::Theme(Some(t.name.clone())),
+                        }
+                    }))
+                    .collect();
+                PaletteData::done(items)
+            }
             PaletteMode::Files => {
                 let Some(ws) = self.workspace() else {
                     return PaletteData::done(Vec::new());
@@ -1298,6 +1361,11 @@ impl VibeApp {
             window,
             |this, _, ev: &PaletteEvent, window, cx| match ev {
                 PaletteEvent::Close => this.close_palette(window, cx),
+                PaletteEvent::Highlight(Pick::Theme(name)) => {
+                    let name = name.clone().unwrap_or_else(|| system_theme(window));
+                    crate::themes::set_preview(Some(name), cx);
+                }
+                PaletteEvent::Highlight(_) => {}
                 PaletteEvent::Mode(m) => {
                     let q = this
                         .palette
@@ -1339,6 +1407,15 @@ impl VibeApp {
             }));
         }
         self._palette_subs = subs;
+        if mode == PaletteMode::Themes {
+            // Start on the theme in use.
+            let s = &app_settings::get(cx).appearance;
+            let current = Pick::Theme((!s.follows_system()).then(|| {
+                let shown = s.theme_name(true);
+                crate::themes::get(cx).resolve(shown).name.clone()
+            }));
+            view.update(cx, |p, cx| p.select(&current, cx));
+        }
         self.palette = Some(view);
         cx.notify();
     }
@@ -1365,8 +1442,12 @@ impl VibeApp {
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_none() {
+        let Some(p) = self.palette.take() else {
             return;
+        };
+        // Back to the saved theme (a pick saves its own right after).
+        if p.read(cx).mode() == PaletteMode::Themes {
+            crate::themes::set_preview(None, cx);
         }
         self._palette_subs.clear();
         self.palette_task = None;
@@ -1397,6 +1478,12 @@ impl VibeApp {
                     ws.update(cx, |ws, cx| ws.go_to_session(id, cx));
                 }
             }
+            Pick::Theme(name) => {
+                let dark = name
+                    .as_ref()
+                    .is_none_or(|n| crate::themes::get(cx).resolve(n).dark);
+                app_settings::change(cx, |s| s.appearance.set_theme(name.as_deref(), dark));
+            }
             Pick::Project(id) => {
                 let project = self
                     .projects
@@ -1410,6 +1497,15 @@ impl VibeApp {
                 }
             }
         }
+    }
+}
+
+/// Vibe Dark or Vibe Light, per the OS appearance.
+fn system_theme(window: &Window) -> SharedString {
+    if gpui_component::ThemeMode::from(window.appearance()).is_dark() {
+        crate::themes::VIBE_DARK.into()
+    } else {
+        crate::themes::VIBE_LIGHT.into()
     }
 }
 
@@ -1452,6 +1548,14 @@ fn command_icon(c: Command) -> Lucide {
         Command::CommandPalette => Lucide::Command,
         Command::ToggleVoice => Lucide::Mic,
         Command::CheckForUpdates => Lucide::CircleArrowUp,
+        Command::SaveFile => Lucide::Save,
+        Command::SendToChat => Lucide::MessageSquarePlus,
+        Command::SendToConsole => Lucide::SquareTerminal,
+        Command::NewFile => Lucide::FilePlus,
+        Command::NewFolder => Lucide::FolderPlus,
+        Command::ExplorerShowMaster => Lucide::House,
+        Command::ExplorerFollowSession => Lucide::GitBranch,
+        Command::SwitchTheme => Lucide::Palette,
     }
 }
 
@@ -1579,6 +1683,14 @@ macro_rules! with_command_actions {
             cmds::Reconnect => Reconnect,
             cmds::VoiceSettings => VoiceSettings,
             cmds::CheckForUpdates => CheckForUpdates,
+            cmds::SaveFile => SaveFile,
+            cmds::SendToChat => SendToChat,
+            cmds::SendToConsole => SendToConsole,
+            cmds::NewFile => NewFile,
+            cmds::NewFolder => NewFolder,
+            cmds::ExplorerShowMaster => ExplorerShowMaster,
+            cmds::ExplorerFollowSession => ExplorerFollowSession,
+            cmds::SwitchTheme => SwitchTheme,
         )
     };
 }

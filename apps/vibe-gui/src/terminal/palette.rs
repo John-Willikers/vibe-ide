@@ -1,10 +1,12 @@
-//! Terminal colors per theme: a dark and a light palette whose ANSI colors
-//! stay readable on their background (the xterm defaults' blue is nearly
-//! invisible on dark, their yellow on light).
+//! Terminal colors per theme. Each theme file brings its own
+//! (`crate::themes`); the dark and light palettes here are the fallbacks
+//! for what a theme leaves out, with ANSI colors that stay readable on
+//! their background (the xterm defaults' blue is nearly invisible on dark,
+//! their yellow on light).
 
 use vibe_term::{Palette, Rgb};
 
-const fn hex(h: u32) -> Rgb {
+pub const fn hex(h: u32) -> Rgb {
     Rgb {
         r: (h >> 16) as u8,
         g: (h >> 8) as u8,
@@ -63,14 +65,32 @@ pub const LIGHT: Palette = Palette {
     ],
 };
 
-/// The palette for a dark or light UI theme.
+/// The fallback palette for a dark or light UI theme.
 pub fn for_theme(dark: bool) -> Palette {
     if dark { DARK } else { LIGHT }
 }
 
-/// Selection highlight behind selected cells.
+/// The fallback selection highlight behind selected cells.
 pub fn selection_bg(dark: bool) -> Rgb {
     if dark { hex(0x264f78) } else { hex(0xadd6ff) }
+}
+
+/// The active theme's colors: the palette and the selection highlight.
+static CURRENT: std::sync::RwLock<(Palette, Rgb)> = std::sync::RwLock::new((DARK, hex(0x264f78)));
+
+/// The palette of the current theme (set by [`set_current`]).
+pub fn current() -> Palette {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// The selection highlight of the current theme.
+pub fn selection() -> Rgb {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).1
+}
+
+/// Record the active theme's terminal colors.
+pub fn set_current(palette: Palette, selection: Rgb) {
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = (palette, selection);
 }
 
 /// WCAG relative luminance.

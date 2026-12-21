@@ -899,6 +899,39 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Insert a snippet (a file reference, code) at the composer's cursor
+    /// on lines of its own, and focus the composer.
+    pub fn insert_snippet(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.ensure_input(window, cx);
+        let (before, after) = {
+            let i = input.read(cx);
+            let v = i.value();
+            let at = i.cursor().min(v.len());
+            (
+                v.get(..at).unwrap_or_default().to_string(),
+                v.get(at..).unwrap_or_default().to_string(),
+            )
+        };
+        let lead = if before.is_empty() || before.ends_with("\n\n") {
+            ""
+        } else if before.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let tail = if after.is_empty() || after.starts_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let ins = format!("{lead}{text}{tail}");
+        input.update(cx, |i, cx| {
+            i.insert(ins, window, cx);
+            i.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Insert `text` at the composer's cursor.
     pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.ensure_input(window, cx);

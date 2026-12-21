@@ -320,6 +320,44 @@ fn client_samples() -> Vec<ClientMsg> {
             build: 58,
             offset: 3 * 1024 * 1024,
         },
+        ClientMsg::WriteFile {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            path: "src/main.rs".into(),
+            bytes: b"fn main() {}\n".to_vec(),
+            expected_sha: Some(
+                "ea7aea198bbc8d387f817cb25b26970bde89c202f662017a10346e2d6b79c117".into(),
+            ),
+        },
+        ClientMsg::WriteFile {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            path: "new.txt".into(),
+            bytes: vec![],
+            expected_sha: None,
+        },
+        ClientMsg::CreatePath {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            path: "docs/notes".into(),
+            dir: true,
+        },
+        ClientMsg::RenamePath {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            from: "a.md".into(),
+            to: "docs/b.md".into(),
+        },
+        ClientMsg::DeletePath {
+            scope: FileScope::Project {
+                project_id: "my-app".into(),
+            },
+            path: "old".into(),
+        },
     ]
 }
 
@@ -1268,8 +1306,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_13() {
-    assert_eq!(PROTOCOL_VERSION, 13);
+fn protocol_version_is_14() {
+    assert_eq!(PROTOCOL_VERSION, 14);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

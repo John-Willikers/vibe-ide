@@ -155,6 +155,38 @@ impl ExplorerTree {
         }
     }
 
+    /// Expand `dir` and its parents (so a new entry in it shows). True
+    /// when some of them still need a listing: see [`Self::unloaded_chain`].
+    pub fn expand(&mut self, dir: &str) -> bool {
+        self.invalidate();
+        let mut at = String::new();
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
+            at = join(&at, part);
+            self.expanded.insert(at.clone());
+        }
+        !self.unloaded_chain(dir).is_empty()
+    }
+
+    /// `dir` and its parents, parents first, that are neither loaded nor
+    /// loading.
+    pub fn unloaded_chain(&self, dir: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut at = String::new();
+        for part in std::iter::once("").chain(dir.split('/').filter(|p| !p.is_empty())) {
+            at = join(&at, part);
+            if !self.is_loaded(&at) && !self.is_loading(&at) {
+                out.push(at.clone());
+            }
+        }
+        out
+    }
+
+    /// Collapse every folder.
+    pub fn collapse_all(&mut self) {
+        self.invalidate();
+        self.expanded.clear();
+    }
+
     /// Folders whose listings should be re-fetched to refresh what is on
     /// screen: the root plus every expanded folder whose parents are all
     /// expanded too, parents first.
@@ -219,6 +251,45 @@ impl ExplorerTree {
     pub fn root_error(&self) -> Option<&str> {
         self.errors.get("").map(String::as_str)
     }
+}
+
+/// Where the explorer shows a name being typed, among `rows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditSlot {
+    /// Row index the edit box takes.
+    pub index: usize,
+    pub depth: usize,
+    /// It takes the place of the row at `index` (a rename) instead of
+    /// going in before it.
+    pub replaces: bool,
+}
+
+/// A new entry in `dir` goes first among its children (right below the
+/// folder's row; the very top for the root); a rename of `path` replaces
+/// its row. `None` when that row isn't shown.
+pub fn edit_slot(rows: &[Row], dir: Option<&str>, rename: Option<&str>) -> Option<EditSlot> {
+    if let Some(path) = rename {
+        let index = rows.iter().position(|r| r.path == path)?;
+        return Some(EditSlot {
+            index,
+            depth: rows[index].depth,
+            replaces: true,
+        });
+    }
+    let dir = dir.unwrap_or("");
+    if dir.is_empty() {
+        return Some(EditSlot {
+            index: 0,
+            depth: 0,
+            replaces: false,
+        });
+    }
+    let at = rows.iter().position(|r| r.path == dir && r.is_dir)?;
+    Some(EditSlot {
+        index: at + 1,
+        depth: rows[at].depth + 1,
+        replaces: false,
+    })
 }
 
 #[cfg(test)]
@@ -365,5 +436,55 @@ mod tests {
         t.set_error("", "gone".into());
         assert_eq!(t.root_error(), Some("gone"));
         assert_eq!(t.toggle(""), Toggle::Expanded);
+    }
+
+    #[test]
+    fn expand_opens_the_chain_and_reports_unloaded() {
+        let mut t = ExplorerTree::default();
+        t.set_children("", vec![d("src")]);
+        t.set_children("src", vec![d("a")]);
+        assert!(t.expand("src/a"), "src/a isn't loaded");
+        assert_eq!(t.unloaded_chain("src/a"), vec!["src/a".to_string()]);
+        assert!(t.is_expanded("src") && t.is_expanded("src/a"));
+        t.set_children("src/a", vec![f("x.rs")]);
+        assert!(!t.expand("src/a"));
+        t.collapse_all();
+        assert!(!t.is_expanded("src"));
+        assert_eq!(paths(&t), vec![("src".to_string(), 0)]);
+    }
+
+    #[test]
+    fn edit_slots() {
+        let mut t = ExplorerTree::default();
+        t.set_children("", vec![d("src"), f("README.md")]);
+        t.toggle("src");
+        t.set_children("src", vec![f("main.rs")]);
+        let rows = t.rows();
+        let slot = |dir, rename| edit_slot(&rows, dir, rename);
+        assert_eq!(
+            slot(None, None),
+            Some(EditSlot {
+                index: 0,
+                depth: 0,
+                replaces: false
+            })
+        );
+        assert_eq!(
+            slot(Some("src"), None),
+            Some(EditSlot {
+                index: 1,
+                depth: 1,
+                replaces: false
+            })
+        );
+        assert_eq!(
+            slot(None, Some("README.md")),
+            Some(EditSlot {
+                index: 2,
+                depth: 0,
+                replaces: true
+            })
+        );
+        assert_eq!(slot(Some("nope"), None), None);
     }
 }

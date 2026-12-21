@@ -30,7 +30,7 @@ use gpui_kit_assets::IconName as Lucide;
 
 use crate::app_settings;
 use crate::logic::keymap::Command;
-use crate::settings::{CursorStyle, DefaultView, DiffLayout, Settings, ThemePref};
+use crate::settings::{CursorStyle, DefaultView, DiffLayout, Settings};
 use crate::terminal::{font, settings as term_settings};
 
 pub use voice::VoiceForm;
@@ -118,10 +118,14 @@ pub enum SettingsEvent {
 /// "Automatic" entry of the font list.
 const AUTO_FONT: &str = "Automatic (best installed)";
 
+/// "System" entry of the theme list.
+const SYSTEM_THEME: &str = "System (Vibe Dark / Vibe Light)";
+
 pub struct SettingsView {
     section: Section,
     focus: FocusHandle,
     font_select: Entity<SelectState<Vec<SharedString>>>,
+    theme_select: Entity<SelectState<Vec<SharedString>>>,
     scrollback: Entity<InputState>,
     key_filter: Entity<InputState>,
     /// The command whose shortcut is being recorded.
@@ -167,6 +171,22 @@ fn font_items(window: &Window, s: &Settings) -> (Vec<SharedString>, usize) {
     (items, selected)
 }
 
+/// "System" then every installed theme; the index of the current choice
+/// (a theme that isn't installed shows as the Vibe Dark it falls back to).
+fn theme_items(cx: &App) -> (Vec<SharedString>, usize) {
+    let themes = crate::themes::get(cx);
+    let s = &app_settings::get(cx).appearance;
+    let mut items: Vec<SharedString> = vec![SYSTEM_THEME.into()];
+    items.extend(themes.entries().iter().map(|t| t.name.clone()));
+    let selected = if s.follows_system() {
+        0
+    } else {
+        let name = &themes.resolve(s.theme_name(true)).name;
+        items.iter().position(|i| i == name).unwrap_or(0)
+    };
+    (items, selected)
+}
+
 impl SettingsView {
     pub fn new(
         section: Section,
@@ -181,6 +201,10 @@ impl SettingsView {
         let font_select = cx.new(|cx| {
             SelectState::new(fonts, Some(IndexPath::new(selected)), window, cx).searchable(true)
         });
+        let (themes, selected) = theme_items(cx);
+        let theme_select = cx.new(|cx| {
+            SelectState::new(themes, Some(IndexPath::new(selected)), window, cx).searchable(true)
+        });
         let scrollback = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("5000")
@@ -189,6 +213,25 @@ impl SettingsView {
         let key_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts…"));
         let subs = vec![
             cx.observe(&updates, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &theme_select,
+                |_, _, ev: &SelectEvent<Vec<SharedString>>, cx| {
+                    let SelectEvent::Confirm(Some(choice)) = ev else {
+                        return;
+                    };
+                    let name = (choice.as_ref() != SYSTEM_THEME).then_some(choice.as_ref());
+                    let dark = name.is_none_or(|n| crate::themes::get(cx).resolve(n).dark);
+                    app_settings::change(cx, |s| s.appearance.set_theme(name, dark));
+                },
+            ),
+            // Themes added or removed in the themes folder, or the theme
+            // changed elsewhere (the palette): keep the list in step.
+            cx.observe_global_in::<crate::themes::Themes>(window, |this, window, cx| {
+                this.sync_theme_select(window, cx)
+            }),
+            cx.observe_global_in::<gpui_component::Theme>(window, |this, window, cx| {
+                this.sync_theme_select(window, cx)
+            }),
             cx.subscribe(
                 &font_select,
                 |_, _, ev: &SelectEvent<Vec<SharedString>>, cx| {
@@ -230,6 +273,7 @@ impl SettingsView {
             section,
             focus,
             font_select,
+            theme_select,
             scrollback,
             key_filter,
             capturing: None,
@@ -246,6 +290,16 @@ impl SettingsView {
 
     pub fn section(&self) -> Section {
         self.section
+    }
+
+    fn sync_theme_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (items, selected) = theme_items(cx);
+        self.theme_select.update(cx, |sel, cx| {
+            if sel.selected_value() != items.get(selected) {
+                sel.set_items(items, window, cx);
+                sel.set_selected_index(Some(IndexPath::new(selected)), window, cx);
+            }
+        });
     }
 
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -403,17 +457,49 @@ impl SettingsView {
 
     fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = app_settings::get(cx).clone();
-        let theme = Self::segmented(
-            "theme",
-            &[
-                (ThemePref::Dark, "Dark", Some(Lucide::Moon)),
-                (ThemePref::Light, "Light", Some(Lucide::Sun)),
-                (ThemePref::System, "System", Some(Lucide::Monitor)),
-            ],
-            s.appearance.theme,
-            |s, v| s.appearance.theme = v,
-            cx,
-        );
+        let theme = Select::new(&self.theme_select)
+            .w(px(260.))
+            .small()
+            .search_placeholder("Search themes…");
+        let dir = crate::settings::themes_dir();
+        let open_dir = Button::new("open-themes-dir")
+            .outline()
+            .small()
+            .icon(Lucide::FolderOpen)
+            .label("Open folder")
+            .disabled(dir.is_none())
+            .on_click(move |_, _, cx| {
+                if let Some(d) = &dir {
+                    if let Err(e) = std::fs::create_dir_all(d) {
+                        log::warn!("cannot create {}: {e}", d.display());
+                    }
+                    cx.open_with_system(d);
+                }
+            });
+        let failed = crate::themes::get(cx).failed().to_vec();
+        let ui_theme = cx.theme();
+        let failed_note = (!failed.is_empty()).then(|| {
+            v_flex()
+                .mt_2()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .rounded_md()
+                .bg(ui_theme.warning.opacity(0.12))
+                .border_1()
+                .border_color(ui_theme.warning.opacity(0.4))
+                .text_xs()
+                .children(failed.into_iter().map(|(file, why)| {
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(ui_theme.warning),
+                        )
+                        .child(format!("{file} didn't load: {why}"))
+                }))
+        });
         let size = s.appearance.ui_font_size();
         let ui_size = Self::stepper(
             "ui-font-size",
@@ -426,10 +512,28 @@ impl SettingsView {
             cx,
         );
         v_flex()
+            .children(failed_note)
             .child(Self::row(
                 "Theme",
-                Some("System follows your OS light / dark setting. The terminal and diffs switch palettes too.".into()),
+                Some(format!(
+                    "Colors the whole app: the UI, the editor, diffs and the terminal. System follows your OS light / dark setting. Also \"Theme: Switch…\" in the command palette{}.",
+                    crate::commands::hint(Command::SwitchTheme, cx)
+                )
+                .into()),
                 theme,
+                cx,
+            ))
+            .child(Self::row(
+                "Custom themes",
+                Some(match crate::settings::themes_dir() {
+                    Some(d) => format!(
+                        "Drop theme files (.json, gpui-component / Zed format) into {}. They show up right away.",
+                        d.display()
+                    )
+                    .into(),
+                    None => "No config folder on this computer.".into(),
+                }),
+                open_dir,
                 cx,
             ))
             .child(Self::row(

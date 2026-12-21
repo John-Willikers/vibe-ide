@@ -45,7 +45,8 @@ impl HostChoice {
     }
 }
 
-/// Color theme.
+/// Light or dark: the theme of GUIs before named themes, and still the
+/// `theme` key (see [`AppearanceSettings::theme_name`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePref {
@@ -74,7 +75,13 @@ pub const DEFAULT_UI_FONT_SIZE: f32 = 16.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
+    /// Dark, light or system. With a named theme, that theme's mode, so a
+    /// GUI that doesn't know [`Self::theme_name`] still picks a close match.
     pub theme: ThemePref,
+    /// The chosen theme (`crate::themes`) when it isn't Vibe Dark / Light
+    /// or System.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_name: Option<String>,
     /// Base UI text size in px (scales gpui-component's rem-based sizes).
     pub ui_font_size: f32,
     #[serde(flatten)]
@@ -85,6 +92,7 @@ impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             theme: ThemePref::default(),
+            theme_name: None,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             extra: Default::default(),
         }
@@ -95,6 +103,49 @@ impl AppearanceSettings {
     /// The UI font size, clamped (a hand-edited file may hold anything).
     pub fn ui_font_size(&self) -> f32 {
         clamp_or(self.ui_font_size, UI_FONT_SIZES, DEFAULT_UI_FONT_SIZE)
+    }
+
+    /// The theme follows the OS appearance (Vibe Dark / Vibe Light).
+    pub fn follows_system(&self) -> bool {
+        self.theme == ThemePref::System
+    }
+
+    /// The name of the theme to show, given whether the OS appearance is
+    /// dark. It may name a theme that isn't installed (any more):
+    /// `crate::themes` falls back to Vibe Dark then.
+    pub fn theme_name(&self, system_dark: bool) -> &str {
+        use crate::themes::{VIBE_DARK, VIBE_LIGHT};
+        match (self.theme, &self.theme_name) {
+            (ThemePref::System, _) => {
+                if system_dark {
+                    VIBE_DARK
+                } else {
+                    VIBE_LIGHT
+                }
+            }
+            (_, Some(name)) => name,
+            (ThemePref::Dark, None) => VIBE_DARK,
+            (ThemePref::Light, None) => VIBE_LIGHT,
+        }
+    }
+
+    /// Choose the theme `name` (`None`: follow the OS). `dark`: the named
+    /// theme is a dark one (written as `theme` for older GUIs).
+    pub fn set_theme(&mut self, name: Option<&str>, dark: bool) {
+        use crate::themes::{VIBE_DARK, VIBE_LIGHT};
+        (self.theme, self.theme_name) = match name {
+            None => (ThemePref::System, None),
+            Some(VIBE_DARK) => (ThemePref::Dark, None),
+            Some(VIBE_LIGHT) => (ThemePref::Light, None),
+            Some(other) => (
+                if dark {
+                    ThemePref::Dark
+                } else {
+                    ThemePref::Light
+                },
+                Some(other.to_string()),
+            ),
+        };
     }
 }
 
@@ -245,6 +296,12 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// `<config dir>/vibe-ide/gui.json`; `None` when there is no config dir.
 pub fn default_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("vibe-ide").join("gui.json"))
+}
+
+/// User themes, next to the settings file: `<config dir>/vibe-ide/themes`
+/// (`%APPDATA%\vibe-ide\themes` on Windows).
+pub fn themes_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("vibe-ide").join("themes"))
 }
 
 impl Settings {
@@ -551,6 +608,53 @@ mod tests {
         assert!(!ThemePref::Light.is_dark(true));
         assert!(ThemePref::System.is_dark(true));
         assert!(!ThemePref::System.is_dark(false));
+    }
+
+    fn appearance(json: &str) -> AppearanceSettings {
+        let s: Settings = serde_json::from_str(json).unwrap();
+        s.appearance
+    }
+
+    #[test]
+    fn older_theme_values_pick_the_matching_theme() {
+        use crate::themes::{VIBE_DARK, VIBE_LIGHT};
+        let a = appearance(r#"{"appearance": {"theme": "dark"}}"#);
+        assert_eq!(a.theme_name(false), VIBE_DARK);
+        assert!(!a.follows_system());
+        let a = appearance(r#"{"appearance": {"theme": "light"}}"#);
+        assert_eq!(a.theme_name(true), VIBE_LIGHT);
+        let a = appearance(r#"{"appearance": {"theme": "system"}}"#);
+        assert!(a.follows_system());
+        assert_eq!(a.theme_name(true), VIBE_DARK);
+        assert_eq!(a.theme_name(false), VIBE_LIGHT);
+        assert_eq!(appearance("{}").theme_name(false), VIBE_DARK);
+    }
+
+    #[test]
+    fn named_themes_stay_readable_by_older_guis() {
+        let mut a = AppearanceSettings::default();
+        a.set_theme(Some("Monokai Pro"), true);
+        assert_eq!(a.theme_name(false), "Monokai Pro");
+        let v = serde_json::to_value(&a).unwrap();
+        // An older GUI reads "dark" (and keeps the name as an unknown key).
+        assert_eq!(v["theme"], "dark", "{v}");
+        assert_eq!(v["theme_name"], "Monokai Pro", "{v}");
+        assert_eq!(serde_json::from_value::<AppearanceSettings>(v).unwrap(), a);
+        a.set_theme(Some("Solarized Light"), false);
+        assert_eq!(a.theme, ThemePref::Light);
+        // The built-ins and System are written the old way.
+        a.set_theme(Some(crate::themes::VIBE_LIGHT), false);
+        assert_eq!((a.theme, a.theme_name.as_deref()), (ThemePref::Light, None));
+        a.set_theme(None, true);
+        assert_eq!(
+            (a.theme, a.theme_name.as_deref()),
+            (ThemePref::System, None)
+        );
+        let v = serde_json::to_value(&a).unwrap();
+        assert!(v.get("theme_name").is_none(), "{v}");
+        // System wins over a name an older GUI left behind.
+        let a = appearance(r#"{"appearance": {"theme": "system", "theme_name": "Monokai Pro"}}"#);
+        assert_eq!(a.theme_name(true), crate::themes::VIBE_DARK);
     }
 
     #[test]
