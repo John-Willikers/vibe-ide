@@ -920,3 +920,28 @@ fn clipboard_read_query_is_never_answered() {
     let sid = sm.create("proj", opts("osc52")).unwrap().id;
     wait_output(&sm, &sid, "REPLY:E[1;1R|");
 }
+
+#[test]
+fn kitty_keyboard_query_is_answered_and_tracks_pushed_flags() {
+    let fx = Fixture::new();
+    let sm = manager_with(
+        &fx,
+        vec![
+            // ESC [ ? 0 u = 5 bytes: legacy mode until the agent pushes.
+            query_agent("kq", "\\033[?u", 5),
+            query_agent("kpush", "\\033[>5u\\033[?u", 5),
+        ],
+    );
+    let fresh = sm.create("proj", opts("kq")).unwrap().id;
+    let pushed = sm.create("proj", opts("kpush")).unwrap().id;
+    wait_output(&sm, &fresh, "REPLY:E[?0u|");
+    wait_output(&sm, &pushed, "REPLY:E[?5u|");
+
+    // A snapshot carries the pushed flags to a reattaching client.
+    let snap = sm
+        .attach(&pushed, Some(u64::MAX))
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert!(contains(&snap, b"\x1b[>5u"));
+}

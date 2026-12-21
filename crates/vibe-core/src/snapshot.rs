@@ -2,9 +2,10 @@
 //!
 //! Feeding the bytes into a fresh terminal of the same size reproduces the
 //! visible text, colors, attributes, cursor and the input-relevant modes
-//! (alt screen, application cursor/keypad, bracketed paste, mouse, focus).
-//! Scrollback, the scroll region, tab stops, the title and kitty keyboard
-//! flags are not reproduced.
+//! (alt screen, application cursor/keypad, bracketed paste, mouse, focus,
+//! kitty keyboard flags).
+//! The active kitty keyboard flags are restored (as a single stack entry).
+//! Scrollback, the scroll region, tab stops and the title are not.
 
 use std::io::Write;
 
@@ -56,6 +57,23 @@ const PRIVATE_MODES: [(TermMode, u16); 9] = [
     (TermMode::SGR_MOUSE, 1006),
     (TermMode::BRACKETED_PASTE, 2004),
 ];
+
+/// Kitty keyboard progressive-enhancement flags, as (mode, protocol bit).
+const KITTY_FLAGS: [(TermMode, u8); 5] = [
+    (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+    (TermMode::REPORT_EVENT_TYPES, 2),
+    (TermMode::REPORT_ALTERNATE_KEYS, 4),
+    (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+    (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+];
+
+fn kitty_flags(mode: TermMode) -> u8 {
+    KITTY_FLAGS
+        .iter()
+        .filter(|(m, _)| mode.contains(*m))
+        .map(|(_, bit)| bit)
+        .sum()
+}
 
 /// SGR-relevant part of a cell.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,6 +264,14 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<u8> {
         let hl = if mode.contains(m) { 'h' } else { 'l' };
         let _ = write!(out, "\x1b[?{n}{hl}");
     }
+    // Kitty keyboard protocol: empty the receiver's flag stack, then push
+    // the active flags, so both the active mode and what a `CSI ? u` query
+    // reports match. Needs `kitty_keyboard` enabled on the receiving Term.
+    out.extend_from_slice(b"\x1b[<65535u");
+    let kitty = kitty_flags(mode);
+    if kitty != 0 {
+        let _ = write!(out, "\x1b[>{kitty}u");
+    }
     let show = if mode.contains(TermMode::SHOW_CURSOR) {
         'h'
     } else {
@@ -269,6 +295,7 @@ mod tests {
     fn term() -> Term<VoidListener> {
         let config = Config {
             scrolling_history: 0,
+            kitty_keyboard: true,
             ..Config::default()
         };
         Term::new(
@@ -401,6 +428,43 @@ mod tests {
         assert!(b.mode().contains(TermMode::APP_CURSOR));
         assert!(b.mode().contains(TermMode::BRACKETED_PASTE));
         assert_same_screen(&a, &b);
+    }
+
+    fn kitty_flags(t: &Term<VoidListener>) -> TermMode {
+        *t.mode() & TermMode::KITTY_KEYBOARD_PROTOCOL
+    }
+
+    #[test]
+    fn kitty_keyboard_flags_roundtrip() {
+        let mut a = term();
+        // Disambiguate (1) + report alternate keys (4), as Claude Code does.
+        feed(&mut a, b"prompt> \x1b[>5u");
+        let b = roundtrip(&a);
+        assert_eq!(
+            kitty_flags(&b),
+            TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALTERNATE_KEYS
+        );
+        assert_eq!(kitty_flags(&a), kitty_flags(&b));
+        assert_same_screen(&a, &b);
+
+        // In the alt screen too.
+        let mut a = term();
+        feed(&mut a, b"\x1b[?1049h\x1b[>1u");
+        let b = roundtrip(&a);
+        assert!(b.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(kitty_flags(&b), TermMode::DISAMBIGUATE_ESC_CODES);
+    }
+
+    #[test]
+    fn snapshot_clears_stale_kitty_flags() {
+        let a = term(); // legacy key mode
+        let mut b = term();
+        feed(&mut b, b"\x1b[>31u\x1b[>3u");
+        feed(&mut b, &snapshot(&a));
+        assert_eq!(kitty_flags(&b), TermMode::empty());
+        // Nothing left on the stack to pop back to.
+        feed(&mut b, b"\x1b[<1u");
+        assert_eq!(kitty_flags(&b), TermMode::empty());
     }
 
     #[test]

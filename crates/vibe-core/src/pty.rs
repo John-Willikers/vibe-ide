@@ -331,6 +331,9 @@ impl Runtime {
         let term_config = TermConfig {
             // Snapshots only need the visible screen.
             scrolling_history: 0,
+            // Answer `CSI ? u` so agents (Claude Code) enable the kitty
+            // keyboard protocol, e.g. for Shift+Enter.
+            kitty_keyboard: true,
             ..TermConfig::default()
         };
         let dims = TermDims {
