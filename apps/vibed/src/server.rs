@@ -296,7 +296,9 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
             | GitError::BranchExists(_)
             | GitError::BranchNotMerged(_)
             | GitError::WrongBranch { .. } => ErrorCode::Conflict,
-            GitError::NotARepo(_) | GitError::RelativePath(_) => ErrorCode::InvalidRequest,
+            GitError::NotARepo(_) | GitError::RelativePath(_) | GitError::InvalidRef(_) => {
+                ErrorCode::InvalidRequest
+            }
             _ => ErrorCode::Io,
         },
         CoreError::Config(_) | CoreError::Registry(_) | CoreError::SessionState(_) => {

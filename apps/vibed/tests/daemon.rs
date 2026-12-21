@@ -17,8 +17,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use vibe_proto::{
-    ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, Message,
-    PROTOCOL_VERSION, ServerMsg, SessionInfo, SessionStatus,
+    AgentInfo, ClientMsg, DiffMode, Envelope, ErrorCode, FileScope, Frame, FrameCodec,
+    GLOBAL_CHANNEL, MergeStrategy, Message, PROTOCOL_VERSION, ServerMsg, SessionInfo,
+    SessionStatus, ViewMode,
 };
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
@@ -306,11 +307,24 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             daemon_version,
             host,
             projects_root,
+            agents,
+            default_agent,
         } => {
             assert_eq!(version, PROTOCOL_VERSION);
             assert_eq!(daemon_version, env!("CARGO_PKG_VERSION"));
             assert!(!host.is_empty());
             assert_eq!(projects_root, d.dirs.root().to_string_lossy());
+            assert_eq!(default_agent, "fake");
+            let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["argv", "claude", "deaf", "exit3", "fake", "volume"],
+                "built-ins plus config.toml agents, sorted"
+            );
+            assert!(agents.contains(&AgentInfo {
+                name: "fake".into(),
+                command: "sh".into()
+            }));
         }
         other => panic!("{other:?}"),
     }
@@ -325,12 +339,45 @@ async fn handshake_returns_welcome_and_ping_pongs() {
         })
         .await;
     assert_eq!(server_code(again), ErrorCode::InvalidRequest);
-    let r = c
-        .request(ClientMsg::Interrupt {
-            session_id: "x".into(),
-        })
-        .await;
-    assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    let sid = || "x".to_string();
+    let stubs = [
+        ClientMsg::ChatSend {
+            session_id: sid(),
+            blocks: vec![],
+        },
+        ClientMsg::Interrupt { session_id: sid() },
+        ClientMsg::SwitchView {
+            session_id: sid(),
+            view: ViewMode::Chat,
+        },
+        ClientMsg::PermissionReply {
+            session_id: sid(),
+            request_id: "r".into(),
+            allow: true,
+        },
+        ClientMsg::GetDiff {
+            session_id: sid(),
+            path: None,
+            mode: DiffMode::Unified,
+        },
+        ClientMsg::Merge {
+            session_id: sid(),
+            strategy: MergeStrategy::Local,
+        },
+        ClientMsg::UploadFile {
+            scope: FileScope::Session { session_id: sid() },
+            path: "a".into(),
+            bytes: vec![],
+        },
+    ];
+    for msg in stubs {
+        let name = format!("{msg:?}");
+        assert_eq!(
+            server_code(c.request(msg).await),
+            ErrorCode::NotImplemented,
+            "{name}"
+        );
+    }
     assert_eq!(c.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
 
     let mode = std::fs::metadata(&d.sock).unwrap();
@@ -591,8 +638,10 @@ async fn slow_reader_gets_a_gap_free_stream() {
     d.shutdown().await;
 }
 
+/// The prompt is the final argument, after a `--` separator, so a prompt
+/// that starts with `-` can't be parsed as an agent flag.
 #[tokio::test(flavor = "multi_thread")]
-async fn prompt_is_passed_as_final_argument() {
+async fn prompt_is_passed_as_final_argument_after_separator() {
     let d = Daemon::start().await;
     let (c, mut ev) = d.client().await;
     create_project(&c, "demo").await;
@@ -600,8 +649,154 @@ async fn prompt_is_passed_as_final_argument() {
     assert_eq!(info.agent, "argv");
     let (channel, from, _) = attach(&c, &info.id, None).await;
     let mut log = PtyLog::new(channel, from);
-    log.until(&mut ev, |t| t.contains("ARGS:fix the bug|"))
+    log.until(&mut ev, |t| t.contains("ARGS:-- fix the bug|"))
         .await;
+
+    let info = create_session_with(&c, "demo", Some("argv"), Some("--help")).await;
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("ARGS:-- --help|")).await;
+    d.shutdown().await;
+}
+
+/// A base that looks like a git option is refused before git sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn option_like_base_is_rejected() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    for base in ["--detach", "-f"] {
+        let r = c
+            .request(ClientMsg::CreateSession {
+                project_id: "demo".into(),
+                base: Some(base.into()),
+                agent: None,
+                prompt: None,
+            })
+            .await;
+        assert_eq!(server_code(r), ErrorCode::InvalidRequest, "{base}");
+    }
+    let ServerMsg::Sessions(list) = c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(list.is_empty());
+    d.shutdown().await;
+}
+
+/// Wait for a `SessionUpdated` for `sid` whose status satisfies `want`.
+async fn wait_status(ev: &mut Events, sid: &str, want: impl Fn(&SessionStatus) -> bool) {
+    let deadline = Instant::now() + T;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::SessionUpdated(s))))
+                if s.id == sid && want(&s.status) =>
+            {
+                return;
+            }
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => panic!("no matching SessionUpdated for {sid}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_after_exit_streams_new_output() {
+    let d = Daemon::start_with(Duration::from_millis(100)).await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", Some("exit3")).await;
+    wait_status(&mut ev, &info.id, |s| {
+        *s == SessionStatus::Exited { code: Some(3) }
+    })
+    .await;
+
+    let r = c
+        .request(ClientMsg::RestartSession {
+            session_id: info.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(r, ServerMsg::SessionUpdated(ref s) if s.id == info.id),
+        "{r:?}"
+    );
+    // Offsets continue across the restart: the second run's output follows
+    // the first in one contiguous stream.
+    let (channel, from, _) = attach(&c, &info.id, Some(0)).await;
+    assert_eq!(from, 0);
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.matches("bye").count() == 2).await;
+
+    let r = c
+        .request(ClientMsg::RestartSession {
+            session_id: "no-such-session".into(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_kills_the_agent_and_restart_resumes_it() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("hello")).await;
+
+    // Still running: restart is a conflict.
+    let r = c
+        .request(ClientMsg::RestartSession {
+            session_id: info.id.clone(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::Conflict);
+
+    let r = c
+        .request(ClientMsg::StopSession {
+            session_id: info.id.clone(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::SessionUpdated(s) = r else {
+        panic!("{r:?}")
+    };
+    assert!(
+        matches!(s.status, SessionStatus::Exited { .. }),
+        "{:?}",
+        s.status
+    );
+    // The agent is gone: `cat` no longer echoes, and the session stays listed.
+    let ServerMsg::Sessions(list) = c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    assert!(matches!(list[0].status, SessionStatus::Exited { .. }));
+    assert!(std::path::Path::new(&info.worktree_path).is_dir());
+
+    let r = c
+        .request(ClientMsg::RestartSession {
+            session_id: info.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::SessionUpdated(_)), "{r:?}");
+    let (channel, from, _) = attach(&c, &info.id, Some(log.end)).await;
+    assert_eq!(from, log.end);
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("hello")).await;
     d.shutdown().await;
 }
 

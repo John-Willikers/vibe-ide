@@ -7,6 +7,11 @@
 //!
 //! Postcard is not self-describing, so avoid serde attributes like
 //! `skip_serializing_if`, `flatten`, `tag`, or `untagged` on these types.
+//!
+//! Enum variants are encoded by position. New variants go at the end, and
+//! `ClientMsg::Hello` / `ServerMsg::Error` / `ErrorCode::VersionMismatch`
+//! must never move, so a client on another protocol version can still
+//! read the `VersionMismatch` reply to its `Hello`.
 
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +126,18 @@ pub enum ClientMsg {
         cleanup: bool,
     },
     Ping,
+    /// Start the session's agent again with its resume arguments after it
+    /// exited (or after a daemon restart). Replies `SessionUpdated`;
+    /// `Conflict` if the agent is still running. Re-`Attach` to see the new
+    /// output: a stream that ended with the old process stays ended.
+    RestartSession {
+        session_id: String,
+    },
+    /// Kill the session's agent (its whole process group) but keep the
+    /// session and worktree. Replies `SessionUpdated`.
+    StopSession {
+        session_id: String,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.
@@ -131,6 +148,10 @@ pub enum ServerMsg {
         daemon_version: String,
         host: String,
         projects_root: String,
+        /// Agents `CreateSession.agent` may name.
+        agents: Vec<AgentInfo>,
+        /// Agent used when `CreateSession.agent` is `None`.
+        default_agent: String,
     },
     Projects(Vec<ProjectInfo>),
     ProjectOpened(ProjectInfo),
@@ -182,6 +203,17 @@ pub enum ErrorCode {
     Conflict,
     Io,
     Internal,
+    /// The daemon understands the request but doesn't support it yet.
+    NotImplemented,
+}
+
+/// An agent CLI the daemon can launch, as advertised in `Welcome`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// Name to pass as `CreateSession.agent`.
+    pub name: String,
+    /// Executable the daemon runs for it.
+    pub command: String,
 }
 
 /// Where a file path is resolved.

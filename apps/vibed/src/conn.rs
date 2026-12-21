@@ -47,8 +47,8 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use vibe_core::{Attachment, CoreError, CreateOpts};
 use vibe_proto::{
-    ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
-    Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
+    AgentInfo, ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL,
+    MAX_FRAME_LEN, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
 };
 
 use crate::files::{self, FileError};
@@ -288,6 +288,16 @@ async fn handshake(
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             host: state.host.clone(),
             projects_root: state.config.projects_root.to_string_lossy().into_owned(),
+            agents: state
+                .config
+                .agents
+                .values()
+                .map(|a| AgentInfo {
+                    name: a.name.clone(),
+                    command: a.command.clone(),
+                })
+                .collect(),
+            default_agent: state.config.default_agent.clone(),
         },
     )
     .await
@@ -545,8 +555,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let opts = CreateOpts {
                 base,
                 agent,
-                // `claude [prompt]` starts with that prompt.
-                extra_args: prompt.into_iter().collect(),
+                // `claude [args] -- <prompt>` starts with that prompt; the
+                // `--` keeps a prompt like "--help" from being read as a flag.
+                prompt,
                 ..CreateOpts::default()
             };
             ServerMsg::SessionCreated(sessions.create(&project_id, opts)?)
@@ -565,6 +576,12 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             sessions.end(&session_id, cleanup)?;
             ServerMsg::Ok
         }
+        ClientMsg::RestartSession { session_id } => {
+            ServerMsg::SessionUpdated(with_cached_files(state, sessions.restart(&session_id)?))
+        }
+        ClientMsg::StopSession { session_id } => {
+            ServerMsg::SessionUpdated(with_cached_files(state, sessions.stop(&session_id)?))
+        }
         ClientMsg::ListDir { scope, path } => {
             let root = scope_root(state, &scope)?;
             let entries = files::list_dir(&root, &path)?;
@@ -581,7 +598,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         unsupported => {
             return Err(Fail::new(
-                ErrorCode::InvalidRequest,
+                ErrorCode::NotImplemented,
                 format!("not yet implemented: {}", request_name(&unsupported)),
             ));
         }

@@ -192,6 +192,8 @@ fn client_samples() -> Vec<ClientMsg> {
             cleanup: true,
         },
         ClientMsg::Ping,
+        ClientMsg::RestartSession { session_id: sid() },
+        ClientMsg::StopSession { session_id: sid() },
     ]
 }
 
@@ -238,6 +240,17 @@ fn server_samples() -> Vec<ServerMsg> {
             daemon_version: "0.1.0".into(),
             host: "box".into(),
             projects_root: "/home/u/vibed".into(),
+            agents: vec![
+                AgentInfo {
+                    name: "claude".into(),
+                    command: "claude".into(),
+                },
+                AgentInfo {
+                    name: "aider".into(),
+                    command: "/usr/bin/aider".into(),
+                },
+            ],
+            default_agent: "claude".into(),
         },
         ServerMsg::Projects(vec![
             project(),
@@ -374,6 +387,7 @@ fn server_samples() -> Vec<ServerMsg> {
             ErrorCode::Conflict,
             ErrorCode::Io,
             ErrorCode::Internal,
+            ErrorCode::NotImplemented,
         ]
         .into_iter()
         .map(|code| ServerMsg::Error {
@@ -797,5 +811,32 @@ fn version_check() {
     assert!(
         matches!(err, ProtoError::VersionMismatch { client, server } if client == PROTOCOL_VERSION + 1 && server == PROTOCOL_VERSION),
         "{err:?}"
+    );
+}
+
+#[test]
+fn protocol_version_is_2() {
+    assert_eq!(PROTOCOL_VERSION, 2);
+}
+
+/// `Hello` and `Error` must keep their wire positions across protocol
+/// versions so a mismatched client still gets a readable `VersionMismatch`.
+#[test]
+fn handshake_variants_keep_their_wire_indices() {
+    let hello = postcard::to_stdvec(&Message::Client(ClientMsg::Hello {
+        version: 1,
+        token: None,
+    }))
+    .unwrap();
+    assert_eq!(&hello[..2], [0, 0], "Message::Client, ClientMsg::Hello");
+    let err = postcard::to_stdvec(&Message::Server(ServerMsg::Error {
+        code: ErrorCode::VersionMismatch,
+        message: String::new(),
+    }))
+    .unwrap();
+    assert_eq!(
+        &err[..3],
+        [1, 14, 0],
+        "Message::Server, ServerMsg::Error, VersionMismatch"
     );
 }
