@@ -866,21 +866,19 @@ impl AcpRuntime {
     /// The driver thread is done: report an unexpected exit, mark the
     /// session idle.
     fn finish(&self, generation: u64, exit: Exit) {
-        let proc = {
-            let mut inner = lock(&self.inner);
-            if !inner
-                .proc
-                .as_ref()
-                .is_some_and(|p| p.generation == generation)
-            {
-                return;
+        // Report first and leave the process registered until the status
+        // is final, so "not running" always comes with a settled status.
+        let stopping = {
+            let inner = lock(&self.inner);
+            match inner.proc.as_ref().filter(|p| p.generation == generation) {
+                Some(p) => p.stopping,
+                None => return,
             }
-            inner.proc.take().expect("checked")
         };
         if let Some(ended) = exit.ended {
             self.emit(ended);
         }
-        if !proc.stopping {
+        if !stopping {
             let mut message = match (exit.code, &exit.error) {
                 (_, Some(e)) => format!("The ACP agent failed: {e}"),
                 (Some(0), None) => "The ACP agent exited".to_string(),
@@ -898,9 +896,20 @@ impl AcpRuntime {
         for (_, tx) in lock(&self.permissions).drain() {
             let _ = tx.send(None);
         }
-        // Stop "editing now" for anything left running.
-        self.exited.notify_all();
         self.set_status(SessionStatus::Idle);
+        {
+            let mut inner = lock(&self.inner);
+            if inner
+                .proc
+                .as_ref()
+                .is_some_and(|p| p.generation == generation)
+            {
+                inner.proc = None;
+            }
+        }
+        self.exited.notify_all();
+        // Status listeners re-read `is_running` too.
+        self.chat.notify_status();
     }
 }
 
