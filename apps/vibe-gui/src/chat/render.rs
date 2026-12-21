@@ -74,6 +74,34 @@ impl ChatView {
             Row::Assistant { id, continued } => self.render_assistant(&id, continued, window, cx),
             Row::Turn(f) => self.render_footer(&f, cx),
             Row::Error(e) => self.render_error(&e, cx),
+            Row::Plan(entries) => {
+                let theme = cx.theme();
+                v_flex()
+                    .gap_1()
+                    .py_1()
+                    .text_xs()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_color(theme.muted_foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(Icon::new(Lucide::ListTodo).xsmall())
+                            .child("Plan"),
+                    )
+                    .children(entries.into_iter().map(|e| {
+                        let (mark, color) = match e.status {
+                            vibe_proto::PlanStatus::Completed => ("☑", theme.success),
+                            vibe_proto::PlanStatus::InProgress => ("◐", theme.warning),
+                            vibe_proto::PlanStatus::Pending => ("☐", theme.muted_foreground),
+                        };
+                        h_flex()
+                            .gap_2()
+                            .pl_1()
+                            .child(div().text_color(color).child(mark))
+                            .child(div().min_w_0().child(e.content))
+                    }))
+                    .into_any_element()
+            }
             Row::Status(s) => {
                 let theme = cx.theme();
                 h_flex()

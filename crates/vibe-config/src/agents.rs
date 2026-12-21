@@ -1,4 +1,13 @@
-//! Agent CLIs a session can run in its PTY, e.g. Claude Code.
+//! Agent CLIs a session can run, e.g. Claude Code.
+//!
+//! Three ways to run one ([`AgentProtocol`]):
+//!
+//! - `pty`: any terminal CLI (aider, ...), in the session's PTY;
+//! - `claude`: Claude Code in the PTY, plus its headless stream-json chat
+//!   view and hook telemetry;
+//! - `acp`: an [Agent Client Protocol](https://agentclientprotocol.com)
+//!   agent (JSON-RPC over stdio, e.g. Gemini CLI, OpenCode, Codex or Claude
+//!   through an adapter). Chat view only: `command` + `acp_args`.
 //!
 //! Built-ins can be overridden or extended in `config.toml`:
 //!
@@ -11,11 +20,21 @@
 //! [agents.aider]                   # a new agent: `command` is required
 //! command = "aider"
 //! args = []
+//! protocol = "pty"                 # default for new agents
 //! hooks = "none"                   # "claude" = speaks Claude Code hooks
 //! session_prompt = false           # true = pass `--append-system-prompt`
+//!
+//! [agents.my-acp]                  # any ACP agent
+//! command = "my-agent"
+//! protocol = "acp"
+//! acp_args = ["--acp"]
 //! ```
 //!
-//! `{session_id}` in `args`/`resume_args` is replaced with the session id.
+//! `{session_id}` in `args`/`resume_args`/`acp_args` is replaced with the
+//! session id.
+//!
+//! The ACP presets ([`builtin_agents`]) are always listed, but a session
+//! can only use one whose command is found on the agent `PATH`.
 
 use std::collections::BTreeMap;
 
@@ -31,6 +50,14 @@ pub const SESSION_ID_PLACEHOLDER: &str = "{session_id}";
 pub struct AgentSpec {
     pub name: String,
     pub command: String,
+    /// How sessions run the agent. Built-in `claude`: [`AgentProtocol::Claude`];
+    /// agents added in config default to [`AgentProtocol::Pty`].
+    #[serde(default)]
+    pub protocol: AgentProtocol,
+    /// Arguments for [`AgentProtocol::Acp`] (the agent's ACP server mode,
+    /// e.g. `["--experimental-acp"]`); `args` when empty.
+    #[serde(default)]
+    pub acp_args: Vec<String>,
     /// Arguments for a fresh session.
     pub args: Vec<String>,
     /// Arguments to resume a session after its process exited. Falls back
@@ -62,6 +89,29 @@ over any general instructions about branching workflows."
     )
 }
 
+/// How a session runs an agent (`protocol = "..."` in config.toml).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentProtocol {
+    /// A terminal CLI in the session's PTY (console view only).
+    #[default]
+    Pty,
+    /// Claude Code: the PTY console plus its headless stream-json chat view.
+    Claude,
+    /// An Agent Client Protocol agent over stdio: chat view only.
+    Acp,
+}
+
+impl AgentProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentProtocol::Pty => "pty",
+            AgentProtocol::Claude => "claude",
+            AgentProtocol::Acp => "acp",
+        }
+    }
+}
+
 /// Hook telemetry an agent CLI understands (`hooks = "..."` in config.toml).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +131,8 @@ impl AgentSpec {
         Self {
             name: s("claude"),
             command: s("claude"),
+            protocol: AgentProtocol::Claude,
+            acp_args: Vec::new(),
             args: vec![
                 s("--dangerously-skip-permissions"),
                 s("--session-id"),
@@ -94,6 +146,49 @@ impl AgentSpec {
             hooks: HookFlavor::Claude,
             session_prompt: true,
         }
+    }
+
+    /// An ACP agent preset: `command acp_args...`, no hooks, no session
+    /// prompt flag (ACP has no system-prompt parameter).
+    pub fn acp(name: &str, command: &str, acp_args: &[&str]) -> Self {
+        Self {
+            name: name.to_string(),
+            command: command.to_string(),
+            protocol: AgentProtocol::Acp,
+            acp_args: acp_args.iter().map(|a| a.to_string()).collect(),
+            args: Vec::new(),
+            resume_args: Vec::new(),
+            hooks: HookFlavor::None,
+            session_prompt: false,
+        }
+    }
+
+    /// A plain PTY agent running `command` with no arguments.
+    pub fn pty(name: &str, command: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            command: command.to_string(),
+            protocol: AgentProtocol::Pty,
+            acp_args: Vec::new(),
+            args: Vec::new(),
+            resume_args: Vec::new(),
+            hooks: HookFlavor::None,
+            session_prompt: false,
+        }
+    }
+
+    /// The argv (without the command) of the agent's ACP server: `acp_args`
+    /// (or `args` when empty) with placeholders filled in, then `extra`.
+    pub fn render_acp_args(&self, session_id: &str, extra: &[String]) -> Vec<String> {
+        let base = if self.acp_args.is_empty() {
+            &self.args
+        } else {
+            &self.acp_args
+        };
+        base.iter()
+            .map(|a| a.replace(SESSION_ID_PLACEHOLDER, session_id))
+            .chain(extra.iter().cloned())
+            .collect()
     }
 
     /// Final argv (without the command): `args` (or `resume_args` when
@@ -111,10 +206,46 @@ impl AgentSpec {
     }
 }
 
-/// Agents available without any configuration.
+/// Agents available without any configuration: Claude Code, plus ACP
+/// presets that are usable once their command is installed (command lines
+/// checked against each project's docs, 2026-12-21):
+///
+/// - `gemini`: Gemini CLI, `gemini --acp` (`--experimental-acp` is the
+///   deprecated spelling);
+/// - `opencode`: OpenCode, `opencode acp`;
+/// - `codex`: Codex through the ACP adapter,
+///   `npx -y @agentclientprotocol/codex-acp` (formerly
+///   `@zed-industries/codex-acp`; needs a Codex/OpenAI login);
+/// - `claude-acp`: Claude Code through the ACP adapter (drives the
+///   installed `claude`, so it uses the existing Claude login),
+///   `npx -y @agentclientprotocol/claude-agent-acp` (formerly
+///   `@zed-industries/claude-code-acp`);
+/// - `qwen`: Qwen Code, `qwen --acp`;
+/// - `goose`: Goose, `goose acp`.
+///
+/// The `npx` ones download the adapter on first use.
 pub fn builtin_agents() -> BTreeMap<String, AgentSpec> {
-    let claude = AgentSpec::claude();
-    BTreeMap::from([(claude.name.clone(), claude)])
+    [
+        AgentSpec::claude(),
+        AgentSpec::acp("gemini", "gemini", &["--acp"]),
+        AgentSpec::acp("opencode", "opencode", &["acp"]),
+        AgentSpec::acp("codex", "npx", &["-y", "@agentclientprotocol/codex-acp"]),
+        AgentSpec::acp(
+            "claude-acp",
+            "npx",
+            &["-y", "@agentclientprotocol/claude-agent-acp"],
+        ),
+        AgentSpec::acp("qwen", "qwen", &["--acp"]),
+        AgentSpec::acp("goose", "goose", &["acp"]),
+    ]
+    .into_iter()
+    .map(|a| (a.name.clone(), a))
+    .collect()
+}
+
+/// True for the names of [`builtin_agents`].
+pub fn is_builtin(name: &str) -> bool {
+    builtin_agents().contains_key(name)
 }
 
 /// `[agents.<name>]` table in `config.toml`. Every field is optional so a
@@ -122,6 +253,8 @@ pub fn builtin_agents() -> BTreeMap<String, AgentSpec> {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct AgentOverride {
     pub command: Option<String>,
+    pub protocol: Option<AgentProtocol>,
+    pub acp_args: Option<Vec<String>>,
     pub args: Option<Vec<String>>,
     pub resume_args: Option<Vec<String>>,
     pub hooks: Option<HookFlavor>,
@@ -151,9 +284,17 @@ pub(crate) fn merge_agents(
                 if let Some(p) = o.session_prompt {
                     spec.session_prompt = p;
                 }
+                if let Some(p) = o.protocol {
+                    spec.protocol = p;
+                }
+                if let Some(a) = o.acp_args {
+                    spec.acp_args = a;
+                }
                 spec
             }
             None => AgentSpec {
+                protocol: o.protocol.unwrap_or_default(),
+                acp_args: o.acp_args.unwrap_or_default(),
                 command: o
                     .command
                     .ok_or_else(|| format!("agents.{name}: missing `command`"))?,
@@ -206,6 +347,8 @@ mod tests {
         let spec = AgentSpec {
             name: "x".into(),
             command: "x".into(),
+            protocol: AgentProtocol::Pty,
+            acp_args: vec![],
             args: vec!["--id={session_id}!".into()],
             resume_args: vec![],
             hooks: HookFlavor::None,
@@ -231,9 +374,7 @@ mod tests {
                 AgentOverride {
                     command: Some("aider".into()),
                     args: Some(vec!["--yes".into()]),
-                    resume_args: None,
-                    hooks: None,
-                    session_prompt: None,
+                    ..Default::default()
                 },
             ),
         ]);
@@ -248,6 +389,46 @@ mod tests {
         // Likewise for the session prompt.
         assert!(agents["claude"].session_prompt);
         assert!(!agents["aider"].session_prompt);
+        // Protocols: claude is Claude Code, a new agent a plain PTY CLI.
+        assert_eq!(agents["claude"].protocol, AgentProtocol::Claude);
+        assert_eq!(agents["aider"].protocol, AgentProtocol::Pty);
+    }
+
+    #[test]
+    fn acp_presets_and_args() {
+        let agents = builtin_agents();
+        for name in ["gemini", "opencode", "codex", "claude-acp", "qwen", "goose"] {
+            assert_eq!(agents[name].protocol, AgentProtocol::Acp, "{name}");
+            assert_eq!(agents[name].hooks, HookFlavor::None, "{name}");
+            assert!(is_builtin(name));
+        }
+        assert_eq!(agents["gemini"].render_acp_args("s", &[]), ["--acp"]);
+        assert_eq!(
+            agents["codex"].render_acp_args("s", &["--x".into()]),
+            ["-y", "@agentclientprotocol/codex-acp", "--x"]
+        );
+        // Without acp_args, `args` are used.
+        let mut spec = AgentSpec::pty("x", "x");
+        spec.args = vec!["--id={session_id}".into()];
+        spec.protocol = AgentProtocol::Acp;
+        assert_eq!(spec.render_acp_args("s1", &[]), ["--id=s1"]);
+        assert!(!is_builtin("x"));
+    }
+
+    #[test]
+    fn override_can_turn_an_agent_into_acp() {
+        let overrides = BTreeMap::from([(
+            "mine".to_string(),
+            AgentOverride {
+                command: Some("mine".into()),
+                protocol: Some(AgentProtocol::Acp),
+                acp_args: Some(vec!["--acp".into()]),
+                ..Default::default()
+            },
+        )]);
+        let agents = merge_agents(overrides).unwrap();
+        assert_eq!(agents["mine"].protocol, AgentProtocol::Acp);
+        assert_eq!(agents["mine"].acp_args, ["--acp"]);
     }
 
     #[test]

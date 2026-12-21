@@ -12,6 +12,7 @@
 // etc. keep working.
 pub use vibe_config::{agents, config, socket};
 
+pub mod acp;
 pub mod agent_env;
 pub mod chat;
 pub mod claude_trust;

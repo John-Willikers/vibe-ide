@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, TurnResult};
+use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, PlanEntry, TurnResult};
 
 /// A user message, split for drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +145,8 @@ pub enum Row {
     Turn(TurnFooter),
     Error(String),
     Status(String),
+    /// An ACP agent's plan; a newer plan of the same turn replaces it.
+    Plan(Vec<PlanEntry>),
 }
 
 /// The conversation as drawn. Build it by [`Transcript::apply`]ing events
@@ -163,6 +165,8 @@ pub struct Transcript {
     running: bool,
     /// Rows changed since [`Transcript::take_dirty`].
     dirty: BTreeSet<usize>,
+    /// The current turn's plan row, updated in place.
+    plan_row: Option<usize>,
 }
 
 impl Transcript {
@@ -256,6 +260,7 @@ impl Transcript {
         match event {
             ChatEvent::UserMessage { id, blocks } => {
                 self.running = true;
+                self.plan_row = None;
                 self.push_row(Row::User(UserMsg::from_blocks(id, blocks)));
             }
             ChatEvent::AssistantStart {
@@ -377,6 +382,13 @@ impl Transcript {
             ChatEvent::Status { text } => {
                 self.push_row(Row::Status(text));
             }
+            ChatEvent::Plan { entries } => match self.plan_row {
+                Some(ix) if ix < self.rows.len() => {
+                    self.rows[ix] = Row::Plan(entries);
+                    self.dirty.insert(ix);
+                }
+                _ => self.plan_row = Some(self.push_row(Row::Plan(entries))),
+            },
         }
     }
 
@@ -884,6 +896,31 @@ mod tests {
         ]);
         assert!(!t.is_running());
         assert_eq!(t.rows()[1], Row::Error("died".into()));
+    }
+
+    #[test]
+    fn plans_update_in_place_within_a_turn() {
+        use vibe_proto::PlanStatus;
+        let plan = |status: PlanStatus| ChatEvent::Plan {
+            entries: vec![PlanEntry {
+                content: "fix".into(),
+                status,
+            }],
+        };
+        let mut t = Transcript::default();
+        t.apply(user("u", "x"));
+        t.apply(plan(PlanStatus::Pending));
+        t.apply(start("m", None));
+        t.take_dirty();
+        t.apply(plan(PlanStatus::Completed));
+        assert_eq!(t.take_dirty(), [1], "the plan row is updated in place");
+        assert!(matches!(&t.rows()[1], Row::Plan(e) if e[0].status == PlanStatus::Completed));
+        assert_eq!(t.rows().len(), 3);
+        // A new turn gets its own plan row.
+        t.apply(user("u2", "y"));
+        t.apply(plan(PlanStatus::Pending));
+        assert_eq!(t.rows().len(), 5);
+        assert!(matches!(&t.rows()[4], Row::Plan(_)));
     }
 
     #[test]

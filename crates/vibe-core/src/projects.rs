@@ -5,7 +5,8 @@
 //!
 //! ```json
 //! { "external": [{ "id": "ext-foo", "path": "/home/me/foo" }],
-//!   "last_opened": { "my-app": 1766300000 } }
+//!   "last_opened": { "my-app": 1766300000 },
+//!   "default_agents": { "my-app": "gemini" } }
 //! ```
 
 use std::collections::BTreeMap;
@@ -34,6 +35,9 @@ struct Registry {
     /// are kept (harmless, and they come back if the folder does).
     #[serde(default)]
     last_opened: BTreeMap<String, i64>,
+    /// Project id -> agent its new sessions use by default.
+    #[serde(default)]
+    default_agents: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +116,8 @@ impl ProjectManager {
             .into_iter()
             .map(|r| {
                 let last = reg.last_opened.get(&r.id).copied();
-                self.info(r, last)
+                let agent = reg.default_agents.get(&r.id).cloned();
+                self.info(r, last, agent)
             })
             .collect();
         infos.sort_by(|a, b| {
@@ -208,14 +213,37 @@ impl ProjectManager {
             }
         };
         // Git runs outside the lock.
-        Ok(self.info(resolved, last))
+        Ok(self.info(resolved, last, None))
     }
 
     pub fn get(&self, id: &str) -> Result<ProjectInfo> {
         let reg = self.lock().clone();
         let r = self.resolve(id, &reg)?;
         let last = reg.last_opened.get(&r.id).copied();
-        Ok(self.info(r, last))
+        let agent = reg.default_agents.get(&r.id).cloned();
+        Ok(self.info(r, last, agent))
+    }
+
+    /// The agent the project's new sessions use when they name none.
+    pub fn default_agent(&self, id: &str) -> Option<String> {
+        self.lock().default_agents.get(id).cloned()
+    }
+
+    /// Set (or with `None` clear) the project's default agent (persisted).
+    /// The caller checks that the agent exists.
+    pub fn set_default_agent(&self, id: &str, agent: Option<&str>) -> Result<ProjectInfo> {
+        {
+            let mut reg = self.lock();
+            self.resolve(id, &reg)?;
+            let mut next = reg.clone();
+            match agent {
+                Some(a) => next.default_agents.insert(id.to_string(), a.to_string()),
+                None => next.default_agents.remove(id),
+            };
+            self.persist(&next)?;
+            *reg = next;
+        }
+        self.get(id)
     }
 
     /// [`get`](Self::get) and record that the project was opened now.
@@ -266,7 +294,12 @@ impl ProjectManager {
     }
 
     /// Runs git; never call with the registry lock held.
-    fn info(&self, r: Resolved, last_opened: Option<i64>) -> ProjectInfo {
+    fn info(
+        &self,
+        r: Resolved,
+        last_opened: Option<i64>,
+        default_agent: Option<String>,
+    ) -> ProjectInfo {
         // Non-repos and broken repos still show up, just without a branch.
         let branch = self.git.current_branch(&r.path).ok().flatten();
         ProjectInfo {
@@ -277,6 +310,7 @@ impl ProjectManager {
             branch,
             active_sessions: 0,
             external: r.external,
+            default_agent,
         }
     }
 
@@ -292,7 +326,8 @@ impl ProjectManager {
             reg.clone()
         };
         let r = self.resolve(id, &snapshot)?;
-        Ok(self.info(r, Some(ts)))
+        let agent = snapshot.default_agents.get(id).cloned();
+        Ok(self.info(r, Some(ts), agent))
     }
 
     /// `ext-<basename>`, then `-2`, `-3`, ... until it clashes with neither a

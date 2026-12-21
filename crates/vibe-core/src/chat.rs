@@ -81,6 +81,20 @@ pub enum ChatNotice {
     },
     /// The session's chat status (or view) changed: re-read its info.
     Status { session_id: String },
+    /// A Claude-hook-shaped payload made by an ACP session (see
+    /// [`crate::acp::map`]): the daemon applies it like a real hook
+    /// (attribution, "editing now").
+    Hook {
+        session_id: String,
+        payload: serde_json::Value,
+    },
+    /// An ACP agent named its session.
+    Title { session_id: String, title: String },
+    /// An event for clients (e.g. an ACP permission request).
+    Agent {
+        session_id: String,
+        event: vibe_proto::AgentEvent,
+    },
 }
 
 /// How to start the chat process.
@@ -197,7 +211,7 @@ impl ChatRuntime {
         true
     }
 
-    fn set_status(&self, status: SessionStatus) {
+    pub(crate) fn set_status(&self, status: SessionStatus) {
         let changed = {
             let mut inner = lock(&self.inner);
             std::mem::replace(&mut inner.status, status.clone()) != status
@@ -905,6 +919,7 @@ fn approx_size(e: &ChatEvent) -> usize {
         ChatEvent::TurnResult(r) => r.text.len(),
         ChatEvent::Error { message } => message.len(),
         ChatEvent::Status { text } => text.len(),
+        ChatEvent::Plan { entries } => entries.iter().map(|e| e.content.len() + 8).sum(),
         _ => 0,
     }
 }

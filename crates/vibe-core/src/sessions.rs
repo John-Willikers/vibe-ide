@@ -25,14 +25,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 use vibe_agent::Touched;
-use vibe_config::HookFlavor;
-use vibe_config::agents::AgentSpec;
+use vibe_config::agents::{AgentProtocol, AgentSpec};
+use vibe_config::{Config as FullConfig, HookFlavor};
 use vibe_git::GitBackend;
 use vibe_proto::{
     ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionStatus,
     ViewMode,
 };
 
+use crate::acp::{AcpLaunch, AcpRuntime, Prompt};
 use crate::chat::{ChatLaunch, ChatNotice, ChatRuntime, ImportState};
 
 use crate::config::Config;
@@ -152,6 +153,9 @@ struct SessionRecord {
     /// The session is in the conversation view (see [`crate::chat`]).
     #[serde(default)]
     chat_view: bool,
+    /// Run by an ACP agent ([`crate::acp`]): chat view only.
+    #[serde(default)]
+    acp: bool,
 }
 
 /// Count of changed files and lines.
@@ -245,6 +249,8 @@ struct Session {
     rt: Arc<Runtime>,
     /// The conversation view's process and log.
     chat: Arc<ChatRuntime>,
+    /// The ACP agent (sessions with `record.acp`; idle otherwise).
+    acp: Arc<AcpRuntime>,
     /// Shared with the `Session` that replaces this one in
     /// `update_record`, so no concurrent title/touched update is lost.
     meta: Arc<Mutex<Meta>>,
@@ -261,7 +267,12 @@ struct Meta {
 }
 
 impl Session {
-    fn new(record: SessionRecord, rt: Arc<Runtime>, chat: Arc<ChatRuntime>) -> Self {
+    fn new(
+        record: SessionRecord,
+        rt: Arc<Runtime>,
+        chat: Arc<ChatRuntime>,
+        acp: Arc<AcpRuntime>,
+    ) -> Self {
         let meta = Meta {
             title: record.title.clone(),
             touched: record.touched.clone(),
@@ -271,6 +282,7 @@ impl Session {
             record,
             rt,
             chat,
+            acp,
             meta: Arc::new(Mutex::new(meta)),
             hook_token: Arc::new(Mutex::new(None)),
         }
@@ -296,6 +308,25 @@ impl Session {
     }
 }
 
+/// The agents sessions can run, and which one is the default. Replaced
+/// as a whole when `config.toml` is edited ([`SessionManager::set_agents`]).
+#[derive(Debug, Clone)]
+struct AgentTable {
+    agents: BTreeMap<String, AgentSpec>,
+    default_agent: String,
+    acp_auto_approve: bool,
+}
+
+impl AgentTable {
+    fn of(config: &FullConfig) -> Self {
+        Self {
+            agents: config.agents.clone(),
+            default_agent: config.default_agent.clone(),
+            acp_auto_approve: config.acp_auto_approve,
+        }
+    }
+}
+
 /// Where agents report hook events: the hook command (program and
 /// arguments, normally `[<vibed>, "hook"]`) and the socket it connects to.
 /// See [`SessionManager::with_hooks`].
@@ -316,6 +347,8 @@ pub struct SessionManager {
     /// `None`. See [`with_agent_path`](Self::with_agent_path).
     agent_path: Option<OsString>,
     hooks: RwLock<Option<HookSetup>>,
+    /// Agents from the config, updated by [`set_agents`](Self::set_agents).
+    agents: RwLock<AgentTable>,
     /// Claude Code's `.claude.json`, for marking folders trusted; `None`
     /// never touches it. See [`crate::claude_trust`].
     claude_config: RwLock<Option<PathBuf>>,
@@ -347,14 +380,17 @@ impl SessionManager {
                 continue;
             }
             let rt = idle_runtime(&record.id, DEFAULT_RING_CAPACITY)?;
-            let chat = ChatRuntime::new(
-                &record.id,
-                config.state_dir.join(SESSION_DIRS).join(&record.id),
-                chat_notices.clone(),
+            let dir = config.state_dir.join(SESSION_DIRS).join(&record.id);
+            let chat = ChatRuntime::new(&record.id, dir.clone(), chat_notices.clone());
+            let acp = AcpRuntime::new(&record.id, Arc::clone(&chat), dir, chat_notices.clone());
+            sessions.insert(
+                record.id.clone(),
+                Arc::new(Session::new(record, rt, chat, acp)),
             );
-            sessions.insert(record.id.clone(), Arc::new(Session::new(record, rt, chat)));
         }
+        let agents = RwLock::new(AgentTable::of(&config));
         let manager = Self {
+            agents,
             config,
             projects,
             git,
@@ -382,7 +418,12 @@ impl SessionManager {
             for s in map.values_mut() {
                 if !s.rt.is_running() {
                     let rt = idle_runtime(&s.record.id, capacity).expect("default size is valid");
-                    *s = Arc::new(Session::new(s.current_record(), rt, Arc::clone(&s.chat)));
+                    *s = Arc::new(Session::new(
+                        s.current_record(),
+                        rt,
+                        Arc::clone(&s.chat),
+                        Arc::clone(&s.acp),
+                    ));
                 }
             }
         }
@@ -494,30 +535,107 @@ impl SessionManager {
         &self.config
     }
 
+    fn agent_table(&self) -> AgentTable {
+        self.agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Every configured agent, by name.
+    pub fn agents(&self) -> BTreeMap<String, AgentSpec> {
+        self.agent_table().agents
+    }
+
+    /// The agent sessions use when neither they nor their project name one.
+    pub fn default_agent(&self) -> String {
+        self.agent_table().default_agent
+    }
+
+    /// Take the agents, default agent and ACP settings of `config` (after
+    /// `config.toml` was edited). Applies to agents started from now on.
+    pub fn set_agents(&self, config: &FullConfig) {
+        *self.agents.write().unwrap_or_else(|e| e.into_inner()) = AgentTable::of(config);
+    }
+
+    /// Whether `spec`'s command is found on the agent `PATH`, and if not,
+    /// why not.
+    pub fn agent_availability(&self, spec: &AgentSpec) -> (bool, Option<String>) {
+        if Path::new(&spec.command).is_absolute() {
+            use std::os::unix::fs::PermissionsExt;
+            let ok = fs::metadata(&spec.command)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+            return if ok {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(format!(
+                        "{} does not exist or is not executable",
+                        spec.command
+                    )),
+                )
+            };
+        }
+        match self.resolve_command(&spec.command) {
+            // (A relative path with `/` resolves against the worktree:
+            // assumed fine.)
+            Ok(_) => (true, None),
+            Err(_) => (
+                false,
+                Some(format!(
+                    "`{}` was not found on the agent PATH",
+                    spec.command
+                )),
+            ),
+        }
+    }
+
+    fn spec_named(&self, name: &str) -> Result<AgentSpec> {
+        self.agent_table()
+            .agents
+            .get(name)
+            .cloned()
+            .ok_or_else(|| CoreError::UnknownAgent(name.to_string()))
+    }
+
     /// New worktree on branch `vibe/<first 8 hex of id>` from `opts.base`,
     /// with the agent started in it.
     pub fn create(&self, project_id: &str, opts: CreateOpts) -> Result<SessionInfo> {
+        let table = self.agent_table();
+        // The session's own, else the project's (if it still exists), else
+        // the daemon's default.
         let agent = opts
             .agent
             .clone()
-            .unwrap_or_else(|| self.config.default_agent.clone());
-        let spec = self
-            .config
+            .or_else(|| {
+                self.projects
+                    .default_agent(project_id)
+                    .filter(|a| table.agents.contains_key(a))
+            })
+            .unwrap_or_else(|| table.default_agent.clone());
+        let spec = table
             .agents
             .get(&agent)
             .cloned()
             .ok_or_else(|| CoreError::UnknownAgent(agent.clone()))?;
         let command = self.resolve_command(&spec.command)?;
+        let acp = spec.protocol == AgentProtocol::Acp;
         let repo = self.projects.path_of(project_id)?;
 
         let id = Uuid::new_v4().to_string();
-        let rt = Runtime::new(
-            &id,
-            self.ring_capacity,
-            opts.cols,
-            opts.rows,
-            SessionStatus::Starting,
-        )?;
+        let rt = if acp {
+            // No PTY process: the agent talks ACP.
+            idle_runtime(&id, self.ring_capacity)?
+        } else {
+            Runtime::new(
+                &id,
+                self.ring_capacity,
+                opts.cols,
+                opts.rows,
+                SessionStatus::Starting,
+            )?
+        };
         let branch = format!("vibe/{}", &id[..8]);
         let base = match opts.base {
             Some(b) => b,
@@ -551,14 +669,32 @@ impl SessionManager {
             merged_files: None,
             merge_title: None,
             touched: BTreeMap::new(),
-            chat_view: false,
+            chat_view: acp,
+            acp,
         };
         if spec.hooks == HookFlavor::Claude {
             self.trust_worktree(&repo, &worktree);
         }
         let chat = ChatRuntime::new(&id, self.session_dir(&id), self.chat_notices.clone());
-        let session = Arc::new(Session::new(record, rt, chat));
-        if let Err(e) = self.launch(&session, &spec, &command, false, opts.prompt) {
+        let acp_rt = AcpRuntime::new(
+            &id,
+            Arc::clone(&chat),
+            self.session_dir(&id),
+            self.chat_notices.clone(),
+        );
+        let session = Arc::new(Session::new(record, rt, chat, acp_rt));
+        let launched = if acp {
+            self.start_acp(&session, &spec, &command).and_then(|()| {
+                match opts.prompt.filter(|p| !p.trim().is_empty()) {
+                    Some(p) => self.acp_send(&session, vec![ContentBlock::Text(p)]),
+                    None => Ok(()),
+                }
+            })
+        } else {
+            self.launch(&session, &spec, &command, false, opts.prompt)
+        };
+        if let Err(e) = launched {
+            let _ = session.acp.stop();
             rollback();
             let _ = fs::remove_dir_all(self.session_dir(&id));
             return Err(e);
@@ -570,6 +706,7 @@ impl SessionManager {
             map.remove(&id);
             drop(map);
             let _ = session.rt.stop();
+            let _ = session.acp.stop();
             rollback();
             let _ = fs::remove_dir_all(self.session_dir(&id));
             return Err(e);
@@ -629,7 +766,8 @@ impl SessionManager {
         self.lock()
             .values()
             .filter(|s| {
-                s.record.project_id == project_id && (s.rt.is_running() || s.chat.is_running())
+                s.record.project_id == project_id
+                    && (s.rt.is_running() || s.chat.is_running() || s.acp.is_running())
             })
             .count() as u32
     }
@@ -744,6 +882,7 @@ impl SessionManager {
                 record,
                 rt: Arc::clone(&old.rt),
                 chat: Arc::clone(&old.chat),
+                acp: Arc::clone(&old.acp),
                 meta: Arc::clone(&old.meta),
                 hook_token: Arc::clone(&old.hook_token),
             }),
@@ -782,6 +921,20 @@ impl SessionManager {
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        if s.record.acp {
+            if s.acp.is_running() {
+                return Err(CoreError::AlreadyRunning(session_id.to_string()));
+            }
+            if !s.record.worktree_path.is_dir() {
+                return Err(CoreError::NotFound(
+                    s.record.worktree_path.display().to_string(),
+                ));
+            }
+            let spec = self.agent_spec(&s)?;
+            let command = self.resolve_command(&spec.command)?;
+            self.start_acp(&s, &spec, &command)?;
+            return Ok(info(&s));
+        }
         if s.chat_view() {
             if s.chat.is_running() {
                 return Err(CoreError::AlreadyRunning(session_id.to_string()));
@@ -797,13 +950,9 @@ impl SessionManager {
         if !r.worktree_path.is_dir() {
             return Err(CoreError::NotFound(r.worktree_path.display().to_string()));
         }
-        let spec = self
-            .config
-            .agents
-            .get(&r.agent)
-            .ok_or_else(|| CoreError::UnknownAgent(r.agent.clone()))?;
+        let spec = self.spec_named(&r.agent)?;
         let command = self.resolve_command(&spec.command)?;
-        self.launch(&s, spec, &command, true, None)?;
+        self.launch(&s, &spec, &command, true, None)?;
         Ok(info(&s))
     }
 
@@ -815,6 +964,7 @@ impl SessionManager {
     pub fn stop(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        s.acp.stop()?;
         s.chat.stop()?;
         s.rt.stop()?;
         Ok(info(&s))
@@ -844,6 +994,7 @@ impl SessionManager {
     ) -> Result<(SessionInfo, Vec<String>)> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        s.acp.stop()?;
         s.chat.stop()?;
         s.rt.stop()?;
         // Re-read: a merge may have updated the record meanwhile.
@@ -985,7 +1136,7 @@ impl SessionManager {
     /// (e.g. `claude`, for a `claude -p` title request); `None` otherwise.
     pub fn hook_agent_command(&self, session_id: &str) -> Result<Option<PathBuf>> {
         let s = self.session(session_id)?;
-        let Some(spec) = self.config.agents.get(&s.record.agent) else {
+        let Ok(spec) = self.spec_named(&s.record.agent) else {
             return Ok(None);
         };
         if spec.hooks == HookFlavor::None {
@@ -1151,6 +1302,15 @@ impl SessionManager {
         if s.rt.status() == SessionStatus::Ended {
             return Err(CoreError::SessionNotFound(session_id.to_string()));
         }
+        if s.record.acp {
+            return match view {
+                ViewMode::Chat => Ok(info(&s)),
+                ViewMode::Console => Err(CoreError::Invalid(format!(
+                    "{} is an ACP agent: its sessions have no console view",
+                    s.record.agent
+                ))),
+            };
+        }
         match view {
             ViewMode::Chat if !s.chat_view() => {
                 let spec = self.agent_spec(&s)?;
@@ -1207,6 +1367,9 @@ impl SessionManager {
                 "session {session_id} is in the console view"
             )));
         }
+        if s.record.acp {
+            return self.acp_send(&s, blocks);
+        }
         let worktree = s.record.worktree_path.clone();
         let line = vibe_agent::chat::user_message_line(&blocks, |p| attachment_path(&worktree, p))
             .map_err(CoreError::Invalid)?;
@@ -1236,7 +1399,9 @@ impl SessionManager {
     pub fn interrupt(&self, session_id: &str) -> Result<()> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
-        if s.chat_view() {
+        if s.record.acp {
+            s.acp.interrupt();
+        } else if s.chat_view() {
             s.chat.interrupt();
         } else if s.rt.is_running() {
             s.rt.write_input(b"\x1b")?;
@@ -1283,11 +1448,74 @@ impl SessionManager {
     }
 
     fn agent_spec(&self, s: &Session) -> Result<AgentSpec> {
-        self.config
-            .agents
-            .get(&s.record.agent)
-            .cloned()
-            .ok_or_else(|| CoreError::UnknownAgent(s.record.agent.clone()))
+        self.spec_named(&s.record.agent)
+    }
+
+    /// Start the session's ACP agent (resuming its ACP session if it can).
+    /// The caller holds `op`.
+    fn start_acp(&self, s: &Session, spec: &AgentSpec, command: &Path) -> Result<()> {
+        let r = &s.record;
+        let launch = AcpLaunch {
+            command: command.to_path_buf(),
+            args: spec.render_acp_args(&r.id, &r.extra_args),
+            cwd: r.worktree_path.clone(),
+            path_env: self.agent_path.clone(),
+            env: Vec::new(),
+            agent: r.agent.clone(),
+            auto_approve: self.agent_table().acp_auto_approve,
+        };
+        s.acp.start(&launch)
+    }
+
+    /// Send a user message to an ACP session, starting its agent if
+    /// needed. The caller holds `op`.
+    fn acp_send(&self, s: &Session, blocks: Vec<ContentBlock>) -> Result<()> {
+        let worktree = s.record.worktree_path.clone();
+        // Same checks as for Claude (image types and sizes, attachments
+        // inside the worktree).
+        vibe_agent::chat::user_message_line(&blocks, |p| attachment_path(&worktree, p))
+            .map_err(CoreError::Invalid)?;
+        let mut resolved = blocks.clone();
+        for b in &mut resolved {
+            if let ContentBlock::File { path, .. } = b {
+                *path = attachment_path(&worktree, path).map_err(CoreError::Invalid)?;
+            }
+        }
+        if !s.acp.is_running() {
+            let spec = self.agent_spec(s)?;
+            let command = self.resolve_command(&spec.command)?;
+            self.start_acp(s, &spec, &command)?;
+        }
+        if s.meta().title.is_none()
+            && let Some(title) = first_line_title(&blocks)
+        {
+            s.meta().title = Some(title);
+            let _ = self.persist(&self.lock());
+        }
+        s.chat.record(vec![ChatEvent::UserMessage {
+            id: Uuid::new_v4().to_string(),
+            blocks,
+        }])?;
+        if let Err(e) = s.acp.prompt(Prompt { blocks: resolved }) {
+            let _ = s.chat.record(vec![ChatEvent::Error {
+                message: e.to_string(),
+            }]);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Answer a permission request an ACP agent asked (see
+    /// `acp_auto_approve`). `NotFound` if it isn't waiting.
+    pub fn permission_reply(&self, session_id: &str, request_id: &str, allow: bool) -> Result<()> {
+        let s = self.session(session_id)?;
+        if s.acp.permission_reply(request_id, allow) {
+            Ok(())
+        } else {
+            Err(CoreError::NotFound(format!(
+                "permission request {request_id}"
+            )))
+        }
     }
 
     fn set_chat_view(&self, s: &Session, on: bool) -> Result<()> {
@@ -1373,6 +1601,7 @@ impl SessionManager {
         for s in &sessions {
             s.rt.hangup();
             s.chat.hangup();
+            s.acp.hangup();
         }
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         for s in &sessions {
@@ -1380,6 +1609,7 @@ impl SessionManager {
                 let _ = s.rt.stop();
             }
             s.chat.reap(deadline);
+            s.acp.reap(deadline);
         }
     }
 
@@ -1465,6 +1695,22 @@ fn attachment_path(worktree: &Path, rel: &str) -> std::result::Result<String, St
         return Err(format!("attachment {rel} is not a file in the worktree"));
     }
     Ok(full.to_string_lossy().into_owned())
+}
+
+/// Longest title taken from a first message.
+const MESSAGE_TITLE_MAX: usize = 60;
+
+/// A session title from the first line of a message's text, if any.
+fn first_line_title(blocks: &[ContentBlock]) -> Option<String> {
+    let text = blocks.iter().find_map(|b| match b {
+        ContentBlock::Text(t) => t.lines().map(str::trim).find(|l| !l.is_empty()),
+        _ => None,
+    })?;
+    if text.chars().count() <= MESSAGE_TITLE_MAX {
+        return Some(text.to_string());
+    }
+    let cut: String = text.chars().take(MESSAGE_TITLE_MAX - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
 }
 
 fn idle_runtime(id: &str, ring_capacity: usize) -> Result<Arc<Runtime>> {

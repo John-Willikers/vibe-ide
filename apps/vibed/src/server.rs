@@ -82,6 +82,8 @@ pub(crate) struct State {
     pub merging: crate::merge::MergeLocks,
     /// Hook-driven attribution and "editing now" state.
     pub telemetry: Telemetry,
+    /// Serializes edits of `config.toml` (see `crate::agents`).
+    pub config_edit: Mutex<()>,
 }
 
 /// Something every client should hear about.
@@ -362,6 +364,7 @@ impl Server {
             diff_cache: Default::default(),
             merging: Default::default(),
             telemetry: Telemetry::new(hooks::default_transcript_root()),
+            config_edit: Mutex::new(()),
         });
         Ok(Self {
             state,
@@ -539,6 +542,18 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
             }
+            // ACP sessions: attribution through the hook pipeline.
+            Ok(ChatNotice::Hook {
+                session_id,
+                payload,
+            }) => hooks::submit(&state, &session_id, payload).await,
+            Ok(ChatNotice::Title { session_id, title }) => {
+                let st = Arc::clone(&state);
+                let _ =
+                    tokio::task::spawn_blocking(move || hooks::set_title(&st, &session_id, &title))
+                        .await;
+            }
+            Ok(ChatNotice::Agent { session_id, event }) => state.push_event(&session_id, event),
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
             }

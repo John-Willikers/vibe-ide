@@ -50,9 +50,8 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use vibe_core::{Attachment, CoreError, CreateOpts};
 use vibe_proto::{
-    AgentInfo, ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL,
-    MAX_FRAME_LEN, MergeResult, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo,
-    check_version,
+    ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
+    MergeResult, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
 };
 
 use crate::diff::{self, DiffError};
@@ -109,6 +108,12 @@ impl From<CoreError> for Fail {
 impl From<FileError> for Fail {
     fn from(e: FileError) -> Self {
         Self::new(e.code, e.message)
+    }
+}
+
+impl From<crate::agents::EditError> for Fail {
+    fn from((code, message): crate::agents::EditError) -> Self {
+        Self::new(code, message)
     }
 }
 
@@ -307,6 +312,8 @@ async fn handshake(
         out.error(req_id, e.code(), e.to_string()).await;
         return false;
     }
+    // Availability looks a few commands up on the agent PATH (stat calls).
+    let agents = crate::agents::infos(state);
     out.control(
         req_id,
         ServerMsg::Welcome {
@@ -314,16 +321,8 @@ async fn handshake(
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             host: state.host.clone(),
             projects_root: state.config.projects_root.to_string_lossy().into_owned(),
-            agents: state
-                .config
-                .agents
-                .values()
-                .map(|a| AgentInfo {
-                    name: a.name.clone(),
-                    command: a.command.clone(),
-                })
-                .collect(),
-            default_agent: state.config.default_agent.clone(),
+            agents,
+            default_agent: state.sessions.default_agent(),
         },
     )
     .await
@@ -728,6 +727,34 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 events,
                 has_more,
             }
+        }
+        ClientMsg::ListAgents => crate::agents::list(state),
+        ClientMsg::SaveAgent { spec } => crate::agents::save(state, spec).map_err(Fail::from)?,
+        ClientMsg::DeleteAgent { name } => {
+            crate::agents::delete(state, &name).map_err(Fail::from)?
+        }
+        ClientMsg::SetDefaultAgent { name } => {
+            crate::agents::set_default(state, &name).map_err(Fail::from)?
+        }
+        ClientMsg::SetProjectAgent { project_id, agent } => {
+            if let Some(a) = &agent
+                && !sessions.agents().contains_key(a)
+            {
+                return Err(Fail::new(
+                    ErrorCode::InvalidRequest,
+                    format!("no agent named {a:?}"),
+                ));
+            }
+            projects.set_default_agent(&project_id, agent.as_deref())?;
+            ServerMsg::Ok
+        }
+        ClientMsg::PermissionReply {
+            session_id,
+            request_id,
+            allow,
+        } => {
+            sessions.permission_reply(&session_id, &request_id, allow)?;
+            ServerMsg::Ok
         }
         ClientMsg::UploadFile { scope, path, bytes } => {
             let root = scope_root(state, &scope)?;

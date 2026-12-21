@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::TryRecvError;
-use vibe_core::agents::AgentSpec;
+use vibe_core::agents::{AgentProtocol, AgentSpec};
 use vibe_core::sessions::{Attachment, CreateOpts, HookSetup, SessionManager};
 use vibe_core::{Config, CoreError, ProjectManager};
 use vibe_git::CliGit;
@@ -43,6 +43,8 @@ fn sh_agent(name: &str, script: &str) -> AgentSpec {
         resume_args: vec![],
         hooks: Default::default(),
         session_prompt: false,
+        protocol: AgentProtocol::Pty,
+        acp_args: vec![],
     }
 }
 
@@ -73,6 +75,8 @@ fn test_agents() -> Vec<AgentSpec> {
             resume_args: vec![],
             hooks: vibe_config::HookFlavor::Claude,
             session_prompt: false,
+            protocol: AgentProtocol::Pty,
+            acp_args: vec![],
         },
         AgentSpec {
             name: "argv".into(),
@@ -93,6 +97,8 @@ fn test_agents() -> Vec<AgentSpec> {
             ],
             hooks: Default::default(),
             session_prompt: false,
+            protocol: AgentProtocol::Pty,
+            acp_args: vec![],
         },
     ]
 }
@@ -337,6 +343,8 @@ fn fake_agent_manager(fx: &Fixture) -> (SessionManager, TempDir) {
             resume_args: vec![],
             hooks: Default::default(),
             session_prompt: false,
+            protocol: AgentProtocol::Pty,
+            acp_args: vec![],
         },
     );
     let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
@@ -394,6 +402,8 @@ fn failed_spawn_rolls_back_worktree_and_branch() {
             resume_args: vec![],
             hooks: Default::default(),
             session_prompt: false,
+            protocol: AgentProtocol::Pty,
+            acp_args: vec![],
         },
     );
     let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();

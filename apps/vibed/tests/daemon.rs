@@ -18,10 +18,10 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use vibe_proto::{
-    AgentInfo, ClientMsg, DiffMode, DiffSide, Envelope, ErrorCode, FileDiff, FileScope, FileStatus,
-    Frame, FrameCodec, GLOBAL_CHANNEL, MergePreview, MergeResult, MergeStrategy, Message,
-    PROTOCOL_VERSION, PrMergeMethod, PrMergeable, PrState, RowKind, ServerMsg, SessionInfo,
-    SessionStatus, SplitRow, ViewMode,
+    AgentProtocol, ClientMsg, DiffMode, DiffSide, Envelope, ErrorCode, FileDiff, FileScope,
+    FileStatus, Frame, FrameCodec, GLOBAL_CHANNEL, MergePreview, MergeResult, MergeStrategy,
+    Message, PROTOCOL_VERSION, PrMergeMethod, PrMergeable, PrState, RowKind, ServerMsg,
+    SessionInfo, SessionStatus, SplitRow, ViewMode,
 };
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
@@ -333,20 +333,36 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
             assert_eq!(
                 names,
-                ["argv", "claude", "deaf", "exit3", "fake", "volume"],
+                [
+                    "argv",
+                    "claude",
+                    "claude-acp",
+                    "codex",
+                    "deaf",
+                    "exit3",
+                    "fake",
+                    "gemini",
+                    "goose",
+                    "opencode",
+                    "qwen",
+                    "volume"
+                ],
                 "built-ins plus config.toml agents, sorted"
             );
-            assert!(agents.contains(&AgentInfo {
-                name: "fake".into(),
-                command: "sh".into()
-            }));
+            let fake = agents.iter().find(|a| a.name == "fake").unwrap();
+            assert_eq!(fake.command, "sh");
+            assert_eq!(fake.protocol, AgentProtocol::Pty);
+            assert!(fake.available && fake.reason.is_none() && !fake.builtin);
+            let claude = agents.iter().find(|a| a.name == "claude").unwrap();
+            assert_eq!(claude.protocol, AgentProtocol::Claude);
+            assert!(claude.builtin);
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(c.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
 
-    // A second Hello and not-yet-implemented requests are errors, and the
-    // connection stays usable.
+    // A second Hello and requests about unknown sessions are errors, and
+    // the connection stays usable.
     let again = c
         .request(ClientMsg::Hello {
             version: PROTOCOL_VERSION,
@@ -360,10 +376,7 @@ async fn handshake_returns_welcome_and_ping_pongs() {
         request_id: "r".into(),
         allow: true,
     };
-    assert_eq!(
-        server_code(c.request(stub).await),
-        ErrorCode::NotImplemented
-    );
+    assert_eq!(server_code(c.request(stub).await), ErrorCode::NotFound);
     // Chat requests for a session that doesn't exist.
     let unknown = [
         ClientMsg::ChatSend {

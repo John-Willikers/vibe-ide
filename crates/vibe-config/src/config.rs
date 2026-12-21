@@ -32,6 +32,12 @@ pub struct Config {
     /// project then start without Claude's "trust this folder?" prompt.
     /// Default `true`.
     pub trust_projects: bool,
+    /// ACP agents' permission requests (`session/request_permission`) are
+    /// answered "allow" automatically, like Claude Code's
+    /// `--dangerously-skip-permissions`. When off they are forwarded to
+    /// the clients as `AgentEvent::PermissionAsk` and wait for a
+    /// `PermissionReply`. Default `true`.
+    pub acp_auto_approve: bool,
 }
 
 /// On-disk shape of `<state_dir>/config.toml`. Every field is optional;
@@ -42,6 +48,7 @@ struct ConfigFile {
     default_agent: Option<String>,
     auto_title: Option<bool>,
     trust_projects: Option<bool>,
+    acp_auto_approve: Option<bool>,
     #[serde(default)]
     agents: BTreeMap<String, AgentOverride>,
 }
@@ -56,6 +63,7 @@ impl Config {
             agents: agents::builtin_agents(),
             auto_title: true,
             trust_projects: true,
+            acp_auto_approve: true,
         }
     }
 
@@ -100,6 +108,9 @@ impl Config {
         }
         if let Some(trust) = file.trust_projects {
             config.trust_projects = trust;
+        }
+        if let Some(auto) = file.acp_auto_approve {
+            config.acp_auto_approve = auto;
         }
         if !config.agents.contains_key(&config.default_agent) {
             return Err(ConfigError::Invalid(format!(
