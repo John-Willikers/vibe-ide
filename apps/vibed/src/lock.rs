@@ -108,6 +108,20 @@ pub fn holder_pid(state_dir: &Path) -> io::Result<Option<i32>> {
     }
 }
 
+/// False only when we can tell `pid` is not a `vibed`: on Linux, its
+/// `/proc/<pid>/exe` names another program. (Any build of vibed counts,
+/// including one replaced on disk, which shows up as `vibed (deleted)`.)
+fn is_vibed(pid: i32) -> bool {
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => {
+            let name = exe.file_name().map(|n| n.to_string_lossy().into_owned());
+            name.is_none_or(|n| n.starts_with("vibed"))
+        }
+        // No /proc (macOS) or not ours to read: rely on the lock alone.
+        Err(_) => true,
+    }
+}
+
 /// What [`stop`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
@@ -121,9 +135,30 @@ pub enum Stopped {
 /// sessions and hangs up its agents) and wait up to `timeout` for it to
 /// release the lock.
 pub fn stop(state_dir: &Path, timeout: Duration) -> anyhow::Result<Stopped> {
-    let Some(pid) = holder_pid(state_dir)? else {
-        return Ok(Stopped::NotRunning);
-    };
+    // Re-read the holder right before signalling: a stale pid (the daemon
+    // exited, the pid got reused) must never be signalled. The lock is
+    // only held by a live daemon, and two reads agreeing back to back
+    // leave no room for it to change hands in between.
+    let mut pid = None;
+    for _ in 0..3 {
+        let Some(first) = holder_pid(state_dir)? else {
+            return Ok(Stopped::NotRunning);
+        };
+        match holder_pid(state_dir)? {
+            None => return Ok(Stopped::NotRunning),
+            Some(again) if again == first => {
+                pid = Some(first);
+                break;
+            }
+            Some(_) => continue,
+        }
+    }
+    let pid = pid.ok_or_else(|| anyhow::anyhow!("the vibed lock keeps changing hands"))?;
+    if !is_vibed(pid) {
+        anyhow::bail!(
+            "pid {pid} holds the vibed lock but is not a vibed process; not signalling it"
+        );
+    }
     // SAFETY: plain syscall.
     if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
         let e = io::Error::last_os_error();

@@ -2279,3 +2279,18 @@ async fn stop_then_new_daemon_resumes_sessions() {
         .unwrap()
         .unwrap();
 }
+
+/// `stop` never signals a lock holder that isn't vibed: this test binary
+/// holds the lock itself and must survive.
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_refuses_a_lock_holder_that_is_not_vibed() {
+    let dirs = Dirs::new();
+    let _lock = vibed::DaemonLock::acquire(&dirs.state()).unwrap();
+    assert_eq!(
+        vibed::lock::holder_pid(&dirs.state()).unwrap(),
+        Some(std::process::id() as i32)
+    );
+    let err = format!("{:#}", vibed::lock::stop(&dirs.state(), T).unwrap_err());
+    assert!(err.contains("not a vibed process"), "{err}");
+}
