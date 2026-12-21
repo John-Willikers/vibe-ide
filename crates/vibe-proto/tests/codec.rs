@@ -402,6 +402,22 @@ fn client_samples() -> Vec<ClientMsg> {
             from_hour: 499_000,
             to_hour: 499_744,
         },
+        ClientMsg::GetRunProfile {
+            session_id: "s1".into(),
+        },
+        ClientMsg::StartRun {
+            session_id: "s1".into(),
+            target: "web".into(),
+        },
+        ClientMsg::StopRun {
+            session_id: "s1".into(),
+        },
+        ClientMsg::ListRuns,
+        ClientMsg::DownloadArtifact {
+            run_id: "run-abc".into(),
+            index: 1,
+            offset: 1 << 20,
+        },
     ]
 }
 
@@ -1037,6 +1053,49 @@ fn server_samples() -> Vec<ServerMsg> {
         unpriced_models: vec!["mystery-1".into()],
         scanned_at: 1_798_000_700,
     })));
+    v.push(ServerMsg::RunProfile(Box::new(RunProfileInfo {
+        session_id: "s1".into(),
+        targets: vec![RunTargetInfo {
+            name: "gui".into(),
+            module: "cargo".into(),
+            run_on: RunPlace::Client,
+            summary: "cargo · rust:bookworm".into(),
+            error: Some("needs `package`".into()),
+        }],
+        detected: true,
+        error: None,
+        disabled: Some("docker not found".into()),
+    })));
+    let run = RunInfo {
+        id: "run-abc".into(),
+        session_id: "s1".into(),
+        target: "web".into(),
+        run_on: RunPlace::Server,
+        phase: RunPhase::Failed { code: Some(2) },
+        ports: vec![RunPort {
+            container: 3000,
+            host: 41_234,
+            path: "/".into(),
+            label: Some("App".into()),
+            ready: true,
+        }],
+        artifacts: vec![RunArtifact {
+            name: "app.exe".into(),
+            size: 9,
+            sha256: "ab".into(),
+        }],
+        args: vec!["--x".into()],
+        started_at: 1_798_000_000,
+    };
+    v.push(ServerMsg::RunUpdated(run.clone()));
+    v.push(ServerMsg::Runs(vec![run]));
+    v.push(ServerMsg::ArtifactChunk {
+        run_id: "run-abc".into(),
+        index: 0,
+        offset: 0,
+        bytes: vec![0, 1, 2],
+        total: 3,
+    });
     v
 }
 
@@ -1455,8 +1514,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_17() {
-    assert_eq!(PROTOCOL_VERSION, 17);
+fn protocol_version_is_18() {
+    assert_eq!(PROTOCOL_VERSION, 18);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
