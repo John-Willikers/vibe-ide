@@ -320,6 +320,11 @@ impl SessionView {
         self.sync_chat_banner(cx);
     }
 
+    /// Console or chat, as the daemon last said.
+    pub fn view_mode(&self) -> vibe_proto::ViewMode {
+        self.info.view
+    }
+
     pub fn chat(&self) -> &Entity<ChatView> {
         &self.chat
     }

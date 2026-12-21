@@ -53,6 +53,34 @@ impl Workspace {
         self.selected.is_some()
     }
 
+    /// An editor tab is in front (Save, Send selection).
+    pub fn has_open_file(&self) -> bool {
+        self.active_file().is_some()
+    }
+
+    /// "New file…" / "New folder…": in the open file's folder, else the
+    /// root of the explorer's scope.
+    pub fn new_entry(&mut self, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.current_scope();
+        let parent = self
+            .active_file()
+            .filter(|f| f.key.scope == scope)
+            .map(|f| crate::logic::editor::parent_dir(&f.key.path).to_string())
+            .unwrap_or_default();
+        self.explorer_visible = true;
+        self.start_new(parent, dir, window, cx);
+    }
+
+    /// The explorer on the main checkout (`master`), or back to following
+    /// the selected session.
+    pub fn explorer_show_master(&mut self, master: bool, cx: &mut Context<Self>) {
+        self.explorer_visible = true;
+        let pin = master.then(|| FileScope::Project {
+            project_id: self.project.id.clone(),
+        });
+        self.set_explorer_scope(pin, cx);
+    }
+
     /// New session with defaults, or the options dialog.
     pub fn new_session(&mut self, with_options: bool, window: &mut Window, cx: &mut Context<Self>) {
         if with_options {

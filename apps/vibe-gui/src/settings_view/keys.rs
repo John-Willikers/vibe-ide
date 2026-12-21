@@ -152,6 +152,7 @@ impl SettingsView {
             let scope_tag = match cmd.scope() {
                 Scope::Global => Some(("works in the terminal", theme.primary)),
                 Scope::Chat => Some(("chat composer", theme.muted_foreground)),
+                Scope::Editor => Some(("file editor", theme.muted_foreground)),
                 Scope::App => None,
             };
             let chip_text: SharedString = if capturing {

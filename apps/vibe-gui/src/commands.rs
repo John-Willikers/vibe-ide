@@ -52,7 +52,19 @@ actions!(
         Reconnect,
         VoiceSettings,
         /// Ask the server for a newer build of the app now.
-        CheckForUpdates
+        CheckForUpdates,
+        /// Write the open file.
+        SaveFile,
+        /// The editor's selection to the session's chat (or its agent's console).
+        SendToChat,
+        /// The editor's selection pasted into the session's console.
+        SendToConsole,
+        NewFile,
+        NewFolder,
+        ExplorerShowMaster,
+        ExplorerFollowSession,
+        /// Pick a theme, previewed while moving through the list.
+        SwitchTheme
     ]
 );
 
@@ -83,7 +95,15 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::Reconnect => Box::new(Reconnect),
         Command::VoiceSettings => Box::new(VoiceSettings),
         Command::CheckForUpdates => Box::new(CheckForUpdates),
+        Command::SaveFile => Box::new(SaveFile),
+        Command::SendToChat => Box::new(SendToChat),
+        Command::SendToConsole => Box::new(SendToConsole),
+        Command::NewFile => Box::new(NewFile),
+        Command::NewFolder => Box::new(NewFolder),
+        Command::ExplorerShowMaster => Box::new(ExplorerShowMaster),
+        Command::ExplorerFollowSession => Box::new(ExplorerFollowSession),
         Command::ToggleVoice => Box::new(crate::chat::ToggleVoice),
+        Command::SwitchTheme => Box::new(SwitchTheme),
     }
 }
 
