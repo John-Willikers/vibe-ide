@@ -1,0 +1,317 @@
+//! Control messages exchanged between the client and `vibed`.
+//!
+//! All types are serialized with postcard inside [`crate::Frame::Control`].
+//! Postcard is not self-describing, so avoid serde attributes like
+//! `skip_serializing_if`, `flatten`, `tag`, or `untagged` on these types.
+
+use serde::{Deserialize, Serialize};
+
+/// Any control message, in either direction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Message {
+    Client(ClientMsg),
+    Server(ServerMsg),
+}
+
+impl From<ClientMsg> for Message {
+    fn from(m: ClientMsg) -> Self {
+        Message::Client(m)
+    }
+}
+
+impl From<ServerMsg> for Message {
+    fn from(m: ServerMsg) -> Self {
+        Message::Server(m)
+    }
+}
+
+/// Requests sent from the client to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    /// First message on every connection.
+    Hello { version: u32, token: Option<String> },
+    ListProjects,
+    CreateProject { name: String },
+    AddExistingProject { path: String },
+    OpenProject { project_id: String },
+    CreateSession {
+        project_id: String,
+        /// Base branch/ref for the new worktree; daemon default when `None`.
+        base: Option<String>,
+        /// Agent CLI to launch (e.g. "claude"); daemon default when `None`.
+        agent: Option<String>,
+        /// Optional initial prompt.
+        prompt: Option<String>,
+    },
+    ListSessions { project_id: Option<String> },
+    /// Subscribe to a session's PTY stream, replaying from `since_offset` if possible.
+    Attach { session_id: String, since_offset: Option<u64> },
+    Detach { session_id: String },
+    PtyInput {
+        session_id: String,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    PtyResize { session_id: String, cols: u16, rows: u16 },
+    ChatSend { session_id: String, blocks: Vec<ContentBlock> },
+    Interrupt { session_id: String },
+    SwitchView { session_id: String, view: ViewMode },
+    PermissionReply { session_id: String, request_id: String, allow: bool },
+    GetDiff { session_id: String, path: Option<String>, mode: DiffMode },
+    ReadFile { scope: FileScope, path: String },
+    UploadFile {
+        scope: FileScope,
+        path: String,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    ListDir { scope: FileScope, path: String },
+    Merge { session_id: String, strategy: MergeStrategy },
+    EndSession { session_id: String, cleanup: bool },
+    Ping,
+}
+
+/// Responses and events sent from the daemon to the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerMsg {
+    Welcome {
+        version: u32,
+        daemon_version: String,
+        host: String,
+        projects_root: String,
+    },
+    Projects(Vec<ProjectInfo>),
+    ProjectOpened(ProjectInfo),
+    Sessions(Vec<SessionInfo>),
+    SessionCreated(SessionInfo),
+    /// PTY output for `session_id` will now arrive as `PtyData` frames on `channel`.
+    Attached {
+        session_id: String,
+        channel: u32,
+        /// Byte offset of the first `PtyData` frame that will follow.
+        replay_from: u64,
+        /// Optional serialized terminal snapshot when replay is not possible.
+        #[serde(with = "serde_bytes")]
+        snapshot: Option<Vec<u8>>,
+    },
+    SessionUpdated(SessionInfo),
+    AgentEvent { session_id: String, event: AgentEvent },
+    DiffResult(DiffResult),
+    DirListing { path: String, entries: Vec<DirEntry> },
+    FileContent {
+        path: String,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        is_binary: bool,
+    },
+    MergeResult(MergeResult),
+    Ok,
+    Pong,
+    Error { code: ErrorCode, message: String },
+}
+
+/// Machine-readable error categories for [`ServerMsg::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ErrorCode {
+    VersionMismatch,
+    Unauthorized,
+    NotFound,
+    AlreadyExists,
+    InvalidRequest,
+    Conflict,
+    Io,
+    Internal,
+}
+
+/// Where a file path is resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileScope {
+    /// Relative to the project's main checkout.
+    Project { project_id: String },
+    /// Relative to the session's worktree.
+    Session { session_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    /// Stable id (folder name for projects under the projects root).
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub active_sessions: u32,
+    /// Unix seconds.
+    pub last_opened: Option<i64>,
+    /// True when the project lives outside the projects root.
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// UUID string.
+    pub id: String,
+    pub project_id: String,
+    pub title: Option<String>,
+    pub branch: String,
+    pub worktree_path: String,
+    pub agent: String,
+    pub status: SessionStatus,
+    pub view: ViewMode,
+    pub files: Vec<ChangedFile>,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStatus {
+    Starting,
+    Working,
+    NeedsInput,
+    Idle,
+    Exited { code: Option<i32> },
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewMode {
+    Console,
+    Chat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub status: FileStatus,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Agents believed to have touched this file.
+    pub agents: Vec<AgentRef>,
+    /// True when attribution is a guess.
+    pub uncertain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed { from: String },
+    Untracked,
+}
+
+/// Identifies the main agent (`id == "main"`) or a subagent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentRef {
+    pub id: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentBlock {
+    Text(String),
+    Image {
+        media_type: String,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    File { name: String, path: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffMode {
+    Unified,
+    SideBySide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeStrategy {
+    /// Merge the session branch into the base locally.
+    Local,
+    /// Push and open a pull request.
+    PullRequest { title: String, body: String },
+}
+
+/// Structured events parsed from the agent (hooks / chat stream).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentEvent {
+    MessageDelta { text: String },
+    ToolStart {
+        tool_use_id: String,
+        tool_name: String,
+        agent: AgentRef,
+        paths: Vec<String>,
+    },
+    ToolEnd {
+        tool_use_id: String,
+        agent: AgentRef,
+        paths: Vec<String>,
+        ok: bool,
+    },
+    SubagentStart { agent: AgentRef },
+    SubagentStop { agent: AgentRef },
+    TitleChanged { title: String },
+    TurnDone,
+    PermissionAsk { request_id: String, tool_name: String, summary: String },
+    Notification { kind: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffResult {
+    pub session_id: String,
+    pub files: Vec<FileDiff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: FileStatus,
+    pub rows: Vec<DiffRow>,
+    pub binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRow {
+    pub kind: RowKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+    pub highlights: Vec<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowKind {
+    Context,
+    Added,
+    Removed,
+    HunkHeader,
+    /// Folded run of `count` unchanged lines.
+    Collapsed { count: u32 },
+}
+
+/// Highlight span over a [`DiffRow::text`], in byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+    /// Highlight class id.
+    pub style: u16,
+    /// Word-diff emphasis.
+    pub emphasis: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeResult {
+    pub session_id: String,
+    pub ok: bool,
+    pub pr_url: Option<String>,
+    pub conflicts: Vec<String>,
+    pub message: String,
+}

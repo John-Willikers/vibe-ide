@@ -2,5 +2,12 @@
 name = "vibe-proto"
 version.workspace = true
 edition.workspace = true
+description = "Wire protocol (messages + framing) between vibed and its clients"
 
 [dependencies]
+bytes.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
