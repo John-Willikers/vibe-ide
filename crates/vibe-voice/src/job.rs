@@ -428,6 +428,23 @@ pub fn transcribe_segments(cfg: VoiceConfig, samples: Vec<f32>) -> Job<Vec<Segme
     )
 }
 
+/// Runs `run` with the transcriber `cfg` describes, as a bounded job with
+/// the model check and loading steps of [`transcribe`].
+pub fn with_transcriber<T: Send + 'static>(
+    cfg: VoiceConfig,
+    audio: Duration,
+    run: impl FnOnce(&dyn Transcriber) -> Result<T> + Send + 'static,
+) -> Job<T> {
+    let (limits, loaded) = limits_for(&cfg, audio);
+    run_stt(
+        "transcribe",
+        limits,
+        loaded,
+        move |ctx| make_transcriber(&cfg, ctx),
+        run,
+    )
+}
+
 fn limits_for(cfg: &VoiceConfig, audio: Duration) -> (Limits, bool) {
     let model_bytes = match crate::config::local_model_file(&cfg.provider) {
         Some(Ok(p)) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),

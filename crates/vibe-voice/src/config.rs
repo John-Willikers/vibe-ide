@@ -30,10 +30,38 @@ pub struct VoiceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_device: Option<String>,
     /// Live transcription: words appear while speaking (local Whisper
-    /// only). `None` decides by model: on up to small, off for large ones
-    /// (their partials would lag behind the speaker).
+    /// only). `None`: on (the live text comes from a small, fast engine
+    /// whatever the final model is).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
+    /// What produces the live text.
+    #[serde(default)]
+    pub live_engine: LiveEngine,
+    /// What produces the final text on stop (live dictation).
+    #[serde(default)]
+    pub final_pass: FinalPass,
+}
+
+/// The live-dictation engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveEngine {
+    /// A streaming model ([`crate::streaming`]): words within ~0.5 s.
+    #[default]
+    Streaming,
+    /// Whisper passes about once a second (tiny.en, fast mode).
+    Whisper,
+}
+
+/// The text a live dictation ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalPass {
+    /// Whisper with the chosen model over the whole recording.
+    #[default]
+    Whisper,
+    /// The live text as it is (instant).
+    LiveText,
 }
 
 /// A transcription backend.
@@ -129,7 +157,7 @@ impl VoiceConfig {
     pub fn live_enabled(&self) -> bool {
         match &self.provider {
             VoiceProvider::Api { .. } => false,
-            VoiceProvider::Local { .. } => self.live.unwrap_or(!self.local_model_is_large()),
+            VoiceProvider::Local { .. } => self.live.unwrap_or(true),
         }
     }
 
@@ -331,6 +359,45 @@ fn requires_key(base_url: &str) -> bool {
     )
 }
 
+/// The Whisper model for live passes: tiny.en (tiny for another
+/// language), which is fast enough to keep up on any CPU.
+pub fn live_whisper_model(cfg: &VoiceConfig) -> ModelKind {
+    match local_language(&cfg.provider, cfg.language.as_deref()).as_deref() {
+        None | Some("en") => ModelKind::TinyEn,
+        Some(_) => ModelKind::Tiny,
+    }
+}
+
+/// The Whisper transcriber for live passes: [`live_whisper_model`] in
+/// fast mode, or the chosen model in fast mode while that isn't
+/// downloaded yet.
+#[cfg(feature = "local-whisper")]
+pub fn live_whisper_transcriber(
+    cfg: &VoiceConfig,
+    cancel: Arc<AtomicBool>,
+) -> Result<Box<dyn Transcriber>> {
+    let tiny = live_whisper_model(cfg);
+    let path = match models::path(tiny) {
+        Ok(p) if models::is_installed(tiny) => p,
+        _ => match &cfg.provider {
+            VoiceProvider::Local { model, model_path } => {
+                resolve_local(*model, model_path.as_deref())?
+            }
+            VoiceProvider::Api { .. } => {
+                return Err(VoiceError::Config(
+                    "live dictation needs local Whisper".into(),
+                ));
+            }
+        },
+    };
+    Ok(Box::new(
+        crate::whisper::WhisperTranscriber::new(path)?
+            .with_language(local_language(&cfg.provider, cfg.language.as_deref()))
+            .with_cancel(cancel)
+            .with_fast_partials(),
+    ))
+}
+
 /// Builds the transcriber `cfg` describes.
 pub fn transcriber(cfg: &VoiceConfig) -> Result<Box<dyn Transcriber>> {
     transcriber_with_env(cfg, None, |name| std::env::var(name).ok())
@@ -412,6 +479,8 @@ mod tests {
             language: Some("en".into()),
             input_device: Some("USB Mic".into()),
             live: Some(false),
+            live_engine: LiveEngine::Whisper,
+            final_pass: FinalPass::LiveText,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"kind\":\"api\""), "{json}");
@@ -488,6 +557,8 @@ mod tests {
             language: Some("en".into()),
             input_device: None,
             live: None,
+            live_engine: LiveEngine::default(),
+            final_pass: FinalPass::default(),
         };
         let mut c = legacy.clone();
         assert!(c.upgrade_legacy_default_with(no_env));
@@ -602,8 +673,8 @@ mod tests {
         };
         assert!(VoiceConfig::default().live_enabled());
         assert!(with(ModelKind::SmallEn, None).live_enabled());
-        assert!(!with(ModelKind::LargeV3Turbo, None).live_enabled());
-        assert!(!with(ModelKind::LargeV3TurboQ5, None).live_enabled());
+        // The live text comes from a fast engine whatever the model.
+        assert!(with(ModelKind::LargeV3Turbo, None).live_enabled());
         assert!(with(ModelKind::LargeV3Turbo, Some(true)).live_enabled());
         assert!(!with(ModelKind::TinyEn, Some(false)).live_enabled());
         let api = VoiceConfig {
@@ -619,7 +690,7 @@ mod tests {
             },
             ..VoiceConfig::default()
         };
-        assert!(custom.local_model_is_large() && !custom.live_enabled());
+        assert!(custom.local_model_is_large() && custom.live_enabled());
         assert_eq!(
             custom.local_model_name().as_deref(),
             Some("ggml-large-v3.bin")

@@ -9,16 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Global, SharedString};
-use vibe_voice::models::{self, ModelKind};
+#[cfg(test)]
+use vibe_voice::models::ModelKind;
+use vibe_voice::models::{self, Model};
 
 /// Redraw interval while a download runs.
 const TICK: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct Downloads {
-    running: HashMap<ModelKind, Job>,
+    running: HashMap<Model, Job>,
     /// The last failure per model (cleared by the next attempt).
-    failed: HashMap<ModelKind, SharedString>,
+    failed: HashMap<Model, SharedString>,
 }
 
 impl Global for Downloads {}
@@ -97,7 +99,8 @@ impl ModelStatus {
 }
 
 /// The status of `kind`.
-pub fn status(kind: ModelKind, cx: &App) -> ModelStatus {
+pub fn status(kind: impl Into<Model>, cx: &App) -> ModelStatus {
+    let kind = kind.into();
     let d = cx.try_global::<Downloads>();
     if let Some(job) = d.and_then(|d| d.running.get(&kind)) {
         return ModelStatus::Downloading {
@@ -106,7 +109,7 @@ pub fn status(kind: ModelKind, cx: &App) -> ModelStatus {
             rate: job.rate.lock().ok().and_then(|r| r.rate()),
         };
     }
-    if models::is_installed(kind) {
+    if kind.is_installed() {
         return ModelStatus::Installed;
     }
     ModelStatus::Missing {
@@ -115,8 +118,9 @@ pub fn status(kind: ModelKind, cx: &App) -> ModelStatus {
 }
 
 /// Start downloading `kind` (no-op if it is running or installed).
-pub fn start(kind: ModelKind, cx: &mut App) {
-    if models::is_installed(kind) {
+pub fn start(kind: impl Into<Model>, cx: &mut App) {
+    let kind = kind.into();
+    if kind.is_installed() {
         return;
     }
     let d = cx.default_global::<Downloads>();
@@ -138,7 +142,8 @@ pub fn start(kind: ModelKind, cx: &mut App) {
     log::info!(
         "voice: downloading the whisper model {kind} ({}) to {}",
         kind.size_label(),
-        models::path(kind).map_or_else(|e| e.to_string(), |p| p.display().to_string())
+        kind.path()
+            .map_or_else(|e| e.to_string(), |p| p.display().to_string())
     );
     let finished = Arc::new(AtomicBool::new(false));
     // A plain thread with the panic caught: a crashed download must still
@@ -152,7 +157,7 @@ pub fn start(kind: ModelKind, cx: &mut App) {
                 let started = Instant::now();
                 let mut logged_tenth = 0;
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    models::ensure_with(kind, &cancel, |d, total| {
+                    kind.ensure_with(&cancel, |d, total| {
                         done.store(d, Ordering::Relaxed);
                         if let Ok(mut r) = rate.lock() {
                             r.push(Instant::now(), d);
@@ -212,7 +217,8 @@ pub fn start(kind: ModelKind, cx: &mut App) {
 /// Screenshots: pretend `kind` is downloading, `done` bytes in at `rate`
 /// bytes/s (it never finishes; cancel clears it).
 #[doc(hidden)]
-pub fn preview_downloading(kind: ModelKind, done: u64, rate: f64, cx: &mut App) {
+pub fn preview_downloading(kind: impl Into<Model>, done: u64, rate: f64, cx: &mut App) {
+    let kind = kind.into();
     let now = Instant::now();
     let mut meter = RateMeter::default();
     meter.push(
@@ -237,7 +243,8 @@ fn futures_oneshot<T>() -> (std::sync::mpsc::SyncSender<T>, std::sync::mpsc::Rec
 }
 
 /// Stop a running download (the partial file is kept and resumed later).
-pub fn cancel(kind: ModelKind, cx: &mut App) {
+pub fn cancel(kind: impl Into<Model>, cx: &mut App) {
+    let kind = kind.into();
     if let Some(job) = cx
         .try_global::<Downloads>()
         .and_then(|d| d.running.get(&kind))
@@ -247,16 +254,12 @@ pub fn cancel(kind: ModelKind, cx: &mut App) {
 }
 
 /// Delete a downloaded model (and any partial download).
-pub fn delete(kind: ModelKind) -> std::io::Result<()> {
-    let path = models::path(kind).map_err(std::io::Error::other)?;
-    vibe_voice::WhisperTranscriber::unload();
-    let mut part = path.clone().into_os_string();
-    part.push(".part");
-    let _ = std::fs::remove_file(part);
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+pub fn delete(kind: impl Into<Model>) -> std::io::Result<()> {
+    let kind = kind.into();
+    if let Model::Whisper(_) = kind {
+        vibe_voice::WhisperTranscriber::unload();
     }
+    kind.delete()
 }
 
 /// "412 / 1,549 MB (26%) · 3.1 MB/s · ~6 min left" (MiB, like the sizes

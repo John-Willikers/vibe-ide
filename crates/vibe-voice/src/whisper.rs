@@ -11,10 +11,12 @@ use crate::error::{Result, VoiceError};
 use crate::recording::{Recording, SAMPLE_RATE};
 use crate::transcribe::{Segment, Transcriber};
 
-/// The last model loaded, kept for the whole process: loading takes a
+/// The models loaded, kept for the whole process: loading takes a
 /// noticeable moment (and ~200 MB for base.en), transcribing a few seconds
-/// of speech does not. One model at a time; another path replaces it.
-static LOADED: Mutex<Option<(PathBuf, Arc<WhisperContext>)>> = Mutex::new(None);
+/// of speech does not. Two at most (the user's model and tiny.en for live
+/// partials); loading a third drops the least recently used.
+static LOADED: Mutex<Vec<(PathBuf, Arc<WhisperContext>)>> = Mutex::new(Vec::new());
+const MAX_LOADED: usize = 2;
 
 /// Runs a ggml Whisper model (e.g. `ggml-base.en.bin`) in-process.
 ///
@@ -26,6 +28,8 @@ pub struct WhisperTranscriber {
     /// Set to stop a running transcription (it then fails with
     /// [`VoiceError::Cancelled`]).
     cancel: Option<Arc<AtomicBool>>,
+    /// `segments` runs in the fast partial mode (live dictation).
+    fast_partials: bool,
 }
 
 impl std::fmt::Debug for WhisperTranscriber {
@@ -53,7 +57,7 @@ fn threads_for(physical: usize, logical: usize) -> i32 {
 pub fn is_loaded(path: &Path) -> bool {
     LOADED
         .try_lock()
-        .is_ok_and(|c| c.as_ref().is_some_and(|(p, _)| p == path))
+        .is_ok_and(|c| c.iter().any(|(p, _)| p == path))
 }
 
 /// ggml is built for x86-64 with AVX2/FMA/F16C (see `.cargo/config.toml`):
@@ -128,13 +132,17 @@ fn load(path: &Path) -> Result<Arc<WhisperContext>> {
     check_cpu()?;
 
     let mut cache = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((p, ctx)) = cache.as_ref()
-        && p == path
-    {
-        return Ok(ctx.clone());
+    if let Some(i) = cache.iter().position(|(p, _)| p == path) {
+        // Most recently used last.
+        let hit = cache.remove(i);
+        let ctx = hit.1.clone();
+        cache.push(hit);
+        return Ok(ctx);
     }
-    // Free the old model before loading another.
-    *cache = None;
+    // Free the least recently used model before loading another.
+    while cache.len() >= MAX_LOADED {
+        cache.remove(0);
+    }
     let started = Instant::now();
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     log::info!(
@@ -160,7 +168,7 @@ fn load(path: &Path) -> Result<Arc<WhisperContext>> {
         started.elapsed()
     );
     let ctx = Arc::new(ctx);
-    *cache = Some((path.to_path_buf(), ctx.clone()));
+    cache.push((path.to_path_buf(), ctx.clone()));
     Ok(ctx)
 }
 
@@ -180,6 +188,7 @@ impl WhisperTranscriber {
             language: None,
             threads: default_threads(),
             cancel: None,
+            fast_partials: false,
         })
     }
 
@@ -201,10 +210,20 @@ impl WhisperTranscriber {
         self
     }
 
-    /// Drops the cached model (frees its memory; the next transcriber
-    /// loads it again).
+    /// Live-dictation partials: [`Transcriber::segments`] encodes only
+    /// as much audio context as the clip needs instead of whisper's fixed
+    /// 30 s window, decodes greedily with no temperature fallback, caps the
+    /// tokens and cuts repetition loops. Much faster, a little rougher:
+    /// partials are replaced by the final pass anyway.
+    pub fn with_fast_partials(mut self) -> Self {
+        self.fast_partials = true;
+        self
+    }
+
+    /// Drops the cached models (frees their memory; the next transcriber
+    /// loads its model again).
     pub fn unload() {
-        *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        LOADED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -297,7 +316,7 @@ impl WhisperTranscriber {
     /// Runs whisper on `samples`; `single` asks for one segment (final
     /// transcripts) rather than whisper's own sentence-ish segments with
     /// timestamps (live partials).
-    fn run(&self, samples: &[f32], single: bool) -> Result<Vec<Segment>> {
+    fn run(&self, samples: &[f32], single: bool, fast: bool) -> Result<Vec<Segment>> {
         if samples.is_empty() {
             return Err(VoiceError::EmptyRecording);
         }
@@ -312,6 +331,14 @@ impl WhisperTranscriber {
             .map_err(|e| VoiceError::Local(e.to_string()))?;
         let mut params = params(self.language.as_deref(), self.threads, self.cancel.as_ref());
         params.set_single_segment(single);
+        let secs = samples.len() as f32 / SAMPLE_RATE as f32;
+        if fast {
+            params.set_single_segment(true);
+            params.set_audio_ctx(fast_audio_ctx(secs));
+            params.set_max_tokens(fast_max_tokens(secs));
+            params.set_temperature(0.0);
+            params.set_temperature_inc(0.0);
+        }
         let result = state.full(params, &padded(samples));
         if self
             .cancel
@@ -331,7 +358,10 @@ impl WhisperTranscriber {
             let text = segment
                 .to_str_lossy()
                 .map_err(|e| VoiceError::Local(e.to_string()))?;
-            let text = clean_transcript([text.as_ref()]);
+            let mut text = clean_transcript([text.as_ref()]);
+            if fast {
+                text = cut_repetitions(&text);
+            }
             if text.is_empty() {
                 continue;
             }
@@ -344,12 +374,18 @@ impl WhisperTranscriber {
                 end: at(segment.end_timestamp()),
             });
         }
-        log::info!(
-            "whisper: {:.1}s of audio in {:?} ({} threads, {} segment(s))",
-            samples.len() as f32 / SAMPLE_RATE as f32,
+        let level = if fast {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        log::log!(
+            level,
+            "whisper: {secs:.1}s of audio in {:?} ({} threads, {} segment(s){})",
             started.elapsed(),
             self.threads,
-            segments.len()
+            segments.len(),
+            if fast { ", fast" } else { "" }
         );
         Ok(segments)
     }
@@ -357,13 +393,60 @@ impl WhisperTranscriber {
 
 impl Transcriber for WhisperTranscriber {
     fn transcribe(&self, rec: &Recording) -> Result<String> {
-        let segments = self.run(rec.samples(), true)?;
+        let segments = self.run(rec.samples(), true, false)?;
         Ok(clean_transcript(segments.iter().map(|s| s.text.as_str())))
     }
 
     fn segments(&self, samples: &[f32]) -> Result<Vec<Segment>> {
-        self.run(samples, false)
+        self.run(samples, false, self.fast_partials)
     }
+}
+
+/// Encoder frames for `secs` of audio in fast mode: whisper's 1500 frames
+/// cover 30 s; enough for the clip plus a margin, at least 128 (shorter
+/// contexts make whisper ramble). whisper.cpp's stream example uses 512.
+pub fn fast_audio_ctx(secs: f32) -> i32 {
+    // 50 frames per second (1500 for 30 s).
+    ((secs * 50.0).ceil() as i32 + 64).clamp(128, 1500)
+}
+
+/// Token cap in fast mode: speech is ~3 tokens a second; twice that plus
+/// room for punctuation, so a hallucination loop stops early.
+pub fn fast_max_tokens(secs: f32) -> i32 {
+    ((secs * 6.0).ceil() as i32 + 16).clamp(24, 224)
+}
+
+/// Cuts a repetition loop ("the the the the", "and then and then and
+/// then"): from the third consecutive copy of any 1-4 word n-gram on,
+/// the text is dropped (n-grams compared without case and punctuation).
+pub fn cut_repetitions(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let norm: Vec<String> = words
+        .iter()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .collect();
+    let mut cut = words.len();
+    'outer: for start in 0..words.len() {
+        for n in 1..=4 {
+            if start + 3 * n > words.len() {
+                break;
+            }
+            let a = &norm[start..start + n];
+            if a.iter().all(String::is_empty) {
+                continue;
+            }
+            if a == &norm[start + n..start + 2 * n] && a == &norm[start + 2 * n..start + 3 * n] {
+                cut = start + 2 * n;
+                break 'outer;
+            }
+        }
+    }
+    words[..cut].join(" ")
 }
 
 #[cfg(test)]
@@ -410,6 +493,24 @@ mod tests {
             load_from_buffer(Path::new("/home/me/Vibe IDE/models/ggml-base.en.bin")),
             cfg!(windows)
         );
+    }
+
+    #[test]
+    fn fast_mode_sizes_and_repetition_guard() {
+        assert_eq!(fast_audio_ctx(0.5), 128);
+        assert_eq!(fast_audio_ctx(4.0), 264);
+        assert_eq!(fast_audio_ctx(20.0), 1064);
+        assert_eq!(fast_audio_ctx(40.0), 1500);
+        assert_eq!(fast_max_tokens(1.0), 24);
+        assert_eq!(fast_max_tokens(10.0), 76);
+        assert_eq!(cut_repetitions("the the the the end"), "the the");
+        assert_eq!(
+            cut_repetitions("Fix it and then, and then and then and then"),
+            "Fix it and then, and then"
+        );
+        assert_eq!(cut_repetitions("no no, I said no"), "no no, I said no");
+        assert_eq!(cut_repetitions("Hello there."), "Hello there.");
+        assert_eq!(cut_repetitions(""), "");
     }
 
     #[test]

@@ -16,11 +16,17 @@ stage="$dist/stage/$name"
 
 rm -rf "$stage" && mkdir -p "$stage"
 cp "$bin/vibe-gui" "$stage/"
+# Streaming live dictation (sherpa-onnx + onnxruntime, loaded at runtime;
+# the app falls back to Whisper without them).
+for lib in libsherpa-onnx-c-api.so libonnxruntime.so; do
+  if [[ -f "$bin/$lib" ]]; then cp "$bin/$lib" "$stage/"; else echo "warning: $bin/$lib not found" >&2; fi
+done
 cp "$linux/vibed-linux-x86_64" "$stage/vibed"
 cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$stage/"
 cp "$root/packaging/README.txt" "$root/packaging/linux/vibe-ide.desktop" "$root/packaging/linux/install.sh" "$stage/"
 cp "$root/assets/icon/png/vibe-ide-256.png" "$stage/vibe-ide.png"
 chmod 755 "$stage"/vibe-gui "$stage"/vibed* "$stage/install.sh"
+chmod 644 "$stage"/*.so 2>/dev/null || true
 chmod 644 "$stage"/README.txt "$stage"/vibe-ide.desktop "$stage"/vibe-ide.png
 
 tar -C "$dist/stage" -czf "$dist/$name.tar.gz" "$name"

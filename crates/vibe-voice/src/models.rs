@@ -241,6 +241,210 @@ impl std::fmt::Display for ModelKind {
     }
 }
 
+/// A streaming model for live dictation ([`crate::streaming`]): several
+/// files from one Hugging Face repository, stored in their own folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StreamingModel {
+    /// sherpa-onnx streaming Zipformer, English, int8 (~70M parameters,
+    /// 320 ms chunks): words appear ~0.2-0.5 s after they are spoken.
+    #[default]
+    #[serde(rename = "zipformer-en-2023-06-26")]
+    ZipformerEn,
+}
+
+/// One file of a [`StreamingModel`]: name, size, SHA-256 (the Git LFS
+/// object id; tokens.txt hashed after downloading it).
+struct ModelFile {
+    name: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+impl StreamingModel {
+    /// Folder (and settings) name.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ZipformerEn => "zipformer-en-2023-06-26",
+        }
+    }
+
+    /// A name for the settings UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ZipformerEn => "Streaming Zipformer (English)",
+        }
+    }
+
+    fn repo(self) -> &'static str {
+        match self {
+            Self::ZipformerEn => {
+                "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main"
+            }
+        }
+    }
+
+    fn files(self) -> &'static [ModelFile] {
+        match self {
+            Self::ZipformerEn => &[
+                ModelFile {
+                    name: "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                    size: 71_083_163,
+                    sha256: "563fde436d16cf7607cf408cd6b30909819d03162652ef389c2450ced3f45ac1",
+                },
+                ModelFile {
+                    name: "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                    size: 1_307_236,
+                    sha256: "98da299f471e38bb4e1a8df579b8cc9122d6039576a77e357b3c60f17dd83b02",
+                },
+                ModelFile {
+                    name: "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                    size: 259_335,
+                    sha256: "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297",
+                },
+                ModelFile {
+                    name: "tokens.txt",
+                    size: 5_048,
+                    sha256: "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+                },
+            ],
+        }
+    }
+
+    /// Total download size in bytes.
+    pub fn size_bytes(self) -> u64 {
+        self.files().iter().map(|f| f.size).sum()
+    }
+
+    /// `70 MB`.
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+}
+
+/// Where `model`'s files are (or will be).
+pub fn streaming_dir(model: StreamingModel) -> Result<PathBuf> {
+    Ok(models_dir()?.join(format!("streaming-{}", model.id())))
+}
+
+/// Any downloadable model: what the download UI tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Model {
+    Whisper(ModelKind),
+    Streaming(StreamingModel),
+}
+
+impl From<ModelKind> for Model {
+    fn from(k: ModelKind) -> Self {
+        Self::Whisper(k)
+    }
+}
+
+impl From<StreamingModel> for Model {
+    fn from(k: StreamingModel) -> Self {
+        Self::Streaming(k)
+    }
+}
+
+impl std::fmt::Display for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl Model {
+    /// `base.en`, `zipformer-en-2023-06-26`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Whisper(k) => k.id(),
+            Self::Streaming(k) => k.id(),
+        }
+    }
+
+    /// Total download size.
+    pub fn size_bytes(self) -> u64 {
+        match self {
+            Self::Whisper(k) => k.size_bytes(),
+            Self::Streaming(k) => k.size_bytes(),
+        }
+    }
+
+    /// `141 MB`.
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+
+    /// Large enough to ask before downloading.
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::Whisper(k) if k.is_large())
+    }
+
+    /// Fully downloaded (by size; hashes were checked on download).
+    pub fn is_installed(self) -> bool {
+        match self {
+            Self::Whisper(k) => is_installed(k),
+            Self::Streaming(k) => streaming_dir(k)
+                .is_ok_and(|d| k.files().iter().all(|f| file_ok(&d.join(f.name), f.size))),
+        }
+    }
+
+    /// The file or folder it is stored in.
+    pub fn path(self) -> Result<PathBuf> {
+        match self {
+            Self::Whisper(k) => path(k),
+            Self::Streaming(k) => streaming_dir(k),
+        }
+    }
+
+    /// Downloads what is missing (verified, resumable); `progress(done,
+    /// total)` over all files.
+    pub fn ensure_with(
+        self,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf> {
+        match self {
+            Self::Whisper(k) => ensure_with(k, cancel, progress),
+            Self::Streaming(k) => {
+                let dir = streaming_dir(k)?;
+                let total = k.size_bytes();
+                let mut before = 0;
+                for f in k.files() {
+                    let dest = dir.join(f.name);
+                    if !file_ok(&dest, f.size) {
+                        let expected = Expected {
+                            size: f.size,
+                            sha256: f.sha256.to_string(),
+                        };
+                        let url = format!("{}/{}", k.repo(), f.name);
+                        download(&url, &dest, &expected, cancel, |d, _| {
+                            progress(before + d, total)
+                        })?;
+                    }
+                    before += f.size;
+                    progress(before, total);
+                }
+                Ok(dir)
+            }
+        }
+    }
+
+    /// Deletes it (and any partial download).
+    pub fn delete(self) -> std::io::Result<()> {
+        let path = self.path().map_err(std::io::Error::other)?;
+        let gone = |r: std::io::Result<()>| match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        match self {
+            Self::Whisper(_) => {
+                let _ = fs::remove_file(part_path(&path));
+                gone(fs::remove_file(&path))
+            }
+            Self::Streaming(_) => gone(fs::remove_dir_all(&path)),
+        }
+    }
+}
+
 /// `141 MB` for a byte count (MiB, rounded).
 pub fn size_label(bytes: u64) -> String {
     let mib = bytes as f64 / (1024.0 * 1024.0);
@@ -588,6 +792,24 @@ mod tests {
         assert_eq!(
             ModelKind::BaseEn.url(),
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+        );
+    }
+
+    #[test]
+    fn streaming_model_table() {
+        let m = StreamingModel::default();
+        assert_eq!(m.size_bytes(), 72_654_782);
+        assert_eq!(m.size_label(), "69 MB");
+        for f in m.files() {
+            assert_eq!(f.sha256.len(), 64);
+        }
+        assert!(m.files().iter().any(|f| f.name == "tokens.txt"));
+        assert_eq!(Model::from(m).id(), "zipformer-en-2023-06-26");
+        assert!(!Model::from(m).is_large());
+        assert!(Model::from(ModelKind::LargeV3Turbo).is_large());
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            "\"zipformer-en-2023-06-26\""
         );
     }
 

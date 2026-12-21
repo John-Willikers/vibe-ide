@@ -26,6 +26,11 @@ printf 'APPL????' > "$app/Contents/PkgInfo"
 cp "$root/assets/icon/vibe-ide.icns" "$app/Contents/Resources/"
 cp "$bin/vibe-gui" "$bin/vibed" "$app/Contents/MacOS/"
 cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$app/Contents/MacOS/"
+# Streaming live dictation (sherpa-onnx + onnxruntime, loaded at runtime;
+# the app falls back to Whisper without them).
+for lib in "$bin"/libsherpa-onnx-c-api.dylib "$bin"/libonnxruntime*.dylib; do
+  if [[ -f "$lib" ]]; then cp "$lib" "$app/Contents/MacOS/"; else echo "warning: $lib not found" >&2; fi
+done
 chmod 755 "$app/Contents/MacOS/"*
 cp "$root/packaging/README.txt" "$stage/"
 

@@ -265,6 +265,20 @@ impl LevelMeter {
     }
 }
 
+/// Reads a running recording's audio from any thread ([`Recorder::tap`]).
+/// Empty once the recording was stopped.
+#[derive(Clone, Debug)]
+pub struct AudioTap {
+    sink: AudioSink,
+}
+
+impl AudioTap {
+    /// Mono 16 kHz samples from `start` on.
+    pub fn snapshot(&self, start: usize) -> Vec<f32> {
+        self.sink.snapshot(start)
+    }
+}
+
 /// Options for [`Recorder::start_with`].
 #[derive(Debug, Clone)]
 pub struct RecorderOptions {
@@ -355,6 +369,14 @@ impl Recorder {
     /// recording continues (live transcription).
     pub fn snapshot(&self, start: usize) -> Vec<f32> {
         self.sink.snapshot(start)
+    }
+
+    /// A handle for reading the audio from another thread while recording
+    /// (a streaming recognizer's feed).
+    pub fn tap(&self) -> AudioTap {
+        AudioTap {
+            sink: self.sink.clone(),
+        }
     }
 
     /// Stops capture and returns the audio as mono 16 kHz.

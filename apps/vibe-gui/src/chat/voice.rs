@@ -152,7 +152,7 @@ mod tests {
             },
             language: Some("en".into()),
             input_device: None,
-            live: None,
+            ..VoiceConfig::default()
         }
     }
 

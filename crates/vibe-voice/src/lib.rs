@@ -26,17 +26,22 @@ pub mod job;
 pub mod live;
 pub mod models;
 mod recording;
+#[cfg(feature = "streaming")]
+pub mod streaming;
 mod transcribe;
 #[cfg(feature = "local-whisper")]
 mod whisper;
 
 pub use capture::{
-    AudioSink, AudioSource, DEFAULT_MAX_DURATION, LevelMeter, Recorder, RecorderOptions,
+    AudioSink, AudioSource, AudioTap, DEFAULT_MAX_DURATION, LevelMeter, Recorder, RecorderOptions,
     SILENT_INPUT_AFTER, SourceHandle, ToneSource, WavSource,
 };
+#[cfg(feature = "local-whisper")]
+pub use config::live_whisper_transcriber;
 pub use config::{
-    OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider, local_language, local_model_file,
-    resolve_api_key, transcriber, transcriber_with_cancel,
+    FinalPass, LiveEngine, OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider,
+    live_whisper_model, local_language, local_model_file, resolve_api_key, transcriber,
+    transcriber_with_cancel,
 };
 pub use cpal_source::{CpalSource, InputDevice, list_input_devices};
 pub use error::{Result, VoiceError, silent_input_hint};
