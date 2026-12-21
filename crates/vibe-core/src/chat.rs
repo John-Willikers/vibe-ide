@@ -69,6 +69,11 @@ pub const IMPORT_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// Stderr kept for error messages.
 const STDERR_KEEP: usize = 8 * 1024;
+/// After a turn's `result`, a message sent during it (Claude queues it) is
+/// expected to start its own turn within this long; past it, the turn is
+/// over anyway (Claude may have folded the message into the one that just
+/// ended). See [`ChatRuntime::turn_active`].
+pub const QUEUED_GRACE: Duration = Duration::from_secs(3);
 
 /// Something subscribers of [`crate::SessionManager::subscribe_chat`]
 /// should hear about.
@@ -143,6 +148,12 @@ struct Inner {
     generation: u64,
     /// The launch the current process was started with.
     launch: Option<ChatLaunch>,
+    /// User messages sent whose turn hasn't reported its `result` yet.
+    unanswered: u32,
+    /// When the last `result` arrived.
+    last_result: Option<Instant>,
+    /// Switch to the console once the turn ends (`SwitchView` mid-turn).
+    pending_console: bool,
 }
 
 struct Proc {
@@ -183,6 +194,9 @@ impl ChatRuntime {
                 proc: None,
                 generation: 0,
                 launch: None,
+                unanswered: 0,
+                last_result: None,
+                pending_console: false,
             }),
             exited: Condvar::new(),
             notices,
@@ -199,6 +213,37 @@ impl ChatRuntime {
 
     pub fn is_running(&self) -> bool {
         lock(&self.inner).proc.is_some()
+    }
+
+    /// A turn is in progress, or a message sent during the last one is
+    /// still expected to start its own (for up to [`QUEUED_GRACE`] after
+    /// that turn's `result`). Never with no process.
+    pub fn turn_active(&self) -> bool {
+        let inner = lock(&self.inner);
+        if inner.proc.is_none() {
+            return false;
+        }
+        if matches!(
+            inner.status,
+            SessionStatus::Working | SessionStatus::NeedsInput
+        ) {
+            return true;
+        }
+        inner.unanswered > 0
+            && inner
+                .last_result
+                .is_none_or(|at| at.elapsed() < QUEUED_GRACE)
+    }
+
+    /// Whether a switch to the console waits for the turn to end.
+    pub fn pending_console(&self) -> bool {
+        lock(&self.inner).pending_console
+    }
+
+    /// Set (or cancel) the switch to the console after this turn. True if
+    /// it changed (the caller announces it).
+    pub(crate) fn set_pending_console(&self, on: bool) -> bool {
+        std::mem::replace(&mut lock(&self.inner).pending_console, on) != on
     }
 
     /// Status from the agent's hooks; ignored without a process. Working
@@ -303,7 +348,9 @@ impl ChatRuntime {
             if !proc.init_seen {
                 proc.pending.push(line.to_string());
             }
-            (input, !proc.init_seen)
+            let before_init = !proc.init_seen;
+            inner.unanswered += 1;
+            (input, before_init)
         };
         match input.try_send(line.to_string()) {
             Ok(()) => {}
@@ -324,9 +371,9 @@ impl ChatRuntime {
         Ok(())
     }
 
-    /// Ask Claude to stop the current turn. False when there is nothing
-    /// to interrupt.
-    pub fn interrupt(&self) -> bool {
+    /// Ask Claude to stop the current turn; `reason` (who asked) goes to
+    /// the daemon's log. False when there is nothing to interrupt.
+    pub fn interrupt(&self, reason: &str) -> bool {
         let mut inner = lock(&self.inner);
         if !matches!(
             inner.status,
@@ -347,6 +394,10 @@ impl ChatRuntime {
         }
         // Applies only to a turn that is running (see the parser).
         lock(&proc.parser).mark_interrupted();
+        eprintln!(
+            "vibe-core: interrupting the chat turn of {} ({reason})",
+            self.session_id
+        );
         true
     }
 
@@ -490,6 +541,8 @@ impl ChatRuntime {
             }
             let (events, info) = lock(parser).feed(text);
             let mut emit = events;
+            // A queued message's turn starting after the previous result.
+            let queued_turn;
             {
                 let mut inner = lock(&self.inner);
                 let Some(proc) = inner.proc.as_mut().filter(|p| p.generation == generation) else {
@@ -503,12 +556,20 @@ impl ChatRuntime {
                     proc.held.append(&mut emit);
                     continue;
                 }
+                if info.result {
+                    inner.unanswered = inner.unanswered.saturating_sub(1);
+                    inner.last_result = Some(Instant::now());
+                }
+                queued_turn =
+                    info.init && inner.unanswered > 0 && inner.status == SessionStatus::Idle;
             }
             if let Err(e) = self.record(emit) {
                 eprintln!("vibe-core: chat log of {}: {e}", self.session_id);
             }
             if info.result {
                 self.set_status(SessionStatus::Idle);
+            } else if queued_turn {
+                self.set_status(SessionStatus::Working);
             }
         }
     }
@@ -586,6 +647,7 @@ impl ChatRuntime {
         {
             let mut inner = lock(&self.inner);
             inner.status = SessionStatus::Idle;
+            inner.unanswered = 0;
         }
         self.exited.notify_all();
         self.notify_status();
@@ -635,7 +697,7 @@ impl ChatRuntime {
     /// no process runs.
     fn close_input(&self) -> bool {
         // Interrupt first, so a running turn ends before end of input.
-        self.interrupt();
+        self.interrupt("stopping the chat process");
         let mut inner = lock(&self.inner);
         match inner.proc.as_mut() {
             Some(p) => {

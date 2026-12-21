@@ -116,6 +116,12 @@ pub enum ClientMsg {
     /// the terminal with `--resume` (re-`Attach`). Replies `SessionUpdated`
     /// (also pushed to all connections); no-op if already in `view`.
     /// ACP sessions are chat-only: `Console` is `InvalidRequest`.
+    ///
+    /// A chat turn in progress (or a message queued for after it) is never
+    /// cut short: `Console` then only records the switch
+    /// ([`SessionInfo::pending_view`]), and the daemon makes it when the
+    /// turn's result arrives. `Chat` while that is pending cancels it.
+    /// [`ClientMsg::SwitchViewNow`] interrupts the turn instead.
     SwitchView {
         session_id: String,
         view: ViewMode,
@@ -266,6 +272,13 @@ pub enum ClientMsg {
     SetProjectAgent {
         project_id: String,
         agent: Option<String>,
+    },
+    /// [`ClientMsg::SwitchView`] right away: a running chat turn is
+    /// interrupted (and any pending switch replaced). Replies
+    /// `SessionUpdated`.
+    SwitchViewNow {
+        session_id: String,
+        view: ViewMode,
     },
 }
 
@@ -471,6 +484,9 @@ pub struct SessionInfo {
     /// file tool's `ToolStart` and `ToolEnd`), for "editing now" markers.
     /// Always empty for agents without hook telemetry.
     pub editing: Vec<String>,
+    /// A view switch waiting for the running chat turn to end (see
+    /// [`ClientMsg::SwitchView`]); `None` when nothing waits.
+    pub pending_view: Option<ViewMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

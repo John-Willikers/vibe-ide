@@ -100,6 +100,7 @@ fn session() -> SessionInfo {
         ],
         created_at: 1_766_300_123,
         editing: vec!["a.txt".into()],
+        pending_view: Some(ViewMode::Console),
     }
 }
 
@@ -173,6 +174,10 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::Interrupt { session_id: sid() },
         ClientMsg::SwitchView {
+            session_id: sid(),
+            view: ViewMode::Console,
+        },
+        ClientMsg::SwitchViewNow {
             session_id: sid(),
             view: ViewMode::Console,
         },
@@ -1173,8 +1178,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_11() {
-    assert_eq!(PROTOCOL_VERSION, 11);
+fn protocol_version_is_12() {
+    assert_eq!(PROTOCOL_VERSION, 12);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

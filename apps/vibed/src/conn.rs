@@ -704,7 +704,14 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
         }
         ClientMsg::SwitchView { session_id, view } => {
+            eprintln!("vibed: SwitchView {session_id} to {view:?} (client request)");
             let info = sessions.switch_view(&session_id, view)?;
+            state.publish(&session_id);
+            ServerMsg::SessionUpdated(state.with_cached_files(info))
+        }
+        ClientMsg::SwitchViewNow { session_id, view } => {
+            eprintln!("vibed: SwitchViewNow {session_id} to {view:?} (client request)");
+            let info = sessions.switch_view_now(&session_id, view)?;
             state.publish(&session_id);
             ServerMsg::SessionUpdated(state.with_cached_files(info))
         }
@@ -713,6 +720,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ServerMsg::Ok
         }
         ClientMsg::Interrupt { session_id } => {
+            eprintln!("vibed: Interrupt {session_id} (client request)");
             sessions.interrupt(&session_id)?;
             ServerMsg::Ok
         }
@@ -1071,6 +1079,7 @@ mod tests {
             files: vec![],
             created_at: 0,
             editing: vec![],
+            pending_view: None,
         }
     }
 

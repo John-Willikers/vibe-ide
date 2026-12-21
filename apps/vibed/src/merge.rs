@@ -901,6 +901,7 @@ mod tests {
             files: vec![],
             created_at: 0,
             editing: vec![],
+            pending_view: None,
         }
     }
 
