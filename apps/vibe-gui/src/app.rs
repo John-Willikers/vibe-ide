@@ -36,7 +36,7 @@ use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome
 use crate::bootstrap::Step;
 use crate::cli::Target;
 use crate::commands as cmds;
-use crate::events::{self, EventBatch, PtyChunk};
+use crate::events::{self, EventBatch};
 use crate::host_picker::{HostPicker, HostPickerEvent};
 use crate::logic::hosts;
 use crate::logic::keymap::Command;
@@ -44,6 +44,8 @@ use crate::palette::{self, CommandPalette, Mode as PaletteMode, PaletteEvent, Pi
 use crate::project_list::{ProjectList, ProjectListEvent};
 use crate::settings::HostChoice;
 use crate::settings_view::{Section, SettingsEvent, SettingsView};
+use crate::setup::{SetupCenter, SetupEvent};
+use crate::terminal::TerminalRouter;
 use crate::updates::{UpdateCenter, UpdateEvent};
 use crate::workspace::{SelectedAction, Workspace, WorkspaceEvent};
 
@@ -120,6 +122,12 @@ pub struct VibeApp {
     updates: Entity<UpdateCenter>,
     /// The update panel under the pill is open.
     update_panel: bool,
+    /// Routes the connection's PTY channels to every terminal view: the
+    /// open workspace's sessions and the setup terminal.
+    terminals: TerminalRouter,
+    /// What the server still needs, and its accounts (Settings → Server
+    /// setup / Accounts, the top-bar setup pill).
+    setup: Entity<SetupCenter>,
 }
 
 impl VibeApp {
@@ -162,6 +170,18 @@ impl VibeApp {
         let updates_sub = cx.subscribe(&updates, |this, _, ev: &UpdateEvent, cx| match ev {
             UpdateEvent::Installing => this.quit_for_update(cx),
         });
+        let terminals = TerminalRouter::new(None);
+        let router = terminals.clone();
+        let setup = cx.new(|_| SetupCenter::new(router));
+        let setup_seen = cx.observe(&setup, |_, _, cx| cx.notify());
+        let setup_sub =
+            cx.subscribe_in(
+                &setup,
+                window,
+                |this, _, ev: &SetupEvent, window, cx| match ev {
+                    SetupEvent::Open => this.open_settings(Section::Setup, window, cx),
+                },
+            );
         let mut app = Self {
             rt,
             target: None,
@@ -189,10 +209,20 @@ impl VibeApp {
             palette_task: None,
             _overlay_subs: Vec::new(),
             _palette_subs: Vec::new(),
-            _subs: vec![sub, picker_sub, appearance, updates_seen, updates_sub],
+            _subs: vec![
+                sub,
+                picker_sub,
+                appearance,
+                updates_seen,
+                updates_sub,
+                setup_seen,
+                setup_sub,
+            ],
             _ws_sub: None,
             updates,
             update_panel: false,
+            terminals,
+            setup,
         };
         // Back from an in-app update: reconnect to the host it was on.
         let resume = app_settings::get(cx).resume_after_update.clone();
@@ -271,6 +301,8 @@ impl VibeApp {
         self.projects
             .update(cx, |list, cx| list.set_backend(None, cx));
         self.updates.update(cx, |u, cx| u.set_backend(None, cx));
+        self.terminals.set_backend(None, cx);
+        self.setup.update(cx, |s, cx| s.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
@@ -395,6 +427,10 @@ impl VibeApp {
                     .update(cx, |list, cx| list.set_backend(Some(backend.clone()), cx));
                 let b = Some(backend.clone());
                 self.updates.update(cx, |u, cx| u.set_backend(b, cx));
+                // Terminals re-attach before the workspace reloads.
+                self.terminals.set_backend(Some(backend.clone()), cx);
+                let b = Some(backend.clone());
+                self.setup.update(cx, |s, cx| s.set_backend(b, cx));
                 if let Screen::Workspace(ws) = &self.screen {
                     ws.update(cx, |ws, cx| ws.set_backend(Some(backend), cx));
                 }
@@ -453,17 +489,24 @@ impl VibeApp {
     fn on_events(&mut self, batch: EventBatch, cx: &mut Context<Self>) {
         // Stream resets first: control events overtake PTY bytes, so bytes
         // in this batch from before a reset are stale (see vibe-transport).
-        if let Screen::Workspace(ws) = &self.screen {
-            ws.update(cx, |ws, cx| ws.reset_streams(&batch.server, cx));
-        }
+        self.terminals.on_server_msgs(&batch.server, cx);
         for (channel, chunks) in batch.pty {
-            self.dispatch_pty(channel, chunks, cx);
+            self.terminals.dispatch(channel, chunks, cx);
         }
         for m in &batch.server {
             if let ServerMsg::UpdateInfo(info) = m {
                 let info = (**info).clone();
                 self.updates.update(cx, |u, cx| u.on_info(info, cx));
             }
+        }
+        if batch.server.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Readiness(_) | ServerMsg::Connectors(_) | ServerMsg::ToolUpdated(_)
+            )
+        }) {
+            self.setup
+                .update(cx, |s, cx| s.on_server_msgs(&batch.server, cx));
         }
         // Branches, session counts and "last opened" may have changed.
         let refresh_projects = batch.server.iter().any(|m| {
@@ -491,6 +534,8 @@ impl VibeApp {
             self.projects
                 .update(cx, |list, cx| list.set_backend(None, cx));
             self.updates.update(cx, |u, cx| u.set_backend(None, cx));
+            self.terminals.set_backend(None, cx);
+            self.setup.update(cx, |s, cx| s.set_backend(None, cx));
             if let Screen::Workspace(ws) = &self.screen {
                 ws.update(cx, |ws, cx| ws.set_backend(None, cx));
             }
@@ -545,13 +590,6 @@ impl VibeApp {
 
     /// PTY output for one attached session, already batched: to the open
     /// workspace's terminal on `channel` (notified once per batch).
-    fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, cx: &mut Context<Self>) {
-        match &self.screen {
-            Screen::Workspace(ws) => ws.update(cx, |ws, cx| ws.dispatch_pty(channel, chunks, cx)),
-            _ => log::trace!("pty channel {channel}: no workspace open, dropped"),
-        }
-    }
-
     fn open_workspace(
         &mut self,
         project: ProjectInfo,
@@ -562,7 +600,8 @@ impl VibeApp {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let ws = cx.new(|cx| Workspace::new(backend, project, window, cx));
+        let terminals = self.terminals.clone();
+        let ws = cx.new(|cx| Workspace::new(backend, project, terminals, window, cx));
         self._ws_sub = Some(
             cx.subscribe(&ws, |this, _, ev: &WorkspaceEvent, cx| match ev {
                 WorkspaceEvent::Back => this.go_back(cx),
@@ -635,6 +674,7 @@ impl VibeApp {
             u.show_pill().then(|| u.pill_label())
         };
         let panel_open = self.update_panel;
+        let setup_pill = self.setup.read(cx).pill_label();
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -700,6 +740,35 @@ impl VibeApp {
                     .gap_4()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .when_some(setup_pill, |el, label| {
+                        let warn = theme.warning;
+                        el.child(
+                            h_flex()
+                                .id("setup-pill")
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(warn.opacity(0.6))
+                                .bg(warn.opacity(0.14))
+                                .text_color(theme.foreground)
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(warn.opacity(0.24)))
+                                .tooltip(|window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(
+                                        "This server still needs setting up: open Server setup",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(Section::Setup, window, cx)
+                                }))
+                                .child(Icon::new(Lucide::Wrench).xsmall().text_color(warn))
+                                .child(label),
+                        )
+                    })
                     .when_some(update_pill, |el, label| {
                         let accent = crate::updates::accent(cx);
                         el.child(
@@ -1133,8 +1202,10 @@ impl VibeApp {
         }
         let backend = self.backend.clone();
         let updates = self.updates.clone();
+        let setup = self.setup.clone();
         let welcome = self.welcome.clone();
-        let view = cx.new(|cx| SettingsView::new(section, backend, updates, welcome, window, cx));
+        let view =
+            cx.new(|cx| SettingsView::new(section, backend, updates, setup, welcome, window, cx));
         let sub = cx.subscribe_in(
             &view,
             window,

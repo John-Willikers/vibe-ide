@@ -40,6 +40,7 @@ pub mod project_list;
 pub mod session_view;
 pub mod settings;
 pub mod settings_view;
+pub mod setup;
 pub mod terminal;
 pub mod updates;
 pub mod workspace;

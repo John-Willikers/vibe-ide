@@ -48,7 +48,6 @@ use vibe_proto::{
 };
 
 use crate::backend::{Backend, error_text};
-use crate::events::PtyChunk;
 use crate::logic::agents::{self, Attention};
 use crate::logic::explorer::ExplorerTree;
 use crate::logic::sessions::{SessionNumbers, UpdateClock};
@@ -95,7 +94,7 @@ pub struct Workspace {
     /// One lazily loaded tree per scope.
     trees: HashMap<FileScope, ExplorerTree>,
     session_views: HashMap<String, Entity<SessionView>>,
-    /// Routes PTY channels to the session views' terminals.
+    /// The app's PTY router; the session views' terminals register here.
     terminals: TerminalRouter,
     dialog: Option<Dialog>,
     next_dialog_id: u64,
@@ -147,9 +146,12 @@ enum Source {
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
+    /// `terminals`: the app's router (it follows the connection and gets
+    /// every PTY channel); the session views' terminals register there.
     pub fn new(
         backend: Backend,
         project: ProjectInfo,
+        terminals: TerminalRouter,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -159,7 +161,7 @@ impl Workspace {
             host: welcome.host.clone(),
             agents: welcome.agents.clone(),
             default_agent: welcome.default_agent.clone().into(),
-            terminals: TerminalRouter::new(Some(backend.clone())),
+            terminals,
             backend: Some(backend),
             project,
             sessions: Vec::new(),
@@ -215,8 +217,8 @@ impl Workspace {
         self.merge_panel = None;
         let reconnected = backend.is_some();
         self.backend = backend;
-        // Terminals re-attach from their last offsets; chats re-sync.
-        self.terminals.set_backend(self.backend.clone(), cx);
+        // Terminals re-attach from their last offsets (the app moves the
+        // shared router to the new connection); chats re-sync.
         for v in self.session_views.values() {
             v.update(cx, |v, cx| v.set_backend(cx));
         }
@@ -277,16 +279,6 @@ impl Workspace {
     }
 
     /// PTY output for one channel (one batch): to its session's terminal.
-    pub fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, cx: &mut Context<Self>) {
-        self.terminals.dispatch(channel, chunks, cx);
-    }
-
-    /// Stream resets (unsolicited `Attached`) in `msgs`. The app applies
-    /// these before the batch's PTY bytes.
-    pub fn reset_streams(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
-        self.terminals.on_server_msgs(msgs, cx);
-    }
-
     /// Unsolicited daemon messages routed here by the app.
     pub fn on_server_msgs(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
         for msg in msgs {

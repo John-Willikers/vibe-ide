@@ -69,9 +69,9 @@
 | # | Task | Status |
 |---|---|---|
 | A.1 | 🩺 Readiness probe in `vibed` (git, node, claude + `auth status --json`, gh), `ServerReadiness` protocol message, re-probe on demand and after fixes | ✅ |
-| A.2 | 🖥️ Utility terminal tab: a server PTY with no worktree that runs a given command and reports its exit to `vibed` | 🟡 (daemon ✅, GUI next) |
-| A.3 | 🤖 Claude Code install (native installer, streamed output) and login (`claude auth login` in a utility tab, `--console` and `setup-token` options) | ⬜ |
-| A.4 | 🧾 GUI Setup panel: auto-open on first connect when something's missing, Settings → Server setup, top-bar attention dot | ⬜ |
+| A.2 | 🖥️ Utility terminal tab: a server PTY with no worktree that runs a given command and reports its exit to `vibed` | ✅ |
+| A.3 | 🤖 Claude Code install (native installer, streamed output) and login (`claude auth login` in a utility tab, `--console` and `setup-token` options) | ✅ |
+| A.4 | 🧾 GUI Setup panel: auto-open on first connect when something's missing, Settings → Server setup, top-bar attention dot | ✅ |
 
 **Milestone B: connectors and GitHub login**
 | # | Task | Status |
@@ -79,7 +79,7 @@
 | B.1 | 🔌 `vibe-connect` crate: `Connector` trait, device-flow login, accounts hub; Milestone C methods declared | ✅ |
 | B.2 | 🐙 GitHub connector: device login driven through `gh auth login --web`, "use existing gh login", whoami | ✅ |
 | B.3 | 🔗 Share with the server: `gh auth setup-git`, offer git name/email | ✅ |
-| B.4 | 📡 Protocol 14 connector messages + Settings → Accounts UI (device-code card, Copy and Open buttons, account rows) | ⬜ |
+| B.4 | 📡 Protocol 14 connector messages + Settings → Accounts UI (device-code card, Copy and Open buttons, account rows) | ✅ |
 
 **Milestone C: full GitHub integration (eventually)**
 | # | Task | Status |
@@ -91,8 +91,8 @@
 **Throughout**
 | # | Task | Status |
 |---|---|---|
-| T.1 | 🧪 Tests: fake `claude`/`gh` scripts for the probe; a mock device-flow server (pending → slow_down → token, denied, expired); token-file permissions; a fake GitHub API for repos and runs | ⬜ |
-| T.2 | 🧑‍💻 Manual end-to-end on the user's Windows PC against this server (and once against a fresh throwaway user account to prove the from-zero path) | ⬜ |
+| T.1 | 🧪 Tests: fake `claude`/`gh` for the probe, setup terminals and device login (approved, denied, cancelled); repos/runs fakes come with Milestone C | ✅ (A and B) |
+| T.2 | 🧑‍💻 Manual end-to-end on the user's Windows PC against this server (and once against a fresh throwaway user account to prove the from-zero path) | 🟡 (Xvfb run with fakes ✅; the PC run is the user's) |
 
 ## ❓ Decisions I made (shout if you want different)
 - **Device flow, not a browser redirect.** It's the only flow that works cleanly with GUI-on-Windows and daemon-on-a-server, and it needs no secret.
@@ -112,3 +112,9 @@
   - 🔑 Tokens: GitHub's token stays in gh's own store (gh is the login). A Vibe-owned `0600` token store comes with the first provider that isn't CLI-backed (GitLab via HTTP), so it isn't built yet.
   - 🛤️ `~/.local/bin` is now always on the agent PATH, so a Claude Code installed after `vibed` started is found without a restart.
   - Next: the app (Setup panel, setup terminal, Accounts).
+- 2026-12-21 (evening CST): 🖥️ app side done; Milestones A and B are complete.
+  - 🧾 Settings → **Server setup**: a checklist with a fix button per item, opening by itself on connect when git, Claude Code or its login needs fixing. A top-bar pill reads "Setup: N to fix". Fixes run in a setup terminal embedded under the list, with an **Open sign-in page** button (the link the daemon found) and Stop/Close. git name and email are set with an inline form.
+  - 👤 Settings → **Accounts**: GitHub with Connect, a big device code with Copy code, Open GitHub and Cancel, then the account (name, @login, scopes), "git pushes as this account" (or **Use it for git**), and Log out (asks twice: it logs the server's gh out too).
+  - 🔀 The app now owns one terminal router for the connection, shared by the workspace's session terminals and the setup terminal, so every PTY channel reaches its view.
+  - 🧪 `scripts/setup-shot.sh` (Xvfb, fake claude/gh) runs the whole flow: auto-open, login through the terminal with a pasted code, GitHub device login, git identity saved, all green, pill gone. The full workspace test suite passes (904 tests; `vibe-watch` has a timing flake under full-suite load, unrelated, passes alone). clippy is clean. `settings-shot.sh`/`update-shot.sh` nav coordinates were moved for the two new sections.
+  - 🔭 Ready for Milestone C (separate session): `vibe-connect::Connector` already declares `list_repos`, `create_repo`, `pull_request_for_branch`, `ci_runs_for_branch`, `ci_run_log`, `ci_rerun_failed` (default `Unsupported`). The GitHub connector fills them in with `gh api`, and protocol 15 adds the requests.

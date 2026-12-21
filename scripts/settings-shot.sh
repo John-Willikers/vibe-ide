@@ -167,7 +167,7 @@ nav() { # section y in the settings sidebar
   click $NAV_X "$1"
   sleep 1
 }
-APPEARANCE=114 TERMINAL=148 EDITOR=182 SESSIONS=216 VOICE=250 CONNECTION=284 KEYS=318 AGENTS=352
+APPEARANCE=114 TERMINAL=148 EDITOR=182 SESSIONS=216 VOICE=250 CONNECTION=284 SETUP=318 ACCOUNTS=352 KEYS=386 AGENTS=420
 
 # ---- settings, dark ----------------------------------------------------------
 key ctrl+comma              # from the terminal: reaches the program, not us
