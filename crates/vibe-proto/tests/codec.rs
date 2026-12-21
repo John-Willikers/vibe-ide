@@ -304,7 +304,36 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "my-app".into(),
             agent: None,
         },
+        ClientMsg::CheckUpdate {
+            platform: "windows-x86_64".into(),
+            current_build: Some(57),
+            current_commit: "a1b2c3d4e5f6".into(),
+            force: true,
+        },
+        ClientMsg::CheckUpdate {
+            platform: "linux-x86_64".into(),
+            current_build: None,
+            current_commit: String::new(),
+            force: false,
+        },
+        ClientMsg::DownloadUpdate {
+            build: 58,
+            offset: 3 * 1024 * 1024,
+        },
     ]
+}
+
+fn update_meta() -> UpdateMeta {
+    UpdateMeta {
+        build: 58,
+        commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        version: "0.1.0".into(),
+        size: 24_300_756,
+        sha256: "ea7aea198bbc8d387f817cb25b26970bde89c202f662017a10346e2d6b79c117".into(),
+        file_name: "VibeIDE-Setup-0.1.0-x86_64.exe".into(),
+        created_at: "2026-12-21T12:04:58Z".into(),
+        title: "Merge pull request #17 from John-Willikers/feat/auto-updates".into(),
+    }
 }
 
 fn server_samples() -> Vec<ServerMsg> {
@@ -778,7 +807,68 @@ fn server_samples() -> Vec<ServerMsg> {
         ],
         default_agent: "claude".into(),
     });
+    v.push(ServerMsg::UpdateInfo(Box::new(UpdateInfo {
+        available: true,
+        latest: Some(update_meta()),
+        notes: vec![
+            "Auto-updates (#17)".into(),
+            "Voice: live transcription (#16)".into(),
+        ],
+        error: None,
+        checked_at: Some(1_766_354_400),
+        progress: UpdateProgress::Idle,
+    })));
+    v.push(ServerMsg::UpdateInfo(Box::new(UpdateInfo {
+        available: false,
+        latest: None,
+        notes: vec![],
+        error: Some("gh is not logged in on the server".into()),
+        checked_at: None,
+        progress: UpdateProgress::Fetching {
+            build: 58,
+            done: 1 << 20,
+            total: 24_300_756,
+        },
+    })));
+    v.push(ServerMsg::UpdateInfo(Box::new(UpdateInfo {
+        available: false,
+        latest: Some(update_meta()),
+        notes: vec![],
+        error: None,
+        checked_at: Some(1),
+        progress: UpdateProgress::Checking,
+    })));
+    v.push(ServerMsg::UpdateChunk {
+        build: 58,
+        offset: 1 << 20,
+        bytes: vec![0x4d, 0x5a, 0, 255],
+        total: 24_300_756,
+    });
+    v.push(ServerMsg::UpdateChunk {
+        build: 58,
+        offset: 4,
+        bytes: vec![],
+        total: 4,
+    });
     v
+}
+
+/// A full 1 MiB chunk fits a frame with room to spare.
+#[test]
+fn a_full_update_chunk_fits_in_a_frame() {
+    let frame = Frame::Control(Envelope {
+        channel: 0,
+        req_id: Some(u64::MAX),
+        msg: Message::Server(ServerMsg::UpdateChunk {
+            build: u64::MAX,
+            offset: u64::MAX,
+            bytes: vec![0xab; UPDATE_CHUNK],
+            total: u64::MAX,
+        }),
+    });
+    let mut buf = encode(frame.clone());
+    assert!(buf.len() < MAX_FRAME_LEN / 8);
+    assert_eq!(decode_one(&mut buf), frame);
 }
 
 #[test]
@@ -1178,8 +1268,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_12() {
-    assert_eq!(PROTOCOL_VERSION, 12);
+fn protocol_version_is_13() {
+    assert_eq!(PROTOCOL_VERSION, 13);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

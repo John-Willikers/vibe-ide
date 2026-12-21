@@ -15,7 +15,11 @@
 //!   disconnect (not `Detach`), so there is one writer per (connection,
 //!   session) and input order is preserved;
 //! - one forwarder task relays daemon-wide `SessionUpdated` and
-//!   `AgentEvent` pushes.
+//!   `AgentEvent` pushes;
+//! - one more relays update state changes as `UpdateInfo`, once the
+//!   client sent `CheckUpdate` (it needs the client's build).
+//!   `DownloadUpdate` replies one chunk per request: a download never puts
+//!   more than one chunk ahead of terminal output in the writer queue.
 //!
 //! `Attach`/`Detach` run inline, in arrival order. `PtyInput`/`PtyResize` are
 //! queued in arrival order (their `Ok` means "queued"; a later write failure
@@ -58,6 +62,7 @@ use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
 use crate::merge;
 use crate::server::{Push, State, error_code};
+use crate::updates::ClientBuild;
 
 /// Inbound frame limit until a valid `Hello`.
 pub const PRE_AUTH_MAX_FRAME: usize = 64 * 1024;
@@ -232,6 +237,7 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
 
     if authed {
         reader.decoder_mut().set_max_frame_len(MAX_FRAME_LEN);
+        let update_client = Arc::new(std::sync::Mutex::new(None));
         let mut conn = Conn {
             state: Arc::clone(&state),
             out: out.clone(),
@@ -240,12 +246,18 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
             retired: HashMap::new(),
             next_channel: 1,
             tasks: JoinSet::new(),
+            update_client: Arc::clone(&update_client),
         };
         let st = Arc::clone(&state);
         let _updates = AbortOnDrop(tokio::spawn(forward_updates(
             state.updates.subscribe(),
             out.clone(),
             move || session_list(Arc::clone(&st)),
+        )));
+        let _update_info = AbortOnDrop(tokio::spawn(forward_update_info(
+            Arc::clone(&state.updater),
+            update_client,
+            out.clone(),
         )));
         conn.run(&mut reader).await;
         // Dropping `conn` and `_updates` aborts pumps and request tasks,
@@ -346,7 +358,12 @@ struct Conn {
     next_channel: u32,
     /// Requests running concurrently with the read loop.
     tasks: JoinSet<()>,
+    /// The client's build, from its last `CheckUpdate`: `UpdateInfo` is
+    /// pushed only once this is known.
+    update_client: UpdateClient,
 }
+
+type UpdateClient = Arc<std::sync::Mutex<Option<ClientBuild>>>;
 
 impl Conn {
     async fn run(&mut self, reader: &mut FramedRead<tokio::net::unix::OwnedReadHalf, FrameCodec>) {
@@ -436,6 +453,35 @@ impl Conn {
             } => {
                 self.queue_input(session_id, Input::Resize { cols, rows })
                     .await
+            }
+            ClientMsg::CheckUpdate {
+                platform,
+                current_build,
+                current_commit,
+                force,
+            } => {
+                let client = ClientBuild {
+                    platform,
+                    build: current_build,
+                    commit: current_commit,
+                };
+                *self.update_client.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(client.clone());
+                let updater = Arc::clone(&self.state.updater);
+                if force {
+                    // Marks the state Checking first, so the reply says so.
+                    updater.check_now();
+                }
+                let out = self.out.clone();
+                // Release notes may need a GitHub round trip.
+                self.tasks.spawn(async move {
+                    let reply = blocking(move || {
+                        Ok(ServerMsg::UpdateInfo(Box::new(updater.info_for(&client))))
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
             }
             other => {
                 if let ClientMsg::EndSession { session_id, .. } = &other {
@@ -764,6 +810,18 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             sessions.permission_reply(&session_id, &request_id, allow)?;
             ServerMsg::Ok
         }
+        ClientMsg::DownloadUpdate { build, offset } => {
+            let (bytes, total) = state
+                .updater
+                .chunk(build, offset)
+                .map_err(|(code, message)| Fail::new(code, message))?;
+            ServerMsg::UpdateChunk {
+                build,
+                offset,
+                bytes,
+                total,
+            }
+        }
         ClientMsg::UploadFile { scope, path, bytes } => {
             let root = scope_root(state, &scope)?;
             let path = match &scope {
@@ -1022,6 +1080,38 @@ where
             Err(broadcast::error::RecvError::Closed) => return,
         };
         if !out.control(None, msg).await {
+            return;
+        }
+    }
+}
+
+/// Push `UpdateInfo` to this client whenever the update state changes
+/// (once it said which build it runs, in `CheckUpdate`); unchanged infos
+/// aren't re-sent.
+async fn forward_update_info(
+    updater: Arc<crate::updates::Updater>,
+    client: UpdateClient,
+    out: Out,
+) {
+    let mut rx = updater.subscribe();
+    let mut last = None;
+    while rx.changed().await.is_ok() {
+        let who = client.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(who) = who else {
+            continue;
+        };
+        let u = Arc::clone(&updater);
+        let Ok(info) = tokio::task::spawn_blocking(move || u.info_for(&who)).await else {
+            continue;
+        };
+        if last.as_ref() == Some(&info) {
+            continue;
+        }
+        last = Some(info.clone());
+        if !out
+            .control(None, ServerMsg::UpdateInfo(Box::new(info)))
+            .await
+        {
             return;
         }
     }
