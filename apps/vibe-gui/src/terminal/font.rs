@@ -78,6 +78,41 @@ pub fn pick_fallbacks(available: &[String], primary: &str) -> Vec<String> {
         .collect()
 }
 
+/// Name fragments of monospace families (gpui can't tell a font's pitch).
+const MONO_HINTS: &[&str] = &[
+    "mono",
+    "code",
+    "consol",
+    "menlo",
+    "monaco",
+    "courier",
+    "hack",
+    "iosevka",
+    "terminal",
+    "fixed",
+    "inconsolata",
+    "typewriter",
+    "unifont",
+];
+
+/// The monospace families among `all` (by name), sorted, without
+/// duplicates; the known preferences count even without a hint.
+pub fn monospace_candidates(all: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = all
+        .iter()
+        .filter(|f| {
+            let l = f.to_lowercase();
+            MONO_HINTS.iter().any(|h| l.contains(h))
+                || PREFERRED.iter().any(|p| p.eq_ignore_ascii_case(f))
+        })
+        .filter(|f| !f.starts_with('.'))
+        .cloned()
+        .collect();
+    out.sort_by_key(|f| f.to_lowercase());
+    out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    out
+}
+
 /// Font size from `VIBE_TERM_FONT_SIZE` (6..=72), else the default.
 pub fn size_from_env(value: Option<&str>) -> f32 {
     value
@@ -122,6 +157,25 @@ mod tests {
         assert_eq!(
             pick_fallbacks(&a, "DejaVu Sans Mono"),
             ["DejaVu Sans", "Noto Color Emoji"]
+        );
+    }
+
+    #[test]
+    fn monospace_by_name() {
+        let a = avail(&[
+            "Ubuntu",
+            "DejaVu Sans",
+            "DejaVu Sans Mono",
+            "Fira Code",
+            "Menlo",
+            "Liberation Mono",
+            "liberation mono",
+            ".SystemUIFont",
+            "Noto Color Emoji",
+        ]);
+        assert_eq!(
+            monospace_candidates(&a),
+            ["DejaVu Sans Mono", "Fira Code", "Liberation Mono", "Menlo"]
         );
     }
 

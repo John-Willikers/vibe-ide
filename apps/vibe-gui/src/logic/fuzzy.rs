@@ -41,9 +41,9 @@ fn position_bonus(chars: &[char], i: usize) -> i32 {
     }
     let prev = chars[i - 1];
     let c = chars[i];
-    if is_separator(prev) && !is_separator(c) {
-        BOUNDARY
-    } else if prev.is_lowercase() && c.is_uppercase() {
+    let word_start = is_separator(prev) && !is_separator(c);
+    let camel = prev.is_lowercase() && c.is_uppercase();
+    if word_start || camel {
         BOUNDARY
     } else if prev.is_ascii_alphabetic() && c.is_ascii_digit() {
         BOUNDARY / 2
@@ -78,7 +78,6 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<Match> {
         }
     }
     const NONE: i32 = i32::MIN / 2;
-    let gap = |len: usize| GAP_START + (len as i32 - 1) * GAP_EXTEND;
     // best[i][j]: best score with q[..=i] placed and q[i] at t[j];
     // run[i][j]: the bonus carried by the run q[i] ends; back[i][j]:
     // where q[i-1] sits in that placement.
@@ -96,7 +95,22 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<Match> {
         run[0][j] = bonus;
     }
     for i in 1..n {
+        // Running best of best[i-1][k] + k over k <= j - 2: a gap from k
+        // to j costs GAP_START + (j - k - 2) * GAP_EXTEND, so this keeps
+        // the whole row linear.
+        let mut gap_top = NONE;
+        let mut gap_from = usize::MAX;
         for j in i..m {
+            if j >= 2 {
+                let k = j - 2;
+                if k + 1 >= i && best[i - 1][k] != NONE {
+                    let v = best[i - 1][k] + k as i32 * GAP_EXTEND;
+                    if v > gap_top {
+                        gap_top = v;
+                        gap_from = k;
+                    }
+                }
+            }
             if tl[j] != ql[i] {
                 continue;
             }
@@ -105,20 +119,17 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<Match> {
             let mut top = NONE;
             let mut from = usize::MAX;
             let mut top_run = 0;
-            for k in (i - 1)..j {
-                let prev = best[i - 1][k];
-                if prev == NONE {
-                    continue;
-                }
-                let (s, r) = if k + 1 == j {
-                    let r = own.max(run[i - 1][k]).max(CONSECUTIVE);
-                    (prev + r, r)
-                } else {
-                    (prev - gap(j - k - 1) + own, own)
-                };
-                if s > top {
-                    top = s;
-                    from = k;
+            if gap_top != NONE {
+                top = gap_top - (j as i32 - 2) * GAP_EXTEND - GAP_START + own;
+                from = gap_from;
+                top_run = own;
+            }
+            let prev = best[i - 1][j - 1];
+            if prev != NONE {
+                let r = own.max(run[i - 1][j - 1]).max(CONSECUTIVE);
+                if prev + r > top {
+                    top = prev + r;
+                    from = j - 1;
                     top_run = r;
                 }
             }
@@ -292,6 +303,16 @@ mod tests {
         let m = fuzzy_match_path("srcmain", "src/main.rs").unwrap();
         assert_eq!(m.positions, [0, 1, 2, 4, 5, 6, 7]);
         assert!(fuzzy_match_path("zzz", "src/main.rs").is_none());
+    }
+
+    #[test]
+    fn long_texts_stay_fast() {
+        let path = "a/".repeat(200) + "needle.rs";
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            assert!(fuzzy_match_path("needle", &path).is_some());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

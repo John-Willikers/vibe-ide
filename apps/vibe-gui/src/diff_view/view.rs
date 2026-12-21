@@ -55,7 +55,7 @@ use crate::logic::{Debounce, Generation};
 use super::model::{self, Expand, LayoutRow, Notice, PaintRow, Range3, Signature};
 use super::palette as pal;
 use super::runs::{self, Painted};
-use crate::settings::{DiffLayout, Settings};
+use crate::settings::DiffLayout;
 
 /// Height of every list row (uniform_list needs one height).
 const ROW_H: f32 = 20.0;
@@ -196,7 +196,7 @@ impl DiffView {
         changed: &[ChangedFile],
         cx: &mut Context<Self>,
     ) -> Self {
-        let layout = Settings::load().diff_layout;
+        let layout = crate::app_settings::get(cx).diff_layout;
         let mut v = Self {
             backend,
             signature: model::signature(changed, target.path()),
@@ -520,16 +520,13 @@ impl DiffView {
         cx.notify();
     }
 
-    fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
+    /// Split or unified; becomes the default for new diffs too.
+    pub fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
         if layout == self.layout {
             return;
         }
         self.layout = layout;
-        cx.background_executor()
-            .spawn(async move {
-                Settings::update(|s| s.diff_layout = layout);
-            })
-            .detach();
+        crate::app_settings::change(cx, |s| s.diff_layout = layout);
         self.fetch(cx);
         cx.notify();
     }
@@ -663,11 +660,13 @@ impl DiffView {
 
     // ---- geometry and scrolling ------------------------------------------------
 
-    fn metrics(&mut self, window: &Window) -> Metrics {
-        if let Some(m) = &self.metrics {
+    fn metrics(&mut self, window: &Window, cx: &gpui::App) -> Metrics {
+        let (family, fallbacks) = crate::terminal::font_choice(window, cx);
+        if let Some(m) = &self.metrics
+            && m.font.family.as_ref() == family
+        {
             return m.clone();
         }
-        let (family, fallbacks) = crate::terminal::font_choice(window);
         let font = Font {
             family: family.clone().into(),
             features: FontFeatures(std::sync::Arc::new(vec![
@@ -1496,7 +1495,7 @@ impl Render for DiffView {
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.focus, cx);
         }
-        let m = self.metrics(window);
+        let m = self.metrics(window, cx);
         // The list width may have changed: keep the offset in range.
         let max = self.max_h_offset(m.cw);
         if self.h_offset > max {

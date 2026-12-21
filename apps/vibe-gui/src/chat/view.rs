@@ -894,10 +894,6 @@ impl ChatView {
         cx.notify();
     }
 
-    pub fn preview_voice_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_voice_settings(window, cx);
-    }
-
     pub fn preview_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_voice(window, cx);
     }

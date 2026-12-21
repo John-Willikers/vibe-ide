@@ -125,6 +125,23 @@ commands! {
     ToggleVoice = "Start / stop voice input", "Chat", Chat, "ctrl-shift-space", "ctrl-shift-space", false;
 }
 
+/// Category display order.
+pub const CATEGORIES: &[&str] = &["General", "Go", "Session", "View", "Connection", "Chat"];
+
+/// Commands grouped by category (in [`CATEGORIES`] order), keeping their
+/// order within a category.
+pub fn by_category(bindings: &[(Command, Option<Chord>)]) -> Vec<(Command, Option<Chord>)> {
+    let rank = |c: &Command| {
+        CATEGORIES
+            .iter()
+            .position(|x| *x == c.category())
+            .unwrap_or(CATEGORIES.len())
+    };
+    let mut out = bindings.to_vec();
+    out.sort_by_key(|(c, _)| rank(c));
+    out
+}
+
 impl Command {
     pub fn from_id(id: &str) -> Option<Command> {
         Command::ALL.iter().copied().find(|c| c.id() == id)
@@ -367,12 +384,11 @@ impl Chord {
         }
     }
 
-    /// A terminal key this chord takes from programs when bound globally:
-    /// Ctrl/Alt + a character (^P, ^R, Alt+B…) or the Ctrl+Shift+C/V
-    /// clipboard keys.
+    /// A key terminal programs commonly use that this chord takes from
+    /// them when bound globally: Ctrl/Alt + a character (^P, ^R, Alt+B…).
     pub fn is_terminal_key(&self) -> bool {
         let single = self.key.chars().count() == 1;
-        (self.ctrl || self.alt) && !self.cmd && (single || self.key == "space")
+        (self.ctrl || self.alt) && !self.cmd && !self.shift && (single || self.key == "space")
     }
 }
 
@@ -619,5 +635,24 @@ mod tests {
         assert!(ch("alt-b").is_terminal_key());
         assert!(!ch("cmd-p").is_terminal_key());
         assert!(!ch("ctrl-f5").is_terminal_key());
+        assert!(!ch("ctrl-shift-p").is_terminal_key());
+    }
+
+    #[test]
+    fn grouped_by_category() {
+        let eff = effective(Os::Other, &BTreeMap::new());
+        let cats: Vec<&str> = by_category(&eff)
+            .iter()
+            .map(|(c, _)| c.category())
+            .collect();
+        let mut seen: Vec<&str> = cats.clone();
+        seen.dedup();
+        assert_eq!(seen, CATEGORIES, "each category once, in order");
+        assert_eq!(by_category(&eff).len(), Command::ALL.len());
+        assert!(
+            Command::ALL
+                .iter()
+                .all(|c| CATEGORIES.contains(&c.category()))
+        );
     }
 }

@@ -1,0 +1,139 @@
+//! App commands as gpui actions, and the key bindings built from the
+//! default keymap plus the user's overrides ([`crate::logic::keymap`]).
+//!
+//! The handlers live on the app shell's root ([`crate::app::VibeApp`]), so
+//! a binding works wherever focus is in the window; the command palette
+//! runs the same handlers directly.
+//!
+//! [`apply`] rebuilds the keymap: our bindings are removed and re-added
+//! after everyone else's (gpui-component's text inputs, the terminal's
+//! unbinds), so a change in the settings applies right away.
+//!
+//! Reserved keys: inside a focused terminal only [`Scope::Global`]
+//! bindings fire (by default Ctrl+Shift+P, Ctrl+P, Ctrl+, and
+//! Ctrl+Shift+J); every other Ctrl/Alt combination goes to the program.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
+
+use crate::logic::keymap::{self, Chord, Command, Os};
+
+actions!(
+    vibe,
+    [
+        /// Show the command palette.
+        CommandPalette,
+        /// Fuzzy-find a file of the current scope.
+        OpenFile,
+        OpenSettings,
+        /// Show or hide the explorer sidebar.
+        ToggleExplorer,
+        NewSession,
+        NewSessionWithOptions,
+        SwitchToConsole,
+        SwitchToChat,
+        GoToSession,
+        OpenProject,
+        BackToProjects,
+        FocusTerminal,
+        ToggleDiffLayout,
+        Merge,
+        RestartSession,
+        StopSession,
+        EndSession,
+        SwitchHost,
+        Reconnect,
+        VoiceSettings
+    ]
+);
+
+/// The gpui action of `cmd`.
+pub fn action(cmd: Command) -> Box<dyn Action> {
+    match cmd {
+        Command::CommandPalette => Box::new(CommandPalette),
+        Command::OpenFile => Box::new(OpenFile),
+        Command::OpenSettings => Box::new(OpenSettings),
+        Command::ToggleChatView => Box::new(crate::chat::ToggleChatView),
+        Command::ToggleExplorer => Box::new(ToggleExplorer),
+        Command::NewSession => Box::new(NewSession),
+        Command::NewSessionWithOptions => Box::new(NewSessionWithOptions),
+        Command::SwitchToConsole => Box::new(SwitchToConsole),
+        Command::SwitchToChat => Box::new(SwitchToChat),
+        Command::GoToSession => Box::new(GoToSession),
+        Command::OpenProject => Box::new(OpenProject),
+        Command::BackToProjects => Box::new(BackToProjects),
+        Command::FocusTerminal => Box::new(FocusTerminal),
+        Command::ToggleDiffLayout => Box::new(ToggleDiffLayout),
+        Command::Merge => Box::new(Merge),
+        Command::RestartSession => Box::new(RestartSession),
+        Command::StopSession => Box::new(StopSession),
+        Command::EndSession => Box::new(EndSession),
+        Command::SwitchHost => Box::new(SwitchHost),
+        Command::Reconnect => Box::new(Reconnect),
+        Command::VoiceSettings => Box::new(VoiceSettings),
+        Command::ToggleVoice => Box::new(crate::chat::ToggleVoice),
+    }
+}
+
+/// The command an action stands for.
+pub fn command_of(a: &dyn Action) -> Option<Command> {
+    Command::ALL
+        .iter()
+        .copied()
+        .find(|c| action(*c).name() == a.name())
+}
+
+/// gpui key bindings for the effective keymap.
+fn bindings(overrides: &BTreeMap<String, String>, cx: &App) -> Vec<KeyBinding> {
+    keymap::effective(Os::current(), overrides)
+        .into_iter()
+        .filter_map(|(cmd, chord)| {
+            let chord = chord?;
+            let predicate = cmd
+                .scope()
+                .context()
+                .and_then(|c| KeyBindingContextPredicate::parse(c).ok())
+                .map(Rc::new);
+            KeyBinding::load(&chord.to_gpui(), action(cmd), predicate, false, None, cx)
+                .inspect_err(|e| log::warn!("key binding {chord} for {}: {e}", cmd.id()))
+                .ok()
+        })
+        .collect()
+}
+
+/// Rebuild our key bindings from `overrides` (the settings'
+/// `keybindings`), keeping every other binding as it was.
+pub fn apply(overrides: &BTreeMap<String, String>, cx: &mut App) {
+    let ours = bindings(overrides, cx);
+    let keymap = cx.key_bindings();
+    let others: Vec<KeyBinding> = keymap
+        .borrow()
+        .bindings()
+        .filter(|b| command_of(b.action()).is_none())
+        .cloned()
+        .collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(others);
+    cx.bind_keys(ours);
+}
+
+/// The chord bound to `cmd` per the current settings.
+pub fn chord(cmd: Command, cx: &App) -> Option<Chord> {
+    keymap::chord_for(
+        cmd,
+        Os::current(),
+        &crate::app_settings::get(cx).keybindings,
+    )
+}
+
+/// "Ctrl+Shift+P" (or "⇧⌘P") for `cmd`, if bound.
+pub fn chord_label(cmd: Command, cx: &App) -> Option<String> {
+    chord(cmd, cx).map(|c| c.display(Os::current()))
+}
+
+/// "Ctrl+Shift+J" style suffix for tooltips: " (Ctrl+Shift+J)" or "".
+pub fn hint(cmd: Command, cx: &App) -> String {
+    chord_label(cmd, cx).map_or_else(String::new, |k| format!(" ({k})"))
+}

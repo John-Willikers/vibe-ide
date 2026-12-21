@@ -6,34 +6,48 @@
 //! connection is retried with backoff ([`hosts::reconnect_delay`]: 1 s,
 //! 2 s, 4 s… up to 30 s); reconnects only re-run the bootstrap when the
 //! daemon refuses our protocol version.
+//!
+//! The shell also hosts the Settings screen ([`crate::settings_view`]) and
+//! the command palette ([`crate::palette`]) as overlays, and handles every
+//! app command ([`crate::commands`]) at its root.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, Hsla, Render, SharedString, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, Render, SharedString,
+    Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeMode,
+    ActiveTheme, Disableable, Icon, IconName, Root, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
+    notification::Notification,
     spinner::Spinner,
     v_flex,
 };
+use gpui_kit_assets::IconName as Lucide;
 use tokio::runtime::Handle;
 use vibe_proto::{ProjectInfo, ServerMsg};
 
+use crate::app_settings;
 use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome};
 use crate::bootstrap::Step;
 use crate::cli::Target;
+use crate::commands as cmds;
 use crate::events::{self, EventBatch, PtyChunk};
 use crate::host_picker::{HostPicker, HostPickerEvent};
 use crate::logic::hosts;
+use crate::logic::keymap::Command;
+use crate::palette::{self, CommandPalette, Mode as PaletteMode, PaletteEvent, Pick};
 use crate::project_list::{ProjectList, ProjectListEvent};
-use crate::settings::{HostChoice, Settings};
-use crate::workspace::{Workspace, WorkspaceEvent};
+use crate::settings::HostChoice;
+use crate::settings_view::{Section, SettingsEvent, SettingsView};
+use crate::workspace::{SelectedAction, Workspace, WorkspaceEvent};
+
+/// The file finder refreshes its list at most this often while indexing.
+const INDEX_REFRESH: Duration = Duration::from_millis(150);
 
 /// What fills the window below the top bar.
 #[derive(Debug, Clone)]
@@ -89,6 +103,16 @@ pub struct VibeApp {
     progress_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
     events_task: Option<Task<()>>,
+    /// Root focus: keeps key bindings working when nothing else has focus.
+    focus: FocusHandle,
+    /// The Settings screen, when open.
+    settings: Option<Entity<SettingsView>>,
+    /// The command palette, when open, and where focus goes back after.
+    palette: Option<Entity<CommandPalette>>,
+    palette_return: Option<FocusHandle>,
+    palette_task: Option<Task<()>>,
+    _overlay_subs: Vec<gpui::Subscription>,
+    _palette_subs: Vec<gpui::Subscription>,
     _subs: Vec<gpui::Subscription>,
     _ws_sub: Option<gpui::Subscription>,
 }
@@ -118,6 +142,16 @@ impl VibeApp {
                 HostPickerEvent::Connect(choice) => this.choose(choice.clone(), cx),
             },
         );
+        let appearance = cx.observe_window_appearance(window, |_, window, cx| {
+            app_settings::on_appearance_changed(window, cx)
+        });
+        // The OS appearance is only known for sure once there's a window.
+        app_settings::apply_theme(
+            Some(gpui_component::ThemeMode::from(window.appearance()).is_dark()),
+            cx,
+        );
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let mut app = Self {
             rt,
             target: None,
@@ -138,13 +172,20 @@ impl VibeApp {
             progress_task: None,
             retry_task: None,
             events_task: None,
-            _subs: vec![sub, picker_sub],
+            focus,
+            settings: None,
+            palette: None,
+            palette_return: None,
+            palette_task: None,
+            _overlay_subs: Vec::new(),
+            _palette_subs: Vec::new(),
+            _subs: vec![sub, picker_sub, appearance],
             _ws_sub: None,
         };
         match target {
             Some(t) => {
                 if let Target::Remote { host } = &t {
-                    app.remember(&HostChoice::Remote(host.clone()));
+                    app.remember(&HostChoice::Remote(host.clone()), cx);
                 }
                 app.target = Some(t);
                 app.connect(cx);
@@ -154,8 +195,8 @@ impl VibeApp {
         app
     }
 
-    fn remember(&mut self, choice: &HostChoice) {
-        Settings::update(|s| s.remember(choice));
+    fn remember(&mut self, choice: &HostChoice, cx: &mut App) {
+        app_settings::change(cx, |s| s.remember(choice));
     }
 
     /// The host picker chose `choice`: connect to it.
@@ -172,7 +213,7 @@ impl VibeApp {
                 }
             },
         };
-        self.remember(&choice);
+        self.remember(&choice, cx);
         self.target = Some(target);
         self.welcome = None;
         self.connect(cx);
@@ -201,7 +242,7 @@ impl VibeApp {
         self.screen = Screen::Picker;
         self.projects
             .update(cx, |list, cx| list.set_backend(None, cx));
-        let settings = Settings::load();
+        let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
         cx.notify();
@@ -472,6 +513,7 @@ impl VibeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.settings = None;
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -520,6 +562,9 @@ impl VibeApp {
         };
         let can_switch = !matches!(self.screen, Screen::Picker);
         let busy = self.busy();
+        let settings_open = self.settings.is_some();
+        let palette_hint = cmds::hint(Command::CommandPalette, cx);
+        let settings_hint = cmds::hint(Command::OpenSettings, cx);
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -603,7 +648,32 @@ impl VibeApp {
                                 .child(div().size(px(7.)).rounded_full().bg(dot))
                                 .child(status),
                         )
-                    }),
+                    })
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new("open-palette")
+                                    .ghost()
+                                    .small()
+                                    .icon(Lucide::Command)
+                                    .tooltip(format!("Command palette{palette_hint}"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_command(Command::CommandPalette, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-settings")
+                                    .ghost()
+                                    .small()
+                                    .icon(Lucide::Settings)
+                                    .selected(settings_open)
+                                    .tooltip(format!("Settings{settings_hint}"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_command(Command::OpenSettings, window, cx)
+                                    })),
+                            ),
+                    ),
             )
     }
 
@@ -786,8 +856,494 @@ impl VibeApp {
     }
 }
 
+// ---- commands, settings and the palette ------------------------------------
+
+impl VibeApp {
+    fn workspace(&self) -> Option<Entity<Workspace>> {
+        match &self.screen {
+            Screen::Workspace(ws) => Some(ws.clone()),
+            _ => None,
+        }
+    }
+
+    fn toast(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+        window.push_notification(Notification::warning(msg.into()), cx);
+    }
+
+    /// Whether `cmd` makes sense now (the palette lists only these).
+    fn available(&self, cmd: Command, cx: &App) -> bool {
+        let ws = self.workspace();
+        let session = ws.as_ref().is_some_and(|w| w.read(cx).has_session());
+        match cmd {
+            Command::ToggleChatView
+            | Command::SwitchToConsole
+            | Command::SwitchToChat
+            | Command::FocusTerminal
+            | Command::Merge
+            | Command::RestartSession
+            | Command::StopSession
+            | Command::EndSession => session,
+            Command::ToggleExplorer
+            | Command::NewSession
+            | Command::NewSessionWithOptions
+            | Command::GoToSession
+            | Command::BackToProjects
+            | Command::OpenFile => ws.is_some(),
+            Command::OpenProject => {
+                self.backend.is_some() && !matches!(self.screen, Screen::Picker)
+            }
+            Command::SwitchHost => !matches!(self.screen, Screen::Picker) && !self.busy(),
+            Command::Reconnect => self.target.is_some() && self.link != Link::Up && !self.busy(),
+            Command::CommandPalette
+            | Command::OpenSettings
+            | Command::VoiceSettings
+            | Command::ToggleDiffLayout
+            | Command::ToggleVoice => true,
+        }
+    }
+
+    /// Run an app command (key binding, palette, top bar).
+    pub fn run_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        // Commands about the workspace close the settings screen first.
+        if !matches!(
+            cmd,
+            Command::CommandPalette
+                | Command::OpenSettings
+                | Command::VoiceSettings
+                | Command::ToggleDiffLayout
+        ) && self.settings.is_some()
+        {
+            self.close_settings(window, cx);
+        }
+        let ws = self.workspace();
+        let need_ws = |this: &Self, window: &mut Window, cx: &mut App| {
+            if ws.is_none() {
+                this.toast("Open a project first.", window, cx);
+            }
+            ws.clone()
+        };
+        match cmd {
+            Command::CommandPalette => self.open_palette(PaletteMode::Commands, window, cx),
+            Command::OpenFile => {
+                if need_ws(self, window, cx).is_some() {
+                    self.open_palette(PaletteMode::Files, window, cx)
+                }
+            }
+            Command::GoToSession => {
+                if need_ws(self, window, cx).is_some() {
+                    self.open_palette(PaletteMode::Sessions, window, cx)
+                }
+            }
+            Command::OpenProject => {
+                if self.backend.is_some() {
+                    self.open_palette(PaletteMode::Projects, window, cx)
+                } else {
+                    self.toast("Not connected to vibed.", window, cx);
+                }
+            }
+            Command::OpenSettings => {
+                if self.settings.is_some() {
+                    self.close_settings(window, cx);
+                } else {
+                    self.open_settings(Section::Appearance, window, cx);
+                }
+            }
+            Command::VoiceSettings => self.open_settings(Section::Voice, window, cx),
+            Command::ToggleChatView | Command::SwitchToConsole | Command::SwitchToChat => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let to = match cmd {
+                        Command::SwitchToConsole => Some(vibe_proto::ViewMode::Console),
+                        Command::SwitchToChat => Some(vibe_proto::ViewMode::Chat),
+                        _ => None,
+                    };
+                    ws.update(cx, |ws, cx| ws.switch_view(to, cx));
+                }
+            }
+            Command::ToggleExplorer => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| ws.toggle_explorer(cx));
+                }
+            }
+            Command::NewSession | Command::NewSessionWithOptions => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let options = cmd == Command::NewSessionWithOptions;
+                    ws.update(cx, |ws, cx| ws.new_session(options, window, cx));
+                }
+            }
+            Command::BackToProjects => {
+                if ws.is_some() {
+                    self.go_back(cx);
+                }
+            }
+            Command::FocusTerminal => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| ws.focus_session(cx));
+                }
+            }
+            Command::ToggleDiffLayout => match ws {
+                Some(ws) => ws.update(cx, |ws, cx| ws.toggle_diff_layout(cx)),
+                None => app_settings::change(cx, |s| {
+                    s.diff_layout = match s.diff_layout {
+                        crate::settings::DiffLayout::Split => crate::settings::DiffLayout::Unified,
+                        crate::settings::DiffLayout::Unified => crate::settings::DiffLayout::Split,
+                    }
+                }),
+            },
+            Command::Merge => {
+                if let Some(ws) = need_ws(self, window, cx)
+                    && let Err(e) = ws.update(cx, |ws, cx| ws.open_merge(window, cx))
+                {
+                    self.toast(e, window, cx);
+                }
+            }
+            Command::RestartSession | Command::StopSession | Command::EndSession => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let what = match cmd {
+                        Command::RestartSession => SelectedAction::Restart,
+                        Command::StopSession => SelectedAction::Stop,
+                        _ => SelectedAction::End,
+                    };
+                    ws.update(cx, |ws, cx| ws.selected_action(what, cx));
+                }
+            }
+            Command::SwitchHost => self.show_picker(window, cx),
+            Command::Reconnect => self.reconnect_now(cx),
+            // Handled by the chat composer (its key context).
+            Command::ToggleVoice => {}
+        }
+        cx.notify();
+    }
+
+    // ---- settings screen ------------------------------------------------------
+
+    fn open_settings(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = &self.settings {
+            s.update(cx, |s, cx| s.show(section, cx));
+            let focus = s.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            return;
+        }
+        let view = cx.new(|cx| SettingsView::new(section, window, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, ev: &SettingsEvent, window, cx| match ev {
+                SettingsEvent::Close => this.close_settings(window, cx),
+            },
+        );
+        self._overlay_subs = vec![sub];
+        self.settings = Some(view);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            self._overlay_subs.clear();
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Focus back where work happens: the session's terminal, else root.
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace() {
+            ws.update(cx, |ws, cx| ws.focus_session(cx));
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    // ---- command palette ------------------------------------------------------
+
+    fn palette_items(&mut self, mode: PaletteMode, cx: &mut Context<Self>) -> PaletteData {
+        match mode {
+            PaletteMode::Commands => {
+                let items = Command::ALL
+                    .iter()
+                    .copied()
+                    .filter(|c| c.in_palette() && self.available(*c, cx))
+                    .map(|c| palette::Item {
+                        text: c.label().into(),
+                        detail: Some(c.category().into()),
+                        hint: cmds::chord_label(c, cx).map(Into::into),
+                        icon: command_icon(c),
+                        pick: Pick::Command(c),
+                    })
+                    .collect();
+                PaletteData::done(items)
+            }
+            PaletteMode::Projects => {
+                let items = self
+                    .projects
+                    .read(cx)
+                    .projects()
+                    .iter()
+                    .map(|p| palette::Item {
+                        text: p.name.clone().into(),
+                        detail: Some(
+                            match &p.branch {
+                                Some(b) => format!("⎇ {b}  ·  {}", p.path),
+                                None => p.path.clone(),
+                            }
+                            .into(),
+                        ),
+                        hint: None,
+                        icon: Lucide::Folder,
+                        pick: Pick::Project(p.id.clone()),
+                    })
+                    .collect();
+                PaletteData::done(items)
+            }
+            PaletteMode::Sessions => {
+                let items = self
+                    .workspace()
+                    .map(|ws| ws.read(cx).session_entries())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| palette::Item {
+                        text: s.label.into(),
+                        detail: Some(
+                            format!(
+                                "⎇ {}  ·  {}{}",
+                                s.branch,
+                                s.status,
+                                if s.selected { "  ·  current" } else { "" }
+                            )
+                            .into(),
+                        ),
+                        hint: None,
+                        icon: Lucide::SquareTerminal,
+                        pick: Pick::Session(s.id),
+                    })
+                    .collect();
+                PaletteData::done(items)
+            }
+            PaletteMode::Files => {
+                let Some(ws) = self.workspace() else {
+                    return PaletteData::done(Vec::new());
+                };
+                let idx = ws.read(cx).file_index_snapshot();
+                let note = idx.truncated.then(|| {
+                    SharedString::from(format!(
+                        "Indexed the first {} files (limit); type more of the path to narrow down.",
+                        idx.files.len()
+                    ))
+                });
+                PaletteData {
+                    items: idx
+                        .files
+                        .into_iter()
+                        .map(|f| palette::Item {
+                            text: f.clone().into(),
+                            detail: None,
+                            hint: None,
+                            icon: Lucide::File,
+                            pick: Pick::File(f),
+                        })
+                        .collect(),
+                    loading: !idx.done,
+                    note,
+                }
+            }
+        }
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_with(mode, "", window, cx);
+    }
+
+    fn open_palette_with(
+        &mut self,
+        mode: PaletteMode,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The same shortcut again moves down the list (like VS Code).
+        if let Some(p) = &self.palette
+            && p.read(cx).mode() == mode
+            && query.is_empty()
+        {
+            p.update(cx, |p, cx| p.move_by(1, cx));
+            return;
+        }
+        // (Kept across a mode switch: the palette's own input isn't it.)
+        if self.palette.is_none() && self.palette_return.is_none() {
+            self.palette_return = window.focused(cx);
+        }
+        if mode == PaletteMode::Files
+            && let Some(ws) = self.workspace()
+        {
+            ws.update(cx, |ws, cx| ws.start_file_index(cx));
+        }
+        let data = self.palette_items(mode, cx);
+        let view = cx.new(|cx| {
+            let mut p = CommandPalette::new(mode, data.items, query, window, cx);
+            p.set_items_quiet(data.loading, data.note);
+            p
+        });
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, ev: &PaletteEvent, window, cx| match ev {
+                PaletteEvent::Close => this.close_palette(window, cx),
+                PaletteEvent::Mode(m) => {
+                    let q = this
+                        .palette
+                        .as_ref()
+                        .map(|p| p.read(cx).query(cx))
+                        .unwrap_or_default();
+                    let q = q.trim_start_matches('>').trim_start().to_string();
+                    this.palette = None;
+                    this.open_palette_with(*m, &q, window, cx);
+                }
+                PaletteEvent::Pick(pick) => {
+                    let pick = pick.clone();
+                    this.close_palette(window, cx);
+                    this.run_pick(pick, window, cx);
+                }
+            },
+        );
+        let mut subs = vec![sub];
+        if mode == PaletteMode::Files
+            && let Some(ws) = self.workspace()
+        {
+            // The index grows while the palette is open: refresh the list
+            // (throttled).
+            subs.push(cx.observe(&ws, |this, _, cx| {
+                if this.palette_task.is_some() {
+                    return;
+                }
+                this.palette_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(INDEX_REFRESH).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.palette_task = None;
+                        this.refresh_file_items(cx);
+                    });
+                }));
+            }));
+        }
+        self._palette_subs = subs;
+        self.palette = Some(view);
+        cx.notify();
+    }
+
+    fn refresh_file_items(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.palette.clone() else {
+            return;
+        };
+        if p.read(cx).mode() != PaletteMode::Files {
+            return;
+        }
+        let Some(ws) = self.workspace() else { return };
+        let idx = ws.read(cx).file_index_snapshot();
+        let count = p.read(cx).item_count();
+        let loading = !idx.done;
+        if idx.files.len() == count && loading {
+            return;
+        }
+        let data = self.palette_items(PaletteMode::Files, cx);
+        p.update(cx, |p, cx| {
+            p.set_items(data.items, data.loading, data.note, cx)
+        });
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_none() {
+            return;
+        }
+        self._palette_subs.clear();
+        self.palette_task = None;
+        match (&self.settings, self.palette_return.take()) {
+            (Some(s), _) => {
+                let f = s.read(cx).focus_handle(cx);
+                window.focus(&f, cx);
+            }
+            (None, Some(f)) => window.focus(&f, cx),
+            (None, None) => self.restore_focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn run_pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        match pick {
+            Pick::Command(c) => self.run_command(c, window, cx),
+            Pick::File(path) => {
+                if let Some(ws) = self.workspace() {
+                    ws.update(cx, |ws, cx| ws.open_scope_file(path, window, cx));
+                }
+            }
+            Pick::Session(id) => {
+                if let Some(ws) = self.workspace() {
+                    ws.update(cx, |ws, cx| ws.go_to_session(id, cx));
+                }
+            }
+            Pick::Project(id) => {
+                let project = self
+                    .projects
+                    .read(cx)
+                    .projects()
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned();
+                if let Some(p) = project {
+                    self.open_workspace(p, window, cx);
+                }
+            }
+        }
+    }
+}
+
+/// Palette entries plus the file finder's progress.
+struct PaletteData {
+    items: Vec<palette::Item>,
+    loading: bool,
+    note: Option<SharedString>,
+}
+
+impl PaletteData {
+    fn done(items: Vec<palette::Item>) -> Self {
+        Self {
+            items,
+            loading: false,
+            note: None,
+        }
+    }
+}
+
+fn command_icon(c: Command) -> Lucide {
+    match c {
+        Command::OpenFile => Lucide::File,
+        Command::OpenSettings | Command::VoiceSettings => Lucide::Settings,
+        Command::ToggleChatView | Command::SwitchToChat => Lucide::MessageSquare,
+        Command::SwitchToConsole | Command::FocusTerminal => Lucide::SquareTerminal,
+        Command::ToggleExplorer => Lucide::PanelLeft,
+        Command::NewSession | Command::NewSessionWithOptions => Lucide::Plus,
+        Command::GoToSession => Lucide::Layers,
+        Command::OpenProject | Command::BackToProjects => Lucide::Folder,
+        Command::ToggleDiffLayout => Lucide::Columns2,
+        Command::Merge => Lucide::GitMerge,
+        Command::RestartSession => Lucide::RotateCcw,
+        Command::StopSession => Lucide::Square,
+        Command::EndSession => Lucide::X,
+        Command::SwitchHost => Lucide::Server,
+        Command::Reconnect => Lucide::RefreshCw,
+        Command::CommandPalette => Lucide::Command,
+        Command::ToggleVoice => Lucide::Mic,
+    }
+}
+
 impl Render for VibeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.focused(cx).is_none() {
+            // Keep key bindings alive: they dispatch from the focused element.
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&focus, cx);
+                }
+            });
+        }
         let body = match self.screen.clone() {
             Screen::Picker => self.picker.clone().into_any_element(),
             Screen::Connecting => self.render_connecting(cx).into_any_element(),
@@ -799,16 +1355,124 @@ impl Render for VibeApp {
         let top_bar = self.render_top_bar(cx);
         let banner = show_banner.then(|| self.render_disconnected_banner(cx));
         let notice = self.notice.clone().map(|n| self.render_notice(&n, cx));
+        let settings = self.settings.clone();
+        let palette = self.palette.clone();
         let theme = cx.theme();
-        v_flex()
+        let root = v_flex()
+            .id("vibe-app")
+            .track_focus(&self.focus)
             .size_full()
+            .relative()
             .bg(theme.background)
-            .text_color(theme.foreground)
+            .text_color(theme.foreground);
+        register_commands(root, cx)
             .child(top_bar)
             .children(banner)
             .children(notice)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(body)
+                    .when_some(settings, |el, s| {
+                        el.child(div().absolute().inset_0().occlude().child(s))
+                    }),
+            )
+            .when_some(palette, |el, p| {
+                el.child(
+                    div()
+                        .id("palette-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(72.))
+                        .bg(gpui::black().opacity(0.2))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                        )
+                        .child(p),
+                )
+            })
     }
+}
+
+/// Every command action with its [`Command`], for `$m!`.
+macro_rules! with_command_actions {
+    ($m:ident!($($args:tt)*)) => {
+        $m!($($args)*;
+            cmds::CommandPalette => CommandPalette,
+            cmds::OpenFile => OpenFile,
+            cmds::OpenSettings => OpenSettings,
+            crate::chat::ToggleChatView => ToggleChatView,
+            cmds::ToggleExplorer => ToggleExplorer,
+            cmds::NewSession => NewSession,
+            cmds::NewSessionWithOptions => NewSessionWithOptions,
+            cmds::SwitchToConsole => SwitchToConsole,
+            cmds::SwitchToChat => SwitchToChat,
+            cmds::GoToSession => GoToSession,
+            cmds::OpenProject => OpenProject,
+            cmds::BackToProjects => BackToProjects,
+            cmds::FocusTerminal => FocusTerminal,
+            cmds::ToggleDiffLayout => ToggleDiffLayout,
+            cmds::Merge => Merge,
+            cmds::RestartSession => RestartSession,
+            cmds::StopSession => StopSession,
+            cmds::EndSession => EndSession,
+            cmds::SwitchHost => SwitchHost,
+            cmds::Reconnect => Reconnect,
+            cmds::VoiceSettings => VoiceSettings,
+        )
+    };
+}
+
+/// The root's handler for every command action.
+fn register_commands(
+    el: gpui::Stateful<gpui::Div>,
+    cx: &mut Context<VibeApp>,
+) -> gpui::Stateful<gpui::Div> {
+    macro_rules! on {
+        ($el:expr; $( $ty:path => $cmd:ident ),* $(,)?) => {
+            $el $( .on_action(cx.listener(|this, _: &$ty, window, cx| {
+                this.run_command(Command::$cmd, window, cx)
+            })) )*
+        };
+    }
+    with_command_actions!(on!(el))
+}
+
+/// App-level fallbacks for the command actions: when focus sits on an
+/// element that is no longer drawn (a closed view), key bindings dispatch
+/// from the window root, outside [`VibeApp`]'s tree; these route them
+/// back to it.
+fn register_global_commands(
+    app: gpui::WeakEntity<VibeApp>,
+    window: gpui::AnyWindowHandle,
+    cx: &mut App,
+) {
+    macro_rules! on {
+        ($cx:expr; $( $ty:path => $cmd:ident ),* $(,)?) => {{
+            $({
+                let app = app.clone();
+                $cx.on_action(move |_: &$ty, cx: &mut App| {
+                    let app = app.clone();
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                // Focus back inside the app for what follows.
+                                window.focus(&this.focus, cx);
+                                this.run_command(Command::$cmd, window, cx)
+                            });
+                        });
+                    });
+                });
+            })*
+        }};
+    }
+    with_command_actions!(on!(cx));
 }
 
 /// Start the gpui app and open the main window. Blocks until the app quits.
@@ -823,7 +1487,8 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
             gpui_component::init(cx);
             crate::terminal::init(cx);
             crate::chat::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            // Theme, UI size and the keymap (after the bindings above).
+            app_settings::init(cx);
             let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
             cx.open_window(
                 WindowOptions {
@@ -838,6 +1503,7 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
                 },
                 move |window, cx| {
                     let app = cx.new(|cx| VibeApp::new(rt, target, vibed, window, cx));
+                    register_global_commands(app.downgrade(), window.window_handle(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },
             )

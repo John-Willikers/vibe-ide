@@ -1,17 +1,15 @@
 //! The composer's push-to-talk: click the mic to record (capture runs on
 //! `vibe-voice`'s own thread), click again to stop; the audio is
 //! transcribed on a background thread and the text inserted at the cursor
-//! (never sent by itself). The mic's dropdown opens the voice settings.
+//! (never sent by itself). The mic's dropdown opens Settings → Voice.
 
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, Task, Window};
-use gpui_component::input::InputState;
-use vibe_voice::{LevelMeter, Recorder, VoiceConfig, VoiceProvider};
+use gpui::{Context, Task, Window};
+use vibe_voice::{LevelMeter, Recorder};
 
 use super::ChatView;
-use super::voice::{self, ProviderKind};
 use crate::settings::Settings;
 
 /// Meter refresh while recording.
@@ -45,7 +43,6 @@ pub struct VoiceUi {
     pub state: VoiceState,
     /// Bumped per recording; stale results are dropped.
     pub token: u64,
-    pub settings: Option<VoiceSettingsPanel>,
     pub(super) _tick: Option<Task<()>>,
 }
 
@@ -63,17 +60,6 @@ impl VoiceUi {
             _ => None,
         }
     }
-}
-
-/// The voice settings card.
-pub struct VoiceSettingsPanel {
-    pub kind: ProviderKind,
-    pub base_url: Entity<InputState>,
-    pub model: Entity<InputState>,
-    pub key_env: Entity<InputState>,
-    pub key: Entity<InputState>,
-    pub language: Entity<InputState>,
-    pub model_path: Entity<InputState>,
 }
 
 impl ChatView {
@@ -206,125 +192,6 @@ impl ChatView {
         if let VoiceState::Recording { recorder, .. } = std::mem::take(&mut self.voice.state) {
             recorder.cancel();
         }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_voice_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.voice.settings.take().is_some() {
-            cx.notify();
-            return;
-        }
-        let cfg = Settings::load().voice;
-        self.voice.settings = Some(self.settings_panel(&cfg, window, cx));
-        cx.notify();
-    }
-
-    fn settings_panel(
-        &mut self,
-        cfg: &VoiceConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> VoiceSettingsPanel {
-        let (base, model, env, key, path) = match &cfg.provider {
-            VoiceProvider::Api {
-                base_url,
-                model,
-                api_key_env,
-                api_key,
-            } => (
-                base_url.clone(),
-                model.clone(),
-                api_key_env.clone().unwrap_or_default(),
-                api_key.clone().unwrap_or_default(),
-                String::new(),
-            ),
-            VoiceProvider::Local { model_path } => (
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                model_path.display().to_string(),
-            ),
-        };
-        let field = |value: String,
-                     placeholder: &'static str,
-                     masked: bool,
-                     window: &mut Window,
-                     cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .masked(masked)
-                    .default_value(value)
-            })
-        };
-        VoiceSettingsPanel {
-            kind: voice::kind_of(cfg),
-            base_url: field(base, "https://host/v1", false, window, cx),
-            model: field(model, "whisper-1", false, window, cx),
-            key_env: field(env, "e.g. OPENAI_API_KEY", false, window, cx),
-            key: field(key, "sk-…  (stored in plain text)", true, window, cx),
-            language: field(
-                cfg.language.clone().unwrap_or_default(),
-                "auto (e.g. en)",
-                false,
-                window,
-                cx,
-            ),
-            model_path: field(path, "/path/to/ggml-base.en.bin", false, window, cx),
-        }
-    }
-
-    /// A provider button: load that provider's preset into the fields.
-    pub(super) fn choose_provider(
-        &mut self,
-        kind: ProviderKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(p) = &self.voice.settings else {
-            return;
-        };
-        let current = self.panel_config(p, cx);
-        let next = voice::with_kind(&current, kind);
-        let mut panel = self.settings_panel(&next, window, cx);
-        panel.kind = kind;
-        self.voice.settings = Some(panel);
-        cx.notify();
-    }
-
-    fn panel_config(&self, p: &VoiceSettingsPanel, cx: &gpui::App) -> VoiceConfig {
-        let text = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
-        let opt = |s: String| (!s.is_empty()).then_some(s);
-        let mut cfg = Settings::load().voice;
-        cfg.language = opt(text(&p.language));
-        cfg.provider = match p.kind {
-            ProviderKind::Local => VoiceProvider::Local {
-                model_path: text(&p.model_path).into(),
-            },
-            _ => VoiceProvider::Api {
-                base_url: text(&p.base_url),
-                model: text(&p.model),
-                api_key_env: opt(text(&p.key_env)),
-                api_key: opt(text(&p.key)),
-            },
-        };
-        cfg
-    }
-
-    pub(super) fn save_voice_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = &self.voice.settings else {
-            return;
-        };
-        let cfg = self.panel_config(p, cx);
-        if let VoiceProvider::Api { base_url, .. } = &cfg.provider
-            && base_url.is_empty()
-        {
-            self.toast("Voice settings: the API URL is empty.", cx);
-            return;
-        }
-        Settings::update(|s| s.voice = cfg);
-        self.voice.settings = None;
         cx.notify();
     }
 }

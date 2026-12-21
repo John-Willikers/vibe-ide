@@ -63,8 +63,14 @@ impl Workspace {
                             this.refocus_terminal(cx);
                         }
                         let id = info.id.clone();
+                        let to_chat = info.view != vibe_proto::ViewMode::Chat
+                            && crate::app_settings::get(cx).sessions.default_view
+                                == crate::settings::DefaultView::Chat;
                         this.apply_session(info, Source::Reply(stamp), cx);
                         this.select_session(id, cx);
+                        if to_chat {
+                            this.toggle_selected_view(Some(vibe_proto::ViewMode::Chat), cx);
+                        }
                     }
                     Ok(other) => {
                         this.fail_create(format!("unexpected reply: {other:?}"), dialog_open, cx)

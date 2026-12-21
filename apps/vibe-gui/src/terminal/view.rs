@@ -2,9 +2,10 @@
 //! [`TermModel`], the stream position and the PTY channel binding; input
 //! and resizes go out through an ordered outbox.
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -15,12 +16,11 @@ use gpui::{
     Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Subscription,
     Task, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
-use gpui_component::{WindowExt, notification::Notification};
+use gpui_component::{ActiveTheme, WindowExt, notification::Notification};
 use vibe_proto::{ClientMsg, ErrorCode};
 use vibe_term::{
-    CursorShape, Frame, MouseEvent as TermMouseEvent, MouseEventKind, Palette, Rgb, SelectionKind,
-    Side, TermMode, TermModel, UnderlineKind, ViewportPoint, encode_focus, encode_mouse,
-    encode_paste,
+    CursorShape, Frame, MouseEvent as TermMouseEvent, MouseEventKind, Rgb, SelectionKind, Side,
+    TermMode, TermModel, UnderlineKind, ViewportPoint, encode_focus, encode_mouse, encode_paste,
 };
 use vibe_transport::TransportError;
 
@@ -30,11 +30,13 @@ use super::font;
 use super::geometry::{self, Half};
 use super::glyphs;
 use super::keys::{self, KeyAction, KeyMods};
+use super::palette;
 use super::router::TerminalRouter;
 use super::runs::{self, CursorCell, RowRuns};
-use super::settings;
+use super::settings::{self, TermConfig};
 use super::stream::{self, Accept, StreamState};
 use crate::events::PtyChunk;
+use crate::settings::CursorStyle as CursorPref;
 
 /// Delay before telling the PTY about a new size (window drags resize
 /// continuously; the agent redraws once).
@@ -43,6 +45,8 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
 const CLIPBOARD_LIMIT: usize = 1 << 20;
 /// Size before the first layout (and before any sibling terminal was laid out).
 const INITIAL_GRID: (u16, u16) = (120, 36);
+/// Cursor blink half-period.
+const BLINK: Duration = Duration::from_millis(530);
 
 /// Emitted to the session view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,9 +56,11 @@ pub enum TerminalEvent {
     Bell,
 }
 
-/// Font and cell metrics, measured once per view.
+/// Font and cell metrics, measured per view when the font settings change.
 #[derive(Clone)]
 pub(super) struct Metrics {
+    /// The settings these were measured for.
+    pub key: (Option<String>, u32, u32),
     pub font: Font,
     pub font_size: Pixels,
     pub cell_w: Pixels,
@@ -125,6 +131,13 @@ pub struct TerminalView {
     marked: Option<String>,
     rows: RowRuns,
     text_runs: Vec<TextRun>,
+    /// The palette in use is the dark one.
+    dark: Option<bool>,
+    /// Settings as of the last layout.
+    config: TermConfig,
+    /// Blinking: the cursor is drawn in this half-period.
+    blink_on: bool,
+    blink_task: Option<Task<()>>,
     _release: Subscription,
 }
 
@@ -140,77 +153,83 @@ fn hsla(c: Rgb) -> Hsla {
     .into()
 }
 
-const fn hex(h: u32) -> Rgb {
-    Rgb {
-        r: (h >> 16) as u8,
-        g: (h >> 8) as u8,
-        b: h as u8,
-    }
+/// Installed font families, listed once per process.
+fn available_fonts(window: &Window) -> &'static [String] {
+    static ALL: OnceLock<Vec<String>> = OnceLock::new();
+    ALL.get_or_init(|| window.text_system().all_font_names())
 }
 
-/// Dark palette with ANSI colors readable on the dark background (the
-/// xterm defaults' blue is nearly invisible there).
-fn gui_palette() -> Palette {
-    Palette {
-        foreground: hex(0xd4d4d4),
-        background: hex(0x1e1e1e),
-        cursor: hex(0xd4d4d4),
-        ansi: [
-            hex(0x000000),
-            hex(0xcd3131),
-            hex(0x0dbc79),
-            hex(0xe5e510),
-            hex(0x2472c8),
-            hex(0xbc3fbc),
-            hex(0x11a8cd),
-            hex(0xe5e5e5),
-            hex(0x666666),
-            hex(0xf14c4c),
-            hex(0x23d18b),
-            hex(0xf5f543),
-            hex(0x3b8eea),
-            hex(0xd670d6),
-            hex(0x29b8db),
-            hex(0xffffff),
-        ],
+/// `(family, fallbacks)` for a wanted family (`None`: automatic), chosen
+/// once per wanted family.
+pub(crate) fn font_choice_for(window: &Window, wanted: Option<&str>) -> (String, Vec<String>) {
+    type Choices = HashMap<Option<String>, (String, Vec<String>)>;
+    static CHOICES: OnceLock<Mutex<Choices>> = OnceLock::new();
+    let key = wanted.map(str::to_string);
+    let cache = CHOICES.get_or_init(Default::default);
+    if let Some(c) = cache.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return c;
     }
+    let available = available_fonts(window);
+    let family = font::pick_family(available, wanted, font::PREFERRED);
+    let fallbacks = font::pick_fallbacks(available, &family);
+    log::info!(
+        "terminal font: {family} (fallbacks: {})",
+        fallbacks.join(", ")
+    );
+    let choice = (family, fallbacks);
+    if let Ok(mut m) = cache.lock() {
+        m.insert(key, choice.clone());
+    }
+    choice
 }
 
-const SELECTION_BG: Rgb = Rgb {
-    r: 0x26,
-    g: 0x4f,
-    b: 0x78,
-};
+/// The terminal font per the current settings (the diff view uses it too).
+pub(crate) fn font_choice(window: &Window, cx: &App) -> (String, Vec<String>) {
+    let cfg = current_config(cx);
+    font_choice_for(window, cfg.family.as_deref())
+}
 
-/// `(family, fallbacks)` chosen once per process.
-pub(crate) fn font_choice(window: &Window) -> &'static (String, Vec<String>) {
-    static CHOICE: OnceLock<(String, Vec<String>)> = OnceLock::new();
-    CHOICE.get_or_init(|| {
-        let available = window.text_system().all_font_names();
-        let wanted = std::env::var("VIBE_TERM_FONT").ok();
-        let family = font::pick_family(&available, wanted.as_deref(), font::PREFERRED);
-        let fallbacks = font::pick_fallbacks(&available, &family);
-        log::info!(
-            "terminal font: {family} (fallbacks: {})",
-            fallbacks.join(", ")
-        );
-        (family, fallbacks)
+/// The environment variables that override terminal settings, read once.
+fn env_var(key: &str) -> Option<String> {
+    static ENV: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        [
+            "VIBE_TERM_FONT",
+            "VIBE_TERM_FONT_SIZE",
+            "VIBE_TERM_SCROLLBACK",
+        ]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
+        .collect()
     })
+    .get(key)
+    .cloned()
 }
 
-fn measure(window: &Window) -> Metrics {
-    let (family, fallbacks) = font_choice(window);
+/// Terminal settings now (settings file + environment).
+pub(crate) fn current_config(cx: &App) -> TermConfig {
+    settings::resolve(&crate::app_settings::get(cx).terminal, env_var)
+}
+
+fn metrics_key(cfg: &TermConfig) -> (Option<String>, u32, u32) {
+    (
+        cfg.family.clone(),
+        cfg.font_size.to_bits(),
+        cfg.line_height.to_bits(),
+    )
+}
+
+fn measure(window: &Window, cfg: &TermConfig) -> Metrics {
+    let (family, fallbacks) = font_choice_for(window, cfg.family.as_deref());
     let font = Font {
-        family: family.clone().into(),
+        family: family.into(),
         // Ligatures would merge cells ("->" into one glyph).
         features: FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)])),
-        fallbacks: Some(FontFallbacks::from_fonts(fallbacks.clone())),
+        fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
     };
-    let font_size = px(font::size_from_env(
-        std::env::var("VIBE_TERM_FONT_SIZE").ok().as_deref(),
-    ));
+    let font_size = px(cfg.font_size);
     let ts = window.text_system();
     let id = ts.resolve_font(&font);
     let cell_w = ts
@@ -219,8 +238,9 @@ fn measure(window: &Window) -> Metrics {
         .unwrap_or(font_size * 0.6);
     let natural = ts.ascent(id, font_size) + ts.descent(id, font_size);
     // Whole pixels so rows don't leave seams between background runs.
-    let cell_h = natural.max(font_size * 1.15).ceil();
+    let cell_h = (natural.max(font_size * 1.15) * cfg.line_height).ceil();
     Metrics {
+        key: metrics_key(cfg),
         font,
         font_size,
         cell_w,
@@ -239,15 +259,14 @@ impl TerminalView {
         let (cols, rows) = router.last_grid().unwrap_or(INITIAL_GRID);
         router.register_view(&session_id, cx.entity().downgrade());
         let release = cx.on_release(|this: &mut Self, _cx: &mut App| this.release());
+        let config = current_config(cx);
+        let dark = cx.theme().is_dark();
         let mut view = Self {
             session_id,
             router,
             model: {
-                let scrollback = settings::scrollback_from_env(
-                    std::env::var("VIBE_TERM_SCROLLBACK").ok().as_deref(),
-                );
-                let mut m = TermModel::new(cols, rows, scrollback);
-                m.set_palette(gui_palette());
+                let mut m = TermModel::new(cols, rows, config.scrollback);
+                m.set_palette(palette::for_theme(dark));
                 m
             },
             frame: Frame::default(),
@@ -274,6 +293,10 @@ impl TerminalView {
             marked: None,
             rows: RowRuns::default(),
             text_runs: Vec::new(),
+            dark: Some(dark),
+            config,
+            blink_on: true,
+            blink_task: None,
             _release: release,
         };
         view.attach(None, cx);
@@ -539,7 +562,39 @@ impl TerminalView {
         if let Some(bytes) = encode_focus(focused, self.model.mode()) {
             self.send_input_raw(bytes, cx);
         }
+        self.focused = focused;
+        self.restart_blink(cx);
         cx.notify();
+    }
+
+    /// Show the cursor now and (re)start blinking when it should blink:
+    /// focused, with the setting on. Typing restarts the period.
+    fn restart_blink(&mut self, cx: &mut Context<Self>) {
+        self.blink_on = true;
+        if !(self.focused && self.config.cursor_blink && !self.exited) {
+            self.blink_task = None;
+            return;
+        }
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK).await;
+                let go_on = this
+                    .update(cx, |this, cx| {
+                        if !(this.focused && this.config.cursor_blink) {
+                            this.blink_on = true;
+                            cx.notify();
+                            return false;
+                        }
+                        this.blink_on = !this.blink_on;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    break;
+                }
+            }
+        }));
     }
 
     /// The agent moved back into the terminal (chat → console switch):
@@ -662,7 +717,25 @@ impl TerminalView {
         // Focus reports are sent by the focus listeners; this only picks
         // the cursor style.
         self.focused = focused;
-        let m = self.metrics.get_or_insert_with(|| measure(window)).clone();
+        let config = current_config(cx);
+        if config != self.config {
+            let blink_changed = config.cursor_blink != self.config.cursor_blink;
+            self.config = config;
+            if blink_changed {
+                self.restart_blink(cx);
+            }
+        }
+        let dark = cx.theme().is_dark();
+        if self.dark != Some(dark) {
+            self.dark = Some(dark);
+            self.model.set_palette(palette::for_theme(dark));
+            self.model.render_into(&mut self.frame);
+        }
+        let key = metrics_key(&self.config);
+        if self.metrics.as_ref().is_none_or(|m| m.key != key) {
+            self.metrics = Some(measure(window, &self.config));
+        }
+        let m = self.metrics.clone().expect("measured above");
         self.grid_origin = bounds.origin;
         let (cols, rows) = geometry::grid_size(
             bounds.size.width.as_f32(),
@@ -719,13 +792,25 @@ impl TerminalView {
         // Cursor: a focused block inverts its cell; other shapes overlay.
         let cur = f.cursor;
         // No cursor once the agent is gone: nothing reads input there.
-        let show_cursor = cur.visible && !self.exited && cur.row < f.rows && cur.col < f.cols;
+        let show_cursor = cur.visible
+            && !self.exited
+            && cur.row < f.rows
+            && cur.col < f.cols
+            && (self.blink_on || !self.focused);
+        // The user's cursor shape replaces the default block (programs that
+        // ask for a bar or an underline keep theirs).
+        let shape = match (cur.shape, self.config.cursor_style) {
+            (CursorShape::Block, CursorPref::Bar) => CursorShape::Beam,
+            (CursorShape::Block, CursorPref::Underline) => CursorShape::Underline,
+            (shape, _) => shape,
+        };
+        let dark = self.dark.unwrap_or(true);
         let width = if cur.wide { 2 } else { 1 };
         let mut invert: Option<(usize, CursorCell)> = None;
         if show_cursor {
             let at = cell_origin(cur.row, cur.col);
             let w = cw * width as f32;
-            match cur.shape {
+            match shape {
                 CursorShape::Block if self.focused && self.marked.is_none() => {
                     let under = f.cell(cur.row, cur.col);
                     invert = Some((
@@ -762,7 +847,7 @@ impl TerminalView {
                 |c| f.zerowidth_of(c),
                 glyphs::is_custom,
                 default_bg,
-                SELECTION_BG,
+                palette::selection_bg(dark),
                 cursor,
                 &mut self.rows,
             );
@@ -877,6 +962,9 @@ impl TerminalView {
             self.model.mode(),
             self.model.has_selection(),
         );
+        if self.config.cursor_blink {
+            self.restart_blink(cx);
+        }
         match action {
             KeyAction::Copy => self.copy_selection(cx),
             KeyAction::Paste => self.paste_clipboard(cx),
@@ -1059,9 +1147,12 @@ impl TerminalView {
         let cell = self.cell_of(ev.position);
         if self.mouse.selecting {
             self.mouse.selecting = false;
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if let Some(text) = self.model.selection_text() {
-                cx.write_to_primary(ClipboardItem::new_string(text));
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+                if self.config.copy_on_select {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
             }
             cx.notify();
             return;

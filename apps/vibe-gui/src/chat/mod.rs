@@ -23,7 +23,7 @@ mod view;
 pub mod voice;
 mod voice_ui;
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, actions};
 
 pub use view::{ChatView, ChatViewEvent};
 
@@ -37,15 +37,7 @@ actions!(
     ]
 );
 
-/// Key bindings: Ctrl+Shift+J (Cmd+Shift+J on macOS only) toggles Console/Chat
-/// anywhere in a workspace; Ctrl+Shift+Space toggles the mic in the chat.
-pub fn init(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let toggle = "cmd-shift-j";
-    #[cfg(not(target_os = "macos"))]
-    let toggle = "ctrl-shift-j";
-    cx.bind_keys([
-        KeyBinding::new(toggle, ToggleChatView, None),
-        KeyBinding::new("ctrl-shift-space", ToggleVoice, Some("ChatView")),
-    ]);
-}
+/// Chat setup. Its key bindings (Ctrl+Shift+J toggles Console/Chat
+/// anywhere, Ctrl+Shift+Space the mic in the composer) are part of the
+/// app keymap ([`crate::commands`]).
+pub fn init(_cx: &mut App) {}
