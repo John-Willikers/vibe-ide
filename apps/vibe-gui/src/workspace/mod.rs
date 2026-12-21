@@ -42,8 +42,8 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    AgentEvent, ArchivedSession, ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo,
-    SessionStatus,
+    AgentEvent, AgentInfo, ArchivedSession, ClientMsg, FileScope, ProjectInfo, ServerMsg,
+    SessionInfo, SessionStatus,
 };
 
 use crate::backend::{Backend, error_text};
@@ -78,7 +78,9 @@ pub struct Workspace {
     window: AnyWindowHandle,
     backend: Option<Backend>,
     host: String,
-    agents: Vec<SharedString>,
+    /// Agents the daemon offers (refreshed when the New session dialog
+    /// opens).
+    agents: Vec<AgentInfo>,
     default_agent: SharedString,
     project: ProjectInfo,
     /// Tabs: this project's live sessions in creation order.
@@ -149,11 +151,7 @@ impl Workspace {
         let mut ws = Self {
             window: window.window_handle(),
             host: welcome.host.clone(),
-            agents: welcome
-                .agents
-                .iter()
-                .map(|a| SharedString::from(a.name.clone()))
-                .collect(),
+            agents: welcome.agents.clone(),
             default_agent: welcome.default_agent.clone().into(),
             terminals: TerminalRouter::new(Some(backend.clone())),
             backend: Some(backend),
@@ -560,6 +558,12 @@ impl Workspace {
         to: Option<vibe_proto::ViewMode>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(s) = self.selected_session()
+            && agents::is_chat_only(&self.agents, &s.agent)
+        {
+            // ACP agents have no console.
+            return;
+        }
         if let Some(id) = &self.selected {
             self.view_switched
                 .insert(id.clone(), std::time::Instant::now());

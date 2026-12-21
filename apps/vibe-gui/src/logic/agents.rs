@@ -1,8 +1,9 @@
-//! Agent badges and attention rules (hook telemetry, Phase 4).
+//! Agent badges and attention rules (hook telemetry, Phase 4), and which
+//! agent CLIs sessions can run (Phase 8).
 
 use std::collections::BTreeMap;
 
-use vibe_proto::{AgentRef, ChangedFile, SessionStatus};
+use vibe_proto::{AgentInfo, AgentProtocol, AgentRef, ChangedFile, SessionStatus};
 
 /// Number of badge colors for sub-agents ([`badge_color`] indexes them).
 pub const BADGE_COLORS: usize = 8;
@@ -36,7 +37,10 @@ pub fn badge_letter(agent: &AgentRef) -> char {
 
 /// Tooltip: "main agent" or "<agent_type> (<short id>)".
 pub fn badge_tooltip(agent: &AgentRef, uncertain: bool) -> String {
-    let who = if agent.is_main() {
+    let who = if agent.is_main() && agent.kind != AgentRef::MAIN {
+        // An ACP agent's edits: `{ main, <agent name> }`.
+        format!("{} (main agent)", agent.kind)
+    } else if agent.is_main() {
         "main agent".to_string()
     } else {
         let short: String = agent.id.chars().take(7).collect();
@@ -115,6 +119,32 @@ pub fn attention_text(label: &str, why: Attention, message: Option<&str>) -> Str
     }
 }
 
+/// The agent Claude Code sessions run by default; other agents get a name
+/// badge on their session tab.
+pub const CLAUDE: &str = "claude";
+
+/// Whether sessions of agent `name` are chat-only (ACP agents have no
+/// console). Unknown agents aren't.
+pub fn is_chat_only(agents: &[AgentInfo], name: &str) -> bool {
+    agents
+        .iter()
+        .any(|a| a.name == name && a.protocol == AgentProtocol::Acp)
+}
+
+/// The name badge on a session tab: none for Claude Code.
+pub fn tab_badge(agent: &str) -> Option<&str> {
+    (agent != CLAUDE).then_some(agent)
+}
+
+/// Which agent the New session dialog preselects: the project's default,
+/// else the daemon's, when it is listed and available.
+pub fn preselect(agents: &[AgentInfo], project: Option<&str>, daemon: &str) -> Option<usize> {
+    [project, Some(daemon)]
+        .into_iter()
+        .flatten()
+        .find_map(|name| agents.iter().position(|a| a.name == name && a.available))
+}
+
 #[cfg(test)]
 mod tests {
     use vibe_proto::FileStatus;
@@ -166,6 +196,12 @@ mod tests {
             "general-purpose (a51a98a)"
         );
         assert!(badge_tooltip(&AgentRef::main(), true).contains("probably"));
+        let gemini = AgentRef {
+            id: "main".into(),
+            kind: "gemini".into(),
+        };
+        assert_eq!(badge_tooltip(&gemini, false), "gemini (main agent)");
+        assert_eq!(badge_letter(&gemini), 'M');
     }
 
     #[test]
@@ -227,5 +263,47 @@ mod tests {
             attention_text("Fix parser", Attention::NeedsInput, Some(" ")),
             "Fix parser needs your input"
         );
+    }
+
+    fn info(name: &str, protocol: AgentProtocol, available: bool) -> AgentInfo {
+        AgentInfo {
+            name: name.into(),
+            command: name.into(),
+            protocol,
+            available,
+            reason: None,
+            builtin: true,
+            config: vibe_proto::AgentConfig {
+                name: name.into(),
+                command: name.into(),
+                protocol,
+                args: vec![],
+                resume_args: vec![],
+                acp_args: vec![],
+                claude_hooks: false,
+                session_prompt: false,
+            },
+        }
+    }
+
+    #[test]
+    fn chat_only_badges_and_preselection() {
+        let agents = vec![
+            info("claude", AgentProtocol::Claude, true),
+            info("gemini", AgentProtocol::Acp, true),
+            info("codex", AgentProtocol::Acp, false),
+            info("aider", AgentProtocol::Pty, true),
+        ];
+        assert!(is_chat_only(&agents, "gemini"));
+        assert!(!is_chat_only(&agents, "claude"));
+        assert!(!is_chat_only(&agents, "aider"));
+        assert!(!is_chat_only(&agents, "unknown"));
+        assert_eq!(tab_badge("claude"), None);
+        assert_eq!(tab_badge("gemini"), Some("gemini"));
+        assert_eq!(preselect(&agents, Some("gemini"), "claude"), Some(1));
+        // An unavailable project default falls back to the daemon's.
+        assert_eq!(preselect(&agents, Some("codex"), "claude"), Some(0));
+        assert_eq!(preselect(&agents, None, "aider"), Some(3));
+        assert_eq!(preselect(&agents, None, "codex"), None);
     }
 }
