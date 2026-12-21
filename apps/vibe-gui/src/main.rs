@@ -1,10 +1,14 @@
+// Release builds on Windows are GUI programs: no console window opens with
+// them. Logs go to a file instead (see vibe_gui::logging).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 use clap::Parser;
-use vibe_gui::{app, backend, cli};
+use vibe_gui::{app, backend, cli, logging};
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    logging::init(logging::console_requested());
     let args = cli::Cli::parse();
     let target = match args.target() {
         Ok(t) => t,

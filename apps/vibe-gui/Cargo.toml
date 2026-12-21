@@ -67,6 +67,16 @@ vibe-voice = { path = "../../crates/vibe-voice" }
 # Local speech-to-text with whisper.cpp (needs cmake and a C++ toolchain).
 local-whisper = ["vibe-voice/local-whisper"]
 
+# Windows: point stdout/stderr at the log file or the parent console
+# (src/logging.rs). Already in the tree via tokio/gpui.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+# Windows icon + version info (build.rs). gpui already pulls this exact
+# version for its manifest.
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dev-dependencies]
 tempfile.workspace = true
 # Diff fixtures built by the real row model.

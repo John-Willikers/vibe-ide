@@ -14,6 +14,7 @@
 //! - [`badges`]: agent badges and pulsing dots (hook telemetry).
 
 pub mod app;
+pub mod app_icon;
 pub mod backend;
 pub mod badges;
 pub mod bootstrap;
@@ -22,6 +23,7 @@ pub mod cli;
 pub mod diff_view;
 pub mod events;
 pub mod host_picker;
+pub mod logging;
 pub mod logic;
 pub mod modal;
 pub mod project_list;

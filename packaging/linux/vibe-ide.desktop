@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vibe IDE
+GenericName=IDE
+Comment=Vibe coding IDE: AI agent sessions in git worktrees
+Exec=@EXEC@
+Icon=vibe-ide
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=vibe-ide

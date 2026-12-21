@@ -1,8 +1,16 @@
 name: Release
 
 # Push a tag like `v0.1.0` to build every platform and publish a GitHub
-# Release. Run it by hand (workflow_dispatch) to get the archives as
-# workflow artifacts without publishing anything.
+# Release:
+#   VibeIDE-Setup-<version>-x86_64.exe              Windows installer
+#   vibe-ide-<version>-windows-x86_64-portable.zip  Windows, no install
+#   vibe-ide-<version>-macos-arm64.zip              "Vibe IDE.app"
+#   vibe-ide-<version>-macos-x86_64.zip             "Vibe IDE.app"
+#   vibe-ide-<version>-linux-x86_64.tar.gz          with install.sh
+#   vibed-linux-x86_64, vibed-linux-aarch64         the server daemon
+#   SHA256SUMS
+# Run it by hand (workflow_dispatch) to get the same files as workflow
+# artifacts without publishing anything. Packaging lives in packaging/.
 on:
   push:
     tags: ["v*"]
@@ -10,12 +18,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 permissions:
   contents: write
 
 jobs:
-  # The Linux daemon that ships in every archive: the GUI uploads it to
+  # The Linux daemon that ships in every package: the GUI uploads it to
   # servers that lack a matching one. cargo-zigbuild against glibc 2.31 so
   # it runs on servers as old as Ubuntu 20.04; x86_64 and aarch64.
   vibed-linux:
@@ -54,23 +63,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GUI only: the daemon is unix-only. Console subsystem on purpose:
-          # the ssh child process needs a console to attach to.
+          # GUI only: the daemon is unix-only. Release builds use the
+          # windows subsystem (no console); logs go to a file.
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            packages: -p vibe-gui
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
+            packages: -p vibe-gui -p vibed
           # Cross-compiled on the Apple Silicon runner.
           - name: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
+            packages: -p vibe-gui -p vibed
           # The GUI is built natively; its local vibed is the portable
           # vibed-linux-x86_64.
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            packages: -p vibe-gui
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -89,17 +102,8 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libasound2-dev \
             libx11-xcb-dev libxcb-xkb-dev
 
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui
-
-      - name: Build (macOS)
-        if: runner.os == 'macOS'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui -p vibed
-
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.packages }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -110,67 +114,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="vibe-ide-${{ matrix.name }}"
-          out="dist/$name"
-          mkdir -p "$out"
           bin="target/${{ matrix.target }}/release"
-          case "${{ runner.os }}" in
-            Windows) cp "$bin/vibe-gui.exe" "$out/" ;;
-            macOS) cp "$bin/vibe-gui" "$bin/vibed" "$out/" ;;
-            Linux)
-              cp "$bin/vibe-gui" "$out/"
-              cp vibed-linux/vibed-linux-x86_64 "$out/vibed"
-              ;;
+          case "${{ matrix.name }}" in
+            windows-*) packaging/windows/package.sh "$bin" vibed-linux ;;
+            macos-arm64) packaging/macos/package.sh "$bin" vibed-linux arm64 ;;
+            macos-x86_64) packaging/macos/package.sh "$bin" vibed-linux x86_64 ;;
+            linux-*) packaging/linux/package.sh "$bin" vibed-linux ;;
           esac
-          cp vibed-linux/vibed-linux-x86_64 vibed-linux/vibed-linux-aarch64 "$out/"
-          chmod 755 "$out"/vibed*
-          cat > "$out/README.txt" <<'EOF'
-          Vibe IDE - https://github.com/John-Willikers/vibe-ide
-
-          vibe-gui              the desktop app
-          vibed                 the daemon for local mode (Linux/macOS only)
-          vibed-linux-x86_64,   the daemon for Linux servers; vibe-gui
-          vibed-linux-aarch64   uploads it for you (keep them next to vibe-gui)
-
-          Remote (any OS): run vibe-gui and pick a host, or
-            vibe-gui --remote <ssh-host>
-          where <ssh-host> is a host or alias from your ssh config (the same
-          name you use with VS Code Remote-SSH). Key-based ssh auth is required.
-          vibe-gui installs or upgrades ~/.vibe/bin/vibed on the server itself.
-
-          Local (Linux/macOS): run vibe-gui and pick "This computer"; it starts
-          the vibed next to it.
-
-          macOS: if Gatekeeper blocks it, run
-            xattr -d com.apple.quarantine vibe-gui vibed
-          Windows: SmartScreen may warn on first run: More info -> Run anyway.
-          EOF
-          cd dist
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            7z a "$name.zip" "$name" >/dev/null
-          else
-            tar czf "$name.tar.gz" "$name"
-          fi
-          ls -l
 
       - uses: actions/upload-artifact@v4
         with:
           name: vibe-ide-${{ matrix.name }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
+  # Collect everything, checksum it, and (on a tag only) publish.
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          chmod 755 vibed-linux-*
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-ide-release
+          path: dist/*
+          if-no-files-found: error
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           files: dist/*
           generate_release_notes: true

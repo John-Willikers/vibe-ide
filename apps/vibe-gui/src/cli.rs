@@ -26,6 +26,12 @@ pub struct Cli {
     /// this executable, else `vibed` on PATH.
     #[arg(long, value_name = "PATH")]
     pub vibed: Option<PathBuf>,
+
+    /// Windows: write logs to the terminal that started vibe-gui instead of
+    /// %LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log (same as
+    /// VIBE_GUI_CONSOLE=1). Read in main before parsing; no effect elsewhere.
+    #[arg(long)]
+    pub console: bool,
 }
 
 /// Which daemon the GUI talks to.
