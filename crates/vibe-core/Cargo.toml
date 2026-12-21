@@ -2,5 +2,17 @@
 name = "vibe-core"
 version.workspace = true
 edition.workspace = true
+description = "Core daemon logic for vibed: config, projects, sessions"
 
 [dependencies]
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+vibe-git.workspace = true
+vibe-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

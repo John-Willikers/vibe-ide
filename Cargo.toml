@@ -33,3 +33,6 @@ serde_bytes = "=0.11.19"
 anyhow = "=1.0.105"
 tempfile = "=3.27.0"
 vibe-proto = { path = "crates/vibe-proto" }
+vibe-git = { path = "crates/vibe-git" }
+toml = "=1.2.3"
+dirs = "=7.0.0"

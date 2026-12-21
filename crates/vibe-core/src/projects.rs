@@ -1,0 +1,404 @@
+//! Projects on a host: every non-hidden folder in the projects root, plus
+//! "external" folders registered from elsewhere on disk.
+//!
+//! Persistent state lives in `<state_dir>/projects.json`:
+//!
+//! ```json
+//! { "external": [{ "id": "ext-foo", "path": "/home/me/foo" }],
+//!   "last_opened": { "my-app": 1766300000 } }
+//! ```
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use vibe_git::GitBackend;
+use vibe_proto::ProjectInfo;
+
+use crate::config::Config;
+use crate::error::{CoreError, Result};
+
+const REGISTRY_FILE: &str = "projects.json";
+const EXTERNAL_PREFIX: &str = "ext-";
+const MAX_NAME_LEN: usize = 100;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Registry {
+    #[serde(default)]
+    external: Vec<ExternalEntry>,
+    /// Project id -> unix seconds. Entries for projects that no longer exist
+    /// are kept (harmless, and they come back if the folder does).
+    #[serde(default)]
+    last_opened: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExternalEntry {
+    id: String,
+    path: PathBuf,
+}
+
+/// Where a project id points.
+struct Resolved {
+    id: String,
+    name: String,
+    path: PathBuf,
+    external: bool,
+}
+
+/// Lists, creates, registers and opens projects. Shareable behind `Arc`;
+/// every method is blocking.
+pub struct ProjectManager {
+    config: Config,
+    /// Canonical projects root, for comparing against canonicalized paths.
+    root: PathBuf,
+    git: Arc<dyn GitBackend>,
+    registry: Mutex<Registry>,
+}
+
+impl ProjectManager {
+    /// Ensures the configured directories exist and loads the registry.
+    /// A corrupted `projects.json` is an error; it is never overwritten.
+    pub fn new(config: Config, git: Arc<dyn GitBackend>) -> Result<Self> {
+        config.ensure_dirs()?;
+        let root = fs::canonicalize(&config.projects_root)?;
+        let registry = load_registry(&config.state_dir.join(REGISTRY_FILE))?;
+        Ok(Self {
+            config,
+            root,
+            git,
+            registry: Mutex::new(registry),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// All projects, most recently opened first, then by name.
+    /// `active_sessions` is always 0 here; the session layer fills it in.
+    pub fn list(&self) -> Result<Vec<ProjectInfo>> {
+        let reg = self.lock().clone();
+        let mut out = Vec::new();
+
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue; // ids are strings; skip non-UTF-8 names
+            };
+            if !is_listable_name(&name) || !entry.path().is_dir() {
+                continue;
+            }
+            out.push(Resolved {
+                id: name.clone(),
+                name,
+                path: self.root.join(entry.file_name()),
+                external: false,
+            });
+        }
+        for ext in &reg.external {
+            if ext.path.is_dir() {
+                out.push(external_resolved(ext));
+            }
+        }
+
+        let mut infos: Vec<_> = out.into_iter().map(|r| self.info(r, &reg)).collect();
+        infos.sort_by(|a, b| {
+            b.last_opened
+                .cmp(&a.last_opened)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(infos)
+    }
+
+    /// `mkdir <root>/<name>` + `git init -b master` + empty initial commit,
+    /// then mark it opened.
+    pub fn create(&self, name: &str) -> Result<ProjectInfo> {
+        validate_name(name)?;
+        if self.lock().external.iter().any(|e| e.id == name) {
+            return Err(CoreError::AlreadyExists(name.to_string()));
+        }
+        let path = self.root.join(name);
+        // create_dir (not _all) is the atomic existence check.
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CoreError::AlreadyExists(name.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if let Err(e) = self.git.init_repo(&path) {
+            // We just created this directory, so removing it is safe.
+            let _ = fs::remove_dir_all(&path);
+            return Err(e.into());
+        }
+        self.touch(name)
+    }
+
+    /// Register a git repo that lives outside the projects root, without
+    /// moving it. Paths inside the root resolve to that internal project.
+    pub fn add_existing(&self, path: &Path) -> Result<ProjectInfo> {
+        let canon = fs::canonicalize(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => CoreError::NotFound(path.display().to_string()),
+            _ => e.into(),
+        })?;
+        if !canon.is_dir() {
+            return Err(invalid_path(&canon, "not a directory"));
+        }
+
+        if let Ok(rel) = canon.strip_prefix(&self.root) {
+            let Some(Component::Normal(first)) = rel.components().next() else {
+                return Err(invalid_path(&canon, "this is the projects root itself"));
+            };
+            let first = first.to_string_lossy();
+            if first.starts_with('.') {
+                return Err(invalid_path(
+                    &canon,
+                    "hidden folders in the projects root are not projects",
+                ));
+            }
+            return self.get(&first);
+        }
+
+        // Bind the id first so the registry guard is dropped before `get`
+        // locks it again.
+        let registered = self.registered_id(&canon);
+        if let Some(id) = registered {
+            return self.get(&id);
+        }
+        if !self.git.is_repo(&canon) {
+            return Err(CoreError::NotAGitRepo(canon));
+        }
+
+        let mut reg = self.lock();
+        // Re-check under the lock: another caller may have raced us here.
+        if let Some(existing) = reg.external.iter().find(|e| e.path == canon) {
+            let r = external_resolved(existing);
+            return Ok(self.info(r, &reg));
+        }
+        let id = self.unique_external_id(&reg, &canon);
+        let mut next = reg.clone();
+        next.external.push(ExternalEntry {
+            id: id.clone(),
+            path: canon.clone(),
+        });
+        self.persist(&next)?;
+        *reg = next;
+        let r = Resolved {
+            id,
+            name: display_name(&canon),
+            path: canon,
+            external: true,
+        };
+        Ok(self.info(r, &reg))
+    }
+
+    pub fn get(&self, id: &str) -> Result<ProjectInfo> {
+        let reg = self.lock().clone();
+        let r = self.resolve(id, &reg)?;
+        Ok(self.info(r, &reg))
+    }
+
+    /// [`get`](Self::get) and record that the project was opened now.
+    pub fn open(&self, id: &str) -> Result<ProjectInfo> {
+        self.resolve(id, &self.lock().clone())?;
+        self.touch(id)
+    }
+
+    pub fn path_of(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.resolve(id, &self.lock().clone())?.path)
+    }
+
+    // ------------------------------------------------------------ internals
+
+    fn lock(&self) -> MutexGuard<'_, Registry> {
+        // The registry is only ever replaced wholesale after a successful
+        // persist, so a panic elsewhere can't leave it half-updated.
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn registered_id(&self, canon: &Path) -> Option<String> {
+        self.lock()
+            .external
+            .iter()
+            .find(|e| e.path == canon)
+            .map(|e| e.id.clone())
+    }
+
+    fn resolve(&self, id: &str, reg: &Registry) -> Result<Resolved> {
+        if is_listable_name(id) {
+            let path = self.root.join(id);
+            if path.is_dir() {
+                return Ok(Resolved {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    path,
+                    external: false,
+                });
+            }
+        }
+        reg.external
+            .iter()
+            .find(|e| e.id == id && e.path.is_dir())
+            .map(external_resolved)
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))
+    }
+
+    fn info(&self, r: Resolved, reg: &Registry) -> ProjectInfo {
+        // A broken repo shouldn't hide the project; it just shows no branch.
+        let branch = if self.git.is_repo(&r.path) {
+            self.git.current_branch(&r.path).ok().flatten()
+        } else {
+            None
+        };
+        ProjectInfo {
+            last_opened: reg.last_opened.get(&r.id).copied(),
+            id: r.id,
+            name: r.name,
+            path: r.path.to_string_lossy().into_owned(),
+            branch,
+            active_sessions: 0,
+            external: r.external,
+        }
+    }
+
+    /// Set `last_opened[id] = now`, persist, and return the project.
+    fn touch(&self, id: &str) -> Result<ProjectInfo> {
+        let mut reg = self.lock();
+        let mut next = reg.clone();
+        next.last_opened.insert(id.to_string(), now());
+        self.persist(&next)?;
+        *reg = next;
+        let r = self.resolve(id, &reg)?;
+        Ok(self.info(r, &reg))
+    }
+
+    /// `ext-<basename>`, then `-2`, `-3`, ... until it clashes with neither a
+    /// registered external id nor a folder in the projects root.
+    fn unique_external_id(&self, reg: &Registry, path: &Path) -> String {
+        let base = format!("{EXTERNAL_PREFIX}{}", sanitize(&display_name(path)));
+        let taken =
+            |id: &str| reg.external.iter().any(|e| e.id == id) || self.root.join(id).exists();
+        if !taken(&base) {
+            return base;
+        }
+        (2..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|id| !taken(id))
+            .expect("unbounded suffix search")
+    }
+
+    /// Atomically replace `projects.json`: temp file in the same dir + rename.
+    fn persist(&self, reg: &Registry) -> Result<()> {
+        let dir = &self.config.state_dir;
+        let json = serde_json::to_vec_pretty(reg)
+            .map_err(|e| CoreError::Registry(format!("serialize: {e}")))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&json)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join(REGISTRY_FILE))
+            .map_err(|e| CoreError::Io(e.error))?;
+        Ok(())
+    }
+}
+
+fn load_registry(path: &Path) -> Result<Registry> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| CoreError::Registry(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn external_resolved(e: &ExternalEntry) -> Resolved {
+    Resolved {
+        id: e.id.clone(),
+        name: display_name(&e.path),
+        path: e.path.clone(),
+        external: true,
+    }
+}
+
+/// Rules for names of new projects.
+fn validate_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && !name.starts_with('.')
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidName(name.to_string()))
+    }
+}
+
+/// Looser rule for folders already in the root (the user may have made them
+/// by hand): any single non-hidden path component.
+fn is_listable_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Map anything outside `[A-Za-z0-9._-]` to `-` for use in an id.
+fn sanitize(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.is_empty() { "project".into() } else { s }
+}
+
+fn invalid_path(path: &Path, reason: &str) -> CoreError {
+    CoreError::InvalidPath {
+        path: path.to_path_buf(),
+        reason: reason.to_string(),
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_replaces_odd_chars() {
+        assert_eq!(sanitize("my proj!"), "my-proj-");
+        assert_eq!(sanitize("ok.v2_x-y"), "ok.v2_x-y");
+        assert_eq!(sanitize(""), "project");
+    }
+
+    #[test]
+    fn listable_names() {
+        assert!(is_listable_name("has space"));
+        assert!(!is_listable_name(".worktrees"));
+        assert!(!is_listable_name(".."));
+        assert!(!is_listable_name("a/b"));
+        assert!(!is_listable_name(""));
+    }
+}
