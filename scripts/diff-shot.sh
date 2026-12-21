@@ -21,6 +21,8 @@
 #      DIFF_SHOT_HOLD=N: after setup, idle N seconds instead of clicking
 #      (prints DISPLAY and the window id, for calibrating coordinates).
 set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/xvfb.sh

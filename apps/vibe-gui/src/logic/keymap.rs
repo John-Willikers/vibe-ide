@@ -128,6 +128,7 @@ commands! {
     SwitchHost = "Switch host…", "Connection", App, "", "", true;
     Reconnect = "Reconnect", "Connection", App, "", "", true;
     VoiceSettings = "Voice settings…", "General", App, "", "", true;
+    CheckForUpdates = "Check for updates", "General", App, "", "", true;
     ToggleVoice = "Start / stop voice input", "Chat", Chat, "ctrl-shift-space", "ctrl-shift-space", false;
 }
 

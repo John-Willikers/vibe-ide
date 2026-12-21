@@ -4,12 +4,18 @@
 
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use vibe_gui::{app, backend, cli, logging};
 
 fn main() -> ExitCode {
     logging::init(logging::console_requested());
-    let args = cli::Cli::parse();
+    // `--version` with the CI build number and commit.
+    let version: &'static str = Box::leak(vibe_gui::vibe_build_info().display().into_boxed_str());
+    let args = match cli::Cli::from_arg_matches(&cli::Cli::command().version(version).get_matches())
+    {
+        Ok(a) => a,
+        Err(e) => e.exit(),
+    };
     let target = match args.target() {
         Ok(t) => t,
         Err(e) => {

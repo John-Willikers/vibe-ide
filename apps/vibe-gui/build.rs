@@ -1,4 +1,5 @@
-//! Windows only: embed the app icon and version info into vibe-gui.exe.
+//! Stamp the build (CI build number, commit; `build-support/stamp.rs`)
+//! and, on Windows, embed the app icon and version info into vibe-gui.exe.
 //!
 //! gpui loads the window/taskbar icon from icon resource 1 of the running
 //! module, so the icon must have id 1. gpui embeds its own manifest
@@ -7,8 +8,11 @@
 
 use std::{env, fs, path::PathBuf};
 
+include!("../../build-support/stamp.rs");
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    stamp_build();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

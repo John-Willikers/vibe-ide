@@ -132,3 +132,32 @@ fn config_rejects_unknown_default_agent_and_commandless_agent() {
     assert!(Config::parse(Path::new("/s"), "default_agent = \"ghost\"").is_err());
     assert!(Config::parse(Path::new("/s"), "[agents.x]\nargs = []").is_err());
 }
+
+#[test]
+fn updates_section_defaults_and_overrides() {
+    let state = Path::new("/state");
+    let c = Config::parse(state, "").unwrap();
+    assert!(c.updates.enabled);
+    assert_eq!(c.updates.repo, "John-Willikers/vibe-ide");
+    assert_eq!(c.updates.branch, "master");
+    assert_eq!(c.updates.workflow, "ci.yml");
+    assert_eq!(c.updates.interval_mins, 10);
+    assert_eq!(c.updates.gh, None);
+
+    let c = Config::parse(
+        state,
+        "[updates]\nenabled = false\nrepo = \"me/fork\"\ninterval_mins = 3\ngh = \"/opt/gh\"\n",
+    )
+    .unwrap();
+    assert!(!c.updates.enabled);
+    assert_eq!(c.updates.repo, "me/fork");
+    // Keys left out keep their defaults.
+    assert_eq!(c.updates.branch, "master");
+    assert_eq!(c.updates.interval_mins, 3);
+    assert_eq!(c.updates.gh.as_deref(), Some("/opt/gh"));
+
+    assert!(matches!(
+        Config::parse(state, "[updates]\nrepo = \"just-a-name\"\n"),
+        Err(ConfigError::Invalid(_))
+    ));
+}

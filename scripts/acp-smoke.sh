@@ -23,6 +23,8 @@
 #
 # Env: ACP_SMOKE_KEEP=1 keeps the temp dir (vibed.log, chat.jsonl).
 set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 AGENT=${1:-claude-acp}
 TIMEOUT=${2:-300}

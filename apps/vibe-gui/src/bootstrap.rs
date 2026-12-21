@@ -2,9 +2,12 @@
 //! built with, installing or upgrading it over ssh when it doesn't.
 //!
 //! 1. **Probe** (one ssh round trip): `uname -sm` and
-//!    `~/.vibe/bin/vibed --version` (`vibed 0.1.0 (protocol 2)`; older
-//!    builds print no protocol and always count as out of date).
-//! 2. If `vibed` is missing or older than ours (version or protocol),
+//!    `~/.vibe/bin/vibed --version` (`vibed 0.1.0 (protocol 2)`; a CI
+//!    build adds its build number and commit as SemVer build metadata,
+//!    `vibed 0.1.0+build.57.a1b2c3d (protocol 13)`; older builds print no
+//!    protocol and always count as out of date).
+//! 2. If `vibed` is missing or older than ours (version, protocol, or CI
+//!    build number when both have one),
 //!    **upload** the matching binary that ships next to the GUI
 //!    (`vibed-linux-x86_64`, `vibed-linux-aarch64`, see [`BUNDLE_PREFIX`])
 //!    in one script ([`upload_script`]): stream it into `cat` to a temp
@@ -12,8 +15,9 @@
 //!    the same file), check its size and sha256 against the local file,
 //!    check that it runs and reports our version, then `mv -f` it over
 //!    `vibed` (atomic: new attaches can only start the new daemon from then
-//!    on). A server with a *newer* vibed is never downgraded
-//!    ([`Plan::ServerNewer`]).
+//!    on). A server with a *newer* vibed (a higher protocol, version or
+//!    build number) is never downgraded ([`Plan::ServerNewer`]), so two
+//!    GUIs of different builds never take turns replacing it.
 //! 3. **Restart**: `vibed stop` with the *new* binary stops the running
 //!    daemon gracefully, whatever its version (the pid sits in the lock
 //!    file). Sessions are saved and come back as Exited, ready to resume.
@@ -124,39 +128,73 @@ pub fn ssh_program() -> OsString {
         .unwrap_or_else(|| "ssh".into())
 }
 
-/// A `vibed` build: its crate version and wire protocol.
+/// A `vibed` build: its crate version, wire protocol and CI build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VibedVersion {
+    /// `major.minor.patch` (no build metadata).
     pub version: String,
     /// `None` for builds from before `--version` reported the protocol.
     pub protocol: Option<u32>,
+    /// CI build number; `None` for local builds and older daemons.
+    pub build: Option<u64>,
+    /// Short commit of a CI build.
+    pub commit: Option<String>,
 }
 
 impl VibedVersion {
-    /// The daemon this GUI speaks to.
+    /// The daemon this GUI speaks to: the one bundled with it, built in
+    /// the same CI run (same build number and commit).
     pub fn ours() -> Self {
+        let info = crate::vibe_build_info();
         Self {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: info.version.clone(),
             protocol: Some(vibe_proto::PROTOCOL_VERSION),
+            build: info.build,
+            commit: info
+                .build
+                .and((!info.commit.is_empty()).then(|| info.short_commit().to_string())),
         }
     }
-}
 
-impl VibedVersion {
-    /// `0.1.0, protocol 6` (for use inside parentheses).
+    /// The version as `--version` prints it: `0.1.0`, or
+    /// `0.1.0+build.57.a1b2c3d` for a CI build.
+    pub fn token(&self) -> String {
+        match (self.build, &self.commit) {
+            (Some(b), Some(c)) => format!("{}+build.{b}.{c}", self.version),
+            (Some(b), None) => format!("{}+build.{b}", self.version),
+            (None, _) => self.version.clone(),
+        }
+    }
+
+    /// `0.1.0, protocol 6` or `0.1.0 build 57, protocol 13` (for use
+    /// inside parentheses).
     pub fn short(&self) -> String {
-        match self.protocol {
-            Some(p) => format!("{}, protocol {p}", self.version),
+        let version = match self.build {
+            Some(b) => format!("{} build {b}", self.version),
             None => self.version.clone(),
+        };
+        match self.protocol {
+            Some(p) => format!("{version}, protocol {p}"),
+            None => version,
         }
+    }
+
+    /// `installed` is this very build: the same version and protocol, and
+    /// the same build number when this one has one. A local build (no
+    /// number) matches any build of its version and protocol.
+    pub fn satisfied_by(&self, installed: &VibedVersion) -> bool {
+        installed.version == self.version
+            && installed.protocol == self.protocol
+            && (self.build.is_none() || installed.build == self.build)
     }
 }
 
+/// The `--version` line after `vibed `: `0.1.0+build.57.a1b2c3d (protocol 13)`.
 impl fmt::Display for VibedVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.protocol {
-            Some(p) => write!(f, "{} (protocol {p})", self.version),
-            None => write!(f, "{} (unknown protocol)", self.version),
+            Some(p) => write!(f, "{} (protocol {p})", self.token()),
+            None => write!(f, "{} (unknown protocol)", self.token()),
         }
     }
 }
@@ -169,8 +207,9 @@ fn semver(v: &str) -> Option<(u64, u64, u64)> {
     it.next().is_none().then_some(t)
 }
 
-/// True if `installed` is a newer build than `want`: a higher protocol, or
-/// the same (or unknown) protocol and a higher version.
+/// True if `installed` is a newer build than `want`: a higher protocol;
+/// or the same (or unknown) protocol and a higher version; or the same
+/// version and a higher CI build number (both must have one).
 pub fn is_newer(installed: &VibedVersion, want: &VibedVersion) -> bool {
     match (installed.protocol, want.protocol) {
         (Some(a), Some(b)) if a != b => return a > b,
@@ -178,22 +217,39 @@ pub fn is_newer(installed: &VibedVersion, want: &VibedVersion) -> bool {
         (None, Some(_)) => return false,
         _ => {}
     }
-    matches!(
-        (semver(&installed.version), semver(&want.version)),
-        (Some(a), Some(b)) if a > b
-    )
+    match (semver(&installed.version), semver(&want.version)) {
+        (Some(a), Some(b)) if a != b => a > b,
+        (Some(_), Some(_)) => matches!((installed.build, want.build), (Some(a), Some(b)) if a > b),
+        _ => false,
+    }
 }
 
-/// Parse `vibed 0.1.0 (protocol 2)`, or the older `vibed 0.1.0`.
+/// Parse `vibed 0.1.0 (protocol 2)`, `vibed 0.1.0+build.57.a1b2c3d
+/// (protocol 13)`, or the older `vibed 0.1.0`.
 pub fn parse_version(line: &str) -> Option<VibedVersion> {
     let rest = line.trim().strip_prefix("vibed ")?.trim();
-    let (version, tail) = match rest.split_once(char::is_whitespace) {
+    let (token, tail) = match rest.split_once(char::is_whitespace) {
         Some((v, t)) => (v, t.trim()),
         None => (rest, ""),
     };
-    if version.is_empty() || !version.starts_with(|c: char| c.is_ascii_digit()) {
+    if token.is_empty() || !token.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
+    let (version, meta) = match token.split_once('+') {
+        Some((v, m)) => (v, Some(m)),
+        None => (token, None),
+    };
+    // `build.<n>[.<commit>]`; other metadata is ignored.
+    let mut meta = meta
+        .and_then(|m| m.strip_prefix("build."))
+        .map(|m| m.split('.'))
+        .into_iter()
+        .flatten();
+    let build = meta.next().and_then(|n| n.parse().ok());
+    let commit = build
+        .and(meta.next())
+        .filter(|c| !c.is_empty())
+        .map(String::from);
     let protocol = tail
         .strip_prefix("(protocol ")
         .and_then(|t| t.strip_suffix(')'))
@@ -201,6 +257,8 @@ pub fn parse_version(line: &str) -> Option<VibedVersion> {
     Some(VibedVersion {
         version: version.into(),
         protocol,
+        build,
+        commit,
     })
 }
 
@@ -264,7 +322,7 @@ pub fn plan(probe: &Probe, want: &VibedVersion) -> Plan {
         None => Plan::Install {
             reason: "vibed is not installed".into(),
         },
-        Some(v) if v == want => Plan::UpToDate,
+        Some(v) if want.satisfied_by(v) => Plan::UpToDate,
         Some(v) if is_newer(v, want) => Plan::ServerNewer(v.clone()),
         Some(v) => Plan::Install {
             reason: format!("the server has vibed {v}, this GUI needs {want}"),
@@ -719,7 +777,109 @@ mod tests {
         VibedVersion {
             version: version.into(),
             protocol,
+            build: None,
+            commit: None,
         }
+    }
+
+    /// A CI build.
+    fn vb(version: &str, protocol: u32, build: u64) -> VibedVersion {
+        VibedVersion {
+            version: version.into(),
+            protocol: Some(protocol),
+            build: Some(build),
+            commit: Some(format!("c{build:06}")),
+        }
+    }
+
+    #[test]
+    fn versions_with_build_numbers_round_trip() {
+        let ci = vb("0.1.0", 13, 57);
+        assert_eq!(ci.to_string(), "0.1.0+build.57.c000057 (protocol 13)");
+        assert_eq!(
+            parse_version(&format!("vibed {ci}")),
+            Some(ci.clone()),
+            "what the bundled vibed prints"
+        );
+        assert_eq!(ci.short(), "0.1.0 build 57, protocol 13");
+        assert_eq!(
+            parse_version("vibed 0.1.0+build.58 (protocol 13)"),
+            Some(VibedVersion {
+                commit: None,
+                ..vb("0.1.0", 13, 58)
+            })
+        );
+        // Other build metadata: just the version.
+        assert_eq!(
+            parse_version("vibed 0.1.0+local.thing (protocol 13)"),
+            Some(v("0.1.0", Some(13)))
+        );
+        assert_eq!(
+            parse_version("vibed 0.1.0+build.x.abc (protocol 13)"),
+            Some(v("0.1.0", Some(13)))
+        );
+        // Our own build: the line `vibed --version` prints.
+        let ours = VibedVersion::ours();
+        assert_eq!(ours.build, crate::vibe_build_info().build);
+        assert_eq!(parse_version(&format!("vibed {ours}")), Some(ours));
+    }
+
+    /// A GUI from before build numbers reads a CI build's line as the
+    /// plain version and protocol (its parser stops at whitespace), so it
+    /// never mistakes a newer server for an old one.
+    #[test]
+    fn old_parsers_still_read_the_protocol() {
+        let line = format!("vibed {}", vb("0.1.0", 13, 57));
+        let rest = line.strip_prefix("vibed ").unwrap();
+        let (_, tail) = rest.split_once(char::is_whitespace).unwrap();
+        let protocol: Option<u32> = tail
+            .strip_prefix("(protocol ")
+            .and_then(|t| t.strip_suffix(')'))
+            .and_then(|n| n.trim().parse().ok());
+        assert_eq!(protocol, Some(13));
+    }
+
+    #[test]
+    fn build_numbers_decide_between_ci_builds() {
+        let probe = |installed: VibedVersion| Probe {
+            os: "Linux".into(),
+            arch: "x86_64".into(),
+            installed: Some(installed),
+        };
+        let want = vb("0.1.0", 13, 57);
+        assert_eq!(plan(&probe(want.clone()), &want), Plan::UpToDate);
+        // An older CI build, or a local / pre-build-number one: upgrade.
+        for older in [vb("0.1.0", 13, 56), v("0.1.0", Some(13))] {
+            assert!(
+                matches!(plan(&probe(older.clone()), &want), Plan::Install { .. }),
+                "{older:?}"
+            );
+        }
+        // A newer build is never downgraded: GUIs of builds 57 and 58
+        // sharing a server leave 58 in place instead of taking turns.
+        let newer = vb("0.1.0", 13, 58);
+        assert_eq!(plan(&probe(newer.clone()), &want), Plan::ServerNewer(newer));
+        let older_gui = vb("0.1.0", 13, 57);
+        let newer_gui = vb("0.1.0", 13, 58);
+        let after_newer = plan(&probe(newer_gui.clone()), &older_gui);
+        assert!(matches!(after_newer, Plan::ServerNewer(_)));
+        assert!(matches!(
+            plan(&probe(older_gui.clone()), &newer_gui),
+            Plan::Install { .. }
+        ));
+        // A local GUI build (no number) is happy with any build of its
+        // version and protocol.
+        let local = v("0.1.0", Some(13));
+        assert_eq!(plan(&probe(vb("0.1.0", 13, 3)), &local), Plan::UpToDate);
+        // Version and protocol still come first.
+        assert!(matches!(
+            plan(&probe(vb("0.1.0", 12, 99)), &want),
+            Plan::Install { .. }
+        ));
+        assert!(matches!(
+            plan(&probe(vb("0.2.0", 13, 1)), &want),
+            Plan::ServerNewer(_)
+        ));
     }
 
     #[test]

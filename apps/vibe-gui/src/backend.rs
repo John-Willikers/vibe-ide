@@ -216,6 +216,48 @@ impl Backend {
         }
     }
 
+    /// Download build `build`'s installer to `dest` (resuming a partial
+    /// `<dest>.part`) and check it against `sha256`, on the backend
+    /// runtime ([`vibe_transport::download_update`]). Progress goes to
+    /// `progress` as `(done, total)`, at most every ~100 ms.
+    pub fn download_update(
+        &self,
+        build: u64,
+        sha256: String,
+        dest: PathBuf,
+        progress: async_channel::Sender<(u64, u64)>,
+    ) -> impl Future<Output = Result<u64, String>> + Send + 'static {
+        let client = self.client.clone();
+        // Test hook: slow the download down to watch its progress.
+        let pause = std::env::var("VIBE_UPDATE_THROTTLE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map(Duration::from_millis);
+        let task = self.rt.spawn(async move {
+            let mut last = std::time::Instant::now() - Duration::from_secs(1);
+            vibe_transport::download_update(&client, build, &sha256, &dest, |done, total| {
+                if let Some(p) = pause {
+                    std::thread::sleep(p);
+                }
+                if done >= total || last.elapsed() >= Duration::from_millis(100) {
+                    last = std::time::Instant::now();
+                    let _ = progress.try_send((done, total));
+                }
+            })
+            .await
+            .map_err(|e| match e {
+                vibe_transport::DownloadError::Transport(t) => error_text(&t),
+                other => other.to_string(),
+            })
+        });
+        let mut task = AbortOnDrop(task);
+        async move {
+            (&mut task.0)
+                .await
+                .unwrap_or_else(|e| Err(format!("download task failed: {e}")))
+        }
+    }
+
     /// `ListProjects`, unpacked.
     pub fn list_projects(
         &self,

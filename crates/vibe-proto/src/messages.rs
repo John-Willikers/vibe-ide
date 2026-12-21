@@ -280,7 +280,37 @@ pub enum ClientMsg {
         session_id: String,
         view: ViewMode,
     },
+    /// Is there a newer build of this app? Replies [`ServerMsg::UpdateInfo`]
+    /// for this client, and from then on the daemon pushes a fresh
+    /// `UpdateInfo` (`req_id` none) whenever its update state changes: a
+    /// new build, or the progress of a check.
+    ///
+    /// `force` polls GitHub now (unless a poll is running already) instead
+    /// of answering from what the daemon fetched last; the reply then says
+    /// [`UpdateProgress::Checking`] and the result follows as a push.
+    CheckUpdate {
+        /// `windows-x86_64`, `macos-aarch64`, `linux-x86_64`...
+        platform: String,
+        /// The client's CI build number (`None`: a local build).
+        current_build: Option<u64>,
+        /// The client's commit (full or short sha; empty if unknown), for
+        /// the release notes.
+        current_commit: String,
+        force: bool,
+    },
+    /// One chunk (up to [`UPDATE_CHUNK`] bytes) of build `build`'s
+    /// installer from byte `offset`. Replies [`ServerMsg::UpdateChunk`];
+    /// `NotFound` when the daemon doesn't have that build (any more).
+    /// Clients pull chunk after chunk, so a download never queues more
+    /// than one chunk ahead of terminal output.
+    DownloadUpdate {
+        build: u64,
+        offset: u64,
+    },
 }
+
+/// Bytes per [`ServerMsg::UpdateChunk`].
+pub const UPDATE_CHUNK: usize = 1024 * 1024;
 
 /// Responses and events sent from the daemon to the client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +400,74 @@ pub enum ServerMsg {
         /// Agent used when `CreateSession.agent` is `None` and the project
         /// has no default of its own.
         default_agent: String,
+    },
+    /// Reply to [`ClientMsg::CheckUpdate`], and pushed when the daemon's
+    /// update state changes (boxed: it's large, and boxing doesn't change
+    /// the encoding).
+    UpdateInfo(Box<UpdateInfo>),
+    /// Reply to [`ClientMsg::DownloadUpdate`]: `bytes` of the installer
+    /// from `offset`, `total` bytes in all. Empty only at `offset == total`.
+    UpdateChunk {
+        build: u64,
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        total: u64,
+    },
+}
+
+/// What the daemon knows about updates, for one client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    /// `latest` is newer than the client's build and can be downloaded
+    /// for its platform.
+    pub available: bool,
+    /// The newest build the daemon has downloaded, if any.
+    pub latest: Option<UpdateMeta>,
+    /// What changed between the client's commit and `latest` (merged PR
+    /// titles), newest first.
+    pub notes: Vec<String>,
+    /// Why the last check failed (gh missing, not logged in, offline...).
+    /// `latest` stays what was fetched before.
+    pub error: Option<String>,
+    /// When the last check finished (unix seconds).
+    pub checked_at: Option<u64>,
+    /// What the daemon is doing about updates right now.
+    pub progress: UpdateProgress,
+}
+
+/// One downloadable build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMeta {
+    /// CI run number.
+    pub build: u64,
+    /// Full commit sha.
+    pub commit: String,
+    /// App version, e.g. `0.1.0`.
+    pub version: String,
+    /// Installer size in bytes.
+    pub size: u64,
+    /// Installer sha256, lowercase hex.
+    pub sha256: String,
+    /// e.g. `VibeIDE-Setup-0.1.0-x86_64.exe`.
+    pub file_name: String,
+    /// When CI built it (RFC 3339).
+    pub created_at: String,
+    /// The CI run's title (usually the merge commit's subject).
+    pub title: String,
+}
+
+/// The daemon's update activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateProgress {
+    Idle,
+    /// Asking GitHub for the latest build.
+    Checking,
+    /// Downloading build `build` from GitHub onto the server.
+    Fetching {
+        build: u64,
+        done: u64,
+        total: u64,
     },
 }
 

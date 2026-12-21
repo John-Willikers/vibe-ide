@@ -23,6 +23,7 @@ mod hooks;
 pub mod lock;
 pub mod merge;
 pub mod server;
+pub mod updates;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
 pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT};
@@ -30,12 +31,20 @@ pub use lock::{DaemonLock, LOCK_FILE, LockError, Stopped};
 pub use server::{HOOK_SUBCOMMAND, Server};
 /// `vibed --version` prints `vibed <VERSION> (protocol <N>)`; the GUI's
 /// remote bootstrap parses it to decide whether to upgrade the server.
+/// A CI build carries its build number and commit as SemVer build
+/// metadata (`0.1.0+build.57.a1b2c3d (protocol 13)`): GUIs from before
+/// build numbers still read the version and protocol from that line.
 pub fn version_line() -> String {
     format!(
         "{} (protocol {})",
-        env!("CARGO_PKG_VERSION"),
+        vibe_build_info().semver(),
         vibe_proto::PROTOCOL_VERSION
     )
+}
+
+/// This daemon's build: version, CI build number, commit.
+pub fn vibe_build_info() -> vibe_proto::BuildInfo {
+    vibe_proto::build_info!()
 }
 
 /// How long `vibed stop` waits for the daemon to exit.

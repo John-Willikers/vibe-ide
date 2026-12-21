@@ -84,6 +84,8 @@ pub(crate) struct State {
     pub telemetry: Telemetry,
     /// Serializes edits of `config.toml` (see `crate::agents`).
     pub config_edit: Mutex<()>,
+    /// New app builds for the clients (see `crate::updates`).
+    pub updater: Arc<crate::updates::Updater>,
 }
 
 /// Something every client should hear about.
@@ -349,6 +351,16 @@ impl Server {
                 (None, None)
             }
         };
+        // Builds already on disk are served; polling GitHub is opt-in for
+        // embedders (`with_updates`), and `vibed serve` turns it on as
+        // `[updates]` says.
+        let mut update_opts =
+            crate::updates::UpdaterOptions::from_config(&config.updates, &config.state_dir);
+        update_opts.enabled = false;
+        let updater = crate::updates::Updater::new(
+            update_opts,
+            sessions.agent_path().map(|p| p.to_os_string()),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -365,6 +377,7 @@ impl Server {
             merging: Default::default(),
             telemetry: Telemetry::new(hooks::default_transcript_root()),
             config_edit: Mutex::new(()),
+            updater,
         });
         Ok(Self {
             state,
@@ -435,6 +448,41 @@ impl Server {
         self
     }
 
+    /// Fetch app updates with `opts` (see [`crate::updates`]); replaces
+    /// the default, which only serves builds already on disk.
+    pub fn with_updates(mut self, opts: crate::updates::UpdaterOptions) -> Self {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            let path = state.sessions.agent_path().map(|p| p.to_os_string());
+            state.updater = crate::updates::Updater::new(opts, path);
+        }
+        self
+    }
+
+    /// [`with_updates`](Self::with_updates) as `[updates]` in
+    /// `config.toml` says (`vibed serve`). `VIBED_UPDATES=off` in the
+    /// environment turns polling off whatever the config says (tests and
+    /// scripts that run the real binary set it).
+    pub fn with_config_updates(self) -> Self {
+        let mut opts = crate::updates::UpdaterOptions::from_config(
+            &self.state.config.updates,
+            &self.state.config.state_dir,
+        );
+        if std::env::var(crate::updates::OFF_ENV).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        }) {
+            opts.enabled = false;
+        }
+        self.with_updates(opts)
+    }
+
+    /// The update fetcher (for tests and diagnostics).
+    pub fn updater(&self) -> Arc<crate::updates::Updater> {
+        Arc::clone(&self.state.updater)
+    }
+
     /// Counters that stay readable after [`run`](Self::run) consumes `self`.
     pub fn stats(&self) -> Arc<Stats> {
         Arc::clone(&self.state.stats)
@@ -477,6 +525,7 @@ impl Server {
             files_refresh,
         ));
         let syncer = tokio::spawn(sync_watches(Arc::clone(&state), poll_interval));
+        let update_task = state.updater.spawn_loop();
         let watch_task = watch_events.map(|rx| {
             // Bridge the watcher's std channel into tokio. The thread ends
             // when the watcher (owned by `state`) is dropped.
@@ -519,6 +568,9 @@ impl Server {
         }
         poller.abort();
         syncer.abort();
+        if let Some(t) = update_task {
+            t.abort();
+        }
         if let Some(t) = watch_task {
             t.abort();
         }

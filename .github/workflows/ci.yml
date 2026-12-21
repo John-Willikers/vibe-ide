@@ -163,6 +163,14 @@ jobs:
       group: ci-${{ github.ref }}-vibed-linux
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-22.04
+    # The build stamp (build-support/stamp.rs): the same in every job that
+    # builds shipped binaries, so the bundled vibed reports the GUI's
+    # build (the remote bootstrap compares them) and the in-app updater
+    # can tell builds apart. On a PR the commit is the PR head, not the
+    # merge commit GitHub tests.
+    env:
+      VIBE_BUILD: ${{ github.run_number }}
+      VIBE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -214,6 +222,9 @@ jobs:
       # script / proc macro links faster on a cold build. CI only; local
       # builds and tagged releases keep link.exe.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      # The build stamp, as in vibed-linux.
+      VIBE_BUILD: ${{ github.run_number }}
+      VIBE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
       # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
@@ -357,6 +368,10 @@ jobs:
             name: vibe-gui-macos-arm64
             packages: -p vibe-gui -p vibed
     runs-on: ${{ matrix.os }}
+    # The build stamp, as in vibed-linux.
+    env:
+      VIBE_BUILD: ${{ github.run_number }}
+      VIBE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
       - name: System libraries for gpui

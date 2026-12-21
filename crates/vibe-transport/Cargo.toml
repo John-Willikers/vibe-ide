@@ -9,6 +9,8 @@ description = "Client side of the vibed wire protocol: unix socket or child-proc
 [dependencies]
 bytes.workspace = true
 futures-util.workspace = true
+# Downloaded updates are checked against the daemon's sha256.
+sha2 = "=0.11.3"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

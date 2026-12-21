@@ -87,10 +87,11 @@ fn serve(state_dir: PathBuf) -> anyhow::Result<()> {
             eprintln!("vibed: agent PATH = {}", path.to_string_lossy());
             Some(path)
         })
-        .await?;
+        .await?
+        .with_config_updates();
         eprintln!(
             "vibed {} listening on {} (pid {})",
-            env!("CARGO_PKG_VERSION"),
+            vibed::vibe_build_info().display(),
             server.socket_path().display(),
             std::process::id()
         );

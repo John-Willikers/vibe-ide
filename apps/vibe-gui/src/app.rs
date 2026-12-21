@@ -44,6 +44,7 @@ use crate::palette::{self, CommandPalette, Mode as PaletteMode, PaletteEvent, Pi
 use crate::project_list::{ProjectList, ProjectListEvent};
 use crate::settings::HostChoice;
 use crate::settings_view::{Section, SettingsEvent, SettingsView};
+use crate::updates::{UpdateCenter, UpdateEvent};
 use crate::workspace::{SelectedAction, Workspace, WorkspaceEvent};
 
 /// The file finder refreshes its list at most this often while indexing.
@@ -115,6 +116,10 @@ pub struct VibeApp {
     _palette_subs: Vec<gpui::Subscription>,
     _subs: Vec<gpui::Subscription>,
     _ws_sub: Option<gpui::Subscription>,
+    /// New builds of the app (the top-bar pill, Settings → Updates).
+    updates: Entity<UpdateCenter>,
+    /// The update panel under the pill is open.
+    update_panel: bool,
 }
 
 impl VibeApp {
@@ -152,6 +157,11 @@ impl VibeApp {
         );
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let updates = cx.new(UpdateCenter::new);
+        let updates_seen = cx.observe(&updates, |_, _, cx| cx.notify());
+        let updates_sub = cx.subscribe(&updates, |this, _, ev: &UpdateEvent, cx| match ev {
+            UpdateEvent::Installing => this.quit_for_update(cx),
+        });
         let mut app = Self {
             rt,
             target: None,
@@ -179,8 +189,26 @@ impl VibeApp {
             palette_task: None,
             _overlay_subs: Vec::new(),
             _palette_subs: Vec::new(),
-            _subs: vec![sub, picker_sub, appearance],
+            _subs: vec![sub, picker_sub, appearance, updates_seen, updates_sub],
             _ws_sub: None,
+            updates,
+            update_panel: false,
+        };
+        // Back from an in-app update: reconnect to the host it was on.
+        let resume = app_settings::get(cx).resume_after_update.clone();
+        if resume.is_some() {
+            app_settings::change(cx, |s| s.resume_after_update = None);
+        }
+        let target = match (target, resume) {
+            (None, Some(choice)) => {
+                log::info!(
+                    "resuming the connection to {} after an update",
+                    choice.label()
+                );
+                app.choose(choice, cx);
+                return app;
+            }
+            (t, _) => t,
         };
         match target {
             Some(t) => {
@@ -242,6 +270,7 @@ impl VibeApp {
         self.screen = Screen::Picker;
         self.projects
             .update(cx, |list, cx| list.set_backend(None, cx));
+        self.updates.update(cx, |u, cx| u.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
@@ -364,6 +393,8 @@ impl VibeApp {
                 }
                 self.projects
                     .update(cx, |list, cx| list.set_backend(Some(backend.clone()), cx));
+                let b = Some(backend.clone());
+                self.updates.update(cx, |u, cx| u.set_backend(b, cx));
                 if let Screen::Workspace(ws) = &self.screen {
                     ws.update(cx, |ws, cx| ws.set_backend(Some(backend), cx));
                 }
@@ -428,6 +459,12 @@ impl VibeApp {
         for (channel, chunks) in batch.pty {
             self.dispatch_pty(channel, chunks, cx);
         }
+        for m in &batch.server {
+            if let ServerMsg::UpdateInfo(info) = m {
+                let info = (**info).clone();
+                self.updates.update(cx, |u, cx| u.on_info(info, cx));
+            }
+        }
         // Branches, session counts and "last opened" may have changed.
         let refresh_projects = batch.server.iter().any(|m| {
             matches!(
@@ -453,6 +490,7 @@ impl VibeApp {
             }
             self.projects
                 .update(cx, |list, cx| list.set_backend(None, cx));
+            self.updates.update(cx, |u, cx| u.set_backend(None, cx));
             if let Screen::Workspace(ws) = &self.screen {
                 ws.update(cx, |ws, cx| ws.set_backend(None, cx));
             }
@@ -541,6 +579,26 @@ impl VibeApp {
         cx.notify();
     }
 
+    /// The update installer is running: remember the host so the
+    /// relaunched app reconnects to it, then quit (the installer closes
+    /// and replaces the exe, then starts the new one).
+    fn quit_for_update(&mut self, cx: &mut Context<Self>) {
+        let resume = match &self.target {
+            Some(Target::Remote { host }) => Some(HostChoice::Remote(host.clone())),
+            Some(Target::Local { .. }) => Some(HostChoice::Local),
+            None => None,
+        };
+        app_settings::change(cx, |s| s.resume_after_update = resume);
+        // A moment to show "Installing…" before the window goes.
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
     fn host_label(&self) -> String {
         match (&self.welcome, &self.target) {
             // The alias the user picked, plus the machine's own name.
@@ -572,6 +630,11 @@ impl VibeApp {
         let settings_open = self.settings.is_some();
         let palette_hint = cmds::hint(Command::CommandPalette, cx);
         let settings_hint = cmds::hint(Command::OpenSettings, cx);
+        let update_pill = {
+            let u = self.updates.read(cx);
+            u.show_pill().then(|| u.pill_label())
+        };
+        let panel_open = self.update_panel;
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -637,6 +700,30 @@ impl VibeApp {
                     .gap_4()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .when_some(update_pill, |el, label| {
+                        let accent = crate::updates::accent(cx);
+                        el.child(
+                            h_flex()
+                                .id("update-pill")
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(accent.opacity(if panel_open { 0.9 } else { 0.6 }))
+                                .bg(accent.opacity(if panel_open { 0.28 } else { 0.16 }))
+                                .text_color(theme.foreground)
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(accent.opacity(0.26)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_panel = !this.update_panel;
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(Lucide::CircleArrowUp).xsmall().text_color(accent))
+                                .child(label),
+                        )
+                    })
                     .when_some(self.welcome.as_ref(), |el, w| {
                         el.child(format!("vibed {}", w.daemon_version))
                     })
@@ -908,6 +995,7 @@ impl VibeApp {
             | Command::VoiceSettings
             | Command::ToggleDiffLayout
             | Command::ToggleVoice => true,
+            Command::CheckForUpdates => self.backend.is_some(),
         }
     }
 
@@ -921,6 +1009,7 @@ impl VibeApp {
                 | Command::OpenSettings
                 | Command::VoiceSettings
                 | Command::ToggleDiffLayout
+                | Command::CheckForUpdates
         ) && self.settings.is_some()
         {
             self.close_settings(window, cx);
@@ -959,6 +1048,15 @@ impl VibeApp {
                 }
             }
             Command::VoiceSettings => self.open_settings(Section::Voice, window, cx),
+            Command::CheckForUpdates => {
+                // The answer shows in Settings → Updates, or in the panel.
+                if self.settings.is_some() {
+                    self.open_settings(Section::Updates, window, cx);
+                } else {
+                    self.update_panel = true;
+                }
+                self.updates.update(cx, |u, cx| u.check(true, cx));
+            }
             Command::ToggleChatView | Command::SwitchToConsole | Command::SwitchToChat => {
                 if let Some(ws) = need_ws(self, window, cx) {
                     let to = match cmd {
@@ -1034,7 +1132,9 @@ impl VibeApp {
             return;
         }
         let backend = self.backend.clone();
-        let view = cx.new(|cx| SettingsView::new(section, backend, window, cx));
+        let updates = self.updates.clone();
+        let welcome = self.welcome.clone();
+        let view = cx.new(|cx| SettingsView::new(section, backend, updates, welcome, window, cx));
         let sub = cx.subscribe_in(
             &view,
             window,
@@ -1351,6 +1451,7 @@ fn command_icon(c: Command) -> Lucide {
         Command::Reconnect => Lucide::RefreshCw,
         Command::CommandPalette => Lucide::Command,
         Command::ToggleVoice => Lucide::Mic,
+        Command::CheckForUpdates => Lucide::CircleArrowUp,
     }
 }
 
@@ -1378,6 +1479,19 @@ impl Render for VibeApp {
         let notice = self.notice.clone().map(|n| self.render_notice(&n, cx));
         let settings = self.settings.clone();
         let palette = self.palette.clone();
+        let update_panel = self.update_panel.then(|| {
+            let app = cx.entity().downgrade();
+            crate::updates::render_panel(
+                &self.updates,
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.update_panel = false;
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        });
         let theme = cx.theme();
         let root = v_flex()
             .id("vibe-app")
@@ -1400,6 +1514,22 @@ impl Render for VibeApp {
                         el.child(div().absolute().inset_0().occlude().child(s))
                     }),
             )
+            .when_some(update_panel, |el, panel| {
+                el.child(
+                    div()
+                        .id("update-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_panel = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
+                )
+            })
             .when_some(palette, |el, p| {
                 el.child(
                     div()
@@ -1448,6 +1578,7 @@ macro_rules! with_command_actions {
             cmds::SwitchHost => SwitchHost,
             cmds::Reconnect => Reconnect,
             cmds::VoiceSettings => VoiceSettings,
+            cmds::CheckForUpdates => CheckForUpdates,
         )
     };
 }

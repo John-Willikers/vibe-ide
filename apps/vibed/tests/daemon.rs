@@ -34,6 +34,8 @@ fn setup() {
         unsafe {
             std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            // A `vibed serve` started by a test never polls GitHub.
+            std::env::set_var("VIBED_UPDATES", "off");
         }
     });
 }

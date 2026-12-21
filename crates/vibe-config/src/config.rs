@@ -46,6 +46,41 @@ pub struct Config {
     /// commands on the server. Turn it off for agents or repositories you
     /// don't trust.
     pub acp_auto_approve: bool,
+    /// `[updates]`: fetching new app builds from GitHub for the clients.
+    pub updates: UpdatesConfig,
+}
+
+/// `[updates]` in `config.toml`: the daemon polls a GitHub Actions
+/// workflow with the `gh` CLI for new successful runs on a branch and
+/// downloads their Windows installer for the GUIs it serves.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Poll at all. Default `true`.
+    pub enabled: bool,
+    /// `owner/name`. Default `John-Willikers/vibe-ide`.
+    pub repo: String,
+    /// Only runs on this branch. Default `master`.
+    pub branch: String,
+    /// Workflow file. Default `ci.yml`.
+    pub workflow: String,
+    /// Minutes between polls (at least 1). Default 10.
+    pub interval_mins: u64,
+    /// The `gh` to run; default: `gh` on the agent `PATH`.
+    pub gh: Option<String>,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            repo: "John-Willikers/vibe-ide".into(),
+            branch: "master".into(),
+            workflow: "ci.yml".into(),
+            interval_mins: 10,
+            gh: None,
+        }
+    }
 }
 
 /// On-disk shape of `<state_dir>/config.toml`. Every field is optional;
@@ -59,6 +94,7 @@ struct ConfigFile {
     acp_auto_approve: Option<bool>,
     #[serde(default)]
     agents: BTreeMap<String, AgentOverride>,
+    updates: Option<UpdatesConfig>,
 }
 
 impl Config {
@@ -72,6 +108,7 @@ impl Config {
             auto_title: true,
             trust_projects: true,
             acp_auto_approve: true,
+            updates: UpdatesConfig::default(),
         }
     }
 
@@ -119,6 +156,15 @@ impl Config {
         }
         if let Some(auto) = file.acp_auto_approve {
             config.acp_auto_approve = auto;
+        }
+        if let Some(updates) = file.updates {
+            if updates.repo.split('/').filter(|p| !p.is_empty()).count() != 2 {
+                return Err(ConfigError::Invalid(format!(
+                    "[updates] repo {:?} is not owner/name",
+                    updates.repo
+                )));
+            }
+            config.updates = updates;
         }
         if !config.agents.contains_key(&config.default_agent) {
             return Err(ConfigError::Invalid(format!(

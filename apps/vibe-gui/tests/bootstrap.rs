@@ -415,3 +415,62 @@ fn stale_upload_temp_files_are_cleaned_up() {
     assert!(!old.exists(), "stale temp file removed");
     assert!(fresh.exists(), "a recent one may be another GUI's upload");
 }
+
+/// GUIs of CI builds 57 and 58 sharing one server: 58 upgrades the
+/// server, and 57 then leaves it alone (no up/down flapping).
+#[test]
+fn ci_builds_upgrade_older_builds_and_never_downgrade() {
+    let ours = VibedVersion::ours();
+    let build = |n: u64| VibedVersion {
+        build: Some(n),
+        commit: Some(format!("abc{n:04}")),
+        ..ours.clone()
+    };
+    let run = |s: &Server, want: &VibedVersion| {
+        let arch = bootstrap::normalize_arch(std::env::consts::ARCH).unwrap();
+        fake_vibed(
+            &s.bundle_dir().join(format!("vibed-linux-{arch}")),
+            &format!("vibed {want}"),
+            "new",
+        );
+        bootstrap::ensure_vibed(
+            &s.shell(),
+            want,
+            &[s.bundle_dir()],
+            false,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    };
+    let installed = |s: &Server| {
+        let out = Command::new(s.installed())
+            .arg("--version")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let s = Server::new();
+    s.install_old(&format!("vibed {}", build(56)));
+    let r = run(&s, &build(58)).unwrap();
+    assert!(matches!(r, Outcome::Installed { .. }), "{r:?}");
+    assert_eq!(installed(&s), format!("vibed {}", build(58)));
+    assert!(installed(&s).contains("+build.58."), "{}", installed(&s));
+
+    // The older GUI connects: the server keeps build 58.
+    let r = run(&s, &build(57)).unwrap();
+    assert!(matches!(r, Outcome::ServerNewer(_)), "{r:?}");
+    assert_eq!(installed(&s), format!("vibed {}", build(58)));
+    // And the newer one again: nothing to do.
+    assert_eq!(run(&s, &build(58)).unwrap(), Outcome::UpToDate);
+
+    // A daemon from before build numbers is replaced by a CI build.
+    let s = Server::new();
+    s.install_old(&format!(
+        "vibed {} (protocol {})",
+        ours.version,
+        ours.protocol.unwrap()
+    ));
+    let r = run(&s, &build(57)).unwrap();
+    assert!(matches!(r, Outcome::Installed { .. }), "{r:?}");
+}
