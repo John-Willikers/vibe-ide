@@ -1,0 +1,11 @@
+[package]
+name = "vibe-term"
+version.workspace = true
+edition.workspace = true
+description = "GUI-independent terminal model for the Vibe IDE client: grid, colors, input encoding"
+
+[dependencies]
+alacritty_terminal.workspace = true
+
+[dev-dependencies]
+vibe-core.workspace = true

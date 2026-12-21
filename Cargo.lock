@@ -1153,6 +1153,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-term"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "vibe-core",
+]
+
+[[package]]
 name = "vibe-transport"
 version = "0.1.0"
 dependencies = [
