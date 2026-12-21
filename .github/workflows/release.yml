@@ -63,8 +63,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GUI only: the daemon is unix-only. Console subsystem on purpose:
-          # the ssh child process needs a console to attach to.
+          # GUI only: the daemon is unix-only. Release builds use the
+          # windows subsystem (no console); logs go to a file.
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
