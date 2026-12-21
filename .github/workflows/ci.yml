@@ -192,9 +192,10 @@ jobs:
       actions: read # poll this run's artifacts / jobs
       pull-requests: write # the sticky PR comment
     env:
-      # LLVM's linker, shipped with rustup: links the release gpui binary
-      # several times faster than MSVC link.exe. CI only; local builds and
-      # tagged releases keep link.exe.
+      # LLVM's linker, shipped with rustup. Measured on the runner: links
+      # vibe-gui.exe in ~2.7 s vs ~3.6 s for MSVC link.exe, and every build
+      # script / proc macro links faster on a cold build. CI only; local
+      # builds and tagged releases keep link.exe.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     steps:
       - uses: actions/checkout@v4
@@ -318,22 +319,6 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
-      # TEMPORARY (removed before merge): vibe-gui link time, rust-lld vs
-      # MSVC link.exe. Each pass touches main.rs so only the vibe-gui crate
-      # recompiles (same codegen each time); the difference is the link.
-      - name: Linker A/B (temporary)
-        shell: pwsh
-        run: |
-          $link = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\link.exe" | Sort-Object -Descending | Select-Object -First 1
-          "MSVC link.exe: $link"
-          foreach ($l in @('rust-lld', $link, 'rust-lld', $link, 'rust-lld', $link)) {
-            (Get-Item apps/vibe-gui/src/main.rs).LastWriteTime = Get-Date
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $out = cargo rustc --locked --profile ci-release -p vibe-gui --bin vibe-gui -- -C "linker=$l" 2>&1
-            if ($LASTEXITCODE -ne 0) { $out; "FAILED with $l"; exit 1 }
-            $compiled = ($out | Select-String -Pattern 'Compiling.*vibe-gui').Count
-            "{0,-10} vibe-gui compile+link {1,6:N1} s (Compiling lines: {2})" -f (Split-Path -Leaf $l), $sw.Elapsed.TotalSeconds, $compiled
-          }
 
   # macOS and Linux GUI builds: manual runs only. Tagged releases build
   # every platform with the full release profile (release.yml).
