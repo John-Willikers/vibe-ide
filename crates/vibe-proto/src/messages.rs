@@ -445,6 +445,27 @@ pub enum ClientMsg {
         index: u32,
         offset: u64,
     },
+    /// Where the project's main checkout stands against `origin`: its
+    /// branch, and commits ahead/behind as of the last fetch (with
+    /// `fetch`, fetch first). Replies [`ServerMsg::BaseSync`].
+    GetBaseSync {
+        project_id: String,
+        fetch: bool,
+    },
+    /// Push or pull (fast-forward only) the main checkout's branch to or
+    /// from `origin`. Never done automatically. Replies
+    /// [`ServerMsg::BaseSynced`].
+    SyncBase {
+        project_id: String,
+        op: SyncOp,
+    },
+}
+
+/// What [`ClientMsg::SyncBase`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncOp {
+    Push,
+    Pull,
 }
 
 /// Bytes per [`ServerMsg::UpdateChunk`].
@@ -590,6 +611,34 @@ pub enum ServerMsg {
         bytes: Vec<u8>,
         total: u64,
     },
+    /// Reply to [`ClientMsg::GetBaseSync`].
+    BaseSync(BaseSync),
+    /// Reply to [`ClientMsg::SyncBase`]: what happened, and where it
+    /// stands now. `ok: false` carries git's message (nothing pushed or
+    /// pulled).
+    BaseSynced {
+        ok: bool,
+        message: String,
+        sync: BaseSync,
+    },
+}
+
+/// The main checkout against `origin` (see [`ClientMsg::GetBaseSync`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseSync {
+    pub project_id: String,
+    /// Checked-out branch; `None` when detached.
+    pub branch: Option<String>,
+    /// `origin`'s URL (credentials removed); `None`: no `origin`.
+    pub remote_url: Option<String>,
+    /// Commits on the branch not on `origin/<branch>`, and the reverse, as
+    /// of the last fetch. `None` when `origin/<branch>` isn't known yet.
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+    /// Tracked files have uncommitted changes (a pull is refused).
+    pub dirty: bool,
+    /// Why the fetch failed, when one was asked for.
+    pub fetch_error: Option<String>,
 }
 
 /// What the daemon knows about updates, for one client.

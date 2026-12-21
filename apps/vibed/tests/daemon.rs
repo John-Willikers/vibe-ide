@@ -21,7 +21,7 @@ use vibe_proto::{
     AgentProtocol, ClientMsg, DiffMode, DiffSide, Envelope, ErrorCode, FileDiff, FileScope,
     FileStatus, Frame, FrameCodec, GLOBAL_CHANNEL, MergePreview, MergeResult, MergeStrategy,
     Message, PROTOCOL_VERSION, PrMergeMethod, PrMergeable, PrState, RowKind, ServerMsg,
-    SessionInfo, SessionStatus, SplitRow, ViewMode,
+    SessionInfo, SessionStatus, SplitRow, SyncOp, ViewMode,
 };
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
@@ -3497,5 +3497,111 @@ async fn pull_request_uses_the_worktree_branch() {
     assert_eq!(end_session(&c, &info.id).await, ServerMsg::Ok);
     assert!(!branch_exists(&repo, "feature/pr"));
     assert!(!branch_exists(&repo, &info.branch));
+    d.shutdown().await;
+}
+
+async fn base_sync(c: &Client, project: &str, fetch: bool) -> vibe_proto::BaseSync {
+    match c
+        .request(ClientMsg::GetBaseSync {
+            project_id: project.into(),
+            fetch,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::BaseSync(s) => s,
+        other => panic!("expected BaseSync, got {other:?}"),
+    }
+}
+
+async fn sync_base(c: &Client, project: &str, op: SyncOp) -> (bool, String, vibe_proto::BaseSync) {
+    match c
+        .request(ClientMsg::SyncBase {
+            project_id: project.into(),
+            op,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::BaseSynced { ok, message, sync } => (ok, message, sync),
+        other => panic!("expected BaseSynced, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_and_pull_the_main_checkout() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(no_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, _s) = merge_fixture(&d, &c, "sync").await;
+
+    // No origin yet.
+    let st = base_sync(&c, "sync", true).await;
+    assert_eq!(st.branch.as_deref(), Some("master"));
+    assert_eq!(
+        (st.remote_url.clone(), st.ahead, st.behind),
+        (None, None, None)
+    );
+    let (ok, msg, _) = sync_base(&c, "sync", SyncOp::Push).await;
+    assert!(!ok && msg.contains("no `origin`"), "{msg}");
+
+    let bare = d.dirs.tmp.path().join("sync-origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+
+    // A local commit: one ahead, pushed on request.
+    std::fs::write(repo.join("local.txt"), "x\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "local"]);
+    let st = base_sync(&c, "sync", false).await;
+    assert_eq!((st.ahead, st.behind), (Some(1), Some(0)));
+    let (ok, msg, st) = sync_base(&c, "sync", SyncOp::Push).await;
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "Pushed 1 commit to origin/master.");
+    assert_eq!((st.ahead, st.behind), (Some(0), Some(0)));
+
+    // Someone else pushes: seen after a fetch, then pulled.
+    let other = d.dirs.tmp.path().join("other");
+    git(
+        d.dirs.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(other.join("theirs.txt"), "y\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-q", "-m", "theirs"]);
+    git(&other, &["push", "-q", "origin", "master"]);
+    assert_eq!(
+        base_sync(&c, "sync", false).await.behind,
+        Some(0),
+        "not fetched yet"
+    );
+    let st = base_sync(&c, "sync", true).await;
+    assert_eq!(
+        (st.ahead, st.behind, st.fetch_error.clone()),
+        (Some(0), Some(1), None)
+    );
+
+    // A dirty checkout is not pulled into.
+    std::fs::write(repo.join("shared.txt"), "edited\n").unwrap();
+    let (ok, msg, st) = sync_base(&c, "sync", SyncOp::Pull).await;
+    assert!(
+        !ok && msg.contains("uncommitted changes") && st.dirty,
+        "{msg}"
+    );
+    git(&repo, &["checkout", "--", "shared.txt"]);
+
+    let (ok, msg, st) = sync_base(&c, "sync", SyncOp::Pull).await;
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "Pulled 1 commit into master.");
+    assert_eq!((st.ahead, st.behind), (Some(0), Some(0)));
+    assert!(repo.join("theirs.txt").exists());
     d.shutdown().await;
 }

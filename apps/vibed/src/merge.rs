@@ -52,9 +52,9 @@ use std::time::Duration;
 use vibe_core::{CoreError, FilesSummary};
 use vibe_git::{CliGit, GitBackend, GitError, NETWORK_TIMEOUT, output_with_timeout};
 use vibe_proto::{
-    ArchivedSession, ChangedFile, DirCount, ErrorCode, LARGE_FILE_BYTES, LargeFile,
+    ArchivedSession, BaseSync, ChangedFile, DirCount, ErrorCode, LARGE_FILE_BYTES, LargeFile,
     MANY_UNCOMMITTED, MergePreview, MergeResult, MergeStrategy, PrCheck, PrMergeMethod,
-    PrMergeable, PrState, PrStatus, SessionInfo,
+    PrMergeable, PrState, PrStatus, SessionInfo, SyncOp,
 };
 
 use crate::server::State;
@@ -805,6 +805,155 @@ pub fn redact_url(url: &str) -> String {
         Some(at) => format!("{}{}", &url[..scheme_end + 3], &rest[at + 1..]),
         None => url.to_string(),
     }
+}
+
+// ---- push / pull the main checkout ---------------------------------------
+
+/// Where project `project_id`'s main checkout stands against `origin`
+/// (blocking; with `fetch`, a network fetch first, its failure reported
+/// in `fetch_error`).
+pub(crate) fn base_sync(state: &State, project_id: &str, fetch: bool) -> Result<BaseSync> {
+    let repo = state.projects.path_of(project_id)?;
+    let git = CliGit;
+    let branch = git.current_branch(&repo)?;
+    let remote = git.remote_url(&repo, REMOTE)?;
+    let mut fetch_error = None;
+    if fetch
+        && remote.is_some()
+        && let Some(b) = &branch
+        && let Err(e) = git.fetch(&repo, REMOTE, b, NETWORK_TIMEOUT)
+    {
+        fetch_error = Some(git_error_text(&e));
+    }
+    Ok(sync_state(
+        &git,
+        project_id,
+        &repo,
+        branch,
+        remote,
+        fetch_error,
+    ))
+}
+
+fn sync_state(
+    git: &CliGit,
+    project_id: &str,
+    repo: &Path,
+    branch: Option<String>,
+    remote: Option<String>,
+    fetch_error: Option<String>,
+) -> BaseSync {
+    let (ahead, behind) = match (&branch, &remote) {
+        (Some(b), Some(_)) => {
+            let tracking = format!("{REMOTE}/{b}");
+            (
+                git.count_commits(repo, &tracking, b).ok(),
+                git.count_commits(repo, b, &tracking).ok(),
+            )
+        }
+        _ => (None, None),
+    };
+    BaseSync {
+        project_id: project_id.to_string(),
+        branch,
+        remote_url: remote.map(|u| redact_url(&u)),
+        ahead,
+        behind,
+        dirty: !git.is_clean(repo).unwrap_or(true),
+        fetch_error,
+    }
+}
+
+/// Push or pull (fast-forward only) the main checkout's branch, under the
+/// main checkout's merge lock (blocking). `(ok, message, state after)`.
+pub(crate) fn sync_base(
+    state: &State,
+    project_id: &str,
+    op: SyncOp,
+) -> Result<(bool, String, BaseSync)> {
+    let repo = state.projects.path_of(project_id)?;
+    let git = CliGit;
+    let branch = git.current_branch(&repo)?;
+    let remote = git.remote_url(&repo, REMOTE)?;
+    let done = |ok: bool, msg: String, branch: Option<String>, remote: Option<String>| {
+        (
+            ok,
+            msg,
+            sync_state(&git, project_id, &repo, branch, remote, None),
+        )
+    };
+    let Some(_guard) = state.merging.repo(&repo) else {
+        return Ok(done(
+            false,
+            "A merge into the main checkout is running; try again when it finishes.".into(),
+            branch,
+            remote,
+        ));
+    };
+    let Some(b) = branch.clone() else {
+        return Ok(done(
+            false,
+            format!("The main checkout at {} isn't on a branch.", repo.display()),
+            branch,
+            remote,
+        ));
+    };
+    if remote.is_none() {
+        return Ok(done(
+            false,
+            "This project has no `origin` remote.".into(),
+            branch,
+            remote,
+        ));
+    }
+    let tracking = format!("{REMOTE}/{b}");
+    let (ok, msg) = match op {
+        SyncOp::Push => {
+            let ahead = git.count_commits(&repo, &tracking, &b).ok();
+            match git.push_branch(&repo, REMOTE, &b, NETWORK_TIMEOUT) {
+                Ok(()) => (
+                    true,
+                    match ahead {
+                        Some(0) => format!("{b} was already up to date on origin."),
+                        Some(1) => format!("Pushed 1 commit to origin/{b}."),
+                        Some(n) => format!("Pushed {n} commits to origin/{b}."),
+                        None => format!("Pushed {b} to origin."),
+                    },
+                ),
+                Err(e) => (false, format!("git push failed: {}", git_error_text(&e))),
+            }
+        }
+        SyncOp::Pull => {
+            if !git.is_clean(&repo).unwrap_or(false) {
+                (
+                    false,
+                    format!(
+                        "The main checkout at {} has uncommitted changes; commit or stash them, then pull.",
+                        repo.display()
+                    ),
+                )
+            } else {
+                let before = git.rev_parse(&repo, &b).ok();
+                match git.pull_ff(&repo, REMOTE, &b, NETWORK_TIMEOUT) {
+                    Ok(()) => {
+                        let n = before
+                            .and_then(|old| git.count_commits(&repo, &old, &b).ok())
+                            .unwrap_or(0);
+                        (
+                            true,
+                            match n {
+                                0 => format!("{b} is already up to date."),
+                                1 => format!("Pulled 1 commit into {b}."),
+                                n => format!("Pulled {n} commits into {b}."),
+                            },
+                        )
+                    }
+                    Err(e) => (false, format!("git pull failed: {}", git_error_text(&e))),
+                }
+            }
+        }
+    };
+    Ok(done(ok, msg, branch, remote))
 }
 
 // ---- text ----------------------------------------------------------------

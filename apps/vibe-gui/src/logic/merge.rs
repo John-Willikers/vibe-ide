@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use chrono::TimeZone;
-use vibe_proto::{ArchivedSession, MergePreview, PrCheck, PrMergeable, PrState, PrStatus};
+use vibe_proto::{
+    ArchivedSession, BaseSync, MergePreview, PrCheck, PrMergeable, PrState, PrStatus,
+};
 
 /// How often an open panel refreshes its pull request's status.
 pub const PR_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -331,6 +333,86 @@ pub fn archived_when(a: &ArchivedSession) -> String {
 /// "Archived (3)".
 pub fn archived_button_label(n: usize) -> String {
     format!("Archived ({n})")
+}
+
+/// What **Fix** pastes into the session's agent when a merge can't go
+/// through: the conflicting files and/or the merge's message, and what to
+/// do about them. `main_checkout` is the project's main checkout (the
+/// agent must leave it alone).
+pub fn fix_prompt(
+    p: &MergePreview,
+    conflicts: &[String],
+    error: Option<&str>,
+    main_checkout: &str,
+) -> String {
+    let mut files: Vec<&String> = p.conflicts.iter().chain(conflicts).collect();
+    files.sort();
+    files.dedup();
+    let branch = merge_source(p);
+    let base = &p.base;
+    let mut m = format!("Vibe IDE couldn't merge this session (branch `{branch}`) into `{base}`.");
+    if let Some(e) = error.map(str::trim).filter(|e| !e.is_empty()) {
+        m.push_str(&format!("\nIt said:\n```\n{e}\n```"));
+    }
+    if !files.is_empty() {
+        m.push_str(&format!(
+            "\n`{base}` has moved on since this branch started, and these files conflict:\n"
+        ));
+        for f in &files {
+            m.push_str(&format!("- `{f}`\n"));
+        }
+        m.push_str(&format!(
+            "\nPlease fix it here, in this session's worktree:\n\
+             1. Commit or stash anything uncommitted, then run `git merge {base}` (the worktree shares the repo, so `{base}` is up to date).\n\
+             2. Resolve every conflict. Keep the intent of both sides: what `{base}` changed and what this session changed. Don't just pick one side.\n\
+             3. Build and run the tests, and fix whatever the merge broke.\n\
+             4. Commit the merge with a short message.\n"
+        ));
+    } else {
+        m.push_str(
+            "\nPlease find out why and fix what you can here, in this session's worktree. \
+             If it needs something only I can do, tell me exactly what.\n",
+        );
+    }
+    m.push_str(&format!(
+        "Don't touch the main checkout at `{main_checkout}` or the `{base}` branch itself: \
+         when you're done I'll merge again from Vibe IDE. Then tell me what you changed."
+    ));
+    m
+}
+
+/// "↑2 ↓1" style counts for the push / pull buttons: `(push label, pull
+/// label)`.
+pub fn sync_labels(s: Option<&BaseSync>) -> (String, String) {
+    let n = |v: Option<u32>| match v {
+        Some(n) if n > 0 => format!(" {n}"),
+        _ => String::new(),
+    };
+    (
+        format!("Push{}", n(s.and_then(|s| s.ahead))),
+        format!("Pull{}", n(s.and_then(|s| s.behind))),
+    )
+}
+
+/// One line about the main checkout against origin.
+pub fn sync_summary(s: &BaseSync) -> String {
+    let Some(b) = &s.branch else {
+        return "The main checkout isn't on a branch".into();
+    };
+    if s.remote_url.is_none() {
+        return format!("{b} · no origin remote");
+    }
+    let mut line = match (s.ahead, s.behind) {
+        (None, _) | (_, None) => format!("{b} · not on origin yet"),
+        (Some(0), Some(0)) => format!("{b} · up to date with origin"),
+        (Some(a), Some(0)) => format!("{b} · {a} to push"),
+        (Some(0), Some(b2)) => format!("{b} · {b2} to pull"),
+        (Some(a), Some(b2)) => format!("{b} · {a} to push, {b2} to pull"),
+    };
+    if s.dirty {
+        line.push_str(" · uncommitted changes");
+    }
+    line
 }
 
 #[cfg(test)]
@@ -694,5 +776,77 @@ mod tests {
             archived_route(&archived(Some("Fix login"), None)),
             "vibe/0123abcd → master"
         );
+    }
+
+    fn sync(ahead: Option<u32>, behind: Option<u32>) -> BaseSync {
+        BaseSync {
+            project_id: "p".into(),
+            branch: Some("master".into()),
+            remote_url: Some("https://x/y.git".into()),
+            ahead,
+            behind,
+            dirty: false,
+            fetch_error: None,
+        }
+    }
+
+    #[test]
+    fn sync_lines_and_labels() {
+        assert_eq!(
+            sync_summary(&sync(Some(0), Some(0))),
+            "master · up to date with origin"
+        );
+        assert_eq!(
+            sync_summary(&sync(Some(2), Some(1))),
+            "master · 2 to push, 1 to pull"
+        );
+        assert_eq!(
+            sync_summary(&sync(None, None)),
+            "master · not on origin yet"
+        );
+        let mut s = sync(Some(3), Some(0));
+        s.dirty = true;
+        assert_eq!(sync_summary(&s), "master · 3 to push · uncommitted changes");
+        s.remote_url = None;
+        assert_eq!(sync_summary(&s), "master · no origin remote");
+        assert_eq!(
+            sync_labels(Some(&sync(Some(3), Some(0)))),
+            ("Push 3".into(), "Pull".into())
+        );
+        assert_eq!(sync_labels(None), ("Push".into(), "Pull".into()));
+    }
+
+    #[test]
+    fn fix_prompt_lists_the_conflicts_and_the_steps() {
+        let mut p = preview();
+        p.conflicts = vec!["src/b.rs".into(), "src/a.rs".into()];
+        let m = fix_prompt(
+            &p,
+            &["src/a.rs".into(), "README.md".into()],
+            None,
+            "/home/u/vibed/proj",
+        );
+        assert!(m.starts_with(&format!(
+            "Vibe IDE couldn't merge this session (branch `{}`) into `{}`.",
+            merge_source(&p),
+            p.base
+        )));
+        let at = |s: &str| m.find(s).unwrap_or_else(|| panic!("{s:?} in {m}"));
+        assert!(
+            at("- `README.md`") < at("- `src/a.rs`") && at("- `src/a.rs`") < at("- `src/b.rs`")
+        );
+        assert_eq!(m.matches("- `src/a.rs`").count(), 1, "deduplicated");
+        assert!(m.contains(&format!("`git merge {}`", p.base)));
+        assert!(m.contains("main checkout at `/home/u/vibed/proj`"));
+    }
+
+    #[test]
+    fn fix_prompt_without_conflicts_quotes_the_error() {
+        let mut p = preview();
+        p.conflicts.clear();
+        let m = fix_prompt(&p, &[], Some("  hook failed: tests  "), "/r");
+        assert!(m.contains("It said:\n```\nhook failed: tests\n```"), "{m}");
+        assert!(m.contains("tell me exactly what"));
+        assert!(!m.contains("git merge"));
     }
 }

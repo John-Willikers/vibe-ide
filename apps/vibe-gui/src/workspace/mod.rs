@@ -29,6 +29,7 @@ mod editor;
 mod explorer;
 mod merge;
 mod sessions;
+mod sync;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -136,6 +137,11 @@ pub struct Workspace {
     explorer_visible: bool,
     /// The file finder's index per scope.
     crawls: HashMap<FileScope, commands::ScopeCrawl>,
+    /// The main checkout against origin (Push / Pull), once asked.
+    base_sync: Option<vibe_proto::BaseSync>,
+    sync_busy: Option<sync::SyncBusy>,
+    /// The explorer asked once already (it doesn't ask again by itself).
+    sync_asked: bool,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -203,6 +209,9 @@ impl Workspace {
             view_switched: HashMap::new(),
             explorer_visible: true,
             crawls: HashMap::new(),
+            base_sync: None,
+            sync_busy: None,
+            sync_asked: false,
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);

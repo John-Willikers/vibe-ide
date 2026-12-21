@@ -1000,6 +1000,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 total,
             }
         }
+        ClientMsg::GetBaseSync { project_id, fetch } => {
+            ServerMsg::BaseSync(merge::base_sync(state, &project_id, fetch)?)
+        }
+        ClientMsg::SyncBase { project_id, op } => {
+            let (ok, message, sync) = merge::sync_base(state, &project_id, op)?;
+            ServerMsg::BaseSynced { ok, message, sync }
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

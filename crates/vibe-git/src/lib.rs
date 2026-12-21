@@ -170,6 +170,9 @@ pub trait GitBackend: Send + Sync {
     /// `git pull --ff-only <remote> <branch>` in `repo`, with a timeout like
     /// [`push_branch`](Self::push_branch).
     fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
+    /// `git fetch <remote> <branch>` (updates `<remote>/<branch>`), with a
+    /// timeout like [`push_branch`](Self::push_branch).
+    fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
     /// Full oid of the commit `rev` names.
     fn rev_parse(&self, dir: &Path, rev: &str) -> Result<String>;
     /// Delete the local branch `branch` with `git branch -d`, never `-D`:
@@ -1118,6 +1121,13 @@ impl GitBackend for CliGit {
         check_ref(remote)?;
         check_ref(branch)?;
         let args = ["pull", "-q", "--ff-only", "--no-rebase", remote, branch];
+        run_network(repo, &args, timeout)
+    }
+
+    fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(branch)?;
+        let args = ["fetch", "-q", remote, branch];
         run_network(repo, &args, timeout)
     }
 

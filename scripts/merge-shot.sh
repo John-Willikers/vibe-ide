@@ -177,15 +177,21 @@ click() { # x y (window coordinates)
 }
 
 # Coordinates (1600x1000): the workspace header (Merge… at its right end)
-# is at y 66, the session tabs at y 106; tabs ("Session N") are 118 px
-# wide from x 260, the ＋ follows the last one.
+# is at y 66, the session tabs at y 106; tabs ("Session N") are 158 px
+# wide from x 260 (with the agent badge), the ＋ follows the last one.
 HEADER_Y=66
 TABS_Y=106
 MERGE_BTN_X=${MERGE_BTN_X:-1545}
-tab_x() { echo $((260 + 118 * ($1 - 1) + 55)); } # tab N's label
+TAB_W=${TAB_W:-158}
+tab_x() { echo $((260 + TAB_W * ($1 - 1) + 55)); } # tab N's label
+plus_x() { echo $((260 + TAB_W * $1 + 16)); }      # ＋ after N tabs
 
+# The throwaway HOME has no Claude login, so Server setup opens: close it.
+click 1552 97
+sleep 1
 click 360 285               # the demo card
 sleep "$WAIT"
+shot 00-workspace.png
 worktrees() { { find "$PROJECTS/.worktrees/demo" -mindepth 1 -maxdepth 1 -type d 2>/dev/null || true; } | wc -l; }
 new_session() { # mode, x of ＋
   echo "$1" >"$TMP/mode"
@@ -201,9 +207,9 @@ new_session() { # mode, x of ＋
   [ "$(worktrees)" -gt "$before" ] || { echo "merge-shot: no new session" >&2; exit 1; }
   sleep 4                   # the agent edits; the watcher reports them
 }
-new_session clean 276       # Session 1 (for the PR)
-new_session conflict 394    # Session 2 (conflicts)
-new_session clean 512       # Session 3 (local merge)
+new_session clean "$(plus_x 0)"      # Session 1 (for the PR)
+new_session conflict "$(plus_x 1)"   # Session 2 (conflicts)
+new_session clean "$(plus_x 2)"      # Session 3 (local merge)
 # master moves on in the main checkout: a conflicting README line.
 sed -i '1s/.*/# demo (master edition)/' "$REPO/README.md"
 git -C "$REPO" commit -q -am "master: retitle README"
@@ -230,6 +236,10 @@ sleep 1
 click "$MERGE_BTN_X" $HEADER_Y
 sleep "$WAIT"
 shot 03-panel-conflicts.png
+# "Fix": the prompt lands in the session's agent.
+click "${FIX_X:-1545}" "${FIX_Y:-381}"
+sleep 2
+shot 03b-fix-sent.png
 
 # Session 1: GitHub PR.
 click "$(tab_x 1)" $TABS_Y
