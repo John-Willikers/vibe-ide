@@ -329,14 +329,68 @@ fn server_samples() -> Vec<ServerMsg> {
                     },
                     DiffRow {
                         kind: RowKind::Collapsed { count: 30 },
-                        old_line: None,
-                        new_line: None,
+                        old_line: Some(3),
+                        new_line: Some(3),
                         text: String::new(),
                         highlights: vec![],
                     },
                 ],
                 binary: false,
+                split: vec![],
+                too_large: false,
+                old_no_newline_at_eof: false,
+                new_no_newline_at_eof: true,
             }],
+        }),
+        ServerMsg::DiffResult(DiffResult {
+            session_id: sid(),
+            files: vec![
+                FileDiff {
+                    path: "src/b.rs".into(),
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    rows: vec![],
+                    binary: false,
+                    split: vec![
+                        SplitRow::Full(DiffRow {
+                            kind: RowKind::HunkHeader,
+                            old_line: None,
+                            new_line: None,
+                            text: "@@ -1,2 +1,2 @@".into(),
+                            highlights: vec![],
+                        }),
+                        SplitRow::Pair {
+                            left: Some(DiffRow {
+                                kind: RowKind::Removed,
+                                old_line: Some(1),
+                                new_line: None,
+                                text: "a".into(),
+                                highlights: vec![Span {
+                                    start: 0,
+                                    end: 1,
+                                    style: 0,
+                                    emphasis: true,
+                                }],
+                            }),
+                            right: None,
+                        },
+                    ],
+                    too_large: false,
+                    old_no_newline_at_eof: true,
+                    new_no_newline_at_eof: false,
+                },
+                FileDiff {
+                    path: "huge.bin".into(),
+                    old_path: None,
+                    status: FileStatus::Added,
+                    rows: vec![],
+                    binary: true,
+                    split: vec![],
+                    too_large: true,
+                    old_no_newline_at_eof: false,
+                    new_no_newline_at_eof: false,
+                },
+            ],
         }),
         ServerMsg::DirListing {
             path: ".".into(),
@@ -815,8 +869,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_2() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+fn protocol_version_is_3() {
+    assert_eq!(PROTOCOL_VERSION, 3);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

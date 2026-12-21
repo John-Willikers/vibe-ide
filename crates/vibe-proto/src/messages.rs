@@ -379,15 +379,47 @@ pub struct DiffResult {
     pub files: Vec<FileDiff>,
 }
 
+/// One file's diff, laid out for the requested [`DiffMode`].
+///
+/// Exactly one of `rows` (unified) / `split` (side-by-side) is filled; the
+/// other is empty. Both are empty when `binary` or `too_large` is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
     pub status: FileStatus,
+    /// Unified layout ([`DiffMode::Unified`]).
     pub rows: Vec<DiffRow>,
     pub binary: bool,
+    /// Side-by-side layout ([`DiffMode::SideBySide`]).
+    pub split: Vec<SplitRow>,
+    /// Too large to diff at all; no rows are sent.
+    pub too_large: bool,
+    /// The old side's last line has no trailing newline.
+    pub old_no_newline_at_eof: bool,
+    /// The new side's last line has no trailing newline.
+    pub new_no_newline_at_eof: bool,
 }
 
+/// One visual row of a side-by-side diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitRow {
+    /// Spans both columns: a [`RowKind::HunkHeader`] or [`RowKind::Collapsed`] row.
+    Full(DiffRow),
+    /// Left = old side, right = new side. A `None` cell is blank filler
+    /// (e.g. the left of a pure addition). Context rows fill both cells.
+    Pair {
+        left: Option<DiffRow>,
+        right: Option<DiffRow>,
+    },
+}
+
+/// A line (or marker row) of a diff.
+///
+/// `old_line` / `new_line` are 1-based. For a [`RowKind::Collapsed`] row
+/// they are the first hidden line on each side, so the hidden ranges are
+/// `old_line..old_line + count` and `new_line..new_line + count`; a
+/// client expands it by asking for those lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffRow {
     pub kind: RowKind,
@@ -410,6 +442,11 @@ pub enum RowKind {
 }
 
 /// Highlight span over a [`DiffRow::text`], in byte offsets.
+///
+/// Syntax spans (`emphasis == false`) carry a `style` id from the table in
+/// `vibe_diff::style` (0 = plain). Word-diff spans (`emphasis == true`) have
+/// `style == 0` and may overlap syntax spans: paint the syntax color as the
+/// foreground and emphasis as a stronger background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub start: u32,
