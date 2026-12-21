@@ -16,6 +16,7 @@ use vibe_proto::{SessionInfo, ViewMode};
 use crate::badges;
 use crate::logic;
 use crate::logic::files;
+use crate::logic::keymap::Command;
 use crate::session_view::status_dot;
 
 use super::center::ActiveTab;
@@ -45,6 +46,18 @@ impl Workspace {
                             .icon(IconName::ArrowLeft)
                             .label("Projects")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::Back))),
+                    )
+                    .child(
+                        Button::new("toggle-explorer")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::PanelLeft)
+                            .selected(self.explorer_visible)
+                            .tooltip(format!(
+                                "Toggle explorer{}",
+                                crate::commands::hint(Command::ToggleExplorer, cx)
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_explorer(cx))),
                     )
                     .child(
                         h_flex()
@@ -161,9 +174,10 @@ impl Workspace {
                         }))
                     })
                     .tooltip(move |window, cx| {
+                        let hint = crate::commands::hint(Command::ToggleChatView, cx);
                         Tooltip::new(match mode {
-                            ViewMode::Console => "The agent's terminal (Ctrl+Shift+J)",
-                            ViewMode::Chat => "Conversation view (Ctrl+Shift+J)",
+                            ViewMode::Console => format!("The agent's terminal{hint}"),
+                            ViewMode::Chat => format!("Conversation view{hint}"),
                         })
                         .build(window, cx)
                     })
@@ -237,7 +251,10 @@ impl Workspace {
                     .icon(IconName::Plus)
                     .loading(self.creating)
                     .disabled(self.backend.is_none())
-                    .tooltip("New session (Shift+click for options)")
+                    .tooltip(format!(
+                        "New session{} · Shift+click for options",
+                        crate::commands::hint(Command::NewSession, cx)
+                    ))
                     .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                         this.on_new_session(ev, window, cx)
                     })),

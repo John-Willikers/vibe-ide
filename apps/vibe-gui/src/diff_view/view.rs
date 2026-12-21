@@ -55,7 +55,7 @@ use crate::logic::{Debounce, Generation};
 use super::model::{self, Expand, LayoutRow, Notice, PaintRow, Range3, Signature};
 use super::palette as pal;
 use super::runs::{self, Painted};
-use crate::settings::{DiffLayout, Settings};
+use crate::settings::DiffLayout;
 
 /// Height of every list row (uniform_list needs one height).
 const ROW_H: f32 = 20.0;
@@ -196,7 +196,7 @@ impl DiffView {
         changed: &[ChangedFile],
         cx: &mut Context<Self>,
     ) -> Self {
-        let layout = Settings::load().diff_layout;
+        let layout = crate::app_settings::get(cx).diff_layout;
         let mut v = Self {
             backend,
             signature: model::signature(changed, target.path()),
@@ -520,16 +520,13 @@ impl DiffView {
         cx.notify();
     }
 
-    fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
+    /// Split or unified; becomes the default for new diffs too.
+    pub fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
         if layout == self.layout {
             return;
         }
         self.layout = layout;
-        cx.background_executor()
-            .spawn(async move {
-                Settings::update(|s| s.diff_layout = layout);
-            })
-            .detach();
+        crate::app_settings::change(cx, |s| s.diff_layout = layout);
         self.fetch(cx);
         cx.notify();
     }
@@ -663,11 +660,13 @@ impl DiffView {
 
     // ---- geometry and scrolling ------------------------------------------------
 
-    fn metrics(&mut self, window: &Window) -> Metrics {
-        if let Some(m) = &self.metrics {
+    fn metrics(&mut self, window: &Window, cx: &gpui::App) -> Metrics {
+        let (family, fallbacks) = crate::terminal::font_choice(window, cx);
+        if let Some(m) = &self.metrics
+            && m.font.family.as_ref() == family
+        {
             return m.clone();
         }
-        let (family, fallbacks) = crate::terminal::font_choice(window);
         let font = Font {
             family: family.clone().into(),
             features: FontFeatures(std::sync::Arc::new(vec![
@@ -1046,7 +1045,7 @@ impl DiffView {
                 let marker = || {
                     div()
                         .italic()
-                        .text_color(c(pal::MUTED))
+                        .text_color(c(pal::current().muted))
                         .child("\\ No newline at end of file")
                 };
                 match self.files_mode {
@@ -1066,7 +1065,7 @@ impl DiffView {
                                 half(new)
                                     .flex_1()
                                     .border_l_1()
-                                    .border_color(c(pal::FILLER_BG)),
+                                    .border_color(c(pal::current().filler_bg)),
                             )
                             .into_any_element()
                     }
@@ -1114,7 +1113,7 @@ impl DiffView {
                                     split_half(rt, false, g)
                                         .flex_1()
                                         .border_l_1()
-                                        .border_color(c(pal::FILLER_BG)),
+                                        .border_color(c(pal::current().filler_bg)),
                                 )
                                 .into_any_element()
                         }
@@ -1151,14 +1150,14 @@ impl DiffView {
         };
         base.pl(g.gutter + g.gutter)
             .gap_2()
-            .text_color(c(pal::MUTED))
+            .text_color(c(pal::current().muted))
             .child(div().italic().child(text))
             .when_some(link, |el, (label, ev)| {
                 el.child(
                     div()
                         .id(("notice-open", i))
                         .cursor_pointer()
-                        .text_color(c(pal::LINK))
+                        .text_color(c(pal::current().link))
                         .hover(|s| s.underline())
                         .child(label)
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ev.clone()))),
@@ -1199,8 +1198,11 @@ impl DiffView {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_color(c(pal::HUNK_FG))
-                .hover(|s| s.bg(c(pal::HUNK_HOVER_BG)).text_color(c(pal::FG)))
+                .text_color(c(pal::current().hunk_fg))
+                .hover(|s| {
+                    s.bg(c(pal::current().hunk_hover_bg))
+                        .text_color(c(pal::current().fg))
+                })
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                 })
@@ -1245,10 +1247,10 @@ impl DiffView {
             "⋯ {count} unchanged line{}",
             if count == 1 { "" } else { "s" }
         );
-        base.bg(c(pal::HUNK_BG))
+        base.bg(c(pal::current().hunk_bg))
             .cursor_pointer()
-            .hover(|s| s.bg(c(pal::HUNK_HOVER_BG)))
-            .text_color(c(pal::HUNK_FG))
+            .hover(|s| s.bg(c(pal::current().hunk_hover_bg)))
+            .text_color(c(pal::current().hunk_fg))
             .on_click(cx.listener(move |this, _, _, cx| this.expand(file, ix, Expand::All, cx)))
             .child(buttons)
             .child(
@@ -1336,16 +1338,16 @@ struct Geo {
 
 fn line_bg(kind: &RowKind) -> Hsla {
     match kind {
-        RowKind::Added => c(pal::ADDED_BG),
-        RowKind::Removed => c(pal::REMOVED_BG),
+        RowKind::Added => c(pal::current().added_bg),
+        RowKind::Removed => c(pal::current().removed_bg),
         _ => gpui::transparent_black(),
     }
 }
 
 fn gutter_bg(kind: &RowKind) -> Hsla {
     match kind {
-        RowKind::Added => c(pal::ADDED_GUTTER),
-        RowKind::Removed => c(pal::REMOVED_GUTTER),
+        RowKind::Added => c(pal::current().added_gutter),
+        RowKind::Removed => c(pal::current().removed_gutter),
         _ => gpui::transparent_black(),
     }
 }
@@ -1358,16 +1360,24 @@ fn gutter_cell(line: Option<u32>, kind: &RowKind, w: Pixels) -> impl IntoElement
         .px(px(GUTTER_PAD))
         .bg(gutter_bg(kind))
         .text_right()
-        .text_color(c(pal::MUTED))
+        .text_color(c(pal::current().muted))
         .children(line.map(|n| n.to_string()))
 }
 
 /// Sign column + horizontally scrolled code text.
 fn code_cell(r: &DiffRow, p: &Painted, g: &Geo) -> impl IntoElement {
     let (sign, sign_color, emph_bg) = match r.kind {
-        RowKind::Added => ("+", pal::ADDED_SIGN, pal::ADDED_EMPHASIS),
-        RowKind::Removed => ("-", pal::REMOVED_SIGN, pal::REMOVED_EMPHASIS),
-        _ => (" ", pal::MUTED, 0),
+        RowKind::Added => (
+            "+",
+            pal::current().added_sign,
+            pal::current().added_emphasis,
+        ),
+        RowKind::Removed => (
+            "-",
+            pal::current().removed_sign,
+            pal::current().removed_emphasis,
+        ),
+        _ => (" ", pal::current().muted, 0),
     };
     let highlights: Vec<_> = p
         .runs
@@ -1375,7 +1385,7 @@ fn code_cell(r: &DiffRow, p: &Painted, g: &Geo) -> impl IntoElement {
         .filter(|run| run.style != 0 || run.emphasis)
         .map(|run| {
             let style = HighlightStyle {
-                color: (run.style != 0).then(|| c(pal::syntax(run.style))),
+                color: (run.style != 0).then(|| c(pal::current().syntax(run.style))),
                 background_color: (run.emphasis && emph_bg != 0).then(|| c(emph_bg)),
                 font_style: pal::is_italic(run.style).then_some(FontStyle::Italic),
                 ..Default::default()
@@ -1411,7 +1421,7 @@ fn code_cell(r: &DiffRow, p: &Painted, g: &Geo) -> impl IntoElement {
                         .flex()
                         .items_center()
                         .whitespace_nowrap()
-                        .text_color(c(pal::FG))
+                        .text_color(c(pal::current().fg))
                         .child(StyledText::new(p.text.clone()).with_highlights(highlights)),
                 ),
         )
@@ -1419,7 +1429,7 @@ fn code_cell(r: &DiffRow, p: &Painted, g: &Geo) -> impl IntoElement {
 
 fn split_half(cell: Option<(&DiffRow, Rc<Painted>)>, left: bool, g: &Geo) -> gpui::Div {
     let Some((r, p)) = cell else {
-        return h_flex().h_full().bg(c(pal::FILLER_BG));
+        return h_flex().h_full().bg(c(pal::current().filler_bg));
     };
     let line = if left { r.old_line } else { r.new_line };
     h_flex()
@@ -1431,8 +1441,8 @@ fn split_half(cell: Option<(&DiffRow, Rc<Painted>)>, left: bool, g: &Geo) -> gpu
 }
 
 fn hunk_row(base: gpui::Stateful<gpui::Div>, r: &DiffRow, indent: Pixels) -> AnyElement {
-    base.bg(c(pal::HUNK_BG))
-        .text_color(c(pal::HUNK_FG))
+    base.bg(c(pal::current().hunk_bg))
+        .text_color(c(pal::current().hunk_fg))
         .child(div().w(indent).flex_shrink_0())
         .child(
             div()
@@ -1485,7 +1495,7 @@ impl Render for DiffView {
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.focus, cx);
         }
-        let m = self.metrics(window);
+        let m = self.metrics(window, cx);
         // The list width may have changed: keep the offset in range.
         let max = self.max_h_offset(m.cw);
         if self.h_offset > max {

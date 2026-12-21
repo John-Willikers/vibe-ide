@@ -2,12 +2,17 @@
 //!
 //! This module: project list filtering and card labels, plus small shared
 //! utilities. Submodules: [`sessions`] (session tabs), [`files`] (changed
-//! files and the file view), [`explorer`] (the lazy directory tree).
+//! files and the file view), [`explorer`] (the lazy directory tree),
+//! [`keymap`] (commands and key bindings), [`fuzzy`] (palette matching),
+//! [`crawl`] (the file finder's index).
 
 pub mod agents;
+pub mod crawl;
 pub mod explorer;
 pub mod files;
+pub mod fuzzy;
 pub mod hosts;
+pub mod keymap;
 pub mod merge;
 pub mod sessions;
 

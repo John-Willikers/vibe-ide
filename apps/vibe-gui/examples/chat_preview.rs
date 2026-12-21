@@ -4,7 +4,7 @@
 //! `CHAT_PREVIEW_SCENE` picks what to show:
 //! `done` (first turn), `expanded` (cards and the sub-agent thread open),
 //! `streaming` (a second turn running, with Stop), `attach` (composer with
-//! an image and a file), `voice` (the voice settings card), `recording`
+//! an image and a file), `recording`
 //! (the mic recording a test tone; set `VIBE_VOICE_FAKE_MIC=1`), `empty`.
 
 use gpui::prelude::*;
@@ -61,7 +61,6 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
                 cx,
             );
         }
-        "voice" => c.preview_voice_settings(window, cx),
         "recording" => {
             c.preview_draft("Also rename the helper to", window, cx);
             c.preview_record(window, cx);

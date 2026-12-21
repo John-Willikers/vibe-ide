@@ -1,6 +1,5 @@
 //! The chat view's frame: the message list, the "working" line, the
-//! composer (attachment chips, the textarea, attach / mic / send / stop)
-//! and the voice settings card.
+//! composer (attachment chips, the textarea, attach / mic / send / stop).
 
 use gpui::prelude::*;
 use gpui::{
@@ -8,10 +7,10 @@ use gpui::{
     Window, div, img, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{Input, Textarea},
+    input::Textarea,
     message_scroller::MessageScroller,
     shimmer::ShimmerText,
     spinner::Spinner,
@@ -22,7 +21,7 @@ use gpui_kit_assets::IconName as Lucide;
 use super::attach::Plan;
 use super::logic;
 use super::render::{claude_tint, column, file_chip};
-use super::voice::{self, ProviderKind};
+use super::voice;
 use super::voice_ui::VoiceState;
 use super::{ChatView, ToggleVoice};
 
@@ -185,7 +184,6 @@ impl ChatView {
 
     fn render_mic(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let settings_open = self.voice.settings.is_some();
         let mic: AnyElement = match &self.voice.state {
             VoiceState::Recording { .. } => {
                 let bars = voice::meter_bars(self.voice.level(), 5);
@@ -239,7 +237,10 @@ impl ChatView {
                 .ghost()
                 .small()
                 .icon(Lucide::Mic)
-                .tooltip("Voice input (Ctrl+Shift+Space)")
+                .tooltip(format!(
+                    "Voice input{}",
+                    crate::commands::hint(crate::logic::keymap::Command::ToggleVoice, cx)
+                ))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_voice(window, cx)))
                 .into_any_element(),
         };
@@ -251,140 +252,12 @@ impl ChatView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ChevronUp)
-                    .selected(settings_open)
                     .tooltip("Voice settings")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_voice_settings(window, cx)),
-                    ),
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::commands::VoiceSettings), cx)
+                    }),
             )
             .into_any_element()
-    }
-
-    fn render_voice_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = self.voice.settings.as_ref()?;
-        let theme = cx.theme();
-        let label = |t: &'static str| {
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .child(t)
-        };
-        let mut providers = h_flex().gap_1().flex_wrap();
-        for kind in ProviderKind::ALL {
-            let unavailable = kind == ProviderKind::Local && !voice::local_available();
-            providers = providers.child(
-                Button::new(SharedString::from(format!("voice-kind-{}", kind.label())))
-                    .xsmall()
-                    .outline()
-                    .label(kind.label())
-                    .selected(p.kind == kind)
-                    .disabled(unavailable)
-                    .when(unavailable, |b| {
-                        b.tooltip("Not in this build (feature local-whisper)")
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_provider(kind, window, cx)
-                    })),
-            );
-        }
-        let local = p.kind == ProviderKind::Local;
-        let key_set = !p.key.read(cx).value().trim().is_empty();
-        let mut form = v_flex().gap_2().child(label("Provider")).child(providers);
-        if local {
-            form = form
-                .child(label("Model file (ggml)"))
-                .child(Input::new(&p.model_path).small());
-        } else {
-            if p.kind == ProviderKind::Custom {
-                let insecure = logic::insecure_remote_http(&p.base_url.read(cx).value());
-                form = form
-                    .child(label("Base URL (OpenAI-compatible)"))
-                    .child(Input::new(&p.base_url).small())
-                    .when(insecure, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .text_color(theme.warning)
-                                .child(Icon::new(IconName::TriangleAlert).xsmall())
-                                .child("Plain http to another machine: your audio and key travel unencrypted."),
-                        )
-                    });
-            }
-            form = form
-                .child(label("Model"))
-                .child(Input::new(&p.model).small())
-                .child(label("API key environment variable (preferred)"))
-                .child(Input::new(&p.key_env).small())
-                .child(label("…or the API key itself"))
-                .child(Input::new(&p.key).small())
-                .when(key_set, |el| {
-                    el.child(
-                        h_flex()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(theme.warning)
-                            .child(Icon::new(IconName::TriangleAlert).xsmall())
-                            .child("Saved in plain text in gui.json; an environment variable is safer."),
-                    )
-                });
-        }
-        form = form
-            .child(label("Language (blank: auto-detect)"))
-            .child(Input::new(&p.language).small());
-        Some(
-            v_flex()
-                .id("voice-settings")
-                .occlude()
-                .absolute()
-                .bottom(px(64.))
-                .left(px(8.))
-                .w(px(360.))
-                .p_3()
-                .gap_3()
-                .rounded_xl()
-                .bg(theme.popover)
-                .border_1()
-                .border_color(theme.border)
-                .shadow_lg()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(Icon::new(Lucide::Mic).small())
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Voice input"),
-                                ),
-                        )
-                        .child(
-                            Button::new("voice-settings-close")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.voice.settings = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(form)
-                .child(
-                    h_flex().justify_end().gap_2().child(
-                        Button::new("voice-settings-save")
-                            .primary()
-                            .small()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_voice_settings(cx))),
-                    ),
-                )
-                .into_any_element(),
-        )
     }
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -396,7 +269,6 @@ impl ChatView {
             logic::composer_buttons(self.is_running(), has_content, connected, self.sending);
         let attachments = self.render_attachments(cx);
         let mic = self.render_mic(cx);
-        let settings = self.render_voice_settings(cx);
         let theme = cx.theme();
         let textarea = Textarea::new(&input)
             .appearance(false)
@@ -454,7 +326,13 @@ impl ChatView {
         let hint: SharedString = if !connected {
             "Not connected to vibed: messages can't be sent until it's back.".into()
         } else {
-            "Enter to send · Shift+Enter for a new line · Ctrl+Shift+J for the console".into()
+            match crate::commands::chord_label(crate::logic::keymap::Command::ToggleChatView, cx) {
+                Some(k) => {
+                    format!("Enter to send · Shift+Enter for a new line · {k} for the console")
+                        .into()
+                }
+                None => "Enter to send · Shift+Enter for a new line".into(),
+            }
         };
         column(
             v_flex()
@@ -483,8 +361,7 @@ impl ChatView {
                             theme.warning
                         })
                         .child(hint),
-                )
-                .children(settings),
+                ),
         )
         .into_any_element()
     }
@@ -541,9 +418,7 @@ impl Render for ChatView {
             )
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.voice.settings.take().is_some() {
-                        cx.notify();
-                    } else if matches!(this.voice.state, VoiceState::Recording { .. }) {
+                    if matches!(this.voice.state, VoiceState::Recording { .. }) {
                         this.cancel_voice(cx);
                     } else if this.is_running() {
                         this.stop(cx);

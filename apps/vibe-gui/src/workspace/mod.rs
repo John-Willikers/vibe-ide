@@ -23,6 +23,7 @@
 
 mod center;
 mod chrome;
+mod commands;
 mod dialogs;
 mod explorer;
 mod merge;
@@ -56,6 +57,7 @@ use crate::session_view::{SessionView, SessionViewEvent};
 use crate::terminal::TerminalRouter;
 
 use center::Center;
+pub use commands::{FileIndex, SelectedAction, SessionEntry};
 use dialogs::Dialog;
 use merge::MergePanel;
 use sessions::SessionAction;
@@ -121,6 +123,10 @@ pub struct Workspace {
     /// When the user last switched a session's view (Console ⇄ Chat): the
     /// status changes that follow (the old agent stopping) are no news.
     view_switched: HashMap<String, std::time::Instant>,
+    /// The explorer sidebar is shown (Ctrl+B toggles).
+    explorer_visible: bool,
+    /// The file finder's index per scope.
+    crawls: HashMap<FileScope, commands::ScopeCrawl>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -179,6 +185,8 @@ impl Workspace {
             archived_open: false,
             notices: HashMap::new(),
             view_switched: HashMap::new(),
+            explorer_visible: true,
+            crawls: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -421,6 +429,15 @@ impl Workspace {
             // The agent of the view we left stopped: not a finished turn.
             return;
         }
+        let prefs = crate::app_settings::get(cx).sessions.clone();
+        let wanted = match why {
+            Attention::Done => prefs.notify_done,
+            Attention::NeedsInput => prefs.notify_input,
+        };
+        if !wanted {
+            return;
+        }
+        let request_attention = prefs.request_attention;
         let label = self.numbers.label(s);
         let text = agents::attention_text(&label, why, self.notices.get(id).map(String::as_str));
         let visible = self.selected.as_deref() == Some(id);
@@ -442,7 +459,9 @@ impl Workspace {
                     .id1::<AttentionToast>(key);
                 if !focused {
                     n = n.in_app_and_system();
-                    window.request_attention();
+                    if request_attention {
+                        window.request_attention();
+                    }
                 }
                 window.push_notification(n, cx);
             });
@@ -475,6 +494,7 @@ impl Workspace {
             session_id: id.to_string(),
         };
         self.trees.remove(&key);
+        self.crawls.remove(&key);
         self.dirty_scopes.remove(&key);
         if let Center::File(fv) = &self.center
             && fv.scope == key
@@ -552,7 +572,7 @@ impl Workspace {
     }
 
     /// Console ⇄ Chat for the selected session (Ctrl+Shift+J, the header
-    /// toggle). The center goes back to the session.
+    /// toggle, the palette). The center goes back to the session.
     pub(super) fn toggle_selected_view(
         &mut self,
         to: Option<vibe_proto::ViewMode>,
@@ -609,40 +629,36 @@ impl Render for Workspace {
         let archived = self.render_archived_dropdown(cx);
         let dialog = self.render_dialog(cx);
         let theme = cx.theme();
+        let main = v_flex()
+            .size_full()
+            .bg(theme.background)
+            .child(session_tabs)
+            .child(file_tabs)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(center))
+                    .children(merge_panel),
+            );
+        let body = if self.explorer_visible {
+            h_resizable("workspace-split")
+                .child(
+                    resizable_panel()
+                        .size(px(260.))
+                        .size_range(px(160.)..px(560.))
+                        .child(explorer),
+                )
+                .child(resizable_panel().child(main))
+                .into_any_element()
+        } else {
+            main.into_any_element()
+        };
         v_flex()
             .size_full()
             .relative()
-            .on_action(cx.listener(|this, _: &crate::chat::ToggleChatView, _, cx| {
-                this.toggle_selected_view(None, cx)
-            }))
             .child(header)
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("workspace-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(160.)..px(560.))
-                                .child(explorer),
-                        )
-                        .child(
-                            resizable_panel().child(
-                                v_flex()
-                                    .size_full()
-                                    .bg(theme.background)
-                                    .child(session_tabs)
-                                    .child(file_tabs)
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .child(div().flex_1().min_w_0().h_full().child(center))
-                                            .children(merge_panel),
-                                    ),
-                            ),
-                        ),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(body))
             .children(archived)
             .children(dialog)
     }

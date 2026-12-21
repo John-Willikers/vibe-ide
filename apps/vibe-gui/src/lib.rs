@@ -11,23 +11,31 @@
 //! - [`project_list`]: the Project list screen;
 //! - [`terminal`]: the live session terminal (Task 2.4);
 //! - [`logic`]: pure helpers (filtering, labels), unit tested;
-//! - [`badges`]: agent badges and pulsing dots (hook telemetry).
+//! - [`badges`]: agent badges and pulsing dots (hook telemetry);
+//! - [`settings`] / [`app_settings`]: the settings file and the live copy;
+//!   [`settings_view`]: the Settings screen;
+//! - [`commands`]: app commands as gpui actions and the keymap;
+//!   [`palette`]: the command palette and file finder.
 
 pub mod app;
 pub mod app_icon;
+pub mod app_settings;
 pub mod backend;
 pub mod badges;
 pub mod bootstrap;
 pub mod chat;
 pub mod cli;
+pub mod commands;
 pub mod diff_view;
 pub mod events;
 pub mod host_picker;
 pub mod logging;
 pub mod logic;
 pub mod modal;
+pub mod palette;
 pub mod project_list;
 pub mod session_view;
 pub mod settings;
+pub mod settings_view;
 pub mod terminal;
 pub mod workspace;

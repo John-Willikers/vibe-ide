@@ -142,6 +142,11 @@ impl ProjectList {
     }
 
     /// Use this connection (or none while disconnected) and reload.
+    /// The projects as last listed (daemon order).
+    pub fn projects(&self) -> &[ProjectInfo] {
+        &self.projects
+    }
+
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         if let Some(b) = &backend {
             self.projects_root = logic::tilde_path(&b.welcome().projects_root, logic::home());

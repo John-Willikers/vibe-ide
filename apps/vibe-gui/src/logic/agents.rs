@@ -145,6 +145,98 @@ pub fn preselect(agents: &[AgentInfo], project: Option<&str>, daemon: &str) -> O
         .find_map(|name| agents.iter().position(|a| a.name == name && a.available))
 }
 
+/// Split an argument line as a shell would for plain words: spaces
+/// separate, '…' and "…" group (no escapes inside single quotes, `\` escapes
+/// the next char elsewhere). For the agent editor's args fields.
+pub fn split_args(line: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') | (None, '\\') => match chars.next() {
+                Some(n) => cur.push(n),
+                None => return Err("a trailing \\ escapes nothing".into()),
+            },
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+        if quote.is_some() {
+            in_word = true;
+        }
+    }
+    if quote.is_some() {
+        return Err("an opening quote isn't closed".into());
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// The inverse of [`split_args`] for display: words with spaces or
+/// quotes are quoted.
+pub fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if !a.is_empty() && !a.chars().any(|c| c.is_whitespace() || "'\"\\".contains(c)) {
+                a.clone()
+            } else if !a.contains('\'') {
+                format!("'{a}'")
+            } else {
+                format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Agent names the daemon accepts: letters, digits, `-` and `_`.
+pub fn valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// How to install a missing preset's command.
+pub fn install_hint(name: &str, command: &str) -> Option<&'static str> {
+    match (name, command) {
+        ("gemini", _) | (_, "gemini") => Some("npm i -g @google/gemini-cli"),
+        ("opencode", _) | (_, "opencode") => Some("npm i -g opencode-ai"),
+        ("codex", _) | ("claude-acp", _) | (_, "npx") => {
+            Some("runs through npx: install Node.js (npx fetches the adapter)")
+        }
+        ("claude", _) | (_, "claude") => Some("npm i -g @anthropic-ai/claude-code"),
+        _ => None,
+    }
+}
+
+/// Short protocol label for the agents list.
+pub fn protocol_label(p: AgentProtocol) -> &'static str {
+    match p {
+        AgentProtocol::Pty => "terminal",
+        AgentProtocol::Claude => "Claude Code",
+        AgentProtocol::Acp => "ACP (chat)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use vibe_proto::FileStatus;
@@ -305,5 +397,49 @@ mod tests {
         assert_eq!(preselect(&agents, Some("codex"), "claude"), Some(0));
         assert_eq!(preselect(&agents, None, "aider"), Some(3));
         assert_eq!(preselect(&agents, None, "codex"), None);
+    }
+
+    #[test]
+    fn args_split_and_join() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(split_args("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_args("  --acp  -y ").unwrap(), v(&["--acp", "-y"]));
+        assert_eq!(
+            split_args(r#"-p "two words" 'it''s' a\ b {session_id}"#).unwrap(),
+            v(&["-p", "two words", "its", "a b", "{session_id}"])
+        );
+        assert_eq!(split_args("''").unwrap(), v(&[""]));
+        assert!(split_args("'open").is_err());
+        assert!(split_args("x\\").is_err());
+        for args in [
+            v(&["--acp"]),
+            v(&["two words", "it's", "say \"hi\"", "", "back\\slash"]),
+        ] {
+            assert_eq!(
+                split_args(&join_args(&args)).unwrap(),
+                args,
+                "{}",
+                join_args(&args)
+            );
+        }
+    }
+
+    #[test]
+    fn names_and_hints() {
+        assert!(valid_agent_name("gemini-2_5"));
+        assert!(!valid_agent_name(""));
+        assert!(!valid_agent_name("my agent"));
+        assert!(!valid_agent_name("a/b"));
+        assert_eq!(
+            install_hint("gemini", "gemini"),
+            Some("npm i -g @google/gemini-cli")
+        );
+        assert_eq!(
+            install_hint("opencode", "opencode"),
+            Some("npm i -g opencode-ai")
+        );
+        assert!(install_hint("codex", "npx").unwrap().contains("npx"));
+        assert_eq!(install_hint("mine", "/opt/bin/mine"), None);
+        assert_eq!(protocol_label(AgentProtocol::Acp), "ACP (chat)");
     }
 }
