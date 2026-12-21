@@ -5,20 +5,23 @@
 #
 # - Everything lives in a fresh temp dir: HOME, the daemon state dir and the
 #   projects root. The real ~/.vibe and ~/vibed are never touched.
-# - Xvfb runs with `-extension Composite` (no 32-bit ARGB visual), which old
-#   Mesa lavapipe needs to present anything (docs/spikes/gpui/SPIKE.md).
+# - Xvfb (scripts/xvfb.sh) runs on a free display, with `-extension
+#   Composite` (no 32-bit ARGB visual), which old Mesa lavapipe needs to
+#   present anything (docs/spikes/gpui/SPIKE.md).
 # - Steps: empty list → "+ New project" → type "demo" + Enter (workspace
 #   placeholder) → Back (list with the demo card).
 #
-# Env: GUI_SHOT_DISPLAY (default 143), GUI_SHOT_WAIT (seconds per step, default 3),
+# Env: GUI_SHOT_DISPLAY (display number; default: a free one),
+#      GUI_SHOT_WAIT (seconds per step, default 3),
 #      GUI_SHOT_KEEP=1 keeps the temp dir (logs) for debugging,
 #      GUI_SHOT_EXTRA=1 adds: validation error in the dialog (04), Escape,
 #      "Add existing folder" with an external repo (05), search (06).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/xvfb.sh
+. "$ROOT/scripts/xvfb.sh"
 OUT=$(realpath -m "${1:-$ROOT/shots}")
-DISP=":${GUI_SHOT_DISPLAY:-143}"
 WAIT=${GUI_SHOT_WAIT:-3}
 W=1600
 H=1000
@@ -82,13 +85,10 @@ export HOME="$TMP/home"
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=/dev/null
 unset XDG_RUNTIME_DIR
-export DISPLAY="$DISP"
 export RUST_LOG=${RUST_LOG:-warn}
 
-Xvfb "$DISP" -screen 0 "${W}x${H}x24" -extension Composite -nolisten tcp \
-  >"$TMP/xvfb.log" 2>&1 </dev/null &
-XVFB_PID=$!
-for _ in $(seq 50); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
+start_xvfb "$W" "$H" "$TMP" "${GUI_SHOT_DISPLAY:-}" || exit 1
+echo "gui-shot: Xvfb on $DISPLAY"
 
 "$BIN/vibed" serve --state-dir "$STATE" >"$TMP/vibed.log" 2>&1 </dev/null &
 DAEMON_PID=$!

@@ -17,17 +17,19 @@
 # then ends the session. Every claude/vibed process started here is killed
 # on exit.
 #
-# Env: TERM_SHOT_DISPLAY (default 144), TERM_SHOT_KEEP=1 keeps the temp dir.
+# Env: TERM_SHOT_DISPLAY (display number; default: a free one),
+#      TERM_SHOT_KEEP=1 keeps the temp dir.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/xvfb.sh
+. "$ROOT/scripts/xvfb.sh"
 REAL=${REAL_CLAUDE:-0}
 if [ "$REAL" = 1 ]; then
   OUT=$(realpath -m "${1:-$ROOT/shots/claude}")
 else
   OUT=$(realpath -m "${1:-$ROOT/shots/term}")
 fi
-DISP=":${TERM_SHOT_DISPLAY:-144}"
 W=1600
 H=1000
 
@@ -107,13 +109,10 @@ fi
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=/dev/null
 unset XDG_RUNTIME_DIR
-export DISPLAY="$DISP"
 export RUST_LOG=${RUST_LOG:-warn,vibe_gui=info}
 
-Xvfb "$DISP" -screen 0 "${W}x${H}x24" -extension Composite -nolisten tcp \
-  >"$TMP/xvfb.log" 2>&1 </dev/null &
-XVFB_PID=$!
-for _ in $(seq 50); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
+start_xvfb "$W" "$H" "$TMP" "${TERM_SHOT_DISPLAY:-}" || exit 1
+echo "term-shot: Xvfb on $DISPLAY"
 
 "$BIN/vibed" serve --state-dir "$STATE" >"$TMP/vibed.log" 2>&1 </dev/null &
 DAEMON_PID=$!
