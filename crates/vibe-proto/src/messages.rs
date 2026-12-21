@@ -61,7 +61,10 @@ pub enum ClientMsg {
         project_id: String,
         /// Base branch/ref for the new worktree; daemon default when `None`.
         base: Option<String>,
-        /// Agent CLI to launch (e.g. "claude"); daemon default when `None`.
+        /// Agent CLI to launch (e.g. "claude"); when `None`, the project's
+        /// default agent, else the daemon's. Sessions of an ACP agent
+        /// ([`AgentProtocol::Acp`]) start in the chat view and have no
+        /// console.
         agent: Option<String>,
         /// Optional initial prompt.
         prompt: Option<String>,
@@ -112,10 +115,14 @@ pub enum ClientMsg {
     /// To console: the chat process is stopped and the agent restarted in
     /// the terminal with `--resume` (re-`Attach`). Replies `SessionUpdated`
     /// (also pushed to all connections); no-op if already in `view`.
+    /// ACP sessions are chat-only: `Console` is `InvalidRequest`.
     SwitchView {
         session_id: String,
         view: ViewMode,
     },
+    /// Answer an [`AgentEvent::PermissionAsk`] (ACP sessions when the
+    /// daemon's `acp_auto_approve` is off). Replies `Ok`; `NotFound` if
+    /// that request isn't waiting.
     PermissionReply {
         session_id: String,
         request_id: String,
