@@ -14,11 +14,12 @@ use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use vibe_agent::Touched;
+use vibe_core::ChatNotice;
 use vibe_core::{
     Config, CoreError, HookSetup, ProjectManager, SessionManager, prepare_socket_path,
 };
 use vibe_git::{CliGit, GitError};
-use vibe_proto::{AgentEvent, ChangedFile, ErrorCode, SessionInfo, SessionStatus};
+use vibe_proto::{AgentEvent, ChangedFile, ChatEvent, ErrorCode, SessionInfo, SessionStatus};
 
 use crate::conn;
 use crate::hooks::{self, Telemetry};
@@ -90,6 +91,12 @@ pub(crate) enum Push {
     Event {
         session_id: String,
         event: AgentEvent,
+    },
+    /// A chat log entry (`ServerMsg::ChatEvent`).
+    Chat {
+        session_id: String,
+        seq: u64,
+        event: ChatEvent,
     },
 }
 
@@ -167,6 +174,7 @@ fn announce(
     vibe_agent::tracker::annotate(touched, &mut info.files);
     let changed = published.get(&info.id).is_none_or(|old| {
         old.status != info.status
+            || old.view != info.view
             || old.title != info.title
             || old.files != info.files
             || old.editing != info.editing
@@ -325,6 +333,7 @@ impl Server {
                 sessions = sessions.with_hooks(hook_setup(exe, hook_socket.clone()));
             }
             sessions.set_claude_config(vibe_core::claude_trust::default_config_file());
+            sessions.set_transcript_root(hooks::default_transcript_root());
             let sessions = Arc::new(sessions);
             Ok::<_, CoreError>((projects, sessions))
         })
@@ -389,6 +398,7 @@ impl Server {
     /// Where agent transcripts may be read from for titles (default
     /// Claude Code's `~/.claude/projects`); `None`: never.
     pub fn with_transcript_root(self, root: Option<PathBuf>) -> Self {
+        self.state.sessions.set_transcript_root(root.clone());
         self.state.telemetry.set_transcript_root(root);
         self
     }
@@ -450,6 +460,10 @@ impl Server {
             lock,
         } = self;
         let hook_task = tokio::spawn(hooks::serve(Arc::clone(&state), hook_listener));
+        let chat_task = tokio::spawn(forward_chat(
+            Arc::clone(&state),
+            state.sessions.subscribe_chat(),
+        ));
         let poller = tokio::spawn(poll_sessions(
             Arc::clone(&state),
             poll_interval,
@@ -492,6 +506,7 @@ impl Server {
 
         drop(listener);
         hook_task.abort();
+        chat_task.abort();
         poller.abort();
         syncer.abort();
         if let Some(t) = watch_task {
@@ -504,6 +519,31 @@ impl Server {
         let _ = fs::remove_file(&hook_socket_path);
         drop(lock);
         Ok(())
+    }
+}
+
+/// Relay chat events to every client, and publish a session whose chat
+/// status or view changed. A client that misses events (lag) sees a gap
+/// in `seq` and re-reads the history.
+async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>) {
+    loop {
+        match rx.recv().await {
+            Ok(ChatNotice::Event { session_id, entry }) => {
+                let _ = state.updates.send(Push::Chat {
+                    session_id,
+                    seq: entry.seq,
+                    event: entry.event,
+                });
+            }
+            Ok(ChatNotice::Status { session_id }) => {
+                let st = Arc::clone(&state);
+                let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
+            }
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
     }
 }
 
@@ -702,7 +742,10 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
         | CoreError::AgentNotFound { .. } => ErrorCode::InvalidRequest,
         CoreError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         CoreError::NotFound(_) | CoreError::SessionNotFound(_) => ErrorCode::NotFound,
-        CoreError::AlreadyRunning(_) | CoreError::NotRunning(_) => ErrorCode::Conflict,
+        CoreError::AlreadyRunning(_) | CoreError::NotRunning(_) | CoreError::WrongView(_) => {
+            ErrorCode::Conflict
+        }
+        CoreError::Invalid(_) => ErrorCode::InvalidRequest,
         CoreError::Io(_) | CoreError::Pty(_) => ErrorCode::Io,
         CoreError::Git(g) => match g {
             GitError::Conflicts(_)

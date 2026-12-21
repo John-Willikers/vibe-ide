@@ -355,7 +355,17 @@ async fn handshake_returns_welcome_and_ping_pongs() {
         .await;
     assert_eq!(server_code(again), ErrorCode::InvalidRequest);
     let sid = || "x".to_string();
-    let stubs = [
+    let stub = ClientMsg::PermissionReply {
+        session_id: sid(),
+        request_id: "r".into(),
+        allow: true,
+    };
+    assert_eq!(
+        server_code(c.request(stub).await),
+        ErrorCode::NotImplemented
+    );
+    // Chat requests for a session that doesn't exist.
+    let unknown = [
         ClientMsg::ChatSend {
             session_id: sid(),
             blocks: vec![],
@@ -365,10 +375,10 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             session_id: sid(),
             view: ViewMode::Chat,
         },
-        ClientMsg::PermissionReply {
+        ClientMsg::ChatHistory {
             session_id: sid(),
-            request_id: "r".into(),
-            allow: true,
+            before: None,
+            limit: 10,
         },
         ClientMsg::UploadFile {
             scope: FileScope::Session { session_id: sid() },
@@ -376,11 +386,11 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             bytes: vec![],
         },
     ];
-    for msg in stubs {
+    for msg in unknown {
         let name = format!("{msg:?}");
         assert_eq!(
             server_code(c.request(msg).await),
-            ErrorCode::NotImplemented,
+            ErrorCode::NotFound,
             "{name}"
         );
     }

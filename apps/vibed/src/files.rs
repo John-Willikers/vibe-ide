@@ -1,4 +1,4 @@
-//! `ListDir` / `ReadFile`: read-only access below a project or session root.
+//! `ListDir` / `ReadFile` / `UploadFile`: access below a project or session root.
 //!
 //! Paths from the client are relative to the root. After joining, the result
 //! is canonicalized (resolving `..` and symlinks) and must still be inside the
@@ -22,6 +22,8 @@ use vibe_proto::{DirEntry, ErrorCode};
 
 /// Largest file `ReadFile` returns.
 pub const MAX_READ_FILE: u64 = 8 * 1024 * 1024;
+/// Largest file `UploadFile` writes.
+pub const MAX_UPLOAD_FILE: usize = 8 * 1024 * 1024;
 /// How much of a file is scanned for NUL bytes to decide `is_binary`.
 pub const BINARY_SNIFF: usize = 8 * 1024;
 /// Never listed.
@@ -166,6 +168,69 @@ pub fn read_file(root: &Path, rel: &str) -> Result<(Vec<u8>, bool), FileError> {
     Ok((bytes, is_binary))
 }
 
+/// Write `bytes` to the file `rel` (replacing it), creating missing
+/// parent directories. Parents must resolve inside the root, and the file
+/// itself may not be a symlink or a directory. Written to a temp file and
+/// renamed into place.
+pub fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), FileError> {
+    if bytes.len() > MAX_UPLOAD_FILE {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("upload larger than {MAX_UPLOAD_FILE} bytes"),
+        ));
+    }
+    let rel_path = Path::new(rel);
+    let name = rel_path
+        .file_name()
+        .filter(|_| {
+            matches!(
+                rel_path.components().next_back(),
+                Some(Component::Normal(_))
+            )
+        })
+        .ok_or_else(|| {
+            FileError::new(ErrorCode::InvalidRequest, format!("not a file path: {rel}"))
+        })?;
+    if HIDDEN
+        .iter()
+        .any(|h| rel_path.components().any(|c| c.as_os_str() == *h))
+    {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("can't write inside .git: {rel}"),
+        ));
+    }
+    let parent_rel = rel_path.parent().unwrap_or(Path::new(""));
+    let parent_str = parent_rel.to_string_lossy();
+    // Lexical checks first (absolute, `..` escapes), then create and
+    // re-check the real parent.
+    match resolve(root, &parent_str) {
+        Ok(_) => {}
+        Err(e) if e.code == ErrorCode::NotFound => {
+            let canon_root = root
+                .canonicalize()
+                .map_err(|e| FileError::io(&root.display().to_string(), e))?;
+            fs::create_dir_all(canon_root.join(parent_rel)).map_err(|e| FileError::io(rel, e))?;
+        }
+        Err(e) => return Err(e),
+    }
+    let parent = resolve(root, &parent_str)?;
+    let target = parent.join(name);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && !meta.is_file()
+    {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("{rel} exists and is not a regular file"),
+        ));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| FileError::io(rel, e))?;
+    io::Write::write_all(&mut tmp, bytes).map_err(|e| FileError::io(rel, e))?;
+    tmp.persist(&target)
+        .map_err(|e| FileError::io(rel, e.error))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +292,37 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
         let e = read_file(root.path(), "").unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn write_file_creates_parents_and_stays_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, ".vibe/attachments/a.txt", b"hi").unwrap();
+        assert_eq!(
+            fs::read(root.join(".vibe/attachments/a.txt")).unwrap(),
+            b"hi"
+        );
+        write_file(root, ".vibe/attachments/a.txt", b"again").unwrap();
+        assert_eq!(
+            fs::read(root.join(".vibe/attachments/a.txt")).unwrap(),
+            b"again"
+        );
+        for bad in ["../x", "/etc/x", "a/../../x", ".git/config", "", "dir/.."] {
+            assert_eq!(
+                write_file(root, bad, b"x").unwrap_err().code,
+                ErrorCode::InvalidRequest,
+                "{bad}"
+            );
+        }
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+        assert_eq!(
+            write_file(root, "link/x", b"x").unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        assert!(!outside.path().join("x").exists());
+        let big = vec![0u8; MAX_UPLOAD_FILE + 1];
+        assert!(write_file(root, "big", &big).is_err());
     }
 }

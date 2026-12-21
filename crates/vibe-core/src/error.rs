@@ -26,6 +26,13 @@ pub enum CoreError {
     AlreadyRunning(String),
     #[error("session {0} has no running agent")]
     NotRunning(String),
+    /// The request doesn't fit the session's current view.
+    #[error("{0}")]
+    WrongView(String),
+    /// A malformed or unsupported request (e.g. a chat message Claude
+    /// can't take).
+    #[error("{0}")]
+    Invalid(String),
     #[error("unknown agent {0:?}")]
     UnknownAgent(String),
     #[error("agent command `{command}` not found on PATH (searched: {searched})")]

@@ -13,6 +13,7 @@
 pub use vibe_config::{agents, config, socket};
 
 pub mod agent_env;
+pub mod chat;
 pub mod claude_trust;
 pub mod error;
 pub mod fsutil;
@@ -22,6 +23,7 @@ pub mod ring;
 pub mod sessions;
 pub mod snapshot;
 
+pub use chat::ChatNotice;
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;

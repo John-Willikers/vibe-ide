@@ -704,6 +704,42 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::ListArchived { project_id } => {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
         }
+        ClientMsg::SwitchView { session_id, view } => {
+            let info = sessions.switch_view(&session_id, view)?;
+            state.publish(&session_id);
+            ServerMsg::SessionUpdated(state.with_cached_files(info))
+        }
+        ClientMsg::ChatSend { session_id, blocks } => {
+            sessions.chat_send(&session_id, blocks)?;
+            ServerMsg::Ok
+        }
+        ClientMsg::Interrupt { session_id } => {
+            sessions.interrupt(&session_id)?;
+            ServerMsg::Ok
+        }
+        ClientMsg::ChatHistory {
+            session_id,
+            before,
+            limit,
+        } => {
+            let (events, has_more) = sessions.chat_history(&session_id, before, limit)?;
+            ServerMsg::ChatHistory {
+                session_id,
+                events,
+                has_more,
+            }
+        }
+        ClientMsg::UploadFile { scope, path, bytes } => {
+            let root = scope_root(state, &scope)?;
+            if let FileScope::Session { session_id } = &scope
+                && std::path::Path::new(&path).starts_with(".vibe")
+            {
+                // Before writing, so the attachment never shows as a change.
+                sessions.exclude_vibe_dir(session_id)?;
+            }
+            files::write_file(&root, &path, &bytes)?;
+            ServerMsg::Ok
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -731,11 +767,7 @@ fn scope_root(state: &State, scope: &FileScope) -> Result<std::path::PathBuf, Fa
 
 fn request_name(msg: &ClientMsg) -> &'static str {
     match msg {
-        ClientMsg::ChatSend { .. } => "ChatSend",
-        ClientMsg::Interrupt { .. } => "Interrupt",
-        ClientMsg::SwitchView { .. } => "SwitchView",
         ClientMsg::PermissionReply { .. } => "PermissionReply",
-        ClientMsg::UploadFile { .. } => "UploadFile",
         _ => "request",
     }
 }
@@ -935,6 +967,15 @@ where
         let msg = match rx.recv().await {
             Ok(Push::Session(info)) => ServerMsg::SessionUpdated(info),
             Ok(Push::Event { session_id, event }) => ServerMsg::AgentEvent { session_id, event },
+            Ok(Push::Chat {
+                session_id,
+                seq,
+                event,
+            }) => ServerMsg::ChatEvent {
+                session_id,
+                seq,
+                event,
+            },
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

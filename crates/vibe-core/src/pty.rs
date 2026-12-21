@@ -832,6 +832,13 @@ impl Runtime {
         Ok(())
     }
 
+    /// Send SIGINT to the running process (if any) without waiting.
+    pub fn interrupt(&self) {
+        if let Some(r) = &mut lock(&self.proc).running {
+            r.signal(libc::SIGINT);
+        }
+    }
+
     /// Send SIGHUP to the running process (if any) without waiting.
     pub fn hangup(&self) {
         if let Some(r) = &mut lock(&self.proc).running {

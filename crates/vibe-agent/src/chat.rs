@@ -1,0 +1,1093 @@
+//! Claude Code's headless chat (`claude -p --input-format stream-json
+//! --output-format stream-json --verbose --include-partial-messages`),
+//! without I/O:
+//!
+//! - [`StreamParser`]: stdout lines to [`ChatEvent`]s;
+//! - [`import_transcript`]: a session transcript (JSONL) to the same
+//!   events, for conversation history typed in the console;
+//! - [`user_message_line`]: a stdin line for a user message;
+//! - [`interrupt_line`]: the control request that stops the current turn.
+//!
+//! Observed on Claude Code 2.1.280 (fixtures in `tests/fixtures/stream-json`):
+//! one process serves many turns (each turn starts with `system/init` and
+//! ends with `result`) until stdin closes. With partial messages, a
+//! message is `stream_event message_start`, deltas, and each finished
+//! content block repeated as a whole `assistant` event (before its
+//! `content_block_stop`), then `message_stop`. Sub-agent messages come as
+//! whole `assistant` events (no stream events) with `parent_tool_use_id`.
+//! An interrupt (`control_request` `interrupt`) ends the turn with a user
+//! message `[Request interrupted by user]` and a `result` of subtype
+//! `error_during_execution`, without `message_stop`; the process keeps
+//! serving.
+
+use std::collections::HashSet;
+
+use serde_json::{Value, json};
+use vibe_proto::{ChatEvent, ContentBlock, TurnResult};
+
+/// Longest `input_json` / `content_text` / result text kept, in bytes.
+pub const MAX_TEXT: usize = 16 * 1024;
+/// Largest image accepted in a user message.
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Image types Claude accepts.
+pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// The user message Claude records when a turn is interrupted.
+pub const INTERRUPTED_MARKER: &str = "[Request interrupted by user";
+/// Most events [`import_transcript`] returns (the newest ones).
+pub const IMPORT_MAX_EVENTS: usize = 500;
+
+/// An assistant message that was started but not ended yet.
+#[derive(Debug, Clone)]
+struct Open {
+    id: String,
+    parent: Option<String>,
+    /// Its text arrives as stream deltas: whole-block repeats are skipped.
+    streamed: bool,
+}
+
+/// What a stdout line meant besides its events.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LineInfo {
+    /// `system/init`: a turn is starting (the session was found).
+    pub init: bool,
+    /// `result`: the turn is over.
+    pub result: bool,
+}
+
+/// Turns stream-json stdout lines into [`ChatEvent`]s. One per process.
+#[derive(Debug, Default)]
+pub struct StreamParser {
+    model: String,
+    open: Vec<Open>,
+    /// Tool uses already reported (a whole block can repeat).
+    tools: HashSet<String>,
+    /// The current turn was interrupted.
+    interrupted: bool,
+}
+
+impl StreamParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The current turn is being interrupted on purpose (its result gets
+    /// `interrupted: true`).
+    pub fn mark_interrupted(&mut self) {
+        self.interrupted = true;
+    }
+
+    /// Model from the last `system/init` (empty before).
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Events for one stdout line (empty for lines that don't matter or
+    /// aren't JSON).
+    pub fn feed(&mut self, line: &str) -> (Vec<ChatEvent>, LineInfo) {
+        let mut out = Vec::new();
+        let mut info = LineInfo::default();
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return (out, info);
+        };
+        let parent = str_field(&v, "parent_tool_use_id");
+        match v.get("type").and_then(Value::as_str) {
+            Some("system") => self.system(&v, &mut out, &mut info),
+            Some("stream_event") => self.stream_event(&v, parent, &mut out),
+            Some("assistant") => self.assistant(&v, parent, &mut out),
+            Some("user") => self.user(&v, parent, &mut out),
+            Some("result") => {
+                info.result = true;
+                self.close_all(&mut out);
+                out.push(ChatEvent::TurnResult(self.turn_result(&v)));
+                self.interrupted = false;
+            }
+            _ => {}
+        }
+        (out, info)
+    }
+
+    /// Close whatever is still open (e.g. the process died mid-message).
+    pub fn finish(&mut self) -> Vec<ChatEvent> {
+        let mut out = Vec::new();
+        self.close_all(&mut out);
+        out
+    }
+
+    fn system(&mut self, v: &Value, out: &mut Vec<ChatEvent>, info: &mut LineInfo) {
+        match v.get("subtype").and_then(Value::as_str) {
+            Some("init") => {
+                info.init = true;
+                if let Some(m) = str_field(v, "model") {
+                    self.model = m;
+                }
+            }
+            Some("api_retry") => {
+                let attempt = v.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                let max = v.get("max_retries").and_then(Value::as_u64).unwrap_or(0);
+                let why = v
+                    .get("error")
+                    .map(|e| match e.as_str() {
+                        Some(s) => s.to_string(),
+                        None => e.to_string(),
+                    })
+                    .unwrap_or_default();
+                out.push(ChatEvent::Status {
+                    text: format!("API retry {attempt}/{max}: {why}")
+                        .trim_end()
+                        .to_string(),
+                });
+            }
+            Some("status") => {
+                if let Some(s) = str_field(v, "status").filter(|s| s != "requesting") {
+                    out.push(ChatEvent::Status { text: s });
+                }
+            }
+            Some("compact_boundary") => out.push(ChatEvent::Status {
+                text: "Conversation compacted".into(),
+            }),
+            _ => {}
+        }
+    }
+
+    fn stream_event(&mut self, v: &Value, parent: Option<String>, out: &mut Vec<ChatEvent>) {
+        let Some(ev) = v.get("event") else { return };
+        match ev.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                let msg = &ev["message"];
+                let Some(id) = str_field(msg, "id") else {
+                    return;
+                };
+                if let Some(m) = str_field(msg, "model") {
+                    self.model = m;
+                }
+                self.close_siblings(&parent, &id, out);
+                if !self.open.iter().any(|o| o.id == id) {
+                    self.start(id, parent, true, out);
+                }
+            }
+            Some("content_block_start") => {
+                let kind = ev["content_block"]["type"].as_str();
+                if kind == Some("thinking")
+                    && let Some(o) = self.streamed_open(&parent)
+                {
+                    out.push(ChatEvent::ThinkingDelta {
+                        id: o.id.clone(),
+                        text: String::new(),
+                    });
+                }
+            }
+            Some("content_block_delta") => {
+                let Some(o) = self.streamed_open(&parent) else {
+                    return;
+                };
+                let id = o.id.clone();
+                let delta = &ev["delta"];
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(t) = str_field(delta, "text").filter(|t| !t.is_empty()) {
+                            out.push(ChatEvent::TextDelta { id, text: t });
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(t) = str_field(delta, "thinking").filter(|t| !t.is_empty()) {
+                            out.push(ChatEvent::ThinkingDelta { id, text: t });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_stop") => {
+                if let Some(pos) = self
+                    .open
+                    .iter()
+                    .position(|o| o.streamed && o.parent == parent)
+                {
+                    let o = self.open.remove(pos);
+                    out.push(ChatEvent::AssistantEnd { id: o.id });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assistant(&mut self, v: &Value, parent: Option<String>, out: &mut Vec<ChatEvent>) {
+        let msg = &v["message"];
+        let id = str_field(msg, "id").unwrap_or_else(|| "msg".into());
+        if let Some(m) = str_field(msg, "model") {
+            self.model = m;
+        }
+        self.close_siblings(&parent, &id, out);
+        let streamed = match self.open.iter().find(|o| o.id == id) {
+            Some(o) => o.streamed,
+            None => {
+                self.start(id.clone(), parent.clone(), false, out);
+                false
+            }
+        };
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        for b in blocks {
+            match b.get("type").and_then(Value::as_str) {
+                Some("text") if !streamed => {
+                    if let Some(t) = str_field(b, "text").filter(|t| !t.is_empty()) {
+                        out.push(ChatEvent::TextDelta {
+                            id: id.clone(),
+                            text: t,
+                        });
+                    }
+                }
+                Some("thinking") if !streamed => {
+                    if let Some(t) = str_field(b, "thinking").filter(|t| !t.is_empty()) {
+                        out.push(ChatEvent::ThinkingDelta {
+                            id: id.clone(),
+                            text: t,
+                        });
+                    }
+                }
+                Some("tool_use") | Some("server_tool_use") => {
+                    if let Some(ev) = tool_use(&id, b, &parent)
+                        && let ChatEvent::ToolUse { tool_use_id, .. } = &ev
+                        && self.tools.insert(tool_use_id.clone())
+                    {
+                        out.push(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn user(&mut self, v: &Value, parent: Option<String>, out: &mut Vec<ChatEvent>) {
+        let content = &v["message"]["content"];
+        if let Some(s) = content.as_str() {
+            if s.starts_with(INTERRUPTED_MARKER) {
+                self.interrupted = true;
+            }
+            // Replays of what we sent, sub-agent prompts: already shown.
+            return;
+        }
+        let Some(blocks) = content.as_array() else {
+            return;
+        };
+        for b in blocks {
+            match b.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if b["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with(INTERRUPTED_MARKER))
+                    {
+                        self.interrupted = true;
+                    }
+                }
+                Some("tool_result") => {
+                    let ev = tool_result(b, &parent);
+                    if let ChatEvent::ToolResult { tool_use_id, .. } = &ev {
+                        // The tool's own sub-agent (if any) is done too.
+                        self.close_children(tool_use_id, out);
+                    }
+                    self.close_parent(&parent, out);
+                    out.push(ev);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn turn_result(&self, v: &Value) -> TurnResult {
+        let usage = &v["usage"];
+        let u = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let text = str_field(v, "result")
+            .or_else(|| {
+                v.get("errors").and_then(Value::as_array).map(|e| {
+                    e.iter()
+                        .map(|x| x.as_str().map(str::to_string).unwrap_or(x.to_string()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+            .unwrap_or_default();
+        TurnResult {
+            is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+            subtype: str_field(v, "subtype").unwrap_or_default(),
+            interrupted: self.interrupted,
+            duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+            cost_usd_micros: v
+                .get("total_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .map(|c| (c * 1_000_000.0).round() as u64),
+            input_tokens: u("input_tokens"),
+            output_tokens: u("output_tokens"),
+            cache_read_tokens: u("cache_read_input_tokens"),
+            cache_creation_tokens: u("cache_creation_input_tokens"),
+            num_turns: v
+                .get("num_turns")
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u32::MAX as u64) as u32)
+                .unwrap_or(0),
+            text: truncate(&text, MAX_TEXT),
+        }
+    }
+
+    fn start(
+        &mut self,
+        id: String,
+        parent: Option<String>,
+        streamed: bool,
+        out: &mut Vec<ChatEvent>,
+    ) {
+        out.push(ChatEvent::AssistantStart {
+            id: id.clone(),
+            parent_tool_use_id: parent.clone(),
+            model: self.model.clone(),
+        });
+        self.open.push(Open {
+            id,
+            parent,
+            streamed,
+        });
+    }
+
+    fn streamed_open(&self, parent: &Option<String>) -> Option<&Open> {
+        self.open
+            .iter()
+            .rev()
+            .find(|o| o.streamed && &o.parent == parent)
+    }
+
+    fn close_where(&mut self, out: &mut Vec<ChatEvent>, f: impl Fn(&Open) -> bool) {
+        let (gone, keep): (Vec<_>, Vec<_>) = self.open.drain(..).partition(|o| f(o));
+        self.open = keep;
+        out.extend(
+            gone.into_iter()
+                .map(|o| ChatEvent::AssistantEnd { id: o.id }),
+        );
+    }
+
+    /// A new message of `parent`'s thread ends its previous one.
+    fn close_siblings(&mut self, parent: &Option<String>, id: &str, out: &mut Vec<ChatEvent>) {
+        self.close_where(out, |o| &o.parent == parent && o.id != id);
+    }
+
+    fn close_parent(&mut self, parent: &Option<String>, out: &mut Vec<ChatEvent>) {
+        self.close_where(out, |o| &o.parent == parent);
+    }
+
+    fn close_children(&mut self, tool_use_id: &str, out: &mut Vec<ChatEvent>) {
+        self.close_where(out, |o| o.parent.as_deref() == Some(tool_use_id));
+    }
+
+    fn close_all(&mut self, out: &mut Vec<ChatEvent>) {
+        self.close_where(out, |_| true);
+    }
+}
+
+fn str_field(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn tool_use(id: &str, b: &Value, parent: &Option<String>) -> Option<ChatEvent> {
+    let tool_use_id = str_field(b, "id")?;
+    let input = b.get("input").cloned().unwrap_or(Value::Null);
+    Some(ChatEvent::ToolUse {
+        id: id.to_string(),
+        tool_use_id,
+        name: str_field(b, "name").unwrap_or_default(),
+        input_json: truncate(&input.to_string(), MAX_TEXT),
+        parent_tool_use_id: parent.clone(),
+    })
+}
+
+fn tool_result(b: &Value, parent: &Option<String>) -> ChatEvent {
+    let text = match &b["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| match p.get("type").and_then(Value::as_str) {
+                Some("text") => p["text"].as_str().unwrap_or_default().to_string(),
+                Some("image") => "[image]".to_string(),
+                _ => String::new(),
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    ChatEvent::ToolResult {
+        tool_use_id: str_field(b, "tool_use_id").unwrap_or_default(),
+        is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+        content_text: truncate(&text, MAX_TEXT),
+        parent_tool_use_id: parent.clone(),
+    }
+}
+
+/// `s` cut to at most `max` bytes on a char boundary.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// The stdin line (without newline) sending `blocks` as a user message.
+/// `attachment_path` turns a `File` block's (already validated) path into
+/// the absolute path Claude is told about. Errors name the first block
+/// Claude couldn't take.
+pub fn user_message_line(
+    blocks: &[ContentBlock],
+    attachment_path: impl Fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    if blocks.is_empty() {
+        return Err("empty message".into());
+    }
+    let mut content = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        content.push(match b {
+            ContentBlock::Text(t) => json!({"type": "text", "text": t}),
+            ContentBlock::Image { media_type, data } => {
+                check_image(media_type, data)?;
+                json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": base64_encode(data)},
+                })
+            }
+            ContentBlock::File { path, .. } => {
+                let abs = attachment_path(path)?;
+                json!({"type": "text", "text": format!("Attached file: {abs}")})
+            }
+        });
+    }
+    let line = json!({
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "parent_tool_use_id": null,
+    });
+    Ok(line.to_string())
+}
+
+/// Reject images Claude won't take.
+pub fn check_image(media_type: &str, data: &[u8]) -> Result<(), String> {
+    if !IMAGE_TYPES.contains(&media_type) {
+        return Err(format!(
+            "unsupported image type {media_type:?} (use PNG, JPEG, GIF or WebP)"
+        ));
+    }
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image too large: {} bytes (at most {MAX_IMAGE_BYTES})",
+            data.len()
+        ));
+    }
+    if data.is_empty() {
+        return Err("empty image".into());
+    }
+    Ok(())
+}
+
+/// The stdin line asking Claude to stop the current turn.
+pub fn interrupt_line(request_id: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {"subtype": "interrupt"},
+    })
+    .to_string()
+}
+
+/// Conversation events from a session transcript (Claude Code's
+/// `~/.claude/projects/<dir>/<session>.jsonl`): user prompts, assistant
+/// text / thinking / tool uses and tool results of the main thread, as
+/// whole messages. Best effort: unknown lines are skipped. Only the newest
+/// [`IMPORT_MAX_EVENTS`] are kept, starting at a message boundary.
+pub fn import_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<ChatEvent> {
+    let mut out = Vec::new();
+    let mut open: Option<String> = None;
+    let mut seen_tools = HashSet::new();
+    let close = |open: &mut Option<String>, out: &mut Vec<ChatEvent>| {
+        if let Some(id) = open.take() {
+            out.push(ChatEvent::AssistantEnd { id });
+        }
+    };
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || v.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || v.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let msg = &v["message"];
+        match v.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                let uuid = str_field(&v, "uuid").unwrap_or_default();
+                let mut blocks = Vec::new();
+                let mut results = Vec::new();
+                match &msg["content"] {
+                    Value::String(s) => {
+                        if let Some(t) = user_text(s) {
+                            blocks.push(ContentBlock::Text(t));
+                        }
+                    }
+                    Value::Array(parts) => {
+                        for p in parts {
+                            match p.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if let Some(t) = p["text"].as_str().and_then(user_text) {
+                                        blocks.push(ContentBlock::Text(t));
+                                    }
+                                }
+                                Some("image") => {
+                                    let src = &p["source"];
+                                    let data = src["data"].as_str().and_then(base64_decode);
+                                    match (str_field(src, "media_type"), data) {
+                                        (Some(media_type), Some(data)) => {
+                                            blocks.push(ContentBlock::Image { media_type, data })
+                                        }
+                                        _ => blocks.push(ContentBlock::Text("[image]".into())),
+                                    }
+                                }
+                                Some("tool_result") => results.push(tool_result(p, &None)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !blocks.is_empty() || !results.is_empty() {
+                    close(&mut open, &mut out);
+                }
+                out.extend(results);
+                if !blocks.is_empty() {
+                    out.push(ChatEvent::UserMessage { id: uuid, blocks });
+                }
+            }
+            Some("assistant") => {
+                let id = str_field(msg, "id").unwrap_or_else(|| "msg".into());
+                if open.as_deref() != Some(&id) {
+                    close(&mut open, &mut out);
+                    out.push(ChatEvent::AssistantStart {
+                        id: id.clone(),
+                        parent_tool_use_id: None,
+                        model: str_field(msg, "model").unwrap_or_default(),
+                    });
+                    open = Some(id.clone());
+                }
+                for b in msg["content"].as_array().into_iter().flatten() {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = str_field(b, "text").filter(|t| !t.is_empty()) {
+                                out.push(ChatEvent::TextDelta {
+                                    id: id.clone(),
+                                    text: t,
+                                });
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = str_field(b, "thinking").filter(|t| !t.is_empty()) {
+                                out.push(ChatEvent::ThinkingDelta {
+                                    id: id.clone(),
+                                    text: t,
+                                });
+                            }
+                        }
+                        Some("tool_use") | Some("server_tool_use") => {
+                            if let Some(ev) = tool_use(&id, b, &None)
+                                && let ChatEvent::ToolUse { tool_use_id, .. } = &ev
+                                && seen_tools.insert(tool_use_id.clone())
+                            {
+                                out.push(ev);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    close(&mut open, &mut out);
+    if out.len() > IMPORT_MAX_EVENTS {
+        let mut start = out.len() - IMPORT_MAX_EVENTS;
+        while start < out.len()
+            && !matches!(
+                out[start],
+                ChatEvent::UserMessage { .. } | ChatEvent::AssistantStart { .. }
+            )
+        {
+            start += 1;
+        }
+        out.drain(..start);
+    }
+    out
+}
+
+/// A prompt as the user typed it; `None` for Claude's own bookkeeping
+/// (interrupt markers, slash-command wrappers, empty text).
+fn user_text(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty()
+        || t.starts_with(INTERRUPTED_MARKER)
+        || t.starts_with("<command-")
+        || t.starts_with("<local-command")
+        || t.starts_with("<system-reminder>")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decode standard base64 (padding optional, whitespace ignored); `None`
+/// if it isn't base64.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        let path = format!(
+            "{}/../../tests/fixtures/stream-json/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    fn parse_all(text: &str) -> (Vec<ChatEvent>, usize, usize) {
+        let mut p = StreamParser::new();
+        let (mut events, mut inits, mut results) = (Vec::new(), 0, 0);
+        for line in text.lines() {
+            let (ev, info) = p.feed(line);
+            events.extend(ev);
+            inits += info.init as usize;
+            results += info.result as usize;
+        }
+        events.extend(p.finish());
+        (events, inits, results)
+    }
+
+    fn text_of(events: &[ChatEvent], msg: Option<&str>) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::TextDelta { id, text } if msg.is_none_or(|m| m == id) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every start has one end, in order, and content sits inside.
+    fn assert_well_formed(events: &[ChatEvent]) {
+        let mut open: Vec<String> = Vec::new();
+        for e in events {
+            match e {
+                ChatEvent::AssistantStart { id, .. } => {
+                    assert!(!open.contains(id), "{id} started twice");
+                    open.push(id.clone());
+                }
+                ChatEvent::AssistantEnd { id } => {
+                    let pos = open
+                        .iter()
+                        .position(|o| o == id)
+                        .expect("end without start");
+                    open.remove(pos);
+                }
+                ChatEvent::TextDelta { id, .. }
+                | ChatEvent::ThinkingDelta { id, .. }
+                | ChatEvent::ToolUse { id, .. } => {
+                    assert!(open.contains(id), "content of {id} outside its message")
+                }
+                ChatEvent::TurnResult(_) => assert!(open.is_empty(), "turn ended mid-message"),
+                _ => {}
+            }
+        }
+        assert!(open.is_empty());
+    }
+
+    #[test]
+    fn two_turns_stream_text_once() {
+        let (events, inits, results) = parse_all(&fixture("two-turns.jsonl"));
+        assert_eq!((inits, results), (2, 2));
+        assert_well_formed(&events);
+        assert_eq!(text_of(&events, None), "pineapplebanana");
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::AssistantStart { model, .. } => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["claude-opus-5-5", "claude-opus-5-5"]);
+        // Thinking is redacted: one empty "thinking now" marker.
+        assert!(events.contains(&ChatEvent::ThinkingDelta {
+            id: "msg_011CiENT4dXbptYdbimfDqj9".into(),
+            text: String::new()
+        }));
+        // Replayed user messages aren't repeated.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::UserMessage { .. }))
+        );
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::TurnResult(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(!results[0].is_error && !results[0].interrupted);
+        assert_eq!(results[0].subtype, "success");
+        assert_eq!(results[0].text, "pineapple");
+        assert_eq!(results[0].cost_usd_micros, Some(251_392));
+        assert!(results[0].duration_ms > 0 && results[0].output_tokens > 0);
+    }
+
+    #[test]
+    fn interrupt_ends_turn_as_interrupted_and_next_turn_works() {
+        let (events, inits, results) = parse_all(&fixture("interrupt.jsonl"));
+        assert_eq!((inits, results), (2, 2));
+        assert_well_formed(&events);
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::TurnResult(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(results[0].interrupted && results[0].is_error);
+        assert_eq!(results[0].subtype, "error_during_execution");
+        assert!(!results[1].interrupted && !results[1].is_error);
+        assert!(text_of(&events, None).ends_with("kiwi"));
+    }
+
+    #[test]
+    fn tools_and_subagent_threads() {
+        let (events, _, results) = parse_all(&fixture("tools-subagent.jsonl"));
+        assert_eq!(results, 1);
+        assert_well_formed(&events);
+        let tools: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ToolUse {
+                    name,
+                    tool_use_id,
+                    input_json,
+                    parent_tool_use_id,
+                    ..
+                } => Some((
+                    name.clone(),
+                    tool_use_id.clone(),
+                    input_json.clone(),
+                    parent_tool_use_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 3, "{tools:?}");
+        assert_eq!(tools[0].0, "Bash");
+        assert!(tools[0].2.contains("cat notes.txt"));
+        assert_eq!(tools[1].0, "Agent");
+        let agent_call = tools[1].1.clone();
+        // The Bash result.
+        assert!(events.contains(&ChatEvent::ToolResult {
+            tool_use_id: tools[0].1.clone(),
+            is_error: false,
+            content_text: "hello".into(),
+            parent_tool_use_id: None,
+        }));
+        // The sub-agent's own message hangs off the Agent call.
+        let sub = events
+            .iter()
+            .find_map(|e| match e {
+                ChatEvent::AssistantStart {
+                    id,
+                    parent_tool_use_id: Some(p),
+                    ..
+                } if *p == agent_call => Some(id.clone()),
+                _ => None,
+            })
+            .expect("sub-agent message");
+        assert_eq!(text_of(&events, Some(&sub)), "mango");
+        // ...and ends before the Agent call's result.
+        let end = events
+            .iter()
+            .position(|e| *e == ChatEvent::AssistantEnd { id: sub.clone() })
+            .unwrap();
+        let result = events
+            .iter()
+            .position(|e| matches!(e, ChatEvent::ToolResult { tool_use_id, .. } if *tool_use_id == agent_call))
+            .unwrap();
+        assert!(end < result);
+        assert!(text_of(&events, None).contains("Red"));
+    }
+
+    #[test]
+    fn statuses_and_garbage() {
+        let mut p = StreamParser::new();
+        assert!(p.feed("not json").0.is_empty());
+        assert!(p.feed(r#"{"type":"rate_limit_event"}"#).0.is_empty());
+        assert!(
+            p.feed(r#"{"type":"system","subtype":"status","status":"requesting"}"#)
+                .0
+                .is_empty()
+        );
+        let (ev, _) = p.feed(
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"error":"overloaded"}"#,
+        );
+        assert_eq!(
+            ev,
+            [ChatEvent::Status {
+                text: "API retry 2/10: overloaded".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn mark_interrupted_flags_result_once() {
+        let mut p = StreamParser::new();
+        p.mark_interrupted();
+        let r = |p: &mut StreamParser| match p
+            .feed(r#"{"type":"result","subtype":"success","is_error":false}"#)
+            .0
+            .pop()
+        {
+            Some(ChatEvent::TurnResult(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert!(r(&mut p).interrupted);
+        assert!(!r(&mut p).interrupted);
+    }
+
+    #[test]
+    fn user_line_encodes_blocks() {
+        let line = user_message_line(
+            &[
+                ContentBlock::Text("hi".into()),
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: b"abc".to_vec(),
+                },
+                ContentBlock::File {
+                    name: "a.txt".into(),
+                    path: ".vibe/attachments/a.txt".into(),
+                },
+            ],
+            |p| Ok(format!("/wt/{p}")),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["type"], "user");
+        let c = &v["message"]["content"];
+        assert_eq!(c[0], json!({"type":"text","text":"hi"}));
+        assert_eq!(c[1]["source"]["data"], "YWJj");
+        assert_eq!(c[1]["source"]["media_type"], "image/png");
+        assert_eq!(c[2]["text"], "Attached file: /wt/.vibe/attachments/a.txt");
+        assert!(!line.contains('\n'));
+
+        let bad = |b: ContentBlock| user_message_line(&[b], |p| Ok(p.into())).unwrap_err();
+        assert!(
+            bad(ContentBlock::Image {
+                media_type: "image/bmp".into(),
+                data: vec![1]
+            })
+            .contains("unsupported")
+        );
+        assert!(
+            bad(ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: vec![0; MAX_IMAGE_BYTES + 1]
+            })
+            .contains("too large")
+        );
+        assert!(user_message_line(&[], |p| Ok(p.into())).is_err());
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for n in 0..20 {
+            let data: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
+        }
+        assert_eq!(base64_encode(b"pineapple"), "cGluZWFwcGxl");
+        assert!(base64_decode("a*b").is_none());
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("héllo", 2), "h");
+        assert_eq!(truncate("abc", 10), "abc");
+    }
+
+    #[test]
+    fn transcript_import_keeps_conversation() {
+        let lines = [
+            r#"{"type":"queue-operation","operation":"enqueue"}"#,
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"fix the bug"}}"#,
+            r#"{"type":"user","uuid":"m","isMeta":true,"message":{"role":"user","content":"<meta>"}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"opus","content":[{"type":"thinking","thinking":""}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"opus","content":[{"type":"text","text":"Looking."}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"opus","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/a"}}]}}"#,
+            r#"{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"line"},{"type":"image"}]}]}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"id":"side","content":[{"type":"text","text":"x"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","model":"opus","content":[{"type":"text","text":"Done."}]}}"#,
+            r#"{"type":"user","uuid":"u3","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+            r#"{"type":"user","uuid":"u4","message":{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]}}"#,
+            "garbage",
+        ];
+        let events = import_transcript(lines);
+        let m = |s: &str| s.to_string();
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::UserMessage {
+                    id: m("u1"),
+                    blocks: vec![ContentBlock::Text(m("fix the bug"))]
+                },
+                ChatEvent::AssistantStart {
+                    id: m("m1"),
+                    parent_tool_use_id: None,
+                    model: m("opus")
+                },
+                ChatEvent::TextDelta {
+                    id: m("m1"),
+                    text: m("Looking.")
+                },
+                ChatEvent::ToolUse {
+                    id: m("m1"),
+                    tool_use_id: m("t1"),
+                    name: m("Read"),
+                    input_json: m(r#"{"file_path":"/a"}"#),
+                    parent_tool_use_id: None
+                },
+                ChatEvent::AssistantEnd { id: m("m1") },
+                ChatEvent::ToolResult {
+                    tool_use_id: m("t1"),
+                    is_error: false,
+                    content_text: m("line\n[image]"),
+                    parent_tool_use_id: None
+                },
+                ChatEvent::AssistantStart {
+                    id: m("m2"),
+                    parent_tool_use_id: None,
+                    model: m("opus")
+                },
+                ChatEvent::TextDelta {
+                    id: m("m2"),
+                    text: m("Done.")
+                },
+                ChatEvent::AssistantEnd { id: m("m2") },
+                ChatEvent::UserMessage {
+                    id: m("u4"),
+                    blocks: vec![
+                        ContentBlock::Text(m("look")),
+                        ContentBlock::Image {
+                            media_type: m("image/png"),
+                            data: b"abc".to_vec()
+                        }
+                    ]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn transcript_import_caps_at_a_message_boundary() {
+        let lines: Vec<String> = (0..400)
+            .flat_map(|i| {
+                [
+                    format!(r#"{{"type":"user","uuid":"u{i}","message":{{"content":"q{i}"}}}}"#),
+                    format!(
+                        r#"{{"type":"assistant","message":{{"id":"m{i}","content":[{{"type":"text","text":"a{i}"}}]}}}}"#
+                    ),
+                ]
+            })
+            .collect();
+        let events = import_transcript(lines.iter().map(String::as_str));
+        assert!(events.len() <= IMPORT_MAX_EVENTS);
+        assert!(matches!(
+            events[0],
+            ChatEvent::UserMessage { .. } | ChatEvent::AssistantStart { .. }
+        ));
+        assert_eq!(
+            events.last(),
+            Some(&ChatEvent::AssistantEnd { id: "m399".into() })
+        );
+    }
+
+    #[test]
+    fn real_transcript_shape_imports() {
+        // Shapes seen in a real 2.1.280 transcript (abridged).
+        let lines = [
+            r#"{"parentUuid":null,"isSidechain":false,"attachment":{"type":"hook_success"},"type":"attachment"}"#,
+            r#"{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"reply with the word pineapple and nothing else"}]},"uuid":"u1"}"#,
+            r#"{"type":"last-prompt","lastPrompt":"x"}"#,
+            r#"{"parentUuid":"b","isSidechain":false,"type":"assistant","message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s"}]},"uuid":"a1"}"#,
+            r#"{"parentUuid":"c","isSidechain":false,"type":"assistant","message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"pineapple"}]},"uuid":"a2"}"#,
+            r#"{"parentUuid":"d","isSidechain":false,"type":"system","subtype":"stop_hook_summary"}"#,
+        ];
+        let events = import_transcript(lines);
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(text_of(&events, Some("msg_1")), "pineapple");
+    }
+}
