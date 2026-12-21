@@ -12,8 +12,8 @@
 # emphasis + syntax colors), horizontal scroll, unified diff, an expanded
 # collapsed block, new file (no newline at EOF), deleted file, too-large
 # file, image side by side, image swipe, All changes (unified, split,
-# scrolled), an image opened from the explorer, and a live refetch after
-# another edit.
+# scrolled), an image opened from the explorer, live refetches after an
+# edit that keeps the line counts and an image re-save, End and Escape.
 #
 # Env: DIFF_SHOT_DISPLAY (display number; default: a free one),
 #      DIFF_SHOT_WAIT (seconds per step, default 2),
@@ -195,7 +195,7 @@ shot 02-split-hscroll.png
 click 1460 175              # Unified
 sleep "$WAIT"
 shot 03-unified.png
-click 700 383               # "⋯ 22 unchanged lines": expand all
+click 700 403               # "⋯ 22 unchanged lines": expand all
 sleep "$WAIT"
 shot 04-expanded.png
 click 780 $TABS_Y           # new_module.rs: added, no newline at EOF
@@ -228,15 +228,30 @@ shot 12-all-changes-scrolled.png
 click 76 208                # explorer: logo.png (image viewer, one side)
 sleep "$WAIT"
 shot 13-explorer-image.png
-# Live update: the open diff refetches when the agent edits the file again.
+# Live updates: edits that keep the +/- counts (and image re-saves, always
+# 0/0) only move ChangedFile.stamp; the open view still refetches.
+WT=$(ls -d "$PROJECTS"/.worktrees/demo/*/ | head -1)
 click 650 $TABS_Y           # main.rs
 sleep "$WAIT"
-WT=$(ls -d "$PROJECTS"/.worktrees/demo/*/ | head -1)
-printf '\n// Edited again while the diff was open.\nfn later() {}\n' >>"$WT/src/main.rs"
-sleep 4                     # watcher → SessionUpdated → debounced refetch
-xdotool mousemove --window "$WID" 900 600 click --repeat 15 --delay 30 5
+sed -i 's|// doubled down|// tripled down, same counts|' "$WT/src/main.rs"
+sleep 4                     # watcher → SessionUpdated (stamp) → debounced refetch
+shot 14-live-same-counts.png
+click 570 $TABS_Y           # logo.png
+sleep "$WAIT"
+convert -size 480x300 xc:'#8957e5' -fill white -pointsize 48 -gravity center \
+  -annotate +0+0 're-saved' "$WT/logo.png"
+sleep 4
+shot 15-live-image.png
+# Keys: the view has focus when opened; End scrolls, Escape closes and
+# gives the terminal its focus back.
+click 350 $TABS_Y           # All changes
+sleep "$WAIT"
+xdotool key End
 sleep 1
-shot 14-live-update.png
+shot 16-key-end.png
+xdotool key Escape
+sleep 1
+shot 17-escape-closed.png
 if ! kill -0 "$GUI_PID" 2>/dev/null; then
   echo "diff-shot: vibe-gui exited early" >&2
   cat "$TMP/gui.log" >&2
