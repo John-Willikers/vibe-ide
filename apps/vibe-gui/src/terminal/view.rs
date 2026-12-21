@@ -635,7 +635,8 @@ impl TerminalView {
 
         // Cursor: a focused block inverts its cell; other shapes overlay.
         let cur = f.cursor;
-        let show_cursor = cur.visible && cur.row < f.rows && cur.col < f.cols;
+        // No cursor once the agent is gone: nothing reads input there.
+        let show_cursor = cur.visible && !self.exited && cur.row < f.rows && cur.col < f.cols;
         let width = if cur.wide { 2 } else { 1 };
         let mut invert: Option<(usize, CursorCell)> = None;
         if show_cursor {
