@@ -52,6 +52,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::codec::{FramedRead, FramedWrite};
+use vibe_core::tools::is_tool_id;
 use vibe_core::{Attachment, CoreError, CreateOpts};
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
@@ -533,7 +534,18 @@ impl Conn {
             // Fail fast for unknown sessions; later errors are reported async.
             let st = Arc::clone(&self.state);
             let sid = session_id.clone();
-            blocking(move || Ok(st.sessions.get(&sid).map(|_| ())?)).await?;
+            blocking(move || {
+                if is_tool_id(&sid) {
+                    return st.sessions.tools().get(&sid).map(|_| ()).ok_or_else(|| {
+                        Fail::new(
+                            ErrorCode::NotFound,
+                            format!("setup terminal {sid} not found"),
+                        )
+                    });
+                }
+                Ok(st.sessions.get(&sid).map(|_| ())?)
+            })
+            .await?;
             let (tx, rx) = mpsc::unbounded_channel();
             let backlog = Arc::new(AtomicUsize::new(0));
             let (st, out, sid) = (
@@ -840,6 +852,57 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 total,
             }
         }
+        ClientMsg::GetReadiness { refresh } => {
+            ServerMsg::Readiness(Box::new(state.setup.readiness(refresh)))
+        }
+        ClientMsg::RunSetupAction { action } => match state
+            .setup
+            .run_action(action)
+            .map_err(|(code, m)| Fail::new(code, m))?
+        {
+            crate::setup::ActionResult::Tool(info) => ServerMsg::ToolStarted(info),
+            crate::setup::ActionResult::Readiness(r) => ServerMsg::Readiness(Box::new(r)),
+            crate::setup::ActionResult::Connectors(list) => ServerMsg::Connectors(list),
+        },
+        ClientMsg::StopTool { id } => {
+            if !is_tool_id(&id) {
+                return Err(Fail::new(
+                    ErrorCode::NotFound,
+                    format!("no setup terminal {id}"),
+                ));
+            }
+            state.sessions.tools().stop(&id)?;
+            ServerMsg::Ok
+        }
+        ClientMsg::SetGitIdentity { name, email } => ServerMsg::Readiness(Box::new(
+            state
+                .setup
+                .set_git_identity(&name, &email)
+                .map_err(|(code, m)| Fail::new(code, m))?,
+        )),
+        ClientMsg::ListConnectors => ServerMsg::Connectors(state.setup.hub().statuses()),
+        ClientMsg::ConnectorLogin { provider, host } => {
+            let hub = state.setup.hub();
+            if hub.connector(&provider).is_none() {
+                return Err(Fail::new(
+                    ErrorCode::NotFound,
+                    format!("unknown provider {provider:?}"),
+                ));
+            }
+            hub.login(&provider, host.as_deref())
+                .map_err(|e| Fail::new(ErrorCode::Conflict, e.to_string()))?;
+            ServerMsg::Connectors(state.setup.connectors_changed())
+        }
+        ClientMsg::ConnectorCancelLogin { provider, host } => {
+            state.setup.hub().cancel(&provider, &host);
+            ServerMsg::Connectors(state.setup.connectors_changed())
+        }
+        ClientMsg::ConnectorLogout { provider, host } => {
+            let result = state.setup.hub().logout(&provider, &host);
+            let list = state.setup.connectors_changed();
+            result.map_err(|e| Fail::new(ErrorCode::Internal, e.to_string()))?;
+            ServerMsg::Connectors(list)
+        }
         ClientMsg::UploadFile { scope, path, bytes } => {
             let root = scope_root(state, &scope)?;
             let path = match &scope {
@@ -1004,6 +1067,38 @@ async fn pump(state: Arc<State>, out: Out, session_id: String, channel: u32, mut
 async fn pump_ended(state: &Arc<State>, out: &Out, session_id: &str, channel: u32) {
     let st = Arc::clone(state);
     let sid = session_id.to_string();
+    if is_tool_id(session_id) {
+        let msg = match blocking(move || {
+            let deadline = std::time::Instant::now() + EXIT_STATUS_GRACE;
+            loop {
+                let info = st.sessions.tools().get(&sid).ok_or_else(|| {
+                    Fail::new(
+                        ErrorCode::NotFound,
+                        format!("setup terminal {sid} not found"),
+                    )
+                })?;
+                if !crate::server::is_live(&info.status) || std::time::Instant::now() >= deadline {
+                    return Ok(info);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .await
+        {
+            Ok(info) => ServerMsg::ToolUpdated(info),
+            Err(f) => ServerMsg::Error {
+                code: f.code,
+                message: format!("stream for {session_id} ended: {}", f.message),
+            },
+        };
+        out.send(Frame::Control(Envelope {
+            channel,
+            req_id: None,
+            msg: Message::Server(msg),
+        }))
+        .await;
+        return;
+    }
     // vibe-core closes the output stream just before it records the exit
     // status, so give the status a moment to settle.
     let got = blocking(move || {
@@ -1133,6 +1228,9 @@ where
                 seq,
                 event,
             },
+            Ok(Push::Readiness(r)) => ServerMsg::Readiness(r),
+            Ok(Push::Connectors(list)) => ServerMsg::Connectors(list),
+            Ok(Push::Tool(info)) => ServerMsg::ToolUpdated(info),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

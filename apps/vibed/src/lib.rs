@@ -24,6 +24,7 @@ mod hooks;
 pub mod lock;
 pub mod merge;
 pub mod server;
+mod setup;
 pub mod updates;
 
 pub use conn::PRE_AUTH_MAX_FRAME;

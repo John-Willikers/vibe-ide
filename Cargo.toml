@@ -63,6 +63,7 @@ vibe-diff = { path = "crates/vibe-diff" }
 vibe-watch = { path = "crates/vibe-watch" }
 vibe-agent = { path = "crates/vibe-agent" }
 vibe-hook = { path = "crates/vibe-hook" }
+vibe-connect = { path = "crates/vibe-connect" }
 vibed = { path = "apps/vibed" }
 toml = "=1.2.3"
 # Comment-preserving edits of config.toml (already in the tree via toml).

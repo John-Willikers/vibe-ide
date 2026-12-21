@@ -9,6 +9,7 @@
 
 mod agents;
 mod keys;
+mod setup;
 mod updates;
 mod voice;
 
@@ -44,19 +45,23 @@ pub enum Section {
     Sessions,
     Voice,
     Connection,
+    Setup,
+    Accounts,
     Keybindings,
     Agents,
     Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 11] = [
         Section::Appearance,
         Section::Terminal,
         Section::Editor,
         Section::Sessions,
         Section::Voice,
         Section::Connection,
+        Section::Setup,
+        Section::Accounts,
         Section::Keybindings,
         Section::Agents,
         Section::Updates,
@@ -70,6 +75,8 @@ impl Section {
             Section::Sessions => "Sessions",
             Section::Voice => "Voice",
             Section::Connection => "Connection",
+            Section::Setup => "Server setup",
+            Section::Accounts => "Accounts",
             Section::Keybindings => "Keyboard shortcuts",
             Section::Agents => "Agents",
             Section::Updates => "Updates & about",
@@ -84,6 +91,8 @@ impl Section {
             Section::Sessions => Lucide::Layers,
             Section::Voice => Lucide::Mic,
             Section::Connection => Lucide::Globe,
+            Section::Setup => Lucide::Wrench,
+            Section::Accounts => Lucide::UserRound,
             Section::Keybindings => Lucide::Keyboard,
             Section::Agents => Lucide::Bot,
             Section::Updates => Lucide::CircleArrowUp,
@@ -100,6 +109,12 @@ impl Section {
             Section::Sessions => "New sessions and what happens when an agent needs you.",
             Section::Voice => "Push-to-talk in the chat composer: where speech becomes text.",
             Section::Connection => "Hosts you connected to recently.",
+            Section::Setup => {
+                "What this server needs for sessions: Claude Code, its login, git and GitHub."
+            }
+            Section::Accounts => {
+                "Git hosting accounts on this server, for pushes, pull requests and updates."
+            }
             Section::Keybindings => "Click a shortcut, then press the new keys.",
             Section::Agents => "The coding agents sessions can run.",
             Section::Updates => {
@@ -135,6 +150,9 @@ pub struct SettingsView {
     voice: VoiceForm,
     agents: agents::AgentsPane,
     updates: Entity<crate::updates::UpdateCenter>,
+    /// Server readiness and accounts (Server setup, Accounts).
+    setup: Entity<crate::setup::SetupCenter>,
+    setup_form: setup::SetupForm,
     /// The daemon's greeting (for the version shown under Updates).
     welcome: Option<crate::backend::Welcome>,
     /// Last validation error (shown under the section title).
@@ -192,6 +210,7 @@ impl SettingsView {
         section: Section,
         backend: Option<crate::backend::Backend>,
         updates: Entity<crate::updates::UpdateCenter>,
+        setup: Entity<crate::setup::SetupCenter>,
         welcome: Option<crate::backend::Welcome>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -213,6 +232,7 @@ impl SettingsView {
         let key_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts…"));
         let subs = vec![
             cx.observe(&updates, |_, _, cx| cx.notify()),
+            cx.observe(&setup, |_, _, cx| cx.notify()),
             cx.subscribe(
                 &theme_select,
                 |_, _, ev: &SelectEvent<Vec<SharedString>>, cx| {
@@ -267,6 +287,7 @@ impl SettingsView {
             }),
         ];
         let voice = VoiceForm::new(&s.voice, window, cx);
+        let setup_form = setup::SetupForm::new(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -283,6 +304,8 @@ impl SettingsView {
             error: None,
             agents: agents::AgentsPane::new(backend),
             updates,
+            setup,
+            setup_form,
             welcome,
             _subs: subs,
         }
@@ -904,6 +927,8 @@ impl Render for SettingsView {
             Section::Sessions => self.render_sessions(cx),
             Section::Voice => self.render_voice(cx),
             Section::Connection => self.render_connection(cx),
+            Section::Setup => self.render_setup(window, cx),
+            Section::Accounts => self.render_accounts(cx),
             Section::Keybindings => self.render_keybindings(window, cx),
             Section::Agents => self.render_agents(cx),
             Section::Updates => self.render_updates(cx),

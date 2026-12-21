@@ -86,6 +86,9 @@ pub(crate) struct State {
     pub config_edit: Mutex<()>,
     /// New app builds for the clients (see `crate::updates`).
     pub updater: Arc<crate::updates::Updater>,
+    /// Server readiness, setup terminals and connectors (see
+    /// `crate::setup`).
+    pub setup: Arc<crate::setup::Setup>,
 }
 
 /// Something every client should hear about.
@@ -102,6 +105,12 @@ pub(crate) enum Push {
         seq: u64,
         event: ChatEvent,
     },
+    /// `ServerMsg::Readiness` (boxed: it's large).
+    Readiness(Box<vibe_proto::Readiness>),
+    /// `ServerMsg::Connectors`.
+    Connectors(Vec<vibe_proto::ConnectorStatus>),
+    /// `ServerMsg::ToolUpdated`.
+    Tool(vibe_proto::ToolTerminal),
 }
 
 impl State {
@@ -361,6 +370,11 @@ impl Server {
             update_opts,
             sessions.agent_path().map(|p| p.to_os_string()),
         );
+        let setup = crate::setup::Setup::new(
+            sessions.agent_path().map(|p| p.to_os_string()),
+            Arc::clone(sessions.tools()),
+            updates.clone(),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -378,6 +392,7 @@ impl Server {
             telemetry: Telemetry::new(hooks::default_transcript_root()),
             config_edit: Mutex::new(()),
             updater,
+            setup,
         });
         Ok(Self {
             state,

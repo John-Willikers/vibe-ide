@@ -370,6 +370,34 @@ fn client_samples() -> Vec<ClientMsg> {
             context: String::new(),
             model: String::new(),
         },
+        ClientMsg::GetReadiness { refresh: true },
+        ClientMsg::RunSetupAction {
+            action: SetupAction::LoginClaudeConsole,
+        },
+        ClientMsg::StopTool {
+            id: "tool-1a2b".into(),
+        },
+        ClientMsg::SetGitIdentity {
+            name: "John Willikers".into(),
+            email: "jw@example.com".into(),
+        },
+        ClientMsg::ListConnectors,
+        ClientMsg::ConnectorLogin {
+            provider: "github".into(),
+            host: None,
+        },
+        ClientMsg::ConnectorLogin {
+            provider: "github".into(),
+            host: Some("ghe.example.com".into()),
+        },
+        ClientMsg::ConnectorCancelLogin {
+            provider: "github".into(),
+            host: "github.com".into(),
+        },
+        ClientMsg::ConnectorLogout {
+            provider: "github".into(),
+            host: "github.com".into(),
+        },
     ]
 }
 
@@ -903,6 +931,70 @@ fn server_samples() -> Vec<ServerMsg> {
     v.push(ServerMsg::TidiedDictation {
         text: "Hey Claude, fix the bug in the voice UI.".into(),
     });
+    v.push(ServerMsg::Readiness(Box::new(Readiness {
+        items: vec![
+            ReadinessItem {
+                id: "claude".into(),
+                title: "Claude Code".into(),
+                state: ReadinessState::Missing,
+                detail: "not installed".into(),
+                actions: vec![SetupAction::InstallClaude],
+            },
+            ReadinessItem {
+                id: "git".into(),
+                title: "git".into(),
+                state: ReadinessState::Ok,
+                detail: "2.25.1".into(),
+                actions: vec![],
+            },
+        ],
+        checked_at: 1_766_300_000,
+    })));
+    let tool = ToolTerminal {
+        id: "tool-1a2b".into(),
+        title: "Log in to Claude Code".into(),
+        command: "claude auth login".into(),
+        status: SessionStatus::Working,
+        link: None,
+    };
+    v.push(ServerMsg::ToolStarted(tool.clone()));
+    v.push(ServerMsg::ToolUpdated(ToolTerminal {
+        status: SessionStatus::Exited { code: Some(0) },
+        link: Some("https://claude.com/cai/oauth/authorize?code=true".into()),
+        ..tool
+    }));
+    v.push(ServerMsg::Connectors(vec![
+        ConnectorStatus {
+            provider: "github".into(),
+            provider_name: "GitHub".into(),
+            host: "github.com".into(),
+            available: true,
+            reason: None,
+            state: ConnectorState::LoggingIn {
+                user_code: "8767-1309".into(),
+                verification_uri: "https://github.com/login/device".into(),
+            },
+            account: None,
+            shared_with_git: false,
+            error: None,
+        },
+        ConnectorStatus {
+            provider: "github".into(),
+            provider_name: "GitHub".into(),
+            host: "ghe.example.com".into(),
+            available: true,
+            reason: None,
+            state: ConnectorState::LoggedIn,
+            account: Some(ConnectorAccount {
+                login: "octo".into(),
+                name: Some("Octo Cat".into()),
+                scopes: vec!["repo".into(), "workflow".into()],
+            }),
+            shared_with_git: true,
+            error: Some("rate limited".into()),
+        },
+    ]));
+    v.push(ServerMsg::Connectors(vec![]));
     v
 }
 
@@ -1321,8 +1413,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_15() {
-    assert_eq!(PROTOCOL_VERSION, 15);
+fn protocol_version_is_16() {
+    assert_eq!(PROTOCOL_VERSION, 16);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
