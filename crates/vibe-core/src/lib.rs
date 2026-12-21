@@ -23,6 +23,7 @@ pub mod pty;
 pub mod ring;
 pub mod sessions;
 pub mod snapshot;
+pub mod tools;
 
 pub use chat::{AcpNotice, ChatNotice};
 pub use config::Config;

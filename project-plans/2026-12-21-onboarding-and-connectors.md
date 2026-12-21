@@ -37,13 +37,12 @@
 - **Protocol (14):** `ListConnectors`, `ConnectorLogin{provider, host}` → `ConnectorDeviceCode{…}` → `ConnectorAccount{…}` (pushed when approved, expired or denied), `ConnectorLogout`, plus the capability requests in §5.
 
 ### 4. 🐙 GitHub connector (first implementation)
-- **OAuth App "Vibe IDE"** registered under `John-Willikers` with Device Flow enabled. Only its public **client ID** is compiled in, overridable in `config.toml` (`[connectors.github] client_id = …`) so a fork or self-hosted GitHub Enterprise can use its own.
+- **No OAuth App of our own (user decision, 2026-12-21).** The GitHub connector logs in *through the server's `gh`*: `gh auth login --web` already runs GitHub's device flow with gh's own OAuth App. `vibed` drives it, picks the one-time code out of its output and shows it in the GUI. The connector then reads the token with `gh auth token`. A `client_id` setting stays possible later if we ever want our own app.
 - **Scopes:** `repo`, `workflow`, `read:org`, `gist`, `read:user`, `user:email`. `delete_repo` is requested only later, if we ever add repo deletion.
 - **Two ways in:**
-  1. **"Connect GitHub"**: the device flow above. Vibe shows the 8-character code big, with Copy and "Open github.com/login/device" buttons.
+  1. **"Connect GitHub"**: `gh`'s device flow, driven by `vibed`. Vibe shows the 8-character code big, with Copy and "Open github.com/login/device" buttons.
   2. **"Use the server's existing gh login"**: if `gh auth status` is already logged in (it is on this server), adopt `gh auth token` with one click. There's nothing to type.
-- **Shared with the server (the "access on the server as well as here" part):** after login, `install_for_cli` runs:
-  - `gh auth login --with-token` (with `--hostname` for Enterprise), so `gh` and anything the agents run with `gh` use the same account.
+- **Shared with the server (the "access on the server as well as here" part):** since the login *is* gh's, `gh` and anything the agents run with `gh` already use the same account. `install_for_cli` then runs:
   - `gh auth setup-git`, so plain `git push`/`git clone` over HTTPS authenticate through gh's credential helper. Agents in sessions push without any extra setup.
   - If `git user.name`/`user.email` are unset, it offers to fill them from the account (`login` and the primary or noreply email).
 - Existing `gh`-based features (Open PR in merge.rs, the update fetcher) keep working unchanged. They gain a better "not logged in" fix button that jumps to Connect GitHub.
@@ -69,17 +68,17 @@
 **Milestone A: get a fresh server working (do first)**
 | # | Task | Status |
 |---|---|---|
-| A.1 | 🩺 Readiness probe in `vibed` (git, node, claude + `auth status --json`, gh), `ServerReadiness` protocol message, re-probe on demand and after fixes | ⬜ |
-| A.2 | 🖥️ Utility terminal tab: a server PTY with no worktree that runs a given command and reports its exit to `vibed` | ⬜ |
+| A.1 | 🩺 Readiness probe in `vibed` (git, node, claude + `auth status --json`, gh), `ServerReadiness` protocol message, re-probe on demand and after fixes | ✅ |
+| A.2 | 🖥️ Utility terminal tab: a server PTY with no worktree that runs a given command and reports its exit to `vibed` | 🟡 (daemon ✅, GUI next) |
 | A.3 | 🤖 Claude Code install (native installer, streamed output) and login (`claude auth login` in a utility tab, `--console` and `setup-token` options) | ⬜ |
 | A.4 | 🧾 GUI Setup panel: auto-open on first connect when something's missing, Settings → Server setup, top-bar attention dot | ⬜ |
 
 **Milestone B: connectors and GitHub login**
 | # | Task | Status |
 |---|---|---|
-| B.1 | 🔌 `vibe-connect` crate: `Connector` trait, device-flow client, PAT fallback, `0600` token store, refresh, revoke | ⬜ |
-| B.2 | 🐙 GitHub connector: register the "Vibe IDE" OAuth App (Device Flow on), device login, "use existing gh login", whoami | ⬜ |
-| B.3 | 🔗 Share with the server: `gh auth login --with-token`, `gh auth setup-git`, offer git name/email | ⬜ |
+| B.1 | 🔌 `vibe-connect` crate: `Connector` trait, device-flow login, accounts hub; Milestone C methods declared | ✅ |
+| B.2 | 🐙 GitHub connector: device login driven through `gh auth login --web`, "use existing gh login", whoami | ✅ |
+| B.3 | 🔗 Share with the server: `gh auth setup-git`, offer git name/email | ✅ |
 | B.4 | 📡 Protocol 14 connector messages + Settings → Accounts UI (device-code card, Copy and Open buttons, account rows) | ⬜ |
 
 **Milestone C: full GitHub integration (eventually)**
@@ -98,12 +97,18 @@
 ## ❓ Decisions I made (shout if you want different)
 - **Device flow, not a browser redirect.** It's the only flow that works cleanly with GUI-on-Windows and daemon-on-a-server, and it needs no secret.
 - **Tokens live on the server, never in the GUI.** The server is where git, gh and the agents use them.
-- **Our own OAuth App, plus one-click "use existing gh login".** Our app gives Vibe its own revocable grant; adopting gh means zero typing on servers that are already set up, like this one.
+- **Log in through `gh`, no OAuth App of our own** (user's call). One-click "use existing gh login" covers servers that are already set up, like this one.
 - **Claude login stays Claude's own `claude auth login`** in a terminal tab. We never handle Anthropic credentials.
-- **One thing only you can do:** create the GitHub OAuth App (Settings → Developer settings → OAuth Apps → New, tick "Enable Device Flow"; the callback URL can be any placeholder). It takes about 1 minute; I'll walk you through it when we reach B.2. Until then, "use existing gh login" works on its own.
+- **Scope for this session: Milestones A and B.** Milestone C is a separate, later session, so B leaves the `Connector` trait with C's capability methods declared (returning `Unsupported`) and the protocol shapes noted, ready to fill in.
 
 ## 🔎 Progress checks
 - 2026-12-21: 🔎 explored the code and the server.
   - `vibed` already finds tools on the login-shell PATH (`agent_env::find_in_path`), and `merge.rs`/`updates.rs` already shell out to `gh`. The GUI only has an `npm i -g` install hint for missing agents.
   - This server has Claude Code 2.1.280 (`claude auth status --json` works and reports `loggedIn`) and `gh` 2.86 logged in as John-Willikers with `repo, workflow, read:org, gist`.
   - Confirmed that GitLab supports the device grant from 17.1. Plan written; waiting for the user's go before starting A.1.
+- 2026-12-21: 🙋 User: no OAuth App; build A and B now, and keep C ready for a later session. Plan updated (GitHub login goes through `gh`'s own device flow). Starting A.1.
+- 2026-12-21 (afternoon CST): 🛰️ daemon side of A and B is done. Protocol 14 is in, and the backend tests pass (vibe-proto, vibe-core, vibe-connect, vibed, including the new `tests/setup.rs` end to end with a fake `claude` and `gh`).
+  - 🧪 Checked on the server: `gh auth login --web` without a TTY prints `! First copy your one-time code: XXXX-XXXX` and the device URL, then waits. `claude auth login` in a PTY prints a long sign-in URL and `Paste code here if prompted >`. The daemon picks that URL out of the output (`ToolTerminal.link`) so the app can show an "Open sign-in page" button: the URL wraps in the terminal and is hard to click.
+  - 🔑 Tokens: GitHub's token stays in gh's own store (gh is the login). A Vibe-owned `0600` token store comes with the first provider that isn't CLI-backed (GitLab via HTTP), so it isn't built yet.
+  - 🛤️ `~/.local/bin` is now always on the agent PATH, so a Claude Code installed after `vibed` started is found without a restart.
+  - Next: the app (Setup panel, setup terminal, Accounts).

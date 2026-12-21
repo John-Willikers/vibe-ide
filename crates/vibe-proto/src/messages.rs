@@ -307,6 +307,60 @@ pub enum ClientMsg {
         build: u64,
         offset: u64,
     },
+    /// What this server still needs before sessions can run (Claude Code
+    /// installed and logged in, git set up, GitHub connected...). Replies
+    /// [`ServerMsg::Readiness`]; from then on the daemon pushes a fresh
+    /// `Readiness` (`req_id` none) whenever it re-checks, e.g. after a
+    /// setup terminal exits or a connector login finishes. `refresh`
+    /// re-checks now instead of answering from the last check.
+    GetReadiness {
+        refresh: bool,
+    },
+    /// Run a [`SetupAction`] that needs a terminal (installing or logging
+    /// in to Claude Code) as a setup terminal: a PTY on the server with no
+    /// project or worktree. Replies [`ServerMsg::ToolStarted`]; `Attach`,
+    /// `PtyInput` and `PtyResize` take its id like a session id. When it
+    /// exits the daemon pushes [`ServerMsg::ToolUpdated`] and re-checks
+    /// readiness. `ShareGitHubWithGit` runs without a terminal and replies
+    /// `Readiness`; `ConnectGitHub` is [`ClientMsg::ConnectorLogin`].
+    RunSetupAction {
+        action: SetupAction,
+    },
+    /// Kill a setup terminal's process. Replies `Ok`; `NotFound` for an
+    /// unknown id.
+    StopTool {
+        id: String,
+    },
+    /// `git config --global user.name` / `user.email` on the server.
+    /// Replies [`ServerMsg::Readiness`]; `InvalidRequest` when either is
+    /// empty.
+    SetGitIdentity {
+        name: String,
+        email: String,
+    },
+    /// Accounts of every connector (GitHub today). Replies
+    /// [`ServerMsg::Connectors`]; the daemon pushes a fresh list (`req_id`
+    /// none) whenever one changes.
+    ListConnectors,
+    /// Start logging in to `provider` on `host` (its default host when
+    /// `None`) with the device flow. Replies [`ServerMsg::Connectors`] with
+    /// that account in [`ConnectorState::LoggingIn`] (the code to enter and
+    /// where); the outcome is pushed. `NotFound` for an unknown provider.
+    ConnectorLogin {
+        provider: String,
+        host: Option<String>,
+    },
+    /// Give up a login in progress. Replies [`ServerMsg::Connectors`].
+    ConnectorCancelLogin {
+        provider: String,
+        host: String,
+    },
+    /// Log out of the account (for GitHub: `gh auth logout`, so the
+    /// server's `gh` and git lose it too). Replies [`ServerMsg::Connectors`].
+    ConnectorLogout {
+        provider: String,
+        host: String,
+    },
 }
 
 /// Bytes per [`ServerMsg::UpdateChunk`].
@@ -414,6 +468,18 @@ pub enum ServerMsg {
         bytes: Vec<u8>,
         total: u64,
     },
+    /// Reply to [`ClientMsg::GetReadiness`], `SetGitIdentity` and
+    /// `RunSetupAction { ShareGitHubWithGit }`; also pushed after every
+    /// re-check once the client asked.
+    Readiness(Box<Readiness>),
+    /// Reply to [`ClientMsg::RunSetupAction`]: attach to `id` for its
+    /// output.
+    ToolStarted(ToolTerminal),
+    /// A setup terminal changed (it printed a link, or exited), pushed to
+    /// every connection.
+    ToolUpdated(ToolTerminal),
+    /// Reply to the connector requests; pushed when an account changes.
+    Connectors(Vec<ConnectorStatus>),
 }
 
 /// What the daemon knows about updates, for one client.
@@ -515,6 +581,135 @@ pub enum AgentProtocol {
     Claude,
     /// An Agent Client Protocol agent: chat view only.
     Acp,
+}
+
+/// What a server still needs, from [`ClientMsg::GetReadiness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Readiness {
+    /// In display order: git, Claude Code, GitHub CLI, GitHub account,
+    /// Node.js.
+    pub items: Vec<ReadinessItem>,
+    /// When it was checked (unix seconds).
+    pub checked_at: u64,
+}
+
+impl Readiness {
+    /// Something the user should fix (not merely optional).
+    pub fn needs_attention(&self) -> bool {
+        self.items.iter().any(|i| i.state.needs_attention())
+    }
+}
+
+/// One thing a server needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessItem {
+    /// Stable id: `git`, `git-identity`, `claude`, `claude-login`, `gh`,
+    /// `github`, `github-git`, `node`.
+    pub id: String,
+    pub title: String,
+    pub state: ReadinessState,
+    /// One line: the version, the account, or what's wrong.
+    pub detail: String,
+    /// What fixes it, the recommended one first.
+    pub actions: Vec<SetupAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReadinessState {
+    Ok,
+    /// Not installed (or not set up) and needed.
+    Missing,
+    /// Installed but not logged in.
+    NeedsLogin,
+    /// Works, but something is off (e.g. git name unset).
+    Warning,
+    /// Not installed, but only some features need it.
+    Optional,
+}
+
+impl ReadinessState {
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            ReadinessState::Missing | ReadinessState::NeedsLogin | ReadinessState::Warning
+        )
+    }
+}
+
+/// A fix the daemon knows how to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetupAction {
+    /// The official native installer (`curl -fsSL https://claude.ai/install.sh | bash`).
+    InstallClaude,
+    /// `claude update`.
+    UpdateClaude,
+    /// `claude auth login` (Claude subscription).
+    LoginClaude,
+    /// `claude auth login --console` (Anthropic Console, API billing).
+    LoginClaudeConsole,
+    /// `claude setup-token` (a long-lived token).
+    ClaudeSetupToken,
+    /// [`ClientMsg::ConnectorLogin`] for GitHub.
+    ConnectGitHub,
+    /// `gh auth setup-git`: git over HTTPS uses the GitHub login.
+    ShareGitHubWithGit,
+    /// [`ClientMsg::SetGitIdentity`] (the client asks for name and email).
+    SetGitIdentity,
+}
+
+/// A setup terminal (see [`ClientMsg::RunSetupAction`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTerminal {
+    /// Attach to this like a session id.
+    pub id: String,
+    pub title: String,
+    /// The command line, for display.
+    pub command: String,
+    /// `Working` while it runs, then `Exited`.
+    pub status: SessionStatus,
+    /// The first link it printed (a sign-in page), for an "Open" button:
+    /// long URLs wrap in the terminal and are hard to click.
+    pub link: Option<String>,
+}
+
+/// One account of a connector (a git hosting provider).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorStatus {
+    /// `github`, later `gitlab`...
+    pub provider: String,
+    /// `GitHub`.
+    pub provider_name: String,
+    /// `github.com`, or a self-hosted instance.
+    pub host: String,
+    /// The connector can work on this server (e.g. `gh` is installed).
+    pub available: bool,
+    /// Why not, when `available` is false.
+    pub reason: Option<String>,
+    pub state: ConnectorState,
+    pub account: Option<ConnectorAccount>,
+    /// git on the server authenticates to `host` with this account.
+    pub shared_with_git: bool,
+    /// Why the last login or check failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectorState {
+    LoggedOut,
+    /// Waiting for the user to enter `user_code` at `verification_uri`.
+    LoggingIn {
+        user_code: String,
+        verification_uri: String,
+    },
+    LoggedIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorAccount {
+    pub login: String,
+    pub name: Option<String>,
+    /// OAuth scopes granted.
+    pub scopes: Vec<String>,
 }
 
 /// An agent's spec as stored in `config.toml` (`[agents.<name>]`).
