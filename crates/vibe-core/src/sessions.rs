@@ -306,8 +306,9 @@ impl SessionManager {
         Ok(info(&s))
     }
 
-    /// Hang up the agent (SIGKILL if it lingers) and wait for it to exit.
-    /// A no-op for a session whose agent already exited.
+    /// Kill the agent's whole process group(s): SIGHUP, then SIGKILL after
+    /// a grace period. This includes background jobs (e.g. dev servers) left
+    /// behind by an agent that already exited, even ones ignoring SIGHUP.
     pub fn stop(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         s.rt.stop()?;

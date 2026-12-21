@@ -51,6 +51,10 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
 const READ_BUF: usize = 64 * 1024;
+/// Pending terminal-query answers per process before new ones are dropped.
+const REPLY_QUEUE: usize = 64;
+/// How often `stop` re-checks whether process groups are gone.
+const GROUP_POLL: Duration = Duration::from_millis(20);
 
 /// Cell size in pixels assumed when answering text-area size queries.
 const CELL_WIDTH_PX: u16 = 8;
@@ -206,6 +210,25 @@ struct Proc {
     status: SessionStatus,
     running: Option<Running>,
     generation: u64,
+    /// Process groups of every agent we started (each agent is a session
+    /// leader, so pgid == its pid), kept after the leader exits so
+    /// `stop` can still kill background jobs it left behind (dev servers,
+    /// jobs ignoring SIGHUP). A group is forgotten once `kill(-pgid, 0)`
+    /// reports ESRCH. Linux never reuses a pid while it is still the id of
+    /// an existing process group, so signalling a group with members is
+    /// safe even after its leader was reaped.
+    groups: Vec<u32>,
+}
+
+/// Send `sig` to each process group; forget groups that no longer exist.
+/// `sig == 0` just probes.
+fn signal_groups(groups: &mut Vec<u32>, sig: libc::c_int) {
+    groups.retain(|&pgid| {
+        // SAFETY: plain syscall without memory arguments; see `Proc::groups`
+        // for why the pgid cannot belong to an unrelated group.
+        let r = unsafe { libc::kill(-(pgid as libc::pid_t), sig) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    });
 }
 
 struct Running {
@@ -331,6 +354,7 @@ impl Runtime {
                 status,
                 running: None,
                 generation: 0,
+                groups: Vec::new(),
             }),
             exited: Condvar::new(),
         }))
@@ -412,6 +436,9 @@ impl Runtime {
             lock(&out.replies.0).clear(); // stale queries of an old process
         }
         let pid = child.process_id();
+        if let Some(pid) = pid.filter(|&p| p > 0) {
+            proc.groups.push(pid);
+        }
         proc.running = Some(Running {
             generation,
             pid,
@@ -421,8 +448,13 @@ impl Runtime {
         proc.status = SessionStatus::Working;
         drop(proc);
 
-        // Replies thread: ends when the reader drops `reply_tx`.
-        let (reply_tx, reply_rx) = mpsc::channel::<Vec<u8>>();
+        // Replies thread: ends when the reader drops `reply_tx`. Bounded:
+        // if the agent stops reading its input, replies pile up no further
+        // than this and later ones are dropped (a late answer to a terminal
+        // query is worthless). A grandchild that holds the slave open and
+        // never reads can thus pin only this thread (blocked in `write`)
+        // and the master fd, never the runtime's ring or terminal.
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(REPLY_QUEUE);
         let spawned_replies = thread::Builder::new()
             .name("vibe-pty-replies".into())
             .spawn(move || {
@@ -482,7 +514,7 @@ impl Runtime {
         generation: u64,
         mut reader: File,
         wake: OwnedFd,
-        replies: mpsc::Sender<Vec<u8>>,
+        replies: mpsc::SyncSender<Vec<u8>>,
     ) {
         let mut buf = vec![0u8; READ_BUF];
         loop {
@@ -507,7 +539,10 @@ impl Runtime {
                 break;
             }
             if fds[1].revents != 0 {
-                break; // the waiter gave up on draining
+                // The waiter gave up on draining: the agent is gone and a
+                // grandchild keeps the PTY open. Anything it prints from now
+                // on is intentionally dropped (no live stream to send it to).
+                break;
             }
             if fds[0].revents == 0 {
                 continue;
@@ -537,7 +572,7 @@ impl Runtime {
             // Written by the replies thread, never under `out`: a write can
             // block while the agent isn't reading its input.
             if !answer.is_empty() {
-                let _ = replies.send(answer);
+                let _ = replies.try_send(answer); // full: drop it
             }
         }
     }
@@ -667,22 +702,50 @@ impl Runtime {
         true
     }
 
-    /// SIGHUP, then SIGKILL if it lingers; returns once the process exited.
-    /// A no-op when nothing runs.
+    /// Wait until every tracked process group is gone, up to `deadline`.
+    fn wait_groups_gone(&self, deadline: Instant) -> bool {
+        loop {
+            let mut proc = lock(&self.proc);
+            signal_groups(&mut proc.groups, 0);
+            if proc.groups.is_empty() {
+                return true;
+            }
+            drop(proc);
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(GROUP_POLL);
+        }
+    }
+
+    /// Kill the agent and its whole process group(s), including background
+    /// jobs that outlived an already-exited agent: SIGHUP, then SIGKILL
+    /// after [`STOP_GRACE`]. Returns once the agent has exited; errors only
+    /// if the agent itself survives SIGKILL.
     pub fn stop(&self) -> Result<()> {
         for sig in [libc::SIGHUP, libc::SIGKILL] {
-            match &mut lock(&self.proc).running {
-                Some(r) => r.signal(sig),
-                None => return Ok(()),
+            {
+                let mut proc = lock(&self.proc);
+                if let Some(r) = &mut proc.running {
+                    r.signal(sig);
+                }
+                signal_groups(&mut proc.groups, sig);
+                if proc.running.is_none() && proc.groups.is_empty() {
+                    return Ok(());
+                }
             }
-            if self.wait_stopped(Instant::now() + STOP_GRACE) {
+            let deadline = Instant::now() + STOP_GRACE;
+            if self.wait_stopped(deadline) && self.wait_groups_gone(deadline) {
                 return Ok(());
             }
         }
-        Err(CoreError::Pty(format!(
-            "agent for session {} did not exit",
-            self.session_id
-        )))
+        if self.is_running() {
+            return Err(CoreError::Pty(format!(
+                "agent for session {} did not exit",
+                self.session_id
+            )));
+        }
+        Ok(()) // only unkillable stragglers (e.g. stuck in D state) remain
     }
 
     /// Mark the session ended so it can never be restarted. Fails if a

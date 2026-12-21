@@ -839,31 +839,84 @@ fn text_area_pixel_size_query_assumes_8x16_cells() {
     wait_output(&sm, &sid, "REPLY:E[4;640;960t|");
 }
 
-#[test]
-fn background_grandchild_holding_the_pty_does_not_block_end() {
-    let fx = Fixture::new();
-    // The grandchild ignores SIGHUP and keeps the PTY slave open.
-    let sm = manager_with(
-        &fx,
-        vec![sh_agent(
-            "bg",
-            "trap '' HUP; sleep 8 & printf 'hi\\n'; exit 0",
-        )],
-    );
-    let sid = sm.create("proj", opts("bg")).unwrap().id;
+/// Agent whose background job ignores SIGHUP, keeps the PTY open and
+/// writes its pid to `<worktree>/pidfile`; the agent itself exits at once.
+fn bg_job_agent() -> AgentSpec {
+    sh_agent(
+        "bgjob",
+        "trap '' HUP; sleep 30 & echo $! > pidfile; printf 'hi\\n'; exit 0",
+    )
+}
+
+/// Pid of the background job, once the agent has exited.
+fn bg_job_pid(sm: &SessionManager, sid: &str) -> u32 {
     assert_eq!(
-        wait_exited(&sm, &sid),
+        wait_exited(sm, sid),
         SessionStatus::Exited { code: Some(0) }
     );
+    let info = sm.get(sid).unwrap();
+    let text = std::fs::read_to_string(Path::new(&info.worktree_path).join("pidfile")).unwrap();
+    let pid: u32 = text.trim().parse().unwrap();
+    assert!(process_alive(pid), "background job should still be running");
+    pid
+}
+
+/// True while `pid` exists and is not a zombie.
+fn process_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // State is the field after the parenthesized command name.
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')),
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn end_kills_background_jobs_that_ignore_sighup() {
+    let fx = Fixture::new();
+    let sm = manager_with(&fx, vec![bg_job_agent()]);
+    let sid = sm.create("proj", opts("bgjob")).unwrap().id;
+    let pid = bg_job_pid(&sm, &sid);
     assert!(contains(&full_output(&sm, &sid), b"hi"));
-    // The live stream closes even though the PTY is still open.
+    // The live stream closes even though the job still holds the PTY.
     let mut a = sm.attach(&sid, Some(0)).unwrap();
     drain_to_close(&mut a);
+
     let t = Instant::now();
     sm.end(&sid, true).unwrap();
+    // SIGHUP grace (3 s), then SIGKILL to the whole group.
     assert!(
-        t.elapsed() < Duration::from_secs(3),
+        t.elapsed() < Duration::from_secs(6),
         "end took {:?}",
         t.elapsed()
     );
+    wait_until("background job killed", || !process_alive(pid));
+}
+
+#[test]
+fn explicit_stop_kills_background_jobs_of_an_exited_agent() {
+    let fx = Fixture::new();
+    let sm = manager_with(&fx, vec![bg_job_agent()]);
+    let sid = sm.create("proj", opts("bgjob")).unwrap().id;
+    let pid = bg_job_pid(&sm, &sid);
+    sm.stop(&sid).unwrap();
+    wait_until("background job killed", || !process_alive(pid));
+    assert!(matches!(
+        sm.get(&sid).unwrap().status,
+        SessionStatus::Exited { .. }
+    ));
+}
+
+#[test]
+fn clipboard_read_query_is_never_answered() {
+    let fx = Fixture::new();
+    // OSC 52 read, then a cursor position query: the first reply bytes on
+    // stdin must be the CPR, i.e. nothing came back for the clipboard.
+    let sm = manager_with(
+        &fx,
+        vec![query_agent("osc52", "\\033]52;c;?\\007\\033[6n", 6)],
+    );
+    let sid = sm.create("proj", opts("osc52")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E[1;1R|");
 }
