@@ -557,6 +557,11 @@ impl Server {
         let syncer = tokio::spawn(sync_watches(Arc::clone(&state), poll_interval));
         let update_task = state.updater.spawn_loop();
         let probe_task = tokio::spawn(probe_runs(Arc::clone(&state)));
+        {
+            // Leftovers of an earlier daemon (only if runs were ever used).
+            let runs = Arc::clone(&state.runs);
+            tokio::task::spawn_blocking(move || runs.startup());
+        }
         let watch_task = watch_events.map(|rx| {
             // Bridge the watcher's std channel into tokio. The thread ends
             // when the watcher (owned by `state`) is dropped.

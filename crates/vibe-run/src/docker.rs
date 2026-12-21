@@ -56,6 +56,9 @@ pub struct Sandbox<'a> {
     pub memory: Option<String>,
     /// `(host_port, container_port)` pairs, published on 127.0.0.1.
     pub ports: &'a [(u16, u16)],
+    /// `(host path, container path)` mounted read-only over the others
+    /// (e.g. the worktree's `.git` link).
+    pub readonly: &'a [(&'a Path, &'a str)],
 }
 
 /// The derived image for a plan with setup steps: `(tag, Dockerfile)`.
@@ -175,6 +178,9 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
         "-e".into(),
         format!("CARGO_HOME={CACHE_DIR}/cargo"),
     ];
+    for (host, container) in sb.readonly {
+        args.extend(["-v".into(), format!("{}:{container}:ro", host.display())]);
+    }
     if let Some((uid, gid)) = sb.user {
         args.extend(["--user".into(), format!("{uid}:{gid}")]);
     }
@@ -228,6 +234,7 @@ mod tests {
             cpus: Some("4".into()),
             memory: Some("8g".into()),
             ports,
+            readonly: &[],
         }
     }
 

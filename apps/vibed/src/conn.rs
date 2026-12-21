@@ -1125,21 +1125,8 @@ async fn pump_ended(state: &Arc<State>, out: &Out, session_id: &str, channel: u3
     let st = Arc::clone(state);
     let sid = session_id.to_string();
     if is_run_id(session_id) {
-        // The run's phase settles (and is pushed) when its terminal's exit
-        // is seen; here, just say where it is now.
-        let msg = match st.runs.list().into_iter().find(|r| r.id == sid) {
-            Some(info) => ServerMsg::RunUpdated(info),
-            None => ServerMsg::Error {
-                code: ErrorCode::NotFound,
-                message: format!("stream for {session_id} ended: the run is gone"),
-            },
-        };
-        out.send(Frame::Control(Envelope {
-            channel,
-            req_id: None,
-            msg: Message::Server(msg),
-        }))
-        .await;
+        // Runs report their phase through `RunUpdated` pushes once the exit
+        // is settled; a reply here would race them.
         return;
     }
     if is_tool_id(session_id) {

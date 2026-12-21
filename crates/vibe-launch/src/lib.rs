@@ -102,12 +102,13 @@ impl Process {
         #[cfg(windows)]
         self.job.terminate();
         let mut child = self.child();
+        // The whole group, even when its leader already exited: the kernel
+        // doesn't hand out a pid that is still some group's id, so this
+        // can only reach our own group (or nothing).
         #[cfg(unix)]
-        if child.try_wait().ok().flatten().is_none() {
-            // SAFETY: killpg with a pid we spawned as a group leader.
-            unsafe {
-                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-            }
+        // SAFETY: killpg with a pid we spawned as a group leader.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
         }
         let _ = child.kill();
         let _ = child.wait();

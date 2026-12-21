@@ -137,6 +137,26 @@ pub fn artifact_dir(base: &Path, run_id: &str) -> PathBuf {
     base.join("runs").join(safe)
 }
 
+/// `name` (from the daemon) as a plain file name: no directories, drive
+/// letters or odd characters.
+pub fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    match clean.trim_start_matches('.') {
+        "" => "artifact".into(),
+        _ => clean,
+    }
+}
+
 /// The URL **Open** shows for a port reachable at `local_port`.
 pub fn url(local_port: u16, path: &str) -> String {
     let path = if path.starts_with('/') {
@@ -316,6 +336,15 @@ mod tests {
             artifact_dir(Path::new("/b"), "run-ab/c"),
             PathBuf::from("/b/runs/run-ab_c")
         );
+    }
+
+    #[test]
+    fn artifact_names_stay_plain() {
+        assert_eq!(safe_file_name("vibe-gui.exe"), "vibe-gui.exe");
+        assert_eq!(safe_file_name("C:x.exe"), "C_x.exe");
+        assert_eq!(safe_file_name("../../evil.dll"), "evil.dll");
+        assert_eq!(safe_file_name(".."), "artifact");
+        assert_eq!(safe_file_name("a b.txt"), "a_b.txt");
     }
 
     #[test]

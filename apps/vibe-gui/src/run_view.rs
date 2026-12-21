@@ -73,6 +73,9 @@ pub struct RunView {
     /// The run this window started (client runs launch only here).
     requested: Option<String>,
     process: Option<Arc<vibe_launch::Process>>,
+    /// The client run's download/launch/watch task: dropping it cancels
+    /// a download in progress (Stop, Run again, the view going away).
+    launch_task: Option<gpui::Task<()>>,
     /// By the run's host port.
     tunnels: HashMap<u16, Tunnel>,
     starting: bool,
@@ -95,6 +98,7 @@ impl RunView {
             client: ClientPhase::Idle,
             requested: None,
             process: None,
+            launch_task: None,
             tunnels: HashMap::new(),
             starting: false,
         };
@@ -134,10 +138,17 @@ impl RunView {
                     Ok(_) => {}
                     Err(e) => cx.emit(RunViewEvent::Error(format!("Run: {}", error_text(&e)))),
                 }
-                if let Ok(ServerMsg::Runs(all)) = runs
-                    && let Some(r) = all.into_iter().find(|r| r.session_id == this.session_id)
-                {
-                    this.on_run(r, cx);
+                if let Ok(ServerMsg::Runs(all)) = runs {
+                    match all.into_iter().find(|r| r.session_id == this.session_id) {
+                        Some(r) => this.on_run(r, cx),
+                        // The daemon has none (it restarted): forget ours,
+                        // unless the program still runs here.
+                        None if this.process.is_none() && this.launch_task.is_none() => {
+                            this.run = None;
+                            this.server_log = None;
+                        }
+                        None => {}
+                    }
                 }
                 cx.notify();
             });
@@ -154,6 +165,14 @@ impl RunView {
     /// The daemon pushed (or replied) this run of our session.
     pub fn on_run(&mut self, info: RunInfo, cx: &mut Context<Self>) {
         if info.session_id != self.session_id {
+            return;
+        }
+        // Replies and pushes travel separately: never go back to Running.
+        if let Some(r) = &self.run
+            && r.id == info.id
+            && r.phase != RunPhase::Running
+            && info.phase == RunPhase::Running
+        {
             return;
         }
         let new_run = self.run.as_ref().is_none_or(|r| r.id != info.id);
@@ -255,8 +274,11 @@ impl RunView {
     }
 
     fn kill_local(&mut self) {
+        let downloading = self.launch_task.take().is_some() && self.process.is_none();
         if let Some(p) = self.process.take() {
             p.kill();
+            self.client = ClientPhase::Exited { code: None };
+        } else if downloading {
             self.client = ClientPhase::Exited { code: None };
         }
     }
@@ -293,11 +315,20 @@ impl RunView {
             .unwrap_or_else(std::env::temp_dir)
             .join("Vibe IDE");
         let dir = logic::artifact_dir(&base, &run.id);
+        // Earlier runs' copies (a running program's files stay: Windows
+        // won't delete them).
+        if let Ok(old) = std::fs::read_dir(base.join("runs")) {
+            for e in old.flatten() {
+                if e.path() != dir {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
         let total: u64 = run.artifacts.iter().map(|a| a.size).sum();
         self.client = ClientPhase::Downloading { done: 0, total };
         cx.notify();
         let log = self.client_log.clone();
-        cx.spawn(async move |this, cx| {
+        self.launch_task = Some(cx.spawn(async move |this, cx| {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 let _ = this.update(cx, |this, cx| {
                     this.client =
@@ -308,7 +339,7 @@ impl RunView {
             }
             let mut before = 0u64;
             for (i, a) in run.artifacts.iter().enumerate() {
-                let dest = dir.join(&a.name);
+                let dest = dir.join(logic::safe_file_name(&a.name));
                 let (tx, rx) = async_channel::bounded::<(u64, u64)>(4);
                 let fut = b.download_artifact(run.id.clone(), i as u32, a.sha256.clone(), dest, tx);
                 let progress = {
@@ -337,7 +368,7 @@ impl RunView {
                 }
                 before += a.size;
             }
-            let program = dir.join(&run.artifacts[0].name);
+            let program = dir.join(logic::safe_file_name(&run.artifacts[0].name));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -403,12 +434,12 @@ impl RunView {
                     .is_some_and(|p| Arc::ptr_eq(p, &process))
                 {
                     this.process = None;
+                    this.launch_task = None;
                     this.client = ClientPhase::Exited { code };
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     // ---- ports ------------------------------------------------------------

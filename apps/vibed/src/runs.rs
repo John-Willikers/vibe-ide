@@ -22,7 +22,7 @@
 //! calls Docker until a client asks for a run, so tests and daemons that
 //! never run anything never touch it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -52,6 +52,10 @@ pub const OFF_ENV: &str = "VIBED_RUN";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a `docker rm`/`ps` may take.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest artifact snapshotted for the client.
+const MAX_ARTIFACT: u64 = 4 << 30;
+/// Finished run terminals kept (for their logs), daemon-wide.
+const KEEP_FINISHED_RUNS: usize = 64;
 
 pub type Fail = (ErrorCode, String);
 
@@ -110,6 +114,21 @@ pub struct Runs {
     /// Leftovers of an earlier daemon were removed (done before the first
     /// run, so a daemon that never runs anything never calls Docker).
     reaped: AtomicBool,
+    /// Sessions with a `start` in progress (one at a time per session).
+    starting: Mutex<BTreeSet<String>>,
+}
+
+/// Removes the session from [`Runs::starting`] when the start is over.
+struct Starting<'a>(&'a Runs, String);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.starting).remove(&self.1);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Entry {
@@ -144,8 +163,10 @@ impl Runs {
             push,
             table: Mutex::new(BTreeMap::new()),
             reaped: AtomicBool::new(false),
+            starting: Mutex::new(BTreeSet::new()),
         });
         let weak = Arc::downgrade(&runs);
+        runs.terms.set_keep_finished(KEEP_FINISHED_RUNS);
         runs.terms.set_on_exit(move |t| {
             if let Some(r) = Weak::upgrade(&weak) {
                 r.on_terminal(t);
@@ -155,7 +176,21 @@ impl Runs {
     }
 
     fn table(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
-        self.table.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.table)
+    }
+
+    /// At daemon start, when runs were used before: remove what a previous
+    /// daemon left (containers, networks, artifact snapshots). Blocking.
+    pub fn startup(&self) {
+        if !self.opts.root.exists() || self.opts.disabled.is_some() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(self.opts.root.join("artifacts"));
+        if let Ok(docker) = self.docker()
+            && !self.reaped.swap(true, Ordering::SeqCst)
+        {
+            self.reap(&docker);
+        }
     }
 
     /// The `docker` program, or why runs can't work.
@@ -234,6 +269,32 @@ impl Runs {
             )
         })?;
         let plan = vibe_run::plan(t).map_err(|e| fail(ErrorCode::InvalidRequest, e.to_string()))?;
+        if plan.image.starts_with('-') {
+            return Err(fail(
+                ErrorCode::InvalidRequest,
+                "the image name can't start with '-'",
+            ));
+        }
+        if let Some(df) = &plan.dockerfile {
+            // Lexically inside the repo is not enough: no symlinks out.
+            let inside = std::fs::canonicalize(worktree.join(df))
+                .ok()
+                .zip(std::fs::canonicalize(worktree).ok())
+                .is_some_and(|(f, root)| f.starts_with(root) && f.is_file());
+            if !inside {
+                return Err(fail(
+                    ErrorCode::InvalidRequest,
+                    format!("dockerfile {df:?} is not a file inside the repo"),
+                ));
+            }
+        }
+        if !lock(&self.starting).insert(session_id.to_string()) {
+            return Err(fail(
+                ErrorCode::Conflict,
+                "this session's run is already starting",
+            ));
+        }
+        let _starting = Starting(self, session_id.to_string());
 
         if !self.reaped.swap(true, Ordering::SeqCst) {
             self.reap(&docker);
@@ -241,7 +302,7 @@ impl Runs {
         self.remove(session_id, &docker);
 
         let io = |e: std::io::Error| fail(ErrorCode::Io, e.to_string());
-        let cache = self.opts.root.join(sanitize(project_id));
+        let cache = self.opts.root.join("projects").join(cache_name(project_id));
         for d in CACHE_SUBDIRS {
             std::fs::create_dir_all(cache.join(d)).map_err(io)?;
         }
@@ -249,7 +310,14 @@ impl Runs {
         if let Some((tag, dockerfile)) = docker::derived_image(&plan) {
             let dir = images.join(tag.rsplit(':').next().unwrap_or_default());
             std::fs::create_dir_all(&dir).map_err(io)?;
-            std::fs::write(dir.join("Dockerfile"), dockerfile).map_err(io)?;
+            // Named by its content's hash: write it once, atomically, so a
+            // concurrent build never reads half of it.
+            let file = dir.join("Dockerfile");
+            if !file.exists() {
+                let tmp = dir.join(format!("Dockerfile.{}", std::process::id()));
+                std::fs::write(&tmp, dockerfile).map_err(io)?;
+                std::fs::rename(&tmp, &file).map_err(io)?;
+            }
         }
         let ports = plan
             .ports
@@ -260,6 +328,14 @@ impl Runs {
         let name = container_name(session_id);
         // SAFETY: getuid/getgid have no preconditions and cannot fail.
         let user = unsafe { (libc::getuid(), libc::getgid()) };
+        // The worktree's `.git` link stays read-only: the container must not
+        // point it at a repo config that runs commands on the host.
+        let git = worktree.join(".git");
+        let readonly: Vec<(&Path, &str)> = if git.exists() {
+            vec![(git.as_path(), "/work/.git")]
+        } else {
+            Vec::new()
+        };
         let sandbox = Sandbox {
             docker: &docker,
             container: &name,
@@ -273,6 +349,7 @@ impl Runs {
             cpus: self.opts.cpus.clone(),
             memory: self.opts.memory.clone(),
             ports: &ports,
+            readonly: &readonly,
         };
         let script = docker::script(&plan, &sandbox)
             .ok_or_else(|| fail(ErrorCode::InvalidRequest, "the target has nothing to run"))?;
@@ -343,10 +420,12 @@ impl Runs {
             (e.info.id.clone(), e.container.clone(), live)
         };
         if live {
+            // The script first, so it can't start the container after the
+            // `rm`.
+            let _ = self.terms.stop(&id);
             if let Ok(docker) = self.docker() {
                 docker_quiet(&docker, &["rm", "-f", &container]);
             }
-            let _ = self.terms.stop(&id);
             let info = {
                 let mut t = self.table();
                 let Some(e) = t.get_mut(session_id) else {
@@ -369,10 +448,19 @@ impl Runs {
     /// The session ended: stop its run and remove its network (blocking).
     pub fn end_session(&self, session_id: &str) {
         let Ok(docker) = self.docker() else { return };
-        if self.table().contains_key(session_id) {
+        let df_tag = self.table().get(session_id).map(|e| {
+            e.plan
+                .dockerfile
+                .as_ref()
+                .map(|_| docker::dockerfile_tag(&e.container, &e.plan.target))
+        });
+        if let Some(df_tag) = df_tag {
             self.remove(session_id, &docker);
             self.table().remove(session_id);
             docker_quiet(&docker, &["network", "rm", &container_name(session_id)]);
+            if let Some(tag) = df_tag {
+                docker_quiet(&docker, &["image", "rm", &tag]);
+            }
         }
     }
 
@@ -423,23 +511,23 @@ impl Runs {
         if todo.is_empty() {
             return false;
         }
-        let mut changed = Vec::new();
+        let mut ready = 0;
         for (sid, host) in &todo {
-            let addr = SocketAddr::from(([127, 0, 0, 1], *host));
-            if TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok() {
+            if listening(*host) {
+                ready += 1;
                 let mut t = self.table();
-                if let Some(e) = t.get_mut(sid) {
+                if let Some(e) = t.get_mut(sid)
+                    && e.info.phase == RunPhase::Running
+                {
                     if let Some(p) = e.info.ports.iter_mut().find(|p| p.host == *host) {
                         p.ready = true;
                     }
-                    changed.push(e.info.clone());
+                    // Under the lock: a newer phase is never overtaken.
+                    self.publish(&e.info);
                 }
             }
         }
-        for info in &changed {
-            self.publish(info);
-        }
-        todo.len() > changed.len()
+        todo.len() > ready
     }
 
     /// Remove every container and network this daemon made (blocking).
@@ -457,36 +545,53 @@ impl Runs {
         let SessionStatus::Exited { code } = t.status else {
             return;
         };
-        let info = {
-            let mut table = self.table();
-            let Some(e) = table.values_mut().find(|e| e.info.id == t.id) else {
+        // A built client target: copy its artifacts out first, without
+        // holding the table (they can be large).
+        let pending = {
+            let table = self.table();
+            let Some(e) = table.values().find(|e| e.info.id == t.id) else {
                 return;
             };
             if e.info.phase != RunPhase::Running {
                 return;
             }
-            e.info.phase = if e.stopping {
-                RunPhase::Stopped
-            } else if code != Some(0) {
-                RunPhase::Failed { code }
-            } else if e.plan.run_on == RunOn::Client {
-                match snapshot(e, &self.opts.root) {
-                    Ok((files, artifacts)) => {
-                        e.artifact_files = files;
-                        e.info.artifacts = artifacts;
-                        RunPhase::Ready
-                    }
-                    Err(why) => {
-                        e.info.note = Some(why);
-                        RunPhase::Failed { code: None }
-                    }
-                }
-            } else {
-                RunPhase::Succeeded
-            };
-            e.info.clone()
+            (code == Some(0) && !e.stopping && e.plan.run_on == RunOn::Client).then(|| {
+                (
+                    e.plan.artifacts.clone(),
+                    e.worktree.clone(),
+                    e.cache.clone(),
+                )
+            })
         };
-        self.publish(&info);
+        let snap = pending.map(|(artifacts, worktree, cache)| {
+            snapshot(&t.id, &artifacts, &worktree, &cache, &self.opts.root)
+        });
+        let mut table = self.table();
+        let Some(e) = table.values_mut().find(|e| e.info.id == t.id) else {
+            return;
+        };
+        if e.info.phase != RunPhase::Running {
+            return;
+        }
+        e.info.phase = if e.stopping {
+            RunPhase::Stopped
+        } else if code != Some(0) {
+            RunPhase::Failed { code }
+        } else {
+            match snap {
+                Some(Ok((files, artifacts))) => {
+                    e.artifact_files = files;
+                    e.info.artifacts = artifacts;
+                    RunPhase::Ready
+                }
+                Some(Err(why)) => {
+                    e.info.note = Some(why);
+                    RunPhase::Failed { code: None }
+                }
+                None => RunPhase::Succeeded,
+            }
+        };
+        self.publish(&e.info);
     }
 
     /// Stop and forget the session's container (blocking).
@@ -496,8 +601,8 @@ impl Runs {
             (e.info.id.clone(), e.container.clone())
         });
         if let Some((id, container)) = old {
-            docker_quiet(docker, &["rm", "-f", &container]);
             let _ = self.terms.stop(&id);
+            docker_quiet(docker, &["rm", "-f", &container]);
             let _ = std::fs::remove_dir_all(self.opts.root.join("artifacts").join(&id));
         }
     }
@@ -531,23 +636,43 @@ impl Runs {
 }
 
 /// Copy a finished client run's artifacts out of the shared cache into
-/// `<root>/artifacts/<run id>/`, hashing them on the way.
-fn snapshot(e: &Entry, root: &Path) -> Result<(Vec<PathBuf>, Vec<RunArtifact>), String> {
-    let dir = root.join("artifacts").join(&e.info.id);
+/// `<root>/artifacts/<run id>/`, hashing them on the way. Only regular
+/// files (no symlinks, devices or FIFOs), up to [`MAX_ARTIFACT`] each,
+/// with distinct names.
+fn snapshot(
+    run_id: &str,
+    paths: &[String],
+    worktree: &Path,
+    cache: &Path,
+    root: &Path,
+) -> Result<(Vec<PathBuf>, Vec<RunArtifact>), String> {
+    let dir = root.join("artifacts").join(run_id);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
-    let mut artifacts = Vec::new();
-    for a in &e.plan.artifacts {
-        let src = host_path(a, &e.worktree, &e.cache)
+    let mut artifacts: Vec<RunArtifact> = Vec::new();
+    for a in paths {
+        let src = host_path(a, worktree, cache)
             .ok_or_else(|| format!("artifact {a} is outside the mounts"))?;
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| format!("artifact {a} has no file name"))?;
-        let dest = dir.join(&name);
-        let mut input = std::fs::File::open(&src)
+        if artifacts.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+            return Err(format!("two artifacts are named {name}"));
+        }
+        let meta = std::fs::symlink_metadata(&src)
             .map_err(|err| format!("artifact {a} wasn't built ({}): {err}", src.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("artifact {a} is not a regular file"));
+        }
+        if meta.len() > MAX_ARTIFACT {
+            return Err(format!("artifact {a} is over {} GiB", MAX_ARTIFACT >> 30));
+        }
+        let dest = dir.join(&name);
+        let input = std::fs::File::open(&src)
+            .map_err(|err| format!("artifact {a} wasn't built ({}): {err}", src.display()))?;
+        let mut input = input.take(MAX_ARTIFACT);
         let mut output = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
@@ -603,6 +728,35 @@ fn summary(p: &RunPlan) -> String {
     .unwrap_or_default();
     let image = p.dockerfile.as_deref().unwrap_or(&p.image);
     format!("{} · {image} · {what}", p.module)
+}
+
+/// Whether something answers on 127.0.0.1:`port`. Docker's proxy accepts
+/// connections on a published port before the program listens, then closes
+/// them at once: a connection that stays open (or sends data) is the
+/// program.
+fn listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(PROBE_TIMEOUT));
+    let mut b = [0u8; 1];
+    match s.read(&mut b) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// The project's cache dir name: readable, and a hash so distinct ids
+/// never share one.
+fn cache_name(project_id: &str) -> String {
+    let digest = Sha256::digest(project_id.as_bytes());
+    let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{}-{hex}", sanitize(project_id))
 }
 
 /// `vibe-run-<session id>`, safe for Docker names.
@@ -686,6 +840,33 @@ fn docker_run(docker: &Path, args: &[&str], capture: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_that_hangs_up_is_not_listening() {
+        // Like docker-proxy with nothing behind it: accept, then close.
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || drop(l.accept().unwrap()));
+        assert!(!listening(port));
+        t.join().unwrap();
+        // A server that keeps the connection open is.
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (c, _) = l.accept().unwrap();
+            std::thread::sleep(PROBE_TIMEOUT * 3);
+            drop(c);
+        });
+        assert!(listening(port));
+        t.join().unwrap();
+        assert!(!listening(free_port().unwrap()), "nothing there");
+    }
+
+    #[test]
+    fn project_caches_never_collide() {
+        assert_ne!(cache_name("my_app"), cache_name("my-app"));
+        assert!(cache_name("images").starts_with("images-"));
+    }
 
     #[test]
     fn names_are_docker_safe() {
