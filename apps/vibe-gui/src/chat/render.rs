@@ -240,6 +240,10 @@ impl ChatView {
         let mut col = v_flex().w_full().min_w_0().gap_2p5();
         for (i, part) in m.parts.iter().enumerate() {
             let live = m.streaming && i == last;
+            if matches!(part, Part::Thinking(t) if t.trim().is_empty()) && !live {
+                // Redacted thinking (the norm): nothing to show once over.
+                continue;
+            }
             col = col.child(match part {
                 Part::Text(text) => self.render_markdown(&m.id, i, text, live, cx),
                 Part::Thinking(text) => self.render_thinking(m, i, text, live, cx),
@@ -320,9 +324,9 @@ impl ChatView {
                 )
                 .into_any_element();
         }
+        let has_text = !text.trim().is_empty();
         let key: SharedString = format!("think:{}:{part}", m.id).into();
         let open = self.expanded.contains(&key);
-        let has_text = !text.trim().is_empty();
         let row = m.row;
         let toggle_key = key.clone();
         v_flex()
