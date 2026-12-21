@@ -169,6 +169,30 @@ pub enum ClientMsg {
         paths: Vec<String>,
         mode: DiffMode,
     },
+    /// What a [`ClientMsg::Merge`] of the session would do, without doing
+    /// it: diff stats, uncommitted work, a conflict pre-check against the
+    /// base (uncommitted work included), whether a GitHub PR is possible,
+    /// and a suggested title/body. Replies [`ServerMsg::MergePreview`].
+    MergePreview {
+        session_id: String,
+    },
+    /// State and checks of the session's pull request (`gh pr view`).
+    /// Replies [`ServerMsg::PrStatus`]; `NotFound` if the session has no PR.
+    PrStatus {
+        session_id: String,
+    },
+    /// Merge the session's pull request on GitHub (`gh pr merge`), then
+    /// fast-forward the main checkout's base branch when it is checked out
+    /// and clean (best effort). Replies [`ServerMsg::MergeResult`].
+    MergePr {
+        session_id: String,
+        method: PrMergeMethod,
+    },
+    /// Sessions of `project_id` that were ended, newest first. Replies
+    /// [`ServerMsg::Archived`].
+    ListArchived {
+        project_id: String,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.
@@ -230,6 +254,12 @@ pub enum ServerMsg {
         rows: Vec<DiffRow>,
         split: Vec<SplitRow>,
     },
+    /// Reply to [`ClientMsg::MergePreview`].
+    MergePreview(MergePreview),
+    /// Reply to [`ClientMsg::PrStatus`].
+    PrStatus(PrStatus),
+    /// Reply to [`ClientMsg::ListArchived`], newest first.
+    Archived(Vec<ArchivedSession>),
 }
 
 /// Machine-readable error categories for [`ServerMsg::Error`].
@@ -378,6 +408,18 @@ pub enum MergeStrategy {
     Local,
     /// Push and open a pull request.
     PullRequest { title: String, body: String },
+    /// Like [`MergeStrategy::Local`], with the message for the commit of
+    /// the uncommitted work (and the merge commit): `title`, a blank line,
+    /// then `body` (if not empty).
+    LocalWithMessage { title: String, body: String },
+}
+
+/// How [`ClientMsg::MergePr`] merges a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrMergeMethod {
+    Squash,
+    Merge,
+    Rebase,
 }
 
 /// Structured events parsed from the agent (hooks / chat stream).
@@ -517,4 +559,99 @@ pub struct MergeResult {
     pub pr_url: Option<String>,
     pub conflicts: Vec<String>,
     pub message: String,
+}
+
+/// Reply to [`ClientMsg::MergePreview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePreview {
+    pub session_id: String,
+    /// Branch the session merges into.
+    pub base: String,
+    /// The session's branch (`vibe/<id8>`).
+    pub branch: String,
+    /// Commits on the session branch not on `base`.
+    pub ahead_commits: u32,
+    /// Uncommitted paths in the worktree (untracked included); a merge
+    /// commits them first.
+    pub uncommitted_files: u32,
+    /// Everything that differs from the base, as in `SessionInfo::files`.
+    pub files: Vec<ChangedFile>,
+    /// The merge pre-check found no conflicts.
+    pub clean: bool,
+    /// Paths that would conflict merging into `base` (empty when `clean`).
+    pub conflicts: Vec<String>,
+    /// The project repo has an `origin` remote.
+    pub has_remote: bool,
+    pub remote_url: Option<String>,
+    /// The `gh` CLI was found on the daemon's (agent) `PATH`.
+    pub gh_available: bool,
+    pub suggested_title: String,
+    pub suggested_body: String,
+    /// The session's pull request, if one was opened already.
+    pub pr_url: Option<String>,
+    /// The session was already merged (locally or its PR).
+    pub merged: bool,
+}
+
+/// State of a GitHub pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+/// Whether GitHub can merge a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrMergeable {
+    Mergeable,
+    Conflicting,
+    /// Not computed yet (GitHub answers this lazily).
+    Unknown,
+}
+
+/// One CI check (check run or commit status) on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCheck {
+    pub name: String,
+    /// GitHub's status, upper case: `QUEUED`, `IN_PROGRESS`, `COMPLETED`, ...
+    /// Commit statuses map `PENDING` to `IN_PROGRESS`, anything else to
+    /// `COMPLETED`.
+    pub status: String,
+    /// GitHub's conclusion once completed, upper case: `SUCCESS`,
+    /// `FAILURE`, `NEUTRAL`, `SKIPPED`, `CANCELLED`, ...; empty before.
+    pub conclusion: String,
+}
+
+/// Reply to [`ClientMsg::PrStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrStatus {
+    pub session_id: String,
+    pub url: String,
+    pub number: u64,
+    pub state: PrState,
+    pub mergeable: PrMergeable,
+    pub checks: Vec<PrCheck>,
+}
+
+/// A session that was ended, as kept in the daemon's archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedSession {
+    pub id: String,
+    pub project_id: String,
+    pub title: Option<String>,
+    pub branch: String,
+    pub base: String,
+    pub agent: String,
+    pub pr_url: Option<String>,
+    /// Unix seconds the session was merged (locally or its PR), if it was.
+    pub merged_at: Option<i64>,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub ended_at: i64,
+    /// Files changed against the base when it was merged or ended.
+    pub files_changed: u32,
+    pub additions: u32,
+    pub deletions: u32,
 }
