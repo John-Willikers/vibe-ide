@@ -9,7 +9,7 @@
 //! their stragglers dropped.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use gpui::{App, WeakEntity};
@@ -26,7 +26,7 @@ pub const PENDING_LIMIT: usize = 8 << 20;
 /// Bytes that arrived for channels nobody has bound yet.
 #[derive(Debug, Default)]
 pub struct Pending {
-    chunks: HashMap<u32, (Vec<PtyChunk>, usize)>,
+    chunks: HashMap<u32, (VecDeque<PtyChunk>, usize)>,
     retired: HashSet<u32>,
 }
 
@@ -39,10 +39,12 @@ impl Pending {
         let (held, size) = self.chunks.entry(channel).or_default();
         for c in chunks {
             *size += c.bytes.len();
-            held.push(c);
+            held.push_back(c);
         }
-        while *size > PENDING_LIMIT && !held.is_empty() {
-            *size -= held.remove(0).bytes.len();
+        while *size > PENDING_LIMIT
+            && let Some(old) = held.pop_front()
+        {
+            *size -= old.bytes.len();
         }
     }
 
@@ -51,7 +53,7 @@ impl Pending {
         self.retired.remove(&channel);
         self.chunks
             .remove(&channel)
-            .map(|(c, _)| c)
+            .map(|(c, _)| c.into())
             .unwrap_or_default()
     }
 

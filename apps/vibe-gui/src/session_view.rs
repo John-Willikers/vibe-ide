@@ -109,7 +109,8 @@ pub fn status_dot(tone: StatusTone, cx: &App) -> impl IntoElement {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_pending) {
+        // Also when nothing has focus (e.g. a popup that held it closed).
+        if std::mem::take(&mut self.focus_pending) || window.focused(cx).is_none() {
             let fh = self.terminal.read(cx).focus_handle().clone();
             window.focus(&fh, cx);
         }
@@ -126,10 +127,7 @@ impl Render for SessionView {
             };
             h_flex()
                 .id("agent-exited-bar")
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
+                .flex_shrink_0()
                 .h(px(34.))
                 .px_3()
                 .gap_3()
@@ -154,10 +152,11 @@ impl Render for SessionView {
                         })),
                 )
         });
+        // The bar takes its own row: the terminal shrinks rather than hide
+        // the last lines of output under it.
         v_flex()
             .size_full()
-            .relative()
-            .child(div().size_full().min_h_0().child(self.terminal.clone()))
+            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
             .children(bar)
     }
 }

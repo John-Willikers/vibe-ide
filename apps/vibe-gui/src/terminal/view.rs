@@ -16,12 +16,13 @@ use gpui::{
     Task, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
 use gpui_component::{WindowExt, notification::Notification};
-use vibe_proto::ClientMsg;
+use vibe_proto::{ClientMsg, ErrorCode};
 use vibe_term::{
     CursorShape, Frame, MouseEvent as TermMouseEvent, MouseEventKind, Palette, Rgb, SelectionKind,
     Side, TermMode, TermModel, UnderlineKind, ViewportPoint, encode_focus, encode_mouse,
     encode_paste,
 };
+use vibe_transport::TransportError;
 
 use super::KEY_CONTEXT;
 use super::element::TerminalElement;
@@ -31,11 +32,10 @@ use super::glyphs;
 use super::keys::{self, KeyAction, KeyMods};
 use super::router::TerminalRouter;
 use super::runs::{self, CursorCell, RowRuns};
-use super::stream::{Accept, StreamState};
+use super::settings;
+use super::stream::{self, Accept, StreamState};
 use crate::events::PtyChunk;
 
-/// Lines of scrollback kept client-side.
-const SCROLLBACK: usize = 10_000;
 /// Delay before telling the PTY about a new size (window drags resize
 /// continuously; the agent redraws once).
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -98,6 +98,12 @@ pub struct TerminalView {
     channel: Option<u32>,
     /// Identifies the latest Attach request; older replies are ignored.
     attach_token: u64,
+    /// Pending retry of a failed Attach.
+    attach_retry: Option<Task<()>>,
+    /// The daemon says the session is gone: stop attaching.
+    session_gone: bool,
+    /// Focus in/out listeners (registered on first render: they need a window).
+    focus_subs: Vec<Subscription>,
     focus: FocusHandle,
     window: Option<AnyWindowHandle>,
     metrics: Option<Metrics>,
@@ -237,7 +243,10 @@ impl TerminalView {
             session_id,
             router,
             model: {
-                let mut m = TermModel::new(cols, rows, SCROLLBACK);
+                let scrollback = settings::scrollback_from_env(
+                    std::env::var("VIBE_TERM_SCROLLBACK").ok().as_deref(),
+                );
+                let mut m = TermModel::new(cols, rows, scrollback);
                 m.set_palette(gui_palette());
                 m
             },
@@ -245,6 +254,9 @@ impl TerminalView {
             stream: StreamState::default(),
             channel: None,
             attach_token: 0,
+            attach_retry: None,
+            session_gone: false,
+            focus_subs: Vec::new(),
             focus: cx.focus_handle(),
             window: None,
             metrics: None,
@@ -298,9 +310,20 @@ impl TerminalView {
     // ---- attach / stream ----------------------------------------------------
 
     fn attach(&mut self, since: Option<u64>, cx: &mut Context<Self>) {
+        self.attach_try(since, 0, cx);
+    }
+
+    /// Send an Attach; on failure retry with backoff (same `since`) until it
+    /// works, a newer attach replaces it, the connection changes, or the
+    /// daemon says the session no longer exists.
+    fn attach_try(&mut self, since: Option<u64>, attempt: u32, cx: &mut Context<Self>) {
+        self.attach_retry = None;
         let Some(backend) = self.router.backend() else {
             return;
         };
+        if self.session_gone {
+            return;
+        }
         self.attach_token += 1;
         let token = self.attach_token;
         let generation = self.router.generation();
@@ -315,16 +338,45 @@ impl TerminalView {
                 if this.attach_token != token || this.router.generation() != generation {
                     return;
                 }
-                match reply {
+                let why = match reply {
                     Ok(vibe_proto::ServerMsg::Attached {
                         channel,
                         replay_from,
                         snapshot,
                         ..
-                    }) => this.on_attached(channel, replay_from, snapshot.as_deref(), cx),
-                    Ok(other) => log::warn!("attach {}: unexpected {other:?}", this.session_id),
-                    Err(e) => log::warn!("attach {}: {e}", this.session_id),
-                }
+                    }) => {
+                        this.on_attached(channel, replay_from, snapshot.as_deref(), cx);
+                        return;
+                    }
+                    Ok(other) => format!("unexpected reply {other:?}"),
+                    Err(TransportError::Server {
+                        code: ErrorCode::NotFound,
+                        message,
+                    }) => {
+                        log::info!("attach {}: session gone ({message})", this.session_id);
+                        this.session_gone = true;
+                        return;
+                    }
+                    Err(TransportError::Disconnected) => {
+                        // The connection is gone; set_backend re-attaches.
+                        return;
+                    }
+                    Err(e) => e.to_string(),
+                };
+                let wait = stream::attach_backoff(attempt);
+                log::warn!(
+                    "attach {} failed ({why}); retrying in {} ms",
+                    this.session_id,
+                    wait.as_millis()
+                );
+                this.attach_retry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.attach_token == token && this.router.generation() == generation {
+                            this.attach_try(since, attempt + 1, cx);
+                        }
+                    });
+                }));
             });
         })
         .detach();
@@ -346,12 +398,14 @@ impl TerminalView {
             self.model.reset_with_snapshot(snap);
         }
         self.stream.on_attached(replay_from, snapshot.is_some());
-        // The PTY may have another size than this view (another client,
-        // or the daemon's default): tell it ours.
-        self.sent_size = None;
+        // The PTY may have another size than this view (a new connection,
+        // a restarted agent, the daemon's default): tell it ours, once.
+        // A gap recovery on the same connection keeps `sent_size`.
         let size = self.model.size();
-        self.queue(Outgoing::Resize(size.0, size.1), cx);
-        self.sent_size = Some(size);
+        if self.sent_size != Some(size) {
+            self.queue(Outgoing::Resize(size.0, size.1), cx);
+            self.sent_size = Some(size);
+        }
         let early = self.router.bind_channel(channel, cx.entity().downgrade());
         if !early.is_empty() {
             self.apply_chunks(&early, cx);
@@ -470,10 +524,22 @@ impl TerminalView {
         self.sent_size = None;
         self.outbox.clear();
         self.stream.begin_resync();
+        self.attach_retry = None;
         if self.router.backend().is_some() {
             let since = self.stream.next();
             self.attach(since, cx);
         }
+        // Shows or hides the "disconnected" hint.
+        cx.notify();
+    }
+
+    /// Focus moved into or out of the terminal: report it if the program
+    /// asked (DEC 1004), and redraw the cursor.
+    fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if let Some(bytes) = encode_focus(focused, self.model.mode()) {
+            self.send_input_raw(bytes, cx);
+        }
+        cx.notify();
     }
 
     /// The session's run state changed (exited, or restarted).
@@ -483,8 +549,16 @@ impl TerminalView {
         }
         self.exited = exited;
         if !exited {
-            // Restarted: the old stream ended with the old process;
-            // attach again from where we are (offsets keep increasing).
+            // Restarted: the old process's modes (kitty keys, mouse,
+            // bracketed paste, alt screen) must not apply to the new one; a
+            // snapshot in the Attached reply would reset them too.
+            self.model.feed(stream::RESTART_MODE_RESET);
+            self.mouse = MouseState::default();
+            self.session_gone = false;
+            // The new PTY starts at the daemon's size.
+            self.sent_size = None;
+            // The old stream ended with the old process; attach again
+            // from where we are (offsets keep increasing).
             let since = self.stream.next();
             self.attach(since, cx);
         }
@@ -573,12 +647,9 @@ impl TerminalView {
         if self.window.is_none() {
             self.window = Some(window.window_handle());
         }
-        if focused != self.focused {
-            self.focused = focused;
-            if let Some(bytes) = encode_focus(focused, self.model.mode()) {
-                self.send_input_raw(bytes, cx);
-            }
-        }
+        // Focus reports are sent by the focus listeners; this only picks
+        // the cursor style.
+        self.focused = focused;
         let m = self.metrics.get_or_insert_with(|| measure(window)).clone();
         self.grid_origin = bounds.origin;
         let (cols, rows) = geometry::grid_size(
@@ -865,6 +936,11 @@ impl TerminalView {
         mods: &gpui::Modifiers,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Nobody reads mouse reports: let the caller handle it locally
+        // (the wheel then scrolls the scrollback).
+        if self.exited || self.channel.is_none() || self.router.backend().is_none() {
+            return false;
+        }
         let ev = TermMouseEvent {
             kind,
             button,
@@ -1023,9 +1099,18 @@ impl Render for TerminalView {
         if self.window.is_none() {
             self.window = Some(window.window_handle());
         }
+        if self.focus_subs.is_empty() {
+            let focus = self.focus.clone();
+            self.focus_subs = vec![
+                cx.on_focus(&focus, window, |this, _, cx| this.focus_changed(true, cx)),
+                cx.on_blur(&focus, window, |this, _, cx| this.focus_changed(false, cx)),
+            ];
+        }
         let bg = hsla(self.frame.background);
+        let disconnected = self.router.backend().is_none();
         div()
             .id("terminal")
+            .relative()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -1034,6 +1119,21 @@ impl Render for TerminalView {
             .pl(px(6.))
             .pt(px(4.))
             .child(TerminalElement::new(cx.entity(), self.focus.clone()))
+            .when(disconnected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(10.))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(gpui::black().opacity(0.55))
+                        .text_xs()
+                        .text_color(gpui::white().opacity(0.75))
+                        .child("disconnected — input paused"),
+                )
+            })
     }
 }
 

@@ -17,6 +17,7 @@ pub mod glyphs;
 pub mod keys;
 mod router;
 pub mod runs;
+pub mod settings;
 pub mod stream;
 mod view;
 

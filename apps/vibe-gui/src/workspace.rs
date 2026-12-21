@@ -519,6 +519,7 @@ impl Workspace {
                     Ok(ServerMsg::SessionCreated(info)) => {
                         if dialog_open {
                             this.dialog = None;
+                            this.refocus_terminal(cx);
                         }
                         let id = info.id.clone();
                         this.apply_session(info, Source::Reply(stamp), cx);
@@ -610,6 +611,7 @@ impl Workspace {
                     Ok(_) => {
                         if open {
                             this.dialog = None;
+                            this.refocus_terminal(cx);
                         }
                         // Remove the tab now; the daemon's own Ended push
                         // is then a no-op.
@@ -916,7 +918,20 @@ impl Workspace {
 
     fn close_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.take().is_some() {
+            self.refocus_terminal(cx);
             cx.notify();
+        }
+    }
+
+    /// Keyboard focus back to the selected session's terminal (after a
+    /// dialog closes).
+    fn refocus_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.session_views.get(id))
+        {
+            v.update(cx, |v, cx| v.request_focus(cx));
         }
     }
 }
@@ -1040,20 +1055,24 @@ impl Workspace {
             .gap_2()
             .justify_between()
             .child(
-                v_flex().min_w_0().child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
-                        .child("EXPLORER"),
-                ),
+                // Never shrinks: the scope label truncates instead.
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child("EXPLORER"),
             )
             .child(
                 h_flex()
                     .gap_1()
+                    .flex_1()
                     .min_w_0()
+                    .justify_end()
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .truncate()

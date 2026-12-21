@@ -6,6 +6,31 @@
 //! daemon could not bridge). [`StreamState`] decides per chunk what to
 //! apply; a gap asks the caller to re-`Attach` from [`StreamState::next`].
 
+use std::time::Duration;
+
+/// First retry delay of a failed `Attach`.
+pub const ATTACH_RETRY_MIN: Duration = Duration::from_millis(250);
+/// Longest delay between `Attach` retries.
+pub const ATTACH_RETRY_MAX: Duration = Duration::from_secs(4);
+
+/// Delay before retry number `attempt` (0-based) of a failed `Attach`:
+/// 250 ms, doubling, capped at 4 s.
+pub fn attach_backoff(attempt: u32) -> Duration {
+    ATTACH_RETRY_MIN
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(ATTACH_RETRY_MAX)
+}
+
+/// Fed to the client terminal when the agent restarts (unless a snapshot
+/// replaces the screen anyway): the old process's input modes must not
+/// leak into the new one. Leaves the alternate screen, pops every kitty
+/// keyboard flag, turns off mouse reporting (all modes and encodings),
+/// focus reports, bracketed paste and application cursor/keypad, and
+/// shows the cursor.
+pub const RESTART_MODE_RESET: &[u8] = b"\x1b[?1049l\x1b[<65535u\
+\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\
+\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h";
+
 /// What to do with one incoming chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accept {
@@ -84,7 +109,48 @@ impl StreamState {
 
 #[cfg(test)]
 mod tests {
+    use vibe_term::{TermMode, TermModel};
+
     use super::*;
+
+    #[test]
+    fn attach_backoff_doubles_to_a_cap() {
+        let ms: Vec<u128> = (0..8).map(|n| attach_backoff(n).as_millis()).collect();
+        assert_eq!(ms, [250, 500, 1000, 2000, 4000, 4000, 4000, 4000]);
+        assert_eq!(attach_backoff(u32::MAX), ATTACH_RETRY_MAX);
+    }
+
+    #[test]
+    fn restart_reset_clears_input_modes() {
+        let mut m = TermModel::new(80, 24, 100);
+        // What a TUI like Claude Code turns on: alt screen, kitty flags,
+        // SGR mouse with motion, focus reports, bracketed paste, DECCKM.
+        m.feed(b"\x1b[?1049h\x1b[>1u\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?1h");
+        let on = m.mode();
+        for f in [
+            TermMode::ALT_SCREEN,
+            TermMode::DISAMBIGUATE_ESC_CODES,
+            TermMode::MOUSE_MOTION,
+            TermMode::SGR_MOUSE,
+            TermMode::FOCUS_IN_OUT,
+            TermMode::BRACKETED_PASTE,
+            TermMode::APP_CURSOR,
+        ] {
+            assert!(on.contains(f), "{f:?} should be on");
+        }
+        m.feed(RESTART_MODE_RESET);
+        let off = m.mode();
+        assert!(!off.0.intersects(
+            TermMode::ALT_SCREEN
+                | TermMode::KITTY_KEYBOARD_PROTOCOL
+                | TermMode::MOUSE_MODE
+                | TermMode::SGR_MOUSE
+                | TermMode::FOCUS_IN_OUT
+                | TermMode::BRACKETED_PASTE
+                | TermMode::APP_CURSOR
+        ));
+        assert!(off.contains(TermMode::SHOW_CURSOR));
+    }
 
     fn attached(at: u64) -> StreamState {
         let mut s = StreamState::default();
