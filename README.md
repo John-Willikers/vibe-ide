@@ -55,6 +55,7 @@ You can also copy `vibed-linux-x86_64` or `vibed-linux-aarch64` out of a release
 - **Agent telemetry**: for Claude Code sessions the daemon passes `--settings <file>` registering `vibed hook` (the daemon binary itself) as a command hook, merged with your own hooks, never replacing them. That's how tabs learn which agent or sub-agent edited which file, what's being edited right now, whether the agent is working, idle or waiting for you, and the session's title. Edits made through shell commands are attributed by comparing `git status` before and after each command, so anything else that changes files meanwhile (a dev server, your editor) is credited to that command too.
 - **Claude Code trust**: a project you create in the IDE (or add with "Trust this folder for Claude Code" ticked) is marked trusted in `~/.claude.json`, so its sessions don't stop at Claude's "Do you trust this folder?" prompt. Only that one key is changed. Turn it off with `trust_projects = false`.
 
+- **Other models (ACP agents)**: besides Claude Code, a session can run any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC over stdio). Built-in presets, usable once their command is installed on the server: `gemini` (`gemini --acp`), `opencode` (`opencode acp`), `codex` (`npx -y @agentclientprotocol/codex-acp`), `claude-acp` (`npx -y @agentclientprotocol/claude-agent-acp`, uses your existing Claude login), `qwen` (`qwen --acp`) and `goose` (`goose acp`). Pick one with Shift+click on **＋** (New session); agents that aren't installed are greyed out with the reason. ACP sessions are chat-only (no console): the agent's messages, thinking, tool calls and plans show in the chat view, files it writes are confined to the session's worktree and attributed to it, Stop interrupts a turn, and Restart resumes the conversation when the agent supports it. Permission requests are allowed automatically (like Claude's `--dangerously-skip-permissions`); set `acp_auto_approve = false` to have them forwarded to the IDE instead. Agents can't use the IDE's terminal (it isn't offered to them); they run commands themselves. Plain terminal CLIs (aider, ...) work too, as `protocol = "pty"` agents.
 - **Projects** are folders in `~/vibed/`. Each session gets a worktree under `~/vibed/.worktrees/`.
 - **Agents** must be on the PATH of your login shell (e.g. `claude` in `~/.local/bin`). When the daemon starts, it reads your login shell's `PATH`, so agents are found the same way they are in a normal terminal.
 - **Config** is optional, in `~/.vibe/config.toml`:
@@ -67,6 +68,8 @@ default_agent = "claude"
 # auto_title = true
 # Mark created projects (and added ones you tick) trusted for Claude Code.
 # trust_projects = true
+# Answer ACP agents' permission requests "allow" (default true).
+# acp_auto_approve = true
 
 # The built-in claude agent; override any field.
 [agents.claude]
@@ -75,11 +78,20 @@ args = ["--dangerously-skip-permissions", "--session-id", "{session_id}"]
 resume_args = ["--dangerously-skip-permissions", "--resume", "{session_id}"]
 hooks = "claude"   # telemetry through `vibed hook`; "none" turns it off
 
-# Any other CLI agent:
+# Any other CLI agent, in the terminal:
 # [agents.aider]
 # command = "aider"
 # args = []
+# protocol = "pty"    # the default for agents you add
+
+# Any ACP agent (chat-only):
+# [agents.my-agent]
+# command = "my-agent"
+# protocol = "acp"
+# acp_args = ["--acp"]
 ```
+
+The IDE edits this file itself when you change agents (`SaveAgent` / `DeleteAgent` / `SetDefaultAgent` in the protocol), keeping your comments; a project can also have its own default agent.
 
 ## Local mode (Linux and macOS)
 
