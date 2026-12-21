@@ -1,13 +1,27 @@
 name: CI
 
+# Pull requests get fast checks only (fmt, clippy, tests, and a type-check of
+# the GUI on macOS/Windows). Release builds for download run on master pushes
+# and by hand (Actions → CI → Run workflow).
 on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch/PR cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # CI never reuses incremental state, and debug info makes debug builds
+  # and links much slower.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   # Everything: the daemon, the GUI and all tests. The Xvfb screenshot
@@ -27,50 +41,75 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      # Downloadable build (glibc of ubuntu-latest; tagged releases use an
-      # older glibc, see release.yml).
-      - run: cargo build --release -p vibe-gui -p vibed
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vibe-gui-linux-x86_64
-          path: |
-            target/release/vibe-gui
-            target/release/vibed
-          if-no-files-found: error
 
-  # The GUI and the daemon (release, uploaded); tests for the portable crates.
+  # Type-check the GUI and daemon on macOS; test the portable crates.
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p vibe-gui -p vibed
+      - run: cargo check -p vibe-gui -p vibed
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vibe-gui-macos-arm64
-          path: |
-            target/release/vibe-gui
-            target/release/vibed
-          if-no-files-found: error
 
-  # The GUI only (no local daemon on Windows; it connects with --remote).
-  # Release build, uploaded as an artifact.
+  # Type-check the GUI on Windows (no local daemon there; it connects with
+  # --remote); test the portable crates.
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p vibe-gui
+      - run: cargo check -p vibe-gui
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff
+
+  # Downloadable release builds: master pushes and manual runs only.
+  build:
+    if: github.event_name != 'pull_request'
+    needs: [linux, macos, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: vibe-gui-linux-x86_64
+            packages: -p vibe-gui -p vibed
+            files: |
+              target/release/vibe-gui
+              target/release/vibed
+          - os: macos-latest
+            name: vibe-gui-macos-arm64
+            packages: -p vibe-gui -p vibed
+            files: |
+              target/release/vibe-gui
+              target/release/vibed
+          - os: windows-latest
+            name: vibe-gui-windows-x86_64
+            packages: -p vibe-gui
+            files: target/release/vibe-gui.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for gpui
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype6-dev libasound2-dev \
+            libx11-xcb-dev libxcb-xkb-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release ${{ matrix.packages }}
       - uses: actions/upload-artifact@v4
         with:
-          name: vibe-gui-windows-x86_64
-          path: target/release/vibe-gui.exe
+          name: ${{ matrix.name }}
+          path: ${{ matrix.files }}
           if-no-files-found: error
