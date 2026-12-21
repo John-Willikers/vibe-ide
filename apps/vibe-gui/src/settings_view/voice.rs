@@ -1,5 +1,7 @@
 //! Settings → Voice: where push-to-talk speech becomes text (moved here
 //! from the chat composer's card; the mic's dropdown opens this section).
+//! Local Whisper is the default: pick a model, download or delete it here
+//! (downloads are app-wide, [`crate::model_downloads`]).
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div};
@@ -8,13 +10,16 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
+    progress::Progress,
     v_flex,
 };
+use vibe_voice::models::{self, ModelKind};
 use vibe_voice::{VoiceConfig, VoiceProvider};
 
 use super::SettingsView;
 use crate::chat::logic;
 use crate::chat::voice::{self, ProviderKind};
+use crate::model_downloads::{self, ModelStatus};
 
 /// The voice form's fields.
 pub struct VoiceForm {
@@ -24,6 +29,9 @@ pub struct VoiceForm {
     pub key_env: Entity<InputState>,
     pub key: Entity<InputState>,
     pub language: Entity<InputState>,
+    /// Local: the chosen downloadable model.
+    pub local_model: ModelKind,
+    /// Local: a model file of one's own (overrides `local_model`).
     pub model_path: Entity<InputState>,
     /// Saved since the last edit (shows "Saved").
     pub saved: bool,
@@ -31,6 +39,10 @@ pub struct VoiceForm {
 
 impl VoiceForm {
     pub fn new(cfg: &VoiceConfig, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
+        let local_model = match &cfg.provider {
+            VoiceProvider::Local { model, .. } => *model,
+            VoiceProvider::Api { .. } => ModelKind::default(),
+        };
         let (base, model, env, key, path) = match &cfg.provider {
             VoiceProvider::Api {
                 base_url,
@@ -74,7 +86,8 @@ impl VoiceForm {
                 "auto (e.g. en)",
                 false,
             ),
-            model_path: field(path, "/path/to/ggml-base.en.bin", false),
+            local_model,
+            model_path: field(path, "optional: /path/to/ggml-model.bin", false),
             saved: false,
         }
     }
@@ -87,10 +100,7 @@ impl VoiceForm {
         cfg.language = opt(text(&self.language));
         cfg.provider = match self.kind {
             ProviderKind::Local => VoiceProvider::Local {
-                model: match &base.provider {
-                    VoiceProvider::Local { model, .. } => *model,
-                    VoiceProvider::Api { .. } => Default::default(),
-                },
+                model: self.local_model,
                 model_path: opt(text(&self.model_path)).map(Into::into),
             },
             _ => VoiceProvider::Api {
@@ -116,6 +126,109 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn choose_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
+        self.voice.local_model = kind;
+        self.voice.saved = false;
+        cx.notify();
+    }
+
+    fn delete_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
+        self.error = model_downloads::delete(kind)
+            .err()
+            .map(|e| format!("Voice: deleting the {kind} model: {e}").into());
+        cx.notify();
+    }
+
+    /// One row per model: choose it, and its download state.
+    fn render_models(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = v_flex().gap_1();
+        for kind in ModelKind::ALL {
+            let status = model_downloads::status(kind, cx);
+            let theme = cx.theme();
+            let id = kind.id();
+            let state: AnyElement = match &status {
+                ModelStatus::Installed => h_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.success)
+                            .child(Icon::new(IconName::Check).xsmall())
+                            .child("Downloaded"),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("voice-model-delete-{id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Delete")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.delete_model(kind, cx)),
+                            ),
+                    )
+                    .into_any_element(),
+                ModelStatus::Downloading { done, total } => h_flex()
+                    .gap_2()
+                    .child(
+                        Progress::new(SharedString::from(format!("voice-model-progress-{id}")))
+                            .w(gpui::px(90.))
+                            .value(status.fraction().unwrap_or(0.0) * 100.0),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(model_downloads::progress_label(*done, *total)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("voice-model-cancel-{id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| model_downloads::cancel(kind, cx)),
+                    )
+                    .into_any_element(),
+                ModelStatus::Missing { error } => h_flex()
+                    .gap_2()
+                    .when_some(error.clone(), |el, e| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .max_w(gpui::px(220.))
+                                .truncate()
+                                .child(e),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("voice-model-download-{id}")))
+                            .outline()
+                            .xsmall()
+                            .label(format!("Download ({})", kind.size_label()))
+                            .on_click(move |_, _, cx| model_downloads::start(kind, cx)),
+                    )
+                    .into_any_element(),
+            };
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!("voice-model-{id}")))
+                            .small()
+                            .outline()
+                            .w(gpui::px(300.))
+                            .label(format!("{} · {}", kind.label(), kind.size_label()))
+                            .selected(self.voice.local_model == kind)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.choose_model(kind, cx)),
+                            ),
+                    )
+                    .child(state),
+            );
+        }
+        list.into_any_element()
+    }
+
     fn save_voice(&mut self, cx: &mut Context<Self>) {
         let base = crate::app_settings::get(cx).voice.clone();
         let cfg = self.voice.config(&base, cx);
@@ -134,6 +247,7 @@ impl SettingsView {
 
     pub(super) fn render_voice(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.voice;
+        let models_list = (p.kind == ProviderKind::Local).then(|| self.render_models(cx));
         let theme = cx.theme();
         let label = |t: &'static str| {
             div()
@@ -176,9 +290,45 @@ impl SettingsView {
             .child(label("Provider"))
             .child(providers);
         if local {
+            let dir = models::models_dir().ok();
+            let dir_text = dir
+                .as_ref()
+                .map_or("(no data directory)".into(), |d| d.display().to_string());
             form = form
-                .child(label("Model file (ggml)"))
-                .child(Input::new(&p.model_path).small());
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "Runs Whisper on this computer: offline, free, no API key. \
+                             Each model is a one-time download; English (.en) models are \
+                             more accurate for English, Base is a good default.",
+                ))
+                .child(label("Model"))
+                .children(models_list)
+                .child(label(
+                    "Custom model file (optional, overrides the choice above)",
+                ))
+                .child(Input::new(&p.model_path).small())
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .truncate()
+                                .child(format!("Models are stored in {dir_text}")),
+                        )
+                        .when_some(dir, |el, dir| {
+                            el.child(
+                                Button::new("voice-models-folder")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Show folder")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        cx.open_with_system(&dir);
+                                    }),
+                            )
+                        }),
+                );
         } else {
             if p.kind == ProviderKind::Custom {
                 let insecure = logic::insecure_remote_http(&p.base_url.read(cx).value());

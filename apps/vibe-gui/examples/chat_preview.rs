@@ -5,7 +5,9 @@
 //! `done` (first turn), `expanded` (cards and the sub-agent thread open),
 //! `streaming` (a second turn running, with Stop), `attach` (composer with
 //! an image and a file), `recording`
-//! (the mic recording a test tone; set `VIBE_VOICE_FAKE_MIC=1`), `empty`.
+//! (the mic recording a test tone; set `VIBE_VOICE_FAKE_MIC=1`),
+//! `model-download` (the mic with local Whisper's model not downloaded yet:
+//! the download prompt; point `VIBE_MODELS_DIR` at an empty dir), `empty`.
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
@@ -40,7 +42,9 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
     let mut events = fixture::first_turn();
     match scene {
         "empty" => return,
-        "streaming" | "attach" | "recording" => events.extend(fixture::second_turn_streaming()),
+        "streaming" | "attach" | "recording" | "model-download" => {
+            events.extend(fixture::second_turn_streaming())
+        }
         _ => {}
     }
     c.preview_load(fixture::entries(events), cx);
@@ -61,7 +65,7 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
                 cx,
             );
         }
-        "recording" => {
+        "recording" | "model-download" => {
             c.preview_draft("Also rename the helper to", window, cx);
             c.preview_record(window, cx);
         }
@@ -77,6 +81,13 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             init(cx);
+            if scene == "recording" {
+                // Records without needing local Whisper's model on disk
+                // (nothing is transcribed in the shot).
+                let mut settings = vibe_gui::settings::Settings::default();
+                settings.voice.provider = vibe_voice::VoiceProvider::openai();
+                vibe_gui::app_settings::init_with(settings, cx);
+            }
             Theme::change(ThemeMode::Dark, None, cx);
             let bounds = Bounds::centered(None, size(px(1200.), px(900.)), cx);
             cx.open_window(

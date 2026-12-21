@@ -32,6 +32,7 @@ pub mod host_picker;
 pub mod logging;
 pub mod logic;
 pub mod modal;
+pub mod model_downloads;
 pub mod palette;
 pub mod project_list;
 pub mod session_view;
