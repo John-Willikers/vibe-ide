@@ -2,7 +2,7 @@
 
 > Author: John-Willikers. Times are America/Chicago. Branch: `vibe/ba1b8f8f`.
 > Goal: make the left explorer a real one. You can create, rename and delete files, open them in a real editor and save them, pick Monokai Pro as a theme, send a highlighted part of a file to the chat or the console, and look at master or another worktree without leaving the session you're in.
-> Status: 📝 **waiting for approval.** Nothing is built yet.
+> Status: ✅ **approved 2026-12-21.** Building.
 
 ## 🔎 What's there today (from the code survey)
 - **Explorer** (`workspace/explorer.rs`, `logic/explorer.rs`): a lazy tree fed by `ListDir`. It always follows the selected session (`current_scope()`), falling back to the project checkout only when no session is selected. Clicking only opens a file. There's no right-click menu and no create, rename or delete.
@@ -20,7 +20,7 @@
   - `RenamePath{scope, from, to}`
   - `DeletePath{scope, path}`
   - Replies `FileOpDone{op, path, sha}` / `FileOpError{op, path, reason}`.
-- All of these go through the existing `files::resolve` sandbox. `.git` stays off-limits. Delete moves the file to `<root>/.vibe/trash/<timestamp>/` instead of erasing it, so an oops can be undone with "Undo delete" in the toast.
+- All of these go through the existing `files::resolve` sandbox. `.git` stays off-limits. Delete is a real delete (with a confirm). Git is the safety net, so there's no trash folder. Project scope (master) refuses every write.
 - Bump `PROTOCOL_VERSION` to 14. The GUI auto-upgrades the server's vibed on connect, as it does now.
 
 ### 2. 🖱️ Explorer actions
@@ -37,7 +37,7 @@
 - The tree refreshes right after your own edits, without waiting for the 300 ms watcher debounce.
 
 ### 3. ✏️ Editor
-- Turn on editing in the file view (drop `.readonly(true)`).
+- Turn on editing in the file view (drop `.readonly(true)`) for session worktrees. Master is never editable (see 6).
 - A dirty dot "●" shows on unsaved files. **Ctrl+S** saves through `WriteFile`. Closing or switching away from a dirty file asks Save / Discard / Cancel.
 - **Open-file tabs**: a tab strip above the editor so several files stay open at once, with middle-click to close and Ctrl+Tab to cycle. Each session (and each master/worktree view) keeps its own set of open tabs.
 - When the agent changes an open file on disk:
@@ -46,12 +46,11 @@
 - Find (Ctrl+F) and Go to line (Ctrl+G) come from the editor component. We'll wire up the keys.
 - Out of scope for v1: LSP (go-to-definition, completions). The component supports it, so it can come in a later plan.
 
-### 4. 🎨 Themes (Monokai Pro + friends)
+### 4. 🎨 Themes (modular, Monokai Pro first)
 - A new Settings → Appearance → **Theme** dropdown. It replaces Dark/Light/System and keeps those as entries.
-- Built-in themes, shipped as JSON and loaded through `ThemeRegistry`:
-  - **Monokai Pro** (classic)
-  - Monokai Pro Spectrum / Machine / Octagon / Ristretto / Classic filters
-  - One Dark
+- Fully modular: one JSON file per theme. Adding a theme later means adding a file, not code.
+- Built-in themes for now, shipped as JSON and loaded through `ThemeRegistry`:
+  - **Monokai Pro** (Classic filter)
   - The current Vibe Dark / Light
   - Monokai Pro is a paid VS Code extension, but its palette is published and widely ported. We'll hand-build the JSON from the published hex colors.
 - Each theme covers:
@@ -78,7 +77,7 @@
 
 ### 6. 🌳 Switch worktrees and peek at master
 - An **explorer scope picker** at the top of the explorer, a dropdown:
-  - 🏠 **master (project checkout)**, read-only by default with a toggle to edit
+  - 🏠 **master (project checkout)**, always read-only. Typing in a master file (or New/Rename/Delete there) pops up "Master is read-only: start a new session from master to edit?", and that opens a new session with the same file already open
   - 🌿 each session's worktree, labelled with its session name and branch (Vibe Session 1–4…)
   - "Follow active session" (today's behaviour, and the default)
 - Pick master and the explorer plus any files you open show master's copy, while your chat and terminal stay on the current session. No more spinning up an extra session just to look at master.
@@ -89,21 +88,22 @@
 ## 🗂️ Tasks
 | # | Task | Status |
 |---|---|---|
-| E.1 | 📡 Protocol 14 + vibed file ops (`WriteFile` with sha guard, `CreateDir`, `RenamePath`, `DeletePath` → `.vibe/trash`), lock down project-scope `UploadFile`, plus daemon tests | ⏳ |
+| E.1 | 📡 Protocol 14 + vibed file ops (`WriteFile` with sha guard, `CreateDir`, `RenamePath`, `DeletePath`), project scope (master) refuses every write, plus daemon tests | ⏳ |
 | E.2 | 🌳 Explorer scope picker (follow session / master / any worktree), badges, and "Open file from master…" | ⏳ |
-| E.3 | 🖱️ Explorer right-click menu, toolbar, inline new/rename, delete with confirm and undo | ⏳ |
+| E.3 | 🖱️ Explorer right-click menu, toolbar, inline new/rename, delete with confirm | ⏳ |
 | E.4 | ✏️ Editable editor: open-file tabs, dirty state, Ctrl+S, changed-on-disk bar, unsaved-changes prompt, Ctrl+F/Ctrl+G | ⏳ |
 | E.5 | 🔗 Send to Chat / Send to Console / Add File to Chat from the editor, diff view and explorer, plus keybindings | ⏳ |
-| E.6 | 🎨 Theme registry: Monokai Pro (+ filters), One Dark, Vibe Dark/Light; diff and terminal palettes follow the theme; user themes folder; "Theme: Switch…" with live preview | ⏳ |
+| E.6 | 🎨 Modular theme system (one JSON per theme drives UI, syntax, diff, terminal ANSI); ships Monokai Pro (Classic) + Vibe Dark/Light; user themes folder; "Theme: Switch…" with live preview | ⏳ |
 | E.7 | ✅ Tests (proto codec, vibed file ops + sandbox, explorer/tab/dirty logic), clippy/fmt, screenshots, then a per-PR Windows installer sent to you via ntfy | ⏳ |
 
 Order: E.1 → E.2 → E.3 → E.4 → E.5. E.6 (themes) doesn't depend on the others, so a sub-agent works on it in parallel.
 
-## ❓ Decisions for you (my defaults in **bold**)
-1. When viewing master, should editing be **locked by default with an "Edit anyway" toggle**, or always editable?
-2. Should delete go to the **`.vibe/trash` folder with Undo**, or straight to permanent delete?
-3. Should Send to Chat use **`Ctrl+L`**, and Send to Console **`Ctrl+Shift+L`**? (Ctrl+L is what Cursor uses.)
-4. Monokai Pro filter: **Classic**, or Spectrum, Machine, Octagon or Ristretto as your default pick?
+## ✅ Decisions (from the user, 2026-12-21)
+1. 🏠 Master is **never** editable. Trying to edit it offers a new session from master with the file open.
+2. 🗑️ Delete is a real delete. Git tracks everything, so no trash folder.
+3. ⌨️ `Ctrl+L` sends to chat, `Ctrl+Shift+L` sends to the console.
+4. 🎨 Monokai Pro **Classic**. The theme system has to be fully modular (drop-in themes), but only Monokai Pro ships for now, alongside the existing Vibe Dark/Light.
 
 ## 🔎 Progress checks
 - 2026-12-21 14:39 CST: 📝 surveyed the code and wrote the plan. Waiting for approval before building.
+- 2026-12-21 CST: ✅ plan approved with the decisions above. Starting E.1 (protocol + vibed file ops), with E.6 (themes) running in parallel.
