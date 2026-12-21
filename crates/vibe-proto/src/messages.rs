@@ -217,7 +217,7 @@ pub struct AgentInfo {
 }
 
 /// Where a file path is resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileScope {
     /// Relative to the project's main checkout.
     Project { project_id: String },

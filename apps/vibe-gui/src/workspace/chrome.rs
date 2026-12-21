@@ -1,0 +1,324 @@
+//! Header bar and the two tab rows (sessions, changed files).
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, SharedString, WeakEntity, div, px,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex,
+    menu::{ContextMenuExt, PopupMenuItem},
+    spinner::Spinner,
+    tooltip::Tooltip,
+};
+use vibe_proto::{FileScope, SessionInfo};
+
+use crate::logic;
+use crate::logic::files::{self, FileTone};
+use crate::session_view::status_dot;
+
+use super::{Center, MONO, SessionAction, Workspace, WorkspaceEvent};
+
+fn file_tone_color(tone: FileTone, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match tone {
+        FileTone::Added | FileTone::Untracked => t.success,
+        FileTone::Modified => t.warning,
+        FileTone::Deleted => t.danger,
+        FileTone::Renamed => t.info,
+    }
+}
+
+impl Workspace {
+    pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let session = self.selected_session();
+        h_flex()
+            .flex_shrink_0()
+            .h(px(44.))
+            .px_3()
+            .gap_3()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .min_w_0()
+                    .child(
+                        Button::new("back")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ArrowLeft)
+                            .label("Projects")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::Back))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(self.host.clone()),
+                            )
+                            .child(div().text_color(theme.muted_foreground).child("›"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(self.project.name.clone()),
+                            ),
+                    ),
+            )
+            .when_some(session, |el, s| {
+                let tone = logic::sessions::status_tone(&s.status);
+                el.child(
+                    h_flex()
+                        .gap_3()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_color(theme.foreground.opacity(0.85))
+                                .child(format!("⎇ {}", s.branch)),
+                        )
+                        .child(
+                            h_flex().gap_1p5().child(status_dot(tone, cx)).child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(logic::sessions::status_label(&s.status)),
+                            ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn render_session_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let mut row = h_flex()
+            .id("session-tabs")
+            .flex_shrink_0()
+            .h(px(38.))
+            .w_full()
+            .bg(theme.tab_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_x_scroll();
+        let weak = cx.entity().downgrade();
+        for (ix, s) in self.sessions.iter().enumerate() {
+            let selected = self.selected.as_deref() == Some(s.id.as_str());
+            row = row.child(self.render_session_tab(ix, s, selected, weak.clone(), cx));
+        }
+        if !self.sessions_loaded {
+            row = row.child(
+                h_flex()
+                    .px_3()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().small())
+                    .child("Loading sessions…"),
+            );
+        } else if let Some(err) = &self.sessions_error {
+            row = row.child(
+                div()
+                    .px_3()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .truncate()
+                    .child(err.clone()),
+            );
+        }
+        row.child(
+            div().px_1().child(
+                Button::new("new-session")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .loading(self.creating)
+                    .disabled(self.backend.is_none())
+                    .tooltip("New session (Shift+click for options)")
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                        this.on_new_session(ev, window, cx)
+                    })),
+            ),
+        )
+        .into_any_element()
+    }
+
+    pub(super) fn render_session_tab(
+        &self,
+        ix: usize,
+        s: &SessionInfo,
+        selected: bool,
+        weak: WeakEntity<Self>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let tone = logic::sessions::status_tone(&s.status);
+        let label = self.numbers.label(s);
+        let tooltip: SharedString = format!(
+            "⎇ {}  ·  {}",
+            s.branch,
+            logic::sessions::status_label(&s.status)
+        )
+        .into();
+        let group: SharedString = format!("session-tab-{ix}").into();
+        let id_select = s.id.clone();
+        let id_close = s.id.clone();
+        let id_menu = s.id.clone();
+        let exited = logic::sessions::is_exited(&s.status);
+        div()
+            .id(("session-tab", ix))
+            .group(group.clone())
+            .h_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_3()
+            .pr_1p5()
+            .max_w(px(240.))
+            .border_r_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .text_sm()
+            .when(selected, |el| {
+                el.bg(theme.tab_active)
+                    .text_color(theme.tab_active_foreground)
+                    .border_t_2()
+                    .border_color(theme.primary)
+            })
+            .when(!selected, |el| {
+                el.text_color(theme.tab_foreground)
+                    .hover(|st| st.bg(theme.secondary_hover))
+            })
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_session(id_select.clone(), cx)))
+            .child(status_dot(tone, cx))
+            .child(div().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .id(("session-tab-close", ix))
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .p_0p5()
+                    .text_color(theme.muted_foreground)
+                    .hover(|st| st.bg(theme.secondary_active).text_color(theme.foreground))
+                    .when(!selected, |el| {
+                        el.invisible().group_hover(group, |st| st.visible())
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_end_dialog(id_close.clone(), cx)
+                    }))
+                    .child(Icon::new(IconName::Close).xsmall()),
+            )
+            .context_menu(move |menu, _window, _cx| {
+                let item = |label: &'static str, action: Option<SessionAction>, end: bool| {
+                    let weak = weak.clone();
+                    let id = id_menu.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| match action {
+                            Some(a) => this.session_action(a, id.clone(), cx),
+                            None if end => this.open_end_dialog(id.clone(), cx),
+                            None => {}
+                        });
+                    })
+                };
+                menu.item(item("Restart", Some(SessionAction::Restart), false).disabled(!exited))
+                    .item(item("Stop", Some(SessionAction::Stop), false).disabled(exited))
+                    .separator()
+                    .item(item("End session…", None, true))
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn render_file_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let mut row = h_flex()
+            .id("file-tabs")
+            .flex_shrink_0()
+            .h(px(32.))
+            .w_full()
+            .px_1()
+            .gap_0p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_x_scroll();
+        let Some(s) = self.selected_session() else {
+            return row
+                .child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Changed files appear here once a session is running"),
+                )
+                .into_any_element();
+        };
+        if s.files.is_empty() {
+            return row
+                .child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("No changes yet"),
+                )
+                .into_any_element();
+        }
+        let scope = FileScope::Session {
+            session_id: s.id.clone(),
+        };
+        let open_path = match &self.center {
+            Center::File(fv) if fv.scope == scope => Some(fv.path.as_str()),
+            _ => None,
+        };
+        for (ix, f) in files::sorted_files(&s.files).into_iter().enumerate() {
+            let (letter, tone) = files::file_status(&f.status);
+            let (dir, name) = files::split_path(&f.path);
+            let active = open_path == Some(f.path.as_str());
+            let tip: SharedString = if dir.is_empty() {
+                f.path.clone().into()
+            } else {
+                format!("{dir}/").into()
+            };
+            let path = f.path.clone();
+            let scope = scope.clone();
+            row = row.child(
+                h_flex()
+                    .id(("file-tab", ix))
+                    .h(px(24.))
+                    .px_2()
+                    .gap_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| el.bg(theme.secondary_active))
+                    .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file(scope.clone(), path.clone(), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(file_tone_color(tone, cx))
+                            .child(letter.to_string()),
+                    )
+                    .child(div().text_color(theme.foreground).child(name.to_string()))
+                    .when_some(files::churn_label(f.additions, f.deletions), |el, c| {
+                        el.child(div().text_color(theme.muted_foreground).child(c))
+                    }),
+            );
+        }
+        row.into_any_element()
+    }
+}
