@@ -99,7 +99,8 @@ pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
     ]
 }
 
-/// argv for bridging to a remote daemon over ssh. `-T`: no tty, the
+/// argv for bridging to a remote daemon over ssh, with
+/// [`crate::bootstrap::SSH_OPTIONS`]. `-T`: no tty, the
 /// protocol is binary. `BatchMode`: the GUI has no terminal for password
 /// prompts, so fail fast instead of hanging (use keys / an ssh agent).
 /// `--`: the host can never be parsed as an ssh option.
@@ -111,19 +112,8 @@ pub fn remote_attach_argv(host: &str) -> Vec<OsString> {
 /// [`remote_attach_argv`] with an explicit ssh program.
 pub fn remote_attach_argv_with(ssh: &std::ffi::OsStr, host: &str) -> Vec<OsString> {
     let mut argv = vec![ssh.to_os_string()];
-    argv.extend(
-        [
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "--",
-            host,
-            REMOTE_VIBED,
-            "attach",
-        ]
-        .into_iter()
-        .map(OsString::from),
-    );
+    argv.extend(crate::bootstrap::SSH_OPTIONS.map(OsString::from));
+    argv.extend(["--", host, REMOTE_VIBED, "attach"].map(OsString::from));
     argv
 }
 
@@ -229,6 +219,8 @@ mod tests {
                 "-T",
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
                 "--",
                 "box",
                 "~/.vibe/bin/vibed",

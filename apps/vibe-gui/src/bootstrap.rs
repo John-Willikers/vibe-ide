@@ -4,17 +4,21 @@
 //! 1. **Probe** (one ssh round trip): `uname -sm` and
 //!    `~/.vibe/bin/vibed --version` (`vibed 0.1.0 (protocol 2)`; older
 //!    builds print no protocol and always count as out of date).
-//! 2. If `vibed` is missing or its version or protocol differs from ours,
+//! 2. If `vibed` is missing or older than ours (version or protocol),
 //!    **upload** the matching binary that ships next to the GUI
 //!    (`vibed-linux-x86_64`, `vibed-linux-aarch64`, see [`BUNDLE_PREFIX`])
-//!    to `~/.vibe/bin/vibed.new` by streaming it into `cat`, then run its
-//!    `--version` to check it.
-//! 3. **Swap and restart**: `mv -f vibed.new vibed` (atomic; new attaches
-//!    can only start the new daemon from then on), then `vibed stop` with
-//!    the *new* binary, which stops any running daemon gracefully, whatever
-//!    its version (the pid sits in the lock file). Sessions are saved and
-//!    come back as Exited, ready to resume. The next `vibed attach` starts
-//!    the new daemon.
+//!    in one script ([`upload_script`]): stream it into `cat` to a temp
+//!    name unique to that run (`vibed.new.<pid>`, so two GUIs never write
+//!    the same file), check its size and sha256 against the local file,
+//!    check that it runs and reports our version, then `mv -f` it over
+//!    `vibed` (atomic: new attaches can only start the new daemon from then
+//!    on). A server with a *newer* vibed is never downgraded
+//!    ([`Plan::ServerNewer`]).
+//! 3. **Restart**: `vibed stop` with the *new* binary stops the running
+//!    daemon gracefully, whatever its version (the pid sits in the lock
+//!    file). Sessions are saved and come back as Exited, ready to resume.
+//!    The next `vibed attach` starts the new daemon. If the stop fails, the
+//!    connection goes ahead with a warning ([`Outcome::warning`]).
 //!
 //! The ssh invocation is abstracted as a [`RemoteShell`] so the flow can be
 //! tested against a local `sh` with `HOME` pointed at a temp dir
@@ -28,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
+use sha2::{Digest as _, Sha256};
 
 /// Bundled daemon binaries are named `<BUNDLE_PREFIX><arch>`, e.g.
 /// `vibed-linux-x86_64`.
@@ -44,20 +49,69 @@ pub const BUNDLE_DIR_ENV: &str = "VIBE_BUNDLE_DIR";
 /// Reports the os/arch and the installed `vibed` (or `missing`).
 pub const PROBE_SCRIPT: &str = "uname -sm; ~/.vibe/bin/vibed --version 2>/dev/null || echo missing";
 
-/// Stdin is the new binary; prints its `--version`.
-pub const UPLOAD_SCRIPT: &str = "mkdir -p ~/.vibe/bin && cat > ~/.vibe/bin/vibed.new && \
-chmod 755 ~/.vibe/bin/vibed.new && ~/.vibe/bin/vibed.new --version";
+/// Stop the running daemon (if any) with the installed binary; the next
+/// attach starts a fresh one.
+pub const STOP_SCRIPT: &str = "\"$HOME/.vibe/bin/vibed\" stop";
 
-/// Exit status of [`SWAP_SCRIPT`] when the binary was swapped in but the
-/// old daemon could not be stopped.
-pub const SWAP_STOP_FAILED: i32 = 3;
+/// Exit status of [`upload_script`] when the upload arrived incomplete or
+/// corrupted.
+pub const UPLOAD_CORRUPT: i32 = 4;
+/// Exit status of [`upload_script`] when the uploaded binary doesn't run
+/// or reports another version.
+pub const UPLOAD_BAD_BINARY: i32 = 5;
 
-/// Put the new binary in place, then stop the running daemon (if any).
-pub const SWAP_SCRIPT: &str = "mv -f ~/.vibe/bin/vibed.new ~/.vibe/bin/vibed || exit 1; \
-~/.vibe/bin/vibed stop || exit 3";
+/// The install script. Stdin is the binary, `size` bytes with sha256
+/// `sha256` (lowercase hex); it must report `vibed <want>`. Writes to
+/// `~/.vibe/bin/vibed.new.$$` (unique per run), verifies size, checksum
+/// (with `sha256sum` or `shasum`, size only if neither exists) and
+/// version, then renames it over `~/.vibe/bin/vibed`. Removes the temp
+/// file on any failure. Prints the binary's `--version`.
+pub fn upload_script(size: u64, sha256: &str, want: &VibedVersion) -> String {
+    format!(
+        r#"d="$HOME/.vibe/bin"; t="$d/vibed.new.$$"
+mkdir -p "$d" || exit 1
+trap 'rm -f "$t"' EXIT
+cat > "$t" || exit 1
+n=$(wc -c < "$t" | tr -d ' ')
+if [ "$n" != "{size}" ]; then echo "upload incomplete: $n of {size} bytes arrived" >&2; exit {corrupt}; fi
+if command -v sha256sum >/dev/null 2>&1; then s=$(sha256sum "$t")
+elif command -v shasum >/dev/null 2>&1; then s=$(shasum -a 256 "$t")
+else s="{sha256}"; fi
+case "$s" in "{sha256}"*) ;; *) echo "upload corrupted: sha256 mismatch" >&2; exit {corrupt} ;; esac
+chmod 755 "$t" || exit 1
+v=$("$t" --version 2>&1) || {{ echo "the uploaded vibed does not run on this server: $v" >&2; exit {bad}; }}
+echo "$v"
+if [ "$v" != "vibed {want}" ]; then echo "the uploaded vibed reports $v, expected vibed {want}" >&2; exit {bad}; fi
+mv -f "$t" "$d/vibed" || exit 1
+"#,
+        corrupt = UPLOAD_CORRUPT,
+        bad = UPLOAD_BAD_BINARY,
+    )
+}
 
-/// Restart the daemon (the binary is current but the daemon isn't).
-pub const STOP_SCRIPT: &str = "~/.vibe/bin/vibed stop";
+/// Size and lowercase-hex sha256 of the file at `path`.
+pub fn file_digest(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = match io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok((size, hex))
+}
 
 /// The ssh program: `$VIBE_SSH`, else `ssh`.
 pub fn ssh_program() -> OsString {
@@ -84,6 +138,16 @@ impl VibedVersion {
     }
 }
 
+impl VibedVersion {
+    /// `0.1.0, protocol 6` (for use inside parentheses).
+    pub fn short(&self) -> String {
+        match self.protocol {
+            Some(p) => format!("{}, protocol {p}", self.version),
+            None => self.version.clone(),
+        }
+    }
+}
+
 impl fmt::Display for VibedVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.protocol {
@@ -91,6 +155,29 @@ impl fmt::Display for VibedVersion {
             None => write!(f, "{} (unknown protocol)", self.version),
         }
     }
+}
+
+/// `major.minor.patch` of a version (a `-pre`/`+build` suffix is ignored).
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|n| n.parse::<u64>().ok());
+    let t = (it.next()??, it.next()??, it.next()??);
+    it.next().is_none().then_some(t)
+}
+
+/// True if `installed` is a newer build than `want`: a higher protocol, or
+/// the same (or unknown) protocol and a higher version.
+pub fn is_newer(installed: &VibedVersion, want: &VibedVersion) -> bool {
+    match (installed.protocol, want.protocol) {
+        (Some(a), Some(b)) if a != b => return a > b,
+        // Builds without a protocol in `--version` predate ours.
+        (None, Some(_)) => return false,
+        _ => {}
+    }
+    matches!(
+        (semver(&installed.version), semver(&want.version)),
+        (Some(a), Some(b)) if a > b
+    )
 }
 
 /// Parse `vibed 0.1.0 (protocol 2)`, or the older `vibed 0.1.0`.
@@ -164,6 +251,8 @@ pub enum Plan {
     UpToDate,
     /// Install ours; `reason` is for the log.
     Install { reason: String },
+    /// The server has a newer vibed than this GUI: leave it alone.
+    ServerNewer(VibedVersion),
 }
 
 pub fn plan(probe: &Probe, want: &VibedVersion) -> Plan {
@@ -172,6 +261,7 @@ pub fn plan(probe: &Probe, want: &VibedVersion) -> Plan {
             reason: "vibed is not installed".into(),
         },
         Some(v) if v == want => Plan::UpToDate,
+        Some(v) if is_newer(v, want) => Plan::ServerNewer(v.clone()),
         Some(v) => Plan::Install {
             reason: format!("the server has vibed {v}, this GUI needs {want}"),
         },
@@ -288,6 +378,11 @@ impl SshShell {
     }
 }
 
+/// ssh options for every call: no tty (binary protocol), no password
+/// prompts (the GUI has no terminal for them), and give up on an
+/// unreachable host after 15 s instead of the TCP default of minutes.
+pub const SSH_OPTIONS: [&str; 5] = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
+
 /// `'…'` for a POSIX shell.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -296,7 +391,8 @@ pub fn sh_quote(s: &str) -> String {
 impl RemoteShell for SshShell {
     fn command(&self, script: &str) -> Command {
         let mut cmd = Command::new(&self.program);
-        cmd.args(["-T", "-o", "BatchMode=yes", "--", &self.host])
+        cmd.args(SSH_OPTIONS)
+            .args(["--", &self.host])
             .arg(format!("sh -c {}", sh_quote(script)));
         cmd
     }
@@ -451,7 +547,41 @@ pub enum Outcome {
     /// It matched, and the daemon was restarted as asked.
     Restarted,
     /// Ours was installed, replacing `previous` (`None`: nothing there).
-    Installed { previous: Option<VibedVersion> },
+    /// `restart_failed`: stopping the old daemon failed (its stderr), so
+    /// it may still run the old version.
+    Installed {
+        previous: Option<VibedVersion>,
+        restart_failed: Option<String>,
+    },
+    /// The server has a newer vibed with our protocol: left alone, and the
+    /// connection can go ahead.
+    ServerNewer(VibedVersion),
+}
+
+impl Outcome {
+    /// A non-fatal problem to show the user, if any.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            Outcome::Installed {
+                restart_failed: Some(why),
+                ..
+            } => Some(format!(
+                "Installed vibed {}, but couldn't restart the server daemon; it's still \
+                 running the old version. {why}",
+                VibedVersion::ours().version
+            )),
+            Outcome::ServerNewer(v) => Some(newer_text(v)),
+            _ => None,
+        }
+    }
+}
+
+fn newer_text(v: &VibedVersion) -> String {
+    format!(
+        "Server has a newer vibed ({}); update this app (it ships vibed {}).",
+        v.short(),
+        VibedVersion::ours().short()
+    )
 }
 
 /// Make the server's `~/.vibe/bin/vibed` match `want` (see the module
@@ -489,40 +619,35 @@ pub fn ensure_vibed(
             Ok(Outcome::Restarted)
         }
         Plan::UpToDate => Ok(Outcome::UpToDate),
+        Plan::ServerNewer(v) if v.protocol == want.protocol => {
+            log::warn!("{}", newer_text(&v));
+            Ok(Outcome::ServerNewer(v))
+        }
+        Plan::ServerNewer(v) => anyhow::bail!("{}", newer_text(&v)),
         Plan::Install { reason } => {
             log::info!("installing vibed {want}: {reason}");
             let binary = find_bundled(&probe, bundle_dirs)?;
-            let bytes = std::fs::metadata(&binary)
-                .with_context(|| format!("reading {}", binary.display()))?
-                .len();
+            let (bytes, sha256) =
+                file_digest(&binary).with_context(|| format!("reading {}", binary.display()))?;
             progress(Step::Uploading {
                 version: want.version.clone(),
                 bytes,
             });
-            let out = run_script(shell, UPLOAD_SCRIPT, Some(&binary))?;
+            let script = upload_script(bytes, &sha256, want);
+            let out = run_script(shell, &script, Some(&binary))?;
             if out.code != Some(0) {
                 return Err(failed("uploading vibed", shell, &out));
             }
-            let got = out.stdout.lines().rev().find_map(parse_version);
-            if got.as_ref() != Some(want) {
-                anyhow::bail!(
-                    "the uploaded vibed ({}) reports {}, expected {want}",
-                    binary.display(),
-                    got.map_or_else(|| format!("{:?}", out.stdout.trim()), |v| v.to_string())
-                );
-            }
             progress(Step::Restarting);
-            let out = run_script(shell, SWAP_SCRIPT, None)?;
-            match out.code {
-                Some(0) => {}
-                Some(SWAP_STOP_FAILED) => log::warn!(
-                    "installed vibed {want}, but stopping the old daemon failed: {}",
-                    tail(&out.stderr, STDERR_TAIL)
-                ),
-                _ => return Err(failed("installing vibed", shell, &out)),
-            }
+            let out = run_script(shell, STOP_SCRIPT, None)?;
+            let restart_failed = (out.code != Some(0)).then(|| {
+                let why = tail(&out.stderr, STDERR_TAIL);
+                log::warn!("installed vibed {want}, but stopping the old daemon failed: {why}");
+                why
+            });
             Ok(Outcome::Installed {
                 previous: probe.installed,
+                restart_failed,
             })
         }
     }
@@ -602,6 +727,55 @@ mod tests {
     }
 
     #[test]
+    fn newer_servers_are_never_downgraded() {
+        let want = v("0.2.0", Some(6));
+        let probe = |installed: VibedVersion| Probe {
+            os: "Linux".into(),
+            arch: "x86_64".into(),
+            installed: Some(installed),
+        };
+        for newer in [
+            v("0.3.0", Some(6)),
+            v("0.2.1", Some(6)),
+            v("0.1.0", Some(7)),
+        ] {
+            assert_eq!(
+                plan(&probe(newer.clone()), &want),
+                Plan::ServerNewer(newer.clone())
+            );
+        }
+        for older in [
+            v("0.1.9", Some(6)),
+            v("0.2.0", Some(5)),
+            v("9.0.0", Some(5)),
+            v("9.0.0", None),
+            v("0.2.0-dev", Some(6)),
+            v("garbage", Some(6)),
+        ] {
+            assert!(
+                matches!(plan(&probe(older.clone()), &want), Plan::Install { .. }),
+                "{older:?}"
+            );
+        }
+        assert_eq!(semver("1.2.3-rc.1"), Some((1, 2, 3)));
+        assert_eq!(semver("1.2"), None);
+    }
+
+    #[test]
+    fn digests_match_sha256sum() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("f");
+        std::fs::write(&p, "abc").unwrap();
+        assert_eq!(
+            file_digest(&p).unwrap(),
+            (
+                3,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+            )
+        );
+    }
+
+    #[test]
     fn bundled_names() {
         assert_eq!(
             bundled_name("Linux", "x86_64").as_deref(),
@@ -662,6 +836,8 @@ mod tests {
                 "-T",
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
                 "--",
                 "box",
                 r#"sh -c 'echo '\''hi'\''; uname'"#

@@ -114,6 +114,20 @@ pub struct ConnectOptions {
 pub struct Connection {
     pub backend: Backend,
     pub events: async_channel::Receiver<ClientEvent>,
+    /// A non-fatal problem from the bootstrap to show the user (e.g. the
+    /// old daemon could not be restarted, or the server's vibed is newer).
+    pub warning: Option<String>,
+}
+
+/// Aborts the task when dropped: dropping a connect future (a newer
+/// attempt, "Switch host") cancels the attempt instead of letting it run
+/// on in the background.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Backend {
@@ -153,8 +167,11 @@ impl Backend {
                     Target::Local { .. } => None,
                 };
                 let mut may_bootstrap = host.is_some() && opts.bootstrap != BootstrapMode::Never;
+                let mut warning = None;
                 if let (Some(host), BootstrapMode::Always) = (&host, opts.bootstrap) {
-                    run_bootstrap(host, false, opts.progress.clone()).await?;
+                    warning = run_bootstrap(host, false, opts.progress.clone())
+                        .await?
+                        .warning();
                 }
                 loop {
                     report(Step::Connecting);
@@ -163,14 +180,21 @@ impl Backend {
                             log::warn!("{e:#}: updating the server's vibed");
                             may_bootstrap = false;
                             let host = host.as_deref().expect("remote");
-                            run_bootstrap(host, true, opts.progress.clone()).await?;
+                            warning = run_bootstrap(host, true, opts.progress.clone())
+                                .await?
+                                .warning();
                         }
-                        other => return other,
+                        Ok(mut conn) => {
+                            conn.warning = warning;
+                            return Ok(conn);
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }
         });
-        async move { task.await.context("connect task failed")? }
+        let mut task = AbortOnDrop(task);
+        async move { (&mut task.0).await.context("connect task failed")? }
     }
 
     pub fn welcome(&self) -> &Welcome {
@@ -243,6 +267,7 @@ async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Resul
             welcome: Arc::new(welcome),
         },
         events,
+        warning: None,
     })
 }
 
@@ -252,7 +277,7 @@ async fn run_bootstrap(
     host: &str,
     restart_if_current: bool,
     progress: Option<async_channel::Sender<Step>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bootstrap::Outcome> {
     let shell = bootstrap::SshShell::new(host);
     let outcome = tokio::task::spawn_blocking(move || {
         bootstrap::ensure_vibed(
@@ -271,7 +296,7 @@ async fn run_bootstrap(
     .await
     .context("bootstrap task failed")??;
     log::info!("bootstrap: {outcome:?}");
-    Ok(())
+    Ok(outcome)
 }
 
 /// True if `e` is the daemon refusing our protocol version.

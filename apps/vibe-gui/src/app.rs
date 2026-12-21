@@ -16,7 +16,7 @@ use gpui::{
     Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Root, Sizable, Theme, ThemeMode,
+    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     h_flex,
     spinner::Spinner,
@@ -75,6 +75,8 @@ pub struct VibeApp {
     reconnect_error: Option<SharedString>,
     /// The current connect step (bootstrap progress).
     progress: Option<SharedString>,
+    /// A non-fatal bootstrap warning, shown until dismissed.
+    notice: Option<SharedString>,
     /// Reconnect attempts since the last successful connection.
     attempt: u32,
     /// When the next automatic reconnect starts.
@@ -126,6 +128,7 @@ impl VibeApp {
             welcome: None,
             reconnect_error: None,
             progress: None,
+            notice: None,
             attempt: 0,
             retry_at: None,
             projects,
@@ -177,6 +180,9 @@ impl VibeApp {
 
     /// Drop the connection (if any) and show the host picker.
     fn show_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
         self.generation += 1;
         self.connect_task = None;
         self.progress_task = None;
@@ -188,6 +194,7 @@ impl VibeApp {
         self.welcome = None;
         self.reconnect_error = None;
         self.progress = None;
+        self.notice = None;
         self.target = None;
         self.link = Link::Idle;
         self._ws_sub = None;
@@ -204,6 +211,20 @@ impl VibeApp {
     /// and runs the remote bootstrap; on a reconnect the current screen
     /// stays, the banner shows progress, and the bootstrap only runs if the
     /// daemon refuses our protocol version.
+    /// A connection attempt (with its bootstrap) is in flight: Reconnect,
+    /// Retry and Switch host wait for it.
+    fn busy(&self) -> bool {
+        self.link == Link::Connecting
+    }
+
+    /// The Reconnect / Retry buttons: connect now, unless an attempt is
+    /// already running.
+    fn reconnect_now(&mut self, cx: &mut Context<Self>) {
+        if !self.busy() {
+            self.connect(cx);
+        }
+    }
+
     fn connect(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.target.clone() else {
             return;
@@ -263,7 +284,15 @@ impl VibeApp {
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(Connection { backend, events }) => {
+            Ok(Connection {
+                backend,
+                events,
+                warning,
+            }) => {
+                if let Some(w) = warning {
+                    log::warn!("{w}");
+                    self.notice = Some(w.into());
+                }
                 log::info!(
                     "connected to vibed {} on {}",
                     backend.welcome().daemon_version,
@@ -455,6 +484,10 @@ impl VibeApp {
 
     fn host_label(&self) -> String {
         match (&self.welcome, &self.target) {
+            // The alias the user picked, plus the machine's own name.
+            (Some(w), Some(Target::Remote { host })) if *host != w.host => {
+                format!("{host} · {}", w.host)
+            }
             (Some(w), _) => w.host.clone(),
             (None, Some(t)) => t.label(),
             (None, None) => "not connected".into(),
@@ -476,6 +509,7 @@ impl VibeApp {
             Link::Down => Some((theme.danger, "offline")),
         };
         let can_switch = !matches!(self.screen, Screen::Picker);
+        let busy = self.busy();
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -497,9 +531,24 @@ impl VibeApp {
                     )
                     .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
                     .child(
+                        // Clicking the host also switches hosts.
                         h_flex()
+                            .id("host-chip")
                             .gap_2()
+                            .px_1()
+                            .rounded_md()
                             .text_sm()
+                            .when(can_switch && !busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(theme.secondary_hover))
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new("Switch host")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_picker(window, cx)
+                                    }))
+                            })
                             .child(
                                 Icon::new(IconName::HardDrive)
                                     .small()
@@ -514,6 +563,7 @@ impl VibeApp {
                                 .xsmall()
                                 .icon(IconName::ChevronsUpDown)
                                 .label("Switch host")
+                                .disabled(busy)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.show_picker(window, cx)),
                                 ),
@@ -589,7 +639,8 @@ impl VibeApp {
                     .outline()
                     .icon(IconName::RefreshCw)
                     .label("Reconnect")
-                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                    .disabled(self.busy())
+                    .on_click(cx.listener(|this, _, _, cx| this.reconnect_now(cx))),
             )
     }
 
@@ -660,17 +711,60 @@ impl VibeApp {
                             .primary()
                             .icon(IconName::RefreshCw)
                             .label("Retry")
-                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                            .disabled(self.busy())
+                            .on_click(cx.listener(|this, _, _, cx| this.reconnect_now(cx))),
                     )
                     .child(
                         Button::new("failed-switch-host")
                             .outline()
                             .icon(IconName::ChevronsUpDown)
                             .label("Switch host")
+                            .disabled(self.busy())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.show_picker(window, cx)),
                             ),
                     ),
+            )
+    }
+
+    /// A dismissible warning from the bootstrap (e.g. the old daemon kept
+    /// running, or the server's vibed is newer than this app).
+    fn render_notice(
+        &self,
+        text: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        h_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .bg(theme.warning.opacity(0.15))
+            .border_b_1()
+            .border_color(theme.warning.opacity(0.4))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .small()
+                    .text_color(theme.warning),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .truncate()
+                    .child(text.lines().next().unwrap_or_default().to_string()),
+            )
+            .child(
+                Button::new("dismiss-notice")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    })),
             )
     }
 }
@@ -687,6 +781,7 @@ impl Render for VibeApp {
         let show_banner = self.link != Link::Up && self.welcome.is_some();
         let top_bar = self.render_top_bar(cx);
         let banner = show_banner.then(|| self.render_disconnected_banner(cx));
+        let notice = self.notice.clone().map(|n| self.render_notice(&n, cx));
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -694,6 +789,7 @@ impl Render for VibeApp {
             .text_color(theme.foreground)
             .child(top_bar)
             .children(banner)
+            .children(notice)
             .child(div().flex_1().min_h_0().child(body))
     }
 }
