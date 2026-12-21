@@ -22,6 +22,7 @@ mod config;
 mod cpal_source;
 pub mod dsp;
 mod error;
+pub mod job;
 pub mod models;
 mod recording;
 mod transcribe;
@@ -30,21 +31,21 @@ mod whisper;
 
 pub use capture::{
     AudioSink, AudioSource, DEFAULT_MAX_DURATION, LevelMeter, Recorder, RecorderOptions,
-    SourceHandle, ToneSource,
+    SILENT_INPUT_AFTER, SourceHandle, ToneSource, WavSource,
 };
 pub use config::{
     OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider, local_language, local_model_file,
-    resolve_api_key, transcriber,
+    resolve_api_key, transcriber, transcriber_with_cancel,
 };
 pub use cpal_source::{CpalSource, InputDevice, list_input_devices};
-pub use error::{Result, VoiceError};
+pub use error::{Result, VoiceError, silent_input_hint};
 pub use recording::{Recording, SAMPLE_RATE, encode_wav_i16};
 pub use transcribe::{
     DEFAULT_TIMEOUT, GROQ_BASE_URL, GROQ_MODEL, OPENAI_BASE_URL, OPENAI_MODEL,
-    OpenAiCompatTranscriber, Transcriber,
+    OpenAiCompatTranscriber, Segment, Transcriber,
 };
 #[cfg(feature = "local-whisper")]
-pub use whisper::{WhisperTranscriber, default_threads};
+pub use whisper::{WhisperTranscriber, cpu_summary, default_threads};
 
 /// Whether this build includes local Whisper (feature `local-whisper`).
 pub const LOCAL_WHISPER: bool = cfg!(feature = "local-whisper");

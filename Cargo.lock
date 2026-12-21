@@ -7979,6 +7979,7 @@ dependencies = [
  "cpal",
  "dirs 7.0.0",
  "log",
+ "num_cpus",
  "rustls",
  "serde",
  "serde_json",

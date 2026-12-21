@@ -167,7 +167,7 @@ impl SettingsView {
                             ),
                     )
                     .into_any_element(),
-                ModelStatus::Downloading { done, total } => h_flex()
+                ModelStatus::Downloading { done, total, rate } => h_flex()
                     .gap_2()
                     .child(
                         Progress::new(SharedString::from(format!("voice-model-progress-{id}")))
@@ -178,7 +178,7 @@ impl SettingsView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(model_downloads::progress_label(*done, *total)),
+                            .child(model_downloads::download_label(*done, *total, *rate)),
                     )
                     .child(
                         Button::new(SharedString::from(format!("voice-model-cancel-{id}")))

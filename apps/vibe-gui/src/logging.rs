@@ -49,8 +49,20 @@ pub fn init(console: bool) {
         redirect_windows(console);
     }
     let _ = console;
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_FILTER))
+        .init();
+    log::info!(
+        "vibe-gui {} on {} {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
 }
+
+/// The log filter unless `RUST_LOG` says otherwise: warnings from
+/// everything, plus our own crates' step-by-step info (voice timings,
+/// connection changes) so a user's log shows where something stopped.
+pub const DEFAULT_FILTER: &str = "warn,vibe_gui=info,vibe_voice=info,vibe_transport=info";
 
 #[cfg(windows)]
 fn redirect_windows(console: bool) {
@@ -108,6 +120,24 @@ mod tests {
             std::fs::read_to_string(&old).unwrap(),
             "big enough to rotate"
         );
+    }
+
+    #[test]
+    fn default_filter_parses_and_keeps_voice_info() {
+        let mut b = env_logger::Builder::new();
+        b.parse_filters(DEFAULT_FILTER);
+        let logger = b.build();
+        let enabled = |target: &str, level| {
+            log::Log::enabled(
+                &logger,
+                &log::Metadata::builder().target(target).level(level).build(),
+            )
+        };
+        assert!(enabled("vibe_voice::job", log::Level::Info));
+        assert!(enabled("vibe_gui::chat::voice_ui", log::Level::Info));
+        assert!(!enabled("vibe_voice::whisper", log::Level::Debug));
+        assert!(!enabled("gpui", log::Level::Info));
+        assert!(enabled("gpui", log::Level::Warn));
     }
 
     #[test]

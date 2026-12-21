@@ -55,3 +55,66 @@ fn transcribes_speech_with_tiny_en() {
     let _again = transcriber(&cfg).unwrap();
     assert!(started.elapsed() < std::time::Duration::from_millis(50));
 }
+
+/// tiny.en from the models directory, if it is there (no download).
+fn local_tiny() -> Option<std::path::PathBuf> {
+    models::is_installed(ModelKind::TinyEn)
+        .then(|| models::path(ModelKind::TinyEn).ok())
+        .flatten()
+}
+
+/// Windows user folders often have spaces and non-ASCII letters, which
+/// whisper.cpp's narrow `fopen` can't open: such models load from memory.
+/// Skipped when tiny.en isn't in `VIBE_MODELS_DIR` (or the models dir).
+#[test]
+fn loads_a_model_from_a_path_with_spaces_and_non_ascii() {
+    let Some(src) = local_tiny() else {
+        eprintln!("skipped: tiny.en is not downloaded");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let odd = dir
+        .path()
+        .join("Jürgen Ñoño")
+        .join("Vibe IDE")
+        .join("models");
+    std::fs::create_dir_all(&odd).unwrap();
+    let path = odd.join("ggml-tiny.en.bin");
+    std::fs::copy(&src, &path).unwrap();
+    let cfg = VoiceConfig {
+        provider: VoiceProvider::Local {
+            model: ModelKind::TinyEn,
+            model_path: Some(path),
+        },
+        ..VoiceConfig::default()
+    };
+    let text = vibe_voice::job::transcribe(cfg, std::sync::Arc::new(fixture()))
+        .wait()
+        .unwrap();
+    assert!(text.to_lowercase().contains("hello"), "{text:?}");
+}
+
+/// The cancel flag stops whisper (a timed-out job doesn't keep the CPU
+/// busy), and an unset one doesn't disturb it.
+#[test]
+fn the_cancel_flag_stops_whisper() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    if local_tiny().is_none() {
+        eprintln!("skipped: tiny.en is not downloaded");
+        return;
+    }
+    let cfg = VoiceConfig {
+        provider: VoiceProvider::local(ModelKind::TinyEn),
+        ..VoiceConfig::default()
+    };
+    let stop = Arc::new(AtomicBool::new(true));
+    let stt = vibe_voice::transcriber_with_cancel(&cfg, stop).unwrap();
+    assert!(matches!(
+        stt.transcribe(&fixture()),
+        Err(VoiceError::Cancelled)
+    ));
+    let go = Arc::new(AtomicBool::new(false));
+    let stt = vibe_voice::transcriber_with_cancel(&cfg, go).unwrap();
+    assert!(stt.transcribe(&fixture()).unwrap().contains("test"));
+}

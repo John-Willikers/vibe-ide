@@ -7,7 +7,12 @@
 //! an image and a file), `recording`
 //! (the mic recording a test tone; set `VIBE_VOICE_FAKE_MIC=1`),
 //! `model-download` (the mic with local Whisper's model not downloaded yet:
-//! the download prompt; point `VIBE_MODELS_DIR` at an empty dir), `empty`.
+//! the download prompt; point `VIBE_MODELS_DIR` at an empty dir), `empty`,
+//! and the voice steps: `dictate` (records `VIBE_VOICE_FAKE_MIC=file:x.wav`
+//! with the local `CHAT_PREVIEW_MODEL`, stops after
+//! `CHAT_PREVIEW_STOP_AFTER` seconds and transcribes), `transcribing` /
+//! `slow` / `loading` (a step that never ends: its timer runs),
+//! `downloading` (a model download in progress), `voice-error`.
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
@@ -42,7 +47,8 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
     let mut events = fixture::first_turn();
     match scene {
         "empty" => return,
-        "streaming" | "attach" | "recording" | "model-download" => {
+        "streaming" | "attach" | "recording" | "model-download" | "dictate" | "transcribing"
+        | "loading" | "downloading" | "voice-error" | "slow" => {
             events.extend(fixture::second_turn_streaming())
         }
         _ => {}
@@ -69,6 +75,45 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
             c.preview_draft("Also rename the helper to", window, cx);
             c.preview_record(window, cx);
         }
+        "dictate" => {
+            // Records `VIBE_VOICE_FAKE_MIC=file:…` and stops after
+            // CHAT_PREVIEW_STOP_AFTER seconds (default 5).
+            c.preview_draft("Next:", window, cx);
+            c.preview_record(window, cx);
+            let secs: f32 = std::env::var("CHAT_PREVIEW_STOP_AFTER")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5.0);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs_f32(secs))
+                    .await;
+                let _ = this.update_in(cx, |c, window, cx| c.preview_record(window, cx));
+            })
+            .detach();
+        }
+        "transcribing" | "slow" => {
+            c.preview_draft("Also rename the helper to", window, cx);
+            c.preview_voice_busy(vibe_voice::job::Step::Transcribing, window, cx);
+        }
+        "loading" => {
+            c.preview_draft("Also rename the helper to", window, cx);
+            c.preview_voice_busy(vibe_voice::job::Step::LoadingModel, window, cx);
+        }
+        "downloading" => {
+            let kind = vibe_voice::models::ModelKind::LargeV3Turbo;
+            vibe_gui::model_downloads::preview_downloading(
+                kind,
+                412 * 1024 * 1024,
+                3.1 * 1024.0 * 1024.0,
+                cx,
+            );
+            c.preview_voice_download(kind, window, cx);
+        }
+        "voice-error" => {
+            c.preview_draft("Also rename the helper to", window, cx);
+            c.preview_voice_error("Voice: Loading the speech model timed out after 60 s", cx);
+        }
         _ => {}
     }
 }
@@ -81,7 +126,14 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             init(cx);
-            if scene == "recording" {
+            if let Ok(model) = std::env::var("CHAT_PREVIEW_MODEL") {
+                // Local Whisper with this model (from VIBE_MODELS_DIR).
+                let mut settings = vibe_gui::settings::Settings::default();
+                settings.voice.provider = vibe_voice::VoiceProvider::local(
+                    vibe_voice::models::ModelKind::from_id(&model).expect("CHAT_PREVIEW_MODEL"),
+                );
+                vibe_gui::app_settings::init_with(settings, cx);
+            } else if scene == "recording" {
                 // Records without needing local Whisper's model on disk
                 // (nothing is transcribed in the shot).
                 let mut settings = vibe_gui::settings::Settings::default();

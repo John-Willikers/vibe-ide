@@ -33,7 +33,7 @@ use vibe_proto::{
 use crate::backend::error_text;
 use crate::logic::merge::{self as rules, CheckTone, PR_POLL_INTERVAL, Strategy};
 
-use super::{MONO, Source, Workspace};
+use super::{Source, Workspace, mono};
 
 /// Width of the merge panel.
 const PANEL_WIDTH: f32 = 440.;
@@ -693,7 +693,7 @@ impl Workspace {
             .text_sm()
             .child(
                 div()
-                    .font_family(MONO)
+                    .font_family(mono())
                     .text_color(theme.foreground)
                     .child(format!("{}  ←  {}", p.base, rules::merge_source(p))),
             )
@@ -755,7 +755,7 @@ impl Workspace {
             .children(conflicts.into_iter().map(|c| {
                 div()
                     .pl_6()
-                    .font_family(MONO)
+                    .font_family(mono())
                     .text_xs()
                     .text_color(theme.foreground)
                     .child(c.clone())
@@ -911,7 +911,7 @@ impl Workspace {
         col = col.child(
             div()
                 .text_xs()
-                .font_family(MONO)
+                .font_family(mono())
                 .text_color(theme.muted_foreground)
                 .truncate()
                 .child(url.to_string()),
@@ -1173,7 +1173,7 @@ fn archived_row(ix: usize, a: &ArchivedSession, cx: &gpui::App) -> AnyElement {
                 .gap_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(div().font_family(MONO).child(rules::archived_route(a)))
+                .child(div().font_family(mono()).child(rules::archived_route(a)))
                 .child(stats)
                 .when_some(pr, |el, url| {
                     let label = match rules::pr_number(&url) {
@@ -1215,7 +1215,7 @@ fn bulk_box(w: rules::BulkWarning, cx: &gpui::App) -> AnyElement {
         .children(w.lines.into_iter().map(|l| {
             div()
                 .pl_6()
-                .font_family(MONO)
+                .font_family(mono())
                 .text_xs()
                 .text_color(theme.foreground)
                 .child(l)

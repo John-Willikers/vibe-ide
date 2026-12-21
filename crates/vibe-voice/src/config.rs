@@ -2,6 +2,8 @@
 //! turns them into a [`Transcriber`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +29,11 @@ pub struct VoiceConfig {
     /// Input device name; `None` uses the system default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_device: Option<String>,
+    /// Live transcription: words appear while speaking (local Whisper
+    /// only). `None` decides by model: on up to small, off for large ones
+    /// (their partials would lag behind the speaker).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
 /// A transcription backend.
@@ -116,6 +123,59 @@ impl VoiceConfig {
         }
         self.provider = VoiceProvider::default();
         true
+    }
+
+    /// Whether live transcription runs (see [`Self::live`]).
+    pub fn live_enabled(&self) -> bool {
+        match &self.provider {
+            VoiceProvider::Api { .. } => false,
+            VoiceProvider::Local { .. } => self.live.unwrap_or(!self.local_model_is_large()),
+        }
+    }
+
+    /// The local model is a large one (slow on CPU): a large managed model,
+    /// or a custom file named like one.
+    pub fn local_model_is_large(&self) -> bool {
+        match &self.provider {
+            VoiceProvider::Local {
+                model_path: Some(p),
+                ..
+            } if !p.as_os_str().is_empty() => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                name.contains("large") || name.contains("medium")
+            }
+            VoiceProvider::Local { model, .. } => model.is_large(),
+            VoiceProvider::Api { .. } => false,
+        }
+    }
+
+    /// A short name for the local model (`base.en`, or the custom file's
+    /// name), for status lines.
+    pub fn local_model_name(&self) -> Option<String> {
+        match &self.provider {
+            VoiceProvider::Local {
+                model_path: Some(p),
+                ..
+            } if !p.as_os_str().is_empty() => Some(
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            VoiceProvider::Local { model, .. } => Some(model.id().to_string()),
+            VoiceProvider::Api { .. } => None,
+        }
+    }
+
+    /// For the local provider: whether its model is loaded in memory now
+    /// (a transcription starts at once). True for API providers.
+    pub fn model_loaded(&self) -> bool {
+        match local_model_file(&self.provider) {
+            None => true,
+            #[cfg(feature = "local-whisper")]
+            Some(Ok(path)) => crate::whisper::is_loaded(&path),
+            Some(_) => false,
+        }
     }
 
     /// The model `transcriber` would need downloaded first, if any (local
@@ -273,11 +333,21 @@ fn requires_key(base_url: &str) -> bool {
 
 /// Builds the transcriber `cfg` describes.
 pub fn transcriber(cfg: &VoiceConfig) -> Result<Box<dyn Transcriber>> {
-    transcriber_with_env(cfg, |name| std::env::var(name).ok())
+    transcriber_with_env(cfg, None, |name| std::env::var(name).ok())
+}
+
+/// [`transcriber`], whose local transcriptions stop (with
+/// [`VoiceError::Cancelled`]) once `cancel` is set.
+pub fn transcriber_with_cancel(
+    cfg: &VoiceConfig,
+    cancel: Arc<AtomicBool>,
+) -> Result<Box<dyn Transcriber>> {
+    transcriber_with_env(cfg, Some(cancel), |name| std::env::var(name).ok())
 }
 
 fn transcriber_with_env(
     cfg: &VoiceConfig,
+    cancel: Option<Arc<AtomicBool>>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Box<dyn Transcriber>> {
     match &cfg.provider {
@@ -304,15 +374,21 @@ fn transcriber_with_env(
         #[cfg(feature = "local-whisper")]
         VoiceProvider::Local { model, model_path } => {
             let path = resolve_local(*model, model_path.as_deref())?;
-            Ok(Box::new(
-                crate::whisper::WhisperTranscriber::new(path)?
-                    .with_language(local_language(&cfg.provider, cfg.language.as_deref())),
-            ))
+            let mut stt = crate::whisper::WhisperTranscriber::new(path)?
+                .with_language(local_language(&cfg.provider, cfg.language.as_deref()));
+            if let Some(c) = cancel {
+                stt = stt.with_cancel(c);
+            }
+            Ok(Box::new(stt))
         }
         #[cfg(not(feature = "local-whisper"))]
-        VoiceProvider::Local { .. } => Err(VoiceError::Config(
-            "local transcription is not included in this build (feature `local-whisper`)".into(),
-        )),
+        VoiceProvider::Local { .. } => {
+            let _ = cancel;
+            Err(VoiceError::Config(
+                "local transcription is not included in this build (feature `local-whisper`)"
+                    .into(),
+            ))
+        }
     }
 }
 
@@ -335,6 +411,7 @@ mod tests {
             },
             language: Some("en".into()),
             input_device: Some("USB Mic".into()),
+            live: Some(false),
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"kind\":\"api\""), "{json}");
@@ -410,6 +487,7 @@ mod tests {
             provider: VoiceProvider::openai(),
             language: Some("en".into()),
             input_device: None,
+            live: None,
         };
         let mut c = legacy.clone();
         assert!(c.upgrade_legacy_default_with(no_env));
@@ -516,6 +594,44 @@ mod tests {
     }
 
     #[test]
+    fn live_defaults_by_model() {
+        let with = |model, live| VoiceConfig {
+            provider: VoiceProvider::local(model),
+            live,
+            ..VoiceConfig::default()
+        };
+        assert!(VoiceConfig::default().live_enabled());
+        assert!(with(ModelKind::SmallEn, None).live_enabled());
+        assert!(!with(ModelKind::LargeV3Turbo, None).live_enabled());
+        assert!(!with(ModelKind::LargeV3TurboQ5, None).live_enabled());
+        assert!(with(ModelKind::LargeV3Turbo, Some(true)).live_enabled());
+        assert!(!with(ModelKind::TinyEn, Some(false)).live_enabled());
+        let api = VoiceConfig {
+            provider: VoiceProvider::openai(),
+            live: Some(true),
+            ..VoiceConfig::default()
+        };
+        assert!(!api.live_enabled(), "never for paid APIs");
+        let custom = VoiceConfig {
+            provider: VoiceProvider::Local {
+                model: ModelKind::BaseEn,
+                model_path: Some("/m/ggml-large-v3.bin".into()),
+            },
+            ..VoiceConfig::default()
+        };
+        assert!(custom.local_model_is_large() && !custom.live_enabled());
+        assert_eq!(
+            custom.local_model_name().as_deref(),
+            Some("ggml-large-v3.bin")
+        );
+        assert_eq!(
+            VoiceConfig::default().local_model_name().as_deref(),
+            Some("base.en")
+        );
+        assert!(api.model_loaded());
+    }
+
+    #[test]
     fn local_language_defaults() {
         let en = VoiceProvider::local(ModelKind::BaseEn);
         let multi = VoiceProvider::local(ModelKind::Base);
@@ -566,7 +682,7 @@ mod tests {
             provider: VoiceProvider::openai(),
             ..VoiceConfig::default()
         };
-        let err = transcriber_with_env(&openai, no_env).err().unwrap();
+        let err = transcriber_with_env(&openai, None, no_env).err().unwrap();
         assert!(matches!(err, VoiceError::MissingApiKey(_)));
         assert!(err.to_string().contains("VIBE_STT_API_KEY"));
     }
@@ -582,7 +698,7 @@ mod tests {
             },
             ..VoiceConfig::default()
         };
-        assert!(transcriber_with_env(&cfg, no_env).is_ok());
+        assert!(transcriber_with_env(&cfg, None, no_env).is_ok());
         assert!(requires_key("https://API.openai.com/v1"));
         assert!(requires_key("https://api.groq.com:443/openai/v1"));
         assert!(!requires_key("http://localhost:8000/v1"));
@@ -595,7 +711,7 @@ mod tests {
             provider: VoiceProvider::local(ModelKind::TinyEn),
             ..VoiceConfig::default()
         };
-        let err = transcriber_with_env(&cfg, no_env).err().unwrap();
+        let err = transcriber_with_env(&cfg, None, no_env).err().unwrap();
         assert!(matches!(err, VoiceError::Config(_)));
     }
 

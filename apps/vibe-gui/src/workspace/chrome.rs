@@ -20,7 +20,7 @@ use crate::logic::keymap::Command;
 use crate::session_view::status_dot;
 
 use super::center::ActiveTab;
-use super::{MONO, SessionAction, Workspace, WorkspaceEvent};
+use super::{SessionAction, Workspace, WorkspaceEvent, mono};
 use crate::diff_view::{DiffTarget, tone_color};
 
 impl Workspace {
@@ -96,7 +96,7 @@ impl Workspace {
                         .children(toggle)
                         .child(
                             div()
-                                .font_family(MONO)
+                                .font_family(mono())
                                 .text_color(theme.foreground.opacity(0.85))
                                 .child(format!("⎇ {}", s.branch)),
                         )
@@ -495,7 +495,7 @@ impl Workspace {
                     }))
                     .child(
                         div()
-                            .font_family(MONO)
+                            .font_family(mono())
                             .font_weight(FontWeight::BOLD)
                             .text_color(tone_color(tone, cx))
                             .child(letter.to_string()),

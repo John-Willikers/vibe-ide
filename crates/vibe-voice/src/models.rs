@@ -56,11 +56,14 @@ pub enum ModelKind {
     /// 547 MB, multilingual, near large-v3 quality (quantized q5_0).
     #[serde(rename = "large-v3-turbo-q5_0")]
     LargeV3TurboQ5,
+    /// 1.5 GB, multilingual, large-v3 quality (f16): slow on a CPU.
+    #[serde(rename = "large-v3-turbo")]
+    LargeV3Turbo,
 }
 
 impl ModelKind {
     /// Every model, smallest first.
-    pub const ALL: [ModelKind; 7] = [
+    pub const ALL: [ModelKind; 8] = [
         Self::TinyEn,
         Self::Tiny,
         Self::BaseEn,
@@ -68,6 +71,7 @@ impl ModelKind {
         Self::SmallEn,
         Self::Small,
         Self::LargeV3TurboQ5,
+        Self::LargeV3Turbo,
     ];
 
     /// whisper.cpp's name, e.g. `base.en` (also the serde form).
@@ -80,6 +84,7 @@ impl ModelKind {
             Self::SmallEn => "small.en",
             Self::Small => "small",
             Self::LargeV3TurboQ5 => "large-v3-turbo-q5_0",
+            Self::LargeV3Turbo => "large-v3-turbo",
         }
     }
 
@@ -97,7 +102,8 @@ impl ModelKind {
             Self::Base => "Base (multilingual)",
             Self::SmallEn => "Small (English)",
             Self::Small => "Small (multilingual)",
-            Self::LargeV3TurboQ5 => "Large v3 Turbo (multilingual)",
+            Self::LargeV3TurboQ5 => "Large v3 Turbo, quantized (multilingual)",
+            Self::LargeV3Turbo => "Large v3 Turbo (multilingual)",
         }
     }
 
@@ -153,6 +159,68 @@ impl ModelKind {
                 574_041_195,
                 "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
             ),
+            // Also downloaded and hashed (2026-12).
+            Self::LargeV3Turbo => (
+                1_624_555_275,
+                "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+            ),
+        }
+    }
+
+    /// A large model: much slower than real time on most CPUs.
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::LargeV3TurboQ5 | Self::LargeV3Turbo)
+    }
+
+    /// A short tag for the settings list.
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::BaseEn => Some("Recommended"),
+            Self::TinyEn => Some("Fastest"),
+            _ => None,
+        }
+    }
+
+    /// Memory while transcribing, in MB: measured (max RSS, whisper_bench,
+    /// Linux x86-64) and in line with whisper.cpp's table (tiny ~273 MB,
+    /// base ~388 MB, small ~852 MB).
+    pub fn ram_mb(self) -> u32 {
+        match self {
+            Self::TinyEn | Self::Tiny => 220,
+            Self::BaseEn | Self::Base => 340,
+            Self::SmallEn | Self::Small => 790,
+            Self::LargeV3TurboQ5 => 980,
+            Self::LargeV3Turbo => 2_000,
+        }
+    }
+
+    /// Time to transcribe a 7 s clip on a 6-core desktop CPU (Ryzen 5
+    /// 5600X, 6 threads, whisper_bench); laptops are often 2-4x slower.
+    pub fn cpu_latency(self) -> &'static str {
+        match self {
+            Self::TinyEn | Self::Tiny => "~0.4 s",
+            Self::BaseEn | Self::Base => "~0.8 s",
+            Self::SmallEn | Self::Small => "~3 s",
+            Self::LargeV3TurboQ5 | Self::LargeV3Turbo => "10-20 s",
+        }
+    }
+
+    /// One line on what the model costs: "~0.8 s per clip · 340 MB RAM",
+    /// with a warning for the large ones.
+    pub fn guidance(self) -> String {
+        let ram = if self.ram_mb() >= 1_000 {
+            format!("~{:.1} GB RAM", f64::from(self.ram_mb()) / 1000.0)
+        } else {
+            format!("~{} MB RAM", self.ram_mb())
+        };
+        if self.is_large() {
+            format!(
+                "Slow on CPU ({} per short clip) \u{b7} {} download \u{b7} {ram}",
+                self.cpu_latency(),
+                self.size_label()
+            )
+        } else {
+            format!("{} per short clip \u{b7} {ram}", self.cpu_latency())
         }
     }
 
@@ -500,6 +568,20 @@ mod tests {
             );
         }
         assert_eq!(ModelKind::default(), ModelKind::BaseEn);
+        assert_eq!(ModelKind::BaseEn.tag(), Some("Recommended"));
+        assert_eq!(ModelKind::TinyEn.tag(), Some("Fastest"));
+        assert!(ModelKind::LargeV3Turbo.is_large() && !ModelKind::SmallEn.is_large());
+        assert_eq!(ModelKind::LargeV3Turbo.size_label(), "1.5 GB");
+        let g = ModelKind::LargeV3Turbo.guidance();
+        assert!(
+            g.starts_with("Slow on CPU") && g.contains("1.5 GB download"),
+            "{g}"
+        );
+        assert!(g.contains("~2.0 GB RAM"), "{g}");
+        assert_eq!(
+            ModelKind::BaseEn.guidance(),
+            "~0.8 s per clip \u{b7} ~340 MB RAM".replace(" per clip", " per short clip")
+        );
         assert_eq!(ModelKind::BaseEn.size_label(), "141 MB");
         assert_eq!(ModelKind::TinyEn.size_label(), "74 MB");
         assert!(ModelKind::BaseEn.english_only() && !ModelKind::Base.english_only());

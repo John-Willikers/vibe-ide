@@ -358,7 +358,7 @@ impl SettingsView {
                     .w(px(64.))
                     .text_center()
                     .text_sm()
-                    .font_family(crate::workspace::MONO)
+                    .font_family(crate::workspace::mono())
                     .text_color(theme.foreground)
                     .child(label),
             )
@@ -648,7 +648,7 @@ impl SettingsView {
                         div()
                             .flex_1()
                             .text_sm()
-                            .font_family(crate::workspace::MONO)
+                            .font_family(crate::workspace::mono())
                             .child(host.clone()),
                     )
                     .when(

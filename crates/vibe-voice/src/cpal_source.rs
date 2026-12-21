@@ -14,7 +14,7 @@ use crate::capture::{AudioSink, AudioSource, SourceHandle};
 use crate::error::{Result, VoiceError};
 
 /// How long to wait for the audio thread to open the device.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An input device, as listed for a settings dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,11 @@ fn device_matches(d: &cpal::Device, wanted: &str) -> bool {
 
 /// Maps a cpal error to a user-facing [`VoiceError`].
 pub(crate) fn map_cpal_error(e: cpal::Error) -> VoiceError {
+    // WASAPI reports a privacy block as a plain E_ACCESSDENIED.
+    let text = e.to_string().to_ascii_lowercase();
+    if text.contains("0x80070005") || text.contains("access is denied") {
+        return VoiceError::PermissionDenied(permission_hint().into());
+    }
     match e.kind() {
         ErrorKind::PermissionDenied => VoiceError::PermissionDenied(permission_hint().into()),
         ErrorKind::DeviceNotAvailable => VoiceError::NoMicrophone,
@@ -70,7 +75,7 @@ fn permission_hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "allow Vibe in System Settings > Privacy & Security > Microphone, then try again"
     } else if cfg!(target_os = "windows") {
-        "turn on \"Let desktop apps access your microphone\" in Settings > Privacy & security > Microphone"
+        "Windows blocked microphone access \u{2014} enable it in Settings \u{2192} Privacy & security \u{2192} Microphone (\"Let desktop apps access your microphone\")"
     } else {
         "check that your user may access audio devices (e.g. the `audio` group)"
     }
@@ -91,6 +96,8 @@ impl CpalSource {
 
 impl AudioSource for CpalSource {
     fn start(self: Box<Self>, sink: AudioSink) -> Result<SourceHandle> {
+        // The stream lives on its own fresh thread: cpal initializes COM
+        // there itself (WASAPI), whatever the caller's apartment is.
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let device = self.device;
@@ -134,9 +141,10 @@ impl AudioSource for CpalSource {
 fn open_stream(wanted: Option<&str>, sink: AudioSink) -> Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = match wanted {
-        None => host
-            .default_input_device()
-            .ok_or(VoiceError::NoMicrophone)?,
+        None => host.default_input_device().ok_or_else(|| {
+            log::warn!("voice: the system reports no default input device");
+            VoiceError::NoMicrophone
+        })?,
         Some(name) => host
             .input_devices()
             .map_err(map_cpal_error)?
@@ -221,6 +229,12 @@ mod tests {
         assert!(e.to_string().contains("no microphone found"));
         let e = map_cpal_error(cpal::Error::new(ErrorKind::DeviceBusy));
         assert!(matches!(e, VoiceError::DeviceBusy));
+        // WASAPI's E_ACCESSDENIED (Windows microphone privacy off).
+        let e = map_cpal_error(cpal::Error::with_message(
+            ErrorKind::Other,
+            "Failed to initialize audio client: Access is denied. (0x80070005)",
+        ));
+        assert!(matches!(e, VoiceError::PermissionDenied(_)), "{e}");
     }
 
     #[test]

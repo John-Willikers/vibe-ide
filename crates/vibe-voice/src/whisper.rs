@@ -1,13 +1,15 @@
 //! Local transcription with whisper.cpp (feature `local-whisper`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::Instant;
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::error::{Result, VoiceError};
 use crate::recording::{Recording, SAMPLE_RATE};
-use crate::transcribe::Transcriber;
+use crate::transcribe::{Segment, Transcriber};
 
 /// The last model loaded, kept for the whole process: loading takes a
 /// noticeable moment (and ~200 MB for base.en), transcribing a few seconds
@@ -21,6 +23,9 @@ pub struct WhisperTranscriber {
     ctx: Arc<WhisperContext>,
     language: Option<String>,
     threads: i32,
+    /// Set to stop a running transcription (it then fails with
+    /// [`VoiceError::Cancelled`]).
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for WhisperTranscriber {
@@ -32,18 +37,95 @@ impl std::fmt::Debug for WhisperTranscriber {
     }
 }
 
-/// Threads for whisper: the logical CPUs, at most 8 (more mostly adds
-/// synchronization overhead for short clips).
+/// Threads for whisper: the physical cores (ggml's matrix kernels gain
+/// nothing from SMT siblings and lose to their contention), at most 8.
 pub fn default_threads() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(8) as i32)
-        .unwrap_or(4)
+    threads_for(num_cpus::get_physical(), num_cpus::get())
+}
+
+fn threads_for(physical: usize, logical: usize) -> i32 {
+    let n = if physical > 0 { physical } else { logical };
+    n.clamp(1, 8) as i32
+}
+
+/// Whether `path` is the model loaded right now (so a transcriber for it is
+/// instant). False while a load is in progress.
+pub fn is_loaded(path: &Path) -> bool {
+    LOADED
+        .try_lock()
+        .is_ok_and(|c| c.as_ref().is_some_and(|(p, _)| p == path))
+}
+
+/// ggml is built for x86-64 with AVX2/FMA/F16C (see `.cargo/config.toml`):
+/// on an older CPU whisper.cpp would die on an illegal instruction, so it
+/// is refused with an explanation instead.
+fn check_cpu() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let missing: Vec<&str> = [
+            ("AVX", std::arch::is_x86_feature_detected!("avx")),
+            ("AVX2", std::arch::is_x86_feature_detected!("avx2")),
+            ("FMA", std::arch::is_x86_feature_detected!("fma")),
+            ("F16C", std::arch::is_x86_feature_detected!("f16c")),
+        ]
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(n, _)| n)
+        .collect();
+        if !missing.is_empty() {
+            return Err(VoiceError::Local(format!(
+                "this CPU lacks {} (needed by local Whisper); choose an API provider in Settings \u{2192} Voice",
+                missing.join("/")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// One line for the log: the CPU features whisper.cpp cares about, and the
+/// thread count it will use.
+pub fn cpu_summary() -> String {
+    #[cfg(target_arch = "x86_64")]
+    let features = {
+        let f = |name: &'static str, on: bool| if on { name } else { "" };
+        [
+            f("avx", std::arch::is_x86_feature_detected!("avx")),
+            f("avx2", std::arch::is_x86_feature_detected!("avx2")),
+            f("fma", std::arch::is_x86_feature_detected!("fma")),
+            f("f16c", std::arch::is_x86_feature_detected!("f16c")),
+            f("avx512f", std::arch::is_x86_feature_detected!("avx512f")),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let features = std::env::consts::ARCH.to_string();
+    format!(
+        "{} physical / {} logical cores, whisper threads {}, features: {features}",
+        num_cpus::get_physical(),
+        num_cpus::get(),
+        default_threads()
+    )
+}
+
+/// Whether to hand whisper.cpp the model's bytes rather than its path:
+/// on Windows it opens files with a narrow (ANSI code page) path, which
+/// fails for user names outside that code page, so the file is read in
+/// Rust there (and for any non-ASCII path elsewhere).
+fn load_from_buffer(path: &Path) -> bool {
+    cfg!(windows) || !path.to_string_lossy().is_ascii()
 }
 
 fn load(path: &Path) -> Result<Arc<WhisperContext>> {
     static HOOKS: Once = Once::new();
     // whisper.cpp's chatter goes to `log` (debug level), not stderr.
-    HOOKS.call_once(whisper_rs::install_logging_hooks);
+    HOOKS.call_once(|| {
+        whisper_rs::install_logging_hooks();
+        log::info!("whisper: {}", cpu_summary());
+    });
+    check_cpu()?;
 
     let mut cache = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((p, ctx)) = cache.as_ref()
@@ -53,11 +135,25 @@ fn load(path: &Path) -> Result<Arc<WhisperContext>> {
     }
     // Free the old model before loading another.
     *cache = None;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    log::info!(
+        "whisper: loading {} ({})",
+        path.display(),
+        crate::models::size_label(size)
+    );
+    let err =
+        |e: &dyn std::fmt::Display| VoiceError::Local(format!("loading {}: {e}", path.display()));
     // Flash attention measured slower on CPU (Ryzen 5600X: 800 vs 650 ms
     // for 5 s with base.en), so whisper.cpp's defaults stay.
-    let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
-        .map_err(|e| VoiceError::Local(format!("loading {}: {e}", path.display())))?;
+    let ctx = if load_from_buffer(path) {
+        let bytes = std::fs::read(path).map_err(|e| err(&e))?;
+        log::info!("whisper: read the model file in {:?}", started.elapsed());
+        WhisperContext::new_from_buffer_with_params(&bytes, WhisperContextParameters::default())
+    } else {
+        WhisperContext::new_with_params(path, WhisperContextParameters::default())
+    }
+    .map_err(|e| err(&e))?;
     log::info!(
         "whisper: loaded {} in {:?}",
         path.display(),
@@ -83,6 +179,7 @@ impl WhisperTranscriber {
             ctx: load(path)?,
             language: None,
             threads: default_threads(),
+            cancel: None,
         })
     }
 
@@ -95,6 +192,12 @@ impl WhisperTranscriber {
     /// Overrides the thread count.
     pub fn with_threads(mut self, threads: i32) -> Self {
         self.threads = threads.max(1);
+        self
+    }
+
+    /// A flag that stops a running transcription when set.
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -112,8 +215,28 @@ impl WhisperTranscriber {
 /// back as "you"). The full 30 s audio context is kept:
 /// shrinking it to the clip length was 3-5x faster but made tiny.en and
 /// base.en repeat themselves on some clips.
-fn params(language: Option<&str>, threads: i32) -> FullParams<'_, 'static> {
+fn params<'a>(
+    language: Option<&'a str>,
+    threads: i32,
+    cancel: Option<&'a Arc<AtomicBool>>,
+) -> FullParams<'a, 'static> {
     let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    if let Some(flag) = cancel {
+        // Not `set_abort_callback_safe`: whisper-rs 0.16's trampoline reads
+        // its boxed closure as the bare closure type, so the flag it sees
+        // is garbage and every run aborts ("failed to encode", -6).
+        unsafe extern "C" fn abort(user_data: *mut std::ffi::c_void) -> bool {
+            // SAFETY: `user_data` is the `AtomicBool` of an `Arc` that the
+            // transcriber holds for the whole `full` call (see `run`).
+            unsafe { &*(user_data as *const AtomicBool) }.load(Ordering::Relaxed)
+        }
+        // SAFETY: the callback only reads the flag; the pointer stays
+        // valid while `p` is used (it borrows the `Arc` for `'a`).
+        unsafe {
+            p.set_abort_callback(Some(abort));
+            p.set_abort_callback_user_data(Arc::as_ptr(flag) as *mut std::ffi::c_void);
+        }
+    }
     p.set_n_threads(threads);
     p.set_language(Some(language.unwrap_or("auto")));
     p.set_translate(false);
@@ -170,23 +293,34 @@ pub(crate) fn clean_transcript<'a>(segments: impl IntoIterator<Item = &'a str>) 
     out.trim().to_string()
 }
 
-impl Transcriber for WhisperTranscriber {
-    fn transcribe(&self, rec: &Recording) -> Result<String> {
-        if rec.is_empty() {
+impl WhisperTranscriber {
+    /// Runs whisper on `samples`; `single` asks for one segment (final
+    /// transcripts) rather than whisper's own sentence-ish segments with
+    /// timestamps (live partials).
+    fn run(&self, samples: &[f32], single: bool) -> Result<Vec<Segment>> {
+        if samples.is_empty() {
             return Err(VoiceError::EmptyRecording);
         }
-        if rec.peak() < SILENCE_PEAK {
-            return Ok(String::new());
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        if peak < SILENCE_PEAK {
+            return Ok(Vec::new());
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut state = self
             .ctx
             .create_state()
             .map_err(|e| VoiceError::Local(e.to_string()))?;
-        let params = params(self.language.as_deref(), self.threads);
-        state
-            .full(params, &padded(rec.samples()))
-            .map_err(|e| VoiceError::Local(e.to_string()))?;
+        let mut params = params(self.language.as_deref(), self.threads, self.cancel.as_ref());
+        params.set_single_segment(single);
+        let result = state.full(params, &padded(samples));
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(VoiceError::Cancelled);
+        }
+        result.map_err(|e| VoiceError::Local(e.to_string()))?;
         let mut segments = Vec::new();
         for segment in state.as_iter() {
             let p = segment.no_speech_probability();
@@ -194,19 +328,41 @@ impl Transcriber for WhisperTranscriber {
                 log::debug!("whisper: dropping a segment (no-speech {p:.2})");
                 continue;
             }
-            let s = segment
+            let text = segment
                 .to_str_lossy()
                 .map_err(|e| VoiceError::Local(e.to_string()))?;
-            segments.push(s.into_owned());
+            let text = clean_transcript([text.as_ref()]);
+            if text.is_empty() {
+                continue;
+            }
+            // Centiseconds; whisper may run past the real end (padding).
+            let at =
+                |cs: i64| ((cs.max(0) as usize) * (SAMPLE_RATE as usize / 100)).min(samples.len());
+            segments.push(Segment {
+                text,
+                start: at(segment.start_timestamp()),
+                end: at(segment.end_timestamp()),
+            });
         }
-        let text = clean_transcript(segments.iter().map(String::as_str));
         log::info!(
-            "whisper: {:.1}s of audio in {:?} ({} threads)",
-            rec.samples().len() as f32 / SAMPLE_RATE as f32,
+            "whisper: {:.1}s of audio in {:?} ({} threads, {} segment(s))",
+            samples.len() as f32 / SAMPLE_RATE as f32,
             started.elapsed(),
-            self.threads
+            self.threads,
+            segments.len()
         );
-        Ok(text)
+        Ok(segments)
+    }
+}
+
+impl Transcriber for WhisperTranscriber {
+    fn transcribe(&self, rec: &Recording) -> Result<String> {
+        let segments = self.run(rec.samples(), true)?;
+        Ok(clean_transcript(segments.iter().map(|s| s.text.as_str())))
+    }
+
+    fn segments(&self, samples: &[f32]) -> Result<Vec<Segment>> {
+        self.run(samples, false)
     }
 }
 
@@ -233,6 +389,27 @@ mod tests {
         );
         assert_eq!(clean_transcript(["[ Silence ]"]), "");
         assert_eq!(clean_transcript(["  "]), "");
+    }
+
+    #[test]
+    fn threads_follow_physical_cores() {
+        assert_eq!(threads_for(6, 12), 6);
+        assert_eq!(threads_for(16, 32), 8);
+        assert_eq!(threads_for(0, 4), 4);
+        assert_eq!(threads_for(0, 0), 1);
+        assert!((1..=8).contains(&default_threads()));
+        assert!(cpu_summary().contains("whisper threads"));
+    }
+
+    #[test]
+    fn buffer_loading_for_paths_c_cannot_open() {
+        assert!(load_from_buffer(Path::new(
+            "/home/jürgen/Vibe IDE/models/ggml-base.en.bin"
+        )));
+        assert_eq!(
+            load_from_buffer(Path::new("/home/me/Vibe IDE/models/ggml-base.en.bin")),
+            cfg!(windows)
+        );
     }
 
     #[test]

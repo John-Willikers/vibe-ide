@@ -66,7 +66,7 @@ use sessions::SessionAction;
 const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
 /// After a Console ⇄ Chat switch, no attention toasts for this long.
 const SWITCH_QUIET: Duration = Duration::from_secs(6);
-pub(crate) const MONO: &str = "DejaVu Sans Mono";
+pub(crate) use crate::fonts::mono;
 
 /// Emitted to the app shell.
 #[derive(Debug, Clone)]

@@ -20,6 +20,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 dirs.workspace = true
+# Physical core count for whisper's threads (already in the tree).
+num_cpus = "=1.17.0"
 # Model download verification (already in the tree).
 sha2 = "=0.11.3"
 # Blocking HTTP client; TLS backend chosen per platform below.

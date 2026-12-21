@@ -33,6 +33,29 @@ pub enum VoiceError {
     #[error("nothing was recorded")]
     EmptyRecording,
 
+    /// The device delivered only exact zeros: what an OS privacy block
+    /// (Windows "Let desktop apps access your microphone", macOS) or a
+    /// hardware mute looks like.
+    #[error(
+        "the microphone sent only silence: {}",
+        crate::error::silent_input_hint()
+    )]
+    SilentInput,
+
+    /// A step of the voice pipeline took longer than its limit (it was
+    /// cancelled; the app stays usable).
+    #[error("{step} timed out after {secs} s")]
+    Timeout {
+        /// What was running ("Loading the model", ...).
+        step: String,
+        /// The limit.
+        secs: u64,
+    },
+
+    /// A bug: a worker panicked or stopped without an answer.
+    #[error("internal error: {0}")]
+    Internal(String),
+
     /// No API key is configured for a hosted transcription service.
     #[error(
         "no speech-to-text API key: set the {0} environment variable or add a key in the voice settings"
@@ -81,6 +104,18 @@ pub enum VoiceError {
     /// I/O error (e.g. writing a WAV file).
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// What to check when the microphone delivers only digital silence.
+pub fn silent_input_hint() -> &'static str {
+    if cfg!(windows) {
+        "Windows may be blocking it. Turn on Settings \u{2192} Privacy & security \u{2192} \
+         Microphone \u{2192} \"Let desktop apps access your microphone\", and check the mic isn't muted"
+    } else if cfg!(target_os = "macos") {
+        "allow Vibe in System Settings \u{2192} Privacy & Security \u{2192} Microphone, and check the input isn't muted"
+    } else {
+        "check that the input device is the right one and isn't muted"
+    }
 }
 
 /// `Result` alias for this crate.

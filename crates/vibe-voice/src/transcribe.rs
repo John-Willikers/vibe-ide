@@ -13,6 +13,33 @@ use crate::recording::Recording;
 pub trait Transcriber: Send + Sync {
     /// Transcribes `rec`, returning the trimmed text.
     fn transcribe(&self, rec: &Recording) -> Result<String>;
+
+    /// Transcribes mono 16 kHz `samples` into timed segments (live
+    /// dictation). By default the whole clip is one segment.
+    fn segments(&self, samples: &[f32]) -> Result<Vec<Segment>> {
+        let text = self.transcribe(&Recording::from_samples(samples.to_vec()))?;
+        Ok(if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![Segment {
+                text: text.trim().to_string(),
+                start: 0,
+                end: samples.len(),
+            }]
+        })
+    }
+}
+
+/// A piece of a transcript with its place in the audio, in 16 kHz samples
+/// from the start of the transcribed clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// Trimmed text.
+    pub text: String,
+    /// First sample.
+    pub start: usize,
+    /// One past the last sample.
+    pub end: usize,
 }
 
 /// Default base URL (OpenAI).

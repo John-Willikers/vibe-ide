@@ -807,7 +807,7 @@ impl DiffView {
                 left = left.child(
                     div()
                         .text_sm()
-                        .font_family(crate::workspace::MONO)
+                        .font_family(crate::workspace::mono())
                         .truncate()
                         .child(label),
                 );
@@ -1485,7 +1485,7 @@ fn churn(adds: u32, dels: u32, cx: &App) -> impl IntoElement {
         .flex_shrink_0()
         .gap_1p5()
         .text_xs()
-        .font_family(crate::workspace::MONO)
+        .font_family(crate::workspace::mono())
         .child(div().text_color(t.success).child(format!("+{adds}")))
         .child(div().text_color(t.danger).child(format!("\u{2212}{dels}")))
 }
