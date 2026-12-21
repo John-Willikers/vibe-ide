@@ -17,6 +17,7 @@ The binaries aren't signed yet, so:
 
 - **macOS**: if Gatekeeper says the app is damaged or can't be checked, run `xattr -d com.apple.quarantine vibe-gui vibed` in the folder you unpacked.
 - **Windows**: SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
+- **CI artifacts on Linux/macOS**: GitHub's artifact zips drop the executable bit, so after unzipping run `chmod +x vibe-gui vibed vibed-linux-*` (the release archives keep it). The GUI sets the bit itself on the copy it uploads to a server.
 
 ## Use it with a remote server (any OS, including Windows)
 
@@ -28,7 +29,7 @@ vibe-gui --remote <ssh-host>
 
 `<ssh-host>` is anything `ssh` accepts: `user@server`, or a `Host` alias from your ssh config. It's the same name you use in VS Code Remote-SSH. On Windows the config file is `C:\Users\<you>\.ssh\config`.
 
-**The GUI installs and upgrades the server's daemon for you.** On connect it checks `~/.vibe/bin/vibed --version` on the server over ssh. If it's missing, or its version or protocol differs from the GUI's, it uploads the matching `vibed-linux-x86_64`/`vibed-linux-aarch64` from next to `vibe-gui` (the Connecting screen shows the progress), stops the old daemon and swaps the new binary in. Running sessions are saved and come back as Exited; **Restart** resumes them. Then it runs `ssh -T -o BatchMode=yes -- <ssh-host> ~/.vibe/bin/vibed attach`, which starts the daemon if it isn't already running.
+**The GUI installs and upgrades the server's daemon for you.** On connect it checks `~/.vibe/bin/vibed --version` on the server over ssh. If it's missing, or its version or protocol differs from the GUI's, it uploads the matching `vibed-linux-x86_64`/`vibed-linux-aarch64` from next to `vibe-gui` (the Connecting screen shows the progress), checks its size and sha256 on the server, swaps it in and restarts the daemon. A server whose `vibed` is *newer* than the GUI is never downgraded: you get "Server has a newer vibed; update this app" instead. Running sessions are saved and come back as Exited; **Restart** resumes them. Then it runs `ssh -T -o BatchMode=yes -- <ssh-host> ~/.vibe/bin/vibed attach`, which starts the daemon if it isn't already running.
 
 If the connection drops, the GUI reconnects on its own (after 1 s, 2 s, 4 s… up to 30 s; **Reconnect** retries right away), and every terminal picks up where it left off.
 
