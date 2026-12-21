@@ -148,7 +148,7 @@ click() { # x y (window coordinates)
 key() { xdotool key --delay 80 "$@"; }
 
 click 360 285               # the demo card
-sleep 3
+sleep 5                     # the session list loads (＋ waits for it)
 click 276 107               # ＋ (session tab row): new session
 sleep 5                     # the agent edits; the watcher reports them
 
@@ -190,6 +190,15 @@ nav $CONNECTION
 shot 07-settings-connection-dark.png
 nav $AGENTS
 shot 08-settings-agents-dark.png
+click 1032 147              # Add agent
+sleep 1
+xdotool type --delay 40 mygemini
+click 760 254               # command
+xdotool type --delay 40 gemini
+sleep 0.5
+shot 08b-settings-agents-add.png
+click 983 467               # Cancel
+sleep 0.5
 nav $KEYS
 shot 09-settings-keybindings-dark.png
 click 620 147               # filter
