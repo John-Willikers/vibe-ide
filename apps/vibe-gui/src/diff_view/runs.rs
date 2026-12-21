@@ -52,7 +52,14 @@ fn strip_eol(text: &str) -> &str {
 /// win over earlier ones where they overlap.
 pub fn paint(text: &str, spans: &[Span]) -> Painted {
     let text = strip_eol(text);
-    let n = text.len();
+    // Nothing past MAX_COLUMNS chars is shown (each char is at least one
+    // column), so the style buffers stop there; one more char tells
+    // whether the "…" is needed.
+    let n = text
+        .char_indices()
+        .nth(MAX_COLUMNS + 1)
+        .map_or(text.len(), |(i, _)| i);
+    let text = &text[..n];
     let mut style = vec![0u16; n];
     let mut emph = vec![false; n];
     for s in spans {
@@ -236,6 +243,11 @@ mod tests {
         assert!(p.text.ends_with('…'));
         assert_eq!(p.runs.last().unwrap().end, p.text.len());
         assert_eq!(display_columns(&long), MAX_COLUMNS + 1);
+        // Spans far past the cut (a megabyte line) are clamped, not a panic.
+        let huge = "é".repeat(500_000);
+        let p = paint(&huge, &[syn(0, 1_000_000, 3), emph(999_000, 1_000_000)]);
+        assert_eq!(p.text.chars().count(), MAX_COLUMNS + 1);
+        assert_eq!(p.runs.len(), 2, "styled cut text + plain ellipsis");
     }
 
     #[test]

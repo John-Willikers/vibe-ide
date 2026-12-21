@@ -94,12 +94,6 @@ pub fn flatten(
             continue;
         }
         for ix in 0..len {
-            // A hunk header after another row is either drawn by the
-            // collapsed row above it (GitHub style, one band) or stale
-            // because that block was expanded: only the first one stays.
-            if ix > 0 && is_hunk_header(f, mode, ix) {
-                continue;
-            }
             out.push(PaintRow::Row { file, ix });
             let old = old_a == Some(ix);
             let new = new_a == Some(ix);
@@ -109,35 +103,6 @@ pub fn flatten(
         }
     }
     out
-}
-
-/// Whether row `ix` of `f` (in `mode`'s layout) is a hunk header.
-pub fn is_hunk_header(f: &FileDiff, mode: DiffMode, ix: usize) -> bool {
-    match mode {
-        DiffMode::Unified => f
-            .rows
-            .get(ix)
-            .is_some_and(|r| r.kind == RowKind::HunkHeader),
-        DiffMode::SideBySide => matches!(
-            f.split.get(ix),
-            Some(SplitRow::Full(r)) if r.kind == RowKind::HunkHeader
-        ),
-    }
-}
-
-/// The text of the hunk header right after row `ix`, which a collapsed
-/// row at `ix` shows in its band.
-pub fn next_hunk_header(f: &FileDiff, mode: DiffMode, ix: usize) -> Option<&str> {
-    if !is_hunk_header(f, mode, ix + 1) {
-        return None;
-    }
-    match mode {
-        DiffMode::Unified => f.rows.get(ix + 1).map(|r| r.text.as_str()),
-        DiffMode::SideBySide => match f.split.get(ix + 1) {
-            Some(SplitRow::Full(r)) => Some(r.text.as_str()),
-            _ => None,
-        },
-    }
 }
 
 /// Rows after which the old / new "no newline" markers go: the row with
@@ -395,18 +360,195 @@ pub fn max_columns(files: &[FileDiff]) -> usize {
 
 // ---- live updates ---------------------------------------------------------
 
-/// What a diff view watches in `SessionInfo.files`: path, status and
-/// churn of the shown file (`Some(path)`) or of every file (`None`).
-pub type Signature = Vec<(String, FileStatus, u32, u32)>;
+/// What a diff view watches in `SessionInfo.files` for one file: status,
+/// churn and the content stamp (which moves on any edit, even one keeping
+/// the counts, and for binaries).
+pub type FileSig = (FileStatus, u32, u32, u64);
+
+/// [`FileSig`] per path, sorted by path: of the shown file (`Some(path)`)
+/// or of every file (`None`).
+pub type Signature = Vec<(String, FileSig)>;
 
 pub fn signature(files: &[ChangedFile], path: Option<&str>) -> Signature {
     let mut sig: Signature = files
         .iter()
         .filter(|f| path.is_none_or(|p| p == f.path))
-        .map(|f| (f.path.clone(), f.status.clone(), f.additions, f.deletions))
+        .map(|f| {
+            (
+                f.path.clone(),
+                (f.status.clone(), f.additions, f.deletions, f.stamp),
+            )
+        })
         .collect();
     sig.sort_by(|a, b| a.0.cmp(&b.0));
     sig
+}
+
+/// Paths whose entry differs between two signatures: `(refetch, removed)`
+/// where `refetch` are new or changed paths and `removed` are gone.
+pub fn changed_paths(old: &Signature, new: &Signature) -> (Vec<String>, Vec<String>) {
+    let old_map: std::collections::HashMap<&str, &FileSig> =
+        old.iter().map(|(p, s)| (p.as_str(), s)).collect();
+    let new_map: std::collections::HashMap<&str, &FileSig> =
+        new.iter().map(|(p, s)| (p.as_str(), s)).collect();
+    let refetch = new
+        .iter()
+        .filter(|(p, s)| old_map.get(p.as_str()) != Some(&s))
+        .map(|(p, _)| p.clone())
+        .collect();
+    let removed = old
+        .iter()
+        .filter(|(p, _)| !new_map.contains_key(p.as_str()))
+        .map(|(p, _)| p.clone())
+        .collect();
+    (refetch, removed)
+}
+
+/// "All changes" order: path, case-insensitively, then exactly.
+pub fn sort_files(files: &mut [FileDiff]) {
+    files.sort_by(|a, b| {
+        a.path
+            .to_lowercase()
+            .cmp(&b.path.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+/// Replace (or insert, or with `None` remove) `path`'s diff in `files`,
+/// keeping [`sort_files`] order.
+pub fn merge_file(files: &mut Vec<FileDiff>, path: &str, new: Option<FileDiff>) {
+    files.retain(|f| f.path != path);
+    if let Some(f) = new {
+        files.push(f);
+        sort_files(files);
+    }
+}
+
+// ---- remembered expansions ----------------------------------------------
+
+/// An expanded range `(old_start, new_start, count)` (1-based starts).
+pub type Range3 = (u32, u32, u32);
+
+/// The `ExpandDiff` requests that re-apply `ranges` to fresh `rows`: each
+/// range whose start still lies in a collapsed block with the same old/new
+/// alignment, clamped to that block. Ranges that no longer fit are dropped.
+pub fn reapply_plan<R: LayoutRow>(rows: &[R], ranges: &[Range3]) -> Vec<Range3> {
+    let mut plan: Vec<Range3> = Vec::new();
+    for &(start_old, start_new, count) in ranges {
+        let hit = rows.iter().find_map(|r| {
+            let (o, n, c) = r.collapsed()?;
+            let inside = (o..o.saturating_add(c)).contains(&start_old);
+            let aligned = start_old.checked_sub(o) == start_new.checked_sub(n);
+            (inside && aligned).then(|| (start_old, start_new, count.min(o + c - start_old)))
+        });
+        if let Some(r) = hit
+            && r.2 > 0
+            && !plan.contains(&r)
+        {
+            plan.push(r);
+        }
+    }
+    plan
+}
+
+// ---- scroll anchors -------------------------------------------------------
+
+/// What the top of the list shows, by content rather than pixels, so a
+/// refetch or an expansion above can keep it in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    pub path: String,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+}
+
+/// `(old, new)` line numbers of row `ix` of `f` (a collapsed row: its
+/// first hidden lines), plus the collapsed count.
+fn row_lines(f: &FileDiff, mode: DiffMode, ix: usize) -> (Option<u32>, Option<u32>, u32) {
+    let of = |r: &DiffRow| {
+        let c = match r.kind {
+            RowKind::Collapsed { count } => count,
+            _ => 1,
+        };
+        (r.old_line, r.new_line, c)
+    };
+    match mode {
+        DiffMode::Unified => f.rows.get(ix).map_or((None, None, 0), of),
+        DiffMode::SideBySide => match f.split.get(ix) {
+            Some(SplitRow::Full(r)) => of(r),
+            Some(SplitRow::Pair { left, right }) => (
+                left.as_ref().and_then(|r| r.old_line),
+                right.as_ref().and_then(|r| r.new_line),
+                1,
+            ),
+            None => (None, None, 0),
+        },
+    }
+}
+
+/// The anchor for paint row `top`: the first row from there on that has a
+/// line number, in the file it belongs to.
+pub fn anchor_at(
+    files: &[FileDiff],
+    mode: DiffMode,
+    rows: &[PaintRow],
+    top: usize,
+) -> Option<Anchor> {
+    for r in rows.get(top..)? {
+        let (file, lines) = match *r {
+            PaintRow::Row { file, ix } => (file, Some(row_lines(files.get(file)?, mode, ix))),
+            PaintRow::FileHeader { file } => (file, None),
+            _ => continue,
+        };
+        let path = files.get(file)?.path.clone();
+        match lines {
+            Some((None, None, _)) => continue,
+            Some((old, new, _)) => return Some(Anchor { path, old, new }),
+            None => {
+                return Some(Anchor {
+                    path,
+                    old: None,
+                    new: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The paint row that best matches `a`: in its file, the first row whose
+/// line (new side preferred) reaches the anchor's, or that collapses it;
+/// else the file's header (or first row).
+pub fn find_anchor(
+    files: &[FileDiff],
+    mode: DiffMode,
+    rows: &[PaintRow],
+    a: &Anchor,
+) -> Option<usize> {
+    let file_ix = files.iter().position(|f| f.path == a.path)?;
+    let f = &files[file_ix];
+    let mut first = None;
+    for (i, r) in rows.iter().enumerate() {
+        match *r {
+            PaintRow::FileHeader { file } if file == file_ix => {
+                first.get_or_insert(i);
+            }
+            PaintRow::Row { file, ix } if file == file_ix => {
+                first.get_or_insert(i);
+                let (old, new, count) = row_lines(f, mode, ix);
+                let reach = |line: Option<u32>, want: Option<u32>| match (line, want) {
+                    (Some(l), Some(w)) => Some(l.saturating_add(count.saturating_sub(1)) >= w),
+                    _ => None,
+                };
+                let hit = reach(new, a.new).or_else(|| reach(old, a.old));
+                if hit == Some(true) {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    first
 }
 
 /// The status of `path` in the session's changed files.
@@ -496,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn hunk_headers_after_other_rows_merge_into_the_band() {
+    fn every_hunk_header_is_kept() {
         let h2 = row(RowKind::HunkHeader, None, None, "@@ -9,2 +9,2 @@");
         let f = file(
             vec![hunk(), ctx(1, 1), collapsed_row(2, 2, 7), h2, ctx(9, 9)],
@@ -505,41 +647,7 @@ mod tests {
         let rows = flatten(std::slice::from_ref(&f), DiffMode::Unified, false, |_| {
             false
         });
-        let ixs: Vec<usize> = rows
-            .iter()
-            .map(|r| match r {
-                PaintRow::Row { ix, .. } => *ix,
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(ixs, [0, 1, 2, 4], "the second header is drawn by row 2");
-        assert_eq!(
-            next_hunk_header(&f, DiffMode::Unified, 2),
-            Some("@@ -9,2 +9,2 @@")
-        );
-        assert_eq!(next_hunk_header(&f, DiffMode::Unified, 1), None);
-        let s = file(
-            vec![],
-            vec![
-                SplitRow::Full(hunk()),
-                SplitRow::make_collapsed(2, 2, 7),
-                SplitRow::Full(row(RowKind::HunkHeader, None, None, "@@ x @@")),
-            ],
-        );
-        assert_eq!(
-            flatten(
-                std::slice::from_ref(&s),
-                DiffMode::SideBySide,
-                false,
-                |_| false
-            )
-            .len(),
-            2
-        );
-        assert_eq!(
-            next_hunk_header(&s, DiffMode::SideBySide, 1),
-            Some("@@ x @@")
-        );
+        assert_eq!(rows.len(), 5);
     }
 
     #[test]
@@ -891,6 +999,7 @@ mod tests {
             deletions: d,
             agents: vec![],
             uncertain: false,
+            stamp: 0,
         }
     }
 
@@ -912,6 +1021,119 @@ mod tests {
         let reordered = [changed("b", 2, 2), changed("a", 1, 0)];
         assert_eq!(signature(&before, None), signature(&reordered, None));
         assert_ne!(signature(&before, Some("a")), signature(&[], Some("a")));
+    }
+
+    #[test]
+    fn same_counts_different_stamp_is_a_change() {
+        // Re-editing a line (+1 −1 again) or re-saving an image (0/0).
+        let mut a = changed("a.rs", 1, 1);
+        a.stamp = 10;
+        let mut b = a.clone();
+        b.stamp = 11;
+        assert_ne!(
+            signature(&[a.clone()], Some("a.rs")),
+            signature(&[b], Some("a.rs"))
+        );
+        let mut img = changed("logo.png", 0, 0);
+        img.stamp = 5;
+        let mut img2 = img.clone();
+        img2.stamp = 6;
+        assert_ne!(signature(&[img], None), signature(&[img2], None));
+    }
+
+    #[test]
+    fn changed_paths_lists_new_changed_and_removed() {
+        let mut a2 = changed("a", 1, 0);
+        a2.stamp = 9;
+        let old = signature(
+            &[changed("a", 1, 0), changed("b", 1, 0), changed("c", 2, 0)],
+            None,
+        );
+        let new = signature(&[a2, changed("c", 2, 0), changed("d", 1, 0)], None);
+        let (refetch, removed) = changed_paths(&old, &new);
+        assert_eq!(refetch, ["a", "d"]);
+        assert_eq!(removed, ["b"]);
+        assert_eq!(changed_paths(&new, &new), (vec![], vec![]));
+    }
+
+    #[test]
+    fn merge_file_replaces_inserts_and_removes_in_order() {
+        let named = |p: &str, n: u32| {
+            let mut f = file(vec![ctx(n, n)], vec![]);
+            f.path = p.into();
+            f
+        };
+        let mut files = vec![named("B.rs", 1), named("c.rs", 1)];
+        merge_file(&mut files, "a.rs", Some(named("a.rs", 1)));
+        merge_file(&mut files, "c.rs", Some(named("c.rs", 7)));
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "B.rs", "c.rs"]);
+        assert_eq!(files[2].rows[0].old_line, Some(7));
+        merge_file(&mut files, "B.rs", None);
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn reapply_plan_keeps_ranges_that_still_fit() {
+        // Fresh rows after a refetch: one block 10..60 (new 12..62).
+        let rows = vec![ctx(1, 1), collapsed_row(10, 12, 50), ctx(60, 62)];
+        let ranges = [
+            (10, 12, 20), // top of the block: fits
+            (40, 42, 30), // runs past the block's end: clamped to 20
+            (5, 5, 3),    // now visible context: dropped
+            (20, 20, 5),  // misaligned (an edit moved the new side): dropped
+            (10, 12, 20), // duplicate
+        ];
+        assert_eq!(reapply_plan(&rows, &ranges), [(10, 12, 20), (40, 42, 20)]);
+        assert!(reapply_plan::<DiffRow>(&[], &ranges).is_empty());
+    }
+
+    #[test]
+    fn anchors_survive_rows_moving() {
+        let f = file(
+            vec![
+                hunk(),
+                ctx(1, 1),
+                collapsed_row(2, 2, 20),
+                ctx(22, 22),
+                ctx(23, 23),
+            ],
+            vec![],
+        );
+        let files = vec![f];
+        let rows = flatten(&files, DiffMode::Unified, true, |_| false);
+        // rows: header, hunk, 1, collapsed, 22, 23
+        let a = anchor_at(&files, DiffMode::Unified, &rows, 4).unwrap();
+        assert_eq!((a.old, a.new), (Some(22), Some(22)));
+        // The hunk header has no line: skipped to the next row.
+        let h = anchor_at(&files, DiffMode::Unified, &rows, 1).unwrap();
+        assert_eq!(h.new, Some(1));
+        // Expand the block: line 22 is now 20 rows further down.
+        let mut files2 = files.clone();
+        let got: Vec<DiffRow> = (2..22).map(|l| ctx(l, l)).collect();
+        assert!(splice_expanded(&mut files2[0].rows, 2, 2, got));
+        let rows2 = flatten(&files2, DiffMode::Unified, true, |_| false);
+        let i = find_anchor(&files2, DiffMode::Unified, &rows2, &a).unwrap();
+        assert_eq!(i, 4 + 19);
+        // A line inside a collapsed block anchors on the block.
+        let inside = Anchor {
+            path: "a.rs".into(),
+            old: Some(10),
+            new: Some(10),
+        };
+        assert_eq!(
+            find_anchor(&files, DiffMode::Unified, &rows, &inside),
+            Some(3)
+        );
+        // Unknown file: none; a header anchor: the header.
+        let gone = Anchor {
+            path: "zz".into(),
+            old: None,
+            new: None,
+        };
+        assert_eq!(find_anchor(&files, DiffMode::Unified, &rows, &gone), None);
+        let hdr = anchor_at(&files, DiffMode::Unified, &rows, 0).unwrap();
+        assert_eq!(find_anchor(&files, DiffMode::Unified, &rows, &hdr), Some(0));
     }
 
     #[test]
@@ -985,11 +1207,11 @@ mod tests {
                 assert!(rounds < 10);
             }
             let flat = flatten(std::slice::from_ref(&f), mode, false, |_| false);
-            // 59 unchanged + 1 removed + 1 added (unified) / 60 pairs (split);
-            // the hunk header is stale once its gap is expanded.
+            // 59 unchanged + 1 removed + 1 added (unified) / 60 pairs (split),
+            // plus the hunk header.
             let expected = match mode {
-                DiffMode::Unified => 61,
-                DiffMode::SideBySide => 60,
+                DiffMode::Unified => 62,
+                DiffMode::SideBySide => 61,
             };
             assert_eq!(flat.len(), expected, "{mode:?}");
             assert_eq!(max_line_number(&[f]), 60);

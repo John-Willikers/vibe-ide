@@ -16,4 +16,4 @@ pub mod settings;
 mod view;
 
 pub use image_view::{ImageSource, ImageView, ImageViewEvent};
-pub use view::{DiffTarget, DiffView, DiffViewEvent};
+pub use view::{DiffTarget, DiffView, DiffViewEvent, KEY_CONTEXT, tone_color};

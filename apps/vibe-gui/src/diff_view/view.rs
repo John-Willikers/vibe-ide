@@ -12,23 +12,27 @@
 //! ```
 //!
 //! Rows come from `GetDiff` in the chosen layout (`DiffMode`); a collapsed
-//! block expands in place via `ExpandDiff`. The view refetches (debounced)
-//! when the session's file list says the file changed. Line text scrolls
-//! horizontally (shift+wheel or a horizontal wheel) under fixed gutters.
-//! The paint model is pure: [`super::model`] and [`super::runs`].
+//! block expands in place via `ExpandDiff`, and expanded ranges are
+//! re-applied after a refetch. The view refetches (debounced) when the
+//! session's file list says a shown file changed (counts, status or
+//! content stamp); "All changes" refetches only the files that changed.
+//! Refetches and expansions keep the first visible line in place. Line
+//! text scrolls horizontally (shift+wheel, a horizontal wheel, ←/→) under
+//! fixed gutters; PgUp/PgDn/Home/End/↑/↓ scroll; Escape closes. The paint
+//! model is pure: [`super::model`] and [`super::runs`].
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, EventEmitter, Font, FontFallbacks, FontFeatures, FontStyle,
-    FontWeight, HighlightStyle, Hsla, IsZero, Pixels, Render, ScrollEvent, SharedString,
-    StyledText, Task, UniformListScrollHandle, Window, canvas, div, px, relative, rgba,
-    uniform_list,
+    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks,
+    FontFeatures, FontStyle, FontWeight, HighlightStyle, Hsla, IsZero, KeyDownEvent, MouseButton,
+    Pixels, Render, ScrollEvent, ScrollStrategy, SharedString, StyledText, Task,
+    UniformListScrollHandle, Window, canvas, div, point, px, relative, rgba, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Selectable, Sizable,
@@ -38,16 +42,16 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    ChangedFile, ClientMsg, DiffMode, DiffRow, FileDiff, RowKind, ServerMsg, SplitRow,
+    ChangedFile, ClientMsg, DiffMode, DiffRow, FileDiff, FileStatus, RowKind, ServerMsg, SplitRow,
 };
 
 use crate::backend::{Backend, error_text};
 use crate::logic::files::{self, FileTone};
 use crate::logic::{Debounce, Generation};
 
-use super::model::{self, Expand, LayoutRow, Notice, PaintRow, Signature};
+use super::model::{self, Expand, LayoutRow, Notice, PaintRow, Range3, Signature};
 use super::palette as pal;
-use super::runs;
+use super::runs::{self, Painted};
 use super::settings::{DiffLayout, GuiSettings};
 
 /// Height of every list row (uniform_list needs one height).
@@ -57,8 +61,14 @@ const FONT_SIZE: f32 = 12.5;
 const GUTTER_PAD: f32 = 8.0;
 /// Left padding of the code text.
 const CODE_PAD: f32 = 6.0;
-/// Refetch this long after the file list says the file changed.
+/// Refetch this long after the file list says a file changed.
 const REFETCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// ←/→ scroll this many columns.
+const H_STEP_COLS: f32 = 8.0;
+/// The paint cache is dropped when it grows past this many rows.
+const PAINT_CACHE_MAX: usize = 4_096;
+/// Key context of a focused diff or image view.
+pub const KEY_CONTEXT: &str = "VibeDiff";
 
 fn c(hex: u32) -> Hsla {
     rgba(hex).into()
@@ -102,6 +112,14 @@ struct Metrics {
     cw: Pixels,
 }
 
+/// Which text of a paint row a cache entry holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Cell3 {
+    Unified,
+    Left,
+    Right,
+}
+
 pub struct DiffView {
     backend: Option<Backend>,
     session_id: String,
@@ -121,20 +139,40 @@ pub struct DiffView {
     /// Last request failure while rows are shown.
     error: Option<SharedString>,
     fetching: bool,
-    /// Bumped per `GetDiff`: replies (and expands) from older fetches are dropped.
+    /// Bumped per full `GetDiff`: replies (and expands, per-file fetches)
+    /// from older fetches are dropped.
     fetch_gen: Generation,
+    /// Per-path fetches ("All changes"): only the newest reply per path counts.
+    path_seq: HashMap<String, u64>,
+    next_path_seq: u64,
     signature: Signature,
     refetch: Debounce,
     refetch_task: Option<Task<()>>,
+    /// Expand requests in flight: `(path, old_start, new_start)`.
+    expanding: HashSet<(String, u32, u32)>,
+    /// Ranges the user expanded, per path, re-applied after a refetch.
+    expanded: HashMap<String, Vec<Range3>>,
     scroll: UniformListScrollHandle,
     /// How far the code text is scrolled right.
     h_offset: Pixels,
     /// Width of the list, measured at paint.
     list_w: Rc<Cell<Pixels>>,
     metrics: Option<Metrics>,
+    /// Painted text per `(file, row, cell)`; cleared whenever rows change.
+    painted: RefCell<HashMap<(usize, usize, Cell3), Rc<Painted>>>,
+    focus: FocusHandle,
+    focus_pending: bool,
+    /// A `scroll_to_row` the list hasn't laid out yet.
+    pending_top: Option<usize>,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffView {}
+
+impl Focusable for DiffView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 fn mode_of(layout: DiffLayout) -> DiffMode {
     match layout {
@@ -169,12 +207,20 @@ impl DiffView {
             error: None,
             fetching: false,
             fetch_gen: Generation::default(),
+            path_seq: HashMap::new(),
+            next_path_seq: 0,
             refetch: Debounce::default(),
             refetch_task: None,
+            expanding: HashSet::new(),
+            expanded: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
             h_offset: px(0.),
             list_w: Rc::new(Cell::new(px(0.))),
             metrics: None,
+            painted: RefCell::new(HashMap::new()),
+            focus: cx.focus_handle(),
+            focus_pending: true,
+            pending_top: None,
         };
         v.fetch(cx);
         v
@@ -188,25 +234,48 @@ impl DiffView {
         &self.target
     }
 
+    /// Take keyboard focus the next time the view is drawn.
+    pub fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.focus_pending = true;
+        cx.notify();
+    }
+
     /// New connection (or none). Refetches when connected.
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         self.backend = backend;
         self.fetch_gen.bump();
         self.fetching = false;
+        self.expanding.clear();
         if self.backend.is_some() {
             self.fetch(cx);
         }
         cx.notify();
     }
 
-    /// The session's changed files moved: refetch (debounced) when the
-    /// shown file (or, for "All changes", any file) changed.
+    /// The session's changed files moved: refetch (debounced) what
+    /// changed, by counts, status or content stamp.
     pub fn on_files(&mut self, changed: &[ChangedFile], cx: &mut Context<Self>) {
         let sig = model::signature(changed, self.target.path());
         if sig == self.signature {
             return;
         }
-        self.signature = sig;
+        let old = std::mem::replace(&mut self.signature, sig);
+        let (refetch, removed) = model::changed_paths(&old, &self.signature);
+        if self.target == DiffTarget::All && matches!(self.load, Load::Ready) {
+            // Gone files go now; changed ones are fetched one by one.
+            if !removed.is_empty() {
+                self.mutate_keeping_top(|this| {
+                    for p in &removed {
+                        model::merge_file(&mut this.files, p, None);
+                        this.expanded.remove(p);
+                    }
+                });
+                cx.notify();
+            }
+            if refetch.is_empty() {
+                return;
+            }
+        }
         if !self.refetch.request() {
             return;
         }
@@ -214,9 +283,22 @@ impl DiffView {
             cx.background_executor().timer(REFETCH_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| {
                 this.refetch.fire();
-                this.fetch(cx);
+                this.refresh(old, cx);
             });
         }));
+    }
+
+    /// After the debounce: everything for one file (or while nothing is
+    /// loaded yet), else only the paths that changed since `since`.
+    fn refresh(&mut self, since: Signature, cx: &mut Context<Self>) {
+        if self.target != DiffTarget::All || !matches!(self.load, Load::Ready) {
+            self.fetch(cx);
+            return;
+        }
+        let (refetch, _) = model::changed_paths(&since, &self.signature);
+        for p in refetch {
+            self.fetch_path(p, cx);
+        }
     }
 
     fn fetch(&mut self, cx: &mut Context<Self>) {
@@ -229,6 +311,7 @@ impl DiffView {
         let mode = mode_of(self.layout);
         let token = self.fetch_gen.bump();
         self.fetching = true;
+        self.expanding.clear();
         let fut = b.request(ClientMsg::GetDiff {
             session_id: self.session_id.clone(),
             path: self.target.path().map(str::to_owned),
@@ -242,9 +325,52 @@ impl DiffView {
                 }
                 this.fetching = false;
                 match reply {
-                    Ok(ServerMsg::DiffResult(r)) => this.set_files(r.files, mode),
+                    Ok(ServerMsg::DiffResult(r)) => {
+                        this.set_files(r.files, mode);
+                        this.reapply_expansions(None, cx);
+                    }
                     Ok(other) => this.fail(format!("unexpected reply: {other:?}")),
                     Err(e) => this.fail(error_text(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "All changes": refetch one file and merge it in.
+    fn fetch_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let mode = self.files_mode;
+        let token = self.fetch_gen.current();
+        self.next_path_seq += 1;
+        let seq = self.next_path_seq;
+        self.path_seq.insert(path.clone(), seq);
+        let fut = b.request(ClientMsg::GetDiff {
+            session_id: self.session_id.clone(),
+            path: Some(path.clone()),
+            mode,
+        });
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.fetch_gen.is_current(token)
+                    || this.files_mode != mode
+                    || this.path_seq.get(&path) != Some(&seq)
+                {
+                    return;
+                }
+                this.path_seq.remove(&path);
+                match reply {
+                    Ok(ServerMsg::DiffResult(r)) => {
+                        let fresh = r.files.into_iter().find(|f| f.path == path);
+                        this.mutate_keeping_top(|this| {
+                            model::merge_file(&mut this.files, &path, fresh)
+                        });
+                        this.reapply_expansions(Some(&path), cx);
+                    }
+                    Ok(other) => this.error = Some(format!("unexpected reply: {other:?}").into()),
+                    Err(e) => this.error = Some(error_text(&e).into()),
                 }
                 cx.notify();
             });
@@ -263,21 +389,46 @@ impl DiffView {
         if let DiffTarget::File(p) = &self.target {
             files.retain(|f| &f.path == p);
         } else {
-            files.sort_by(|a, b| {
-                a.path
-                    .to_lowercase()
-                    .cmp(&b.path.to_lowercase())
-                    .then_with(|| a.path.cmp(&b.path))
-            });
+            model::sort_files(&mut files);
         }
         if mode != self.files_mode {
             self.h_offset = px(0.);
         }
-        self.files = files;
-        self.files_mode = mode;
+        self.mutate_keeping_top(|this| {
+            this.files = files;
+            this.files_mode = mode;
+        });
         self.load = Load::Ready;
         self.error = None;
+    }
+
+    /// Apply `f` to the files, rebuild the rows, and scroll so the line
+    /// that was at the top stays there (by line numbers, not pixels).
+    fn mutate_keeping_top(&mut self, f: impl FnOnce(&mut Self)) {
+        let top = self.top_row();
+        let anchor = model::anchor_at(&self.files, self.files_mode, &self.rows, top);
+        f(self);
         self.recompute();
+        if let Some(a) = anchor
+            && let Some(i) = model::find_anchor(&self.files, self.files_mode, &self.rows, &a)
+            && i != top
+        {
+            self.scroll_to_row(i);
+        }
+    }
+
+    /// Index of the first visible row (a scroll requested but not laid out
+    /// yet counts).
+    fn top_row(&self) -> usize {
+        self.pending_top.unwrap_or_else(|| {
+            let y = -self.scroll.0.borrow().base_handle.offset().y;
+            (f32::from(y.max(px(0.))) / ROW_H) as usize
+        })
+    }
+
+    fn scroll_to_row(&mut self, i: usize) {
+        self.pending_top = Some(i);
+        self.scroll.scroll_to_item(i, ScrollStrategy::Top);
     }
 
     /// Stats, gutter width, line widths and paint rows from `files`.
@@ -297,6 +448,7 @@ impl DiffView {
             self.target == DiffTarget::All,
             |i| folded.contains(&files[i].path),
         );
+        self.painted.borrow_mut().clear();
     }
 
     fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
@@ -332,6 +484,7 @@ impl DiffView {
             self.folded.clear();
         }
         self.rebuild_rows();
+        self.scroll_to_row(0);
         cx.notify();
     }
 
@@ -348,9 +501,44 @@ impl DiffView {
         let Some((o, n, c)) = self.collapsed_at(file, ix) else {
             return;
         };
-        let Some(b) = &self.backend else { return };
-        let (old_start, new_start, count) = model::expand_range(o, n, c, which);
         let path = self.files[file].path.clone();
+        self.request_expand(path, model::expand_range(o, n, c, which), cx);
+    }
+
+    /// Re-expand what the user had expanded, after fresh rows arrived for
+    /// `path` (or every file). Ranges that no longer fit are forgotten.
+    fn reapply_expansions(&mut self, path: Option<&str>, cx: &mut Context<Self>) {
+        let mut plans = Vec::new();
+        for f in &self.files {
+            if path.is_some_and(|p| p != f.path) {
+                continue;
+            }
+            let Some(ranges) = self.expanded.get(&f.path) else {
+                continue;
+            };
+            let plan = match self.files_mode {
+                DiffMode::Unified => model::reapply_plan(&f.rows, ranges),
+                DiffMode::SideBySide => model::reapply_plan(&f.split, ranges),
+            };
+            plans.push((f.path.clone(), plan));
+        }
+        for (p, plan) in plans {
+            self.expanded.remove(&p);
+            for r in plan {
+                self.request_expand(p.clone(), r, cx);
+            }
+        }
+    }
+
+    /// `ExpandDiff` for `range` of `path`; a duplicate of one in flight
+    /// is ignored. On success the range is remembered for refetches.
+    fn request_expand(&mut self, path: String, range: Range3, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let (old_start, new_start, count) = range;
+        let key = (path.clone(), old_start, new_start);
+        if count == 0 || !self.expanding.insert(key.clone()) {
+            return;
+        }
         let mode = self.files_mode;
         let token = self.fetch_gen.current();
         let fut = b.request(ClientMsg::ExpandDiff {
@@ -361,31 +549,39 @@ impl DiffView {
             count,
             mode,
         });
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
             let _ = this.update(cx, |this, cx| {
-                // A refetch or layout change since: these rows are stale.
+                // A refetch or layout change since: these rows are stale
+                // (and `expanding` was reset).
                 if !this.fetch_gen.is_current(token) || this.files_mode != mode {
                     return;
                 }
+                this.expanding.remove(&key);
                 match reply {
                     Ok(ServerMsg::DiffRows { rows, split, .. }) => {
-                        let Some(f) = this.files.iter_mut().find(|f| f.path == path) else {
-                            return;
-                        };
-                        let spliced = match mode {
-                            DiffMode::Unified => {
-                                model::splice_expanded(&mut f.rows, old_start, new_start, rows)
+                        let mut spliced = false;
+                        this.mutate_keeping_top(|this| {
+                            if let Some(f) = this.files.iter_mut().find(|f| f.path == path) {
+                                spliced = match mode {
+                                    DiffMode::Unified => model::splice_expanded(
+                                        &mut f.rows,
+                                        old_start,
+                                        new_start,
+                                        rows,
+                                    ),
+                                    DiffMode::SideBySide => model::splice_expanded(
+                                        &mut f.split,
+                                        old_start,
+                                        new_start,
+                                        split,
+                                    ),
+                                };
                             }
-                            DiffMode::SideBySide => {
-                                model::splice_expanded(&mut f.split, old_start, new_start, split)
-                            }
-                        };
+                        });
                         if spliced {
-                            this.recompute();
-                        } else {
-                            // The file changed under us: get fresh rows.
-                            this.fetch(cx);
+                            this.expanded.entry(path).or_default().push(range);
                         }
                     }
                     Ok(other) => this.error = Some(format!("unexpected reply: {other:?}").into()),
@@ -397,7 +593,7 @@ impl DiffView {
         .detach();
     }
 
-    // ---- geometry ----------------------------------------------------------
+    // ---- geometry and scrolling ------------------------------------------------
 
     fn metrics(&mut self, window: &Window) -> Metrics {
         if let Some(m) = &self.metrics {
@@ -448,8 +644,18 @@ impl DiffView {
         (content - self.code_viewport(cw)).max(px(0.))
     }
 
+    fn scroll_h(&mut self, dx: Pixels, cx: &mut Context<Self>) -> bool {
+        let Some(m) = &self.metrics else { return false };
+        let next = (self.h_offset + dx).clamp(px(0.), self.max_h_offset(m.cw));
+        if next == self.h_offset {
+            return false;
+        }
+        self.h_offset = next;
+        cx.notify();
+        true
+    }
+
     fn on_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
-        let Some(m) = &self.metrics else { return };
         let d = ev.delta.pixel_delta(px(ROW_H));
         // shift+wheel arrives as a horizontal delta on Linux; map a plain
         // vertical one with shift held too (other platforms).
@@ -460,13 +666,62 @@ impl DiffView {
         } else {
             return;
         };
-        let max = self.max_h_offset(m.cw);
-        let next = (self.h_offset - dx).clamp(px(0.), max);
-        if next != self.h_offset {
-            self.h_offset = next;
-            cx.notify();
+        self.scroll_h(-dx, cx);
+        cx.stop_propagation();
+    }
+
+    /// Scroll the list to `y` (0 = top, more = further down), clamped.
+    fn scroll_v_to(
+        &mut self,
+        y: impl FnOnce(Pixels, Pixels, Pixels) -> Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let h = self.scroll.0.borrow().base_handle.clone();
+        let off = h.offset();
+        let max = h.max_offset().y.max(px(0.));
+        let page = (h.bounds().size.height - px(ROW_H)).max(px(ROW_H));
+        let next = y(-off.y, page, max).clamp(px(0.), max);
+        h.set_offset(point(off.x, -next));
+        self.pending_top = None;
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        let row = px(ROW_H);
+        let cw = self.metrics.as_ref().map_or(px(8.), |m| m.cw);
+        match ks.key.as_str() {
+            "escape" => cx.emit(DiffViewEvent::Close),
+            "pagedown" | "space" => self.scroll_v_to(|y, page, _| y + page, cx),
+            "pageup" => self.scroll_v_to(|y, page, _| y - page, cx),
+            "home" => self.scroll_v_to(|_, _, _| px(0.), cx),
+            "end" => self.scroll_v_to(|_, _, max| max, cx),
+            "down" => self.scroll_v_to(|y, _, _| y + row, cx),
+            "up" => self.scroll_v_to(|y, _, _| y - row, cx),
+            "right" => {
+                self.scroll_h(cw * H_STEP_COLS, cx);
+            }
+            "left" => {
+                self.scroll_h(-cw * H_STEP_COLS, cx);
+            }
+            _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Painted text of one cell, cached until the rows change.
+    fn painted(&self, file: usize, ix: usize, cell: Cell3, r: &DiffRow) -> Rc<Painted> {
+        let mut cache = self.painted.borrow_mut();
+        if cache.len() > PAINT_CACHE_MAX {
+            cache.clear();
+        }
+        cache
+            .entry((file, ix, cell))
+            .or_insert_with(|| Rc::new(runs::paint(&r.text, &r.highlights)))
+            .clone()
     }
 
     // ---- rendering -----------------------------------------------------------
@@ -517,7 +772,7 @@ impl DiffView {
                     .child(churn(a, d, cx));
             }
         }
-        if self.fetching && matches!(self.load, Load::Ready) {
+        if (self.fetching || !self.expanding.is_empty()) && matches!(self.load, Load::Ready) {
             left = left.child(Spinner::new().xsmall());
         }
         if let Some(e) = &self.error {
@@ -571,7 +826,7 @@ impl DiffView {
             let deleted = self
                 .files
                 .first()
-                .is_some_and(|f| f.status == vibe_proto::FileStatus::Deleted);
+                .is_some_and(|f| f.status == FileStatus::Deleted);
             if !deleted {
                 let path = path.clone();
                 right = right.child(
@@ -591,7 +846,7 @@ impl DiffView {
                 .ghost()
                 .xsmall()
                 .icon(IconName::Close)
-                .tooltip("Close diff")
+                .tooltip("Close diff (Esc)")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffViewEvent::Close))),
         );
         h_flex()
@@ -619,7 +874,7 @@ impl DiffView {
         let deleted = self
             .files
             .first()
-            .is_some_and(|f| f.status == vibe_proto::FileStatus::Deleted);
+            .is_some_and(|f| f.status == FileStatus::Deleted);
         v_flex()
             .size_full()
             .items_center()
@@ -644,6 +899,8 @@ impl DiffView {
     }
 
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        // The list is laying out: any requested scroll has been applied.
+        self.pending_top = None;
         let Some(m) = self.metrics.clone() else {
             return Vec::new();
         };
@@ -669,32 +926,7 @@ impl DiffView {
         match row {
             PaintRow::Gap => base.into_any_element(),
             PaintRow::FileHeader { file } => self.render_file_header(i, file, cx),
-            PaintRow::Notice { file, notice } => {
-                let (text, open) = match notice {
-                    Notice::Binary => ("Binary file changed", true),
-                    Notice::TooLarge => ("File too large to diff", true),
-                    Notice::NoChanges => ("No line changes", false),
-                };
-                let path = self.files[file].path.clone();
-                base.pl(g.gutter + g.gutter)
-                    .gap_2()
-                    .text_color(c(pal::MUTED))
-                    .child(div().italic().child(text))
-                    .when(open, |el| {
-                        el.child(
-                            div()
-                                .id(("notice-open", i))
-                                .cursor_pointer()
-                                .text_color(c(pal::LINK))
-                                .hover(|s| s.underline())
-                                .child("View file")
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(DiffViewEvent::FocusFile(path.clone()))
-                                })),
-                        )
-                    })
-                    .into_any_element()
-            }
+            PaintRow::Notice { file, notice } => self.render_notice(base, i, file, notice, g, cx),
             PaintRow::NoNewline { file: _, old, new } => {
                 let marker = || {
                     div()
@@ -737,12 +969,14 @@ impl DiffView {
                             RowKind::Collapsed { count } => {
                                 self.collapsed_row(base, i, file, ix, count, g.gutter * 2., cx)
                             }
-                            _ => base
-                                .bg(line_bg(&r.kind))
-                                .child(gutter_cell(r.old_line, &r.kind, g.gutter))
-                                .child(gutter_cell(r.new_line, &r.kind, g.gutter))
-                                .child(code_cell(r, g))
-                                .into_any_element(),
+                            _ => {
+                                let p = self.painted(file, ix, Cell3::Unified, r);
+                                base.bg(line_bg(&r.kind))
+                                    .child(gutter_cell(r.old_line, &r.kind, g.gutter))
+                                    .child(gutter_cell(r.new_line, &r.kind, g.gutter))
+                                    .child(code_cell(r, &p, g))
+                                    .into_any_element()
+                            }
                         }
                     }
                     DiffMode::SideBySide => match f.split.get(ix) {
@@ -753,19 +987,69 @@ impl DiffView {
                             }
                             _ => hunk_row(base, r, g.gutter + g.sign),
                         },
-                        Some(SplitRow::Pair { left, right }) => base
-                            .child(split_half(left.as_ref(), true, g).w(relative(0.5)))
-                            .child(
-                                split_half(right.as_ref(), false, g)
-                                    .flex_1()
-                                    .border_l_1()
-                                    .border_color(c(pal::FILLER_BG)),
-                            )
-                            .into_any_element(),
+                        Some(SplitRow::Pair { left, right }) => {
+                            let l = left
+                                .as_ref()
+                                .map(|r| (r, self.painted(file, ix, Cell3::Left, r)));
+                            let rt = right
+                                .as_ref()
+                                .map(|r| (r, self.painted(file, ix, Cell3::Right, r)));
+                            base.child(split_half(l, true, g).w(relative(0.5)))
+                                .child(
+                                    split_half(rt, false, g)
+                                        .flex_1()
+                                        .border_l_1()
+                                        .border_color(c(pal::FILLER_BG)),
+                                )
+                                .into_any_element()
+                        }
                     },
                 }
             }
         }
+    }
+
+    /// "Binary file changed" / "File too large to diff" in "All changes",
+    /// with a link: images open their before/after tab ("View image"),
+    /// other files the plain file view ("Open file"); none when deleted.
+    fn render_notice(
+        &self,
+        base: gpui::Stateful<gpui::Div>,
+        i: usize,
+        file: usize,
+        notice: Notice,
+        g: &Geo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let f = &self.files[file];
+        let text = match notice {
+            Notice::Binary => "Binary file changed",
+            Notice::TooLarge => "File too large to diff",
+            Notice::NoChanges => "No line changes",
+        };
+        let image = super::image::image_kind(&f.path).is_some();
+        let link = match notice {
+            Notice::NoChanges => None,
+            _ if image => Some(("View image", DiffViewEvent::FocusFile(f.path.clone()))),
+            _ if f.status == FileStatus::Deleted => None,
+            _ => Some(("Open file", DiffViewEvent::OpenFile(f.path.clone()))),
+        };
+        base.pl(g.gutter + g.gutter)
+            .gap_2()
+            .text_color(c(pal::MUTED))
+            .child(div().italic().child(text))
+            .when_some(link, |el, (label, ev)| {
+                el.child(
+                    div()
+                        .id(("notice-open", i))
+                        .cursor_pointer()
+                        .text_color(c(pal::LINK))
+                        .hover(|s| s.underline())
+                        .child(label)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(ev.clone()))),
+                )
+            })
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,6 +1071,11 @@ impl DiffView {
         let at_start = ix == 0;
         let at_end = ix + 1 == len;
         let big = count > model::EXPAND_STEP;
+        let pending = self.collapsed_at(file, ix).is_some_and(|(o, n, c)| {
+            self.expanding.iter().any(|(p, so, sn)| {
+                p == &f.path && (o..o + c).contains(so) && so.checked_sub(o) == sn.checked_sub(n)
+            })
+        });
         let button = |id: &'static str, icon: IconName, which: Expand, tip: &'static str| {
             div()
                 .id((id, i))
@@ -837,11 +1126,10 @@ impl DiffView {
                 "Show all lines",
             ));
         }
-        let hidden = format!(
+        let label = format!(
             "⋯ {count} unchanged line{}",
             if count == 1 { "" } else { "s" }
         );
-        let header = model::next_hunk_header(f, self.files_mode, ix).map(str::to_owned);
         base.bg(c(pal::HUNK_BG))
             .cursor_pointer()
             .hover(|s| s.bg(c(pal::HUNK_HOVER_BG)))
@@ -851,11 +1139,9 @@ impl DiffView {
             .child(
                 h_flex()
                     .pl(px(CODE_PAD))
-                    .gap_4()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .when_some(header, |el, h| el.child(h))
-                    .child(div().text_color(c(pal::MUTED)).child(hidden)),
+                    .gap_2()
+                    .child(label)
+                    .when(pending, |el| el.child(Spinner::new().xsmall())),
             )
             .into_any_element()
     }
@@ -962,13 +1248,12 @@ fn gutter_cell(line: Option<u32>, kind: &RowKind, w: Pixels) -> impl IntoElement
 }
 
 /// Sign column + horizontally scrolled code text.
-fn code_cell(r: &DiffRow, g: &Geo) -> impl IntoElement {
+fn code_cell(r: &DiffRow, p: &Painted, g: &Geo) -> impl IntoElement {
     let (sign, sign_color, emph_bg) = match r.kind {
         RowKind::Added => ("+", pal::ADDED_SIGN, pal::ADDED_EMPHASIS),
         RowKind::Removed => ("-", pal::REMOVED_SIGN, pal::REMOVED_EMPHASIS),
         _ => (" ", pal::MUTED, 0),
     };
-    let p = runs::paint(&r.text, &r.highlights);
     let highlights: Vec<_> = p
         .runs
         .iter()
@@ -1012,13 +1297,13 @@ fn code_cell(r: &DiffRow, g: &Geo) -> impl IntoElement {
                         .items_center()
                         .whitespace_nowrap()
                         .text_color(c(pal::FG))
-                        .child(StyledText::new(p.text).with_highlights(highlights)),
+                        .child(StyledText::new(p.text.clone()).with_highlights(highlights)),
                 ),
         )
 }
 
-fn split_half(cell: Option<&DiffRow>, left: bool, g: &Geo) -> gpui::Div {
-    let Some(r) = cell else {
+fn split_half(cell: Option<(&DiffRow, Rc<Painted>)>, left: bool, g: &Geo) -> gpui::Div {
+    let Some((r, p)) = cell else {
         return h_flex().h_full().bg(c(pal::FILLER_BG));
     };
     let line = if left { r.old_line } else { r.new_line };
@@ -1027,7 +1312,7 @@ fn split_half(cell: Option<&DiffRow>, left: bool, g: &Geo) -> gpui::Div {
         .min_w_0()
         .bg(line_bg(&r.kind))
         .child(gutter_cell(line, &r.kind, g.gutter))
-        .child(code_cell(r, g))
+        .child(code_cell(r, &p, g))
 }
 
 fn hunk_row(base: gpui::Stateful<gpui::Div>, r: &DiffRow, indent: Pixels) -> AnyElement {
@@ -1043,7 +1328,8 @@ fn hunk_row(base: gpui::Stateful<gpui::Div>, r: &DiffRow, indent: Pixels) -> Any
         .into_any_element()
 }
 
-pub(super) fn tone_color(tone: FileTone, cx: &App) -> Hsla {
+/// The color of a file status letter / badge (file tabs, diff headers).
+pub fn tone_color(tone: FileTone, cx: &App) -> Hsla {
     let t = cx.theme();
     match tone {
         FileTone::Added | FileTone::Untracked => t.success,
@@ -1053,7 +1339,7 @@ pub(super) fn tone_color(tone: FileTone, cx: &App) -> Hsla {
     }
 }
 
-pub(super) fn status_badge(status: &vibe_proto::FileStatus, cx: &App) -> impl IntoElement {
+pub(super) fn status_badge(status: &FileStatus, cx: &App) -> impl IntoElement {
     let (_, tone) = files::file_status(status);
     let color = tone_color(tone, cx);
     div()
@@ -1081,6 +1367,9 @@ fn churn(adds: u32, dels: u32, cx: &App) -> impl IntoElement {
 
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.focus, cx);
+        }
         let m = self.metrics(window);
         // The list width may have changed: keep the offset in range.
         let max = self.max_h_offset(m.cw);
@@ -1121,6 +1410,15 @@ impl Render for DiffView {
                     self.render_placeholder(n, cx)
                 } else {
                     let list_w = self.list_w.clone();
+                    let mut list = uniform_list(
+                        "diff-rows",
+                        self.rows.len(),
+                        cx.processor(|this, range, _window, cx| this.render_rows(range, cx)),
+                    );
+                    // Horizontal wheel deltas scroll the code (see
+                    // `on_scroll`), not the list (UniformList has no
+                    // builder for this).
+                    list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
                     div()
                         .id("diff-body")
                         .size_full()
@@ -1139,26 +1437,22 @@ impl Render for DiffView {
                             .absolute()
                             .size_full(),
                         )
-                        .child({
-                            let mut list = uniform_list(
-                                "diff-rows",
-                                self.rows.len(),
-                                cx.processor(|this, range, _window, cx| {
-                                    this.render_rows(range, cx)
-                                }),
-                            );
-                            // Horizontal wheel deltas scroll the code (see
-                            // `on_scroll`), not the list.
-                            list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
-                            list.track_scroll(&self.scroll).size_full()
-                        })
+                        .child(list.track_scroll(&self.scroll).size_full())
                         .into_any_element()
                 }
             }
         };
         v_flex()
+            .id("diff-view")
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
             .size_full()
             .bg(theme.background)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            )
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
     }

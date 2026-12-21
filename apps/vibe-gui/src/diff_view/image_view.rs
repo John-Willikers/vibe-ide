@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, EventEmitter, FontWeight, Hsla, Image, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Render, SharedString, Task, Window, canvas,
-    div, img, px, relative,
+    AnyElement, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Render,
+    SharedString, Task, Window, canvas, div, img, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Selectable, Sizable,
@@ -93,9 +93,20 @@ pub struct ImageView {
     signature: Signature,
     refetch: Debounce,
     refetch_task: Option<Task<()>>,
+    focus: FocusHandle,
+    focus_pending: bool,
 }
 
 impl EventEmitter<ImageViewEvent> for ImageView {}
+
+impl Focusable for ImageView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// ←/→ move the swipe divider by this fraction.
+const SWIPE_STEP: f32 = 0.05;
 
 impl ImageView {
     /// A viewer for `source` (an image of `kind`, see [`image::image_kind`]).
@@ -120,6 +131,8 @@ impl ImageView {
             generation: Generation::default(),
             refetch: Debounce::default(),
             refetch_task: None,
+            focus: cx.focus_handle(),
+            focus_pending: true,
         };
         v.fetch(cx);
         v
@@ -127,6 +140,36 @@ impl ImageView {
 
     pub fn source(&self) -> &ImageSource {
         &self.source
+    }
+
+    /// Take keyboard focus the next time the view is drawn.
+    pub fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.focus_pending = true;
+        cx.notify();
+    }
+
+    /// Escape closes; in swipe mode ←/→ (and Home/End) move the divider.
+    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        let swipe = self.mode == Mode::Swipe;
+        let f = match ks.key.as_str() {
+            "escape" => {
+                cx.emit(ImageViewEvent::Close);
+                cx.stop_propagation();
+                return;
+            }
+            "left" if swipe => self.fraction - SWIPE_STEP,
+            "right" if swipe => self.fraction + SWIPE_STEP,
+            "home" if swipe => 0.0,
+            "end" if swipe => 1.0,
+            _ => return,
+        };
+        self.fraction = f.clamp(0.0, 1.0);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
@@ -350,7 +393,7 @@ impl ImageView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("Close")
+                    .tooltip("Close (Esc)")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ImageViewEvent::Close))),
             )
             .into_any_element()
@@ -544,15 +587,26 @@ impl ImageView {
 }
 
 impl Render for ImageView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.focus, cx);
+        }
         let header = self.render_header(cx);
         let body = match self.mode {
             Mode::Swipe => self.render_swipe(cx),
             Mode::SideBySide => self.render_side_by_side(cx),
         };
         v_flex()
+            .id("image-view")
+            .key_context(super::view::KEY_CONTEXT)
+            .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            )
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
     }

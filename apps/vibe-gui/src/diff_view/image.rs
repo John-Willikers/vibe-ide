@@ -51,6 +51,18 @@ pub fn info_label(width: u32, height: u32, bytes: u64) -> String {
     format!("{width} × {height} px · {}", size_label(bytes))
 }
 
+/// Images with more pixels than this are not previewed (decoding one
+/// would take hundreds of megabytes).
+pub const MAX_PIXELS: u64 = 50_000_000;
+
+/// `Err("Image too large to preview (W × H px)")` above [`MAX_PIXELS`].
+pub fn check_pixels(width: u32, height: u32) -> Result<()> {
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        bail!("Image too large to preview ({width} × {height} px)");
+    }
+    Ok(())
+}
+
 /// What [`probe`] learned about an image's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probed {
@@ -62,7 +74,8 @@ pub struct Probed {
 }
 
 /// Check that `bytes` are a readable image and read its format and size
-/// (without decoding the pixels; gpui decodes when it paints). Raster
+/// (without decoding the pixels; gpui decodes when it paints). Refuses
+/// images above [`MAX_PIXELS`] before anything is decoded. Raster
 /// formats are sniffed from the content, so a mislabeled extension still
 /// works. Blocking work for big SVGs: run it on the background executor.
 pub fn probe(bytes: &[u8], kind: ImageKind) -> Result<Probed> {
@@ -71,10 +84,15 @@ pub fn probe(bytes: &[u8], kind: ImageKind) -> Result<Probed> {
             let tree =
                 usvg::Tree::from_data(bytes, &usvg::Options::default()).context("invalid SVG")?;
             let size = tree.size();
+            let (width, height) = (
+                size.width().round().max(1.0) as u32,
+                size.height().round().max(1.0) as u32,
+            );
+            check_pixels(width, height)?;
             Ok(Probed {
                 format: gpui::ImageFormat::Svg,
-                width: size.width().round().max(1.0) as u32,
-                height: size.height().round().max(1.0) as u32,
+                width,
+                height,
             })
         }
         ImageKind::Raster => {
@@ -95,6 +113,7 @@ pub fn probe(bytes: &[u8], kind: ImageKind) -> Result<Probed> {
             if width == 0 || height == 0 {
                 bail!("empty image");
             }
+            check_pixels(width, height)?;
             Ok(Probed {
                 format,
                 width,
@@ -154,6 +173,21 @@ mod tests {
         assert_eq!(info_label(64, 32, 2048), "64 × 32 px · 2.0 KB");
     }
 
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
     fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
         let mut out = std::io::Cursor::new(Vec::new());
@@ -183,6 +217,24 @@ mod tests {
             (p.format, p.width, p.height),
             (gpui::ImageFormat::Svg, 20, 10)
         );
+    }
+
+    #[test]
+    fn huge_images_are_refused_from_their_header() {
+        assert!(check_pixels(7_000, 7_000).is_ok());
+        let e = check_pixels(10_000, 10_000).unwrap_err().to_string();
+        assert_eq!(e, "Image too large to preview (10000 × 10000 px)");
+        // A real PNG header claiming 20000×20000: refused without decoding.
+        let mut png = png(1, 1, [0, 0, 0, 255]);
+        png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        // Fix the IHDR chunk's CRC (over type + data, bytes 12..29).
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        let e = probe(&png, ImageKind::Raster).unwrap_err().to_string();
+        assert!(e.contains("too large to preview"), "{e}");
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="9000"/>"#;
+        assert!(probe(svg, ImageKind::Svg).is_err());
     }
 
     #[test]

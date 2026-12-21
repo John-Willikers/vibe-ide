@@ -100,6 +100,14 @@ impl Workspace {
         let Some(s) = self.selected_session().cloned() else {
             return;
         };
+        // The same tab again: keep the view (scroll, folds, expansions).
+        if let Center::Diff(v) = &self.center
+            && v.read(cx).session_id() == s.id
+            && v.read(cx).target() == &target
+        {
+            v.update(cx, |v, cx| v.request_focus(cx));
+            return;
+        }
         if let DiffTarget::File(path) = &target {
             let status = diff_view::model::status_of(&s.files, path)
                 .cloned()
@@ -153,6 +161,12 @@ impl Workspace {
         let Some(kind) = diff_view::image::image_kind(source.path()) else {
             return false;
         };
+        if let Center::Image(v) = &self.center
+            && same_image(v.read(cx).source(), &source)
+        {
+            v.update(cx, |v, cx| v.request_focus(cx));
+            return true;
+        }
         let backend = self.backend.clone();
         let view = cx.new(|cx| ImageView::new(backend, source, kind, changed, cx));
         cx.subscribe(&view, |this, _, ev: &ImageViewEvent, cx| match ev {
@@ -269,8 +283,16 @@ impl Workspace {
         .detach();
     }
 
+    /// Back to the session panel, with keyboard focus in its terminal.
     pub(super) fn close_file(&mut self, cx: &mut Context<Self>) {
         self.center = Center::Session;
+        if let Some(v) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.session_views.get(id))
+        {
+            v.update(cx, |v, cx| v.request_focus(cx));
+        }
         cx.notify();
     }
 
@@ -429,5 +451,24 @@ impl Workspace {
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+}
+
+/// The same image file (its status may have moved on).
+fn same_image(a: &ImageSource, b: &ImageSource) -> bool {
+    match (a, b) {
+        (
+            ImageSource::Session {
+                session_id: s1,
+                path: p1,
+                ..
+            },
+            ImageSource::Session {
+                session_id: s2,
+                path: p2,
+                ..
+            },
+        ) => s1 == s2 && p1 == p2,
+        (a, b) => a == b,
     }
 }

@@ -1,9 +1,7 @@
 //! Header bar and the two tab rows (sessions, changed files).
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, SharedString, WeakEntity, div, px,
-};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, WeakEntity, div, px};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -15,22 +13,12 @@ use gpui_component::{
 use vibe_proto::SessionInfo;
 
 use crate::logic;
-use crate::logic::files::{self, FileTone};
+use crate::logic::files;
 use crate::session_view::status_dot;
 
 use super::center::ActiveTab;
 use super::{MONO, SessionAction, Workspace, WorkspaceEvent};
-use crate::diff_view::DiffTarget;
-
-fn file_tone_color(tone: FileTone, cx: &App) -> Hsla {
-    let t = cx.theme();
-    match tone {
-        FileTone::Added | FileTone::Untracked => t.success,
-        FileTone::Modified => t.warning,
-        FileTone::Deleted => t.danger,
-        FileTone::Renamed => t.info,
-    }
-}
+use crate::diff_view::{DiffTarget, tone_color};
 
 impl Workspace {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -356,7 +344,7 @@ impl Workspace {
                         div()
                             .font_family(MONO)
                             .font_weight(FontWeight::BOLD)
-                            .text_color(file_tone_color(tone, cx))
+                            .text_color(tone_color(tone, cx))
                             .child(letter.to_string()),
                     )
                     .child(div().text_color(theme.foreground).child(name.to_string()))
