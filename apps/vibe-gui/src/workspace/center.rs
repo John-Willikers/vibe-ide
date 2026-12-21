@@ -20,7 +20,7 @@ use crate::diff_view::{
 };
 use crate::logic::files::{self, Preview};
 
-use super::{MONO, Workspace};
+use super::{Workspace, mono};
 
 pub(super) enum FileBody {
     Loading,
@@ -377,7 +377,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_sm()
-                            .font_family(MONO)
+                            .font_family(mono())
                             .truncate()
                             .child(fv.path.clone()),
                     )
@@ -408,7 +408,7 @@ impl Workspace {
                 .into_any_element(),
             FileBody::Text(editor) => div()
                 .size_full()
-                .font_family(MONO)
+                .font_family(mono())
                 .text_sm()
                 .child(Editor::new(editor).readonly(true).bordered(false).h_full())
                 .into_any_element(),

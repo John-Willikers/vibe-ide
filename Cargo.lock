@@ -7978,7 +7978,9 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "dirs 7.0.0",
+ "libloading",
  "log",
+ "num_cpus",
  "rustls",
  "serde",
  "serde_json",

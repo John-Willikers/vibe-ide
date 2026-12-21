@@ -119,8 +119,9 @@ pub fn elapsed_label(secs: u64) -> String {
 }
 
 /// Text to insert at the cursor for a transcript: a separating space when
-/// the text before the cursor doesn't end in whitespace.
-pub fn insertion(before_cursor: &str, transcript: &str) -> Option<String> {
+/// the text before the cursor doesn't end in whitespace, and one after
+/// when the text after it starts with a word.
+pub fn insertion(before_cursor: &str, after_cursor: &str, transcript: &str) -> Option<String> {
     let t = transcript.trim();
     if t.is_empty() {
         return None;
@@ -130,7 +131,11 @@ pub fn insertion(before_cursor: &str, transcript: &str) -> Option<String> {
         Some(c) if c.is_whitespace() => "",
         Some(_) => " ",
     };
-    Some(format!("{sep}{t}"))
+    let tail = match after_cursor.chars().next() {
+        Some(c) if c.is_alphanumeric() => " ",
+        _ => "",
+    };
+    Some(format!("{sep}{t}{tail}"))
 }
 
 #[cfg(test)]
@@ -147,6 +152,7 @@ mod tests {
             },
             language: Some("en".into()),
             input_device: None,
+            ..VoiceConfig::default()
         }
     }
 
@@ -201,10 +207,12 @@ mod tests {
 
     #[test]
     fn insertion_spacing() {
-        assert_eq!(insertion("", " hello "), Some("hello".into()));
-        assert_eq!(insertion("fix", "the bug"), Some(" the bug".into()));
-        assert_eq!(insertion("fix ", "the bug"), Some("the bug".into()));
-        assert_eq!(insertion("x", "  "), None);
+        assert_eq!(insertion("", "", " hello "), Some("hello".into()));
+        assert_eq!(insertion("fix", "", "the bug"), Some(" the bug".into()));
+        assert_eq!(insertion("fix ", "", "the bug"), Some("the bug".into()));
+        assert_eq!(insertion("x", "", "  "), None);
+        assert_eq!(insertion("", "Next:", "Hello."), Some("Hello. ".into()));
+        assert_eq!(insertion("a", ", b", "word"), Some(" word".into()));
         assert_eq!(elapsed_label(67), "1:07");
     }
 }

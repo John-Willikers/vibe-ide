@@ -21,6 +21,7 @@ mod render;
 pub mod tools;
 mod view;
 pub mod voice;
+mod voice_live;
 mod voice_ui;
 
 use gpui::{App, actions};

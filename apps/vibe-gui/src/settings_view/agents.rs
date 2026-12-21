@@ -363,7 +363,7 @@ impl SettingsView {
                             .child(div().text_color(theme.muted_foreground).child(status))
                             .child(
                                 div()
-                                    .font_family(crate::workspace::MONO)
+                                    .font_family(crate::workspace::mono())
                                     .text_color(theme.muted_foreground.opacity(0.8))
                                     .truncate()
                                     .child(
@@ -381,7 +381,7 @@ impl SettingsView {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child("Install:")
-                                .child(div().font_family(crate::workspace::MONO).child(h)),
+                                .child(div().font_family(crate::workspace::mono()).child(h)),
                         )
                     }),
             )

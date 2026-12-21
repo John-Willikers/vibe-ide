@@ -267,25 +267,24 @@ impl ChatView {
                     .child(
                         div()
                             .text_xs()
-                            .font_family(crate::workspace::MONO)
+                            .font_family(crate::workspace::mono())
                             .child(voice::elapsed_label(secs)),
                     )
                     .into_any_element()
             }
-            VoiceState::Starting | VoiceState::Transcribing | VoiceState::Downloading { .. } => {
-                Button::new("mic")
-                    .ghost()
-                    .small()
-                    .loading(true)
-                    .icon(Lucide::Mic)
-                    .tooltip(match self.voice.state {
-                        VoiceState::Starting => "Opening the microphone…",
-                        VoiceState::Downloading { .. } => "Downloading the speech model…",
-                        _ => "Transcribing…",
-                    })
-                    .into_any_element()
-            }
-            VoiceState::Idle | VoiceState::NeedsModel { .. } => Button::new("mic")
+            state if state.busy() => Button::new("mic")
+                .ghost()
+                .small()
+                .loading(true)
+                .icon(Lucide::Mic)
+                .tooltip(match state {
+                    VoiceState::Starting { .. } => "Opening the microphone\u{2026}",
+                    VoiceState::Stopping { .. } => "Finishing the recording\u{2026}",
+                    VoiceState::Downloading { .. } => "Downloading the speech model\u{2026}",
+                    _ => "Transcribing\u{2026} (Esc cancels)",
+                })
+                .into_any_element(),
+            _ => Button::new("mic")
                 .ghost()
                 .small()
                 .icon(Lucide::Mic)
@@ -313,6 +312,7 @@ impl ChatView {
     }
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.flush_ghost_clear(window, cx);
         let input = self.ensure_input(window, cx);
         let weak = cx.entity().downgrade();
         let connected = self.backend.is_some();
@@ -327,6 +327,8 @@ impl ChatView {
         let textarea = Textarea::new(&input)
             .appearance(false)
             .disabled(!connected)
+            // Live dictation writes here meanwhile.
+            .readonly(self.voice.state.live_active())
             .on_paste(move |item, _, cx| {
                 weak.update(cx, |this, cx| this.on_paste(item, cx))
                     .unwrap_or(false)
@@ -489,7 +491,9 @@ impl Render for ChatView {
             )
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
-                    if matches!(this.voice.state, VoiceState::Recording { .. }) {
+                    if matches!(this.voice.state, VoiceState::Recording { .. })
+                        || this.voice.state.busy()
+                    {
                         this.cancel_voice(cx);
                     } else if logic::escape_action(
                         this.is_running(),

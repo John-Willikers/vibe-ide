@@ -21,7 +21,7 @@ use super::ChatViewEvent;
 use super::logic;
 use super::model::{AssistantMsg, Part, Row, ToolCall, Transcript, TurnFooter, UserMsg};
 use super::tools::{self, ToolKind};
-use crate::workspace::MONO;
+use crate::workspace::mono;
 
 /// Width of the conversation column.
 pub const COLUMN: f32 = 780.;
@@ -465,7 +465,7 @@ impl ChatView {
                 .id(SharedString::from(format!("tool-file-{}", call.id)))
                 .min_w_0()
                 .truncate()
-                .font_family(MONO)
+                .font_family(mono())
                 .text_xs()
                 .text_color(theme.link)
                 .cursor_pointer()
@@ -479,7 +479,7 @@ impl ChatView {
             None => div()
                 .min_w_0()
                 .truncate()
-                .font_family(MONO)
+                .font_family(mono())
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(s.detail.clone())
@@ -596,7 +596,7 @@ impl ChatView {
                 .bg(theme.background)
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
-                .font_family(MONO)
+                .font_family(mono())
                 .text_xs()
                 .text_color(color)
                 .line_height(relative(1.45))

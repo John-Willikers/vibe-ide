@@ -585,7 +585,11 @@ async fn console_to_chat_and_back() {
     let (older, _) = history(&c, &sid, Some(page[0].0), 2).await;
     assert_eq!(older, all[all.len() - 5..all.len() - 3]);
 
-    // Back to the console: the chat process ends, the PTY resumes.
+    // Back to the console: the chat process ends, the PTY resumes. The
+    // turn's result can arrive before the daemon marks it ended; switching
+    // then is deferred to the turn's end (and answers Chat), so wait.
+    w.until("idle after ping 4", |s| s.status == SessionStatus::Idle)
+        .await;
     let console = switch(&c, &sid, ViewMode::Console).await;
     assert_eq!(console.view, ViewMode::Console);
     eventually("console restart", || dirs.argv().len() >= 4).await;

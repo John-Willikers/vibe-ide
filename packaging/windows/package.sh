@@ -16,6 +16,12 @@ stage="$dist/stage/$name"
 
 rm -rf "$stage" && mkdir -p "$stage"
 cp "$bin/vibe-gui.exe" "$stage/"
+# Streaming live dictation (sherpa-onnx + onnxruntime, loaded at runtime;
+# the app falls back to Whisper without them). Copied next to the exe by
+# sherpa-onnx-sys's build script.
+for dll in sherpa-onnx-c-api.dll onnxruntime.dll; do
+  if [[ -f "$bin/$dll" ]]; then cp "$bin/$dll" "$stage/"; else echo "warning: $bin/$dll not found" >&2; fi
+done
 cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$stage/"
 # Notepad wants CRLF.
 sed 's/$/\r/' "$root/packaging/README.txt" > "$stage/README.txt"

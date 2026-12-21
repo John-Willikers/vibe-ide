@@ -56,11 +56,14 @@ pub enum ModelKind {
     /// 547 MB, multilingual, near large-v3 quality (quantized q5_0).
     #[serde(rename = "large-v3-turbo-q5_0")]
     LargeV3TurboQ5,
+    /// 1.5 GB, multilingual, large-v3 quality (f16): slow on a CPU.
+    #[serde(rename = "large-v3-turbo")]
+    LargeV3Turbo,
 }
 
 impl ModelKind {
     /// Every model, smallest first.
-    pub const ALL: [ModelKind; 7] = [
+    pub const ALL: [ModelKind; 8] = [
         Self::TinyEn,
         Self::Tiny,
         Self::BaseEn,
@@ -68,6 +71,7 @@ impl ModelKind {
         Self::SmallEn,
         Self::Small,
         Self::LargeV3TurboQ5,
+        Self::LargeV3Turbo,
     ];
 
     /// whisper.cpp's name, e.g. `base.en` (also the serde form).
@@ -80,6 +84,7 @@ impl ModelKind {
             Self::SmallEn => "small.en",
             Self::Small => "small",
             Self::LargeV3TurboQ5 => "large-v3-turbo-q5_0",
+            Self::LargeV3Turbo => "large-v3-turbo",
         }
     }
 
@@ -97,7 +102,8 @@ impl ModelKind {
             Self::Base => "Base (multilingual)",
             Self::SmallEn => "Small (English)",
             Self::Small => "Small (multilingual)",
-            Self::LargeV3TurboQ5 => "Large v3 Turbo (multilingual)",
+            Self::LargeV3TurboQ5 => "Large v3 Turbo q5 (multilingual)",
+            Self::LargeV3Turbo => "Large v3 Turbo (multilingual)",
         }
     }
 
@@ -153,6 +159,68 @@ impl ModelKind {
                 574_041_195,
                 "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
             ),
+            // Also downloaded and hashed (2026-12).
+            Self::LargeV3Turbo => (
+                1_624_555_275,
+                "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+            ),
+        }
+    }
+
+    /// A large model: much slower than real time on most CPUs.
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::LargeV3TurboQ5 | Self::LargeV3Turbo)
+    }
+
+    /// A short tag for the settings list.
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::BaseEn => Some("Recommended"),
+            Self::TinyEn => Some("Fastest"),
+            _ => None,
+        }
+    }
+
+    /// Memory while transcribing, in MB: measured (max RSS, whisper_bench,
+    /// Linux x86-64) and in line with whisper.cpp's table (tiny ~273 MB,
+    /// base ~388 MB, small ~852 MB).
+    pub fn ram_mb(self) -> u32 {
+        match self {
+            Self::TinyEn | Self::Tiny => 220,
+            Self::BaseEn | Self::Base => 340,
+            Self::SmallEn | Self::Small => 790,
+            Self::LargeV3TurboQ5 => 980,
+            Self::LargeV3Turbo => 2_000,
+        }
+    }
+
+    /// Time to transcribe a 7 s clip on a 6-core desktop CPU (Ryzen 5
+    /// 5600X, 6 threads, whisper_bench); laptops are often 2-4x slower.
+    pub fn cpu_latency(self) -> &'static str {
+        match self {
+            Self::TinyEn | Self::Tiny => "~0.4 s",
+            Self::BaseEn | Self::Base => "~0.8 s",
+            Self::SmallEn | Self::Small => "~3 s",
+            Self::LargeV3TurboQ5 | Self::LargeV3Turbo => "10-20 s",
+        }
+    }
+
+    /// One line on what the model costs: "~0.8 s per clip · 340 MB RAM",
+    /// with a warning for the large ones.
+    pub fn guidance(self) -> String {
+        let ram = if self.ram_mb() >= 1_000 {
+            format!("~{:.1} GB RAM", f64::from(self.ram_mb()) / 1000.0)
+        } else {
+            format!("~{} MB RAM", self.ram_mb())
+        };
+        if self.is_large() {
+            format!(
+                "Slow on CPU ({} per short clip) \u{b7} {} download \u{b7} {ram}",
+                self.cpu_latency(),
+                self.size_label()
+            )
+        } else {
+            format!("{} per short clip \u{b7} {ram}", self.cpu_latency())
         }
     }
 
@@ -170,6 +238,210 @@ impl ModelKind {
 impl std::fmt::Display for ModelKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.id())
+    }
+}
+
+/// A streaming model for live dictation ([`crate::streaming`]): several
+/// files from one Hugging Face repository, stored in their own folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StreamingModel {
+    /// sherpa-onnx streaming Zipformer, English, int8 (~70M parameters,
+    /// 320 ms chunks): words appear ~0.2-0.5 s after they are spoken.
+    #[default]
+    #[serde(rename = "zipformer-en-2023-06-26")]
+    ZipformerEn,
+}
+
+/// One file of a [`StreamingModel`]: name, size, SHA-256 (the Git LFS
+/// object id; tokens.txt hashed after downloading it).
+struct ModelFile {
+    name: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+impl StreamingModel {
+    /// Folder (and settings) name.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ZipformerEn => "zipformer-en-2023-06-26",
+        }
+    }
+
+    /// A name for the settings UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ZipformerEn => "Streaming Zipformer (English)",
+        }
+    }
+
+    fn repo(self) -> &'static str {
+        match self {
+            Self::ZipformerEn => {
+                "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main"
+            }
+        }
+    }
+
+    fn files(self) -> &'static [ModelFile] {
+        match self {
+            Self::ZipformerEn => &[
+                ModelFile {
+                    name: "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                    size: 71_083_163,
+                    sha256: "563fde436d16cf7607cf408cd6b30909819d03162652ef389c2450ced3f45ac1",
+                },
+                ModelFile {
+                    name: "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                    size: 1_307_236,
+                    sha256: "98da299f471e38bb4e1a8df579b8cc9122d6039576a77e357b3c60f17dd83b02",
+                },
+                ModelFile {
+                    name: "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                    size: 259_335,
+                    sha256: "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297",
+                },
+                ModelFile {
+                    name: "tokens.txt",
+                    size: 5_048,
+                    sha256: "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+                },
+            ],
+        }
+    }
+
+    /// Total download size in bytes.
+    pub fn size_bytes(self) -> u64 {
+        self.files().iter().map(|f| f.size).sum()
+    }
+
+    /// `70 MB`.
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+}
+
+/// Where `model`'s files are (or will be).
+pub fn streaming_dir(model: StreamingModel) -> Result<PathBuf> {
+    Ok(models_dir()?.join(format!("streaming-{}", model.id())))
+}
+
+/// Any downloadable model: what the download UI tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Model {
+    Whisper(ModelKind),
+    Streaming(StreamingModel),
+}
+
+impl From<ModelKind> for Model {
+    fn from(k: ModelKind) -> Self {
+        Self::Whisper(k)
+    }
+}
+
+impl From<StreamingModel> for Model {
+    fn from(k: StreamingModel) -> Self {
+        Self::Streaming(k)
+    }
+}
+
+impl std::fmt::Display for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl Model {
+    /// `base.en`, `zipformer-en-2023-06-26`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Whisper(k) => k.id(),
+            Self::Streaming(k) => k.id(),
+        }
+    }
+
+    /// Total download size.
+    pub fn size_bytes(self) -> u64 {
+        match self {
+            Self::Whisper(k) => k.size_bytes(),
+            Self::Streaming(k) => k.size_bytes(),
+        }
+    }
+
+    /// `141 MB`.
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+
+    /// Large enough to ask before downloading.
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::Whisper(k) if k.is_large())
+    }
+
+    /// Fully downloaded (by size; hashes were checked on download).
+    pub fn is_installed(self) -> bool {
+        match self {
+            Self::Whisper(k) => is_installed(k),
+            Self::Streaming(k) => streaming_dir(k)
+                .is_ok_and(|d| k.files().iter().all(|f| file_ok(&d.join(f.name), f.size))),
+        }
+    }
+
+    /// The file or folder it is stored in.
+    pub fn path(self) -> Result<PathBuf> {
+        match self {
+            Self::Whisper(k) => path(k),
+            Self::Streaming(k) => streaming_dir(k),
+        }
+    }
+
+    /// Downloads what is missing (verified, resumable); `progress(done,
+    /// total)` over all files.
+    pub fn ensure_with(
+        self,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf> {
+        match self {
+            Self::Whisper(k) => ensure_with(k, cancel, progress),
+            Self::Streaming(k) => {
+                let dir = streaming_dir(k)?;
+                let total = k.size_bytes();
+                let mut before = 0;
+                for f in k.files() {
+                    let dest = dir.join(f.name);
+                    if !file_ok(&dest, f.size) {
+                        let expected = Expected {
+                            size: f.size,
+                            sha256: f.sha256.to_string(),
+                        };
+                        let url = format!("{}/{}", k.repo(), f.name);
+                        download(&url, &dest, &expected, cancel, |d, _| {
+                            progress(before + d, total)
+                        })?;
+                    }
+                    before += f.size;
+                    progress(before, total);
+                }
+                Ok(dir)
+            }
+        }
+    }
+
+    /// Deletes it (and any partial download).
+    pub fn delete(self) -> std::io::Result<()> {
+        let path = self.path().map_err(std::io::Error::other)?;
+        let gone = |r: std::io::Result<()>| match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        match self {
+            Self::Whisper(_) => {
+                let _ = fs::remove_file(part_path(&path));
+                gone(fs::remove_file(&path))
+            }
+            Self::Streaming(_) => gone(fs::remove_dir_all(&path)),
+        }
     }
 }
 
@@ -500,12 +772,44 @@ mod tests {
             );
         }
         assert_eq!(ModelKind::default(), ModelKind::BaseEn);
+        assert_eq!(ModelKind::BaseEn.tag(), Some("Recommended"));
+        assert_eq!(ModelKind::TinyEn.tag(), Some("Fastest"));
+        assert!(ModelKind::LargeV3Turbo.is_large() && !ModelKind::SmallEn.is_large());
+        assert_eq!(ModelKind::LargeV3Turbo.size_label(), "1.5 GB");
+        let g = ModelKind::LargeV3Turbo.guidance();
+        assert!(
+            g.starts_with("Slow on CPU") && g.contains("1.5 GB download"),
+            "{g}"
+        );
+        assert!(g.contains("~2.0 GB RAM"), "{g}");
+        assert_eq!(
+            ModelKind::BaseEn.guidance(),
+            "~0.8 s per clip \u{b7} ~340 MB RAM".replace(" per clip", " per short clip")
+        );
         assert_eq!(ModelKind::BaseEn.size_label(), "141 MB");
         assert_eq!(ModelKind::TinyEn.size_label(), "74 MB");
         assert!(ModelKind::BaseEn.english_only() && !ModelKind::Base.english_only());
         assert_eq!(
             ModelKind::BaseEn.url(),
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+        );
+    }
+
+    #[test]
+    fn streaming_model_table() {
+        let m = StreamingModel::default();
+        assert_eq!(m.size_bytes(), 72_654_782);
+        assert_eq!(m.size_label(), "69 MB");
+        for f in m.files() {
+            assert_eq!(f.sha256.len(), 64);
+        }
+        assert!(m.files().iter().any(|f| f.name == "tokens.txt"));
+        assert_eq!(Model::from(m).id(), "zipformer-en-2023-06-26");
+        assert!(!Model::from(m).is_large());
+        assert!(Model::from(ModelKind::LargeV3Turbo).is_large());
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            "\"zipformer-en-2023-06-26\""
         );
     }
 

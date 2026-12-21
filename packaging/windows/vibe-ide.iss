@@ -56,6 +56,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#StageDir}\vibe-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\vibed-linux-x86_64"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\vibed-linux-aarch64"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme

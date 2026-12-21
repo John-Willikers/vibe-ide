@@ -28,6 +28,7 @@ pub mod cli;
 pub mod commands;
 pub mod diff_view;
 pub mod events;
+pub mod fonts;
 pub mod host_picker;
 pub mod logging;
 pub mod logic;

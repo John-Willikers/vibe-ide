@@ -1508,6 +1508,8 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
             // the name OS notifications show).
             cx.set_app_identity("vibe-ide", "Vibe IDE");
             gpui_component::init(cx);
+            crate::fonts::init(cx);
+            log::info!("voice: {}", vibe_voice::cpu_summary());
             crate::terminal::init(cx);
             crate::chat::init(cx);
             // Theme, UI size and the keymap (after the bindings above).

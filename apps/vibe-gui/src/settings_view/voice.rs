@@ -11,10 +11,12 @@ use gpui_component::{
     h_flex,
     input::{Input, InputState},
     progress::Progress,
+    switch::Switch,
     v_flex,
 };
+use vibe_voice::models::StreamingModel;
 use vibe_voice::models::{self, ModelKind};
-use vibe_voice::{VoiceConfig, VoiceProvider};
+use vibe_voice::{FinalPass, LiveEngine, VoiceConfig, VoiceProvider};
 
 use super::SettingsView;
 use crate::chat::logic;
@@ -33,6 +35,12 @@ pub struct VoiceForm {
     pub local_model: ModelKind,
     /// Local: a model file of one's own (overrides `local_model`).
     pub model_path: Entity<InputState>,
+    /// Live transcription (`None`: on).
+    pub live: Option<bool>,
+    pub live_engine: LiveEngine,
+    pub final_pass: FinalPass,
+    /// A large model was clicked: asking before choosing it.
+    pub confirm_large: Option<ModelKind>,
     /// Saved since the last edit (shows "Saved").
     pub saved: bool,
 }
@@ -88,6 +96,10 @@ impl VoiceForm {
             ),
             local_model,
             model_path: field(path, "optional: /path/to/ggml-model.bin", false),
+            live: cfg.live,
+            live_engine: cfg.live_engine,
+            final_pass: cfg.final_pass,
+            confirm_large: None,
             saved: false,
         }
     }
@@ -98,6 +110,9 @@ impl VoiceForm {
         let opt = |s: String| (!s.is_empty()).then_some(s);
         let mut cfg = base.clone();
         cfg.language = opt(text(&self.language));
+        cfg.live = self.live;
+        cfg.live_engine = self.live_engine;
+        cfg.final_pass = self.final_pass;
         cfg.provider = match self.kind {
             ProviderKind::Local => VoiceProvider::Local {
                 model: self.local_model,
@@ -126,10 +141,33 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// A model row clicked: large ones are confirmed first (slow on CPU).
     fn choose_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
-        self.voice.local_model = kind;
-        self.voice.saved = false;
+        if kind.is_large() && self.voice.local_model != kind {
+            self.voice.confirm_large = Some(kind);
+        } else {
+            self.voice.confirm_large = None;
+            self.voice.local_model = kind;
+            self.voice.saved = false;
+        }
         cx.notify();
+    }
+
+    fn confirm_large(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if let Some(kind) = self.voice.confirm_large.take()
+            && yes
+        {
+            log::info!("settings: chose the large {kind} model");
+            self.voice.local_model = kind;
+            self.voice.saved = false;
+        }
+        cx.notify();
+    }
+
+    /// Live transcription as the form shows it.
+    fn live_on(&self, cx: &App) -> bool {
+        let base = crate::app_settings::get(cx).voice.clone();
+        self.voice.config(&base, cx).live_enabled()
     }
 
     fn delete_model(&mut self, kind: ModelKind, cx: &mut Context<Self>) {
@@ -167,7 +205,7 @@ impl SettingsView {
                             ),
                     )
                     .into_any_element(),
-                ModelStatus::Downloading { done, total } => h_flex()
+                ModelStatus::Downloading { done, total, rate } => h_flex()
                     .gap_2()
                     .child(
                         Progress::new(SharedString::from(format!("voice-model-progress-{id}")))
@@ -178,7 +216,7 @@ impl SettingsView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(model_downloads::progress_label(*done, *total)),
+                            .child(model_downloads::download_label(*done, *total, *rate)),
                     )
                     .child(
                         Button::new(SharedString::from(format!("voice-model-cancel-{id}")))
@@ -209,24 +247,245 @@ impl SettingsView {
                     )
                     .into_any_element(),
             };
+            let theme = cx.theme();
+            let tag = kind.tag().map(|t| {
+                let recommended = t == "Recommended";
+                div()
+                    .px_1p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if recommended {
+                        theme.success
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .bg(if recommended {
+                        theme.success.opacity(0.12)
+                    } else {
+                        theme.secondary
+                    })
+                    .child(t)
+            });
+            let guidance = div()
+                .pl_1()
+                .text_xs()
+                .text_color(if kind.is_large() {
+                    theme.warning
+                } else {
+                    theme.muted_foreground
+                })
+                .child(kind.guidance());
             list = list.child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(SharedString::from(format!("voice-model-{id}")))
+                                    .small()
+                                    .outline()
+                                    .w(gpui::px(300.))
+                                    .label(format!("{} · {}", kind.label(), kind.size_label()))
+                                    .selected(self.voice.local_model == kind)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.choose_model(kind, cx)
+                                    })),
+                            )
+                            .children(tag)
+                            .child(state),
+                    )
+                    .child(guidance),
+            );
+            if self.voice.confirm_large == Some(kind) {
+                list = list.child(self.render_confirm_large(kind, cx));
+            }
+        }
+        list.into_any_element()
+    }
+
+    /// "Use a large model?" under its row.
+    fn render_confirm_large(&self, kind: ModelKind, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let current = self.voice.local_model;
+        v_flex()
+            .gap_2()
+            .p_3()
+            .my_1()
+            .max_w(gpui::px(520.))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.warning.opacity(0.5))
+            .bg(theme.warning.opacity(0.08))
+            .text_xs()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .text_color(theme.warning)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                    .child(format!("{} is slow on a CPU", kind.label())),
+            )
+            .child(div().text_color(theme.foreground).child(format!(
+                "Each clip takes about {} on a fast 6-core desktop (laptops 2-4x more), \
+                 it needs a {} download and {}. base.en is accurate for English dictation and about \
+                 20x faster.",
+                kind.cpu_latency(),
+                kind.size_label(),
+                kind.guidance().rsplit(" \u{b7} ").next().unwrap_or_default()
+            )))
+            .child(
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new(SharedString::from(format!("voice-model-{id}")))
+                        Button::new("voice-large-yes")
                             .small()
                             .outline()
-                            .w(gpui::px(300.))
-                            .label(format!("{} · {}", kind.label(), kind.size_label()))
-                            .selected(self.voice.local_model == kind)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.choose_model(kind, cx)),
-                            ),
+                            .label(format!("Use {} anyway", kind.id()))
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_large(true, cx))),
                     )
-                    .child(state),
-            );
-        }
-        list.into_any_element()
+                    .child(
+                        Button::new("voice-large-no")
+                            .small()
+                            .primary()
+                            .label(format!("Keep {}", current.id()))
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_large(false, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Live transcription: on/off, the engine (and its model's download),
+    /// and what makes the final text.
+    fn render_live(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.live_on(cx);
+        let p = &self.voice;
+        let choice = |id: &'static str, text: &'static str, selected: bool| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(text)
+                .selected(selected)
+        };
+        let streaming = StreamingModel::default();
+        let status = model_downloads::status(streaming, cx);
+        let theme = cx.theme();
+        let note = |t: String| div().text_xs().text_color(theme.muted_foreground).child(t);
+        let engine_state: AnyElement = match &status {
+            ModelStatus::Installed => note(format!(
+                "{} ({}) downloaded: words appear about half a second after you say them.",
+                streaming.label(),
+                streaming.size_label()
+            ))
+            .into_any_element(),
+            ModelStatus::Downloading { done, total, rate } => note(format!(
+                "Downloading {}\u{2026} {}",
+                streaming.label(),
+                model_downloads::download_label(*done, *total, *rate)
+            ))
+            .into_any_element(),
+            ModelStatus::Missing { error } => h_flex()
+                .gap_2()
+                .child(note(match error {
+                    Some(e) => format!("Download failed: {e}"),
+                    None => format!(
+                        "Needs a one-time {} download (done automatically on first use).",
+                        streaming.size_label()
+                    ),
+                }))
+                .child(
+                    Button::new("voice-streaming-download")
+                        .outline()
+                        .xsmall()
+                        .label(format!("Download ({})", streaming.size_label()))
+                        .on_click(move |_, _, cx| model_downloads::start(streaming, cx)),
+                )
+                .into_any_element(),
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Switch::new("voice-live").checked(on).on_click(cx.listener(
+                        |this, checked: &bool, _, cx| {
+                            this.voice.live = Some(*checked);
+                            this.voice.saved = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(note(
+                        "Words appear in the message box while you speak (greyed until final)."
+                            .into(),
+                    )),
+            )
+            .when(on, |el| {
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(div().w(gpui::px(90.)).text_xs().child("Live text"))
+                        .child(
+                            choice(
+                                "voice-engine-streaming",
+                                "Streaming (fast)",
+                                p.live_engine == LiveEngine::Streaming,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.voice.live_engine = LiveEngine::Streaming;
+                                this.voice.saved = false;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            choice(
+                                "voice-engine-whisper",
+                                "Whisper (slower)",
+                                p.live_engine == LiveEngine::Whisper,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.voice.live_engine = LiveEngine::Whisper;
+                                this.voice.saved = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .when(p.live_engine == LiveEngine::Streaming, |el| {
+                    el.child(div().pl(gpui::px(94.)).child(engine_state))
+                })
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(div().w(gpui::px(90.)).text_xs().child("Final text"))
+                        .child(
+                            choice(
+                                "voice-final-whisper",
+                                "Whisper (more accurate)",
+                                p.final_pass == FinalPass::Whisper,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.voice.final_pass = FinalPass::Whisper;
+                                this.voice.saved = false;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            choice(
+                                "voice-final-live",
+                                "Live text as-is (instant)",
+                                p.final_pass == FinalPass::LiveText,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.voice.final_pass = FinalPass::LiveText;
+                                this.voice.saved = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn save_voice(&mut self, cx: &mut Context<Self>) {
@@ -248,6 +507,7 @@ impl SettingsView {
     pub(super) fn render_voice(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.voice;
         let models_list = (p.kind == ProviderKind::Local).then(|| self.render_models(cx));
+        let live_settings = (p.kind == ProviderKind::Local).then(|| self.render_live(cx));
         let theme = cx.theme();
         let label = |t: &'static str| {
             div()
@@ -298,7 +558,8 @@ impl SettingsView {
                 .child(div().text_xs().text_color(theme.muted_foreground).child(
                     "Runs Whisper on this computer: offline, free, no API key. \
                              Each model is a one-time download; English (.en) models are \
-                             more accurate for English, Base is a good default.",
+                             more accurate for English. Base (English) is the best balance \
+                             of speed and accuracy on a CPU.",
                 ))
                 .child(label("Model"))
                 .children(models_list)
@@ -353,6 +614,9 @@ impl SettingsView {
                         "Saved in plain text in gui.json; an environment variable is safer.",
                     ))
                 });
+        }
+        if let Some(live) = live_settings {
+            form = form.child(label("Live transcription")).child(live);
         }
         form.child(label("Language (blank: auto-detect)"))
             .child(Input::new(&p.language).small())

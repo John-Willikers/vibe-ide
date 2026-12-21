@@ -363,7 +363,7 @@ impl ImageView {
                     .child(
                         div()
                             .text_sm()
-                            .font_family(crate::workspace::MONO)
+                            .font_family(crate::workspace::mono())
                             .truncate()
                             .child(self.source.path().to_string()),
                     ),

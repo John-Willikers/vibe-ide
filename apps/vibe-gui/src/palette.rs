@@ -375,7 +375,7 @@ fn render_row(
                     .border_color(c.border)
                     .bg(c.chip_bg)
                     .text_xs()
-                    .font_family(crate::workspace::MONO)
+                    .font_family(crate::workspace::mono())
                     .text_color(c.muted)
                     .child(k),
             )

@@ -902,13 +902,16 @@ impl ChatView {
     /// Insert `text` at the composer's cursor.
     pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.ensure_input(window, cx);
-        let before = {
+        let (before, after) = {
             let i = input.read(cx);
             let v = i.value();
             let at = i.cursor().min(v.len());
-            v.get(..at).unwrap_or_default().to_string()
+            (
+                v.get(..at).unwrap_or_default().to_string(),
+                v.get(at..).unwrap_or_default().to_string(),
+            )
         };
-        if let Some(ins) = super::voice::insertion(&before, text) {
+        if let Some(ins) = super::voice::insertion(&before, &after, text) {
             input.update(cx, |i, cx| {
                 i.insert(ins, window, cx);
                 i.focus(window, cx);
@@ -953,12 +956,43 @@ impl ChatView {
 
     pub fn preview_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.ensure_input(window, cx);
-        input.update(cx, |i, cx| i.set_value(text.to_string(), window, cx));
+        input.update(cx, |i, cx| {
+            i.set_value(text.to_string(), window, cx);
+            // As if typed: the cursor at the end.
+            i.set_selected_range(text.len()..text.len(), cx);
+        });
         cx.notify();
     }
 
     pub fn preview_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_voice(window, cx);
+    }
+
+    /// Show a voice step that never ends (the status line's timer runs).
+    pub fn preview_voice_busy(
+        &mut self,
+        step: vibe_voice::job::Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_voice_step(step, window, cx);
+    }
+
+    /// Show the composer downloading `kind` (see
+    /// `model_downloads::preview_downloading`).
+    pub fn preview_voice_download(
+        &mut self,
+        kind: vibe_voice::models::ModelKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_voice_downloading(kind, window, cx);
+    }
+
+    /// Show a voice error.
+    pub fn preview_voice_error(&mut self, msg: &str, cx: &mut Context<Self>) {
+        self.voice.error = Some(msg.to_string().into());
+        cx.notify();
     }
 
     pub fn preview_scroll_top(&mut self, cx: &mut Context<Self>) {

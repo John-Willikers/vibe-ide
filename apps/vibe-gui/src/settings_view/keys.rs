@@ -172,7 +172,7 @@ impl SettingsView {
                 .border_1()
                 .cursor_pointer()
                 .text_xs()
-                .font_family(crate::workspace::MONO)
+                .font_family(crate::workspace::mono())
                 .when(capturing, |el| {
                     el.border_color(theme.primary)
                         .bg(theme.primary.opacity(0.12))

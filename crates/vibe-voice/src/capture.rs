@@ -20,6 +20,15 @@ pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(5 * 60);
 /// How fast the level meter falls back after a peak (per audio chunk).
 const LEVEL_DECAY: f32 = 0.85;
 
+/// How long [`Recorder::stop`] waits for the audio backend to let go of
+/// the device; the audio is already taken by then, so a backend that hangs
+/// here only leaks its thread.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Audio of exact zeros for this long means the OS (privacy settings) or a
+/// hardware mute is blocking the microphone: see [`LevelMeter::only_zeros`].
+pub const SILENT_INPUT_AFTER: Duration = Duration::from_secs(2);
+
 /// Something that produces microphone-like audio.
 ///
 /// `start` must return once audio is flowing (or has failed to start). Audio
@@ -93,6 +102,10 @@ struct Shared {
     /// Output (16 kHz) samples captured so far.
     captured: AtomicU64,
     full: AtomicBool,
+    /// Set by `stop`: later audio is dropped.
+    closed: AtomicBool,
+    /// `f32` bits of the largest absolute input sample so far.
+    peak: AtomicU32,
     error: Mutex<Option<String>>,
 }
 
@@ -122,6 +135,8 @@ impl AudioSink {
                 level: AtomicU32::new(0),
                 captured: AtomicU64::new(0),
                 full: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                peak: AtomicU32::new(0),
                 error: Mutex::new(None),
             }),
         }
@@ -130,7 +145,11 @@ impl AudioSink {
     /// Delivers interleaved `f32` frames of `channels` channels at
     /// `sample_rate` Hz. Ignored once the maximum duration is reached.
     pub fn push(&self, interleaved: &[f32], channels: u16, sample_rate: u32) {
-        if channels == 0 || sample_rate == 0 || self.shared.full.load(Ordering::Relaxed) {
+        if channels == 0
+            || sample_rate == 0
+            || self.shared.full.load(Ordering::Relaxed)
+            || self.shared.closed.load(Ordering::Relaxed)
+        {
             return;
         }
         let mut guard = lock(&self.shared.pipeline);
@@ -146,6 +165,12 @@ impl AudioSink {
         dsp::downmix_into(interleaved, usize::from(channels), &mut p.mono);
 
         let chunk_level = dsp::rms(&p.mono);
+        let chunk_peak = p.mono.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if chunk_peak > f32::from_bits(self.shared.peak.load(Ordering::Relaxed)) {
+            self.shared
+                .peak
+                .store(chunk_peak.to_bits(), Ordering::Relaxed);
+        }
         let prev = f32::from_bits(self.shared.level.load(Ordering::Relaxed));
         let level = chunk_level.max(prev * LEVEL_DECAY);
         self.shared.level.store(level.to_bits(), Ordering::Relaxed);
@@ -171,7 +196,18 @@ impl AudioSink {
         }
     }
 
+    /// Mono 16 kHz samples captured so far from `start` on (for live
+    /// transcription while recording; the resampler's tail is not flushed).
+    fn snapshot(&self, start: usize) -> Vec<f32> {
+        let p = lock(&self.shared.pipeline);
+        p.out
+            .get(start.min(p.out.len())..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
     fn take_recording(&self) -> Recording {
+        self.shared.closed.store(true, Ordering::SeqCst);
         let mut p = lock(&self.shared.pipeline);
         let p = &mut *p;
         if !self.shared.full.load(Ordering::Relaxed)
@@ -208,6 +244,38 @@ impl LevelMeter {
     /// True once the maximum duration was reached; later audio is dropped.
     pub fn limit_reached(&self) -> bool {
         self.shared.full.load(Ordering::Relaxed)
+    }
+
+    /// Largest absolute input sample so far, `0.0..=1.0`.
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.shared.peak.load(Ordering::Relaxed))
+    }
+
+    /// True once at least [`SILENT_INPUT_AFTER`] of audio arrived and every
+    /// sample was exactly zero: the OS is feeding silence (Windows or macOS
+    /// microphone privacy) or the input is muted in hardware. Real
+    /// microphones always have some noise.
+    pub fn only_zeros(&self) -> bool {
+        self.recorded() >= SILENT_INPUT_AFTER && self.peak() == 0.0
+    }
+
+    /// 16 kHz samples captured so far.
+    pub fn captured_samples(&self) -> usize {
+        self.shared.captured.load(Ordering::Relaxed) as usize
+    }
+}
+
+/// Reads a running recording's audio from any thread ([`Recorder::tap`]).
+/// Empty once the recording was stopped.
+#[derive(Clone, Debug)]
+pub struct AudioTap {
+    sink: AudioSink,
+}
+
+impl AudioTap {
+    /// Mono 16 kHz samples from `start` on.
+    pub fn snapshot(&self, start: usize) -> Vec<f32> {
+        self.sink.snapshot(start)
     }
 }
 
@@ -297,16 +365,34 @@ impl Recorder {
         lock(&self.sink.shared.error).clone()
     }
 
+    /// The mono 16 kHz audio captured so far from sample `start` on, while
+    /// recording continues (live transcription).
+    pub fn snapshot(&self, start: usize) -> Vec<f32> {
+        self.sink.snapshot(start)
+    }
+
+    /// A handle for reading the audio from another thread while recording
+    /// (a streaming recognizer's feed).
+    pub fn tap(&self) -> AudioTap {
+        AudioTap {
+            sink: self.sink.clone(),
+        }
+    }
+
     /// Stops capture and returns the audio as mono 16 kHz.
+    ///
+    /// The audio is taken first; the device is then released on another
+    /// thread, waiting at most a few seconds for it (an audio driver that
+    /// hangs while closing can't hold the recording hostage).
     ///
     /// Fails with the stream's error if nothing was captured because the
     /// device failed, or [`VoiceError::EmptyRecording`] if it was simply
     /// silent-and-empty.
     pub fn stop(self) -> Result<Recording> {
-        if let Some(h) = lock(&self.handle).take() {
-            h.stop();
-        }
         let rec = self.sink.take_recording();
+        if let Some(h) = lock(&self.handle).take() {
+            stop_bounded(h, STOP_TIMEOUT);
+        }
         if rec.is_empty() {
             return Err(match self.error() {
                 Some(e) => VoiceError::Audio(e),
@@ -321,9 +407,41 @@ impl Recorder {
 
     /// Stops capture and discards the audio.
     pub fn cancel(self) {
+        self.sink.shared.closed.store(true, Ordering::SeqCst);
         if let Some(h) = lock(&self.handle).take() {
-            h.stop();
+            stop_bounded(h, STOP_TIMEOUT);
         }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(h) = lock(&self.handle).take() {
+            stop_bounded(h, STOP_TIMEOUT);
+        }
+    }
+}
+
+/// Runs `handle.stop()` on its own thread and waits up to `limit` for it.
+fn stop_bounded(handle: SourceHandle, limit: Duration) {
+    let started = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("vibe-voice-stop".into())
+        .spawn(move || {
+            handle.stop();
+            let _ = tx.send(());
+        });
+    if spawned.is_err() {
+        log::warn!("voice: could not start a thread to close the microphone");
+        return;
+    }
+    match rx.recv_timeout(limit) {
+        Ok(()) => log::info!("voice: microphone closed in {:?}", started.elapsed()),
+        Err(_) => log::warn!(
+            "voice: the audio backend did not close the microphone within {limit:?}; \
+             continuing without it"
+        ),
     }
 }
 
@@ -405,6 +523,132 @@ impl AudioSource for ToneSource {
             })
             .map_err(|e| VoiceError::Audio(format!("could not start audio thread: {e}")))?;
         let _ = ready_rx.recv();
+        Ok(SourceHandle::from_thread(stop, thread))
+    }
+}
+
+/// An [`AudioSource`] that plays a WAV file (16-bit PCM or 32-bit float,
+/// any rate and channel count) as if it were a microphone: in real time by
+/// default, then silence until stopped. For tests, demos and screenshots
+/// without an audio device.
+#[derive(Debug, Clone)]
+pub struct WavSource {
+    samples: Arc<Vec<f32>>,
+    sample_rate: u32,
+    channels: u16,
+    /// Pace delivery in real time (like a device) instead of all at once.
+    pub realtime: bool,
+    /// Frames per pushed chunk.
+    pub chunk_frames: usize,
+}
+
+impl WavSource {
+    /// Reads a WAV file.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::from_wav_bytes(&std::fs::read(path)?)
+    }
+
+    /// Parses WAV bytes.
+    pub fn from_wav_bytes(bytes: &[u8]) -> Result<Self> {
+        let bad = |why: &str| VoiceError::Audio(format!("not a usable WAV file: {why}"));
+        if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return Err(bad("no RIFF/WAVE header"));
+        }
+        let mut pos = 12;
+        let mut fmt: Option<(u16, u16, u32, u16)> = None;
+        let mut data: Option<&[u8]> = None;
+        while pos + 8 <= bytes.len() {
+            let id = &bytes[pos..pos + 4];
+            let len =
+                u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap_or_default()) as usize;
+            let body = &bytes[pos + 8..(pos + 8 + len).min(bytes.len())];
+            match id {
+                b"fmt " if body.len() >= 16 => {
+                    let u16_at = |i: usize| u16::from_le_bytes([body[i], body[i + 1]]);
+                    let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                    fmt = Some((u16_at(0), u16_at(2), rate, u16_at(14)));
+                }
+                b"data" => data = Some(body),
+                _ => {}
+            }
+            pos += 8 + len + (len & 1);
+        }
+        let (format, channels, sample_rate, bits) = fmt.ok_or_else(|| bad("no fmt chunk"))?;
+        let data = data.ok_or_else(|| bad("no data chunk"))?;
+        if channels == 0 || sample_rate == 0 {
+            return Err(bad("zero channels or rate"));
+        }
+        let samples: Vec<f32> = match (format, bits) {
+            (1, 16) => data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
+                .collect(),
+            (3, 32) => data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            _ => return Err(bad(&format!("format {format} with {bits} bits"))),
+        };
+        Ok(Self {
+            samples: Arc::new(samples),
+            sample_rate,
+            channels,
+            realtime: true,
+            chunk_frames: (sample_rate / 100).max(1) as usize,
+        })
+    }
+
+    /// Length of the file's audio.
+    pub fn duration(&self) -> Duration {
+        let frames = self.samples.len() / usize::from(self.channels);
+        Duration::from_secs_f64(frames as f64 / f64::from(self.sample_rate))
+    }
+}
+
+impl AudioSource for WavSource {
+    fn start(self: Box<Self>, sink: AudioSink) -> Result<SourceHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("vibe-voice-wav".into())
+            .spawn(move || {
+                let s = *self;
+                let ch = usize::from(s.channels);
+                let chunk = s.chunk_frames.max(1) * ch;
+                let chunk_time = Duration::from_secs_f64(
+                    s.chunk_frames.max(1) as f64 / f64::from(s.sample_rate),
+                );
+                let silence = vec![0.0f32; chunk];
+                let started = std::time::Instant::now();
+                let mut sent = 0usize;
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let end = (sent + chunk).min(s.samples.len());
+                    let data = if sent < end {
+                        &s.samples[sent..end]
+                    } else {
+                        &silence[..]
+                    };
+                    sink.push(data, s.channels, s.sample_rate);
+                    sent += chunk;
+                    if s.realtime {
+                        // Paced against the clock, not per-chunk sleeps (no drift).
+                        let due = chunk_time.mul_f64((sent / chunk) as f64);
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                    } else if sent >= s.samples.len() {
+                        // Not real time: deliver the file once, then idle.
+                        while !stop_flag.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| VoiceError::Audio(format!("could not start audio thread: {e}")))?;
         Ok(SourceHandle::from_thread(stop, thread))
     }
 }
@@ -528,6 +772,88 @@ mod tests {
             sink.push(&[0.0; 480], 1, 48_000);
         }
         assert!(meter.level() < 0.01);
+    }
+
+    #[test]
+    fn zeros_are_flagged_as_blocked_input() {
+        struct Zeros;
+        impl AudioSource for Zeros {
+            fn start(self: Box<Self>, sink: AudioSink) -> Result<SourceHandle> {
+                // 2.5 s of exact zeros, like Windows with microphone access off.
+                for _ in 0..250 {
+                    sink.push(&[0.0; 480], 1, 48_000);
+                }
+                Ok(SourceHandle::new(|| {}))
+            }
+        }
+        let rec = Recorder::start_with_source(Box::new(Zeros), DEFAULT_MAX_DURATION).unwrap();
+        assert!(rec.meter().only_zeros());
+        let out = rec.stop().unwrap();
+        assert_eq!(out.peak(), 0.0);
+
+        // Any real signal (even faint noise) is not.
+        let sink = AudioSink::new(DEFAULT_MAX_DURATION);
+        let meter = LevelMeter {
+            shared: sink.shared.clone(),
+        };
+        for _ in 0..250 {
+            sink.push(&[0.0; 480], 1, 48_000);
+        }
+        sink.push(&[0.0001; 480], 1, 48_000);
+        assert!(!meter.only_zeros());
+    }
+
+    #[test]
+    fn stop_returns_even_if_the_backend_hangs() {
+        struct Stuck;
+        impl AudioSource for Stuck {
+            fn start(self: Box<Self>, sink: AudioSink) -> Result<SourceHandle> {
+                sink.push(&[0.25; 4800], 1, 48_000);
+                // A driver that never lets go of the device.
+                Ok(SourceHandle::new(|| {
+                    std::thread::sleep(Duration::from_secs(3600))
+                }))
+            }
+        }
+        let rec = Recorder::start_with_source(Box::new(Stuck), DEFAULT_MAX_DURATION).unwrap();
+        let started = Instant::now();
+        let out = rec.stop().unwrap();
+        assert!(started.elapsed() < STOP_TIMEOUT + Duration::from_secs(2));
+        assert_eq!(out.samples().len(), 1600);
+    }
+
+    #[test]
+    fn audio_after_stop_is_dropped_and_snapshots_track_capture() {
+        let sink = AudioSink::new(DEFAULT_MAX_DURATION);
+        sink.push(&[0.1; 4800], 1, 48_000);
+        assert_eq!(
+            sink.snapshot(0).len(),
+            sink.shared.captured.load(Ordering::Relaxed) as usize
+        );
+        assert_eq!(sink.snapshot(1000).len() + 1000, sink.snapshot(0).len());
+        assert!(sink.snapshot(1_000_000).is_empty());
+        let rec = sink.take_recording();
+        assert_eq!(rec.samples().len(), 1600);
+        sink.push(&[0.1; 4800], 1, 48_000);
+        assert!(sink.snapshot(0).is_empty());
+    }
+
+    #[test]
+    fn wav_source_plays_a_file() {
+        let wav = include_bytes!("../tests/fixtures/hello.wav");
+        let src = WavSource::from_wav_bytes(wav).unwrap();
+        let secs = src.duration().as_secs_f64();
+        assert!(secs > 1.0 && secs < 10.0, "{secs}");
+        let fast = WavSource {
+            realtime: false,
+            ..src
+        };
+        let rec = Recorder::start_with_source(Box::new(fast), DEFAULT_MAX_DURATION).unwrap();
+        wait_until(|| rec.recorded().as_secs_f64() >= secs - 0.02);
+        let out = rec.stop().unwrap();
+        assert!(out.peak() > 0.1);
+        assert!(WavSource::from_wav_bytes(b"RIFF....WAVEjunk").is_err());
+        assert!(WavSource::from_wav_bytes(b"nope").is_err());
     }
 
     #[test]

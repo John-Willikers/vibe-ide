@@ -444,7 +444,7 @@ impl ProjectList {
                     .child(
                         div()
                             .text_sm()
-                            .font_family("DejaVu Sans Mono")
+                            .font_family(crate::fonts::mono())
                             .text_color(if has_git {
                                 theme.foreground.opacity(0.8)
                             } else {
