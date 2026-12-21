@@ -7,12 +7,16 @@
 //! agent was given ([`vibe_core::SessionManager::verify_hook_token`]);
 //! anything else is dropped silently (no ack).
 //!
-//! Each session's hooks go through one ordered queue, worked off by one
-//! task per session, so they apply in the order they arrived. The daemon
-//! answers `ok\n` as soon as a record is queued, except for a Bash
-//! `PreToolUse`: that one is acked once its "before" snapshot was taken,
-//! so the command can't run ahead of it. The agent waits for the ack, so
-//! everything else (publishing, titles) stays off its critical path.
+//! Each session's hooks go through one ordered, bounded queue
+//! ([`QUEUE_CAPACITY`]), worked off by one task per session, so they apply
+//! in the order they arrived. The daemon answers `ok\n` as soon as a
+//! record is queued (a full queue makes the hook wait: backpressure on its
+//! own time budget), except for a Bash `PreToolUse`: that one is acked
+//! once its "before" snapshot was taken, so the command can't run ahead of
+//! it. If that takes longer than [`SNAPSHOT_ACK_WAIT`] the hook is acked
+//! anyway and the run's attribution is marked uncertain. The agent waits
+//! for the ack, so everything else (publishing, titles) stays off its
+//! critical path.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,9 +39,11 @@ use crate::server::State;
 pub const MAX_RECORD: usize = 1024 * 1024 + 4096;
 /// How long a hook connection may take to deliver its record.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a Bash `PreToolUse` waits for its snapshot before being acked
-/// anyway (the hook itself gives up a little later).
-const SNAPSHOT_ACK_WAIT: Duration = Duration::from_millis(1000);
+/// How long a Bash `PreToolUse` waits (queueing included) for its snapshot
+/// before being acked anyway; below the hook's own 1 s ack timeout.
+pub const SNAPSHOT_ACK_WAIT: Duration = Duration::from_millis(800);
+/// Hooks queued per session before new ones wait.
+pub const QUEUE_CAPACITY: usize = 256;
 /// How long the `claude -p` title request may run.
 pub const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -47,7 +53,7 @@ pub(crate) struct Telemetry {
     sessions: Mutex<HashMap<String, Arc<Mutex<SessionTelemetry>>>>,
     /// Each session's ordered hook queue (its worker task ends when the
     /// sender is dropped).
-    queues: Mutex<HashMap<String, mpsc::UnboundedSender<Job>>>,
+    queues: Mutex<HashMap<String, mpsc::Sender<Job>>>,
     /// "Editing now" paths per session, for `SessionInfo::editing`.
     editing: Mutex<HashMap<String, Vec<String>>>,
     /// Transcripts are only read below this directory (Claude Code's
@@ -67,7 +73,8 @@ struct SessionTelemetry {
 /// One queued hook.
 struct Job {
     payload: Value,
-    /// Signalled once a Bash `PreToolUse`'s snapshot was taken.
+    /// Signalled once a Bash `PreToolUse`'s snapshot was taken; closed
+    /// when the hook was acked without waiting for it.
     snapshot_taken: Option<oneshot::Sender<()>>,
 }
 
@@ -139,25 +146,28 @@ impl Telemetry {
     }
 }
 
-/// Queue a hook on its session's worker, starting the worker if needed.
-fn enqueue(state: &Arc<State>, sid: &str, job: Job) {
+/// The session's queue, starting its worker if needed.
+fn queue(state: &Arc<State>, sid: &str) -> mpsc::Sender<Job> {
     let mut queues = lock(&state.telemetry.queues);
-    let job = match queues.get(sid) {
-        Some(tx) => match tx.send(job) {
-            Ok(()) => return,
-            // The worker is gone (its task was aborted): start a new one.
-            Err(mpsc::error::SendError(job)) => job,
-        },
-        None => job,
-    };
-    let (tx, rx) = mpsc::unbounded_channel();
-    let _ = tx.send(job);
-    queues.insert(sid.to_string(), tx);
+    if let Some(tx) = queues.get(sid).filter(|tx| !tx.is_closed()) {
+        return tx.clone();
+    }
+    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    queues.insert(sid.to_string(), tx.clone());
     tokio::spawn(session_worker(Arc::clone(state), sid.to_string(), rx));
+    tx
+}
+
+/// Queue a hook on its session's worker; waits while the queue is full.
+async fn enqueue(state: &Arc<State>, sid: &str, job: Job) {
+    if let Err(mpsc::error::SendError(job)) = queue(state, sid).send(job).await {
+        // The worker went away meanwhile (session forgotten): one retry.
+        let _ = queue(state, sid).send(job).await;
+    }
 }
 
 /// Apply one session's hooks in order.
-async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::UnboundedReceiver<Job>) {
+async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::Receiver<Job>) {
     while let Some(job) = rx.recv().await {
         let st = Arc::clone(&state);
         let id = sid.clone();
@@ -207,6 +217,7 @@ async fn handle_conn(state: Arc<State>, mut stream: UnixStream) {
     } else {
         (None, None)
     };
+    let deadline = tokio::time::Instant::now() + SNAPSHOT_ACK_WAIT;
     enqueue(
         &state,
         &sid,
@@ -214,9 +225,12 @@ async fn handle_conn(state: Arc<State>, mut stream: UnixStream) {
             payload,
             snapshot_taken,
         },
-    );
+    )
+    .await;
     if let Some(rx) = wait {
-        let _ = tokio::time::timeout(SNAPSHOT_ACK_WAIT, rx).await;
+        // On timeout `rx` is dropped: the worker then knows the command may
+        // have started before its snapshot.
+        let _ = tokio::time::timeout_at(deadline, rx).await;
     }
     let _ = stream.write_all(b"ok\n").await;
 }
@@ -263,11 +277,17 @@ fn process(state: &State, sid: &str, mut job: Job) -> Option<String> {
         SnapshotNeed::Stamps => state.sessions.bash_snapshot(sid).ok(),
         SnapshotNeed::ChangedSince(t) => state.sessions.bash_changed_since(sid, t).ok(),
     };
-    if let Some(tx) = job.snapshot_taken.take() {
-        let _ = tx.send(());
-    }
+    // The hook stopped waiting for this snapshot: the command may already
+    // have been running when it was taken.
+    let late = job
+        .snapshot_taken
+        .take()
+        .is_some_and(|tx| tx.send(()).is_err());
     let mut t = lock(&tel);
     let out = t.tracker.apply(&hook, snapshot);
+    if late && let Some(id) = &hook.tool_use_id {
+        t.tracker.mark_bash_uncertain(id);
+    }
     if out.touched_changed {
         let _ = state.sessions.set_touched(sid, t.tracker.touched().clone());
     }

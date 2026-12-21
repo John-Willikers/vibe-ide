@@ -31,8 +31,11 @@ use std::time::Duration;
 const MAX_PAYLOAD: usize = 1024 * 1024;
 /// How long to wait for the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
-/// How long a write or the ack may take.
+/// How long writing the record may take.
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long to wait for the daemon's ack (it may be applying backpressure,
+/// or taking a Bash "before" snapshot); within [`BUDGET`].
+const ACK_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Hard cap on the whole run, after which the process exits regardless.
 const BUDGET: Duration = Duration::from_millis(1500);
 
@@ -130,7 +133,7 @@ fn send(sock: std::path::PathBuf, record: &[u8]) {
         return;
     };
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(ACK_TIMEOUT));
     if stream.write_all(record).is_err() {
         return;
     }

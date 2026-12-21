@@ -15,7 +15,9 @@
 # Creating the project marks it trusted in your real ~/.claude.json (one
 # `hasTrustDialogAccepted` key for the temp project and its worktree, as
 # the IDE does), so Claude must start without its folder-trust prompt:
-# the client fails if that prompt shows up.
+# the client fails if that prompt shows up. At the end the script removes
+# the `projects` entries under its own temp dir again (after backing the
+# file up to ~/.claude.json.hook-smoke.bak); nothing else is touched.
 #
 # Env: HOOK_SMOKE_KEEP=1 keeps the temp dir (vibed.log, sessions.json).
 set -euo pipefail
@@ -35,9 +37,49 @@ STATE="$TMP/state"
 PROJECTS="$TMP/projects"
 mkdir -p "$STATE" "$PROJECTS"
 DAEMON_PID=""
+# Drop the ~/.claude.json `projects` keys under $TMP (ours alone), keeping
+# everything else as is; written to a temp file and renamed, and only if
+# the file didn't change while we worked (else retried).
+forget_claude_projects() {
+  local cfg=${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}
+  cfg=${cfg:-$HOME/.claude.json}
+  [ -f "$cfg" ] || return 0
+  command -v python3 >/dev/null || { echo "hook-smoke: no python3; $TMP entries left in $cfg" >&2; return 0; }
+  python3 - "$cfg" "$TMP/" <<'PY'
+import json, os, shutil, sys, tempfile, time
+cfg, prefix = os.path.realpath(sys.argv[1]), sys.argv[2]
+for attempt in range(5):
+    before = os.stat(cfg)
+    with open(cfg, encoding="utf-8") as f:
+        data = json.load(f)
+    projects = data.get("projects")
+    ours = [k for k in (projects or {}) if k.startswith(prefix)]
+    if not ours:
+        sys.exit(0)
+    if attempt == 0:
+        shutil.copy2(cfg, os.path.expanduser("~/.claude.json.hook-smoke.bak"))
+    for k in ours:
+        del projects[k]
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg), prefix=".claude.json.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, before.st_mode & 0o7777)
+    now = os.stat(cfg)
+    if (now.st_mtime_ns, now.st_size) != (before.st_mtime_ns, before.st_size):
+        os.unlink(tmp)
+        time.sleep(0.05)
+        continue
+    os.replace(tmp, cfg)
+    print(f"hook-smoke: removed {len(ours)} temp project entries from {cfg}")
+    sys.exit(0)
+print(f"hook-smoke: {cfg} kept changing; temp entries left", file=sys.stderr)
+PY
+}
+
 cleanup() {
   set +e
   [ -n "$DAEMON_PID" ] && kill -TERM "$DAEMON_PID" 2>/dev/null && wait "$DAEMON_PID" 2>/dev/null
+  forget_claude_projects
   if [ "${HOOK_SMOKE_KEEP:-0}" = 1 ]; then
     echo "hook-smoke: kept $TMP"
   else

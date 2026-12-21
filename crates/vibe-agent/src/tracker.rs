@@ -296,6 +296,15 @@ impl Tracker {
         out
     }
 
+    /// The Bash call `tool_use_id` may have started before its "before"
+    /// snapshot was taken (its hook stopped waiting for the ack): whatever
+    /// it changes is attributed as a guess.
+    pub fn mark_bash_uncertain(&mut self, tool_use_id: &str) {
+        if let Some(run) = self.bash.get_mut(tool_use_id) {
+            run.overlapped = true;
+        }
+    }
+
     fn is_editing(&self, path: &str) -> bool {
         self.editing
             .values()
@@ -561,6 +570,22 @@ mod tests {
         );
         assert_eq!(t.touched()["w.txt"].agents, [sub("x")]);
         assert_eq!(t.touched()["b.txt"].agents, [AgentRef::main()]);
+    }
+
+    #[test]
+    fn a_late_snapshot_makes_the_run_uncertain() {
+        let mut t = tracker();
+        t.apply(
+            &pre("Bash", "b1", None, None),
+            Some(BashSnapshot::Stamps(snap(&[]))),
+        );
+        t.mark_bash_uncertain("b1");
+        t.mark_bash_uncertain("unknown");
+        t.apply(
+            &post("Bash", "b1", None, None),
+            Some(BashSnapshot::Stamps(snap(&[("a", 1)]))),
+        );
+        assert!(t.touched()["a"].uncertain);
     }
 
     #[test]

@@ -15,7 +15,16 @@
 //! key order included), write a temp file in the same directory with the
 //! same permissions, check the file didn't change meanwhile, rename it
 //! over, then re-read to confirm; a lost race is retried. A file that isn't
-//! valid JSON is never overwritten.
+//! valid JSON is never overwritten. A symlinked config is written at its
+//! target (even a not-yet-existing one), never over the link.
+//!
+//! Without a lock shared with Claude there is still a tiny window: if
+//! Claude rewrites the file between our "unchanged?" check and our rename
+//! (microseconds), its change is lost, and if it writes back a copy it read
+//! before our rename, our key is (the re-read catches that one and
+//! retries). The first is the price of not locking a file Claude never
+//! locks either; it only ever costs Claude one of its own bookkeeping
+//! updates, which it repeats.
 
 use std::fs;
 use std::io::{self, Write};
@@ -71,6 +80,23 @@ pub fn is_trusted(file: &Path, dir: &Path) -> bool {
     keys(dir).iter().any(|k| trusted_in(&v, k))
 }
 
+/// `file` with symlinks followed (with `read_link`, so a link to a file
+/// that doesn't exist yet still resolves to where it would be).
+fn resolve_links(file: &Path) -> PathBuf {
+    let mut p = file.to_path_buf();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => match fs::read_link(&p) {
+                Ok(t) if t.is_absolute() => p = t,
+                Ok(t) => p = p.parent().unwrap_or(Path::new("/")).join(t),
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    p
+}
+
 /// Length and mtime: enough to notice that Claude rewrote the file.
 fn signature(path: &Path) -> Option<(u64, SystemTime)> {
     let m = fs::metadata(path).ok()?;
@@ -81,7 +107,7 @@ fn signature(path: &Path) -> Option<(u64, SystemTime)> {
 /// once a re-read shows all of them trusted.
 pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
     // Write where a symlinked config really lives, not over the link.
-    let target = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let target = resolve_links(file);
     let keys: Vec<String> = dirs.iter().flat_map(|d| keys(d)).collect();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
@@ -246,6 +272,22 @@ mod tests {
                 .is_symlink()
         );
         assert!(is_trusted(&real, Path::new("/p")));
+
+        // A dangling (relative) link: the target is created, the link kept.
+        let dangling = tmp.path().join("dangling.json");
+        std::os::unix::fs::symlink("sub/target.json", &dangling).unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        trust(&dangling, &[PathBuf::from("/q")]).unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(is_trusted(
+            &tmp.path().join("sub/target.json"),
+            Path::new("/q")
+        ));
     }
 
     #[test]
