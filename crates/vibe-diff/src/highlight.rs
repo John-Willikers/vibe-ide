@@ -3,8 +3,12 @@
 //! Highlighting never fails: an unknown language, a query that does not
 //! compile, or a parse error mid-file all degrade to "no spans".
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 use vibe_proto::Span;
@@ -343,16 +347,45 @@ impl Language {
     }
 }
 
+/// Time budget for highlighting one file (one side of a diff).
+pub const HIGHLIGHT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Highlight a whole file. Returns one [`LineSpans`] per line, using the
 /// same line split as the diff (`\n`-terminated; `\r\n` excluded from the
-/// span range). Any failure yields empty spans for every line.
+/// span range). Any failure — no grammar, a panic in the highlighter, or
+/// running past [`HIGHLIGHT_TIMEOUT`] — yields empty spans for every line.
 pub fn highlight(lang: Language, source: &str) -> Vec<LineSpans> {
+    highlight_with_timeout(lang, source, HIGHLIGHT_TIMEOUT)
+}
+
+/// [`highlight`] with an explicit time budget. A watchdog thread raises
+/// tree-sitter's cancellation flag when the budget runs out, which stops
+/// both parsing and query iteration.
+pub fn highlight_with_timeout(lang: Language, source: &str, timeout: Duration) -> Vec<LineSpans> {
     let lines = split_lines(source);
     let mut out: Vec<LineSpans> = vec![Vec::new(); lines.len()];
     if lines.is_empty() {
         return out;
     }
-    if highlight_into(lang, source, &lines, &mut out).is_none() {
+    let cancel = AtomicUsize::new(0);
+    let complete = std::thread::scope(|scope| {
+        let (done, done_rx) = channel::<()>();
+        let flag = &cancel;
+        // If the watchdog cannot be spawned, highlight without a timeout.
+        let _ = std::thread::Builder::new()
+            .name("vibe-diff-hl-watchdog".into())
+            .spawn_scoped(scope, move || {
+                if let Err(RecvTimeoutError::Timeout) = done_rx.recv_timeout(timeout) {
+                    flag.store(1, Ordering::SeqCst);
+                }
+            });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            highlight_into(lang, source, &lines, &mut out, &cancel)
+        }));
+        drop(done);
+        matches!(result, Ok(Some(())))
+    });
+    if !complete {
         out.iter_mut().for_each(Vec::clear);
     }
     out
@@ -371,11 +404,12 @@ fn highlight_into(
     source: &str,
     lines: &[crate::text::LineRange],
     out: &mut [LineSpans],
+    cancel: &AtomicUsize,
 ) -> Option<()> {
     let config = lang.config()?;
     let mut highlighter = Highlighter::new();
     let events = highlighter
-        .highlight(config, source.as_bytes(), None, None, |name| {
+        .highlight(config, source.as_bytes(), None, Some(cancel), |name| {
             Language::from_injection_name(name).and_then(Language::config)
         })
         .ok()?;

@@ -35,7 +35,7 @@ fn collapsed_row(old_start: u32, new_start: u32, count: u32) -> DiffRow {
     }
 }
 
-impl TextDiff {
+impl TextDiff<'_> {
     fn removed(&self, old: u32) -> DiffRow {
         line_row(&self.old, RowKind::Removed, old, Some(old), None)
     }
@@ -130,21 +130,36 @@ impl TextDiff {
         }
     }
 
-    /// Clamp an expand request (1-based starts, as on a `Collapsed` row)
-    /// to lines that exist and are unchanged-aligned on both sides.
+    /// Resolve an expand request (1-based starts, as on a `Collapsed` row)
+    /// to 0-based `(old, new, count)` inside one collapsed block. The start
+    /// must lie in a collapsed block with matching old/new alignment; the
+    /// count is clamped to that block's end. Anything else (a stale or
+    /// made-up range) resolves to `count == 0`.
     fn expand_range(&self, old_start: u32, new_start: u32, count: u32) -> (u32, u32, u32) {
-        let o = old_start.saturating_sub(1);
-        let n = new_start.saturating_sub(1);
-        let count = count
-            .min(self.old.len().saturating_sub(o))
-            .min(self.new.len().saturating_sub(n));
-        (o, n, count)
+        let (Some(o), Some(n)) = (old_start.checked_sub(1), new_start.checked_sub(1)) else {
+            return (0, 0, 0);
+        };
+        for block in &self.blocks {
+            if let Block::Collapsed {
+                old_start: bo,
+                new_start: bn,
+                count: bc,
+            } = *block
+                && (bo..bo + bc).contains(&o)
+                && o - bo == n.wrapping_sub(bn)
+            {
+                return (o, n, count.min(bo + bc - o));
+            }
+        }
+        (0, 0, 0)
     }
 
     /// Unified context rows for (part of) a collapsed region: `count`
     /// lines from 1-based `old_start` / `new_start`, with highlights.
-    /// Out-of-range requests are clamped. Expanding part of a region (e.g.
-    /// 20 lines at a time) works the same way.
+    /// Only genuinely unchanged lines are returned: the range must start
+    /// inside a `Collapsed` block of this diff and is clamped to its end;
+    /// a stale or invalid range yields no rows. Expanding part of a region
+    /// (e.g. 20 lines at a time) works the same way.
     pub fn expand_unified(&self, old_start: u32, new_start: u32, count: u32) -> Vec<DiffRow> {
         let (o, n, count) = self.expand_range(old_start, new_start, count);
         (0..count)

@@ -32,6 +32,13 @@
 //!   true }` with no rows (the GUI shows "File too large to diff").
 //! - Huge: either side over [`HUGE_BYTES`] or [`HUGE_LINES`] → rows, but no
 //!   syntax or word-diff spans.
+//! - Work bounds: highlighting stops after [`HIGHLIGHT_TIMEOUT`] per side
+//!   (no spans for that side) and a highlighter panic is caught (no spans);
+//!   word diffing shares a [`WORD_DIFF_BYTE_BUDGET`] / [`WORD_DIFF_TIME_BUDGET`]
+//!   per diff, after which remaining lines get no emphasis.
+//!
+//! All of this is blocking CPU work: from async code, run it on
+//! `spawn_blocking`.
 
 mod diff;
 mod highlight;
@@ -44,10 +51,12 @@ pub use diff::{
     Block, DiffOptions, HUGE_BYTES, HUGE_LINES, Hunk, HunkLine, TOO_LARGE_BYTES, TextDiff,
     all_added, all_removed, diff_text,
 };
-pub use highlight::{Language, LineSpans, highlight, highlight_opt, style};
+pub use highlight::{
+    HIGHLIGHT_TIMEOUT, Language, LineSpans, highlight, highlight_opt, highlight_with_timeout, style,
+};
 pub use layout::{to_split, to_unified};
 pub use render::{render_split_for_test, render_unified_for_test};
-pub use word::{MAX_WORD_DIFF_LINE, MIN_SIMILARITY};
+pub use word::{MAX_WORD_DIFF_LINE, MIN_SIMILARITY, WORD_DIFF_BYTE_BUDGET, WORD_DIFF_TIME_BUDGET};
 
 use vibe_proto::{DiffMode, FileDiff, FileStatus};
 
@@ -63,6 +72,12 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 /// `mode`. Pass empty bytes for the missing side of an added or deleted
 /// file. Non-UTF-8 text is converted lossily. When `opts.language` is
 /// `None` the language is guessed from `path`.
+///
+/// This is CPU-bound, blocking work (tens of milliseconds for a 10k-line
+/// file, bounded by [`HIGHLIGHT_TIMEOUT`] per side plus
+/// [`WORD_DIFF_TIME_BUDGET`]) and may spawn short-lived threads. From async
+/// code call it inside `tokio::task::spawn_blocking`, never directly on a
+/// runtime worker. The same applies to [`diff_text`].
 pub fn file_diff(
     path: &str,
     old_path: Option<&str>,

@@ -8,7 +8,7 @@ use vibe_proto::Span;
 
 use crate::highlight::{Language, LineSpans, highlight};
 use crate::text::{LineRange, missing_newline, split_lines};
-use crate::word::{pair_lines, word_emphasis};
+use crate::word::{WordBudget, pair_and_emphasize};
 
 /// Either side larger than this (bytes) is not diffed at all.
 pub const TOO_LARGE_BYTES: usize = 20 * 1024 * 1024;
@@ -105,8 +105,9 @@ pub enum HunkLine {
 
 /// One side of a diff: text, line table, syntax and emphasis spans.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Side {
-    pub text: String,
+pub(crate) struct Side<'a> {
+    /// Borrowed from the caller: no copy of the file.
+    pub text: &'a str,
     pub lines: Vec<LineRange>,
     /// Per-line syntax spans; empty when not highlighted.
     pub syntax: Vec<LineSpans>,
@@ -114,23 +115,23 @@ pub(crate) struct Side {
     pub emph: HashMap<u32, Vec<Range<u32>>>,
 }
 
-impl Side {
-    fn new(text: &str) -> Self {
+impl<'a> Side<'a> {
+    fn new(text: &'a str) -> Self {
         Self {
             lines: split_lines(text),
-            text: text.to_owned(),
+            text,
             ..Self::default()
         }
     }
 
     /// Content of line `i` (no terminator).
-    pub fn line(&self, i: u32) -> &str {
+    pub fn line(&self, i: u32) -> &'a str {
         let l = &self.lines[i as usize];
         &self.text[l.start..l.end]
     }
 
     /// Content plus terminator: what the line diff compares.
-    fn line_full(&self, i: usize) -> &str {
+    fn line_full(&self, i: usize) -> &'a str {
         let l = &self.lines[i];
         &self.text[l.start..l.end_full]
     }
@@ -156,10 +157,11 @@ impl Side {
 
 /// The diff of two texts: hunks, collapsed gaps, and per-line spans.
 /// Turn it into rows with [`TextDiff::to_unified`] / [`TextDiff::to_split`].
+/// Borrows both texts; nothing is copied.
 #[derive(Debug, Clone)]
-pub struct TextDiff {
-    pub(crate) old: Side,
-    pub(crate) new: Side,
+pub struct TextDiff<'a> {
+    pub(crate) old: Side<'a>,
+    pub(crate) new: Side<'a>,
     pub(crate) blocks: Vec<Block>,
     old_no_newline_at_eof: bool,
     new_no_newline_at_eof: bool,
@@ -169,7 +171,7 @@ pub struct TextDiff {
     deletions: u32,
 }
 
-impl TextDiff {
+impl TextDiff<'_> {
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
@@ -207,7 +209,7 @@ impl TextDiff {
 /// Diff two texts line by line (Histogram), lines compared exactly
 /// including their terminators — so a CRLF→LF or a dropped final newline
 /// is a change, as in git, even though the row text looks identical.
-pub fn diff_text(old: &str, new: &str, opts: &DiffOptions) -> TextDiff {
+pub fn diff_text<'a>(old: &'a str, new: &'a str, opts: &DiffOptions) -> TextDiff<'a> {
     let mut td = TextDiff {
         old: Side::default(),
         new: Side::default(),
@@ -234,15 +236,16 @@ pub fn diff_text(old: &str, new: &str, opts: &DiffOptions) -> TextDiff {
     td.additions = changes.iter().map(|c| c.after.len() as u32).sum();
 
     if opts.word_diff && !td.degraded {
+        let mut budget = WordBudget::new();
         for c in &changes {
-            add_emphasis(&mut td.old, &mut td.new, c);
+            add_emphasis(&mut td.old, &mut td.new, c, &mut budget);
         }
     }
     if opts.highlight
         && !td.degraded
         && let Some(lang) = opts.language
     {
-        let (old_syntax, new_syntax) = highlight_pair(lang, &td.old.text, &td.new.text);
+        let (old_syntax, new_syntax) = highlight_pair(lang, td.old.text, td.new.text);
         td.old.syntax = old_syntax;
         td.new.syntax = new_syntax;
     }
@@ -251,7 +254,8 @@ pub fn diff_text(old: &str, new: &str, opts: &DiffOptions) -> TextDiff {
 }
 
 /// Highlight both sides; big inputs run on two threads (each side is an
-/// independent tree-sitter parse, which dominates the cost).
+/// independent tree-sitter parse, which dominates the cost). [`highlight`]
+/// itself catches panics and enforces its time budget per side.
 fn highlight_pair(lang: Language, old: &str, new: &str) -> (Vec<LineSpans>, Vec<LineSpans>) {
     const PARALLEL_MIN_BYTES: usize = 64 * 1024;
     if old.is_empty() || new.is_empty() || old.len() + new.len() < PARALLEL_MIN_BYTES {
@@ -260,7 +264,6 @@ fn highlight_pair(lang: Language, old: &str, new: &str) -> (Vec<LineSpans>, Vec<
     std::thread::scope(|scope| {
         let old_job = scope.spawn(|| highlight(lang, old));
         let new_syntax = highlight(lang, new);
-        // A panic inside the highlighter must not take the diff down.
         let old_syntax = old_job
             .join()
             .unwrap_or_else(|_| vec![Vec::new(); split_lines(old).len()]);
@@ -269,12 +272,12 @@ fn highlight_pair(lang: Language, old: &str, new: &str) -> (Vec<LineSpans>, Vec<
 }
 
 /// Whole new file as additions (for an added file).
-pub fn all_added(new: &str, opts: &DiffOptions) -> TextDiff {
+pub fn all_added<'a>(new: &'a str, opts: &DiffOptions) -> TextDiff<'a> {
     diff_text("", new, opts)
 }
 
 /// Whole old file as removals (for a deleted file).
-pub fn all_removed(old: &str, opts: &DiffOptions) -> TextDiff {
+pub fn all_removed<'a>(old: &'a str, opts: &DiffOptions) -> TextDiff<'a> {
     diff_text(old, "", opts)
 }
 
@@ -299,20 +302,20 @@ fn line_changes(old: &Side, new: &Side) -> Vec<Change> {
         .collect()
 }
 
-fn add_emphasis(old: &mut Side, new: &mut Side, c: &Change) {
+fn add_emphasis(old: &mut Side, new: &mut Side, c: &Change, budget: &mut WordBudget) {
     let removed: Vec<&str> = c.before.clone().map(|i| old.line(i)).collect();
     let added: Vec<&str> = c.after.clone().map(|i| new.line(i)).collect();
-    let mut found = Vec::new();
-    for (ri, ai) in pair_lines(&removed, &added) {
-        if let Some((oe, ne)) = word_emphasis(removed[ri], added[ai]) {
-            found.push((
-                c.before.start + ri as u32,
-                oe,
-                c.after.start + ai as u32,
-                ne,
-            ));
-        }
-    }
+    let found: Vec<_> = pair_and_emphasize(&removed, &added, budget)
+        .into_iter()
+        .map(|p| {
+            (
+                c.before.start + p.removed as u32,
+                p.old,
+                c.after.start + p.added as u32,
+                p.new,
+            )
+        })
+        .collect();
     let to_u32 = |v: Vec<Range<usize>>| -> Vec<Range<u32>> {
         v.into_iter()
             .map(|r| r.start as u32..r.end as u32)
