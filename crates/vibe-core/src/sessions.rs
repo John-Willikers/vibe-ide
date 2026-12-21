@@ -395,6 +395,10 @@ impl SessionManager {
         tmp.as_file().sync_all()?;
         tmp.persist(dir.join(SESSIONS_FILE))
             .map_err(|e| CoreError::Io(e.error))?;
+        // Make the rename itself durable (best effort).
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
         Ok(())
     }
 }

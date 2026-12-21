@@ -4,13 +4,21 @@
 //! Threads per running process:
 //! - **reader**: PTY master -> (ring, headless `Term`, broadcast), all under
 //!   the `out` lock, so [`Runtime::attach`] (which reads the ring and
-//!   subscribes under the same lock) never loses or duplicates a byte.
-//! - **waiter**: blocks on the child; on exit lets the reader drain, closes
-//!   the broadcast and records `Exited { code }`.
+//!   subscribes under the same lock) never loses or duplicates a byte. It
+//!   `poll`s the master together with a wake pipe, so it also stops when a
+//!   background grandchild keeps the PTY open after the agent exited.
+//! - **waiter**: notices the exit (without reaping), forgets the pid, reaps,
+//!   lets the reader drain, wakes it, closes the broadcast and records
+//!   `Exited { code }`.
+//! - **replies**: writes the headless terminal's answers to terminal queries
+//!   (cursor position, device attributes, colors, size) back to the agent.
+//!   The daemon always answers; clients never forward their own replies.
 //!
-//! Lock order when nested: `proc` before `out`.
+//! Lock order when nested: `proc` before `out` before a reply queue.
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -18,12 +26,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Config as TermConfig;
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb};
 use bytes::Bytes;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 use vibe_proto::SessionStatus;
 
@@ -43,6 +51,22 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
 const READ_BUF: usize = 64 * 1024;
+
+/// Cell size in pixels assumed when answering text-area size queries.
+const CELL_WIDTH_PX: u16 = 8;
+const CELL_HEIGHT_PX: u16 = 16;
+/// Dark-theme colors reported for OSC 10/11/12 queries.
+const DEFAULT_FG: Rgb = Rgb {
+    r: 0xd4,
+    g: 0xd4,
+    b: 0xd4,
+};
+const DEFAULT_BG: Rgb = Rgb {
+    r: 0x1e,
+    g: 0x1e,
+    b: 0x1e,
+};
+const DEFAULT_CURSOR: Rgb = DEFAULT_FG;
 
 /// What a client gets when it attaches to a session's output.
 ///
@@ -76,16 +100,106 @@ pub(crate) struct Runtime {
     exited: Condvar,
 }
 
+type ColorFormatter = Arc<dyn Fn(Rgb) -> String + Sync + Send>;
+type SizeFormatter = Arc<dyn Fn(WindowSize) -> String + Sync + Send>;
+
+/// A terminal query answer, queued while the parser runs and resolved
+/// right after it (still under `out`, where the term's state is at hand).
+enum Reply {
+    Text(String),
+    Color(usize, ColorFormatter),
+    TextAreaSize(SizeFormatter),
+}
+
+/// `EventListener` of the headless term: queues replies, ignores the rest
+/// (notably `ClipboardLoad`: OSC 52 reads are never answered).
+#[derive(Clone, Default)]
+struct ReplyQueue(Arc<Mutex<Vec<Reply>>>);
+
+impl EventListener for ReplyQueue {
+    fn send_event(&self, event: Event) {
+        let reply = match event {
+            Event::PtyWrite(text) => Reply::Text(text),
+            Event::ColorRequest(index, f) => Reply::Color(index, f),
+            Event::TextAreaSizeRequest(f) => Reply::TextAreaSize(f),
+            _ => return,
+        };
+        lock(&self.0).push(reply);
+    }
+}
+
 struct Output {
     ring: Ring,
-    term: Term<VoidListener>,
+    term: Term<ReplyQueue>,
     parser: Processor,
+    replies: ReplyQueue,
     /// `None` while no process is running: new subscribers get a closed rx.
     tx: Option<broadcast::Sender<Chunk>>,
     /// Generation of the process allowed to write into this output.
     generation: u64,
     cols: u16,
     rows: u16,
+}
+
+impl Output {
+    /// Drain queued replies into the bytes to send to the agent.
+    fn take_replies(&self) -> Vec<u8> {
+        let queued = std::mem::take(&mut *lock(&self.replies.0));
+        let mut bytes = Vec::new();
+        for reply in queued {
+            let text = match reply {
+                Reply::Text(t) => t,
+                Reply::Color(index, f) => {
+                    // A color the program set itself (OSC 4/10/11) wins.
+                    let set = (index < alacritty_terminal::term::color::COUNT)
+                        .then(|| self.term.colors()[index])
+                        .flatten();
+                    f(set.unwrap_or_else(|| default_color(index)))
+                }
+                Reply::TextAreaSize(f) => f(WindowSize {
+                    num_lines: self.rows,
+                    num_cols: self.cols,
+                    cell_width: CELL_WIDTH_PX,
+                    cell_height: CELL_HEIGHT_PX,
+                }),
+            };
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes
+    }
+}
+
+/// Dark-theme default for a color index: the standard xterm 256-color
+/// palette, then foreground / background / cursor.
+fn default_color(index: usize) -> Rgb {
+    const ANSI16: [u32; 16] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, //
+        0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    let hex = |h: u32| Rgb {
+        r: (h >> 16) as u8,
+        g: (h >> 8) as u8,
+        b: h as u8,
+    };
+    match index {
+        0..16 => hex(ANSI16[index]),
+        16..232 => {
+            let i = index - 16;
+            let level = |x: usize| if x == 0 { 0 } else { (55 + x * 40) as u8 };
+            Rgb {
+                r: level(i / 36),
+                g: level((i / 6) % 6),
+                b: level(i % 6),
+            }
+        }
+        232..256 => {
+            let g = (8 + (index - 232) * 10) as u8;
+            Rgb { r: g, g, b: g }
+        }
+        i if i == NamedColor::Background as usize => DEFAULT_BG,
+        i if i == NamedColor::Cursor as usize => DEFAULT_CURSOR,
+        _ => DEFAULT_FG,
+    }
 }
 
 struct Proc {
@@ -96,29 +210,27 @@ struct Proc {
 
 struct Running {
     generation: u64,
+    /// Cleared (under `proc`) as soon as the waiter sees the child exit,
+    /// before it reaps it.
     pid: Option<u32>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 impl Running {
     /// Signal the whole process group (the child is a session leader, so
-    /// its pgid is its pid); falls back to portable-pty's SIGHUP killer.
+    /// its pgid is its pid). A no-op once the child has exited.
     fn signal(&mut self, sig: libc::c_int) {
-        match self.pid {
-            Some(pid) if pid > 0 => {
-                // SAFETY: plain syscalls with no memory arguments. The pid is
-                // our un-reaped child (`running` is cleared before the next
-                // spawn and only after the waiter reaped it, under the lock
-                // we hold), so it cannot have been recycled yet.
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), sig);
-                    libc::kill(pid as libc::pid_t, sig);
-                }
-            }
-            _ => {
-                let _ = self.killer.kill();
+        if let Some(pid) = self.pid.filter(|&p| p > 0) {
+            // SAFETY: plain syscalls with no memory arguments. `pid` is
+            // `Some` only while the child has not been reaped: the waiter
+            // observes the exit with `waitid(WNOWAIT)`, clears `pid` under
+            // the `proc` lock we hold here, and only then reaps. An
+            // un-reaped child (even a zombie) keeps its pid, and with it the
+            // pgid, from being recycled.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), sig);
+                libc::kill(pid as libc::pid_t, sig);
             }
         }
     }
@@ -141,6 +253,49 @@ fn check_size(cols: u16, rows: u16) -> Result<()> {
     Ok(())
 }
 
+/// Close-on-exec duplicate of `fd`.
+fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: fcntl(F_DUPFD_CLOEXEC) takes no pointers; on success the new
+    // fd is exclusively ours.
+    let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `new` is a freshly created, owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// Close-on-exec pipe as (read end, write end).
+fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe2 to fill.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both are freshly created descriptors owned by us.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Block until `pid` has exited, without reaping it.
+fn wait_exit_no_reap(pid: u32) {
+    loop {
+        // SAFETY: zeroed siginfo_t is a valid out-parameter for waitid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable siginfo_t.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return; // exited, or not waitable (then `wait` reports it)
+        }
+    }
+}
+
 impl Runtime {
     pub fn new(
         session_id: &str,
@@ -159,12 +314,14 @@ impl Runtime {
             cols: cols as usize,
             rows: rows as usize,
         };
+        let replies = ReplyQueue::default();
         Ok(Arc::new(Self {
             session_id: session_id.to_string(),
             out: Mutex::new(Output {
                 ring: Ring::new(ring_capacity),
-                term: Term::new(term_config, &dims, VoidListener),
+                term: Term::new(term_config, &dims, replies.clone()),
                 parser: Processor::new(),
+                replies,
                 tx: None,
                 generation: 0,
                 cols,
@@ -227,18 +384,24 @@ impl Runtime {
         drop(pair.slave);
 
         let setup = (|| {
-            let reader = pair.master.try_clone_reader().map_err(pty_err)?;
+            let master_fd = pair
+                .master
+                .as_raw_fd()
+                .ok_or_else(|| CoreError::Pty("pty master has no fd".into()))?;
+            let reader = File::from(dup_cloexec(master_fd)?);
             let writer = pair.master.take_writer().map_err(pty_err)?;
-            Ok::<_, CoreError>((reader, writer))
+            let (wake_rx, wake_tx) = pipe_cloexec()?;
+            Ok::<_, CoreError>((reader, writer, wake_rx, wake_tx))
         })();
-        let (reader, writer) = match setup {
-            Ok(rw) => rw,
+        let (reader, writer, wake_rx, wake_tx) = match setup {
+            Ok(v) => v,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
             }
         };
+        let writer = Arc::new(Mutex::new(writer));
 
         proc.generation += 1;
         let generation = proc.generation;
@@ -246,28 +409,44 @@ impl Runtime {
             let mut out = lock(&self.out);
             out.generation = generation;
             out.tx = Some(broadcast::channel(BROADCAST_CAPACITY).0);
+            lock(&out.replies.0).clear(); // stale queries of an old process
         }
+        let pid = child.process_id();
         proc.running = Some(Running {
             generation,
-            pid: child.process_id(),
-            killer: child.clone_killer(),
+            pid,
             master: pair.master,
-            writer: Arc::new(Mutex::new(writer)),
+            writer: Arc::clone(&writer),
         });
         proc.status = SessionStatus::Working;
         drop(proc);
+
+        // Replies thread: ends when the reader drops `reply_tx`.
+        let (reply_tx, reply_rx) = mpsc::channel::<Vec<u8>>();
+        let spawned_replies = thread::Builder::new()
+            .name("vibe-pty-replies".into())
+            .spawn(move || {
+                for bytes in reply_rx {
+                    let mut w = lock(&writer);
+                    if w.write_all(&bytes).and_then(|()| w.flush()).is_err() {
+                        break;
+                    }
+                }
+            });
 
         // The reader holds `drained_tx`; dropping it tells the waiter that
         // all output was consumed.
         let (drained_tx, drained_rx) = mpsc::channel::<()>();
         let rt = Arc::clone(self);
-        let spawned = thread::Builder::new()
-            .name("vibe-pty-reader".into())
-            .spawn(move || {
-                rt.read_loop(generation, reader);
-                drop(drained_tx);
-            });
-        if let Err(e) = spawned {
+        let spawned_reader = spawned_replies.and_then(|_| {
+            thread::Builder::new()
+                .name("vibe-pty-reader".into())
+                .spawn(move || {
+                    rt.read_loop(generation, reader, wake_rx, reply_tx);
+                    drop(drained_tx);
+                })
+        });
+        if let Err(e) = spawned_reader {
             // No reader: tear the process down again.
             let _ = child.kill();
             let _ = child.wait();
@@ -279,11 +458,17 @@ impl Runtime {
         thread::Builder::new()
             .name("vibe-pty-waiter".into())
             .spawn(move || {
+                if let Some(pid) = pid {
+                    wait_exit_no_reap(pid);
+                }
+                rt.forget_pid(generation);
                 let code = match child.wait() {
                     Ok(status) if status.signal().is_none() => Some(status.exit_code() as i32),
                     _ => None,
                 };
                 let _ = drained_rx.recv_timeout(DRAIN_GRACE);
+                // Wake the reader in case a grandchild still holds the PTY.
+                drop(wake_tx);
                 rt.on_exit(generation, code);
             })
             // Without a waiter nobody would ever reap the child or report
@@ -292,29 +477,78 @@ impl Runtime {
         Ok(())
     }
 
-    fn read_loop(&self, generation: u64, mut reader: Box<dyn Read + Send>) {
+    fn read_loop(
+        &self,
+        generation: u64,
+        mut reader: File,
+        wake: OwnedFd,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) {
         let mut buf = vec![0u8; READ_BUF];
         loop {
+            let mut fds = [
+                libc::pollfd {
+                    fd: reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fds` is a valid array of 2 pollfds that outlives the call.
+            let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if fds[1].revents != 0 {
+                break; // the waiter gave up on draining
+            }
+            if fds[0].revents == 0 {
+                continue;
+            }
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break, // EIO once the slave side is closed
             };
-            let data = &buf[..n];
+            let chunk = Bytes::copy_from_slice(&buf[..n]);
             let mut out = lock(&self.out);
             if out.generation != generation {
                 break; // a newer process owns the output now
             }
             let offset = out.ring.end_offset();
-            out.ring.push(data);
+            out.ring.push(&chunk);
             let Output { parser, term, .. } = &mut *out;
-            parser.advance(term, data);
+            parser.advance(term, &chunk);
+            let answer = out.take_replies();
             if let Some(tx) = &out.tx {
                 // No receivers is fine; lagging receivers are the client's
                 // problem (they re-attach from their last offset).
-                let _ = tx.send((offset, Bytes::copy_from_slice(data)));
+                let _ = tx.send((offset, chunk));
             }
+            drop(out);
+            // Written by the replies thread, never under `out`: a write can
+            // block while the agent isn't reading its input.
+            if !answer.is_empty() {
+                let _ = replies.send(answer);
+            }
+        }
+    }
+
+    /// The child of `generation` has exited but is not reaped yet: stop
+    /// signalling its pid before it can be recycled.
+    fn forget_pid(&self, generation: u64) {
+        if let Some(r) = &mut lock(&self.proc).running
+            && r.generation == generation
+        {
+            r.pid = None;
         }
     }
 
@@ -345,6 +579,11 @@ impl Runtime {
     /// - `Some(o)` within the ring: replay from `o`;
     /// - `Some(o)` evicted or beyond the end (e.g. from before a daemon
     ///   restart): a snapshot, with live data from the current end.
+    ///
+    /// Tradeoff: the ring copy (up to the ring capacity) or the snapshot is
+    /// built while holding `out`, which stalls the reader (and so the agent's
+    /// output) for that long. That is what makes replay + subscribe atomic
+    /// with respect to new output; attaches are rare, so it is accepted.
     pub fn attach(&self, since_offset: Option<u64>) -> Attachment {
         let out = lock(&self.out);
         let replay = match since_offset {
@@ -462,5 +701,48 @@ impl Runtime {
         if proc.status == SessionStatus::Ended {
             proc.status = previous;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn runtime_is_released_when_a_grandchild_keeps_the_pty_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::new("t", 1 << 16, 80, 24, SessionStatus::Starting).unwrap();
+        let weak = Arc::downgrade(&rt);
+        // The grandchild ignores SIGHUP and holds the PTY slave for 8 s.
+        let args = vec![
+            "-c".to_string(),
+            "trap '' HUP; sleep 8 & printf hi; exit 0".to_string(),
+        ];
+        rt.spawn(SpawnSpec {
+            command: "sh",
+            args: &args,
+            cwd: dir.path(),
+        })
+        .unwrap();
+        wait_for("exit", Duration::from_secs(5), || {
+            matches!(rt.status(), SessionStatus::Exited { .. })
+        });
+        assert_eq!(rt.status(), SessionStatus::Exited { code: Some(0) });
+        drop(rt);
+        // Reader, waiter and reply threads must all let go of the runtime
+        // shortly after the drain grace, not when the grandchild exits.
+        wait_for(
+            "runtime release",
+            DRAIN_GRACE + Duration::from_secs(2),
+            || weak.upgrade().is_none(),
+        );
     }
 }

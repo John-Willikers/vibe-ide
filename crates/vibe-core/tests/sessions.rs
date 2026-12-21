@@ -760,3 +760,110 @@ fn config_rejects_unknown_default_agent_and_commandless_agent() {
     assert!(Config::parse(Path::new("/s"), "default_agent = \"ghost\"").is_err());
     assert!(Config::parse(Path::new("/s"), "[agents.x]\nargs = []").is_err());
 }
+
+// ------------------------------------------------- terminal query replies
+
+/// Raw mode, send `query`, read `n` reply bytes from stdin and print them
+/// with ESC shown as `E` and BEL as `G`.
+fn query_agent(name: &str, query: &str, n: usize) -> AgentSpec {
+    sh_agent(
+        name,
+        &format!(
+            "stty raw -echo; printf '{query}'; \
+             r=$(dd bs=1 count={n} 2>/dev/null | tr '\\033\\007' EG); \
+             printf 'REPLY:%s|\\r\\n' \"$r\"; exec cat"
+        ),
+    )
+}
+
+fn manager_with(fx: &Fixture, extra: Vec<AgentSpec>) -> SessionManager {
+    let mut config = fx.config();
+    for a in extra {
+        config.agents.insert(a.name.clone(), a);
+    }
+    SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap()
+}
+
+#[test]
+fn cursor_position_query_is_answered_with_no_client_attached() {
+    let fx = Fixture::new();
+    // Cursor at 1;1 -> reply is exactly ESC [ 1 ; 1 R (6 bytes).
+    let sm = manager_with(&fx, vec![query_agent("cpr", "\\033[6n", 6)]);
+    let sid = sm.create("proj", opts("cpr")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E[1;1R|");
+}
+
+#[test]
+fn osc_color_queries_get_dark_theme_defaults() {
+    let fx = Fixture::new();
+    // ESC ] 1 1 ; r g b : 1 e 1 e / 1 e 1 e / 1 e 1 e BEL = 24 bytes.
+    let sm = manager_with(
+        &fx,
+        vec![
+            query_agent("bg", "\\033]11;?\\007", 24),
+            query_agent("fg", "\\033]10;?\\007", 24),
+            // ESC ] 4 ; 1 ; rgb:cdcd/0000/0000 BEL = 25 bytes.
+            query_agent("pal", "\\033]4;1;?\\007", 25),
+        ],
+    );
+    let bg = sm.create("proj", opts("bg")).unwrap().id;
+    let fg = sm.create("proj", opts("fg")).unwrap().id;
+    let pal = sm.create("proj", opts("pal")).unwrap().id;
+    wait_output(&sm, &bg, "REPLY:E]11;rgb:1e1e/1e1e/1e1eG|");
+    wait_output(&sm, &fg, "REPLY:E]10;rgb:d4d4/d4d4/d4d4G|");
+    wait_output(&sm, &pal, "REPLY:E]4;1;rgb:cdcd/0000/0000G|");
+}
+
+#[test]
+fn osc_color_query_reports_a_color_the_program_set() {
+    let fx = Fixture::new();
+    let sm = manager_with(
+        &fx,
+        vec![query_agent(
+            "setbg",
+            "\\033]11;#102030\\007\\033]11;?\\007",
+            24,
+        )],
+    );
+    let sid = sm.create("proj", opts("setbg")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E]11;rgb:1010/2020/3030G|");
+}
+
+#[test]
+fn text_area_pixel_size_query_assumes_8x16_cells() {
+    let fx = Fixture::new();
+    // 40 rows * 16 = 640 px high, 120 cols * 8 = 960 px wide:
+    // ESC [ 4 ; 6 4 0 ; 9 6 0 t = 12 bytes.
+    let sm = manager_with(&fx, vec![query_agent("px", "\\033[14t", 12)]);
+    let sid = sm.create("proj", opts("px")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E[4;640;960t|");
+}
+
+#[test]
+fn background_grandchild_holding_the_pty_does_not_block_end() {
+    let fx = Fixture::new();
+    // The grandchild ignores SIGHUP and keeps the PTY slave open.
+    let sm = manager_with(
+        &fx,
+        vec![sh_agent(
+            "bg",
+            "trap '' HUP; sleep 8 & printf 'hi\\n'; exit 0",
+        )],
+    );
+    let sid = sm.create("proj", opts("bg")).unwrap().id;
+    assert_eq!(
+        wait_exited(&sm, &sid),
+        SessionStatus::Exited { code: Some(0) }
+    );
+    assert!(contains(&full_output(&sm, &sid), b"hi"));
+    // The live stream closes even though the PTY is still open.
+    let mut a = sm.attach(&sid, Some(0)).unwrap();
+    drain_to_close(&mut a);
+    let t = Instant::now();
+    sm.end(&sid, true).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "end took {:?}",
+        t.elapsed()
+    );
+}
