@@ -39,15 +39,15 @@ Decisions you made:
 | 0 | 🧱 Repo bootstrap and workspace skeleton | ✅ Merged (PR #1) |
 | 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ✅ Merged (PR #2), 191 tests (2026-12-20 19:58 CST) |
 | 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ✅ Merged (PR #3) |
-| 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | 🟡 Review fixes in progress (2026-12-20 22:43 CST) |
-| 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | ⬜ |
+| 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ✅ Merged (PR #4) |
+| 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | 🟡 In progress, parallel track (2026-12-20 22:58 CST) |
 | 5 | 💬 Conversation view: chat, images, files, voice | ⬜ |
-| 6 | 🔀 Merge, PR and end-of-session flow | ⬜ |
-| 7 | 🌐 Remote over SSH: daemon bootstrap and reconnect | ⬜ |
+| 6 | 🔀 Merge, PR and end-of-session flow | 🟡 In progress, parallel track (2026-12-20 22:58 CST) |
+| 7 | 🌐 Remote over SSH: daemon bootstrap and reconnect | 🟡 In progress, parallel track (2026-12-20 22:58 CST) |
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** pushing to the MVP. Phase 3 is being finished; Phases 7, 4 and 6 run next in parallel. See [mvp-remaining-phases](2026-12-21-mvp-remaining-phases.md). (2026-12-20 22:43 CST)
+**Currently working on:** three parallel tracks. Phase 7 (remote bootstrap), Phase 4 (telemetry) and Phase 6 (merge/PR), each in its own worktree. (2026-12-20 22:58 CST)
 
 ---
 
