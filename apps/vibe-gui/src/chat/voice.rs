@@ -14,7 +14,7 @@ pub enum ProviderKind {
     Groq,
     /// Any other OpenAI-compatible endpoint (a local server, ...).
     Custom,
-    /// whisper.cpp in-process (builds with the `local-whisper` feature).
+    /// whisper.cpp in-process, offline (the default).
     Local,
 }
 
@@ -74,9 +74,7 @@ pub fn with_kind(cfg: &VoiceConfig, kind: ProviderKind) -> VoiceConfig {
         ProviderKind::OpenAi => api(OPENAI_BASE_URL, OPENAI_MODEL),
         ProviderKind::Groq => api(GROQ_BASE_URL, GROQ_MODEL),
         ProviderKind::Custom => api("http://localhost:8000/v1", OPENAI_MODEL),
-        ProviderKind::Local => VoiceProvider::Local {
-            model_path: "ggml-base.en.bin".into(),
-        },
+        ProviderKind::Local => VoiceProvider::default(),
     };
     VoiceConfig {
         provider,
@@ -86,7 +84,7 @@ pub fn with_kind(cfg: &VoiceConfig, kind: ProviderKind) -> VoiceConfig {
 
 /// Whether this build can transcribe locally.
 pub fn local_available() -> bool {
-    cfg!(feature = "local-whisper")
+    vibe_voice::LOCAL_WHISPER
 }
 
 /// The API key is stored in the settings file (plain text).

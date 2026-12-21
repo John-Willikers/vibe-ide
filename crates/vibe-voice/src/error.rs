@@ -56,6 +56,24 @@ pub enum VoiceError {
     #[error("local transcription failed: {0}")]
     Local(String),
 
+    /// The local Whisper model isn't downloaded yet: offer
+    /// [`crate::models::ensure`] ("Download model (141 MB)").
+    #[error("the {} speech model isn't downloaded yet ({})", .kind.label(), crate::models::size_label(*.size_bytes))]
+    ModelMissing {
+        /// The model to download.
+        kind: crate::models::ModelKind,
+        /// Its download size.
+        size_bytes: u64,
+    },
+
+    /// Downloading a model failed (network, disk, checksum).
+    #[error("model download failed: {0}")]
+    Download(String),
+
+    /// A download was cancelled.
+    #[error("download cancelled")]
+    Cancelled,
+
     /// The voice settings are invalid or name a provider this build lacks.
     #[error("voice settings: {0}")]
     Config(String),

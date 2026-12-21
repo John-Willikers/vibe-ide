@@ -9,6 +9,8 @@
 //! let meter = rec.meter();                   // poll meter.level() for the UI
 //! # std::thread::sleep(std::time::Duration::from_secs(2));
 //! let audio = rec.stop()?;                   // mic button released
+//! // The default is local Whisper (base.en): download it once.
+//! vibe_voice::models::ensure(vibe_voice::models::ModelKind::BaseEn, |_, _| {})?;
 //! let stt = transcriber(&VoiceConfig::default())?;
 //! let text = stt.transcribe(&audio)?;        // background thread: blocks
 //! # let _ = (meter, text);
@@ -20,6 +22,7 @@ mod config;
 mod cpal_source;
 pub mod dsp;
 mod error;
+pub mod models;
 mod recording;
 mod transcribe;
 #[cfg(feature = "local-whisper")]
@@ -30,7 +33,8 @@ pub use capture::{
     SourceHandle, ToneSource,
 };
 pub use config::{
-    OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider, resolve_api_key, transcriber,
+    OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider, local_language, local_model_file,
+    resolve_api_key, transcriber,
 };
 pub use cpal_source::{CpalSource, InputDevice, list_input_devices};
 pub use error::{Result, VoiceError};
@@ -40,4 +44,7 @@ pub use transcribe::{
     OpenAiCompatTranscriber, Transcriber,
 };
 #[cfg(feature = "local-whisper")]
-pub use whisper::WhisperTranscriber;
+pub use whisper::{WhisperTranscriber, default_threads};
+
+/// Whether this build includes local Whisper (feature `local-whisper`).
+pub const LOCAL_WHISPER: bool = cfg!(feature = "local-whisper");

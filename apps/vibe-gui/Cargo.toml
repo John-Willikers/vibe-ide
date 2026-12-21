@@ -60,12 +60,10 @@ vibe-config.workspace = true
 vibe-proto.workspace = true
 vibe-term.workspace = true
 vibe-transport.workspace = true
-# Push-to-talk in the chat composer (native TLS on Windows/macOS).
+# Push-to-talk in the chat composer (native TLS on Windows/macOS). Its
+# default `local-whisper` feature builds whisper.cpp in (offline speech to
+# text, the default provider): needs cmake and a C/C++ toolchain.
 vibe-voice = { path = "../../crates/vibe-voice" }
-
-[features]
-# Local speech-to-text with whisper.cpp (needs cmake and a C++ toolchain).
-local-whisper = ["vibe-voice/local-whisper"]
 
 # Windows: point stdout/stderr at the log file or the parent console
 # (src/logging.rs). Already in the tree via tokio/gpui.

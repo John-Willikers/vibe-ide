@@ -1,9 +1,12 @@
 //! Voice settings (serde, for the GUI's settings file) and the factory that
 //! turns them into a [`Transcriber`].
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VoiceError};
+use crate::models::{self, ModelKind};
 use crate::transcribe::{OPENAI_BASE_URL, OPENAI_MODEL, OpenAiCompatTranscriber, Transcriber};
 
 /// Generic API-key variable, checked after `api_key_env` and `api_key`.
@@ -45,10 +48,15 @@ pub enum VoiceProvider {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<String>,
     },
-    /// whisper.cpp on this machine (needs the `local-whisper` feature).
+    /// whisper.cpp on this machine (the `local-whisper` feature, on by
+    /// default): offline, no key. The default provider.
     Local {
-        /// Path to a ggml model, e.g. `ggml-base.en.bin`.
-        model_path: std::path::PathBuf,
+        /// A downloadable model, stored in [`models::models_dir`].
+        #[serde(default)]
+        model: ModelKind,
+        /// A ggml model file of one's own; overrides `model` when set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_path: Option<PathBuf>,
     },
 }
 
@@ -61,13 +69,130 @@ fn default_model() -> String {
 }
 
 impl Default for VoiceProvider {
+    /// Local Whisper with base.en: offline and free (the model is
+    /// downloaded on first use).
     fn default() -> Self {
+        Self::local(ModelKind::default())
+    }
+}
+
+impl VoiceProvider {
+    /// Local Whisper with a downloadable model.
+    pub fn local(model: ModelKind) -> Self {
+        Self::Local {
+            model,
+            model_path: None,
+        }
+    }
+
+    /// OpenAI's API with its defaults (`whisper-1`, key from the environment).
+    pub fn openai() -> Self {
         Self::Api {
             base_url: default_base_url(),
             model: default_model(),
             api_key_env: None,
             api_key: None,
         }
+    }
+}
+
+impl VoiceConfig {
+    /// Settings written by GUIs from before local Whisper was the default
+    /// hold the old default (OpenAI, no key configured) even when the user
+    /// never set voice up. When that is the case and no key is found in the
+    /// environment either, switch to the local default; returns whether it
+    /// changed. A configured key (inline, named variable, or the standard
+    /// variables) keeps the API.
+    pub fn upgrade_legacy_default(&mut self) -> bool {
+        self.upgrade_legacy_default_with(|name| std::env::var(name).ok())
+    }
+
+    fn upgrade_legacy_default_with(&mut self, env: impl Fn(&str) -> Option<String>) -> bool {
+        if self.provider != VoiceProvider::openai() {
+            return false;
+        }
+        if resolve_api_key_with(OPENAI_BASE_URL, None, None, env).is_some() {
+            return false;
+        }
+        self.provider = VoiceProvider::default();
+        true
+    }
+
+    /// The model `transcriber` would need downloaded first, if any (local
+    /// provider with a managed model that is not on disk yet).
+    pub fn missing_model(&self) -> Option<ModelKind> {
+        match local_model_file(&self.provider)? {
+            Err(VoiceError::ModelMissing { kind, .. }) => Some(kind),
+            _ => None,
+        }
+    }
+}
+
+/// For the local provider: the model file to load, or why there is none
+/// (`ModelMissing` when it just needs downloading). `None` for API providers.
+pub fn local_model_file(provider: &VoiceProvider) -> Option<Result<PathBuf>> {
+    let VoiceProvider::Local { model, model_path } = provider else {
+        return None;
+    };
+    Some(resolve_local(*model, model_path.as_deref()))
+}
+
+fn resolve_local(model: ModelKind, custom: Option<&Path>) -> Result<PathBuf> {
+    resolve_local_in(&models::models_dir()?, model, custom)
+}
+
+fn resolve_local_in(dir: &Path, model: ModelKind, custom: Option<&Path>) -> Result<PathBuf> {
+    let mut kind = model;
+    if let Some(p) = custom.filter(|p| !p.as_os_str().is_empty()) {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        // Older settings stored a bare `ggml-base.en.bin`: that is a
+        // managed model, downloaded like any other.
+        let bare = p.parent().is_none_or(|d| d.as_os_str().is_empty());
+        let named = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("ggml-")?.strip_suffix(".bin"))
+            .and_then(ModelKind::from_id);
+        match named {
+            Some(k) if bare => kind = k,
+            _ => {
+                return Err(VoiceError::Config(format!(
+                    "whisper model not found: {}",
+                    p.display()
+                )));
+            }
+        }
+    }
+    let path = dir.join(kind.file_name());
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == kind.size_bytes()) {
+        Ok(path)
+    } else {
+        Err(VoiceError::ModelMissing {
+            kind,
+            size_bytes: kind.size_bytes(),
+        })
+    }
+}
+
+/// The language whisper should assume: the setting, else `en` for an
+/// English-only model and auto-detection otherwise. English-only models
+/// can't do anything else, so they always get `en`.
+pub fn local_language(provider: &VoiceProvider, language: Option<&str>) -> Option<String> {
+    let english_only = match provider {
+        VoiceProvider::Local {
+            model_path: Some(p),
+            ..
+        } if !p.as_os_str().is_empty() => p.to_string_lossy().ends_with(".en.bin"),
+        VoiceProvider::Local { model, .. } => model.english_only(),
+        VoiceProvider::Api { .. } => false,
+    };
+    let lang = language.map(str::trim).filter(|l| !l.is_empty());
+    if english_only {
+        Some("en".into())
+    } else {
+        lang.map(str::to_string)
     }
 }
 
@@ -86,8 +211,9 @@ impl std::fmt::Debug for VoiceProvider {
                 .field("api_key_env", api_key_env)
                 .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
                 .finish(),
-            Self::Local { model_path } => f
+            Self::Local { model, model_path } => f
                 .debug_struct("Local")
+                .field("model", model)
                 .field("model_path", model_path)
                 .finish(),
         }
@@ -176,10 +302,13 @@ fn transcriber_with_env(
             ))
         }
         #[cfg(feature = "local-whisper")]
-        VoiceProvider::Local { model_path } => Ok(Box::new(
-            crate::whisper::WhisperTranscriber::new(model_path)?
-                .with_language(cfg.language.clone()),
-        )),
+        VoiceProvider::Local { model, model_path } => {
+            let path = resolve_local(*model, model_path.as_deref())?;
+            Ok(Box::new(
+                crate::whisper::WhisperTranscriber::new(path)?
+                    .with_language(local_language(&cfg.provider, cfg.language.as_deref())),
+            ))
+        }
         #[cfg(not(feature = "local-whisper"))]
         VoiceProvider::Local { .. } => Err(VoiceError::Config(
             "local transcription is not included in this build (feature `local-whisper`)".into(),
@@ -217,7 +346,8 @@ mod tests {
 
         let local = VoiceConfig {
             provider: VoiceProvider::Local {
-                model_path: "/models/ggml-base.en.bin".into(),
+                model: ModelKind::SmallEn,
+                model_path: Some("/models/ggml-base.en.bin".into()),
             },
             ..VoiceConfig::default()
         };
@@ -231,11 +361,173 @@ mod tests {
         let text = toml::to_string(&cfg).unwrap();
         assert_eq!(toml::from_str::<VoiceConfig>(&text).unwrap(), cfg);
 
-        // Missing fields fall back to the OpenAI defaults.
-        let partial: VoiceConfig = toml::from_str("[provider]\nkind = \"api\"\n").unwrap();
-        assert_eq!(partial, VoiceConfig::default());
+        // The default is local Whisper with base.en.
+        assert_eq!(
+            cfg.provider,
+            VoiceProvider::Local {
+                model: ModelKind::BaseEn,
+                model_path: None
+            }
+        );
         let empty: VoiceConfig = toml::from_str("").unwrap();
         assert_eq!(empty, VoiceConfig::default());
+        let local: VoiceConfig = toml::from_str("[provider]\nkind = \"local\"\n").unwrap();
+        assert_eq!(local, VoiceConfig::default());
+        // Missing API fields fall back to the OpenAI defaults.
+        let partial: VoiceConfig = toml::from_str("[provider]\nkind = \"api\"\n").unwrap();
+        assert_eq!(partial.provider, VoiceProvider::openai());
+    }
+
+    #[test]
+    fn old_and_new_local_configs_parse() {
+        // Written before model kinds existed.
+        let old: VoiceConfig = serde_json::from_str(
+            r#"{"provider":{"kind":"local","model_path":"/m/ggml-small.bin"},"language":"de"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old.provider,
+            VoiceProvider::Local {
+                model: ModelKind::BaseEn,
+                model_path: Some("/m/ggml-small.bin".into())
+            }
+        );
+        let new: VoiceConfig =
+            serde_json::from_str(r#"{"provider":{"kind":"local","model":"tiny.en"}}"#).unwrap();
+        assert_eq!(new.provider, VoiceProvider::local(ModelKind::TinyEn));
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""model":"tiny.en""#), "{json}");
+        assert!(!json.contains("model_path"), "{json}");
+        assert!(
+            serde_json::from_str::<VoiceConfig>(r#"{"provider":{"kind":"local","model":"huge"}}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_default_api_upgrades_to_local_without_a_key() {
+        let legacy = VoiceConfig {
+            provider: VoiceProvider::openai(),
+            language: Some("en".into()),
+            input_device: None,
+        };
+        let mut c = legacy.clone();
+        assert!(c.upgrade_legacy_default_with(no_env));
+        assert_eq!(c.provider, VoiceProvider::default());
+        assert_eq!(c.language.as_deref(), Some("en"));
+
+        // A key in the environment keeps the API.
+        let mut c = legacy.clone();
+        let key = |n: &str| (n == OPENAI_KEY_ENV).then(|| "sk".to_string());
+        assert!(!c.upgrade_legacy_default_with(key));
+        assert_eq!(c, legacy);
+
+        // Anything configured is left alone.
+        let mut groq = VoiceConfig {
+            provider: VoiceProvider::Api {
+                base_url: crate::GROQ_BASE_URL.into(),
+                model: crate::GROQ_MODEL.into(),
+                api_key_env: None,
+                api_key: None,
+            },
+            ..VoiceConfig::default()
+        };
+        assert!(!groq.upgrade_legacy_default_with(no_env));
+        let mut inline = VoiceConfig {
+            provider: VoiceProvider::Api {
+                base_url: OPENAI_BASE_URL.into(),
+                model: OPENAI_MODEL.into(),
+                api_key_env: None,
+                api_key: Some("sk".into()),
+            },
+            ..VoiceConfig::default()
+        };
+        assert!(!inline.upgrade_legacy_default_with(no_env));
+    }
+
+    #[test]
+    fn missing_managed_model_is_model_missing() {
+        // A fresh (empty) models directory for this test only.
+        let dir = tempfile::tempdir().unwrap();
+        let err = resolve_local_in(dir.path(), ModelKind::BaseEn, None).unwrap_err();
+        match err {
+            VoiceError::ModelMissing { kind, size_bytes } => {
+                assert_eq!(kind, ModelKind::BaseEn);
+                assert_eq!(size_bytes, 147_964_211);
+            }
+            other => panic!("{other}"),
+        }
+        let msg = resolve_local_in(dir.path(), ModelKind::TinyEn, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("Tiny (English)") && msg.contains("74 MB"),
+            "{msg}"
+        );
+
+        // A bare file name from older settings is that managed model.
+        let err = resolve_local_in(
+            dir.path(),
+            ModelKind::BaseEn,
+            Some(Path::new("ggml-small.bin")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VoiceError::ModelMissing {
+                    kind: ModelKind::Small,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        // A custom path that doesn't exist is a settings error.
+        let err = resolve_local_in(
+            dir.path(),
+            ModelKind::BaseEn,
+            Some(&dir.path().join("mine.bin")),
+        )
+        .unwrap_err();
+        assert!(matches!(err, VoiceError::Config(_)), "{err}");
+
+        // A custom file that exists is used as-is.
+        let mine = dir.path().join("mine.bin");
+        std::fs::write(&mine, b"x").unwrap();
+        assert_eq!(
+            resolve_local_in(dir.path(), ModelKind::BaseEn, Some(&mine)).unwrap(),
+            mine
+        );
+
+        // A managed model of the right size is found.
+        let tiny = dir.path().join(ModelKind::TinyEn.file_name());
+        std::fs::File::create(&tiny)
+            .unwrap()
+            .set_len(ModelKind::TinyEn.size_bytes())
+            .unwrap();
+        assert_eq!(
+            resolve_local_in(dir.path(), ModelKind::TinyEn, None).unwrap(),
+            tiny
+        );
+        // A truncated one is not.
+        std::fs::File::create(&tiny).unwrap().set_len(10).unwrap();
+        assert!(resolve_local_in(dir.path(), ModelKind::TinyEn, None).is_err());
+    }
+
+    #[test]
+    fn local_language_defaults() {
+        let en = VoiceProvider::local(ModelKind::BaseEn);
+        let multi = VoiceProvider::local(ModelKind::Base);
+        assert_eq!(local_language(&en, None).as_deref(), Some("en"));
+        assert_eq!(local_language(&en, Some("de")).as_deref(), Some("en"));
+        assert_eq!(local_language(&multi, None), None);
+        assert_eq!(local_language(&multi, Some(" de ")).as_deref(), Some("de"));
+        let custom = VoiceProvider::Local {
+            model: ModelKind::Base,
+            model_path: Some("/x/ggml-medium.en.bin".into()),
+        };
+        assert_eq!(local_language(&custom, None).as_deref(), Some("en"));
     }
 
     #[test]
@@ -270,9 +562,11 @@ mod tests {
 
     #[test]
     fn hosted_api_without_key_is_an_error() {
-        let err = transcriber_with_env(&VoiceConfig::default(), no_env)
-            .err()
-            .unwrap();
+        let openai = VoiceConfig {
+            provider: VoiceProvider::openai(),
+            ..VoiceConfig::default()
+        };
+        let err = transcriber_with_env(&openai, no_env).err().unwrap();
         assert!(matches!(err, VoiceError::MissingApiKey(_)));
         assert!(err.to_string().contains("VIBE_STT_API_KEY"));
     }
@@ -298,9 +592,7 @@ mod tests {
     #[test]
     fn local_provider_without_feature_is_a_config_error() {
         let cfg = VoiceConfig {
-            provider: VoiceProvider::Local {
-                model_path: "x.bin".into(),
-            },
+            provider: VoiceProvider::local(ModelKind::TinyEn),
             ..VoiceConfig::default()
         };
         let err = transcriber_with_env(&cfg, no_env).err().unwrap();

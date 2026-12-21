@@ -44,12 +44,15 @@ impl VoiceForm {
                 api_key.clone().unwrap_or_default(),
                 String::new(),
             ),
-            VoiceProvider::Local { model_path } => (
+            VoiceProvider::Local { model_path, .. } => (
                 String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
-                model_path.display().to_string(),
+                model_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
             ),
         };
         let mut field = |value: String, placeholder: &'static str, masked: bool| {
@@ -84,7 +87,11 @@ impl VoiceForm {
         cfg.language = opt(text(&self.language));
         cfg.provider = match self.kind {
             ProviderKind::Local => VoiceProvider::Local {
-                model_path: text(&self.model_path).into(),
+                model: match &base.provider {
+                    VoiceProvider::Local { model, .. } => *model,
+                    VoiceProvider::Api { .. } => Default::default(),
+                },
+                model_path: opt(text(&self.model_path)).map(Into::into),
             },
             _ => VoiceProvider::Api {
                 base_url: text(&self.base_url),
