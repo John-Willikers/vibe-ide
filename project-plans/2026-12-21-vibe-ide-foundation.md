@@ -36,9 +36,9 @@ Decisions you made:
 
 | # | Phase | Status |
 |---|---|---|
-| 0 | 🧱 Repo bootstrap and workspace skeleton | ✅ Done, PR open (2026-12-20 18:23 CST) |
-| 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ⬜ |
-| 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ⬜ |
+| 0 | 🧱 Repo bootstrap and workspace skeleton | ✅ Merged (PR #1) |
+| 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | 🟢 Done, 172 tests; final review + PR (2026-12-20 19:45 CST) |
+| 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | 🟡 In progress: 2.1 vibe-term ✅ (2026-12-20 19:45 CST) |
 | 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ⬜ |
 | 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | ⬜ |
 | 5 | 💬 Conversation view: chat, images, files, voice | ⬜ |
@@ -47,7 +47,7 @@ Decisions you made:
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** Phase 0 PR is up for your review. Phase 1 (protocol and daemon core) is next. (2026-12-20 18:23 CST)
+**Currently working on:** Phase 1 final review and PR. Phase 2 GUI work continues in the `feat/phase-2-gui-shell` worktree. (2026-12-20 19:45 CST)
 
 ---
 

@@ -1,0 +1,22 @@
+[package]
+name = "gpui-spike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", default-features = false, features = ["x11", "wayland", "font-kit"] }
+gpui-component = "1.0.0"
+alacritty_terminal = "0.26.0"
+portable-pty = "0.9.0"
+env_logger = "0.11"
+futures = "0.3"
+
+[patch.crates-io]
+# Needed ONLY for old software Vulkan (Mesa 21 lavapipe). See SPIKE.md.
+gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
+
+# wgpu's InstanceFlags::default() turns on DEBUG|VALIDATION when wgpu-types is built with
+# debug_assertions; lavapipe 21.x then panics in ash (`Unable to load cmd_begin_debug_utils_label_ext`).
+[profile.dev.package.wgpu-types]
+debug-assertions = false

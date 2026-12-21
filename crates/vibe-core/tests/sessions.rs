@@ -1,0 +1,1041 @@
+//! Integration tests for `SessionManager`: real git worktrees and real PTYs
+//! running small `sh` scripts as fake agents.
+//!
+//! Like `tests/projects.rs`, git is pointed at an empty global config.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use tokio::sync::broadcast::error::TryRecvError;
+use vibe_core::agents::AgentSpec;
+use vibe_core::sessions::{Attachment, CreateOpts, SessionManager};
+use vibe_core::{Config, CoreError, ProjectManager};
+use vibe_git::CliGit;
+use vibe_proto::{SessionStatus, ViewMode};
+
+static ENV: Once = Once::new();
+
+fn setup() {
+    ENV.call_once(|| {
+        // SAFETY: every test calls `setup()` before spawning anything, and
+        // `Once` blocks all other callers until this closure finishes.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        }
+    });
+}
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Lines printed by the "volume" agent after it reads one line of input.
+const VOLUME_LINES: usize = 2000;
+
+fn sh_agent(name: &str, script: &str) -> AgentSpec {
+    AgentSpec {
+        name: name.into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        resume_args: vec![],
+    }
+}
+
+fn test_agents() -> Vec<AgentSpec> {
+    let argv_script = r#"printf 'ARGS:%s|\n' "$*"; exec cat"#;
+    vec![
+        sh_agent("echo", "printf 'hello\\n'; exec cat"),
+        sh_agent(
+            "volume",
+            "printf 'ready\\n'; read x; i=0; \
+             while [ $i -lt 2000 ]; do printf '%098d\\n' $i; i=$((i+1)); done",
+        ),
+        sh_agent("exit0", "printf 'done\\n'"),
+        sh_agent("exit3", "printf 'bye\\n'; exit 3"),
+        sh_agent("stty", "while read x; do stty size; done"),
+        sh_agent(
+            "env",
+            "printf 'ENV:%s:%s:%s|\\n' \"$TERM\" \"$COLORTERM\" \"$VIBE_SESSION_ID\"; pwd; exec cat",
+        ),
+        AgentSpec {
+            name: "argv".into(),
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                argv_script.into(),
+                "argv0".into(),
+                "fresh".into(),
+                "{session_id}".into(),
+            ],
+            resume_args: vec![
+                "-c".into(),
+                argv_script.into(),
+                "argv0".into(),
+                "resume".into(),
+                "{session_id}".into(),
+            ],
+        },
+    ]
+}
+
+struct Fixture {
+    root: TempDir,
+    state: TempDir,
+    projects: Arc<ProjectManager>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        setup();
+        let root = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let config = Config::for_dirs(root.path().to_path_buf(), state.path().to_path_buf());
+        let projects = Arc::new(ProjectManager::new(config, Arc::new(CliGit)).unwrap());
+        projects.create("proj").unwrap();
+        Self {
+            root,
+            state,
+            projects,
+        }
+    }
+
+    fn config(&self) -> Config {
+        let mut c = Config::for_dirs(
+            self.root.path().to_path_buf(),
+            self.state.path().to_path_buf(),
+        );
+        for a in test_agents() {
+            c.agents.insert(a.name.clone(), a);
+        }
+        c.default_agent = "echo".into();
+        c
+    }
+
+    fn manager(&self) -> SessionManager {
+        SessionManager::new(self.config(), self.projects.clone(), Arc::new(CliGit)).unwrap()
+    }
+
+    fn project_path(&self) -> PathBuf {
+        self.root.path().join("proj")
+    }
+}
+
+fn opts(agent: &str) -> CreateOpts {
+    CreateOpts {
+        agent: Some(agent.into()),
+        ..CreateOpts::default()
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Everything in the ring so far (requires it to still start at 0).
+fn full_output(sm: &SessionManager, sid: &str) -> Vec<u8> {
+    let a = sm.attach(sid, Some(0)).unwrap();
+    assert!(a.snapshot.is_none(), "ring no longer starts at 0");
+    a.replay.to_vec()
+}
+
+fn wait_output(sm: &SessionManager, sid: &str, needle: &str) {
+    wait_until(&format!("output {needle:?}"), || {
+        contains(&full_output(sm, sid), needle.as_bytes())
+    });
+}
+
+fn wait_exited(sm: &SessionManager, sid: &str) -> SessionStatus {
+    let mut status = None;
+    wait_until("session exit", || {
+        let s = sm.get(sid).unwrap().status;
+        let done = matches!(s, SessionStatus::Exited { .. });
+        status = Some(s);
+        done
+    });
+    status.unwrap()
+}
+
+/// Drain an attachment: replay, then live chunks until the stream closes.
+/// Asserts that live chunk offsets are contiguous with the replay.
+fn drain_to_close(att: &mut Attachment) -> Vec<u8> {
+    let mut out = att.replay.to_vec();
+    let mut next = att.replay_from + att.replay.len() as u64;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match att.rx.try_recv() {
+            Ok((off, bytes)) => {
+                assert_eq!(off, next, "gap or duplicate in live stream");
+                next += bytes.len() as u64;
+                out.extend_from_slice(&bytes);
+            }
+            Err(TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "stream never closed");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TryRecvError::Closed) => return out,
+            Err(TryRecvError::Lagged(n)) => panic!("lagged by {n}"),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ create
+
+#[test]
+fn create_makes_worktree_on_its_branch_and_runs_agent() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+
+    assert_eq!(info.project_id, "proj");
+    assert_eq!(info.agent, "echo");
+    assert_eq!(info.branch, format!("vibe/{}", &info.id[..8]));
+    assert!(info.id.len() == 36 && uuid_like(&info.id), "{}", info.id);
+    assert_eq!(info.status, SessionStatus::Working);
+    assert_eq!(info.view, ViewMode::Console);
+    let wt = fx.config().worktrees_root().join("proj").join(&info.id);
+    assert_eq!(PathBuf::from(&info.worktree_path), wt);
+    assert!(wt.join(".git").exists());
+    assert_eq!(git(&wt, &["branch", "--show-current"]), info.branch);
+
+    wait_output(&sm, &info.id, "hello");
+    assert_eq!(sm.get(&info.id).unwrap(), info);
+}
+
+fn uuid_like(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+#[test]
+fn agent_runs_in_worktree_with_terminal_env() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("env")).unwrap();
+    wait_output(
+        &sm,
+        &info.id,
+        &format!("ENV:xterm-256color:truecolor:{}|", info.id),
+    );
+    let canon = std::fs::canonicalize(&info.worktree_path).unwrap();
+    wait_output(&sm, &info.id, canon.to_str().unwrap());
+}
+
+#[test]
+fn default_agent_and_base_branch() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", CreateOpts::default()).unwrap();
+    assert_eq!(info.agent, "echo");
+    // Base defaults to the project's default branch: same commit as master.
+    assert_eq!(
+        git(Path::new(&info.worktree_path), &["rev-parse", "HEAD"]),
+        git(&fx.project_path(), &["rev-parse", "master"])
+    );
+}
+
+#[test]
+fn explicit_base_ref() {
+    let fx = Fixture::new();
+    let p = fx.project_path();
+    git(&p, &["branch", "feature"]);
+    git(
+        &p,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "on master",
+        ],
+    );
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                base: Some("feature".into()),
+                ..opts("echo")
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        git(Path::new(&info.worktree_path), &["rev-parse", "HEAD"]),
+        git(&p, &["rev-parse", "feature"])
+    );
+}
+
+#[test]
+fn unknown_agent_and_project_are_errors_and_leave_nothing_behind() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let err = sm.create("proj", opts("nope")).unwrap_err();
+    assert!(matches!(err, CoreError::UnknownAgent(_)), "{err:?}");
+    let err = sm.create("missing", opts("echo")).unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+    assert!(sm.list(None).is_empty());
+}
+
+#[test]
+fn failed_spawn_rolls_back_worktree_and_branch() {
+    let fx = Fixture::new();
+    let mut config = fx.config();
+    config.agents.insert(
+        "bad".into(),
+        AgentSpec {
+            name: "bad".into(),
+            command: "/definitely/not/a/binary".into(),
+            args: vec![],
+            resume_args: vec![],
+        },
+    );
+    let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
+    assert!(sm.create("proj", opts("bad")).is_err());
+    assert!(sm.list(None).is_empty());
+    assert_eq!(git(&fx.project_path(), &["branch", "--list", "vibe/*"]), "");
+    let wt_dir = fx.config().worktrees_root().join("proj");
+    let leftovers = std::fs::read_dir(&wt_dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(leftovers, 0);
+}
+
+// ------------------------------------------------------------- PTY stream
+
+#[test]
+fn write_input_is_echoed_back() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("echo")).unwrap().id;
+    wait_output(&sm, &sid, "hello");
+    sm.write_input(&sid, b"ping-123\n").unwrap();
+    // tty echo + cat: the line appears twice.
+    wait_until("double echo", || {
+        let out = String::from_utf8_lossy(&full_output(&sm, &sid)).into_owned();
+        out.matches("ping-123").count() == 2
+    });
+}
+
+#[test]
+fn attach_none_replays_from_zero_while_ring_is_whole() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("echo")).unwrap().id;
+    wait_output(&sm, &sid, "hello");
+    let a = sm.attach(&sid, None).unwrap();
+    assert_eq!(a.replay_from, 0);
+    assert!(a.snapshot.is_none());
+    assert!(contains(&a.replay, b"hello"));
+}
+
+#[test]
+fn attach_mid_stream_has_no_gap_or_duplicate() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("volume")).unwrap().id;
+    wait_output(&sm, &sid, "ready");
+    sm.write_input(&sid, b"go\n").unwrap();
+
+    // Attach somewhere in the middle of the ~200 KB burst.
+    let mut att = loop {
+        let a = sm.attach(&sid, Some(0)).unwrap();
+        if a.replay.len() > 20_000 {
+            break a;
+        }
+        std::thread::yield_now();
+    };
+    // A second attach from a mid offset must splice in exactly too.
+    let mid = att.replay.len() as u64 / 2;
+    let mut att_mid = sm.attach(&sid, Some(mid)).unwrap();
+    assert_eq!(att_mid.replay_from, mid);
+
+    let streamed = drain_to_close(&mut att);
+    let streamed_mid = drain_to_close(&mut att_mid);
+    assert_eq!(
+        wait_exited(&sm, &sid),
+        SessionStatus::Exited { code: Some(0) }
+    );
+
+    let full = full_output(&sm, &sid);
+    assert!(full.len() > VOLUME_LINES * 100, "only {} bytes", full.len());
+    assert!(
+        att.replay.len() < full.len(),
+        "attach was not mid-stream (process finished first)"
+    );
+    assert_eq!(streamed.len(), full.len());
+    assert!(streamed == full, "replay + live != full output");
+    assert!(streamed_mid == full[mid as usize..]);
+    let last = format!("{:098}\r\n", VOLUME_LINES - 1);
+    assert!(full.ends_with(last.as_bytes()));
+}
+
+#[test]
+fn attach_since_offset_replays_only_the_tail() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("echo")).unwrap().id;
+    wait_output(&sm, &sid, "hello");
+    let first = full_output(&sm, &sid);
+    let mark = first.len() as u64;
+
+    sm.write_input(&sid, b"second\n").unwrap();
+    wait_output(&sm, &sid, "second\r\nsecond");
+    let a = sm.attach(&sid, Some(mark)).unwrap();
+    assert_eq!(a.replay_from, mark);
+    assert!(a.snapshot.is_none());
+    assert!(!contains(&a.replay, b"hello"));
+    assert!(contains(&a.replay, b"second"));
+
+    // Attaching at the very end replays nothing.
+    let end = full_output(&sm, &sid).len() as u64;
+    let a = sm.attach(&sid, Some(end)).unwrap();
+    assert_eq!((a.replay_from, a.replay.len()), (end, 0));
+}
+
+#[test]
+fn evicted_offset_gets_snapshot_and_live_from_end() {
+    let fx = Fixture::new();
+    let sm = fx.manager().with_ring_capacity(4096);
+    let sid = sm.create("proj", opts("volume")).unwrap().id;
+    let mut ready = false;
+    wait_until("ready", || {
+        ready = ready || {
+            let a = sm.attach(&sid, None).unwrap();
+            contains(&a.replay, b"ready")
+        };
+        ready
+    });
+    sm.write_input(&sid, b"go\n").unwrap();
+    wait_exited(&sm, &sid);
+
+    for since in [Some(0), None, Some(u64::MAX)] {
+        let a = sm.attach(&sid, since).unwrap();
+        let snap = a.snapshot.expect("snapshot when offset is not in the ring");
+        assert!(a.replay.is_empty());
+        assert!(a.replay_from > 200_000, "replay_from = {}", a.replay_from);
+        let last = format!("{:098}", VOLUME_LINES - 1);
+        assert!(contains(&snap, last.as_bytes()), "snapshot lacks last line");
+    }
+}
+
+#[test]
+fn resize_changes_pty_and_terminal_size() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("stty")).unwrap().id;
+    assert_eq!(sm.term_size(&sid).unwrap(), (120, 40));
+    sm.write_input(&sid, b"\n").unwrap();
+    wait_output(&sm, &sid, "40 120");
+
+    sm.resize(&sid, 100, 30).unwrap();
+    assert_eq!(sm.term_size(&sid).unwrap(), (100, 30));
+    sm.write_input(&sid, b"\n").unwrap();
+    wait_output(&sm, &sid, "30 100");
+}
+
+#[test]
+fn custom_initial_size() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                cols: 80,
+                rows: 24,
+                ..opts("stty")
+            },
+        )
+        .unwrap()
+        .id;
+    assert_eq!(sm.term_size(&sid).unwrap(), (80, 24));
+    sm.write_input(&sid, b"\n").unwrap();
+    wait_output(&sm, &sid, "24 80");
+}
+
+// --------------------------------------------------------------- lifecycle
+
+#[test]
+fn child_exit_sets_status_and_closes_stream() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let ok = sm.create("proj", opts("exit0")).unwrap().id;
+    let bad = sm.create("proj", opts("exit3")).unwrap().id;
+    assert_eq!(
+        wait_exited(&sm, &ok),
+        SessionStatus::Exited { code: Some(0) }
+    );
+    assert_eq!(
+        wait_exited(&sm, &bad),
+        SessionStatus::Exited { code: Some(3) }
+    );
+    assert!(contains(&full_output(&sm, &ok), b"done"));
+
+    // Attaching to an exited session replays and then reports closed.
+    let mut a = sm.attach(&ok, Some(0)).unwrap();
+    assert!(contains(&drain_to_close(&mut a), b"done"));
+    let err = sm.write_input(&ok, b"x").unwrap_err();
+    assert!(matches!(err, CoreError::NotRunning(_)), "{err:?}");
+}
+
+#[test]
+fn restart_is_refused_while_running_and_resumes_after_stop() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("argv")).unwrap().id;
+    wait_output(&sm, &sid, &format!("ARGS:fresh {sid}|"));
+
+    let err = sm.restart(&sid).unwrap_err();
+    assert!(matches!(err, CoreError::AlreadyRunning(_)), "{err:?}");
+
+    sm.stop(&sid).unwrap();
+    assert!(matches!(
+        sm.get(&sid).unwrap().status,
+        SessionStatus::Exited { .. }
+    ));
+    sm.stop(&sid).unwrap(); // idempotent
+
+    let info = sm.restart(&sid).unwrap();
+    assert_eq!(info.status, SessionStatus::Working);
+    wait_output(&sm, &sid, &format!("ARGS:resume {sid}|"));
+    assert!(matches!(
+        sm.restart(&sid).unwrap_err(),
+        CoreError::AlreadyRunning(_)
+    ));
+}
+
+#[test]
+fn offsets_continue_across_restart() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("echo")).unwrap().id;
+    wait_output(&sm, &sid, "hello");
+    let mut before = sm.attach(&sid, None).unwrap();
+    sm.stop(&sid).unwrap();
+    let old = drain_to_close(&mut before);
+
+    sm.restart(&sid).unwrap();
+    wait_until("second hello", || {
+        String::from_utf8_lossy(&full_output(&sm, &sid))
+            .matches("hello")
+            .count()
+            == 2
+    });
+    let full = full_output(&sm, &sid);
+    assert!(full.starts_with(&old));
+}
+
+#[test]
+fn extra_args_are_passed_to_the_agent() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                extra_args: vec!["--settings".into(), "x.json".into()],
+                ..opts("argv")
+            },
+        )
+        .unwrap()
+        .id;
+    wait_output(&sm, &sid, &format!("ARGS:fresh {sid} --settings x.json|"));
+}
+
+#[test]
+fn end_with_cleanup_removes_worktree_and_branch() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    // Unmerged work on the branch must not block a forced cleanup.
+    std::fs::write(Path::new(&info.worktree_path).join("f.txt"), "x").unwrap();
+    git(Path::new(&info.worktree_path), &["add", "."]);
+    git(
+        Path::new(&info.worktree_path),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "work",
+        ],
+    );
+
+    let ended = sm.end(&info.id, true).unwrap();
+    assert_eq!(ended.status, SessionStatus::Ended);
+    assert!(!Path::new(&info.worktree_path).exists());
+    assert_eq!(
+        git(&fx.project_path(), &["branch", "--list", &info.branch]),
+        ""
+    );
+    assert!(sm.list(None).is_empty());
+    assert!(matches!(
+        sm.get(&info.id).unwrap_err(),
+        CoreError::SessionNotFound(_)
+    ));
+    assert!(matches!(
+        sm.attach(&info.id, None).unwrap_err(),
+        CoreError::SessionNotFound(_)
+    ));
+}
+
+#[test]
+fn end_without_cleanup_keeps_worktree_and_branch() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    sm.end(&info.id, false).unwrap();
+    assert!(Path::new(&info.worktree_path).exists());
+    assert_eq!(
+        git(&fx.project_path(), &["branch", "--list", &info.branch]),
+        format!("+ {}", info.branch)
+    );
+    assert!(sm.list(None).is_empty());
+}
+
+#[test]
+fn list_filter_and_active_count() {
+    let fx = Fixture::new();
+    fx.projects.create("other").unwrap();
+    let sm = fx.manager();
+    let a = sm.create("proj", opts("echo")).unwrap();
+    let b = sm.create("proj", opts("exit0")).unwrap();
+    let c = sm.create("other", opts("echo")).unwrap();
+    wait_exited(&sm, &b.id);
+
+    let ids = |p: Option<&str>| {
+        let mut v: Vec<String> = sm.list(p).into_iter().map(|s| s.id).collect();
+        v.sort();
+        v
+    };
+    let mut want = vec![a.id.clone(), b.id.clone()];
+    want.sort();
+    assert_eq!(ids(Some("proj")), want);
+    assert_eq!(ids(Some("other")), vec![c.id.clone()]);
+    assert_eq!(ids(None).len(), 3);
+    assert_eq!(sm.active_count("proj"), 1);
+    assert_eq!(sm.active_count("other"), 1);
+    assert_eq!(sm.active_count("nope"), 0);
+}
+
+#[test]
+fn changed_files_reports_worktree_changes() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    assert!(sm.changed_files(&info.id).unwrap().is_empty());
+    std::fs::write(Path::new(&info.worktree_path).join("new.rs"), "a\nb\n").unwrap();
+    let files = sm.changed_files(&info.id).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "new.rs");
+    assert_eq!(files[0].additions, 2);
+}
+
+// ------------------------------------------------------------- persistence
+
+#[test]
+fn sessions_survive_a_manager_restart_as_exited_and_can_resume() {
+    let fx = Fixture::new();
+    let info = {
+        let sm = fx.manager();
+        let info = sm.create("proj", opts("argv")).unwrap();
+        wait_output(&sm, &info.id, "ARGS:fresh");
+        info
+    }; // dropping the manager kills its agents
+
+    assert!(fx.state.path().join("sessions.json").exists());
+    let sm = fx.manager();
+    let loaded = sm.get(&info.id).unwrap();
+    assert_eq!(loaded.status, SessionStatus::Exited { code: None });
+    assert_eq!(
+        (&loaded.branch, &loaded.worktree_path, &loaded.agent),
+        (&info.branch, &info.worktree_path, &info.agent)
+    );
+    assert_eq!(loaded.created_at, info.created_at);
+    assert_eq!(sm.active_count("proj"), 0);
+
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, &format!("ARGS:resume {}|", info.id));
+}
+
+#[test]
+fn sessions_with_vanished_worktrees_are_dropped_on_load() {
+    let fx = Fixture::new();
+    let (keep, gone) = {
+        let sm = fx.manager();
+        (
+            sm.create("proj", opts("exit0")).unwrap(),
+            sm.create("proj", opts("exit0")).unwrap(),
+        )
+    };
+    std::fs::remove_dir_all(&gone.worktree_path).unwrap();
+    let sm = fx.manager();
+    let ids: Vec<_> = sm.list(None).into_iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![keep.id.clone()]);
+    // The pruned list was written back.
+    let text = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
+    assert!(!text.contains(&gone.id));
+}
+
+#[test]
+fn ended_sessions_are_not_persisted() {
+    let fx = Fixture::new();
+    let id = {
+        let sm = fx.manager();
+        let id = sm.create("proj", opts("echo")).unwrap().id;
+        sm.end(&id, true).unwrap();
+        id
+    };
+    let sm = fx.manager();
+    assert!(sm.get(&id).is_err());
+}
+
+#[test]
+fn corrupted_sessions_file_is_an_error() {
+    let fx = Fixture::new();
+    std::fs::write(fx.state.path().join("sessions.json"), "{nope").unwrap();
+    assert!(SessionManager::new(fx.config(), fx.projects.clone(), Arc::new(CliGit)).is_err());
+}
+
+// ------------------------------------------------------------------ config
+
+#[test]
+fn default_config_launches_claude_skipping_permissions() {
+    let c = Config::for_dirs("/r".into(), "/s".into());
+    assert_eq!(c.default_agent, "claude");
+    let args = c.agents["claude"].render_args("SID", false, &[]);
+    assert_eq!(c.agents["claude"].command, "claude");
+    assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
+    let i = args.iter().position(|a| a == "--session-id").unwrap();
+    assert_eq!(args[i + 1], "SID");
+}
+
+#[test]
+fn config_toml_agents_merge_over_builtins() {
+    let text = r#"
+        projects_root = "/tmp/x"
+        default_agent = "aider"
+
+        [agents.aider]
+        command = "aider"
+        args = ["--yes", "{session_id}"]
+
+        [agents.claude]
+        command = "/opt/bin/claude"
+    "#;
+    let c = Config::parse(Path::new("/s"), text).unwrap();
+    assert_eq!(c.default_agent, "aider");
+    assert_eq!(
+        c.agents["aider"].render_args("S", false, &[]),
+        ["--yes", "S"]
+    );
+    assert_eq!(c.agents["claude"].command, "/opt/bin/claude");
+    assert_eq!(c.agents["claude"].args, AgentSpec::claude().args);
+}
+
+#[test]
+fn config_rejects_unknown_default_agent_and_commandless_agent() {
+    assert!(Config::parse(Path::new("/s"), "default_agent = \"ghost\"").is_err());
+    assert!(Config::parse(Path::new("/s"), "[agents.x]\nargs = []").is_err());
+}
+
+// ------------------------------------------------- terminal query replies
+
+/// Raw mode, send `query`, read `n` reply bytes from stdin and print them
+/// with ESC shown as `E` and BEL as `G`.
+fn query_agent(name: &str, query: &str, n: usize) -> AgentSpec {
+    sh_agent(
+        name,
+        &format!(
+            "stty raw -echo; printf '{query}'; \
+             r=$(dd bs=1 count={n} 2>/dev/null | tr '\\033\\007' EG); \
+             printf 'REPLY:%s|\\r\\n' \"$r\"; exec cat"
+        ),
+    )
+}
+
+fn manager_with(fx: &Fixture, extra: Vec<AgentSpec>) -> SessionManager {
+    let mut config = fx.config();
+    for a in extra {
+        config.agents.insert(a.name.clone(), a);
+    }
+    SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap()
+}
+
+#[test]
+fn cursor_position_query_is_answered_with_no_client_attached() {
+    let fx = Fixture::new();
+    // Cursor at 1;1 -> reply is exactly ESC [ 1 ; 1 R (6 bytes).
+    let sm = manager_with(&fx, vec![query_agent("cpr", "\\033[6n", 6)]);
+    let sid = sm.create("proj", opts("cpr")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E[1;1R|");
+}
+
+#[test]
+fn osc_color_queries_get_dark_theme_defaults() {
+    let fx = Fixture::new();
+    // ESC ] 1 1 ; r g b : 1 e 1 e / 1 e 1 e / 1 e 1 e BEL = 24 bytes.
+    let sm = manager_with(
+        &fx,
+        vec![
+            query_agent("bg", "\\033]11;?\\007", 24),
+            query_agent("fg", "\\033]10;?\\007", 24),
+            // ESC ] 4 ; 1 ; rgb:cdcd/0000/0000 BEL = 25 bytes.
+            query_agent("pal", "\\033]4;1;?\\007", 25),
+        ],
+    );
+    let bg = sm.create("proj", opts("bg")).unwrap().id;
+    let fg = sm.create("proj", opts("fg")).unwrap().id;
+    let pal = sm.create("proj", opts("pal")).unwrap().id;
+    wait_output(&sm, &bg, "REPLY:E]11;rgb:1e1e/1e1e/1e1eG|");
+    wait_output(&sm, &fg, "REPLY:E]10;rgb:d4d4/d4d4/d4d4G|");
+    wait_output(&sm, &pal, "REPLY:E]4;1;rgb:cdcd/0000/0000G|");
+}
+
+#[test]
+fn osc_color_query_reports_a_color_the_program_set() {
+    let fx = Fixture::new();
+    let sm = manager_with(
+        &fx,
+        vec![query_agent(
+            "setbg",
+            "\\033]11;#102030\\007\\033]11;?\\007",
+            24,
+        )],
+    );
+    let sid = sm.create("proj", opts("setbg")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E]11;rgb:1010/2020/3030G|");
+}
+
+#[test]
+fn text_area_pixel_size_query_assumes_8x16_cells() {
+    let fx = Fixture::new();
+    // 40 rows * 16 = 640 px high, 120 cols * 8 = 960 px wide:
+    // ESC [ 4 ; 6 4 0 ; 9 6 0 t = 12 bytes.
+    let sm = manager_with(&fx, vec![query_agent("px", "\\033[14t", 12)]);
+    let sid = sm.create("proj", opts("px")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E[4;640;960t|");
+}
+
+/// Agent whose background job ignores SIGHUP, keeps the PTY open and
+/// writes its pid to `<worktree>/pidfile`; the agent itself exits at once.
+fn bg_job_agent() -> AgentSpec {
+    sh_agent(
+        "bgjob",
+        "trap '' HUP; sleep 30 & echo $! > pidfile; printf 'hi\\n'; exit 0",
+    )
+}
+
+/// Pid of the background job, once the agent has exited.
+fn bg_job_pid(sm: &SessionManager, sid: &str) -> u32 {
+    assert_eq!(
+        wait_exited(sm, sid),
+        SessionStatus::Exited { code: Some(0) }
+    );
+    let info = sm.get(sid).unwrap();
+    let text = std::fs::read_to_string(Path::new(&info.worktree_path).join("pidfile")).unwrap();
+    let pid: u32 = text.trim().parse().unwrap();
+    assert!(process_alive(pid), "background job should still be running");
+    pid
+}
+
+/// True while `pid` exists and is not a zombie.
+fn process_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // State is the field after the parenthesized command name.
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')),
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn end_kills_background_jobs_that_ignore_sighup() {
+    let fx = Fixture::new();
+    let sm = manager_with(&fx, vec![bg_job_agent()]);
+    let sid = sm.create("proj", opts("bgjob")).unwrap().id;
+    let pid = bg_job_pid(&sm, &sid);
+    assert!(contains(&full_output(&sm, &sid), b"hi"));
+    // The live stream closes even though the job still holds the PTY.
+    let mut a = sm.attach(&sid, Some(0)).unwrap();
+    drain_to_close(&mut a);
+
+    let t = Instant::now();
+    sm.end(&sid, true).unwrap();
+    // SIGHUP grace (3 s), then SIGKILL to the whole group.
+    assert!(
+        t.elapsed() < Duration::from_secs(6),
+        "end took {:?}",
+        t.elapsed()
+    );
+    wait_until("background job killed", || !process_alive(pid));
+}
+
+#[test]
+fn explicit_stop_kills_background_jobs_of_an_exited_agent() {
+    let fx = Fixture::new();
+    let sm = manager_with(&fx, vec![bg_job_agent()]);
+    let sid = sm.create("proj", opts("bgjob")).unwrap().id;
+    let pid = bg_job_pid(&sm, &sid);
+    sm.stop(&sid).unwrap();
+    wait_until("background job killed", || !process_alive(pid));
+    assert!(matches!(
+        sm.get(&sid).unwrap().status,
+        SessionStatus::Exited { .. }
+    ));
+}
+
+#[test]
+fn clipboard_read_query_is_never_answered() {
+    let fx = Fixture::new();
+    // OSC 52 read, then a cursor position query: the first reply bytes on
+    // stdin must be the CPR, i.e. nothing came back for the clipboard.
+    let sm = manager_with(
+        &fx,
+        vec![query_agent("osc52", "\\033]52;c;?\\007\\033[6n", 6)],
+    );
+    let sid = sm.create("proj", opts("osc52")).unwrap().id;
+    wait_output(&sm, &sid, "REPLY:E[1;1R|");
+}
+
+#[test]
+fn kitty_keyboard_query_is_answered_and_tracks_pushed_flags() {
+    let fx = Fixture::new();
+    let sm = manager_with(
+        &fx,
+        vec![
+            // ESC [ ? 0 u = 5 bytes: legacy mode until the agent pushes.
+            query_agent("kq", "\\033[?u", 5),
+            query_agent("kpush", "\\033[>5u\\033[?u", 5),
+        ],
+    );
+    let fresh = sm.create("proj", opts("kq")).unwrap().id;
+    let pushed = sm.create("proj", opts("kpush")).unwrap().id;
+    wait_output(&sm, &fresh, "REPLY:E[?0u|");
+    wait_output(&sm, &pushed, "REPLY:E[?5u|");
+
+    // A snapshot carries the pushed flags to a reattaching client.
+    let snap = sm
+        .attach(&pushed, Some(u64::MAX))
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert!(contains(&snap, b"\x1b[>5u"));
+}
+
+// ------------------------------------------------------- daemon integration
+
+#[test]
+fn blocked_write_input_fails_promptly_when_the_session_ends() {
+    let fx = Fixture::new();
+    // Never reads its input, so a large write fills the PTY and blocks.
+    // Raw mode: in canonical mode the line discipline would silently drop
+    // input past a full line buffer instead of blocking the writer.
+    let sm = Arc::new(manager_with(
+        &fx,
+        vec![sh_agent("deaf", "stty raw -echo; printf 'hi\\n'; sleep 30")],
+    ));
+    let sid = sm.create("proj", opts("deaf")).unwrap().id;
+    wait_output(&sm, &sid, "hi");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let (sm, sid) = (Arc::clone(&sm), sid.clone());
+        // Not scoped: if the write never returns, the thread leaks rather
+        // than hanging the test.
+        std::thread::spawn(move || {
+            let _ = tx.send(sm.write_input(&sid, &vec![b'x'; 1 << 20]));
+        });
+    }
+    // Give the write time to fill the buffer and block.
+    let early = rx.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "write should be blocked: {early:?}");
+    sm.end(&sid, true).unwrap();
+    let res = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("write still blocked after end()");
+    let err = res.unwrap_err();
+    assert!(matches!(err, CoreError::NotRunning(_)), "{err:?}");
+}
+
+#[test]
+fn status_is_exited_by_the_time_the_stream_closes() {
+    let fx = Fixture::new();
+    let sm = manager_with(&fx, vec![sh_agent("exit7", "read x; exit 7")]);
+    for _ in 0..10 {
+        let sid = sm.create("proj", opts("exit7")).unwrap().id;
+        let mut a = sm.attach(&sid, None).unwrap();
+        sm.write_input(&sid, b"\n").unwrap();
+        drain_to_close(&mut a);
+        assert_eq!(
+            sm.get(&sid).unwrap().status,
+            SessionStatus::Exited { code: Some(7) }
+        );
+    }
+}
+
+#[test]
+fn output_offset_is_the_ring_end() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("echo")).unwrap().id;
+    wait_output(&sm, &sid, "hello");
+    assert_eq!(
+        sm.output_offset(&sid).unwrap(),
+        full_output(&sm, &sid).len() as u64
+    );
+    assert!(matches!(
+        sm.output_offset("nope").unwrap_err(),
+        CoreError::SessionNotFound(_)
+    ));
+}
+
+/// The initial prompt follows a `--` separator (so a prompt like `--help`
+/// can't be read as an agent flag) and is not sent again on restart.
+#[test]
+fn prompt_follows_separator_and_is_not_resent_on_restart() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                extra_args: vec!["--settings".into(), "x.json".into()],
+                prompt: Some("--help me".into()),
+                ..opts("argv")
+            },
+        )
+        .unwrap()
+        .id;
+    wait_output(
+        &sm,
+        &sid,
+        &format!("ARGS:fresh {sid} --settings x.json -- --help me|"),
+    );
+    sm.stop(&sid).unwrap();
+    sm.restart(&sid).unwrap();
+    wait_output(&sm, &sid, &format!("ARGS:resume {sid} --settings x.json|"));
+}

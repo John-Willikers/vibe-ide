@@ -1,0 +1,180 @@
+//! Daemon configuration: where projects live and where vibed keeps its state.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::agents::{self, AgentOverride, AgentSpec};
+use crate::error::{CoreError, Result};
+
+/// Name of the folder under the projects root holding session worktrees.
+pub const WORKTREES_DIR: &str = ".worktrees";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Every non-hidden folder directly in here is a project. Default `~/vibed`.
+    pub projects_root: PathBuf,
+    /// vibed's own state (`config.toml`, `projects.json`). Default `~/.vibe`.
+    pub state_dir: PathBuf,
+    /// Agent for new sessions that don't name one. Default `"claude"`.
+    pub default_agent: String,
+    /// Built-in agents merged with `[agents.<name>]` tables.
+    pub agents: BTreeMap<String, AgentSpec>,
+}
+
+/// On-disk shape of `<state_dir>/config.toml`. Every field is optional;
+/// unknown keys are ignored so newer config files still load.
+#[derive(Debug, Default, Deserialize)]
+struct ConfigFile {
+    projects_root: Option<String>,
+    default_agent: Option<String>,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentOverride>,
+}
+
+impl Config {
+    /// Plain constructor; touches nothing on disk.
+    pub fn for_dirs(projects_root: PathBuf, state_dir: PathBuf) -> Self {
+        Self {
+            projects_root,
+            state_dir,
+            default_agent: agents::DEFAULT_AGENT.to_string(),
+            agents: agents::builtin_agents(),
+        }
+    }
+
+    /// `~/.vibe`.
+    pub fn default_state_dir() -> Result<PathBuf> {
+        Ok(home()?.join(".vibe"))
+    }
+
+    /// [`Config::load`] from [`Config::default_state_dir`].
+    pub fn load_default() -> Result<Self> {
+        Self::load(&Self::default_state_dir()?)
+    }
+
+    /// Read `<state_dir>/config.toml` if present (defaults otherwise) and
+    /// make sure the state dir, projects root and worktrees root exist.
+    pub fn load(state_dir: &Path) -> Result<Self> {
+        let file = state_dir.join("config.toml");
+        let config = match fs::read_to_string(&file) {
+            Ok(text) => Self::parse(state_dir, &text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::parse(state_dir, "")?,
+            Err(e) => return Err(e.into()),
+        };
+        config.ensure_dirs()?;
+        Ok(config)
+    }
+
+    /// Build a config from `config.toml` text without touching the disk.
+    pub fn parse(state_dir: &Path, toml_text: &str) -> Result<Self> {
+        let file: ConfigFile =
+            toml::from_str(toml_text).map_err(|e| CoreError::Config(e.to_string()))?;
+        let projects_root = match file.projects_root {
+            Some(p) => expand_tilde(&p)?,
+            None => home()?.join("vibed"),
+        };
+        let mut config = Self::for_dirs(projects_root, state_dir.to_path_buf());
+        config.agents = agents::merge_agents(file.agents).map_err(CoreError::Config)?;
+        if let Some(name) = file.default_agent {
+            config.default_agent = name;
+        }
+        if !config.agents.contains_key(&config.default_agent) {
+            return Err(CoreError::Config(format!(
+                "default_agent {:?} is not a configured agent",
+                config.default_agent
+            )));
+        }
+        Ok(config)
+    }
+
+    /// The daemon socket to bind or connect to for this state dir, via
+    /// [`crate::socket::prepare_socket_path`]: if it is the `/tmp` fallback,
+    /// its directory is created 0700 if missing and must otherwise be ours
+    /// and private, else this errors.
+    pub fn socket_path(&self) -> Result<PathBuf> {
+        crate::socket::prepare_socket_path(&self.state_dir)
+    }
+
+    /// `projects_root/.worktrees`.
+    pub fn worktrees_root(&self) -> PathBuf {
+        self.projects_root.join(WORKTREES_DIR)
+    }
+
+    /// Create the state dir, projects root and worktrees root if missing.
+    ///
+    /// The state dir holds the daemon socket and lock, so it is created
+    /// owner-only (0700), and an existing one that is group/world-accessible
+    /// is tightened to 0700.
+    pub fn ensure_dirs(&self) -> Result<()> {
+        ensure_private_dir(&self.state_dir)?;
+        fs::create_dir_all(&self.projects_root)?;
+        fs::create_dir_all(self.worktrees_root())?;
+        Ok(())
+    }
+}
+
+/// `mkdir -p` with mode 0700 for newly created dirs; chmod 0700 the leaf
+/// if it already exists with any group/other permission bits.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mode = fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn home() -> Result<PathBuf> {
+    dirs::home_dir().ok_or_else(|| CoreError::Config("cannot determine home directory".into()))
+}
+
+/// Expand a leading `~` or `~/`; other paths are returned unchanged.
+fn expand_tilde(p: &str) -> Result<PathBuf> {
+    if p == "~" {
+        home()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        Ok(home()?.join(rest))
+    } else {
+        Ok(PathBuf::from(p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn state_dir_is_created_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("a/state");
+        Config::for_dirs(tmp.path().join("projects"), state.clone())
+            .ensure_dirs()
+            .unwrap();
+        assert_eq!(mode(&state), 0o700);
+    }
+
+    #[test]
+    fn open_state_dir_is_tightened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        Config::for_dirs(tmp.path().join("projects"), state.clone())
+            .ensure_dirs()
+            .unwrap();
+        assert_eq!(mode(&state), 0o700);
+    }
+}

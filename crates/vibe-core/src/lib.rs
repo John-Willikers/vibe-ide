@@ -1,14 +1,21 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Core daemon logic for `vibed`: configuration, projects and sessions.
+//!
+//! All operations are synchronous and may block on the filesystem or git;
+//! async callers should go through `spawn_blocking`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod agents;
+pub mod config;
+pub mod error;
+pub mod fsutil;
+pub mod projects;
+pub mod pty;
+pub mod ring;
+pub mod sessions;
+pub mod snapshot;
+pub mod socket;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use config::Config;
+pub use error::{CoreError, Result};
+pub use projects::ProjectManager;
+pub use sessions::{Attachment, CreateOpts, SessionManager};
+pub use socket::{prepare_socket_path, socket_path};
