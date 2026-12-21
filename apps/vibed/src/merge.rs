@@ -1,6 +1,14 @@
 //! Merging sessions back: `MergePreview`, `Merge` (local or GitHub PR),
 //! `PrStatus`, `MergePr` and `ListArchived`.
 //!
+//! - **What is merged.** The worktree's *current* HEAD, not the branch the
+//!   session was created on: an agent may have run `git checkout -b` in
+//!   the worktree and committed there, leaving the session branch behind.
+//!   On a branch, that branch is merged / pushed / PR'd; on a detached
+//!   HEAD a local merge merges the commit and a PR is refused. A merge
+//!   with nothing to bring in (HEAD already on the base, nothing
+//!   uncommitted) is `ok: false`, and so is a local merge that leaves the
+//!   base where it was.
 //! - **Preview.** Diff stats, uncommitted count, commits ahead of the base,
 //!   and a conflict pre-check: `git merge-tree --write-tree` of the base
 //!   against a *snapshot commit* of the worktree. The snapshot is the
@@ -162,6 +170,55 @@ fn ctx(state: &State, session_id: &str) -> Result<Ctx> {
     })
 }
 
+/// What the worktree has checked out right now.
+struct Head {
+    /// `None` on a detached HEAD.
+    branch: Option<String>,
+    commit: String,
+}
+
+impl Head {
+    fn of(git: &CliGit, worktree: &Path) -> Result<Self> {
+        Ok(Self {
+            branch: git.current_branch(worktree)?,
+            commit: git.rev_parse(worktree, "HEAD")?,
+        })
+    }
+
+    /// What to hand `git merge`: the branch, or the commit when detached.
+    fn merge_ref(&self) -> &str {
+        self.branch.as_deref().unwrap_or(&self.commit)
+    }
+
+    /// For messages: "feature/x" or "commit 1a2b3c4d".
+    fn label(&self) -> String {
+        match &self.branch {
+            Some(b) => b.clone(),
+            None => format!("commit {}", self.short()),
+        }
+    }
+
+    fn short(&self) -> &str {
+        self.commit.get(..8).unwrap_or(&self.commit)
+    }
+
+    /// The agent moved the worktree off the session's branch.
+    fn mismatch(&self, session_branch: &str) -> bool {
+        self.branch.as_deref() != Some(session_branch)
+    }
+}
+
+fn nothing_to_merge(session_id: &str, head: &Head, base: &str) -> MergeResult {
+    result(
+        session_id,
+        false,
+        format!(
+            "Nothing to merge: {} has no commits that aren't already on {base}",
+            head.label()
+        ),
+    )
+}
+
 fn result(session_id: &str, ok: bool, message: impl Into<String>) -> MergeResult {
     MergeResult {
         session_id: session_id.to_string(),
@@ -176,8 +233,9 @@ fn result(session_id: &str, ok: bool, message: impl Into<String>) -> MergeResult
 pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let c = ctx(state, session_id)?;
     let git = CliGit;
+    let head = Head::of(&git, &c.worktree)?;
     let files = git.changed_files(&c.worktree, &c.base)?;
-    let ahead_commits = git.count_commits(&c.worktree, &c.base, "HEAD")?;
+    let ahead_commits = git.count_commits(&c.worktree, &c.base, &head.commit)?;
     let uncommitted = git.uncommitted_paths(&c.worktree)?;
     let uncommitted_files = u32::try_from(uncommitted.len()).unwrap_or(u32::MAX);
     let snapshot = git.snapshot_commit(&c.worktree)?;
@@ -202,10 +260,13 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         remote_url,
         gh_available: gh_path(state).is_some(),
         suggested_title: suggested_title(&c.info),
-        suggested_body: suggested_body(&c.info.branch, &c.base, &files),
+        suggested_body: suggested_body(&head.label(), &c.base, &files),
         files,
         pr_url: merge.pr_url,
         merged: merge.merged_at.is_some(),
+        branch_mismatch: head.mismatch(&c.info.branch),
+        nothing_to_merge: ahead_commits == 0 && uncommitted.is_empty(),
+        head_branch: head.branch,
     })
 }
 
@@ -269,14 +330,11 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
             ),
         ));
     }
+    let head = Head::of(&git, &c.worktree)?;
     let files = git.changed_files(&c.worktree, &c.base)?;
-    let ahead = git.count_commits(&c.worktree, &c.base, "HEAD")?;
-    if files.is_empty() && ahead == 0 {
-        return Ok(result(
-            sid,
-            false,
-            format!("Nothing to merge: {} has no changes.", c.info.branch),
-        ));
+    let ahead = git.count_commits(&c.worktree, &c.base, &head.commit)?;
+    if ahead == 0 && git.uncommitted_paths(&c.worktree)?.is_empty() {
+        return Ok(nothing_to_merge(sid, &head, &c.base));
     }
     // Pre-check before committing anything, uncommitted work included.
     let snapshot = git.snapshot_commit(&c.worktree)?;
@@ -292,24 +350,42 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
             format!("Could not commit the session's changes: {e}"),
         ));
     }
-    let merge_message = format!(
-        "{}\n\nMerge branch '{}' into {}",
-        message.trim_end(),
-        c.info.branch,
-        c.base
-    );
-    match git.merge_into(&c.repo, &c.base, &c.info.branch, &merge_message) {
+    // The commit moved HEAD (a detached one has no branch to follow it).
+    let head = Head::of(&git, &c.worktree)?;
+    let what = match &head.branch {
+        Some(b) => format!("branch '{b}'"),
+        None => format!("commit '{}'", head.short()),
+    };
+    let merge_message = format!("{}\n\nMerge {what} into {}", message.trim_end(), c.base);
+    let before = git.rev_parse(&c.repo, &c.base)?;
+    match git.merge_into(&c.repo, &c.base, head.merge_ref(), &merge_message) {
         Ok(()) => {}
         Err(GitError::Conflicts(conflicts)) => return Ok(conflicted(sid, &c.base, conflicts)),
         Err(e) => return Ok(result(sid, false, format!("Merge failed: {e}"))),
     }
+    // "Already up to date" exits 0 too: only a moved base is a merge.
+    if git.rev_parse(&c.repo, &c.base)? == before {
+        return Ok(result(
+            sid,
+            false,
+            format!(
+                "Nothing was merged: {} was already up to date with {}.",
+                c.base,
+                head.label()
+            ),
+        ));
+    }
     state.sessions.mark_merged(sid, FilesSummary::of(&files))?;
     remember_title(state, sid, title);
-    Ok(result(
-        sid,
-        true,
-        format!("Merged {} into {}.", c.info.branch, c.base),
-    ))
+    let mut message = format!("Merged {} into {}.", head.label(), c.base);
+    if head.mismatch(&c.info.branch) {
+        message.push_str(&format!(
+            " The agent had switched the worktree from {} to {}.",
+            c.info.branch,
+            head.label()
+        ));
+    }
+    Ok(result(sid, true, message))
 }
 
 fn conflicted(session_id: &str, base: &str, conflicts: Vec<String>) -> MergeResult {
@@ -344,6 +420,14 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
             format!("The project has no '{REMOTE}' remote to push to."),
         ));
     }
+    // Push and open the PR for the branch the worktree is on.
+    let Some(branch) = git.current_branch(&c.worktree)? else {
+        return Ok(result(
+            sid,
+            false,
+            "The worktree is on a detached HEAD; check out a branch to open a pull request.",
+        ));
+    };
     let existing = state.sessions.merge_state(sid)?.pr_url;
     let message = commit_message(title, body);
     if let Err(e) = git.commit_all(&c.worktree, &message) {
@@ -354,13 +438,10 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         ));
     }
     if existing.is_none() && git.count_commits(&c.worktree, &c.base, "HEAD")? == 0 {
-        return Ok(result(
-            sid,
-            false,
-            format!("Nothing to merge: {} has no changes.", c.info.branch),
-        ));
+        let head = Head::of(&git, &c.worktree)?;
+        return Ok(nothing_to_merge(sid, &head, &c.base));
     }
-    if let Err(e) = git.push_branch(&c.worktree, REMOTE, &c.info.branch, NETWORK_TIMEOUT) {
+    if let Err(e) = git.push_branch(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
         return Ok(result(
             sid,
             false,
@@ -383,7 +464,7 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         "pr".to_string(),
         "create".to_string(),
         format!("--base={}", c.base),
-        format!("--head={}", c.info.branch),
+        format!("--head={branch}"),
         format!("--title={title}"),
         format!("--body={body}"),
     ];

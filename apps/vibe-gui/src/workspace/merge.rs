@@ -505,7 +505,11 @@ impl Workspace {
                     return;
                 }
                 match reply {
-                    Ok(_) => {
+                    Ok(reply) => {
+                        // Branches cleanup kept (unmerged commits) are reported.
+                        if let ServerMsg::MergeResult(r) = reply {
+                            this.toast_later(r.message, cx);
+                        }
                         if this.merge_panel.as_ref().is_some_and(|p| p.id == id) {
                             this.merge_panel = None;
                         }
@@ -605,6 +609,15 @@ impl Workspace {
         if let Some(preview) = &p.preview {
             col = col
                 .child(self.render_merge_summary(preview, cx))
+                .children(rules::branch_note(preview).map(|note| {
+                    bulk_box(
+                        rules::BulkWarning {
+                            headline: note,
+                            lines: Vec::new(),
+                        },
+                        cx,
+                    )
+                }))
                 .child(self.render_conflicts(preview, &p.conflicts, cx))
                 .children(rules::bulk_warning(preview).map(|w| bulk_box(w, cx)));
             col = match &p.stage {
@@ -682,7 +695,7 @@ impl Workspace {
                 div()
                     .font_family(MONO)
                     .text_color(theme.foreground)
-                    .child(format!("{}  ←  {}", p.base, p.branch)),
+                    .child(format!("{}  ←  {}", p.base, rules::merge_source(p))),
             )
             .child(
                 div()
@@ -819,7 +832,8 @@ impl Workspace {
                                 ),
                                 (false, _) => format!(
                                     "Pushes {} to origin and opens a pull request into {}.",
-                                    preview.branch, preview.base
+                                    rules::merge_source(preview),
+                                    preview.base
                                 ),
                             }),
                     ),
@@ -840,7 +854,7 @@ impl Workspace {
                 h_flex()
                     .gap_3()
                     .justify_end()
-                    .when_some(blocker.filter(|_| !p.busy), |el, why| {
+                    .when_some(blocker.clone().filter(|_| !p.busy), |el, why| {
                         el.child(
                             div()
                                 .text_xs()

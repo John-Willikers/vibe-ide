@@ -51,7 +51,8 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use vibe_core::{Attachment, CoreError, CreateOpts};
 use vibe_proto::{
     AgentInfo, ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL,
-    MAX_FRAME_LEN, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
+    MAX_FRAME_LEN, MergeResult, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo,
+    check_version,
 };
 
 use crate::diff::{self, DiffError};
@@ -625,8 +626,18 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         } => {
             // Never pull the worktree out from under a running merge.
             let _merging = state.merging.session(&session_id)?;
-            sessions.end(&session_id, cleanup)?;
-            ServerMsg::Ok
+            let (_, notes) = sessions.end_with_notes(&session_id, cleanup)?;
+            if notes.is_empty() {
+                ServerMsg::Ok
+            } else {
+                ServerMsg::MergeResult(MergeResult {
+                    session_id,
+                    ok: true,
+                    pr_url: None,
+                    conflicts: Vec::new(),
+                    message: notes.join(" "),
+                })
+            }
         }
         ClientMsg::RestartSession { session_id } => {
             ServerMsg::SessionUpdated(state.with_cached_files(sessions.restart(&session_id)?))

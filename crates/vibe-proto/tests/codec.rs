@@ -582,6 +582,9 @@ fn server_samples() -> Vec<ServerMsg> {
             path: "node_modules/".into(),
             files: 1234,
         }],
+        head_branch: Some("feature/login".into()),
+        branch_mismatch: true,
+        nothing_to_merge: false,
     })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),
@@ -1017,8 +1020,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_8() {
-    assert_eq!(PROTOCOL_VERSION, 8);
+fn protocol_version_is_9() {
+    assert_eq!(PROTOCOL_VERSION, 9);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
