@@ -13,15 +13,13 @@ use anyhow::Context;
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use vibe_core::{Config, CoreError, ProjectManager, SessionManager};
+use vibe_core::{Config, CoreError, ProjectManager, SessionManager, prepare_socket_path};
 use vibe_git::{CliGit, GitError};
 use vibe_proto::{ChangedFile, ErrorCode, SessionInfo, SessionStatus};
 
 use crate::conn;
 use crate::lock::DaemonLock;
 
-/// File name of the socket inside the state dir.
-pub const SOCKET_FILE: &str = "vibed.sock";
 /// How often sessions are polled for status/title/file changes.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// A live session whose output hasn't moved still has its changed files
@@ -30,11 +28,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const FILES_REFRESH: Duration = Duration::from_secs(10);
 /// `SessionUpdated` events buffered per connection before it lags.
 const UPDATES_CAPACITY: usize = 256;
-
-/// `<state_dir>/vibed.sock`.
-pub fn socket_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(SOCKET_FILE)
-}
 
 /// Internal counters, for tests and diagnostics.
 #[derive(Debug, Default)]
@@ -87,19 +80,21 @@ pub struct Server {
 
 impl Server {
     /// Load the config from `state_dir`, take the single-instance lock and
-    /// bind `<state_dir>/vibed.sock` (mode 0600). Fails if another daemon
-    /// holds the lock.
+    /// bind the socket (mode 0600): `<state_dir>/vibed.sock`, or a short
+    /// fallback path when that is too long for a unix socket (see
+    /// [`vibe_core::socket`]). Fails if another daemon holds the lock.
     pub async fn bind(state_dir: &Path) -> anyhow::Result<Self> {
         let state_dir = state_dir.to_path_buf();
-        let (config, lock) = tokio::task::spawn_blocking(move || {
+        let (config, lock, socket_path) = tokio::task::spawn_blocking(move || {
             let config = Config::load(&state_dir)
                 .with_context(|| format!("loading config from {}", state_dir.display()))?;
             let lock = DaemonLock::acquire(&state_dir)?;
-            anyhow::Ok((config, lock))
+            let socket_path =
+                prepare_socket_path(&config.state_dir).context("preparing the socket directory")?;
+            anyhow::Ok((config, lock, socket_path))
         })
         .await??;
 
-        let socket_path = socket_path(&config.state_dir);
         // We hold the lock, so any socket file left behind is stale.
         match fs::remove_file(&socket_path) {
             Ok(()) => {}

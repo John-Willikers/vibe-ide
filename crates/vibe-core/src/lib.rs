@@ -12,8 +12,10 @@ pub mod pty;
 pub mod ring;
 pub mod sessions;
 pub mod snapshot;
+pub mod socket;
 
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;
 pub use sessions::{Attachment, CreateOpts, SessionManager};
+pub use socket::{prepare_socket_path, socket_path};

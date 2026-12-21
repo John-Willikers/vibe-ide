@@ -1416,3 +1416,94 @@ async fn poller_skips_quiet_sessions_until_the_periodic_refresh() {
     assert!(seen <= refresh + Duration::from_secs(2), "{seen:?}");
     d.shutdown().await;
 }
+
+/// A state dir too deep for `sun_path`: the daemon binds a short fallback
+/// socket, and `vibed attach` (a separate process) finds the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_state_dir_uses_a_short_socket_path() {
+    setup();
+    let tmp = TempDir::new().unwrap();
+    let state = tmp
+        .path()
+        .join("a".repeat(60))
+        .join("b".repeat(60))
+        .join("state");
+    let root = tmp.path().join("projects");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("config.toml"), config_toml(&root)).unwrap();
+    assert!(state.join(vibed::SOCKET_FILE).as_os_str().len() > 107);
+
+    let server = vibed::Server::bind(&state).await.unwrap();
+    let sock = server.socket_path().to_path_buf();
+    assert!(sock.as_os_str().len() <= 107, "{}", sock.display());
+    assert!(!sock.starts_with(&state));
+    assert_eq!(sock, vibed::socket_path(&state));
+    let (stop, rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(server.run(async {
+        let _ = rx.await;
+    }));
+
+    // In-process client on the resolved path.
+    let c = Client::connect_unix(&sock).await.unwrap();
+    c.handshake().await.unwrap();
+    // The bridge resolves the same path and reuses this daemon.
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibed"));
+    cmd.arg("attach").arg("--state-dir").arg(&state);
+    let c2 = Client::connect_command(cmd).await.unwrap();
+    tokio::time::timeout(T, c2.handshake())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c2.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
+    let pid: u32 = std::fs::read_to_string(state.join(vibed::LOCK_FILE))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(pid, std::process::id(), "no second daemon was started");
+    drop(c2);
+    drop(c);
+
+    let _ = stop.send(());
+    tokio::time::timeout(T, join)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!sock.exists(), "fallback socket removed on shutdown");
+}
+
+/// If the auto-started daemon dies (here: a broken config.toml), `vibed
+/// attach` fails right away with the end of the daemon's log instead of
+/// waiting out the start timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_fails_fast_with_log_tail_when_daemon_dies() {
+    let dirs = Dirs::new();
+    std::fs::write(dirs.state().join("config.toml"), "projects_root = [oops\n").unwrap();
+    let started = Instant::now();
+    let out = tokio::time::timeout(
+        T,
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_vibed"))
+            .arg("attach")
+            .arg("--state-dir")
+            .arg(dirs.state())
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        elapsed < vibed::bridge::START_TIMEOUT - Duration::from_secs(2),
+        "took {elapsed:?}: {stderr}"
+    );
+    assert!(stderr.contains("exited"), "{stderr}");
+    assert!(
+        stderr.contains("loading config"),
+        "log tail included: {stderr}"
+    );
+    assert!(pgrep(&dirs.state().to_string_lossy()).is_empty());
+}

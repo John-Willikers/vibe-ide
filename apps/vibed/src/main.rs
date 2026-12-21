@@ -41,7 +41,15 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vibed: {e:#}");
-            ExitCode::FAILURE
+            let held = e
+                .chain()
+                .any(|c| matches!(c.downcast_ref(), Some(vibed::LockError::Held(_))));
+            if held {
+                // Lets a bridge that started us wait for the running daemon.
+                ExitCode::from(vibed::bridge::EXIT_ALREADY_RUNNING)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

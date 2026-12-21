@@ -2,7 +2,8 @@
 //!
 //! The daemon owns projects (folders under the projects root, `~/vibed` by
 //! default) and sessions (a git worktree plus an agent CLI in a PTY), and
-//! serves them to clients over `<state_dir>/vibed.sock` using the
+//! serves them to clients over a unix socket ([`socket_path`]: normally
+//! `<state_dir>/vibed.sock`) using the
 //! [`vibe_proto`] framing. Remote clients reach the same socket through
 //! `ssh host vibed attach` ([`bridge`]).
 //!
@@ -17,4 +18,5 @@ pub mod server;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
 pub use lock::{DaemonLock, LOCK_FILE, LockError};
-pub use server::{SOCKET_FILE, Server, socket_path};
+pub use server::Server;
+pub use vibe_core::socket::{SOCKET_FILE, prepare_socket_path, socket_path};

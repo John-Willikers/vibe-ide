@@ -90,6 +90,11 @@ impl Config {
         Ok(config)
     }
 
+    /// The daemon socket for this state dir; see [`crate::socket`].
+    pub fn socket_path(&self) -> PathBuf {
+        crate::socket::socket_path(&self.state_dir)
+    }
+
     /// `projects_root/.worktrees`.
     pub fn worktrees_root(&self) -> PathBuf {
         self.projects_root.join(WORKTREES_DIR)
