@@ -549,6 +549,7 @@ pub struct UsageRow {
     pub cost_usd_micros: Option<u64>,
 }
 
+/// Token counts by kind, as the agent's transcript reports them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCounts {
     pub input: u64,
@@ -559,15 +560,47 @@ pub struct TokenCounts {
 }
 
 impl TokenCounts {
+    /// Every kind, cache reads included (they usually dominate).
+    /// Saturates: counts come from logs we don't control.
     pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_read + self.cache_write_5m + self.cache_write_1h
+        [
+            self.output,
+            self.cache_read,
+            self.cache_write_5m,
+            self.cache_write_1h,
+        ]
+        .into_iter()
+        .fold(self.input, u64::saturating_add)
     }
+
+    /// Add `o`'s counts, saturating.
     pub fn add(&mut self, o: &TokenCounts) {
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_write_5m += o.cache_write_5m;
-        self.cache_write_1h += o.cache_write_1h;
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+    }
+}
+
+#[cfg(test)]
+mod token_counts_tests {
+    use super::TokenCounts;
+
+    #[test]
+    fn add_and_total_saturate() {
+        let mut t = TokenCounts {
+            input: u64::MAX - 1,
+            output: 5,
+            ..Default::default()
+        };
+        t.add(&TokenCounts {
+            input: 10,
+            output: 1,
+            ..Default::default()
+        });
+        assert_eq!((t.input, t.output), (u64::MAX, 6));
+        assert_eq!(t.total(), u64::MAX);
     }
 }
 
