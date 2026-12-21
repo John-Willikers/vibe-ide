@@ -614,13 +614,13 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
             Ok(ChatNotice::RateLimit { session_id, limit }) => {
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || {
-                    // Keyed by the session's agent; a session gone by now
-                    // was most likely Claude (the only agent that reports).
+                    // Keyed by the session's agent; for a session gone by
+                    // now, the default agent's.
                     let agent = st
                         .sessions
                         .get(&session_id)
                         .map(|i| i.agent)
-                        .unwrap_or_else(|_| "claude".into());
+                        .unwrap_or_else(|_| st.config.default_agent.clone());
                     st.limits.apply(&agent, &limit, crate::limits::now_secs());
                 })
                 .await;

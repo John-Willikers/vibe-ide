@@ -8012,6 +8012,7 @@ dependencies = [
  "futures-util",
  "libc",
  "postcard",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

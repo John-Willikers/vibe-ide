@@ -11,13 +11,16 @@
 //!    windows only updates the status). Every reported window gets a
 //!    `(now, used_bp)` sample; samples older than [`SAMPLE_SPAN`] are
 //!    dropped and at most [`MAX_SAMPLES`] stay (the clients' pace
-//!    estimate).
+//!    estimate). A window that reset (its `resets_at` moved later by more
+//!    than [`RESET_SLACK`]) starts its samples afresh.
 //! 2. When `using_overage` turns on or off, a line is appended to the
 //!    overage ledger, `<state>/usage/overage.jsonl`
 //!    (`{"at":<unix secs>,"agent":"claude","overage":true}`), which
-//!    [`overage_spans`] reads back as spans of extra usage.
-//! 3. The result is saved to `<state>/usage/limits.json` (written to a temp
-//!    file, then renamed) and published on a watch channel
+//!    [`overage_spans`] reads back as spans of extra usage. The ledger, not
+//!    `overage_since`, is the source of truth for those spans; duplicate
+//!    on or off lines (e.g. after `limits.json` was lost) are tolerated.
+//! 3. The result is saved to `<state>/usage/limits.json` (a cache: written
+//!    to a temp file, then renamed, not synced) and published on a watch channel
 //!    ([`Limits::subscribe`]) that each connection relays to its client as
 //!    `ServerMsg::UsageLimits`.
 //!
@@ -30,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vibe_agent::RateLimit;
 use vibe_proto::{AccountLimits, LimitWindow, UsageLimits};
@@ -38,10 +42,20 @@ use vibe_proto::{AccountLimits, LimitWindow, UsageLimits};
 pub(crate) const SAMPLE_SPAN: u64 = 3 * 3600;
 /// Samples kept per window at most (the newest).
 pub(crate) const MAX_SAMPLES: usize = 120;
+/// A window whose `resets_at` moves later by more than this (seconds) has
+/// reset: its old samples would bend the pace estimate.
+pub(crate) const RESET_SLACK: u64 = 60;
 /// The saved limits, under `<state>/usage`.
 const LIMITS_FILE: &str = "limits.json";
 /// The overage ledger, under `<state>/usage`.
 const LEDGER_FILE: &str = "overage.jsonl";
+
+/// `limits.json`: room for daemon-only state next to the wire type.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    limits: UsageLimits,
+}
 
 /// See the module docs. Shared behind an `Arc`.
 pub(crate) struct Limits {
@@ -59,8 +73,9 @@ impl Limits {
         let dir = state_dir.join("usage");
         let saved = std::fs::read(dir.join(LIMITS_FILE))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+            .unwrap_or_default()
+            .limits;
         let (tx, _) = watch::channel(saved);
         Self {
             dir,
@@ -119,12 +134,15 @@ impl Limits {
     }
 
     /// Write `limits` to a temp file in the directory and rename it over
-    /// `limits.json`.
+    /// `limits.json`. Not synced: the file is a cache, and the rename
+    /// already keeps it whole.
     fn save(&self, limits: &UsageLimits) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(&mut tmp, limits)?;
-        tmp.as_file().sync_all()?;
+        let saved = Saved {
+            limits: limits.clone(),
+        };
+        serde_json::to_writer(&mut tmp, &saved)?;
         tmp.persist(self.dir.join(LIMITS_FILE))
             .map_err(|e| e.error)?;
         Ok(())
@@ -151,7 +169,15 @@ impl Limits {
 fn merge(account: &mut AccountLimits, limit: &RateLimit, now: u64) {
     for w in &limit.windows {
         let mut samples = match account.windows.iter().position(|o| o.kind == w.kind) {
-            Some(j) => account.windows.remove(j).samples,
+            Some(j) => {
+                let old = account.windows.remove(j);
+                match (old.resets_at, w.resets_at) {
+                    (Some(was), Some(now_at)) if now_at > was.saturating_add(RESET_SLACK) => {
+                        Vec::new()
+                    }
+                    _ => old.samples,
+                }
+            }
             None => Vec::new(),
         };
         samples.push((now, w.used_bp));
@@ -310,6 +336,29 @@ mod tests {
     }
 
     #[test]
+    fn samples_restart_when_the_window_resets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = Limits::open(tmp.path());
+        let at = |resets_at, used_bp| RateLimit {
+            windows: vec![RateWindow {
+                kind: "five_hour".into(),
+                used_bp,
+                resets_at: Some(resets_at),
+            }],
+            ..report(false, &[])
+        };
+        l.apply("claude", &at(1000, 9000), 10);
+        // Jitter within the slack is the same window.
+        l.apply("claude", &at(1000 + RESET_SLACK, 9100), 20);
+        assert_eq!(
+            l.current().accounts[0].windows[0].samples,
+            [(10, 9000), (20, 9100)]
+        );
+        l.apply("claude", &at(19000, 100), 30);
+        assert_eq!(l.current().accounts[0].windows[0].samples, [(30, 100)]);
+    }
+
+    #[test]
     fn samples_are_capped() {
         let tmp = tempfile::tempdir().unwrap();
         let l = Limits::open(tmp.path());
@@ -403,6 +452,11 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert!(!names.iter().any(|n| n.contains("tmp")), "{names:?}");
+        // Saved wrapped, for daemon-only state next to it.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("usage/limits.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["limits"]["accounts"][0]["agent"], "claude");
     }
 
     #[test]
@@ -413,6 +467,9 @@ mod tests {
         std::fs::write(tmp.path().join("usage/limits.json"), "{not json").unwrap();
         let l = Limits::open(tmp.path());
         assert_eq!(l.current(), UsageLimits::default());
+        // Missing fields default.
+        std::fs::write(tmp.path().join("usage/limits.json"), "{}").unwrap();
+        assert_eq!(Limits::open(tmp.path()).current(), UsageLimits::default());
         // And it is replaced by the next report.
         l.apply("claude", &report(false, &[("five_hour", 1)]), 1);
         assert_eq!(Limits::open(tmp.path()).current(), l.current());
