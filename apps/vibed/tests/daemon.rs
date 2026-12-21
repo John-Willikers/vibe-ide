@@ -1365,7 +1365,9 @@ async fn poller_skips_quiet_sessions_until_the_periodic_refresh() {
         .await
         .unwrap()
         .with_poll_interval(Duration::from_millis(50))
-        .with_files_refresh(refresh);
+        .with_files_refresh(refresh)
+        // Polling alone: the watcher would report the change at once.
+        .without_watcher();
     let sock = server.socket_path().to_path_buf();
     let stats = server.stats();
     let (stop, rx) = oneshot::channel();
@@ -1899,5 +1901,168 @@ async fn read_file_at_base_and_working() {
         server_code(read("out", DiffSide::Working).await),
         ErrorCode::InvalidRequest
     );
+    d.shutdown().await;
+}
+
+// ------------------------------------------------------------ watcher
+
+/// Wait for a `SessionUpdated` for `sid` matching `want`; returns how long
+/// after `since` it arrived.
+async fn wait_update(
+    ev: &mut Events,
+    sid: &str,
+    since: Instant,
+    wait: Duration,
+    want: impl Fn(&SessionInfo) -> bool,
+) -> Option<Duration> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::SessionUpdated(s))))
+                if s.id == sid && want(&s) =>
+            {
+                return Some(since.elapsed());
+            }
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Daemon whose poller would only notice quiet changes after a minute, so
+/// anything sooner comes from the watcher.
+async fn watch_daemon() -> Daemon {
+    let dirs = Dirs::new();
+    let server = vibed::Server::bind(&dirs.state())
+        .await
+        .unwrap()
+        .with_files_refresh(Duration::from_secs(60));
+    let sock = server.socket_path().to_path_buf();
+    let stats = server.stats();
+    let (stop, rx) = oneshot::channel();
+    let join = tokio::spawn(server.run(async {
+        let _ = rx.await;
+    }));
+    Daemon {
+        dirs,
+        sock,
+        stats,
+        stop: Some(stop),
+        join: Some(join),
+    }
+}
+
+/// Session on the quiet "deaf" agent, announced and watched.
+async fn quiet_session(c: &Client, ev: &mut Events) -> SessionInfo {
+    create_project(c, "demo").await;
+    let info = create_session(c, "demo", Some("deaf")).await;
+    let (channel, from, _) = attach(c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(ev, |t| t.contains("hi")).await;
+    // Two poller ticks: the session is announced, watched and its output
+    // offset settled, so later reads can only come from the watcher.
+    tokio::time::sleep(vibed::server::POLL_INTERVAL * 2 + Duration::from_millis(300)).await;
+    info
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watcher_reports_file_changes_quickly() {
+    let d = watch_daemon().await;
+    let (c, mut ev) = d.client().await;
+    let info = quiet_session(&c, &mut ev).await;
+    let wt = Path::new(&info.worktree_path);
+
+    let written = Instant::now();
+    std::fs::write(wt.join("fresh.txt"), "x\n").unwrap();
+    let seen = wait_update(&mut ev, &info.id, written, T, |s| {
+        s.files.iter().any(|f| f.path == "fresh.txt")
+    })
+    .await
+    .expect("change reported");
+    eprintln!("watcher -> SessionUpdated latency: {seen:?}");
+    assert!(seen < Duration::from_millis(1500), "{seen:?}");
+
+    // Writes under target/ (and node_modules/) are not watched; a real
+    // change after them still is, so the watcher is alive.
+    std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+    std::fs::create_dir_all(wt.join("node_modules/x")).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), ev.recv()).await {}
+    let written = Instant::now();
+    for i in 0..20 {
+        std::fs::write(wt.join(format!("target/debug/o{i}")), "x").unwrap();
+        std::fs::write(wt.join(format!("node_modules/x/m{i}")), "x").unwrap();
+    }
+    assert_eq!(
+        wait_update(&mut ev, &info.id, written, Duration::from_secs(1), |_| true).await,
+        None,
+        "target/ and node_modules/ writes must not trigger updates"
+    );
+    d.shutdown().await;
+}
+
+/// Changes that touch only git state, not the worktree's files, still
+/// reach the client through the watcher: the index (`git add`) and HEAD /
+/// refs (the session branch moving onto a newer base commit, which moves
+/// the merge-base, as a commit or reset in the worktree does).
+#[tokio::test(flavor = "multi_thread")]
+async fn watcher_reports_index_and_head_changes() {
+    let d = watch_daemon().await;
+    let (c, mut ev) = d.client().await;
+    let info = quiet_session(&c, &mut ev).await;
+    let wt = Path::new(&info.worktree_path);
+    let repo = d.dirs.root().join("demo");
+
+    std::fs::write(wt.join("c.txt"), "c\n").unwrap();
+    wait_update(&mut ev, &info.id, Instant::now(), T, |s| {
+        s.files
+            .iter()
+            .any(|f| f.path == "c.txt" && f.status == FileStatus::Untracked)
+    })
+    .await
+    .expect("untracked file reported");
+
+    // Index only.
+    let staged = Instant::now();
+    git(wt, &["add", "c.txt"]);
+    let seen = wait_update(&mut ev, &info.id, staged, T, |s| {
+        s.files
+            .iter()
+            .any(|f| f.path == "c.txt" && f.status == FileStatus::Added)
+    })
+    .await
+    .expect("git add reported");
+    eprintln!("git add -> SessionUpdated latency: {seen:?}");
+    assert!(seen < Duration::from_millis(1500), "{seen:?}");
+
+    // A new commit on the base branch (in the main checkout, which isn't
+    // watched as files) changes nothing for the session yet...
+    std::fs::write(repo.join("y.txt"), "y\n").unwrap();
+    git(&repo, &["add", "y.txt"]);
+    git(&repo, &["commit", "-q", "-m", "y on base"]);
+    let base_tip = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    // ...until HEAD moves onto it (index and files untouched): y.txt is
+    // then in the merge-base but not in the worktree.
+    let moved = Instant::now();
+    git(wt, &["reset", "-q", "--soft", base_tip.trim()]);
+    let seen = wait_update(&mut ev, &info.id, moved, T, |s| {
+        s.files
+            .iter()
+            .any(|f| f.path == "y.txt" && f.status == FileStatus::Deleted)
+    })
+    .await
+    .expect("HEAD move reported");
+    eprintln!("HEAD move -> SessionUpdated latency: {seen:?}");
+    assert!(seen < Duration::from_millis(1500), "{seen:?}");
+
     d.shutdown().await;
 }

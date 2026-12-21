@@ -25,6 +25,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 vibe-core.workspace = true
 vibe-diff.workspace = true
+vibe-watch.workspace = true
 vibe-git.workspace = true
 vibe-proto.workspace = true
 
