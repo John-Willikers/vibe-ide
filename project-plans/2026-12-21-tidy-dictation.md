@@ -12,12 +12,12 @@
   The reply is `TidiedDictation{text}`, and the clean text replaces the ghost.
 - **🛟 Never lose words.** On a timeout (20 s), a missing CLI, an error, an empty or runaway reply, or Cancel, the raw text is committed as it was heard.
 - **⚙️ Settings → Voice:** a "Tidy with Claude" switch (on by default) and a "Words to expect" box (names, jargon).
-- **📡 Protocol 14** (append-only). The GUI auto-upgrades the server's `vibed` on connect.
+- **📡 Protocol 15** (append-only; master took 14 for file edits). The GUI auto-upgrades the server's `vibed` on connect.
 
 ## 🗂️ Tasks
 | # | Task | Status |
 |---|---|---|
-| T.1 | 📡 Protocol: `ClientMsg::TidyDictation{text, vocabulary, context, model}`, `ServerMsg::TidiedDictation`, version 14 | ✅ |
+| T.1 | 📡 Protocol: `ClientMsg::TidyDictation{text, vocabulary, context, model}`, `ServerMsg::TidiedDictation`, version 15 (after master's 14) | ✅ |
 | T.2 | 🛰️ vibed: `dictation` module (prompt, args, output sanity checks, timeout) and its handler | ✅ |
 | T.3 | 🎯 vibe-voice: `tidy`, `tidy_model` and `vocabulary` settings (Whisper prompt tried, then dropped) | ✅ |
 | T.4 | 🖥️ GUI: Tidying state (ghost, then clean), fallback, status line, "Keep as heard", send-while-tidying | ✅ |
