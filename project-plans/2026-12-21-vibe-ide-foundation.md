@@ -47,7 +47,7 @@ Decisions you made:
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** Phase 1 Task 1.1, `vibe-proto` (messages and frame codec). A GPUI rendering spike is running in parallel. (2026-12-20 18:26 CST)
+**Currently working on:** Phase 1. ✅ 1.1 vibe-proto (23 tests) · ✅ 1.2 vibe-git (30 tests) · 🔍 1.3 ProjectManager (26 tests, in review) · 🔨 1.4 SessionManager (PTY, ring buffer, snapshots) · ⬜ 1.5 vibed server. GPUI spike ✅ passed (see docs/spikes/gpui). (2026-12-20 18:54 CST)
 
 ---
 
