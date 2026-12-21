@@ -40,14 +40,14 @@ Decisions you made:
 | 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ✅ Merged (PR #2), 191 tests (2026-12-20 19:58 CST) |
 | 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ✅ Merged (PR #3) |
 | 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ✅ Merged (PR #4) |
-| 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | 🟡 Approved; rebasing for PR (2026-12-20 23:55 CST) |
-| 5 | 💬 Conversation view: chat, images, files, voice | 🟡 5.3 voice crate in progress (2026-12-20 23:55 CST) |
+| 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | ✅ Merged (PR #7) |
+| 5 | 💬 Conversation view: chat, images, files, voice | ✅ Merged (PR #9) |
 | 6 | 🔀 Merge, PR and end-of-session flow | ✅ Merged (PR #6) |
 | 7 | 🌐 Remote over SSH: daemon bootstrap and reconnect | ✅ Merged (PR #5) |
-| 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
-| 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
+| 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | 🟡 In progress (2026-12-21 01:06 CST) |
+| 9 | ✨ Polish: settings, themes, keybindings, packaging | 🟡 9.1 settings/palette and 9.2 packaging in progress (2026-12-21 01:06 CST) |
 
-**Currently working on:** Phase 4 rebase and PR, plus Phase 5 voice crate. Then the Phase 5 chat driver and UI, Phase 8 ACP and Phase 9 polish. (2026-12-20 23:55 CST)
+**Currently working on:** the last stretch. Phase 8 (ACP agents), 9.1 (settings, keybindings, command palette) and 9.2 (icon, Windows installer, releases) in parallel. Hotfix PR #8 fixed merging the worktree's real branch. (2026-12-21 01:06 CST)
 
 ---
 
