@@ -748,10 +748,26 @@ impl SessionManager {
 
     /// Stop the agent, archive the session (see
     /// [`archived`](Self::archived)) and forget it. With `cleanup`, also
-    /// remove the worktree and force-delete its branch: unmerged work is
-    /// lost, and a branch merged through a squash/rebase PR (whose commits
-    /// aren't ancestors of the base) is deleted too.
+    /// remove the worktree and delete branches, see
+    /// [`end_with_notes`](Self::end_with_notes).
     pub fn end(&self, session_id: &str, cleanup: bool) -> Result<SessionInfo> {
+        self.end_with_notes(session_id, cleanup)
+            .map(|(info, _)| info)
+    }
+
+    /// [`end`](Self::end), plus a note for each branch `cleanup` kept.
+    ///
+    /// Cleanup removes the worktree. The session's branch is force-deleted
+    /// when the session was never merged (ending it discards its work);
+    /// once merged it's deleted only with `git branch -d` (merged into the
+    /// main checkout's HEAD or its upstream), else kept. If the agent had
+    /// switched the worktree to another branch, that branch is deleted with
+    /// `git branch -d` only, never forced: unmerged work there survives.
+    pub fn end_with_notes(
+        &self,
+        session_id: &str,
+        cleanup: bool,
+    ) -> Result<(SessionInfo, Vec<String>)> {
         let s = self.session(session_id)?;
         s.rt.stop()?;
         // Re-read: a merge may have updated the record meanwhile.
@@ -762,11 +778,11 @@ impl SessionManager {
         if result.is_err() {
             s.rt.unmark_ended(previous);
         }
-        result?;
-        Ok(info(&s))
+        let notes = result?;
+        Ok((info(&s), notes))
     }
 
-    fn finish_end(&self, s: &Session, cleanup: bool) -> Result<()> {
+    fn finish_end(&self, s: &Session, cleanup: bool) -> Result<Vec<String>> {
         // With the live title (hook/transcript-derived) for the archive.
         let r = &s.current_record();
         let _ = fs::remove_dir_all(self.session_dir(&r.id));
@@ -779,10 +795,34 @@ impl SessionManager {
                 .map(|f| FilesSummary::of(&f))
                 .unwrap_or_default(),
         };
+        let mut notes = Vec::new();
         if cleanup {
             let repo = self.projects.path_of(&r.project_id)?;
-            self.git
-                .remove_worktree(&repo, &r.worktree_path, Some(&r.branch), true)?;
+            // What the agent left checked out, before the worktree goes.
+            let head_branch = match r.worktree_path.is_dir() {
+                true => self
+                    .git
+                    .current_branch(&r.worktree_path)
+                    .ok()
+                    .flatten()
+                    .filter(|b| *b != r.branch),
+                false => None,
+            };
+            if r.merged_at.is_none() {
+                self.git
+                    .remove_worktree(&repo, &r.worktree_path, Some(&r.branch), true)?;
+            } else {
+                self.git
+                    .remove_worktree(&repo, &r.worktree_path, None, true)?;
+                if !self.git.delete_branch_if_merged(&repo, &r.branch)? {
+                    notes.push(kept_note(&r.branch));
+                }
+            }
+            if let Some(b) = head_branch
+                && !self.git.delete_branch_if_merged(&repo, &b)?
+            {
+                notes.push(kept_note(&b));
+            }
             if let Some(parent) = r.worktree_path.parent() {
                 let _ = fs::remove_dir(parent); // only if now empty
             }
@@ -814,7 +854,7 @@ impl SessionManager {
             // worth failing the request over.
             eprintln!("vibe-core: could not archive session {}: {e}", r.id);
         }
-        Ok(())
+        Ok(notes)
     }
 
     /// True if `token` is the one the session's running agent was given.
@@ -907,8 +947,9 @@ impl SessionManager {
     }
 
     /// Start `spec` in the session's PTY: `args` (or `resume_args`), the
-    /// hook settings and environment when the agent speaks hooks, then the
-    /// initial prompt after `--`.
+    /// hook settings and environment when the agent speaks hooks, the
+    /// session system prompt when the spec asks for it, then the initial
+    /// prompt after `--`.
     fn launch(
         &self,
         s: &Session,
@@ -933,6 +974,13 @@ impl SessionManager {
             env.push((ENV_SESSION_ID.to_string(), r.id.clone()));
             env.push((ENV_HOOK_TOKEN.to_string(), t.clone()));
             token = Some(t);
+        }
+        // On resume too: the agent must keep to the session's branch.
+        // TODO(phase-5 chat): pass the same flag to the chat agent process
+        // when it lands (see `vibe_config::agents::session_prompt`).
+        if spec.session_prompt {
+            args.push("--append-system-prompt".into());
+            args.push(vibe_config::agents::session_prompt(&r.branch, &r.base));
         }
         if let Some(prompt) = prompt {
             args.push("--".to_string());
@@ -1019,6 +1067,11 @@ fn idle_runtime(id: &str, ring_capacity: usize) -> Result<Arc<Runtime>> {
         DEFAULT_ROWS,
         SessionStatus::Exited { code: None },
     )
+}
+
+/// What `end` says about a branch cleanup kept.
+fn kept_note(branch: &str) -> String {
+    format!("Kept branch {branch}: it has commits that aren't merged.")
 }
 
 fn info(s: &Session) -> SessionInfo {

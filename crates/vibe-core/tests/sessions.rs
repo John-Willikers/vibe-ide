@@ -42,6 +42,7 @@ fn sh_agent(name: &str, script: &str) -> AgentSpec {
         args: vec!["-c".into(), script.into()],
         resume_args: vec![],
         hooks: Default::default(),
+        session_prompt: false,
     }
 }
 
@@ -71,6 +72,7 @@ fn test_agents() -> Vec<AgentSpec> {
             ],
             resume_args: vec![],
             hooks: vibe_config::HookFlavor::Claude,
+            session_prompt: false,
         },
         AgentSpec {
             name: "argv".into(),
@@ -90,6 +92,7 @@ fn test_agents() -> Vec<AgentSpec> {
                 "{session_id}".into(),
             ],
             hooks: Default::default(),
+            session_prompt: false,
         },
     ]
 }
@@ -333,6 +336,7 @@ fn fake_agent_manager(fx: &Fixture) -> (SessionManager, TempDir) {
             args: vec![],
             resume_args: vec![],
             hooks: Default::default(),
+            session_prompt: false,
         },
     );
     let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
@@ -389,6 +393,7 @@ fn failed_spawn_rolls_back_worktree_and_branch() {
             args: vec![],
             resume_args: vec![],
             hooks: Default::default(),
+            session_prompt: false,
         },
     );
     let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
@@ -1076,6 +1081,40 @@ fn prompt_follows_separator_and_is_not_resent_on_restart() {
     sm.stop(&sid).unwrap();
     sm.restart(&sid).unwrap();
     wait_output(&sm, &sid, &format!("ARGS:resume {sid} --settings x.json|"));
+}
+
+/// A `session_prompt` agent gets `--append-system-prompt <text>` naming
+/// its branch and base, before the `--` prompt, on resume too.
+#[test]
+fn session_prompt_is_appended_on_create_and_resume() {
+    let fx = Fixture::new();
+    let mut spec = sh_agent("prompted", r#"printf 'ARGS:%s|\n' "$*"; exec cat"#);
+    spec.args.push("argv0".into());
+    spec.session_prompt = true;
+    let sm = manager_with(&fx, vec![spec]);
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                prompt: Some("hi".into()),
+                ..opts("prompted")
+            },
+        )
+        .unwrap();
+    let text = vibe_config::agents::session_prompt(&info.branch, "master");
+    assert!(text.contains(&format!("branch `{}`", info.branch)));
+    wait_output(
+        &sm,
+        &info.id,
+        &format!("ARGS:--append-system-prompt {text} -- hi|"),
+    );
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    wait_output(
+        &sm,
+        &info.id,
+        &format!("ARGS:--append-system-prompt {text}|"),
+    );
 }
 
 #[test]

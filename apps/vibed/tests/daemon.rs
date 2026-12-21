@@ -2989,3 +2989,349 @@ async fn preview_redacts_remote_credentials_and_warns_about_bulk() {
     assert_eq!(p.uncommitted_dirs[1].path, "data/");
     d.shutdown().await;
 }
+
+// ---- the worktree's actual HEAD (agent switched branches) -----------------
+
+async fn end_session(c: &Client, sid: &str) -> ServerMsg {
+    c.request(ClientMsg::EndSession {
+        session_id: sid.into(),
+        cleanup: true,
+    })
+    .await
+    .unwrap()
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    !git_out(repo, &["branch", "--list", branch]).is_empty()
+}
+
+/// The real incident: the agent ran `git checkout -b feature/...` in the
+/// worktree and committed there, leaving the session branch on the base.
+/// Merge must merge the feature branch, not report "Merged" for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_merge_merges_the_branch_the_agent_switched_to() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "calculator").await;
+    let wt = Path::new(&info.worktree_path);
+    let feature = "feature/simple-cli-calculator";
+    git(wt, &["checkout", "-q", "-b", feature]);
+    std::fs::write(wt.join("calc.py"), "print(1 + 1)\n").unwrap();
+    git(wt, &["add", "calc.py"]);
+    git(wt, &["commit", "-q", "-m", "Add calculator"]);
+    std::fs::write(wt.join("README.md"), "calc\n").unwrap();
+    git(wt, &["add", "README.md"]);
+    git(wt, &["commit", "-q", "-m", "Add readme"]);
+    // The session branch never moved.
+    assert_eq!(
+        git_out(&repo, &["rev-parse", &info.branch]),
+        git_out(&repo, &["rev-parse", "master"])
+    );
+
+    let p = preview(&c, &info.id).await;
+    assert_eq!(p.branch, info.branch);
+    assert_eq!(p.head_branch.as_deref(), Some(feature));
+    assert!(p.branch_mismatch);
+    assert!(!p.nothing_to_merge);
+    assert_eq!(p.ahead_commits, 2);
+    assert!(p.clean);
+    assert!(
+        p.suggested_body
+            .starts_with(&format!("Changes from `{feature}` into `master`")),
+        "{}",
+        p.suggested_body
+    );
+
+    let master_before = git_out(&repo, &["rev-parse", "master"]);
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(r.ok, "{r:?}");
+    assert!(
+        r.message
+            .starts_with(&format!("Merged {feature} into master.")),
+        "{}",
+        r.message
+    );
+    assert!(r.message.contains(&info.branch), "{}", r.message);
+    // master really advanced, with a merge of the feature branch.
+    assert_ne!(git_out(&repo, &["rev-parse", "master"]), master_before);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("calc.py")).unwrap(),
+        "print(1 + 1)\n"
+    );
+    assert_eq!(
+        git_out(&repo, &["rev-parse", "master^2"]),
+        git_out(&repo, &["rev-parse", feature])
+    );
+    assert!(
+        git_out(&repo, &["log", "-1", "--format=%b"])
+            .contains(&format!("Merge branch '{feature}' into master"))
+    );
+    assert!(preview(&c, &info.id).await.merged);
+
+    // Cleanup: the commit-less session branch and the merged feature
+    // branch both go (safe deletes), with nothing to report.
+    assert_eq!(end_session(&c, &info.id).await, ServerMsg::Ok);
+    assert!(!wt.exists());
+    assert!(!branch_exists(&repo, &info.branch));
+    assert!(!branch_exists(&repo, feature));
+    d.shutdown().await;
+}
+
+/// HEAD already on the base and nothing uncommitted: `ok: false`, and
+/// nothing is committed, merged, ended or deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_to_merge_is_not_success() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let wt = Path::new(&info.worktree_path);
+    // A new branch without commits of its own.
+    git(wt, &["checkout", "-q", "-b", "feature/empty"]);
+
+    let p = preview(&c, &info.id).await;
+    assert!(p.nothing_to_merge, "{p:?}");
+    assert_eq!(p.ahead_commits, 0);
+    assert_eq!(p.head_branch.as_deref(), Some("feature/empty"));
+    assert!(p.branch_mismatch);
+
+    let master_before = git_out(&repo, &["rev-parse", "master"]);
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(
+        r.message,
+        "Nothing to merge: feature/empty has no commits that aren't already on master"
+    );
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "T".into(),
+            body: "B".into(),
+        },
+    )
+    .await;
+    assert!(!r.ok, "{r:?}");
+    assert!(r.message.starts_with("Nothing to merge:"), "{}", r.message);
+    assert!(gh_calls(&d).is_empty(), "no PR for nothing");
+
+    // Commits that are already on master count as nothing too.
+    std::fs::write(wt.join("x.txt"), "x\n").unwrap();
+    git(wt, &["add", "x.txt"]);
+    git(wt, &["commit", "-q", "-m", "x"]);
+    git(&repo, &["merge", "-q", "--ff-only", "feature/empty"]);
+    let master_now = git_out(&repo, &["rev-parse", "master"]);
+    assert_ne!(master_now, master_before);
+    assert!(preview(&c, &info.id).await.nothing_to_merge);
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(!r.ok, "{r:?}");
+    assert!(r.message.starts_with("Nothing to merge:"), "{}", r.message);
+
+    // Nothing moved, nothing was marked merged, ended or deleted.
+    assert_eq!(git_out(&repo, &["rev-parse", "master"]), master_now);
+    assert!(!preview(&c, &info.id).await.merged);
+    assert!(wt.exists());
+    assert!(branch_exists(&repo, &info.branch));
+    assert!(branch_exists(&repo, "feature/empty"));
+    let sessions = match c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Sessions(s) => s,
+        other => panic!("expected Sessions, got {other:?}"),
+    };
+    assert!(sessions.iter().any(|s| s.id == info.id));
+    d.shutdown().await;
+}
+
+/// Ending an unmerged session discards the session branch (as before), but
+/// never force-deletes the branch the agent switched to: its commits stay,
+/// and the reply says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_keeps_an_unmerged_branch_the_agent_switched_to() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let wt = Path::new(&info.worktree_path);
+    git(wt, &["checkout", "-q", "-b", "feature/wip"]);
+    std::fs::write(wt.join("wip.txt"), "wip\n").unwrap();
+    git(wt, &["add", "wip.txt"]);
+    git(wt, &["commit", "-q", "-m", "wip"]);
+    let tip = git_out(&repo, &["rev-parse", "feature/wip"]);
+
+    match end_session(&c, &info.id).await {
+        ServerMsg::MergeResult(r) => {
+            assert!(r.ok);
+            assert!(
+                r.message.contains("Kept branch feature/wip"),
+                "{}",
+                r.message
+            );
+        }
+        other => panic!("expected a note, got {other:?}"),
+    }
+    assert!(!wt.exists());
+    assert!(!branch_exists(&repo, &info.branch));
+    assert_eq!(git_out(&repo, &["rev-parse", "feature/wip"]), tip);
+    d.shutdown().await;
+}
+
+/// A merged session whose own branch has commits that weren't merged (the
+/// agent committed there, then switched away) keeps that branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_after_merge_keeps_an_unmerged_session_branch() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("early.txt"), "early\n").unwrap();
+    git(wt, &["add", "early.txt"]);
+    git(wt, &["commit", "-q", "-m", "early"]);
+    git(wt, &["checkout", "-q", "-b", "feature/late", "master"]);
+    std::fs::write(wt.join("late.txt"), "late\n").unwrap();
+
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(r.ok, "{r:?}");
+    assert!(repo.join("late.txt").exists());
+    assert!(!repo.join("early.txt").exists());
+    match end_session(&c, &info.id).await {
+        ServerMsg::MergeResult(r) => {
+            assert!(
+                r.message.contains(&format!("Kept branch {}", info.branch)),
+                "{}",
+                r.message
+            );
+            assert!(!r.message.contains("feature/late"), "{}", r.message);
+        }
+        other => panic!("expected a note, got {other:?}"),
+    }
+    assert!(branch_exists(&repo, &info.branch), "unmerged work survives");
+    assert!(
+        !branch_exists(&repo, "feature/late"),
+        "merged branch is deleted"
+    );
+    d.shutdown().await;
+}
+
+/// A detached HEAD merges locally by commit; a PR is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_head_merges_locally_but_refuses_a_pr() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let wt = Path::new(&info.worktree_path);
+    git(wt, &["checkout", "-q", "--detach"]);
+    std::fs::write(wt.join("d.txt"), "detached\n").unwrap();
+    git(wt, &["add", "d.txt"]);
+    git(wt, &["commit", "-q", "-m", "detached work"]);
+    std::fs::write(wt.join("u.txt"), "uncommitted\n").unwrap();
+
+    let p = preview(&c, &info.id).await;
+    assert_eq!(p.head_branch, None);
+    assert!(p.branch_mismatch);
+    assert_eq!(p.ahead_commits, 1);
+    assert!(!p.nothing_to_merge);
+
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "T".into(),
+            body: "B".into(),
+        },
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(
+        r.message,
+        "The worktree is on a detached HEAD; check out a branch to open a pull request."
+    );
+    assert!(gh_calls(&d).is_empty());
+    assert_eq!(git_out(wt, &["status", "--porcelain"]), "?? u.txt");
+
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(r.ok, "{r:?}");
+    assert!(r.message.starts_with("Merged commit "), "{}", r.message);
+    let head = git_out(wt, &["rev-parse", "HEAD"]);
+    assert_eq!(git_out(&repo, &["rev-parse", "master^2"]), head);
+    assert!(repo.join("d.txt").exists() && repo.join("u.txt").exists());
+    assert!(
+        git_out(&repo, &["log", "-1", "--format=%b"])
+            .contains(&format!("Merge commit '{}' into master", &head[..8]))
+    );
+    assert_eq!(end_session(&c, &info.id).await, ServerMsg::Ok);
+    assert!(!branch_exists(&repo, &info.branch));
+    d.shutdown().await;
+}
+
+/// The PR is pushed and opened from the branch the worktree is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_request_uses_the_worktree_branch() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    let wt = Path::new(&info.worktree_path);
+    git(wt, &["checkout", "-q", "-b", "feature/pr"]);
+    std::fs::write(wt.join("f.txt"), "f\n").unwrap();
+
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "Add f".into(),
+            body: "Body".into(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        gh_calls(&d),
+        ["[pr][create][--base=master][--head=feature/pr][--title=Add f][--body=Body]"]
+    );
+    assert_eq!(
+        git_out(&bare, &["rev-parse", "feature/pr"]),
+        git_out(wt, &["rev-parse", "HEAD"])
+    );
+    assert!(
+        git_out(&bare, &["branch", "--list", &info.branch]).is_empty(),
+        "the session branch isn't pushed"
+    );
+
+    let r = match c
+        .request(ClientMsg::MergePr {
+            session_id: info.id.clone(),
+            method: PrMergeMethod::Squash,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergeResult(r) => r,
+        other => panic!("expected MergeResult, got {other:?}"),
+    };
+    assert!(r.ok, "{r:?}");
+    // Both go: the pushed branch is merged into its upstream, the session
+    // branch never left master.
+    assert_eq!(end_session(&c, &info.id).await, ServerMsg::Ok);
+    assert!(!branch_exists(&repo, "feature/pr"));
+    assert!(!branch_exists(&repo, &info.branch));
+    d.shutdown().await;
+}

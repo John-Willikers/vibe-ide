@@ -116,26 +116,64 @@ pub fn initial_title(
     }
 }
 
+/// What a merge or PR takes: the branch the worktree is on (the agent may
+/// have switched away from the session's), or "its detached HEAD".
+pub fn merge_source(p: &MergePreview) -> String {
+    match (&p.head_branch, p.branch_mismatch) {
+        (Some(b), _) => b.clone(),
+        (None, true) => "its detached HEAD".into(),
+        (None, false) => p.branch.clone(),
+    }
+}
+
+/// Yellow note when the agent moved the worktree off the session branch.
+pub fn branch_note(p: &MergePreview) -> Option<String> {
+    if !p.branch_mismatch {
+        return None;
+    }
+    Some(match &p.head_branch {
+        Some(b) => format!(
+            "Claude switched this worktree to `{b}`; merging `{b}` (not `{}`).",
+            p.branch
+        ),
+        None => format!(
+            "Claude left this worktree on a detached HEAD; a local merge merges that commit \
+             (not `{}`). A pull request needs a branch.",
+            p.branch
+        ),
+    })
+}
+
 /// Why Merge can't be pressed right now (`None` = it can).
 pub fn submit_blocker(
     p: &MergePreview,
     strategy: Strategy,
     title: &str,
     busy: bool,
-) -> Option<&'static str> {
+) -> Option<String> {
     if busy {
-        return Some("Merging…");
+        return Some("Merging…".into());
     }
     if p.merged {
-        return Some("This session was already merged");
+        return Some("This session was already merged".into());
+    }
+    // An open PR can still take pushes of new work; anything else is moot.
+    if p.nothing_to_merge && (strategy == Strategy::Local || p.pr_url.is_none()) {
+        return Some(format!(
+            "Nothing to merge: {} has no commits that aren't already on {}",
+            merge_source(p),
+            p.base
+        ));
     }
     if title.trim().is_empty() {
-        return Some("Enter a title");
+        return Some("Enter a title".into());
     }
     match strategy {
-        Strategy::Local if !p.clean => Some("Resolve the conflicts first"),
-        Strategy::Local if p.files.is_empty() && p.ahead_commits == 0 => Some("Nothing to merge"),
-        Strategy::PullRequest => pr_disabled_reason(p),
+        Strategy::Local if !p.clean => Some("Resolve the conflicts first".into()),
+        Strategy::PullRequest if p.head_branch.is_none() && p.branch_mismatch => Some(
+            "The worktree is on a detached HEAD; check out a branch to open a pull request".into(),
+        ),
+        Strategy::PullRequest => pr_disabled_reason(p).map(String::from),
         Strategy::Local => None,
     }
 }
@@ -332,6 +370,9 @@ mod tests {
             merged: false,
             large_files: vec![],
             uncommitted_dirs: vec![],
+            head_branch: Some("vibe/0123abcd".into()),
+            branch_mismatch: false,
+            nothing_to_merge: false,
         }
     }
 
@@ -466,13 +507,56 @@ mod tests {
 
         let mut empty = preview();
         empty.files.clear();
-        assert!(submit_blocker(&empty, Strategy::Local, "T", false).is_some());
+        empty.uncommitted_files = 0;
+        empty.nothing_to_merge = true;
+        assert_eq!(
+            submit_blocker(&empty, Strategy::Local, "T", false).as_deref(),
+            Some("Nothing to merge: vibe/0123abcd has no commits that aren't already on master")
+        );
+        assert!(submit_blocker(&empty, Strategy::PullRequest, "T", false).is_some());
+        // An existing PR may still be pushed to.
+        empty.pr_url = Some("https://github.com/u/r/pull/1".into());
+        assert_eq!(
+            submit_blocker(&empty, Strategy::PullRequest, "T", false),
+            None
+        );
+        empty.nothing_to_merge = false;
         empty.ahead_commits = 1;
         assert_eq!(submit_blocker(&empty, Strategy::Local, "T", false), None);
+
+        // Detached HEAD: a local merge works, a PR doesn't.
+        let mut detached = preview();
+        detached.head_branch = None;
+        detached.branch_mismatch = true;
+        assert_eq!(submit_blocker(&detached, Strategy::Local, "T", false), None);
+        assert!(
+            submit_blocker(&detached, Strategy::PullRequest, "T", false)
+                .unwrap()
+                .contains("detached HEAD")
+        );
 
         let mut merged = preview();
         merged.merged = true;
         assert!(submit_blocker(&merged, Strategy::Local, "T", false).is_some());
+    }
+
+    #[test]
+    fn branch_notes() {
+        let mut p = preview();
+        assert_eq!(branch_note(&p), None);
+        assert_eq!(merge_source(&p), "vibe/0123abcd");
+        p.head_branch = Some("feature/x".into());
+        p.branch_mismatch = true;
+        assert_eq!(
+            branch_note(&p).as_deref(),
+            Some(
+                "Claude switched this worktree to `feature/x`; merging `feature/x` (not `vibe/0123abcd`)."
+            )
+        );
+        assert_eq!(merge_source(&p), "feature/x");
+        p.head_branch = None;
+        assert!(branch_note(&p).unwrap().contains("detached HEAD"));
+        assert_eq!(merge_source(&p), "its detached HEAD");
     }
 
     #[test]

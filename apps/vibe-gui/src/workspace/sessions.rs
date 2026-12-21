@@ -154,7 +154,11 @@ impl Workspace {
                 }
                 let open = this.dialog.as_ref().map(Dialog::id) == Some(dialog_id);
                 match reply {
-                    Ok(_) => {
+                    Ok(reply) => {
+                        // Branches cleanup kept (unmerged commits) are reported.
+                        if let ServerMsg::MergeResult(r) = reply {
+                            this.toast_later(r.message, cx);
+                        }
                         if open {
                             this.dialog = None;
                             this.refocus_terminal(cx);

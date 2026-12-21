@@ -126,6 +126,8 @@ pub enum ClientMsg {
         session_id: String,
         strategy: MergeStrategy,
     },
+    /// Replies `Ok`, or `MergeResult { ok: true, message }` when `cleanup`
+    /// kept a branch it could not delete without losing commits.
     EndSession {
         session_id: String,
         cleanup: bool,
@@ -626,6 +628,15 @@ pub struct MergePreview {
     /// are: uncommitted files per top-level directory, most first (at most
     /// 10; root-level files aren't counted). Empty otherwise.
     pub uncommitted_dirs: Vec<DirCount>,
+    /// The branch the worktree actually has checked out (`None` on a
+    /// detached HEAD). The agent may have switched away from `branch`; a
+    /// merge or PR uses this one (or the HEAD commit when detached).
+    pub head_branch: Option<String>,
+    /// `head_branch` isn't the session's `branch`.
+    pub branch_mismatch: bool,
+    /// HEAD has no commits that aren't on `base` and nothing is
+    /// uncommitted: a merge would do nothing, so it's refused.
+    pub nothing_to_merge: bool,
 }
 
 /// Uncommitted file size above which [`MergePreview::large_files`] warns.
