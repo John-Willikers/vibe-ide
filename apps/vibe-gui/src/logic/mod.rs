@@ -190,6 +190,7 @@ mod tests {
             active_sessions: 0,
             last_opened: None,
             external: false,
+            default_agent: None,
         }
     }
 

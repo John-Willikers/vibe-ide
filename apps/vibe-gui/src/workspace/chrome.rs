@@ -123,6 +123,11 @@ impl Workspace {
     /// The Console | Chat segmented control for session `id`.
     fn render_view_toggle(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
         let view = self.session_views.get(id)?;
+        // ACP sessions are chat-only: no Console to switch to.
+        let agent = self.sessions.iter().find(|s| s.id == id).map(|s| &s.agent);
+        if agent.is_some_and(|a| logic::agents::is_chat_only(&self.agents, a)) {
+            return None;
+        }
         let switch = view.read(cx).view_switch();
         let theme = cx.theme();
         let shown = switch.shown();
@@ -292,6 +297,18 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, _, cx| this.select_session(id_select.clone(), cx)))
             .child(status_dot(tone, cx))
             .child(div().min_w_0().truncate().child(label))
+            .when_some(logic::agents::tab_badge(&s.agent), |el, agent| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(theme.secondary)
+                        .text_color(theme.muted_foreground)
+                        .child(agent.to_string()),
+                )
+            })
             .child(
                 div()
                     .id(("session-tab-close", ix))

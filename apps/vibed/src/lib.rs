@@ -14,6 +14,7 @@
 //! binary only prints that the platform is unsupported.
 #![cfg(unix)]
 
+mod agents;
 pub mod bridge;
 mod conn;
 mod diff;

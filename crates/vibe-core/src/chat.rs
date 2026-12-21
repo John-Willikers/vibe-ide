@@ -83,6 +83,30 @@ pub enum ChatNotice {
     Status { session_id: String },
 }
 
+/// What ACP sessions tell the daemon that must never be dropped (unlike
+/// [`ChatNotice`]s, which a lagging subscriber may miss and re-sync from
+/// history): delivered in order on an unbounded channel, see
+/// [`crate::SessionManager::take_acp_notices`].
+#[derive(Debug)]
+pub enum AcpNotice {
+    /// A Claude-hook-shaped payload (see [`crate::acp::map`]): the daemon
+    /// applies it like a real hook (attribution, "editing now"). `applied`,
+    /// when set, is signalled once it was applied (for a `PreToolUse`: once
+    /// its "before" snapshot was taken); dropped if it never will be.
+    Hook {
+        session_id: String,
+        payload: serde_json::Value,
+        applied: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    /// An ACP agent named its session.
+    Title { session_id: String, title: String },
+    /// An event for clients (e.g. an ACP permission request).
+    Agent {
+        session_id: String,
+        event: vibe_proto::AgentEvent,
+    },
+}
+
 /// How to start the chat process.
 #[derive(Debug, Clone)]
 pub struct ChatLaunch {
@@ -197,7 +221,7 @@ impl ChatRuntime {
         true
     }
 
-    fn set_status(&self, status: SessionStatus) {
+    pub(crate) fn set_status(&self, status: SessionStatus) {
         let changed = {
             let mut inner = lock(&self.inner);
             std::mem::replace(&mut inner.status, status.clone()) != status
@@ -239,6 +263,20 @@ impl ChatRuntime {
             }
         }
         Ok(entries)
+    }
+
+    /// Announce `event` without logging it, as an update of the newest
+    /// entry (it carries that entry's `seq`): for transient state, such as
+    /// a plan that a later one replaces. Clients that load history never
+    /// see it.
+    pub fn announce_live(&self, event: ChatEvent) -> Result<()> {
+        let mut log = lock(&self.log);
+        let seq = log.last_seq()?;
+        let _ = self.notices.send(ChatNotice::Event {
+            session_id: self.session_id.clone(),
+            entry: ChatEntry { seq, event },
+        });
+        Ok(())
     }
 
     /// A page of the log, see [`ChatLog::history`].
@@ -811,6 +849,19 @@ impl ChatLog {
             .collect())
     }
 
+    /// Seq of the newest entry (0 when empty).
+    fn last_seq(&mut self) -> Result<u64> {
+        let next = match self.next_seq {
+            Some(n) => n,
+            None => {
+                let n = self.read_all()?.last().map_or(1, |e| e.seq + 1);
+                self.next_seq = Some(n);
+                n
+            }
+        };
+        Ok(next - 1)
+    }
+
     fn append(&mut self, events: Vec<ChatEvent>) -> Result<Vec<ChatEntry>> {
         let mut next = match self.next_seq {
             Some(n) => n,
@@ -905,6 +956,7 @@ fn approx_size(e: &ChatEvent) -> usize {
         ChatEvent::TurnResult(r) => r.text.len(),
         ChatEvent::Error { message } => message.len(),
         ChatEvent::Status { text } => text.len(),
+        ChatEvent::Plan { entries } => entries.iter().map(|e| e.content.len() + 8).sum(),
         _ => 0,
     }
 }

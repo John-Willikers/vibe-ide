@@ -181,6 +181,27 @@ async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::Receiver<J
     }
 }
 
+/// Queue a hook payload the daemon made itself (an ACP session's edits,
+/// see `vibe_core::acp::map`): applied like a real hook, in order with the
+/// session's others. Trusted, so no token. `applied` is signalled once a
+/// snapshot it needs was taken (else when it is dropped).
+pub(crate) async fn submit(
+    state: &Arc<State>,
+    sid: &str,
+    payload: Value,
+    applied: Option<oneshot::Sender<()>>,
+) {
+    enqueue(
+        state,
+        sid,
+        Job {
+            payload,
+            snapshot_taken: applied,
+        },
+    )
+    .await;
+}
+
 /// Accept hook connections until the task is aborted.
 pub(crate) async fn serve(state: Arc<State>, listener: UnixListener) {
     let mut conns = JoinSet::new();
@@ -351,7 +372,7 @@ fn update_title(
     Some(prompt)
 }
 
-fn set_title(state: &State, sid: &str, title: &str) {
+pub(crate) fn set_title(state: &State, sid: &str, title: &str) {
     if state.sessions.set_title(sid, title).unwrap_or(false) {
         state.publish(sid);
         state.push_event(

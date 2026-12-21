@@ -12,6 +12,7 @@
 // etc. keep working.
 pub use vibe_config::{agents, config, socket};
 
+pub mod acp;
 pub mod agent_env;
 pub mod chat;
 pub mod claude_trust;
@@ -23,7 +24,7 @@ pub mod ring;
 pub mod sessions;
 pub mod snapshot;
 
-pub use chat::ChatNotice;
+pub use chat::{AcpNotice, ChatNotice};
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;

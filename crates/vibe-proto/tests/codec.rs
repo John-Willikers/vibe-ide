@@ -37,6 +37,32 @@ fn project() -> ProjectInfo {
         active_sessions: 2,
         last_opened: Some(1_766_300_000),
         external: false,
+        default_agent: Some("gemini".into()),
+    }
+}
+
+fn agent_config(name: &str, protocol: AgentProtocol) -> AgentConfig {
+    AgentConfig {
+        name: name.into(),
+        command: name.into(),
+        protocol,
+        args: vec!["--yes".into()],
+        resume_args: vec![],
+        acp_args: vec!["--experimental-acp".into()],
+        claude_hooks: protocol == AgentProtocol::Claude,
+        session_prompt: false,
+    }
+}
+
+fn agent_info(name: &str, protocol: AgentProtocol, available: bool) -> AgentInfo {
+    AgentInfo {
+        name: name.into(),
+        command: name.into(),
+        protocol,
+        available,
+        reason: (!available).then(|| format!("`{name}` is not installed")),
+        builtin: name != "aider",
+        config: agent_config(name, protocol),
     }
 }
 
@@ -255,6 +281,24 @@ fn client_samples() -> Vec<ClientMsg> {
             before: Some(42),
             limit: 50,
         },
+        ClientMsg::ListAgents,
+        ClientMsg::SaveAgent {
+            spec: agent_config("goose", AgentProtocol::Acp),
+        },
+        ClientMsg::DeleteAgent {
+            name: "goose".into(),
+        },
+        ClientMsg::SetDefaultAgent {
+            name: "gemini".into(),
+        },
+        ClientMsg::SetProjectAgent {
+            project_id: "my-app".into(),
+            agent: Some("gemini".into()),
+        },
+        ClientMsg::SetProjectAgent {
+            project_id: "my-app".into(),
+            agent: None,
+        },
     ]
 }
 
@@ -302,14 +346,8 @@ fn server_samples() -> Vec<ServerMsg> {
             host: "box".into(),
             projects_root: "/home/u/vibed".into(),
             agents: vec![
-                AgentInfo {
-                    name: "claude".into(),
-                    command: "claude".into(),
-                },
-                AgentInfo {
-                    name: "aider".into(),
-                    command: "/usr/bin/aider".into(),
-                },
+                agent_info("claude", AgentProtocol::Claude, true),
+                agent_info("aider", AgentProtocol::Pty, true),
             ],
             default_agent: "claude".into(),
         },
@@ -319,6 +357,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 external: true,
                 branch: None,
                 last_opened: None,
+                default_agent: None,
                 ..project()
             },
         ]),
@@ -691,6 +730,22 @@ fn server_samples() -> Vec<ServerMsg> {
         ChatEvent::Status {
             text: "retrying".into(),
         },
+        ChatEvent::Plan {
+            entries: vec![
+                PlanEntry {
+                    content: "Read the code".into(),
+                    status: PlanStatus::Completed,
+                },
+                PlanEntry {
+                    content: "Fix it".into(),
+                    status: PlanStatus::InProgress,
+                },
+                PlanEntry {
+                    content: "Test".into(),
+                    status: PlanStatus::Pending,
+                },
+            ],
+        },
     ];
     for (i, event) in chat.iter().enumerate() {
         v.push(ServerMsg::ChatEvent {
@@ -710,6 +765,13 @@ fn server_samples() -> Vec<ServerMsg> {
             })
             .collect(),
         has_more: true,
+    });
+    v.push(ServerMsg::Agents {
+        agents: vec![
+            agent_info("claude", AgentProtocol::Claude, true),
+            agent_info("gemini", AgentProtocol::Acp, false),
+        ],
+        default_agent: "claude".into(),
     });
     v
 }
@@ -1111,8 +1173,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_10() {
-    assert_eq!(PROTOCOL_VERSION, 10);
+fn protocol_version_is_11() {
+    assert_eq!(PROTOCOL_VERSION, 11);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

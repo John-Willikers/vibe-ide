@@ -61,7 +61,10 @@ pub enum ClientMsg {
         project_id: String,
         /// Base branch/ref for the new worktree; daemon default when `None`.
         base: Option<String>,
-        /// Agent CLI to launch (e.g. "claude"); daemon default when `None`.
+        /// Agent CLI to launch (e.g. "claude"); when `None`, the project's
+        /// default agent, else the daemon's. Sessions of an ACP agent
+        /// ([`AgentProtocol::Acp`]) start in the chat view and have no
+        /// console.
         agent: Option<String>,
         /// Optional initial prompt.
         prompt: Option<String>,
@@ -112,10 +115,14 @@ pub enum ClientMsg {
     /// To console: the chat process is stopped and the agent restarted in
     /// the terminal with `--resume` (re-`Attach`). Replies `SessionUpdated`
     /// (also pushed to all connections); no-op if already in `view`.
+    /// ACP sessions are chat-only: `Console` is `InvalidRequest`.
     SwitchView {
         session_id: String,
         view: ViewMode,
     },
+    /// Answer an [`AgentEvent::PermissionAsk`] (ACP sessions when the
+    /// daemon's `acp_auto_approve` is off). Replies `Ok`; `NotFound` if
+    /// that request isn't waiting.
     PermissionReply {
         session_id: String,
         request_id: String,
@@ -232,6 +239,34 @@ pub enum ClientMsg {
         before: Option<u64>,
         limit: u32,
     },
+    /// Every agent the daemon knows (built-ins, presets and `config.toml`
+    /// ones), with whether it can run here. Replies [`ServerMsg::Agents`].
+    ListAgents,
+    /// Add an agent or change one (a built-in's changes are stored as an
+    /// override of it) in the daemon's `config.toml`, keeping the file's
+    /// comments. Applies to sessions started from now on. Replies
+    /// [`ServerMsg::Agents`]; `InvalidRequest` for a bad name or spec.
+    SaveAgent {
+        spec: AgentConfig,
+    },
+    /// Remove an agent from `config.toml`; for a built-in this resets it
+    /// to its defaults. `Conflict` if it is the default agent (and not a
+    /// built-in). Replies [`ServerMsg::Agents`].
+    DeleteAgent {
+        name: String,
+    },
+    /// Make `name` the daemon's default agent (`default_agent` in
+    /// `config.toml`). Replies [`ServerMsg::Agents`].
+    SetDefaultAgent {
+        name: String,
+    },
+    /// The agent `CreateSession` uses for this project when it names none
+    /// (`None`: the daemon's default). Replies `Ok`; `ListProjects` /
+    /// `OpenProject` then show it in [`ProjectInfo::default_agent`].
+    SetProjectAgent {
+        project_id: String,
+        agent: Option<String>,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.
@@ -316,6 +351,13 @@ pub enum ServerMsg {
         events: Vec<ChatEntry>,
         has_more: bool,
     },
+    /// Reply to [`ClientMsg::ListAgents`] and the agent-editing requests.
+    Agents {
+        agents: Vec<AgentInfo>,
+        /// Agent used when `CreateSession.agent` is `None` and the project
+        /// has no default of its own.
+        default_agent: String,
+    },
 }
 
 /// Machine-readable error categories for [`ServerMsg::Error`].
@@ -333,13 +375,56 @@ pub enum ErrorCode {
     NotImplemented,
 }
 
-/// An agent CLI the daemon can launch, as advertised in `Welcome`.
+/// An agent CLI the daemon can launch, as advertised in `Welcome` and
+/// [`ServerMsg::Agents`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
     /// Name to pass as `CreateSession.agent`.
     pub name: String,
     /// Executable the daemon runs for it.
     pub command: String,
+    pub protocol: AgentProtocol,
+    /// Its command was found on the daemon's agent `PATH`: sessions can
+    /// use it.
+    pub available: bool,
+    /// Why it isn't available (e.g. "`gemini` is not installed").
+    pub reason: Option<String>,
+    /// Built into the daemon (can be overridden and reset, not removed).
+    pub builtin: bool,
+    /// The full spec, for editing ([`ClientMsg::SaveAgent`]).
+    pub config: AgentConfig,
+}
+
+/// How a session runs an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentProtocol {
+    /// A terminal CLI in the session's PTY (console view only).
+    Pty,
+    /// Claude Code: PTY console plus the stream-json chat view.
+    Claude,
+    /// An Agent Client Protocol agent: chat view only.
+    Acp,
+}
+
+/// An agent's spec as stored in `config.toml` (`[agents.<name>]`).
+/// `{session_id}` in the argument lists is replaced with the session id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    /// Letters, digits, `-` and `_`.
+    pub name: String,
+    /// Executable, looked up on the agent `PATH` unless it contains `/`.
+    pub command: String,
+    pub protocol: AgentProtocol,
+    /// Arguments for a new session in the PTY.
+    pub args: Vec<String>,
+    /// Arguments to resume in the PTY (`args` when empty).
+    pub resume_args: Vec<String>,
+    /// Arguments that start its ACP server (`args` when empty).
+    pub acp_args: Vec<String>,
+    /// It speaks Claude Code hooks (status, attribution, titles).
+    pub claude_hooks: bool,
+    /// Pass Claude Code's `--append-system-prompt` with the session rules.
+    pub session_prompt: bool,
 }
 
 /// Where a file path is resolved.
@@ -363,6 +448,9 @@ pub struct ProjectInfo {
     pub last_opened: Option<i64>,
     /// True when the project lives outside the projects root.
     pub external: bool,
+    /// Agent for this project's new sessions (see
+    /// [`ClientMsg::SetProjectAgent`]); `None`: the daemon's default.
+    pub default_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,6 +931,25 @@ pub enum ChatEvent {
     Status {
         text: String,
     },
+    /// The agent's current plan (ACP agents): the whole list, replacing
+    /// any earlier plan of the same turn.
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+}
+
+/// One step of a [`ChatEvent::Plan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: PlanStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
 }
 
 /// Summary of a finished chat turn ([`ChatEvent::TurnResult`]).

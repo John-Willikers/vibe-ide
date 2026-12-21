@@ -1,21 +1,94 @@
 //! The New session and End session dialogs.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window};
+use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, Window, div};
 use gpui_component::{
-    IndexPath,
+    ActiveTheme, IndexPath,
     button::{Button, ButtonVariants},
+    h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    select::{Select, SelectState},
+    select::{Select, SelectItem, SelectState},
+    tooltip::Tooltip,
 };
+use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, ServerMsg};
 
+use crate::logic::agents;
 use crate::modal;
 
 use super::Workspace;
 
+/// One agent in the New session dialog: unavailable ones (not installed
+/// on the daemon's host) are shown greyed out with the reason.
+#[derive(Debug, Clone)]
+pub(super) struct AgentChoice {
+    name: SharedString,
+    protocol: AgentProtocol,
+    reason: Option<SharedString>,
+}
+
+impl AgentChoice {
+    fn of(a: &AgentInfo) -> Self {
+        Self {
+            name: a.name.clone().into(),
+            protocol: a.protocol,
+            reason: (!a.available).then(|| {
+                a.reason
+                    .clone()
+                    .unwrap_or_else(|| "not available".into())
+                    .into()
+            }),
+        }
+    }
+}
+
+impl SelectItem for AgentChoice {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.name
+    }
+
+    fn disabled(&self) -> bool {
+        self.reason.is_some()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let kind = match self.protocol {
+            AgentProtocol::Acp => "chat (ACP)",
+            AgentProtocol::Claude => "console + chat",
+            AgentProtocol::Pty => "console",
+        };
+        let reason = self.reason.clone();
+        h_flex()
+            .id(SharedString::from(format!("agent-choice-{}", self.name)))
+            .w_full()
+            .gap_2()
+            .justify_between()
+            .child(div().child(self.name.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(match &reason {
+                        Some(r) => SharedString::from(format!("{kind} · {r}")),
+                        None => kind.into(),
+                    }),
+            )
+            .when_some(reason, |el, r| {
+                el.tooltip(move |window, cx| Tooltip::new(r.clone()).build(window, cx))
+            })
+    }
+}
+
 pub(super) struct NewSessionDialog {
     pub(super) id: u64,
-    pub(super) agent: Entity<SelectState<Vec<SharedString>>>,
+    pub(super) agent: Entity<SelectState<Vec<AgentChoice>>>,
     pub(super) base: Entity<InputState>,
     pub(super) prompt: Entity<TextareaState>,
     pub(super) busy: bool,
@@ -47,13 +120,15 @@ impl Dialog {
 
 impl Workspace {
     pub(super) fn open_new_session_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self
-            .agents
-            .iter()
-            .position(|a| *a == self.default_agent)
-            .map(IndexPath::new);
-        let agents = self.agents.clone();
-        let agent = cx.new(|cx| SelectState::new(agents, selected, window, cx));
+        let selected = agents::preselect(
+            &self.agents,
+            self.project.default_agent.as_deref(),
+            &self.default_agent,
+        )
+        .map(IndexPath::new);
+        let choices: Vec<AgentChoice> = self.agents.iter().map(AgentChoice::of).collect();
+        let agent = cx.new(|cx| SelectState::new(choices, selected, window, cx));
+        self.refresh_agents(window, cx);
         let base = cx.new(|cx| {
             InputState::new(window, cx).placeholder("default (the project's current branch)")
         });
@@ -80,6 +155,58 @@ impl Workspace {
             _subs: vec![sub],
         }));
         cx.notify();
+    }
+
+    /// Re-read the daemon's agents (installed since, or edited) and update
+    /// an open New session dialog.
+    fn refresh_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else {
+            return;
+        };
+        let fut = b.request(ClientMsg::ListAgents);
+        let token = self.generation.current();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(ServerMsg::Agents {
+                agents: list,
+                default_agent,
+            }) = fut.await
+            else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                this.agents = list;
+                this.default_agent = default_agent.into();
+                if let Some(Dialog::NewSession(d)) = &this.dialog {
+                    let keep = d.agent.read(cx).selected_value().cloned();
+                    let choices: Vec<AgentChoice> =
+                        this.agents.iter().map(AgentChoice::of).collect();
+                    let pick = keep
+                        .and_then(|k| {
+                            this.agents
+                                .iter()
+                                .position(|a| a.name.as_str() == k.as_ref() && a.available)
+                        })
+                        .or_else(|| {
+                            agents::preselect(
+                                &this.agents,
+                                this.project.default_agent.as_deref(),
+                                &this.default_agent,
+                            )
+                        });
+                    d.agent.update(cx, |s, cx| {
+                        s.set_items(choices, window, cx);
+                        if let Some(ix) = pick {
+                            s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
+                        }
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn submit_new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {

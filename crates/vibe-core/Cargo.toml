@@ -8,6 +8,7 @@ description = "Core daemon logic for vibed: config, projects, sessions"
 
 # The daemon is unix-only (Linux, macOS); the crate is empty elsewhere.
 [target.'cfg(unix)'.dependencies]
+agent-client-protocol.workspace = true
 alacritty_terminal.workspace = true
 bytes.workspace = true
 libc.workspace = true
@@ -17,6 +18,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
 uuid.workspace = true
 vibe-agent.workspace = true
 vibe-config.workspace = true

@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, TurnResult};
+use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, PlanEntry, TurnResult};
 
 /// A user message, split for drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +145,8 @@ pub enum Row {
     Turn(TurnFooter),
     Error(String),
     Status(String),
+    /// An ACP agent's plan; a newer plan of the same turn replaces it.
+    Plan(Vec<PlanEntry>),
 }
 
 /// The conversation as drawn. Build it by [`Transcript::apply`]ing events
@@ -163,6 +165,8 @@ pub struct Transcript {
     running: bool,
     /// Rows changed since [`Transcript::take_dirty`].
     dirty: BTreeSet<usize>,
+    /// The current turn's plan row, updated in place.
+    plan_row: Option<usize>,
 }
 
 impl Transcript {
@@ -256,6 +260,7 @@ impl Transcript {
         match event {
             ChatEvent::UserMessage { id, blocks } => {
                 self.running = true;
+                self.plan_row = None;
                 self.push_row(Row::User(UserMsg::from_blocks(id, blocks)));
             }
             ChatEvent::AssistantStart {
@@ -377,6 +382,13 @@ impl Transcript {
             ChatEvent::Status { text } => {
                 self.push_row(Row::Status(text));
             }
+            ChatEvent::Plan { entries } => match self.plan_row {
+                Some(ix) if ix < self.rows.len() => {
+                    self.rows[ix] = Row::Plan(entries);
+                    self.dirty.insert(ix);
+                }
+                _ => self.plan_row = Some(self.push_row(Row::Plan(entries))),
+            },
         }
     }
 
@@ -497,6 +509,12 @@ impl ChatLog {
 
     fn apply_live(&mut self, seq: u64, event: ChatEvent) -> Push {
         let next_ok = match self.last_seq() {
+            // A live-only plan update (not in the log): it carries the
+            // newest entry's seq. Shown, not kept.
+            Some(last) if seq == last && matches!(event, ChatEvent::Plan { .. }) => {
+                self.transcript.apply(event);
+                return Push::Applied;
+            }
             Some(last) if seq <= last => return Push::Duplicate,
             Some(last) => seq == last + 1,
             // An empty log: the first entry (0- or 1-based).
@@ -887,6 +905,31 @@ mod tests {
     }
 
     #[test]
+    fn plans_update_in_place_within_a_turn() {
+        use vibe_proto::PlanStatus;
+        let plan = |status: PlanStatus| ChatEvent::Plan {
+            entries: vec![PlanEntry {
+                content: "fix".into(),
+                status,
+            }],
+        };
+        let mut t = Transcript::default();
+        t.apply(user("u", "x"));
+        t.apply(plan(PlanStatus::Pending));
+        t.apply(start("m", None));
+        t.take_dirty();
+        t.apply(plan(PlanStatus::Completed));
+        assert_eq!(t.take_dirty(), [1], "the plan row is updated in place");
+        assert!(matches!(&t.rows()[1], Row::Plan(e) if e[0].status == PlanStatus::Completed));
+        assert_eq!(t.rows().len(), 3);
+        // A new turn gets its own plan row.
+        t.apply(user("u2", "y"));
+        t.apply(plan(PlanStatus::Pending));
+        assert_eq!(t.rows().len(), 5);
+        assert!(matches!(&t.rows()[4], Row::Plan(_)));
+    }
+
+    #[test]
     fn dirty_rows_track_changes() {
         let mut t = Transcript::default();
         t.apply(user("u", "x"));
@@ -912,6 +955,17 @@ mod tests {
         assert_eq!(log.push(2, start("m", None)), Push::Duplicate);
         assert_eq!(log.push(5, text("m", "x")), Push::Gap);
         assert_eq!(log.last_seq(), Some(2));
+        // A live plan update carries the newest seq: shown, not logged.
+        let plan = ChatEvent::Plan {
+            entries: vec![PlanEntry {
+                content: "fix".into(),
+                status: vibe_proto::PlanStatus::Pending,
+            }],
+        };
+        assert_eq!(log.push(2, plan.clone()), Push::Applied);
+        assert_eq!(log.last_seq(), Some(2));
+        assert!(matches!(log.transcript().rows().last(), Some(Row::Plan(_))));
+        assert_eq!(log.push(1, plan), Push::Duplicate);
     }
 
     #[test]

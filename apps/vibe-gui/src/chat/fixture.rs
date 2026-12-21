@@ -248,6 +248,7 @@ mod tests {
                 Row::Turn(_) => "turn",
                 Row::Error(_) => "error",
                 Row::Status(_) => "status",
+                Row::Plan(_) => "plan",
             })
             .collect();
         assert_eq!(kinds, ["user", "assistant", "turn", "user", "assistant"]);
