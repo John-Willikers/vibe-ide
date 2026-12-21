@@ -55,7 +55,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p vibe-gui -p vibed
-      - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-agent
+      - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-agent -p vibe-voice
 
   # Type-check the GUI on Windows (no local daemon there; it connects with
   # --remote); test the portable crates.
@@ -66,7 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p vibe-gui
-      - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff
+      - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
 
   # The Linux daemon that ships inside every GUI artifact: the GUI uploads
   # it to servers that lack a matching one (apps/vibe-gui/src/bootstrap.rs).
