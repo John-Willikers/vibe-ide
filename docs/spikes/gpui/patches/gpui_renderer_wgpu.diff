@@ -1,0 +1,8 @@
+diff -r /home/ubuntu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs patches/gpui_renderer_wgpu/src/wgpu_context.rs
+468c468,471
+<             .using_alignment(adapter.limits());
+---
+>             .using_alignment(adapter.limits())
+>             // SPIKE PATCH: old Mesa lavapipe (21.x) reports max_color_attachments=2 via wgpu,
+>             // below downlevel_defaults()'s 4. Clamp every limit to what the adapter offers.
+>             .or_worse_values_from(&adapter.limits());
