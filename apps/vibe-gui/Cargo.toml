@@ -4,5 +4,32 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Vibe IDE desktop GUI (gpui): talks to vibed over vibe-transport"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibe-gui"
+path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+log.workspace = true
+tokio.workspace = true
+vibe-core.workspace = true
+vibe-proto.workspace = true
+vibe-transport.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# In-process daemon for the backend integration test.
+vibed.workspace = true

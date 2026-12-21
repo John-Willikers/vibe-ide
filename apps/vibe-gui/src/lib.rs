@@ -1,0 +1,16 @@
+//! Vibe IDE desktop GUI.
+//!
+//! The GUI never touches files or PTYs itself: everything goes through the
+//! `vibed` daemon via [`backend::Backend`] (a `vibe-transport` client on a
+//! dedicated tokio runtime). Modules:
+//! - [`cli`]: command line, connection target, how to find `vibed`;
+//! - [`backend`]: the tokio ↔ gpui bridge;
+//! - [`app`]: window, top bar, screens;
+//! - [`project_list`]: the Project list screen;
+//! - [`logic`]: pure helpers (filtering, labels), unit tested.
+
+pub mod app;
+pub mod backend;
+pub mod cli;
+pub mod logic;
+pub mod project_list;
