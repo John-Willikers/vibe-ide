@@ -16,6 +16,7 @@
 
 pub mod bridge;
 mod conn;
+mod diff;
 pub mod files;
 pub mod lock;
 pub mod server;

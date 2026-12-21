@@ -334,6 +334,28 @@ impl SessionManager {
             .changed_files(&s.record.worktree_path, &s.record.base)?)
     }
 
+    /// The base branch/ref the session was created from.
+    pub fn base(&self, session_id: &str) -> Result<String> {
+        Ok(self.session(session_id)?.record.base.clone())
+    }
+
+    /// The commit the session's diff is taken against: merge-base of its
+    /// base ref and the worktree's `HEAD` (as in
+    /// [`changed_files`](Self::changed_files)).
+    pub fn diff_base(&self, session_id: &str) -> Result<String> {
+        let s = self.session(session_id)?;
+        Ok(self
+            .git
+            .merge_base(&s.record.worktree_path, &s.record.base, "HEAD")?)
+    }
+
+    /// Contents of `path` (worktree-root relative) at commit `rev` in the
+    /// session's repository; `None` if the path doesn't exist there.
+    pub fn file_at(&self, session_id: &str, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let s = self.session(session_id)?;
+        Ok(self.git.file_at(&s.record.worktree_path, rev, path)?)
+    }
+
     /// Start the agent again with its `resume_args`. Errors with
     /// [`CoreError::AlreadyRunning`] if its process is alive.
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {

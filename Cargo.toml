@@ -59,6 +59,8 @@ vibe-config = { path = "crates/vibe-config" }
 vibe-core = { path = "crates/vibe-core" }
 vibe-transport = { path = "crates/vibe-transport" }
 vibe-term = { path = "crates/vibe-term" }
+vibe-diff = { path = "crates/vibe-diff" }
+vibe-watch = { path = "crates/vibe-watch" }
 vibed = { path = "apps/vibed" }
 toml = "=1.2.3"
 dirs = "=7.0.0"

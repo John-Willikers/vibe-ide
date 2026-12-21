@@ -60,6 +60,8 @@ pub(crate) struct State {
     /// Changed files per session from the last poll (fills `ListSessions`).
     pub files: Mutex<HashMap<String, Vec<ChangedFile>>>,
     pub stats: Arc<Stats>,
+    /// Recently diffed file text, for `ExpandDiff`.
+    pub diff_cache: crate::diff::DiffCache,
 }
 
 impl State {
@@ -150,6 +152,7 @@ impl Server {
             updates,
             files: Mutex::new(HashMap::new()),
             stats: Arc::new(Stats::default()),
+            diff_cache: Default::default(),
         });
         Ok(Self {
             state,

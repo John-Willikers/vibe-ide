@@ -18,9 +18,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use vibe_proto::{
-    AgentInfo, ClientMsg, DiffMode, Envelope, ErrorCode, FileScope, Frame, FrameCodec,
-    GLOBAL_CHANNEL, MergeStrategy, Message, PROTOCOL_VERSION, ServerMsg, SessionInfo,
-    SessionStatus, ViewMode,
+    AgentInfo, ClientMsg, DiffMode, DiffSide, Envelope, ErrorCode, FileDiff, FileScope, FileStatus,
+    Frame, FrameCodec, GLOBAL_CHANNEL, MergeStrategy, Message, PROTOCOL_VERSION, RowKind,
+    ServerMsg, SessionInfo, SessionStatus, SplitRow, ViewMode,
 };
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
@@ -355,11 +355,6 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             session_id: sid(),
             request_id: "r".into(),
             allow: true,
-        },
-        ClientMsg::GetDiff {
-            session_id: sid(),
-            path: None,
-            mode: DiffMode::Unified,
         },
         ClientMsg::Merge {
             session_id: sid(),
@@ -1511,4 +1506,398 @@ async fn attach_fails_fast_with_log_tail_when_daemon_dies() {
         "log tail included: {stderr}"
     );
     assert!(pgrep(&dirs.state().to_string_lossy()).is_empty());
+}
+
+// ------------------------------------------------------------------ diffs
+
+/// Run git in `dir` with a throwaway identity; panics on failure.
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const PNG_OLD: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-old";
+const PNG_NEW: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-new-bigger";
+
+fn rust_lines() -> Vec<String> {
+    (1..=30).map(|i| format!("    let x{i} = {i};")).collect()
+}
+
+/// Project "demo" with base files committed, then a session whose worktree
+/// gets one of each kind of change.
+async fn diff_fixture(d: &Daemon, c: &Client) -> SessionInfo {
+    create_project(c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    let mut src = rust_lines().join("\n");
+    src.push('\n');
+    std::fs::write(repo.join("mod.rs"), &src).unwrap();
+    std::fs::write(repo.join("del.txt"), "gone\nsoon\n").unwrap();
+    let rename_body: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(repo.join("old_name.txt"), &rename_body).unwrap();
+    std::fs::write(repo.join("img.png"), PNG_OLD).unwrap();
+    std::fs::write(repo.join("same.txt"), "unchanged\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base files"]);
+
+    let info = create_session(c, "demo", None).await;
+    let wt = Path::new(&info.worktree_path);
+    // One-word change on line 15.
+    let mut lines = rust_lines();
+    lines[14] = "    let x15 = changed;".into();
+    std::fs::write(wt.join("mod.rs"), lines.join("\n") + "\n").unwrap();
+    std::fs::remove_file(wt.join("del.txt")).unwrap();
+    git(wt, &["mv", "old_name.txt", "new_name.txt"]);
+    std::fs::write(wt.join("img.png"), PNG_NEW).unwrap();
+    std::fs::write(wt.join("added.rs"), "fn added() {}\n").unwrap();
+    std::fs::write(wt.join("committed.txt"), "in a commit\n").unwrap();
+    git(wt, &["add", "committed.txt"]);
+    git(wt, &["commit", "-q", "-m", "session commit"]);
+    info
+}
+
+async fn get_diff(c: &Client, sid: &str, path: Option<&str>, mode: DiffMode) -> Vec<FileDiff> {
+    match c
+        .request(ClientMsg::GetDiff {
+            session_id: sid.into(),
+            path: path.map(Into::into),
+            mode,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::DiffResult(r) => {
+            assert_eq!(r.session_id, sid);
+            r.files
+        }
+        other => panic!("expected DiffResult, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_diff_reports_every_kind_of_change() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let info = diff_fixture(&d, &c).await;
+    let sid = info.id.as_str();
+
+    let all = get_diff(&c, sid, None, DiffMode::Unified).await;
+    let by_path = |p: &str| {
+        all.iter()
+            .find(|f| f.path == p)
+            .unwrap_or_else(|| panic!("{p} missing from {all:#?}"))
+    };
+    let paths: Vec<_> = all.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "added.rs",
+            "committed.txt",
+            "del.txt",
+            "img.png",
+            "mod.rs",
+            "new_name.txt"
+        ]
+    );
+    assert_eq!(by_path("added.rs").status, FileStatus::Untracked);
+    assert_eq!(by_path("committed.txt").status, FileStatus::Added);
+    assert_eq!(by_path("del.txt").status, FileStatus::Deleted);
+    assert_eq!(by_path("img.png").status, FileStatus::Modified);
+    assert_eq!(by_path("mod.rs").status, FileStatus::Modified);
+    let renamed = by_path("new_name.txt");
+    assert_eq!(
+        renamed.status,
+        FileStatus::Renamed {
+            from: "old_name.txt".into()
+        }
+    );
+    assert_eq!(renamed.old_path.as_deref(), Some("old_name.txt"));
+    // A pure rename has no line changes.
+    assert!(
+        renamed
+            .rows
+            .iter()
+            .all(|r| !matches!(r.kind, RowKind::Added | RowKind::Removed)),
+        "{renamed:#?}"
+    );
+
+    for f in &all {
+        assert!(!f.too_large, "{}", f.path);
+        assert!(f.split.is_empty(), "unified only: {}", f.path);
+        if f.path == "img.png" {
+            assert!(f.binary && f.rows.is_empty());
+        } else if f.path != "new_name.txt" {
+            assert!(!f.binary && !f.rows.is_empty(), "{}", f.path);
+        }
+    }
+    let kinds = |f: &FileDiff, k: RowKind| f.rows.iter().filter(|r| r.kind == k).count();
+    assert_eq!(kinds(by_path("del.txt"), RowKind::Removed), 2);
+    assert_eq!(kinds(by_path("del.txt"), RowKind::Added), 0);
+    assert_eq!(kinds(by_path("added.rs"), RowKind::Added), 1);
+    assert_eq!(kinds(by_path("committed.txt"), RowKind::Added), 1);
+
+    // The .rs one-word change: one removed + one added row, word emphasis
+    // on the changed word, syntax spans, and collapsed context.
+    let m = by_path("mod.rs");
+    let removed: Vec<_> = m
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Removed)
+        .collect();
+    let added: Vec<_> = m.rows.iter().filter(|r| r.kind == RowKind::Added).collect();
+    assert_eq!((removed.len(), added.len()), (1, 1), "{m:#?}");
+    assert_eq!(added[0].text, "    let x15 = changed;");
+    assert_eq!(added[0].new_line, Some(15));
+    let emph: Vec<_> = added[0]
+        .highlights
+        .iter()
+        .filter(|s| s.emphasis)
+        .map(|s| &added[0].text[s.start as usize..s.end as usize])
+        .collect();
+    assert_eq!(emph, ["changed"], "{:?}", added[0].highlights);
+    assert!(
+        m.rows
+            .iter()
+            .any(|r| r.highlights.iter().any(|s| !s.emphasis && s.style != 0)),
+        "syntax spans for a .rs file"
+    );
+    assert!(
+        m.rows
+            .iter()
+            .any(|r| matches!(r.kind, RowKind::Collapsed { .. }))
+    );
+
+    // A single path, side by side.
+    let one = get_diff(&c, sid, Some("mod.rs"), DiffMode::SideBySide).await;
+    assert_eq!(one.len(), 1);
+    assert!(one[0].rows.is_empty() && !one[0].split.is_empty());
+
+    // No changes -> NotFound; escapes -> InvalidRequest.
+    let r = c
+        .request(ClientMsg::GetDiff {
+            session_id: sid.into(),
+            path: Some("same.txt".into()),
+            mode: DiffMode::Unified,
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+    for bad in ["../demo/mod.rs", "/etc/passwd", "./mod.rs"] {
+        let r = c
+            .request(ClientMsg::GetDiff {
+                session_id: sid.into(),
+                path: Some(bad.into()),
+                mode: DiffMode::Unified,
+            })
+            .await;
+        assert_eq!(server_code(r), ErrorCode::InvalidRequest, "{bad}");
+    }
+    let r = c
+        .request(ClientMsg::GetDiff {
+            session_id: "nope".into(),
+            path: None,
+            mode: DiffMode::Unified,
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expand_diff_returns_the_hidden_lines() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let info = diff_fixture(&d, &c).await;
+    let sid = info.id.as_str();
+    let lines = rust_lines();
+
+    for mode in [DiffMode::Unified, DiffMode::SideBySide] {
+        let f = get_diff(&c, sid, Some("mod.rs"), mode).await.remove(0);
+        let collapsed: Vec<_> = match mode {
+            DiffMode::Unified => f.rows.clone(),
+            DiffMode::SideBySide => f
+                .split
+                .iter()
+                .filter_map(|r| match r {
+                    SplitRow::Full(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+        .into_iter()
+        .filter_map(|r| match r.kind {
+            RowKind::Collapsed { count } => Some((r.old_line.unwrap(), r.new_line.unwrap(), count)),
+            _ => None,
+        })
+        .collect();
+        // Lines 1..=11 above the hunk, 19..=30 below it.
+        assert_eq!(collapsed, [(1, 1, 11), (19, 19, 12)], "{mode:?}");
+        for (old_start, new_start, count) in collapsed {
+            let reply = c
+                .request(ClientMsg::ExpandDiff {
+                    session_id: sid.into(),
+                    path: "mod.rs".into(),
+                    old_start,
+                    new_start,
+                    count,
+                    mode,
+                })
+                .await
+                .unwrap();
+            let ServerMsg::DiffRows {
+                session_id,
+                path,
+                rows,
+                split,
+            } = reply
+            else {
+                panic!("expected DiffRows, got {reply:?}");
+            };
+            assert_eq!((session_id.as_str(), path.as_str()), (sid, "mod.rs"));
+            let texts: Vec<String> = match mode {
+                DiffMode::Unified => {
+                    assert!(split.is_empty());
+                    rows.iter().map(|r| r.text.clone()).collect()
+                }
+                DiffMode::SideBySide => {
+                    assert!(rows.is_empty());
+                    split
+                        .iter()
+                        .map(|r| match r {
+                            SplitRow::Pair {
+                                left: Some(l),
+                                right: Some(r),
+                            } => {
+                                assert_eq!(l.text, r.text);
+                                r.text.clone()
+                            }
+                            other => panic!("{other:?}"),
+                        })
+                        .collect()
+                }
+            };
+            let want = &lines[old_start as usize - 1..(old_start + count) as usize - 1];
+            assert_eq!(texts, want, "{mode:?}");
+        }
+    }
+
+    // A file without changes has nothing to expand.
+    let r = c
+        .request(ClientMsg::ExpandDiff {
+            session_id: sid.into(),
+            path: "same.txt".into(),
+            old_start: 1,
+            new_start: 1,
+            count: 1,
+            mode: DiffMode::Unified,
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expand_diff_works_without_a_prior_get_diff() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let info = diff_fixture(&d, &c).await;
+    let reply = c
+        .request(ClientMsg::ExpandDiff {
+            session_id: info.id.clone(),
+            path: "mod.rs".into(),
+            old_start: 19,
+            new_start: 19,
+            count: 5,
+            mode: DiffMode::Unified,
+        })
+        .await
+        .unwrap();
+    let ServerMsg::DiffRows { rows, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let texts: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, &rust_lines()[18..23]);
+    assert!(rows.iter().all(|r| r.kind == RowKind::Context));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_file_at_base_and_working() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let info = diff_fixture(&d, &c).await;
+    let read = |path: &str, side: DiffSide| {
+        c.request(ClientMsg::ReadFileAt {
+            session_id: info.id.clone(),
+            path: path.into(),
+            side,
+        })
+    };
+    for (side, want) in [(DiffSide::Base, PNG_OLD), (DiffSide::Working, PNG_NEW)] {
+        assert_eq!(
+            read("img.png", side).await.unwrap(),
+            ServerMsg::FileContent {
+                path: "img.png".into(),
+                bytes: want.to_vec(),
+                is_binary: true,
+            },
+            "{side:?}"
+        );
+    }
+    // Renamed: the base has the old name only.
+    assert!(matches!(
+        read("old_name.txt", DiffSide::Base).await.unwrap(),
+        ServerMsg::FileContent {
+            is_binary: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        server_code(read("new_name.txt", DiffSide::Base).await),
+        ErrorCode::NotFound
+    );
+    // Added / committed in the session: not in the base.
+    assert_eq!(
+        server_code(read("added.rs", DiffSide::Base).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        server_code(read("committed.txt", DiffSide::Base).await),
+        ErrorCode::NotFound
+    );
+    // Deleted: only in the base.
+    assert_eq!(
+        server_code(read("del.txt", DiffSide::Working).await),
+        ErrorCode::NotFound
+    );
+    assert!(matches!(
+        read("del.txt", DiffSide::Base).await.unwrap(),
+        ServerMsg::FileContent { ref bytes, .. } if bytes == b"gone\nsoon\n"
+    ));
+    // Escapes.
+    for bad in ["../../../etc/passwd", "/etc/passwd", "a/../../x", ""] {
+        for side in [DiffSide::Base, DiffSide::Working] {
+            assert_eq!(
+                server_code(read(bad, side).await),
+                ErrorCode::InvalidRequest,
+                "{bad:?} {side:?}"
+            );
+        }
+    }
+    // A symlink in the worktree pointing outside is refused on the working side.
+    std::os::unix::fs::symlink("/etc/hostname", Path::new(&info.worktree_path).join("out"))
+        .unwrap();
+    assert_eq!(
+        server_code(read("out", DiffSide::Working).await),
+        ErrorCode::InvalidRequest
+    );
+    d.shutdown().await;
 }

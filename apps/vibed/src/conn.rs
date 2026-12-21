@@ -51,6 +51,7 @@ use vibe_proto::{
     MAX_FRAME_LEN, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
 };
 
+use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
 use crate::server::{State, error_code};
 
@@ -94,6 +95,12 @@ impl From<CoreError> for Fail {
 
 impl From<FileError> for Fail {
     fn from(e: FileError) -> Self {
+        Self::new(e.code, e.message)
+    }
+}
+
+impl From<DiffError> for Fail {
+    fn from(e: DiffError) -> Self {
         Self::new(e.code, e.message)
     }
 }
@@ -596,6 +603,30 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 is_binary,
             }
         }
+        ClientMsg::GetDiff {
+            session_id,
+            path,
+            mode,
+        } => diff::get_diff(state, &session_id, path.as_deref(), mode)?,
+        ClientMsg::ExpandDiff {
+            session_id,
+            path,
+            old_start,
+            new_start,
+            count,
+            mode,
+        } => diff::expand_diff(
+            state,
+            &session_id,
+            &path,
+            (old_start, new_start, count),
+            mode,
+        )?,
+        ClientMsg::ReadFileAt {
+            session_id,
+            path,
+            side,
+        } => diff::read_file_at(state, &session_id, &path, side)?,
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -618,7 +649,6 @@ fn request_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::Interrupt { .. } => "Interrupt",
         ClientMsg::SwitchView { .. } => "SwitchView",
         ClientMsg::PermissionReply { .. } => "PermissionReply",
-        ClientMsg::GetDiff { .. } => "GetDiff",
         ClientMsg::Merge { .. } => "Merge",
         ClientMsg::UploadFile { .. } => "UploadFile",
         _ => "request",
