@@ -166,7 +166,7 @@ impl Workspace {
                     return;
                 }
                 match reply {
-                    Ok(ServerMsg::MergePreview(preview)) => this.on_preview(id, preview, cx),
+                    Ok(ServerMsg::MergePreview(preview)) => this.on_preview(id, *preview, cx),
                     Ok(other) => {
                         if let Some(p) = this.panel_mut(id) {
                             p.loading = false;
@@ -208,6 +208,8 @@ impl Workspace {
         p.strategy = rules::initial_strategy(&preview);
         let body = preview.suggested_body.clone();
         let existing_pr = preview.pr_url.clone();
+        let in_pr_stage =
+            matches!(&p.stage, Stage::Pr { url, .. } if Some(url) == existing_pr.as_ref());
         p.preview = Some(preview);
         let (title_input, body_input) = (p.title.clone(), p.body.clone());
         // Setting an input's text needs the window.
@@ -218,7 +220,7 @@ impl Workspace {
                 body_input.update(cx, |s, cx| s.set_value(body, window, cx));
             });
         });
-        if let Some(url) = existing_pr {
+        if let Some(url) = existing_pr.filter(|_| !in_pr_stage) {
             self.enter_pr_stage(id, url, cx);
         }
     }
@@ -324,6 +326,8 @@ impl Workspace {
         }
         self.toast_success_later("Pull request opened", cx);
         self.enter_pr_stage(id, url, cx);
+        // The work was committed and pushed: refresh the summary.
+        self.load_merge_preview(cx);
     }
 
     /// Show the PR and start polling its status.
@@ -1154,11 +1158,7 @@ fn archived_row(ix: usize, a: &ArchivedSession, cx: &gpui::App) -> AnyElement {
                 .gap_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(
-                    div()
-                        .font_family(MONO)
-                        .child(format!("{} → {}", a.branch, a.base)),
-                )
+                .child(div().font_family(MONO).child(rules::archived_route(a)))
                 .child(stats)
                 .when_some(pr, |el, url| {
                     let label = match rules::pr_number(&url) {

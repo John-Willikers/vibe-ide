@@ -205,6 +205,16 @@ pub fn archived_label(a: &ArchivedSession) -> String {
         .map_or_else(|| a.branch.clone(), str::to_string)
 }
 
+/// The detail line's route: "vibe/x → master", or just "→ master" when
+/// the branch is already the row's label (no title).
+pub fn archived_route(a: &ArchivedSession) -> String {
+    if archived_label(a) == a.branch {
+        format!("→ {}", a.base)
+    } else {
+        format!("{} → {}", a.branch, a.base)
+    }
+}
+
 /// "merged 2h ago" or "ended Nov 3".
 pub fn archived_when_in<Tz: TimeZone>(a: &ArchivedSession, now: i64, tz: &Tz) -> String
 where
@@ -494,5 +504,10 @@ mod tests {
             "ended 2h ago"
         );
         assert_eq!(archived_button_label(3), "Archived (3)");
+        assert_eq!(archived_route(&archived(None, None)), "→ master");
+        assert_eq!(
+            archived_route(&archived(Some("Fix login"), None)),
+            "vibe/0123abcd → master"
+        );
     }
 }

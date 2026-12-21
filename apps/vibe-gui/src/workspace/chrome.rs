@@ -78,6 +78,19 @@ impl Workspace {
                         .flex_shrink_0()
                         .text_sm()
                         .child(
+                            div()
+                                .font_family(MONO)
+                                .text_color(theme.foreground.opacity(0.85))
+                                .child(format!("⎇ {}", s.branch)),
+                        )
+                        .child(
+                            h_flex().gap_1p5().child(status_dot(tone, cx)).child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(logic::sessions::status_label(&s.status)),
+                            ),
+                        )
+                        .child(
                             Button::new("merge-open")
                                 .small()
                                 .outline()
@@ -97,19 +110,6 @@ impl Workspace {
                                         this.open_merge_panel(sid.clone(), window, cx);
                                     }
                                 })),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_color(theme.foreground.opacity(0.85))
-                                .child(format!("⎇ {}", s.branch)),
-                        )
-                        .child(
-                            h_flex().gap_1p5().child(status_dot(tone, cx)).child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(logic::sessions::status_label(&s.status)),
-                            ),
                         ),
                 )
             })
