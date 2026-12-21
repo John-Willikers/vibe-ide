@@ -7727,6 +7727,7 @@ dependencies = [
  "vibe-proto",
  "vibe-term",
  "vibe-transport",
+ "vibe-voice",
  "vibed",
 ]
 
