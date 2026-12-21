@@ -406,6 +406,12 @@ pub fn sh_quote(s: &str) -> String {
 impl RemoteShell for SshShell {
     fn command(&self, script: &str) -> Command {
         let mut cmd = Command::new(&self.program);
+        // No console window flashing up for each ssh call (Windows GUI).
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            vibe_transport::CREATE_NO_WINDOW,
+        );
         cmd.args(SSH_OPTIONS)
             .args(["--", &self.host])
             .arg(format!("sh -c {}", sh_quote(script)));

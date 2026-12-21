@@ -1,0 +1,119 @@
+//! Where log output goes.
+//!
+//! Windows release builds use the GUI subsystem (no console window), so
+//! stderr leads nowhere. There, stderr and stdout are pointed at
+//! `%LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log` before the logger starts,
+//! which catches env_logger output, panic messages, `eprintln!` and the
+//! stderr of children that inherit it (ssh's diagnostics). With `--console`
+//! or `VIBE_GUI_CONSOLE=1` they go to the terminal that started vibe-gui
+//! instead. Everywhere else the logger writes to stderr as usual.
+
+use std::path::{Path, PathBuf};
+
+/// Env var: `1` attaches to the parent terminal instead of logging to a
+/// file (Windows release builds).
+pub const CONSOLE_ENV: &str = "VIBE_GUI_CONSOLE";
+
+/// The log file is moved to `<name>.old` at startup once it reaches this.
+pub const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// The Windows log file: `%LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log`.
+pub fn log_file_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("Vibe IDE").join("logs").join("vibe-gui.log"))
+}
+
+/// Whether the command line or environment asks for the parent console.
+/// Checked before clap parses, so `--help` can reach the terminal too.
+pub fn console_requested() -> bool {
+    std::env::args_os().skip(1).any(|a| a == "--console")
+        || std::env::var_os(CONSOLE_ENV).is_some_and(|v| v == "1")
+}
+
+/// Move `path` to `<path>.old` (replacing it) if it is at least `limit`
+/// bytes, so the log keeps at most about two files' worth.
+pub fn rotate(path: &Path, limit: u64) -> std::io::Result<()> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() >= limit => {
+            let mut old = path.as_os_str().to_owned();
+            old.push(".old");
+            std::fs::rename(path, old)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Route output (see the module docs), then start env_logger.
+pub fn init(console: bool) {
+    if cfg!(all(windows, not(debug_assertions))) {
+        #[cfg(windows)]
+        redirect_windows(console);
+    }
+    let _ = console;
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+}
+
+#[cfg(windows)]
+fn redirect_windows(console: bool) {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    let file = if console && unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONOUT$")
+            .ok()
+    } else {
+        log_file_path().and_then(|path| {
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            let _ = rotate(&path, ROTATE_BYTES);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok()
+        })
+    };
+    let Some(file) = file else { return };
+    // The handle lives for the rest of the process. std looks the standard
+    // handles up on every write, and Stdio::inherit duplicates them for
+    // children, so both pick this up.
+    let handle = file.into_raw_handle();
+    unsafe {
+        SetStdHandle(STD_ERROR_HANDLE, handle as _);
+        SetStdHandle(STD_OUTPUT_HANDLE, handle as _);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_moves_big_logs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("vibe-gui.log");
+        let old = dir.path().join("vibe-gui.log.old");
+        rotate(&log, 10).unwrap(); // missing: nothing to do
+        std::fs::write(&log, "small").unwrap();
+        rotate(&log, 10).unwrap();
+        assert!(log.exists() && !old.exists());
+        std::fs::write(&old, "older").unwrap();
+        std::fs::write(&log, "big enough to rotate").unwrap();
+        rotate(&log, 10).unwrap();
+        assert!(!log.exists());
+        assert_eq!(
+            std::fs::read_to_string(&old).unwrap(),
+            "big enough to rotate"
+        );
+    }
+
+    #[test]
+    fn log_file_is_under_vibe_ide_logs() {
+        if let Some(p) = log_file_path() {
+            assert!(p.ends_with(Path::new("Vibe IDE").join("logs").join("vibe-gui.log")));
+        }
+    }
+}

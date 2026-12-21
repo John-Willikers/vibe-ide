@@ -46,7 +46,7 @@ So:
 
 - **Key-based auth is required.** There's no password prompt (BatchMode). Check that `ssh <ssh-host> true` works without asking for anything.
 - **Windows** needs the OpenSSH client. It's usually already installed; if not, go to Settings → System → Optional features → Add "OpenSSH Client".
-- `vibe-gui.exe` is a console program for now (the ssh child process needs a console), so a terminal window opens with it. Its log goes there.
+- **Troubleshooting on Windows**: release builds open no console window, so the log (and any crash message, plus ssh's own errors) goes to `%LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log`. Once it passes 5 MB it's moved to `vibe-gui.log.old` at the next start. For more detail, set `RUST_LOG=info` (or `debug`). To see the log live instead, start it from a terminal with `vibe-gui.exe --console` (or set `VIBE_GUI_CONSOLE=1`).
 
 ## Server setup
 

@@ -61,6 +61,11 @@ vibe-proto.workspace = true
 vibe-term.workspace = true
 vibe-transport.workspace = true
 
+# Windows: point stdout/stderr at the log file or the parent console
+# (src/logging.rs). Already in the tree via tokio/gpui.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 # Windows icon + version info (build.rs). gpui already pulls this exact
 # version for its manifest.
 [build-dependencies]
