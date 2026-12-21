@@ -138,6 +138,26 @@ pub enum ClientMsg {
     StopSession {
         session_id: String,
     },
+    /// The rows hidden behind a [`RowKind::Collapsed`] row of `path`'s diff:
+    /// `count` lines starting at 1-based `old_start` / `new_start` (copy
+    /// them from the collapsed row's `old_line` / `new_line` / `count`).
+    /// Replies [`ServerMsg::DiffRows`] laid out for `mode`.
+    ExpandDiff {
+        session_id: String,
+        path: String,
+        old_start: u32,
+        new_start: u32,
+        count: u32,
+        mode: DiffMode,
+    },
+    /// Raw bytes of `path` on one side of the session's diff (e.g. image
+    /// before/after). Replies [`ServerMsg::FileContent`] (8 MiB cap, like
+    /// `ReadFile`); `NotFound` if the file doesn't exist on that side.
+    ReadFileAt {
+        session_id: String,
+        path: String,
+        side: DiffSide,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.
@@ -189,6 +209,15 @@ pub enum ServerMsg {
     Error {
         code: ErrorCode,
         message: String,
+    },
+    /// Reply to [`ClientMsg::ExpandDiff`]: `rows` for
+    /// [`DiffMode::Unified`], `split` for [`DiffMode::SideBySide`] (the
+    /// other is empty). No hunk headers or collapsed rows, just the lines.
+    DiffRows {
+        session_id: String,
+        path: String,
+        rows: Vec<DiffRow>,
+        split: Vec<SplitRow>,
     },
 }
 
@@ -317,6 +346,15 @@ pub enum ContentBlock {
 pub enum DiffMode {
     Unified,
     SideBySide,
+}
+
+/// Which version of a file [`ClientMsg::ReadFileAt`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffSide {
+    /// The session's diff base: the merge-base of its base branch and HEAD.
+    Base,
+    /// The worktree as it is on disk now (uncommitted changes included).
+    Working,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

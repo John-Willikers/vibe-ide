@@ -194,6 +194,24 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::Ping,
         ClientMsg::RestartSession { session_id: sid() },
         ClientMsg::StopSession { session_id: sid() },
+        ClientMsg::ExpandDiff {
+            session_id: sid(),
+            path: "src/a.rs".into(),
+            old_start: 3,
+            new_start: 5,
+            count: 30,
+            mode: DiffMode::SideBySide,
+        },
+        ClientMsg::ReadFileAt {
+            session_id: sid(),
+            path: "logo.png".into(),
+            side: DiffSide::Base,
+        },
+        ClientMsg::ReadFileAt {
+            session_id: sid(),
+            path: "logo.png".into(),
+            side: DiffSide::Working,
+        },
     ]
 }
 
@@ -428,6 +446,44 @@ fn server_samples() -> Vec<ServerMsg> {
         ServerMsg::Error {
             code: ErrorCode::NotFound,
             message: "nope".into(),
+        },
+        ServerMsg::DiffRows {
+            session_id: sid(),
+            path: "src/a.rs".into(),
+            rows: vec![DiffRow {
+                kind: RowKind::Context,
+                old_line: Some(3),
+                new_line: Some(5),
+                text: "let y = 3;".into(),
+                highlights: vec![Span {
+                    start: 0,
+                    end: 3,
+                    style: 7,
+                    emphasis: false,
+                }],
+            }],
+            split: vec![],
+        },
+        ServerMsg::DiffRows {
+            session_id: sid(),
+            path: "src/a.rs".into(),
+            rows: vec![],
+            split: vec![SplitRow::Pair {
+                left: Some(DiffRow {
+                    kind: RowKind::Context,
+                    old_line: Some(3),
+                    new_line: Some(5),
+                    text: "x".into(),
+                    highlights: vec![],
+                }),
+                right: Some(DiffRow {
+                    kind: RowKind::Context,
+                    old_line: Some(3),
+                    new_line: Some(5),
+                    text: "x".into(),
+                    highlights: vec![],
+                }),
+            }],
         },
     ];
     // Every ErrorCode.
@@ -870,7 +926,7 @@ fn version_check() {
 
 #[test]
 fn protocol_version_is_3() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
