@@ -8,16 +8,25 @@ See [`foundation.md`](foundation.md) for the vision and [`project-plans/`](proje
 
 ## Install
 
-- **Releases**: grab the archive for your platform from [Releases](https://github.com/John-Willikers/vibe-ide/releases) (`vibe-ide-windows-x86_64.zip`, `vibe-ide-macos-arm64.tar.gz`, `vibe-ide-macos-x86_64.tar.gz`, `vibe-ide-linux-x86_64.tar.gz`).
-- **Latest build**: every CI run on master on the [Actions](https://github.com/John-Willikers/vibe-ide/actions/workflows/ci.yml) tab has `vibe-gui-windows-x86_64`, `vibe-gui-macos-arm64` and `vibe-gui-linux-x86_64` artifacts (you need to be signed in to GitHub to download them).
+Downloads are on [Releases](https://github.com/John-Willikers/vibe-ide/releases). The builds aren't signed yet.
 
-Every archive and artifact also holds `vibed-linux-x86_64` and `vibed-linux-aarch64`. Keep them in the same folder as `vibe-gui`: the GUI uploads the right one to your server when it connects (see below), so you never install or upgrade the server by hand.
+- **Windows**: download `VibeIDE-Setup-x.y.z-x86_64.exe` and run it. If SmartScreen says "Windows protected your PC", click **More info → Run anyway**. It installs for your user only (no admin) into `%LOCALAPPDATA%\Programs\Vibe IDE` and adds a Start Menu entry. Launch **Vibe IDE** from the Start Menu and pick your SSH host. Running a newer installer upgrades in place; uninstall from **Settings → Apps**. Prefer no installer? `vibe-ide-x.y.z-windows-x86_64-portable.zip` holds the same files.
+- **macOS**: download `vibe-ide-x.y.z-macos-arm64.zip` (Apple Silicon) or `-macos-x86_64.zip` (Intel), unzip, and drag **Vibe IDE.app** to Applications. If Gatekeeper says it's damaged or can't be checked, run `xattr -dr com.apple.quarantine "/Applications/Vibe IDE.app"`.
+- **Linux**: download `vibe-ide-x.y.z-linux-x86_64.tar.gz`, unpack it, and run `./install.sh` inside (installs to `~/.local/share/vibe-ide` with a menu entry and `~/.local/bin/vibe-gui`), or just run `./vibe-gui` from the folder.
 
-The binaries aren't signed yet, so:
+Every package also holds `vibed-linux-x86_64` and `vibed-linux-aarch64` next to `vibe-gui`: the GUI uploads the right one to your server when it connects (see below), so you never install or upgrade the server by hand. Each release lists `SHA256SUMS` for its files.
 
-- **macOS**: if Gatekeeper says the app is damaged or can't be checked, run `xattr -d com.apple.quarantine vibe-gui vibed` in the folder you unpacked.
-- **Windows**: SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
-- **CI artifacts on Linux/macOS**: GitHub's artifact zips drop the executable bit, so after unzipping run `chmod +x vibe-gui vibed vibed-linux-*` (the release archives keep it). The GUI sets the bit itself on the copy it uploads to a server.
+**Latest master build**: every CI run on master on the [Actions](https://github.com/John-Willikers/vibe-ide/actions/workflows/ci.yml) tab has a `vibe-ide-windows-installer` artifact (the installer, zipped by GitHub) plus the raw `vibe-gui-windows-x86_64`, `vibe-gui-macos-arm64` and `vibe-gui-linux-x86_64` folders (you need to be signed in to GitHub to download them). GitHub's artifact zips drop the executable bit, so on Linux/macOS run `chmod +x vibe-gui vibed vibed-linux-*` after unzipping those.
+
+### Cutting a release
+
+The version comes from `version` in the root `Cargo.toml` (`[workspace.package]`). Bump it if needed, merge to master, then tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The [Release workflow](.github/workflows/release.yml) builds every package (see [`packaging/`](packaging/)) and publishes a GitHub Release with auto-generated notes. Running it by hand from the Actions tab builds the same files as a `vibe-ide-release` artifact without publishing. The app icon's source is `assets/icon/vibe-ide.svg`; `scripts/gen-icons.sh` regenerates the PNG, `.ico` and `.icns` files from it.
 
 ## Use it with a remote server (any OS, including Windows)
 

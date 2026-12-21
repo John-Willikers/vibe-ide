@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Vibe IDE app icon: a dark bayou tile with a prompt chevron and a
+       cursor whose top edge is a row of gator teeth. Source for every
+       generated size (scripts/gen-icons.sh). -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2a26"/>
+      <stop offset="1" stop-color="#0c1412"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5ef2b0"/>
+      <stop offset="0.55" stop-color="#22c7a9"/>
+      <stop offset="1" stop-color="#1e9bd7"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="208" fill="url(#tile)"/>
+  <rect x="50" y="50" width="924" height="924" rx="206" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <!-- prompt chevron -->
+  <path d="M250 290 L548 510 L250 730" fill="none" stroke="url(#glyph)"
+        stroke-width="132" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- cursor bar with gator teeth along its top -->
+  <path d="M560 724 L583 690 L606 724 L629 690 L652 724 L675 690 L698 724 L721 690 L744 724 L767 690 L790 724 L813 690 L836 724
+           L836 766 Q836 800 802 800 L594 800 Q560 800 560 766 Z"
+        fill="url(#glyph)"/>
+</svg>

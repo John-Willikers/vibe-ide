@@ -13,6 +13,7 @@
 //! - [`badges`]: agent badges and pulsing dots (hook telemetry).
 
 pub mod app;
+pub mod app_icon;
 pub mod backend;
 pub mod badges;
 pub mod bootstrap;

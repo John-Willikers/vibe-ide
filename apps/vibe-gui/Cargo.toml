@@ -61,6 +61,11 @@ vibe-proto.workspace = true
 vibe-term.workspace = true
 vibe-transport.workspace = true
 
+# Windows icon + version info (build.rs). gpui already pulls this exact
+# version for its manifest.
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dev-dependencies]
 tempfile.workspace = true
 # Diff fixtures built by the real row model.

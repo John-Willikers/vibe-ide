@@ -831,6 +831,7 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
                         ..Default::default()
                     }),
                     app_id: Some("vibe-ide".into()),
+                    icon: crate::app_icon::window_icon(),
                     ..Default::default()
                 },
                 move |window, cx| {

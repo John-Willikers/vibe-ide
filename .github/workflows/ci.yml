@@ -160,3 +160,15 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
+      # The Windows installer (Inno Setup, packaging/windows/), so the
+      # latest master build can be installed like a release.
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: DIST=installer packaging/windows/package.sh target/release dist
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: vibe-ide-windows-installer
+          path: installer/VibeIDE-Setup-*.exe
+          if-no-files-found: error
