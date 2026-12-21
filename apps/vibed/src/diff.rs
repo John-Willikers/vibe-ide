@@ -361,15 +361,69 @@ pub fn get_diff(state: &State, sid: &str, path: Option<&str>, mode: DiffMode) ->
         None => state.sessions.changed_files(sid)?,
     };
 
+    // Only a single-file diff warms the expand cache: a whole-session diff
+    // would just churn it (and copy every file); an expand there
+    // recomputes on demand.
+    let warm = path.is_some();
+    diff_changed(state, sid, worktree, &base, &changed, mode, warm)
+}
+
+/// Most paths one `GetDiffFiles` may ask for.
+pub const MAX_DIFF_FILES_PATHS: usize = 20;
+
+/// `GetDiffFiles`: like `GetDiff` for several paths, without warming the
+/// expand cache; paths without changes (reverted) are left out.
+pub fn get_diff_files(
+    state: &State,
+    sid: &str,
+    paths: &[String],
+    mode: DiffMode,
+) -> Result<ServerMsg> {
+    if paths.len() > MAX_DIFF_FILES_PATHS {
+        return Err(DiffError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "at most {MAX_DIFF_FILES_PATHS} paths per GetDiffFiles (got {}); use GetDiff",
+                paths.len()
+            ),
+        ));
+    }
+    for p in paths {
+        check_rel(p)?;
+    }
+    let info = state.sessions.get(sid)?;
+    let worktree = Path::new(&info.worktree_path);
+    let base = state.sessions.diff_base(sid)?;
+    let wanted: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let changed: Vec<ChangedFile> = state
+        .sessions
+        .changed_files(sid)?
+        .into_iter()
+        .filter(|f| wanted.contains(f.path.as_str()))
+        .collect();
+    diff_changed(state, sid, worktree, &base, &changed, mode, false)
+}
+
+/// Diff `changed` into a `DiffResult`, within the whole-session work and
+/// size limits; `warm`: remember the text for `ExpandDiff`.
+fn diff_changed(
+    state: &State,
+    sid: &str,
+    worktree: &Path,
+    base: &str,
+    changed: &[ChangedFile],
+    mode: DiffMode,
+    warm: bool,
+) -> Result<ServerMsg> {
     let started = Instant::now();
     let mut read_bytes = 0usize;
     let mut files = Vec::with_capacity(changed.len());
     for (i, f) in changed.iter().enumerate() {
-        if path.is_none() && (i >= MAX_DIFF_FILES || read_bytes > MAX_TOTAL_BYTES) {
+        if !warm && (i >= MAX_DIFF_FILES || read_bytes > MAX_TOTAL_BYTES) {
             files.push(too_large(f));
             continue;
         }
-        match read_pair(state, sid, worktree, &base, f) {
+        match read_pair(state, sid, worktree, base, f) {
             // An unreadable file (permissions, vanished blob, git error)
             // is reported like a too-large one rather than failing the
             // whole diff; the protocol has no per-file error field.
@@ -377,14 +431,11 @@ pub fn get_diff(state: &State, sid: &str, path: Option<&str>, mode: DiffMode) ->
             Ok(Content::Bytes { old, new, stamp }) => {
                 read_bytes += old.len() + new.len();
                 let fancy = started.elapsed() < HIGHLIGHT_BUDGET;
-                // Only a single-file diff warms the expand cache: a
-                // whole-session diff would just churn it (and copy every
-                // file); an expand there recomputes on demand.
-                let cache = path.is_some().then_some(state);
+                let cache = warm.then_some(state);
                 files.push(diff_one(
                     cache,
                     sid,
-                    &base,
+                    base,
                     f,
                     (&old, &new, stamp),
                     mode,

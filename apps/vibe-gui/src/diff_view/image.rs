@@ -63,6 +63,68 @@ pub fn check_pixels(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+/// usvg options that never read files: an `<image href="/etc/...">` in a
+/// changed SVG must not make the GUI open local paths. Inline `data:`
+/// images still work.
+fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
+/// SVGs are rasterized at most this big on their longer side.
+const SVG_MAX_SIDE: f32 = 4096.0;
+
+/// [`probe`], plus the bytes to hand to `gpui::Image`: raster images as
+/// they are; SVGs rasterized here to PNG with [`svg_options`] (gpui's own
+/// SVG renderer would resolve file hrefs).
+pub fn prepare(bytes: Vec<u8>, kind: ImageKind) -> Result<(Probed, Vec<u8>)> {
+    let probed = probe(&bytes, kind)?;
+    if kind == ImageKind::Raster {
+        return Ok((probed, bytes));
+    }
+    let tree = usvg::Tree::from_data(&bytes, &svg_options()).context("invalid SVG")?;
+    let size = tree.size();
+    let scale = (SVG_MAX_SIDE / size.width().max(size.height())).min(1.0);
+    let (w, h) = (
+        (size.width() * scale).round().max(1.0),
+        (size.height() * scale).round().max(1.0),
+    );
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(w as u32, h as u32).context("SVG too large to render")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(w / size.width(), h / size.height()),
+        &mut pixmap.as_mut(),
+    );
+    let (pw, ph) = (pixmap.width(), pixmap.height());
+    let mut data = pixmap.take();
+    // Premultiplied → straight alpha.
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    let img = image::RgbaImage::from_raw(pw, ph, data).context("bad SVG raster")?;
+    let mut png = Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)
+        .context("encoding the SVG raster")?;
+    Ok((
+        Probed {
+            format: gpui::ImageFormat::Png,
+            ..probed
+        },
+        png.into_inner(),
+    ))
+}
+
 /// What [`probe`] learned about an image's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probed {
@@ -81,8 +143,7 @@ pub struct Probed {
 pub fn probe(bytes: &[u8], kind: ImageKind) -> Result<Probed> {
     match kind {
         ImageKind::Svg => {
-            let tree =
-                usvg::Tree::from_data(bytes, &usvg::Options::default()).context("invalid SVG")?;
+            let tree = usvg::Tree::from_data(bytes, &svg_options()).context("invalid SVG")?;
             let size = tree.size();
             let (width, height) = (
                 size.width().round().max(1.0) as u32,
@@ -235,6 +296,35 @@ mod tests {
         assert!(e.contains("too large to preview"), "{e}");
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="9000"/>"#;
         assert!(probe(svg, ImageKind::Svg).is_err());
+    }
+
+    #[test]
+    fn svgs_are_rasterized_without_reading_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.png");
+        std::fs::write(&secret, png(4, 4, [255, 0, 0, 255])).unwrap();
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4"><image width="4" height="4" xlink:href="{}"/></svg>"##,
+            secret.display()
+        );
+        let (p, bytes) = prepare(svg.into_bytes(), ImageKind::Svg).unwrap();
+        assert_eq!(
+            (p.format, p.width, p.height),
+            (gpui::ImageFormat::Png, 4, 4)
+        );
+        let img = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert!(
+            img.pixels().all(|px| px.0[3] == 0),
+            "the referenced file must not be drawn"
+        );
+        // Inline shapes do render.
+        let red = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#ff0000"/></svg>"##;
+        let (_, bytes) = prepare(red.to_vec(), ImageKind::Svg).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        // Raster bytes pass through untouched.
+        let raw = png(2, 2, [1, 2, 3, 255]);
+        assert_eq!(prepare(raw.clone(), ImageKind::Raster).unwrap().1, raw);
     }
 
     #[test]

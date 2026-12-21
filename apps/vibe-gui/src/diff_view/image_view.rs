@@ -1,8 +1,9 @@
 //! [`ImageView`]: before/after of a changed image (side by side, or a
 //! swipe with a draggable divider), or a single image opened from the
 //! explorer. Bytes come from `ReadFileAt` (base / working tree) or
-//! `ReadFile`; [`super::image::probe`] checks them on the background
-//! executor, then gpui's `img` decodes and fits them (scale down only).
+//! `ReadFile`; [`super::image::prepare`] checks them (and rasterizes SVGs)
+//! on the background executor, then gpui's `img` decodes and fits them
+//! (scale down only).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -271,7 +272,7 @@ impl ImageView {
                         let len = bytes.len() as u64;
                         let probed = cx
                             .background_executor()
-                            .spawn(async move { image::probe(&bytes, kind).map(|p| (p, bytes)) })
+                            .spawn(async move { image::prepare(bytes, kind) })
                             .await;
                         match probed {
                             Ok((probed, bytes)) => Side::Ready {

@@ -404,6 +404,28 @@ pub fn changed_paths(old: &Signature, new: &Signature) -> (Vec<String>, Vec<Stri
     (refetch, removed)
 }
 
+/// "All changes" refetches at most this many changed files one request
+/// (`GetDiffFiles`); more and it reloads everything.
+pub const MAX_PATH_REFETCH: usize = 20;
+
+/// How "All changes" catches up with changed files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refresh {
+    Nothing,
+    /// Just these files (`GetDiffFiles`).
+    Paths(Vec<String>),
+    /// Too many: one `GetDiff { path: None }`.
+    Everything,
+}
+
+pub fn plan_refresh(refetch: Vec<String>) -> Refresh {
+    match refetch.len() {
+        0 => Refresh::Nothing,
+        n if n > MAX_PATH_REFETCH => Refresh::Everything,
+        _ => Refresh::Paths(refetch),
+    }
+}
+
 /// "All changes" order: path, case-insensitively, then exactly.
 pub fn sort_files(files: &mut [FileDiff]) {
     files.sort_by(|a, b| {
@@ -1054,6 +1076,15 @@ mod tests {
         assert_eq!(refetch, ["a", "d"]);
         assert_eq!(removed, ["b"]);
         assert_eq!(changed_paths(&new, &new), (vec![], vec![]));
+    }
+
+    #[test]
+    fn refresh_plan_batches_up_to_twenty_paths() {
+        let paths = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        assert_eq!(plan_refresh(vec![]), Refresh::Nothing);
+        assert_eq!(plan_refresh(paths(3)), Refresh::Paths(paths(3)));
+        assert_eq!(plan_refresh(paths(20)), Refresh::Paths(paths(20)));
+        assert_eq!(plan_refresh(paths(21)), Refresh::Everything);
     }
 
     #[test]

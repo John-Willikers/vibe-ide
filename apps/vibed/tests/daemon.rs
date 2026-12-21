@@ -2124,3 +2124,39 @@ async fn read_file_at_base_refuses_large_blobs() {
     ));
     d.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_diff_files_returns_only_the_asked_paths_still_changed() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let info = diff_fixture(&d, &c).await;
+    let sid = info.id.as_str();
+    // "same.txt" has no changes (as if reverted): simply absent.
+    let reply = c
+        .request(ClientMsg::GetDiffFiles {
+            session_id: sid.into(),
+            paths: vec!["mod.rs".into(), "same.txt".into(), "img.png".into()],
+            mode: DiffMode::SideBySide,
+        })
+        .await
+        .unwrap();
+    let ServerMsg::DiffResult(r) = reply else {
+        panic!("expected DiffResult, got {reply:?}");
+    };
+    let paths: Vec<_> = r.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["img.png", "mod.rs"]);
+    let m = &r.files[1];
+    assert!(!m.split.is_empty() && m.rows.is_empty());
+
+    // More than 20 paths: use GetDiff instead.
+    let many = (0..21).map(|i| format!("f{i}")).collect();
+    let err = c
+        .request(ClientMsg::GetDiffFiles {
+            session_id: sid.into(),
+            paths: many,
+            mode: DiffMode::Unified,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::InvalidRequest), "{err:?}");
+}

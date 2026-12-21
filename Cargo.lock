@@ -7281,6 +7281,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "log",
+ "resvg",
  "serde",
  "serde_json",
  "tempfile",

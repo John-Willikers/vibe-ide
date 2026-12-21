@@ -653,6 +653,11 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             path,
             side,
         } => diff::read_file_at(state, &session_id, &path, side)?,
+        ClientMsg::GetDiffFiles {
+            session_id,
+            paths,
+            mode,
+        } => diff::get_diff_files(state, &session_id, &paths, mode)?,
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

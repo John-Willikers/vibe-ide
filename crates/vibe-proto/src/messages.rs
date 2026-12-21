@@ -158,6 +158,17 @@ pub enum ClientMsg {
         path: String,
         side: DiffSide,
     },
+    /// `GetDiff` for a few `paths` at once (e.g. the files that just
+    /// changed under an "All changes" view). Replies [`ServerMsg::DiffResult`]
+    /// with the paths that still have changes (a reverted one is simply
+    /// absent). Unlike a single-path `GetDiff` this never warms the
+    /// daemon's expand cache. At most 20 paths (else `InvalidRequest`):
+    /// for more, ask for everything with `GetDiff { path: None }`.
+    GetDiffFiles {
+        session_id: String,
+        paths: Vec<String>,
+        mode: DiffMode,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.

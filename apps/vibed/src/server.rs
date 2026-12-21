@@ -534,7 +534,10 @@ async fn on_watch_events(state: Arc<State>, mut events: mpsc::UnboundedReceiver<
             for id in ids {
                 // Only sessions the poller has announced: an unknown id is
                 // being created or was just ended.
-                if st.published().contains_key(&id) && st.refresh_files(&id) {
+                // Bind it first: the lock must not be held across the
+                // git calls in `refresh_files`.
+                let announced = st.published().contains_key(&id);
+                if announced && st.refresh_files(&id) {
                     st.publish(&id);
                 }
             }

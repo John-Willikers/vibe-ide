@@ -42,8 +42,10 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    ChangedFile, ClientMsg, DiffMode, DiffRow, FileDiff, FileStatus, RowKind, ServerMsg, SplitRow,
+    ChangedFile, ClientMsg, DiffMode, DiffRow, ErrorCode, FileDiff, FileStatus, RowKind, ServerMsg,
+    SplitRow,
 };
+use vibe_transport::TransportError;
 
 use crate::backend::{Backend, error_text};
 use crate::logic::files::{self, FileTone};
@@ -296,8 +298,10 @@ impl DiffView {
             return;
         }
         let (refetch, _) = model::changed_paths(&since, &self.signature);
-        for p in refetch {
-            self.fetch_path(p, cx);
+        match model::plan_refresh(refetch) {
+            model::Refresh::Nothing => {}
+            model::Refresh::Everything => self.fetch(cx),
+            model::Refresh::Paths(paths) => self.fetch_paths(paths, cx),
         }
     }
 
@@ -339,38 +343,68 @@ impl DiffView {
     }
 
     /// "All changes": refetch one file and merge it in.
-    fn fetch_path(&mut self, path: String, cx: &mut Context<Self>) {
+    fn fetch_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         let Some(b) = &self.backend else { return };
         let mode = self.files_mode;
         let token = self.fetch_gen.current();
         self.next_path_seq += 1;
         let seq = self.next_path_seq;
-        self.path_seq.insert(path.clone(), seq);
-        let fut = b.request(ClientMsg::GetDiff {
+        for p in &paths {
+            self.path_seq.insert(p.clone(), seq);
+        }
+        // `GetDiffFiles`, not `GetDiff` per path: it doesn't warm the
+        // daemon's expand cache (only an opened single-file diff should).
+        let fut = b.request(ClientMsg::GetDiffFiles {
             session_id: self.session_id.clone(),
-            path: Some(path.clone()),
+            paths: paths.clone(),
             mode,
         });
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.fetch_gen.is_current(token)
-                    || this.files_mode != mode
-                    || this.path_seq.get(&path) != Some(&seq)
-                {
+                if !this.fetch_gen.is_current(token) || this.files_mode != mode {
                     return;
                 }
-                this.path_seq.remove(&path);
-                match reply {
-                    Ok(ServerMsg::DiffResult(r)) => {
-                        let fresh = r.files.into_iter().find(|f| f.path == path);
-                        this.mutate_keeping_top(|this| {
-                            model::merge_file(&mut this.files, &path, fresh)
-                        });
-                        this.reapply_expansions(Some(&path), cx);
+                // Only paths no newer fetch has taken over.
+                let mine: Vec<String> = paths
+                    .into_iter()
+                    .filter(|p| this.path_seq.get(p) == Some(&seq))
+                    .collect();
+                for p in &mine {
+                    this.path_seq.remove(p);
+                }
+                let mut fresh = match reply {
+                    Ok(ServerMsg::DiffResult(r)) => r.files,
+                    // The files were reverted (no changes left): drop them.
+                    Err(TransportError::Server {
+                        code: ErrorCode::NotFound,
+                        ..
+                    }) => Vec::new(),
+                    Ok(other) => {
+                        this.error = Some(format!("unexpected reply: {other:?}").into());
+                        cx.notify();
+                        return;
                     }
-                    Ok(other) => this.error = Some(format!("unexpected reply: {other:?}").into()),
-                    Err(e) => this.error = Some(error_text(&e).into()),
+                    Err(e) => {
+                        this.error = Some(error_text(&e).into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                this.mutate_keeping_top(|this| {
+                    for p in &mine {
+                        let f = fresh
+                            .iter()
+                            .position(|f| &f.path == p)
+                            .map(|i| fresh.swap_remove(i));
+                        if f.is_none() {
+                            this.expanded.remove(p);
+                        }
+                        model::merge_file(&mut this.files, p, f);
+                    }
+                });
+                for p in &mine {
+                    this.reapply_expansions(Some(p), cx);
                 }
                 cx.notify();
             });

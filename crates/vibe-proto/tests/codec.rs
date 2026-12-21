@@ -214,6 +214,11 @@ fn client_samples() -> Vec<ClientMsg> {
             path: "logo.png".into(),
             side: DiffSide::Working,
         },
+        ClientMsg::GetDiffFiles {
+            session_id: sid(),
+            paths: vec!["src/a.rs".into(), "logo.png".into()],
+            mode: DiffMode::Unified,
+        },
     ]
 }
 
@@ -927,8 +932,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_5() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+fn protocol_version_is_6() {
+    assert_eq!(PROTOCOL_VERSION, 6);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
