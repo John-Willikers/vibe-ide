@@ -1,10 +1,12 @@
 //! Daemon configuration: where projects live and where vibed keeps its state.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::agents::{self, AgentOverride, AgentSpec};
 use crate::error::{CoreError, Result};
 
 /// Name of the folder under the projects root holding session worktrees.
@@ -16,6 +18,10 @@ pub struct Config {
     pub projects_root: PathBuf,
     /// vibed's own state (`config.toml`, `projects.json`). Default `~/.vibe`.
     pub state_dir: PathBuf,
+    /// Agent for new sessions that don't name one. Default `"claude"`.
+    pub default_agent: String,
+    /// Built-in agents merged with `[agents.<name>]` tables.
+    pub agents: BTreeMap<String, AgentSpec>,
 }
 
 /// On-disk shape of `<state_dir>/config.toml`. Every field is optional;
@@ -23,6 +29,9 @@ pub struct Config {
 #[derive(Debug, Default, Deserialize)]
 struct ConfigFile {
     projects_root: Option<String>,
+    default_agent: Option<String>,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentOverride>,
 }
 
 impl Config {
@@ -31,6 +40,8 @@ impl Config {
         Self {
             projects_root,
             state_dir,
+            default_agent: agents::DEFAULT_AGENT.to_string(),
+            agents: agents::builtin_agents(),
         }
     }
 
@@ -65,7 +76,18 @@ impl Config {
             Some(p) => expand_tilde(&p)?,
             None => home()?.join("vibed"),
         };
-        Ok(Self::for_dirs(projects_root, state_dir.to_path_buf()))
+        let mut config = Self::for_dirs(projects_root, state_dir.to_path_buf());
+        config.agents = agents::merge_agents(file.agents).map_err(CoreError::Config)?;
+        if let Some(name) = file.default_agent {
+            config.default_agent = name;
+        }
+        if !config.agents.contains_key(&config.default_agent) {
+            return Err(CoreError::Config(format!(
+                "default_agent {:?} is not a configured agent",
+                config.default_agent
+            )));
+        }
+        Ok(config)
     }
 
     /// `projects_root/.worktrees`.

@@ -20,6 +20,18 @@ pub enum CoreError {
     Config(String),
     #[error("project registry error: {0}")]
     Registry(String),
+    #[error("session not found: {0}")]
+    SessionNotFound(String),
+    #[error("session {0} already has a running agent")]
+    AlreadyRunning(String),
+    #[error("session {0} has no running agent")]
+    NotRunning(String),
+    #[error("unknown agent {0:?}")]
+    UnknownAgent(String),
+    #[error("pty error: {0}")]
+    Pty(String),
+    #[error("session state error: {0}")]
+    SessionState(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
