@@ -832,9 +832,34 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                     sessions.exclude_vibe_dir(session_id)?;
                     path
                 }
-                FileScope::Project { .. } => path,
+                FileScope::Project { .. } => return Err(read_only_checkout()),
             };
             files::write_file(&root, &path, &bytes)?;
+            ServerMsg::Ok
+        }
+        ClientMsg::WriteFile {
+            scope,
+            path,
+            bytes,
+            expected_sha,
+        } => {
+            let root = editable_root(state, &scope)?;
+            files::write_file_checked(&root, &path, &bytes, expected_sha.as_deref())?;
+            ServerMsg::Ok
+        }
+        ClientMsg::CreatePath { scope, path, dir } => {
+            let root = editable_root(state, &scope)?;
+            files::create_path(&root, &path, dir)?;
+            ServerMsg::Ok
+        }
+        ClientMsg::RenamePath { scope, from, to } => {
+            let root = editable_root(state, &scope)?;
+            files::rename_path(&root, &from, &to)?;
+            ServerMsg::Ok
+        }
+        ClientMsg::DeletePath { scope, path } => {
+            let root = editable_root(state, &scope)?;
+            files::delete_path(&root, &path)?;
             ServerMsg::Ok
         }
         unsupported => {
@@ -860,6 +885,23 @@ fn scope_root(state: &State, scope: &FileScope) -> Result<std::path::PathBuf, Fa
         FileScope::Project { project_id } => state.projects.path_of(project_id)?,
         FileScope::Session { session_id } => state.sessions.get(session_id)?.worktree_path.into(),
     })
+}
+
+/// The root of a scope that file edits may change: a session's worktree.
+/// The project's main checkout is read-only, so work always happens on a
+/// session branch.
+fn editable_root(state: &State, scope: &FileScope) -> Result<std::path::PathBuf, Fail> {
+    match scope {
+        FileScope::Project { .. } => Err(read_only_checkout()),
+        FileScope::Session { .. } => scope_root(state, scope),
+    }
+}
+
+fn read_only_checkout() -> Fail {
+    Fail::new(
+        ErrorCode::InvalidRequest,
+        "the project's main checkout is read-only: edit files in a session",
+    )
 }
 
 fn request_name(msg: &ClientMsg) -> &'static str {
