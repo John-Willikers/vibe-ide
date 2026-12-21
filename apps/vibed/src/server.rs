@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{fs, io};
@@ -31,6 +32,24 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SOCKET_FILE)
 }
 
+/// Internal counters, for tests and diagnostics.
+#[derive(Debug, Default)]
+pub struct Stats {
+    input_writers_started: AtomicU64,
+}
+
+impl Stats {
+    /// PTY input writer threads started since the daemon was bound. There
+    /// is one per (connection, session) that received input.
+    pub fn input_writers_started(&self) -> u64 {
+        self.input_writers_started.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn input_writer_started(&self) {
+        self.input_writers_started.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Everything a connection needs. Shared behind an `Arc`.
 pub(crate) struct State {
     pub config: Config,
@@ -43,6 +62,7 @@ pub(crate) struct State {
     pub updates: broadcast::Sender<SessionInfo>,
     /// Changed files per session from the last poll (fills `ListSessions`).
     pub files: Mutex<HashMap<String, Vec<ChangedFile>>>,
+    pub stats: Arc<Stats>,
 }
 
 impl State {
@@ -114,6 +134,7 @@ impl Server {
             uid: unsafe { libc::geteuid() },
             updates,
             files: Mutex::new(HashMap::new()),
+            stats: Arc::new(Stats::default()),
         });
         Ok(Self {
             state,
@@ -129,6 +150,11 @@ impl Server {
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
+    }
+
+    /// Counters that stay readable after [`run`](Self::run) consumes `self`.
+    pub fn stats(&self) -> Arc<Stats> {
+        Arc::clone(&self.state.stats)
     }
 
     pub fn socket_path(&self) -> &Path {

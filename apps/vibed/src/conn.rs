@@ -6,10 +6,13 @@
 //!   queue, so responses, PTY pumps and `SessionUpdated` events interleave
 //!   without tearing frames;
 //! - one pump task per attached session forwards its output as `PtyData`;
-//! - one input task per session written to (`PtyInput`/`PtyResize`), fed by
-//!   a bounded queue, so an agent that stops reading its stdin can't stall
-//!   the connection: when the queue is full the request fails with
-//!   `Conflict` ("input backlog") instead of blocking;
+//! - one input writer thread per session written to (`PtyInput`/
+//!   `PtyResize`), fed by a bounded queue, so an agent that stops reading
+//!   its stdin can't stall the connection: when the queue is full the
+//!   request fails with `Conflict` ("input backlog") instead of blocking.
+//!   Input needs no `Attach`; the writer lives until `EndSession` or
+//!   disconnect (not `Detach`), so there is one writer per (connection,
+//!   session) and input order is preserved;
 //! - one forwarder task relays daemon-wide `SessionUpdated` events.
 //!
 //! `Attach`/`Detach` run inline, in arrival order. `PtyInput`/`PtyResize` are
@@ -203,6 +206,7 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
             out: out.clone(),
             pumps: HashMap::new(),
             inputs: HashMap::new(),
+            retired: HashMap::new(),
             next_channel: 1,
             tasks: JoinSet::new(),
         };
@@ -295,9 +299,15 @@ struct Conn {
     out: Out,
     /// Session id -> its pump task.
     pumps: HashMap<String, AbortOnDrop>,
-    /// Session id -> its input queue. Dropping the sender (Detach,
-    /// disconnect) lets the writer thread drain what's queued and exit.
-    inputs: HashMap<String, mpsc::Sender<Input>>,
+    /// Session id -> its input queue and writer thread: exactly one per
+    /// (connection, session). Input needs no attachment, so the queue lives
+    /// through `Detach`; it is closed on `EndSession` and on disconnect
+    /// (dropping the sender lets the writer drain what's queued and exit).
+    inputs: HashMap<String, InputQueue>,
+    /// Writers whose queue was closed but which may still be draining. A
+    /// new writer for the same session joins its predecessor before writing,
+    /// so there is never more than one writer per session and connection.
+    retired: HashMap<String, std::thread::JoinHandle<()>>,
     next_channel: u32,
     /// Requests running concurrently with the read loop.
     tasks: JoinSet<()>,
@@ -377,8 +387,7 @@ impl Conn {
                 if let Some(p) = self.pumps.remove(&session_id) {
                     p.stop().await;
                 }
-                // Closing the queue lets already-queued input drain.
-                self.inputs.remove(&session_id);
+                // Input is independent of attachment: keep the queue.
                 Ok(ServerMsg::Ok)
             }
             ClientMsg::PtyInput { session_id, bytes } => {
@@ -394,6 +403,9 @@ impl Conn {
                     .await
             }
             other => {
+                if let ClientMsg::EndSession { session_id, .. } = &other {
+                    self.retire_input(session_id);
+                }
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();
                 self.tasks.spawn(async move {
@@ -406,7 +418,17 @@ impl Conn {
         self.out.reply(req_id, reply).await
     }
 
-    /// Queue input for the session's writer task, creating it on first use.
+    /// Close the session's input queue; its writer drains and exits, and a
+    /// later writer for the session waits for it.
+    fn retire_input(&mut self, session_id: &str) {
+        if let Some(q) = self.inputs.remove(session_id) {
+            drop(q.tx);
+            // Any older retired writer was already joined by `q.thread`.
+            self.retired.insert(session_id.to_string(), q.thread);
+        }
+    }
+
+    /// Queue input for the session's writer thread, creating it on first use.
     async fn queue_input(&mut self, session_id: String, input: Input) -> Reply {
         if !self.inputs.contains_key(&session_id) {
             // Fail fast for unknown sessions; later errors are reported async.
@@ -419,13 +441,21 @@ impl Conn {
                 self.out.clone(),
                 session_id.clone(),
             );
-            std::thread::Builder::new()
+            let previous = self.retired.remove(&session_id);
+            let thread = std::thread::Builder::new()
                 .name("vibed-input".into())
-                .spawn(move || input_loop(st, out, sid, rx))
+                .spawn(move || {
+                    if let Some(p) = previous {
+                        let _ = p.join(); // keep order behind its leftovers
+                    }
+                    input_loop(st, out, sid, rx)
+                })
                 .map_err(|e| Fail::new(ErrorCode::Internal, format!("input thread: {e}")))?;
-            self.inputs.insert(session_id.clone(), tx);
+            self.state.stats.input_writer_started();
+            self.inputs
+                .insert(session_id.clone(), InputQueue { tx, thread });
         }
-        match self.inputs[&session_id].try_send(input) {
+        match self.inputs[&session_id].tx.try_send(input) {
             Ok(()) => Ok(ServerMsg::Ok),
             Err(mpsc::error::TrySendError::Full(_)) => Err(Fail::new(
                 ErrorCode::Conflict,
@@ -433,7 +463,7 @@ impl Conn {
             )),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 // The writer thread is gone (it panicked); start over next time.
-                self.inputs.remove(&session_id);
+                self.retire_input(&session_id);
                 Err(Fail::new(
                     ErrorCode::Internal,
                     format!("input queue for session {session_id} closed; retry"),
@@ -705,6 +735,11 @@ async fn session_list(state: Arc<State>) -> Option<Vec<SessionInfo>> {
 enum Input {
     Bytes(Bytes),
     Resize { cols: u16, rows: u16 },
+}
+
+struct InputQueue {
+    tx: mpsc::Sender<Input>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// Apply queued input to the session one item at a time, on a dedicated

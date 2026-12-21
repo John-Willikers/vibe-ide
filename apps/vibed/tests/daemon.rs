@@ -100,6 +100,7 @@ impl Dirs {
 struct Daemon {
     dirs: Dirs,
     sock: PathBuf,
+    stats: std::sync::Arc<vibed::server::Stats>,
     stop: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -116,6 +117,7 @@ impl Daemon {
             .unwrap()
             .with_poll_interval(poll);
         let sock = server.socket_path().to_path_buf();
+        let stats = server.stats();
         let (stop, rx) = oneshot::channel();
         let join = tokio::spawn(server.run(async {
             let _ = rx.await;
@@ -123,6 +125,7 @@ impl Daemon {
         Self {
             dirs,
             sock,
+            stats,
             stop: Some(stop),
             join: Some(join),
         }
@@ -1112,5 +1115,51 @@ async fn pump_end_sends_session_updated() {
             Err(_) => panic!("no SessionUpdated after the stream ended"),
         }
     }
+    d.shutdown().await;
+}
+
+/// Input doesn't need an attachment, and Detach must not restart the
+/// session's input writer: one writer per (connection, session), so input
+/// sent before and after a Detach stays in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_order_survives_detach_with_a_single_writer() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    let input = |bytes: &[u8]| ClientMsg::PtyInput {
+        session_id: info.id.clone(),
+        bytes: bytes.to_vec(),
+    };
+    let detach = || ClientMsg::Detach {
+        session_id: info.id.clone(),
+    };
+
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("hello")).await;
+    c.request(input(b"<")).await.unwrap();
+    assert_eq!(c.request(detach()).await.unwrap(), ServerMsg::Ok);
+
+    // No newline until the end: the tty echoes each byte as it is written,
+    // so the echo shows the order in which the writes reached the PTY.
+    c.request(input(b"a")).await.unwrap();
+    let mut expected = String::from("<a");
+    for round in 0..5 {
+        for i in 0..20 {
+            let chunk = format!("{round}.{i};");
+            c.request(input(chunk.as_bytes())).await.unwrap();
+            expected.push_str(&chunk);
+        }
+        assert_eq!(c.request(detach()).await.unwrap(), ServerMsg::Ok);
+    }
+    c.request(input(b">\n")).await.unwrap();
+    expected.push('>');
+
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.matches(&expected).count() >= 2)
+        .await;
+    assert_eq!(d.stats.input_writers_started(), 1);
     d.shutdown().await;
 }
