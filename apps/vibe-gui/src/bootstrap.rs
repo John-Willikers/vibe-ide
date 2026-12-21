@@ -30,6 +30,8 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
@@ -70,6 +72,8 @@ pub fn upload_script(size: u64, sha256: &str, want: &VibedVersion) -> String {
     format!(
         r#"d="$HOME/.vibe/bin"; t="$d/vibed.new.$$"
 mkdir -p "$d" || exit 1
+# Leftovers of interrupted uploads (not a concurrent one: older than 1 h).
+find "$d" -maxdepth 1 -name 'vibed.new.*' -mmin +60 -exec rm -f {{}} + 2>/dev/null
 trap 'rm -f "$t"' EXIT
 cat > "$t" || exit 1
 n=$(wc -c < "$t" | tr -d ' ')
@@ -379,9 +383,20 @@ impl SshShell {
 }
 
 /// ssh options for every call: no tty (binary protocol), no password
-/// prompts (the GUI has no terminal for them), and give up on an
-/// unreachable host after 15 s instead of the TCP default of minutes.
-pub const SSH_OPTIONS: [&str; 5] = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
+/// prompts (the GUI has no terminal for them), give up on an unreachable
+/// host after 15 s instead of the TCP default of minutes, and notice a
+/// dead connection within ~45 s (keepalives every 15 s, 3 missed).
+pub const SSH_OPTIONS: [&str; 9] = [
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
 
 /// `'…'` for a POSIX shell.
 pub fn sh_quote(s: &str) -> String {
@@ -428,12 +443,23 @@ pub struct ShellOutput {
     pub stderr: String,
 }
 
-/// Run `script`, feeding it the file at `stdin` (or nothing).
+/// Returned (in the error chain) when `cancel` stopped [`run_script`].
+#[derive(Debug, thiserror::Error)]
+#[error("cancelled")]
+pub struct Cancelled;
+
+/// Run `script`, feeding it the file at `stdin` (or nothing). Once
+/// `cancel` is set the child (e.g. ssh) is killed and this returns
+/// [`Cancelled`].
 pub fn run_script(
     shell: &dyn RemoteShell,
     script: &str,
     stdin: Option<&Path>,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<ShellOutput> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Cancelled.into());
+    }
     let mut cmd = shell.command(script);
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -457,17 +483,42 @@ pub fn run_script(
         }
         _ => None,
     };
-    let out = child
-        .wait_with_output()
-        .with_context(|| format!("waiting for `{}`", shell.describe()))?;
+    let read_all = |pipe: Option<Box<dyn io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = read_all(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read_all(child.stderr.take().map(|p| Box::new(p) as _));
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for `{}`", shell.describe()))?
+        {
+            break status;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Cancelled.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     if let Some(f) = feeder {
         // A broken pipe here shows up as the script's failure below.
         let _ = f.join();
     }
+    let text = |h: std::thread::JoinHandle<Vec<u8>>| {
+        String::from_utf8_lossy(&h.join().unwrap_or_default()).into_owned()
+    };
     Ok(ShellOutput {
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: status.code(),
+        stdout: text(stdout),
+        stderr: text(stderr),
     })
 }
 
@@ -592,10 +643,11 @@ pub fn ensure_vibed(
     want: &VibedVersion,
     bundle_dirs: &[PathBuf],
     restart_if_current: bool,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(Step),
 ) -> anyhow::Result<Outcome> {
     progress(Step::Checking);
-    let out = run_script(shell, PROBE_SCRIPT, None)?;
+    let out = run_script(shell, PROBE_SCRIPT, None, cancel)?;
     if out.code != Some(0) {
         return Err(failed("checking the server", shell, &out));
     }
@@ -612,7 +664,7 @@ pub fn ensure_vibed(
     match plan(&probe, want) {
         Plan::UpToDate if restart_if_current => {
             progress(Step::Restarting);
-            let out = run_script(shell, STOP_SCRIPT, None)?;
+            let out = run_script(shell, STOP_SCRIPT, None, cancel)?;
             if out.code != Some(0) {
                 return Err(failed("restarting the daemon", shell, &out));
             }
@@ -634,12 +686,12 @@ pub fn ensure_vibed(
                 bytes,
             });
             let script = upload_script(bytes, &sha256, want);
-            let out = run_script(shell, &script, Some(&binary))?;
+            let out = run_script(shell, &script, Some(&binary), cancel)?;
             if out.code != Some(0) {
                 return Err(failed("uploading vibed", shell, &out));
             }
             progress(Step::Restarting);
-            let out = run_script(shell, STOP_SCRIPT, None)?;
+            let out = run_script(shell, STOP_SCRIPT, None, cancel)?;
             let restart_failed = (out.code != Some(0)).then(|| {
                 let why = tail(&out.stderr, STDERR_TAIL);
                 log::warn!("installed vibed {want}, but stopping the old daemon failed: {why}");
@@ -838,6 +890,10 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
                 "--",
                 "box",
                 r#"sh -c 'echo '\''hi'\''; uname'"#

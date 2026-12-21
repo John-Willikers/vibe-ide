@@ -49,6 +49,7 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 # The remote bootstrap checks uploads against the local file's sha256.
 sha2 = "=0.11.3"
 tokio.workspace = true

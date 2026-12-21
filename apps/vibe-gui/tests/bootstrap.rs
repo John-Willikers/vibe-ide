@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use vibe_gui::bootstrap::{self, LocalShell, Outcome, RemoteShell, Step, VibedVersion};
 
@@ -89,6 +91,7 @@ impl Server {
             &VibedVersion::ours(),
             &[self.bundle_dir()],
             restart_if_current,
+            &AtomicBool::new(false),
             &mut |s| steps.push(s),
         );
         (r, steps)
@@ -362,4 +365,53 @@ fn concurrent_installs_do_not_clobber_each_other() {
         format!("vibed {}", VibedVersion::ours())
     );
     assert_eq!(s.temp_files(), Vec::<String>::new());
+}
+
+#[test]
+fn cancel_kills_the_running_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = LocalShell {
+        home: tmp.path().to_path_buf(),
+    };
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let r = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        bootstrap::run_script(&shell, "exec sleep 30", None, &cancel)
+    });
+    let err = r.unwrap_err();
+    assert!(
+        err.downcast_ref::<bootstrap::Cancelled>().is_some(),
+        "{err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn stale_upload_temp_files_are_cleaned_up() {
+    let s = Server::new();
+    s.bundle_ours();
+    let dir = s.installed().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("vibed.new.111");
+    let fresh = dir.join("vibed.new.222");
+    std::fs::write(&old, "x").unwrap();
+    std::fs::write(&fresh, "x").unwrap();
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    s.run(false).0.unwrap();
+    assert!(!old.exists(), "stale temp file removed");
+    assert!(fresh.exists(), "a recent one may be another GUI's upload");
 }

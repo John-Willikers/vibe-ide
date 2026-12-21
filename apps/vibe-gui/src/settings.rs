@@ -53,6 +53,10 @@ pub struct Settings {
     pub last_host: Option<HostChoice>,
     /// Remote hosts connected to, most recent first.
     pub recent_hosts: Vec<String>,
+    /// Keys this build doesn't know (written by a newer GUI): kept as they
+    /// are, so saving never drops another version's settings.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `<config dir>/vibe-ide/gui.json`; `None` when there is no config dir.
@@ -189,10 +193,15 @@ mod tests {
     fn unknown_and_missing_keys_are_tolerated() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("gui.json");
-        std::fs::write(&p, br#"{"future": 1, "diff_layout": "unified"}"#).unwrap();
+        std::fs::write(&p, br#"{"future": {"a": 1}, "diff_layout": "unified"}"#).unwrap();
         let s = Settings::load_from(&p);
         assert_eq!(s.diff_layout, DiffLayout::Unified);
         assert!(s.recent_hosts.is_empty());
+        // Unknown keys survive an update by this build.
+        Settings::update_at(&p, |s| s.remember(&HostChoice::Local)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["future"]["a"], 1, "{v}");
+        assert_eq!(v["last_host"]["kind"], "local", "{v}");
         std::fs::write(&p, b"{}").unwrap();
         assert_eq!(Settings::load_from(&p), Settings::default());
     }

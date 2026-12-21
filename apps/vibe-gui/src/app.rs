@@ -207,12 +207,8 @@ impl VibeApp {
         cx.notify();
     }
 
-    /// (Re)connect now. The first time this shows the Connecting screen
-    /// and runs the remote bootstrap; on a reconnect the current screen
-    /// stays, the banner shows progress, and the bootstrap only runs if the
-    /// daemon refuses our protocol version.
     /// A connection attempt (with its bootstrap) is in flight: Reconnect,
-    /// Retry and Switch host wait for it.
+    /// Retry and Switch host wait for it (Cancel stops it).
     fn busy(&self) -> bool {
         self.link == Link::Connecting
     }
@@ -225,6 +221,20 @@ impl VibeApp {
         }
     }
 
+    /// Cancel on the Connecting screen: drop the attempt (which aborts it
+    /// and kills its ssh, see `Backend::connect_with`) and go back to the
+    /// host picker.
+    fn cancel_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_task = None;
+        self.progress_task = None;
+        self.link = Link::Idle;
+        self.show_picker(window, cx);
+    }
+
+    /// (Re)connect now. The first time this shows the Connecting screen
+    /// and runs the remote bootstrap; on a reconnect the current screen
+    /// stays, the banner shows progress, and the bootstrap only runs if the
+    /// daemon refuses our protocol version.
     fn connect(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.target.clone() else {
             return;
@@ -667,6 +677,13 @@ impl VibeApp {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(detail),
+            )
+            .child(
+                Button::new("cancel-connect")
+                    .outline()
+                    .icon(IconName::Close)
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_connect(window, cx))),
             )
     }
 

@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -279,12 +280,17 @@ async fn run_bootstrap(
     progress: Option<async_channel::Sender<Step>>,
 ) -> anyhow::Result<bootstrap::Outcome> {
     let shell = bootstrap::SshShell::new(host);
+    // Dropping this future (the connect attempt was cancelled or
+    // superseded) sets the flag, and the blocking bootstrap kills its ssh.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
     let outcome = tokio::task::spawn_blocking(move || {
         bootstrap::ensure_vibed(
             &shell,
             &VibedVersion::ours(),
             &bootstrap::bundle_dirs(),
             restart_if_current,
+            &cancel,
             &mut |step| {
                 log::info!("bootstrap: {step}");
                 if let Some(tx) = &progress {
@@ -297,6 +303,15 @@ async fn run_bootstrap(
     .context("bootstrap task failed")??;
     log::info!("bootstrap: {outcome:?}");
     Ok(outcome)
+}
+
+/// Sets the flag when dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// True if `e` is the daemon refusing our protocol version.
