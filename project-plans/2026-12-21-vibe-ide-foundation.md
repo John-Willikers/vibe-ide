@@ -44,10 +44,10 @@ Decisions you made:
 | 5 | 💬 Conversation view: chat, images, files, voice | ✅ Merged (PR #9) |
 | 6 | 🔀 Merge, PR and end-of-session flow | ✅ Merged (PR #6) |
 | 7 | 🌐 Remote over SSH: daemon bootstrap and reconnect | ✅ Merged (PR #5) |
-| 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | 🟡 In progress (2026-12-21 01:06 CST) |
-| 9 | ✨ Polish: settings, themes, keybindings, packaging | 🟡 9.1 settings/palette and 9.2 packaging in progress (2026-12-21 01:06 CST) |
+| 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ✅ Merged (PR #11) |
+| 9 | ✨ Polish: settings, themes, keybindings, packaging | ✅ Merged (PRs #10, #12) |
 
-**Currently working on:** the last stretch. Phase 8 (ACP agents), 9.1 (settings, keybindings, command palette) and 9.2 (icon, Windows installer, releases) in parallel. Hotfix PR #8 fixed merging the worktree's real branch. (2026-12-21 01:06 CST)
+**Currently working on:** ✅ MVP complete. All phases merged, plus fixes #8 (merge the worktree's real branch), #13 (chat switch no longer cancels) and #14 (local Whisper voice). Next: polishing with the user. (2026-12-21 03:21 CST)
 
 ---
 
