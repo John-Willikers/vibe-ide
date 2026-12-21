@@ -2,6 +2,7 @@
 //! switching (Connecting → ProjectList ⇄ Workspace placeholder).
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
@@ -17,10 +18,10 @@ use gpui_component::{
 };
 use tokio::runtime::Handle;
 use vibe_proto::{ProjectInfo, ServerMsg};
-use vibe_transport::ClientEvent;
 
 use crate::backend::{Backend, Connection, Welcome};
 use crate::cli::Target;
+use crate::events::{self, EventBatch, PtyChunk};
 use crate::logic;
 use crate::project_list::{ProjectList, ProjectListEvent};
 
@@ -140,10 +141,31 @@ impl VibeApp {
                 self.projects
                     .update(cx, |list, cx| list.set_backend(Some(backend), cx));
                 self.events_task = Some(cx.spawn(async move |this, cx| {
-                    while let Ok(ev) = events.recv().await {
+                    // One UI update per batch: wait for an event, then take
+                    // whatever else is already queued (bounded by count and
+                    // time so the UI keeps rendering under a flood).
+                    while let Ok(first) = events.recv().await {
+                        let started = Instant::now();
+                        let mut batch = vec![first];
+                        while batch.len() < events::MAX_BATCH
+                            && started.elapsed() < events::BATCH_BUDGET
+                        {
+                            match events.try_recv() {
+                                Ok(ev) => batch.push(ev),
+                                Err(_) => break,
+                            }
+                        }
+                        let backlog = events.len();
+                        if backlog > events::QUEUE_DEPTH_LOG {
+                            log::debug!(
+                                "daemon event backlog: {backlog} queued after a batch of {}",
+                                batch.len()
+                            );
+                        }
+                        let batch = events::group(batch);
                         let alive = this.update(cx, |this, cx| {
                             if this.generation == generation {
-                                this.on_event(ev, cx);
+                                this.on_events(batch, cx);
                             }
                         });
                         if alive.is_err() {
@@ -166,24 +188,43 @@ impl VibeApp {
         cx.notify();
     }
 
-    fn on_event(&mut self, ev: ClientEvent, cx: &mut Context<Self>) {
-        match ev {
-            ClientEvent::Disconnected => {
-                log::warn!("disconnected from vibed");
-                self.link = Link::Down;
-                self.backend = None;
-                self.projects
-                    .update(cx, |list, cx| list.set_backend(None, cx));
-                cx.notify();
-            }
-            ClientEvent::Server(ServerMsg::ProjectOpened(_) | ServerMsg::SessionUpdated(_)) => {
-                // Branches, session counts and "last opened" may have changed.
-                if matches!(self.screen, Screen::ProjectList) {
-                    self.projects.update(cx, |list, cx| list.refresh(cx));
-                }
-            }
-            ClientEvent::Server(_) | ClientEvent::Pty { .. } => {}
+    /// Apply one batch of daemon events (see [`events`]).
+    fn on_events(&mut self, batch: EventBatch, cx: &mut Context<Self>) {
+        for (channel, chunks) in batch.pty {
+            self.dispatch_pty(channel, chunks, cx);
         }
+        let mut refresh_projects = false;
+        for msg in batch.server {
+            match msg {
+                // Branches, session counts and "last opened" may have changed.
+                ServerMsg::ProjectOpened(_) | ServerMsg::SessionUpdated(_) => {
+                    refresh_projects = true
+                }
+                _ => {}
+            }
+        }
+        if refresh_projects && matches!(self.screen, Screen::ProjectList) {
+            self.projects.update(cx, |list, cx| list.refresh_soon(cx));
+        }
+        if batch.disconnected {
+            log::warn!("disconnected from vibed");
+            self.link = Link::Down;
+            self.backend = None;
+            self.projects
+                .update(cx, |list, cx| list.set_backend(None, cx));
+            cx.notify();
+        }
+    }
+
+    /// PTY output for one attached session, already batched: the hook for
+    /// the terminal views (Task 2.4). Route `chunks` to the terminal entity
+    /// attached on `channel` and notify it once. No terminals exist yet, so
+    /// this drops the bytes.
+    fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, _cx: &mut Context<Self>) {
+        log::trace!(
+            "pty channel {channel}: {} chunk(s), no terminal attached yet",
+            chunks.len()
+        );
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
@@ -412,7 +453,7 @@ impl VibeApp {
                             .text_color(theme.muted_foreground)
                             .child(format!(
                                 "{}  ·  {}",
-                                logic::tilde_path(&p.path, std::env::var("HOME").ok().as_deref()),
+                                logic::tilde_path(&p.path, logic::home()),
                                 logic::branch_label(p.branch.as_deref())
                             )),
                     )

@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 env_logger.workspace = true

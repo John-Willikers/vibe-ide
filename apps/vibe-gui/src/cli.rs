@@ -13,7 +13,7 @@ pub struct Cli {
     #[arg(long, value_name = "DIR", conflicts_with = "remote")]
     pub state_dir: Option<PathBuf>,
 
-    /// Connect to the daemon on HOST over ssh (`ssh -T HOST ~/.vibe/bin/vibed attach`).
+    /// Connect to the daemon on HOST over ssh (`ssh -T -- HOST ~/.vibe/bin/vibed attach`).
     #[arg(long, value_name = "HOST")]
     pub remote: Option<String>,
 
@@ -106,12 +106,14 @@ pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
 /// argv for bridging to a remote daemon over ssh. `-T`: no tty, the
 /// protocol is binary. `BatchMode`: the GUI has no terminal for password
 /// prompts, so fail fast instead of hanging (use keys / an ssh agent).
+/// `--`: the host can never be parsed as an ssh option.
 pub fn remote_attach_argv(host: &str) -> Vec<OsString> {
     [
         "ssh",
         "-T",
         "-o",
         "BatchMode=yes",
+        "--",
         host,
         REMOTE_VIBED,
         "attach",
@@ -227,6 +229,7 @@ mod tests {
                 "-T",
                 "-o",
                 "BatchMode=yes",
+                "--",
                 "box",
                 "~/.vibe/bin/vibed",
                 "attach"

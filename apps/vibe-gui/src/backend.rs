@@ -98,7 +98,7 @@ impl Backend {
     ///
     /// Local: the daemon socket for the state dir; if nothing answers there,
     /// `<vibed> attach --state-dir <dir>` over stdio, which starts the daemon.
-    /// Remote: `ssh -T <host> ~/.vibe/bin/vibed attach`.
+    /// Remote: `ssh -T -o BatchMode=yes -- <host> ~/.vibe/bin/vibed attach`.
     pub fn connect(
         rt: Handle,
         target: Target,

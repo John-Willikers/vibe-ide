@@ -108,6 +108,63 @@ pub fn tilde_path(path: &str, home: Option<&str>) -> String {
     }
 }
 
+/// The user's home dir (`$HOME`), read once.
+pub fn home() -> Option<&'static str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()))
+        .as_deref()
+}
+
+/// Guards async results against state that moved on: take a token when
+/// starting work, apply the result only if it is still current.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Generation(u64);
+
+impl Generation {
+    /// Invalidate every outstanding token; returns the new current one.
+    pub fn bump(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+
+    pub fn current(&self) -> u64 {
+        self.0
+    }
+
+    pub fn is_current(&self, token: u64) -> bool {
+        self.0 == token
+    }
+}
+
+/// Coalescing debounce: any number of requests while one is pending
+/// collapse into that one firing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Debounce {
+    pending: bool,
+}
+
+impl Debounce {
+    /// Ask for a firing. True when the caller must schedule the timer
+    /// (nothing pending yet); false when it is already scheduled.
+    pub fn request(&mut self) -> bool {
+        !std::mem::replace(&mut self.pending, true)
+    }
+
+    /// The timer fired: the next request schedules a new one.
+    pub fn fire(&mut self) {
+        self.pending = false;
+    }
+
+    /// Drop a pending firing (e.g. the timer task was cancelled).
+    pub fn cancel(&mut self) {
+        self.pending = false;
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{FixedOffset, Utc};
@@ -218,5 +275,30 @@ mod tests {
         assert_eq!(tilde_path("/srv/x", home), "/srv/x");
         assert_eq!(tilde_path("/srv/x", None), "/srv/x");
         assert_eq!(tilde_path("/srv/x", Some("")), "/srv/x");
+    }
+
+    #[test]
+    fn generation_guards_stale_results() {
+        let mut g = Generation::default();
+        let first = g.bump();
+        assert!(g.is_current(first));
+        let second = g.bump();
+        assert!(!g.is_current(first), "older work is stale");
+        assert!(g.is_current(second));
+        assert_eq!(g.current(), second);
+    }
+
+    #[test]
+    fn debounce_coalesces_requests_until_it_fires() {
+        let mut d = Debounce::default();
+        assert!(d.request(), "first request schedules");
+        assert!(!d.request());
+        assert!(!d.request(), "more requests coalesce");
+        assert!(d.is_pending());
+        d.fire();
+        assert!(!d.is_pending());
+        assert!(d.request(), "after firing, a new request schedules again");
+        d.cancel();
+        assert!(d.request());
     }
 }

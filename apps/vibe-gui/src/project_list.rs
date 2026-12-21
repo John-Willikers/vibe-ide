@@ -17,6 +17,8 @@ use gpui_component::{
     tag::Tag,
     v_flex,
 };
+use std::time::Duration;
+
 use vibe_proto::{ClientMsg, ProjectInfo};
 
 use crate::backend::Backend;
@@ -69,6 +71,9 @@ impl DialogKind {
 }
 
 struct Dialog {
+    /// Identifies this dialog instance, so a result arriving after it was
+    /// cancelled (or replaced by another dialog) is not applied to it.
+    id: u64,
     kind: DialogKind,
     input: Entity<InputState>,
     error: Option<SharedString>,
@@ -89,8 +94,18 @@ pub struct ProjectList {
     /// Id of the project an `OpenProject` is in flight for.
     opening: Option<String>,
     refresh_task: Option<Task<()>>,
+    /// Coalesces `refresh_soon` calls into one delayed refresh.
+    debounce: logic::Debounce,
+    debounce_task: Option<Task<()>>,
+    /// Bumped whenever the connection changes; async results carry the
+    /// token they started with and are dropped when it is stale.
+    generation: logic::Generation,
+    next_dialog_id: u64,
     _subs: Vec<Subscription>,
 }
+
+/// Delay that coalesces bursts of refresh triggers (e.g. `SessionUpdated`).
+pub const REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 impl EventEmitter<ProjectListEvent> for ProjectList {}
 
@@ -112,6 +127,10 @@ impl ProjectList {
             dialog: None,
             opening: None,
             refresh_task: None,
+            debounce: logic::Debounce::default(),
+            debounce_task: None,
+            generation: logic::Generation::default(),
+            next_dialog_id: 0,
             _subs: vec![sub],
         }
     }
@@ -119,11 +138,37 @@ impl ProjectList {
     /// Use this connection (or none while disconnected) and reload.
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         if let Some(b) = &backend {
-            let home = std::env::var("HOME").ok();
-            self.projects_root = logic::tilde_path(&b.welcome().projects_root, home.as_deref());
+            self.projects_root = logic::tilde_path(&b.welcome().projects_root, logic::home());
+        }
+        // Everything in flight belongs to the old connection.
+        self.generation.bump();
+        self.refresh_task = None;
+        self.debounce_task = None;
+        self.debounce.cancel();
+        self.opening = None;
+        if let Some(d) = &mut self.dialog {
+            d.busy = false;
         }
         self.backend = backend;
         self.refresh(cx);
+    }
+
+    /// Refresh after [`REFRESH_DEBOUNCE`]; calls while one is pending are
+    /// coalesced into it.
+    pub fn refresh_soon(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() || !self.debounce.request() {
+            return;
+        }
+        let token = self.generation.current();
+        self.debounce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation.is_current(token) {
+                    this.debounce.fire();
+                    this.refresh(cx);
+                }
+            });
+        }));
     }
 
     /// Reload the list from the daemon. A newer refresh supersedes (drops)
@@ -134,9 +179,13 @@ impl ProjectList {
             return;
         };
         let fut = backend.list_projects();
+        let token = self.generation.current();
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let result = fut.await;
             let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
                 match result {
                     Ok(projects) => {
                         this.projects = projects;
@@ -167,7 +216,9 @@ impl ProjectList {
             }
         });
         input.update(cx, |state, cx| state.focus(window, cx));
+        self.next_dialog_id += 1;
         self.dialog = Some(Dialog {
+            id: self.next_dialog_id,
             kind,
             input,
             error: None,
@@ -185,15 +236,18 @@ impl ProjectList {
     }
 
     fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
+        let backend = self.backend.clone();
         let Some(dialog) = &mut self.dialog else {
             return;
         };
         if dialog.busy {
             return;
         }
+        let Some(backend) = backend else {
+            dialog.error = Some("Not connected to vibed. Reconnect and try again.".into());
+            cx.notify();
+            return;
+        };
         let value = dialog.input.read(cx).value().trim().to_string();
         if value.is_empty() {
             dialog.error = Some(match dialog.kind {
@@ -205,30 +259,38 @@ impl ProjectList {
         }
         dialog.busy = true;
         dialog.error = None;
-        let kind = dialog.kind;
+        let (id, kind) = (dialog.id, dialog.kind);
         let fut = backend.project_request(kind.request(value));
+        let token = self.generation.current();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = fut.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                // The dialog may have been cancelled meanwhile.
-                let still_open = this.dialog.as_ref().is_some_and(|d| d.kind == kind);
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                // The dialog may have been cancelled (or replaced) meanwhile:
+                // then a success only refreshes the list, it doesn't navigate.
+                let still_open = this.dialog.as_ref().is_some_and(|d| d.id == id);
                 match result {
                     Ok(project) => {
+                        this.refresh(cx);
                         if still_open {
                             this.dialog = None;
+                            cx.emit(ProjectListEvent::Open(project));
                         }
-                        this.refresh(cx);
-                        cx.emit(ProjectListEvent::Open(project));
                     }
                     Err(e) if still_open => {
                         if let Some(d) = &mut this.dialog {
                             d.busy = false;
                             d.error = Some(e.into());
                         }
-                        d_focus(this, window, cx);
+                        focus_dialog_input(this, window, cx);
                     }
-                    Err(e) => window.push_notification(Notification::error(e), cx),
+                    Err(e) => window.push_notification(
+                        Notification::error(e).title(format!("{} failed", kind.title())),
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -246,9 +308,13 @@ impl ProjectList {
         self.opening = Some(id.clone());
         cx.notify();
         let fut = backend.project_request(ClientMsg::OpenProject { project_id: id });
+        let token = self.generation.current();
         cx.spawn_in(window, async move |this, cx| {
             let result = fut.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
                 this.opening = None;
                 match result {
                     Ok(project) => cx.emit(ProjectListEvent::Open(project)),
@@ -391,10 +457,7 @@ impl ProjectList {
                         .text_ellipsis_start()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .child(logic::tilde_path(
-                            &p.path,
-                            std::env::var("HOME").ok().as_deref(),
-                        )),
+                        .child(logic::tilde_path(&p.path, logic::home())),
                 )
             })
             .child(div().flex_1())
@@ -608,7 +671,7 @@ impl Render for ProjectList {
 }
 
 /// Re-focus the dialog's input (after an error, so the user can fix it).
-fn d_focus(this: &mut ProjectList, window: &mut Window, cx: &mut Context<ProjectList>) {
+fn focus_dialog_input(this: &mut ProjectList, window: &mut Window, cx: &mut Context<ProjectList>) {
     if let Some(d) = &this.dialog {
         d.input.update(cx, |s, cx| s.focus(window, cx));
     }
