@@ -1,6 +1,10 @@
 //! Control messages exchanged between the client and `vibed`.
 //!
 //! All types are serialized with postcard inside [`crate::Frame::Control`].
+//! File paths (`path`, `worktree_path`, `projects_root`, ...) are UTF-8
+//! `String`s on the wire. The daemon must handle non-UTF-8 paths on disk
+//! explicitly (skip or lossily convert) rather than assuming they round-trip.
+//!
 //! Postcard is not self-describing, so avoid serde attributes like
 //! `skip_serializing_if`, `flatten`, `tag`, or `untagged` on these types.
 

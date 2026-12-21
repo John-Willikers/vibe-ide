@@ -6,12 +6,14 @@ use vibe_proto::*;
 
 fn encode(frame: Frame) -> BytesMut {
     let mut buf = BytesMut::new();
-    FrameCodec.encode(frame, &mut buf).expect("encode");
+    FrameCodec::default()
+        .encode(frame, &mut buf)
+        .expect("encode");
     buf
 }
 
 fn decode_one(buf: &mut BytesMut) -> Frame {
-    let frame = FrameCodec
+    let frame = FrameCodec::default()
         .decode(buf)
         .expect("decode")
         .expect("complete frame");
@@ -361,6 +363,40 @@ fn server_samples() -> Vec<ServerMsg> {
             message: "nope".into(),
         },
     ];
+    // Every ErrorCode.
+    v.extend(
+        [
+            ErrorCode::VersionMismatch,
+            ErrorCode::Unauthorized,
+            ErrorCode::NotFound,
+            ErrorCode::AlreadyExists,
+            ErrorCode::InvalidRequest,
+            ErrorCode::Conflict,
+            ErrorCode::Io,
+            ErrorCode::Internal,
+        ]
+        .into_iter()
+        .map(|code| ServerMsg::Error {
+            code,
+            message: format!("{code:?}"),
+        }),
+    );
+    // Every SessionStatus, paired with the remaining FileStatus variants.
+    let statuses = [
+        SessionStatus::Starting,
+        SessionStatus::Working,
+        SessionStatus::NeedsInput,
+        SessionStatus::Idle,
+        SessionStatus::Exited { code: None },
+        SessionStatus::Ended,
+    ];
+    let file_statuses = [FileStatus::Added, FileStatus::Deleted];
+    v.extend(statuses.into_iter().enumerate().map(|(i, status)| {
+        let mut s = session();
+        s.status = status;
+        s.files[0].status = file_statuses[i % 2].clone();
+        ServerMsg::SessionUpdated(s)
+    }));
     v.extend(events.into_iter().map(|event| ServerMsg::AgentEvent {
         session_id: sid(),
         event,
@@ -459,7 +495,7 @@ fn partial_reads_yield_frame_only_when_complete() {
     });
     let encoded = encode(frame.clone());
 
-    let mut codec = FrameCodec;
+    let mut codec = FrameCodec::default();
     let mut buf = BytesMut::new();
     for (i, b) in encoded.iter().enumerate() {
         buf.put_u8(*b);
@@ -488,7 +524,7 @@ fn concatenated_frames_decode_separately() {
     let mut buf = encode(a.clone());
     buf.extend_from_slice(&encode(b.clone()));
 
-    let mut codec = FrameCodec;
+    let mut codec = FrameCodec::default();
     assert_eq!(codec.decode(&mut buf).unwrap(), Some(a));
     assert_eq!(codec.decode(&mut buf).unwrap(), Some(b));
     assert_eq!(codec.decode(&mut buf).unwrap(), None);
@@ -500,7 +536,7 @@ fn oversize_frame_header_is_rejected() {
     let mut buf = BytesMut::new();
     buf.put_u32(MAX_FRAME_LEN as u32 + 1);
     buf.put_u8(1);
-    let err = FrameCodec.decode(&mut buf).unwrap_err();
+    let err = FrameCodec::default().decode(&mut buf).unwrap_err();
     assert!(
         matches!(err, ProtoError::FrameTooLarge { len } if len == MAX_FRAME_LEN + 1),
         "{err:?}"
@@ -515,7 +551,7 @@ fn oversize_frame_is_rejected_on_encode() {
         bytes: Bytes::from(vec![0u8; MAX_FRAME_LEN]),
     };
     let mut buf = BytesMut::new();
-    let err = FrameCodec.encode(frame, &mut buf).unwrap_err();
+    let err = FrameCodec::default().encode(frame, &mut buf).unwrap_err();
     assert!(matches!(err, ProtoError::FrameTooLarge { .. }), "{err:?}");
     assert!(buf.is_empty(), "nothing written on error");
 }
@@ -526,7 +562,7 @@ fn unknown_kind_is_rejected() {
     buf.put_u32(5);
     buf.put_u8(0x7f);
     buf.put_u32(0);
-    let err = FrameCodec.decode(&mut buf).unwrap_err();
+    let err = FrameCodec::default().decode(&mut buf).unwrap_err();
     assert!(matches!(err, ProtoError::UnknownKind(0x7f)), "{err:?}");
 }
 
@@ -538,7 +574,7 @@ fn truncated_frames_are_malformed() {
     buf.put_u8(0);
     buf.put_u8(0);
     assert!(matches!(
-        FrameCodec.decode(&mut buf).unwrap_err(),
+        FrameCodec::default().decode(&mut buf).unwrap_err(),
         ProtoError::Malformed(_)
     ));
 
@@ -549,22 +585,209 @@ fn truncated_frames_are_malformed() {
     buf.put_u32(1);
     buf.put_slice(&[1, 2, 3]);
     assert!(matches!(
-        FrameCodec.decode(&mut buf).unwrap_err(),
+        FrameCodec::default().decode(&mut buf).unwrap_err(),
         ProtoError::Malformed(_)
     ));
 }
 
-#[test]
-fn garbage_control_payload_is_decode_error() {
+/// Raw control frame with an arbitrary payload.
+fn raw_control(channel: u32, payload: &[u8]) -> BytesMut {
     let mut buf = BytesMut::new();
-    buf.put_u32(5 + 2);
+    buf.put_u32(5 + payload.len() as u32);
     buf.put_u8(0);
-    buf.put_u32(0);
-    buf.put_slice(&[0xff, 0xff]);
+    buf.put_u32(channel);
+    buf.put_slice(payload);
+    buf
+}
+
+fn ping_frame() -> Frame {
+    Frame::Control(Envelope {
+        channel: 0,
+        req_id: Some(7),
+        msg: ClientMsg::Ping.into(),
+    })
+}
+
+#[test]
+fn undecodable_message_is_recoverable_and_keeps_req_id() {
+    // Valid req_id = Some(42) (postcard: tag 1, varint 42), then a bogus
+    // message discriminant.
+    let mut buf = raw_control(3, &[0x01, 42, 0x7f, 0xff, 0xff]);
+    buf.extend_from_slice(&encode(ping_frame()));
+
+    let mut codec = FrameCodec::default();
+    assert_eq!(
+        codec.decode(&mut buf).unwrap(),
+        Some(Frame::Undecodable {
+            channel: 3,
+            req_id: Some(42)
+        })
+    );
+    // Stream stays in sync: the next frame decodes normally.
+    assert_eq!(codec.decode(&mut buf).unwrap(), Some(ping_frame()));
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn undecodable_req_id_is_recoverable() {
+    let mut buf = raw_control(0, &[0xff, 0xff]);
+    assert_eq!(
+        decode_one(&mut buf),
+        Frame::Undecodable {
+            channel: 0,
+            req_id: None
+        }
+    );
+}
+
+#[test]
+fn trailing_bytes_after_message_are_undecodable() {
+    let mut buf = encode(ping_frame());
+    buf.put_u8(0xaa);
+    // Patch len to include the extra byte.
+    let len = u32::from_be_bytes(buf[0..4].try_into().unwrap()) + 1;
+    buf[0..4].copy_from_slice(&len.to_be_bytes());
+    assert_eq!(
+        decode_one(&mut buf),
+        Frame::Undecodable {
+            channel: 0,
+            req_id: Some(7)
+        }
+    );
+}
+
+#[test]
+fn undecodable_cannot_be_encoded() {
+    let mut buf = BytesMut::new();
+    let frame = Frame::Undecodable {
+        channel: 0,
+        req_id: None,
+    };
+    assert!(FrameCodec::default().encode(frame, &mut buf).is_err());
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn configurable_max_frame_len() {
+    const SMALL: usize = 64 * 1024;
+    let mut codec = FrameCodec::with_max_frame_len(SMALL);
+    assert_eq!(codec.max_frame_len(), SMALL);
+
+    let mut buf = BytesMut::new();
+    buf.put_u32(SMALL as u32 + 1);
+    buf.put_u8(1);
+    let err = codec.decode(&mut buf).unwrap_err();
+    assert!(
+        matches!(err, ProtoError::FrameTooLarge { len } if len == SMALL + 1),
+        "{err:?}"
+    );
+
+    // Raised after the handshake: the same header is now fine (incomplete).
+    codec.set_max_frame_len(MAX_FRAME_LEN);
+    assert_eq!(codec.max_frame_len(), MAX_FRAME_LEN);
+    assert!(codec.decode(&mut buf).unwrap().is_none());
+}
+
+#[test]
+fn max_frame_len_is_capped_at_hard_limit() {
+    let codec = FrameCodec::with_max_frame_len(usize::MAX);
+    assert_eq!(codec.max_frame_len(), MAX_FRAME_LEN);
+    assert_eq!(FrameCodec::default().max_frame_len(), MAX_FRAME_LEN);
+}
+
+#[test]
+fn len_equal_to_max_is_accepted() {
+    const MAX: usize = 1024;
+    // len = kind(1) + channel(4) + offset(8) + data.
+    let exact = Frame::PtyData {
+        channel: 1,
+        offset: 0,
+        bytes: Bytes::from(vec![0xab; MAX - 13]),
+    };
+    let mut buf = encode(exact.clone());
+    assert_eq!(buf.len(), 4 + MAX);
+    let mut codec = FrameCodec::with_max_frame_len(MAX);
+    assert_eq!(codec.decode(&mut buf).unwrap(), Some(exact));
+
+    let over = Frame::PtyData {
+        channel: 1,
+        offset: 0,
+        bytes: Bytes::from(vec![0xab; MAX - 12]),
+    };
+    let mut buf = encode(over);
     assert!(matches!(
-        FrameCodec.decode(&mut buf).unwrap_err(),
-        ProtoError::Decode(_)
+        codec.decode(&mut buf).unwrap_err(),
+        ProtoError::FrameTooLarge { len } if len == MAX + 1
     ));
+}
+
+#[test]
+fn len_equal_to_hard_max_encodes_and_decodes() {
+    let frame = Frame::PtyData {
+        channel: 2,
+        offset: 1,
+        bytes: Bytes::from(vec![7u8; MAX_FRAME_LEN - 13]),
+    };
+    let mut buf = encode(frame.clone());
+    assert_eq!(buf.len(), 4 + MAX_FRAME_LEN);
+    assert_eq!(decode_one(&mut buf), frame);
+}
+
+#[test]
+fn huge_claimed_len_does_not_reserve_whole_frame() {
+    let mut buf = BytesMut::new();
+    buf.put_u32(MAX_FRAME_LEN as u32);
+    buf.put_u8(1);
+    buf.put_u32(0);
+    assert!(FrameCodec::default().decode(&mut buf).unwrap().is_none());
+    assert!(
+        buf.capacity() <= 128 * 1024,
+        "reserved {} bytes for an unauthenticated header",
+        buf.capacity()
+    );
+}
+
+#[test]
+fn unknown_kind_rejected_with_only_prefix_buffered() {
+    let mut buf = BytesMut::new();
+    buf.put_u32(1000);
+    buf.put_u8(0x7f);
+    let err = FrameCodec::default().decode(&mut buf).unwrap_err();
+    assert!(matches!(err, ProtoError::UnknownKind(0x7f)), "{err:?}");
+}
+
+#[test]
+fn decode_eof_with_partial_frame_errors() {
+    let full = encode(ping_frame());
+    let mut buf = BytesMut::from(&full[..full.len() - 1]);
+    let mut codec = FrameCodec::default();
+    assert!(codec.decode_eof(&mut buf).is_err());
+
+    // A clean EOF (empty buffer) is fine.
+    let mut empty = BytesMut::new();
+    assert_eq!(codec.decode_eof(&mut empty).unwrap(), None);
+}
+
+#[test]
+fn error_codes_for_proto_errors() {
+    assert_eq!(
+        check_version(PROTOCOL_VERSION + 1).unwrap_err().code(),
+        ErrorCode::VersionMismatch
+    );
+    assert_eq!(
+        ProtoError::FrameTooLarge { len: 1 }.code(),
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(ProtoError::UnknownKind(9).code(), ErrorCode::InvalidRequest);
+    assert_eq!(ProtoError::Malformed("x").code(), ErrorCode::InvalidRequest);
+    assert_eq!(
+        ProtoError::Io(std::io::Error::other("boom")).code(),
+        ErrorCode::Io
+    );
+    assert_eq!(
+        ErrorCode::from(&ProtoError::UnknownKind(1)),
+        ErrorCode::InvalidRequest
+    );
 }
 
 #[test]

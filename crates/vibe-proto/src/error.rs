@@ -2,6 +2,8 @@
 
 use std::io;
 
+use crate::ErrorCode;
+
 /// Errors produced while framing, encoding, decoding, or handshaking.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
@@ -9,7 +11,9 @@ pub enum ProtoError {
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
 
-    /// A control payload could not be deserialized.
+    /// A control payload could not be deserialized. (The codec reports bad
+    /// payloads as [`crate::Frame::Undecodable`] instead; this is for callers
+    /// decoding postcard themselves.)
     #[error("failed to decode control message: {0}")]
     Decode(#[source] postcard::Error),
 
@@ -32,4 +36,25 @@ pub enum ProtoError {
     /// Client and daemon speak different protocol versions.
     #[error("protocol version mismatch: client {client}, server {server}")]
     VersionMismatch { client: u32, server: u32 },
+}
+
+impl ProtoError {
+    /// The [`ErrorCode`] to send to the peer in `ServerMsg::Error`.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            ProtoError::Io(_) => ErrorCode::Io,
+            ProtoError::Encode(_) => ErrorCode::Internal,
+            ProtoError::VersionMismatch { .. } => ErrorCode::VersionMismatch,
+            ProtoError::Decode(_)
+            | ProtoError::FrameTooLarge { .. }
+            | ProtoError::UnknownKind(_)
+            | ProtoError::Malformed(_) => ErrorCode::InvalidRequest,
+        }
+    }
+}
+
+impl From<&ProtoError> for ErrorCode {
+    fn from(e: &ProtoError) -> Self {
+        e.code()
+    }
 }

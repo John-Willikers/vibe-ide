@@ -13,8 +13,15 @@ use tokio_util::codec::{Decoder, Encoder};
 
 use crate::{Message, ProtoError};
 
-/// Maximum value of the `len` field (kind + channel + payload): 16 MiB.
+/// Hard ceiling on the `len` field (kind + channel + payload): 16 MiB.
+///
+/// This is the default and maximum inbound limit of a [`FrameCodec`], and the
+/// limit enforced on every outbound frame.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Upper bound on how much the decoder reserves at once while waiting for a
+/// frame body, so a header claiming a huge `len` can't force a big allocation.
+const RESERVE_CHUNK: usize = 64 * 1024;
 
 /// Size of the `len` prefix.
 const LEN_BYTES: usize = 4;
@@ -66,11 +73,59 @@ pub enum Frame {
         offset: u64,
         bytes: Bytes,
     },
+    /// Decode-only: a well-framed control frame whose payload could not be
+    /// deserialized. The frame's bytes are consumed, so the stream stays in
+    /// sync; reply with `ServerMsg::Error { code: ErrorCode::InvalidRequest, .. }`
+    /// (echoing `req_id` when it was readable) and keep going.
+    /// Cannot be encoded.
+    Undecodable {
+        channel: u32,
+        req_id: Option<u64>,
+    },
 }
 
-/// Stateless `tokio_util` codec for [`Frame`]s.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FrameCodec;
+/// `tokio_util` codec for [`Frame`]s.
+///
+/// `max_frame_len` bounds *inbound* frames only. A daemon should start with a
+/// small limit (e.g. 64 KiB) until the `Hello` handshake succeeds, then raise
+/// it with [`FrameCodec::set_max_frame_len`]. Outbound frames are always
+/// checked against [`MAX_FRAME_LEN`].
+#[derive(Debug, Clone, Copy)]
+pub struct FrameCodec {
+    max_frame_len: usize,
+}
+
+impl Default for FrameCodec {
+    fn default() -> Self {
+        Self {
+            max_frame_len: MAX_FRAME_LEN,
+        }
+    }
+}
+
+impl FrameCodec {
+    /// Codec accepting inbound frames up to [`MAX_FRAME_LEN`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Codec accepting inbound frames with `len <= n` (capped at [`MAX_FRAME_LEN`]).
+    pub fn with_max_frame_len(n: usize) -> Self {
+        Self {
+            max_frame_len: n.min(MAX_FRAME_LEN),
+        }
+    }
+
+    /// Current inbound frame limit.
+    pub fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
+    /// Change the inbound frame limit (capped at [`MAX_FRAME_LEN`]).
+    pub fn set_max_frame_len(&mut self, n: usize) {
+        self.max_frame_len = n.min(MAX_FRAME_LEN);
+    }
+}
 
 impl Decoder for FrameCodec {
     type Item = Frame;
@@ -82,7 +137,7 @@ impl Decoder for FrameCodec {
             return Ok(None);
         }
         let len = u32::from_be_bytes(src[..LEN_BYTES].try_into().expect("4 bytes")) as usize;
-        if len > MAX_FRAME_LEN {
+        if len > self.max_frame_len {
             return Err(ProtoError::FrameTooLarge { len });
         }
         if len < HEADER_BYTES {
@@ -94,7 +149,7 @@ impl Decoder for FrameCodec {
         }
         let total = LEN_BYTES + len;
         if src.len() < total {
-            src.reserve(total - src.len());
+            src.reserve((total - src.len()).min(RESERVE_CHUNK));
             return Ok(None);
         }
 
@@ -104,21 +159,7 @@ impl Decoder for FrameCodec {
         let channel = frame.get_u32();
 
         let out = match kind {
-            FrameKind::Control => {
-                let (envelope, rest): ((Option<u64>, Message), &[u8]) =
-                    postcard::take_from_bytes(&frame).map_err(ProtoError::Decode)?;
-                if !rest.is_empty() {
-                    return Err(ProtoError::Malformed(
-                        "trailing bytes after control message",
-                    ));
-                }
-                let (req_id, msg) = envelope;
-                Frame::Control(Envelope {
-                    channel,
-                    req_id,
-                    msg,
-                })
-            }
+            FrameKind::Control => decode_control(channel, &frame),
             FrameKind::PtyData => {
                 if frame.len() < OFFSET_BYTES {
                     return Err(ProtoError::Malformed("pty frame shorter than its offset"));
@@ -160,8 +201,30 @@ impl Encoder<Frame> for FrameCodec {
                 dst.put_u64(offset);
                 dst.put_slice(&bytes);
             }
+            Frame::Undecodable { .. } => {
+                return Err(ProtoError::Malformed(
+                    "Frame::Undecodable cannot be encoded",
+                ));
+            }
         }
         Ok(())
+    }
+}
+
+/// Decode a control payload: `req_id` first, then the message, so a bad
+/// message still reports which request it belonged to.
+fn decode_control(channel: u32, payload: &[u8]) -> Frame {
+    let undecodable = |req_id| Frame::Undecodable { channel, req_id };
+    let Ok((req_id, rest)) = postcard::take_from_bytes::<Option<u64>>(payload) else {
+        return undecodable(None);
+    };
+    match postcard::take_from_bytes::<Message>(rest) {
+        Ok((msg, [])) => Frame::Control(Envelope {
+            channel,
+            req_id,
+            msg,
+        }),
+        _ => undecodable(req_id),
     }
 }
 
