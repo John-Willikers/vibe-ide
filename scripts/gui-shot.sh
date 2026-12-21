@@ -36,8 +36,28 @@ TMP=$(mktemp -d /tmp/vgs.XXXXXX)
 STATE="$TMP/state"
 PROJECTS="$TMP/home/vibed"
 mkdir -p "$STATE" "$PROJECTS" "$OUT"
+# A fake agent instead of Claude: it creates a few files in its worktree
+# (so sessions have changed files), then idles.
+cat >"$TMP/fake-agent.sh" <<'EOF'
+echo "fake agent in $(pwd)"
+mkdir -p src
+printf 'fn main() {\n    let greeting = "hello";\n    println!("{greeting}, vibe");\n}\n' > src/main.rs
+printf 'x\n' > newfile.txt
+echo change >> README.md
+exec sleep 600
+EOF
 cat >"$STATE/config.toml" <<EOF
 projects_root = "$PROJECTS"
+default_agent = "fake"
+
+[agents.fake]
+command = "sh"
+args = ["$TMP/fake-agent.sh"]
+
+# Exits right away with code 3 (shows the exited state + Restart).
+[agents.quick]
+command = "sh"
+args = ["-c", "echo bye; exit 3"]
 EOF
 
 XVFB_PID=""
@@ -90,6 +110,9 @@ xdotool windowmove "$WID" 0 0 windowsize "$WID" "$W" "$H"
 sleep "$WAIT"
 
 shot() {
+  # Park the pointer so no hover tooltip lands in the picture.
+  xdotool mousemove --window "$WID" 1590 990
+  sleep 0.6
   import -window root "$OUT/$1"
   echo "gui-shot: $OUT/$1"
 }
@@ -113,6 +136,50 @@ click 52 68
 sleep "$WAIT"
 shot 03-list.png
 
+# ---- workspace -------------------------------------------------------------
+click 360 285               # the demo card
+sleep "$WAIT"
+shot 07-ws-empty.png
+click 276 107               # ＋ (session tab row): session 1
+sleep "$WAIT"
+click 401 107               # ＋ again: session 2
+sleep 4                     # daemon polls changed files every second
+shot 08-ws-sessions.png
+click 57 136                # explorer: expand src/
+sleep 1
+click 90 160                # src/main.rs
+sleep 2
+shot 09-ws-explorer-file.png
+click 316 142               # file tab: newfile.txt
+sleep 2
+shot 10-ws-file-tab.png
+xdotool keydown shift
+click 512 107               # shift+＋: options dialog
+xdotool keyup shift
+sleep 1
+shot 11-ws-new-session-dialog.png
+click 800 438               # agent dropdown
+sleep 1
+xdotool key Escape          # closes only the dropdown
+sleep 0.5
+click 800 438
+sleep 1
+click 603 541               # "quick": an agent that exits with code 3
+click 800 624               # first prompt
+xdotool type --delay 30 'say hi'
+click 993 706               # Create
+sleep "$WAIT"
+shot 12-ws-exited.png
+click 599 107               # × on the selected (third) tab
+sleep 1
+shot 13-ws-end-confirm.png
+click 957 569               # "End session"
+sleep "$WAIT"
+shot 14-ws-after-end.png
+[ "$(ls "$PROJECTS/.worktrees/demo" 2>/dev/null | wc -l)" = 2 ] \
+  && echo "gui-shot: two worktrees left after ending a session"
+click 52 66                 # "← Projects"
+sleep "$WAIT"
 if [ "${GUI_SHOT_EXTRA:-0}" = 1 ]; then
   EXT="$TMP/elsewhere/side-project"
   mkdir -p "$EXT" && git -C "$EXT" init -q -b main
