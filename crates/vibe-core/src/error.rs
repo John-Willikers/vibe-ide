@@ -28,6 +28,8 @@ pub enum CoreError {
     NotRunning(String),
     #[error("unknown agent {0:?}")]
     UnknownAgent(String),
+    #[error("agent command `{command}` not found on PATH (searched: {searched})")]
+    AgentNotFound { command: String, searched: String },
     #[error("pty error: {0}")]
     Pty(String),
     #[error("session state error: {0}")]

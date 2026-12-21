@@ -12,6 +12,7 @@
 // etc. keep working.
 pub use vibe_config::{agents, config, socket};
 
+pub mod agent_env;
 pub mod error;
 pub mod fsutil;
 pub mod projects;

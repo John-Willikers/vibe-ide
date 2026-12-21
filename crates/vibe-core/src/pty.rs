@@ -16,6 +16,7 @@
 //!
 //! Lock order when nested: `proc` before `out` before a reply queue.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -91,9 +92,12 @@ pub struct Attachment {
 
 /// What to run.
 pub(crate) struct SpawnSpec<'a> {
-    pub command: &'a str,
+    /// Program to run; resolved to an absolute path by the caller.
+    pub command: &'a OsStr,
     pub args: &'a [String],
     pub cwd: &'a Path,
+    /// `PATH` for the process; inherited from the daemon when `None`.
+    pub path_env: Option<&'a OsStr>,
 }
 
 pub(crate) struct Runtime {
@@ -500,6 +504,9 @@ impl Runtime {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("VIBE_SESSION_ID", &self.session_id);
+        if let Some(path) = spec.path_env {
+            cmd.env("PATH", path);
+        }
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -914,9 +921,10 @@ mod tests {
             "trap '' HUP; sleep 8 & echo $! > pid; printf hi; exit 0".to_string(),
         ];
         rt.spawn(SpawnSpec {
-            command: "sh",
+            command: OsStr::new("sh"),
             args: &args,
             cwd: dir.path(),
+            path_env: None,
         })
         .unwrap();
         wait_for("exit", Duration::from_secs(5), || {

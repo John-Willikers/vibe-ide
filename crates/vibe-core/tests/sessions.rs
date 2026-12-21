@@ -299,6 +299,70 @@ fn unknown_agent_and_project_are_errors_and_leave_nothing_behind() {
     assert!(sm.list(None).is_empty());
 }
 
+/// A manager whose "fake" agent runs `vibe-fake-agent`, a script that
+/// exists only in the returned bin dir.
+fn fake_agent_manager(fx: &Fixture) -> (SessionManager, TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = TempDir::new().unwrap();
+    let script = bin.path().join("vibe-fake-agent");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'FAKE:%s|\\n' \"$PATH\"\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = fx.config();
+    config.agents.insert(
+        "fake".into(),
+        AgentSpec {
+            name: "fake".into(),
+            command: "vibe-fake-agent".into(),
+            args: vec![],
+            resume_args: vec![],
+        },
+    );
+    let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
+    (sm, bin)
+}
+
+#[test]
+fn agent_found_only_in_the_injected_path_is_spawned_with_it() {
+    let fx = Fixture::new();
+    let (sm, bin) = fake_agent_manager(&fx);
+    let path = format!("{}:/usr/bin:/bin", bin.path().display());
+    let sm = sm.with_agent_path(path.clone().into());
+    let info = sm.create("proj", opts("fake")).unwrap();
+    wait_output(&sm, &info.id, &format!("FAKE:{path}|"));
+
+    // Restart resolves it the same way.
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    wait_until("second FAKE line", || {
+        full_output(&sm, &info.id)
+            .windows(5)
+            .filter(|w| w == b"FAKE:")
+            .count()
+            >= 2
+    });
+}
+
+#[test]
+fn missing_agent_command_is_a_clear_error_and_leaves_nothing_behind() {
+    let fx = Fixture::new();
+    let (sm, _bin) = fake_agent_manager(&fx);
+    // Not in the daemon's own PATH either.
+    let sm = sm.with_agent_path("/nonexistent-a:/nonexistent-b".into());
+    let err = sm.create("proj", opts("fake")).unwrap_err();
+    assert!(matches!(err, CoreError::AgentNotFound { .. }), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "agent command `vibe-fake-agent` not found on PATH \
+         (searched: /nonexistent-a:/nonexistent-b)"
+    );
+    assert!(sm.list(None).is_empty());
+    assert_eq!(git(&fx.project_path(), &["branch", "--list", "vibe/*"]), "");
+}
+
 #[test]
 fn failed_spawn_rolls_back_worktree_and_branch() {
     let fx = Fixture::new();

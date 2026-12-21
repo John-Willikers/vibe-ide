@@ -57,7 +57,12 @@ pub fn main() -> ExitCode {
 fn serve(state_dir: PathBuf) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let server = vibed::Server::bind(&state_dir).await?;
+        let server = vibed::Server::bind_with_agent_path(&state_dir, || {
+            let path = vibe_core::agent_env::resolve_agent_path();
+            eprintln!("vibed: agent PATH = {}", path.to_string_lossy());
+            Some(path)
+        })
+        .await?;
         eprintln!(
             "vibed {} listening on {} (pid {})",
             env!("CARGO_PKG_VERSION"),
