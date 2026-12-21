@@ -183,14 +183,20 @@ async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::Receiver<J
 
 /// Queue a hook payload the daemon made itself (an ACP session's edits,
 /// see `vibe_core::acp::map`): applied like a real hook, in order with the
-/// session's others. Trusted, so no token.
-pub(crate) async fn submit(state: &Arc<State>, sid: &str, payload: Value) {
+/// session's others. Trusted, so no token. `applied` is signalled once a
+/// snapshot it needs was taken (else when it is dropped).
+pub(crate) async fn submit(
+    state: &Arc<State>,
+    sid: &str,
+    payload: Value,
+    applied: Option<oneshot::Sender<()>>,
+) {
     enqueue(
         state,
         sid,
         Job {
             payload,
-            snapshot_taken: None,
+            snapshot_taken: applied,
         },
     )
     .await;

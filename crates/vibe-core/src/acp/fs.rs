@@ -23,7 +23,7 @@ pub const MAX_READ: u64 = 16 * 1024 * 1024;
 pub const MAX_WRITE: usize = 16 * 1024 * 1024;
 
 /// `path` relative to `worktree` (`/`-free components), if it is inside
-/// it and not in `.git`. `Err` explains why not.
+/// it and not in any `.git` (nested repositories' too). `Err` explains why not.
 fn relative(worktree: &Path, path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!("path must be absolute: {}", path.display()));
@@ -46,11 +46,7 @@ fn relative(worktree: &Path, path: &Path) -> Result<PathBuf, String> {
     if rel.as_os_str().is_empty() {
         return Err(format!("{} is the worktree itself", path.display()));
     }
-    if rel
-        .components()
-        .next()
-        .is_some_and(|c| c.as_os_str() == ".git")
-    {
+    if rel.components().any(|c| c.as_os_str() == ".git") {
         return Err(format!("{}: can't access .git", path.display()));
     }
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
@@ -175,6 +171,7 @@ mod tests {
             dir.path().join("x.txt"),
             wt.join("../x.txt"),
             wt.join(".git/config"),
+            wt.join("sub/.git/config"),
             PathBuf::from("rel.txt"),
             wt.clone(),
         ] {

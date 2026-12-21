@@ -34,7 +34,7 @@ use vibe_proto::{
 };
 
 use crate::acp::{AcpLaunch, AcpRuntime, Prompt};
-use crate::chat::{ChatLaunch, ChatNotice, ChatRuntime, ImportState};
+use crate::chat::{AcpNotice, ChatLaunch, ChatNotice, ChatRuntime, ImportState};
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
@@ -357,6 +357,10 @@ pub struct SessionManager {
     archive: Mutex<()>,
     /// Chat events and status changes of every session.
     chat_notices: broadcast::Sender<ChatNotice>,
+    /// ACP hooks, titles and events (lossless; see
+    /// [`take_acp_notices`](Self::take_acp_notices)).
+    acp_notices: tokio::sync::mpsc::UnboundedSender<AcpNotice>,
+    acp_notices_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<AcpNotice>>>,
     /// Claude Code's transcript dir (`~/.claude/projects`), for importing
     /// console turns into the chat log; `None`: never read.
     transcript_root: RwLock<Option<PathBuf>>,
@@ -374,6 +378,7 @@ impl SessionManager {
         let file = load_file(&config.state_dir.join(SESSIONS_FILE))?;
         let total = file.sessions.len();
         let (chat_notices, _) = broadcast::channel(crate::chat::CHAT_BROADCAST_CAPACITY);
+        let (acp_notices, acp_notices_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut sessions = BTreeMap::new();
         for record in file.sessions {
             if !record.worktree_path.is_dir() {
@@ -382,7 +387,7 @@ impl SessionManager {
             let rt = idle_runtime(&record.id, DEFAULT_RING_CAPACITY)?;
             let dir = config.state_dir.join(SESSION_DIRS).join(&record.id);
             let chat = ChatRuntime::new(&record.id, dir.clone(), chat_notices.clone());
-            let acp = AcpRuntime::new(&record.id, Arc::clone(&chat), dir, chat_notices.clone());
+            let acp = AcpRuntime::new(&record.id, Arc::clone(&chat), dir, acp_notices.clone());
             sessions.insert(
                 record.id.clone(),
                 Arc::new(Session::new(record, rt, chat, acp)),
@@ -401,6 +406,8 @@ impl SessionManager {
             sessions: Mutex::new(sessions),
             archive: Mutex::new(()),
             chat_notices,
+            acp_notices,
+            acp_notices_rx: Mutex::new(Some(acp_notices_rx)),
             transcript_root: RwLock::new(None),
         };
         if manager.lock().len() != total {
@@ -680,7 +687,7 @@ impl SessionManager {
             &id,
             Arc::clone(&chat),
             self.session_dir(&id),
-            self.chat_notices.clone(),
+            self.acp_notices.clone(),
         );
         let session = Arc::new(Session::new(record, rt, chat, acp_rt));
         let launched = if acp {
@@ -1262,6 +1269,16 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner()) = root;
     }
 
+    /// The ACP sessions' hooks, titles and client events, in order and
+    /// never dropped (the daemon applies hooks through its telemetry). Can
+    /// be taken once; `None` after that.
+    pub fn take_acp_notices(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<AcpNotice>> {
+        self.acp_notices_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     /// Chat events and chat status changes of every session, from now on.
     pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatNotice> {
         self.chat_notices.subscribe()
@@ -1463,6 +1480,7 @@ impl SessionManager {
             env: Vec::new(),
             agent: r.agent.clone(),
             auto_approve: self.agent_table().acp_auto_approve,
+            setup_timeout: crate::acp::SETUP_TIMEOUT,
         };
         s.acp.start(&launch)
     }

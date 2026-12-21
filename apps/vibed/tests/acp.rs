@@ -174,7 +174,12 @@ impl Watch {
                 event,
             }))) if session_id == self.sid => {
                 if let Some((last, _)) = self.chat.last() {
-                    assert!(seq > *last, "seq must grow: {seq} after {last}");
+                    // Live plan updates reuse the newest entry's seq.
+                    let live_plan = matches!(event, ChatEvent::Plan { .. }) && seq == *last;
+                    assert!(
+                        seq > *last || live_plan,
+                        "seq must grow: {seq} after {last}"
+                    );
                 }
                 self.chat.push((seq, event));
             }

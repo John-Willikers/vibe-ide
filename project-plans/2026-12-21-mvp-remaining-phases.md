@@ -80,6 +80,16 @@ Protocol rule: each track appends new enum variants at the end and bumps `PROTOC
 > - 📡 **Protocol v11:** `ListAgents` → `Agents { agents, default_agent }` (`AgentInfo` gained protocol, available, reason, builtin and the full `AgentConfig`), `SaveAgent` / `DeleteAgent` / `SetDefaultAgent` edit `config.toml` with toml_edit (comments kept, validated, atomic), `SetProjectAgent` + `ProjectInfo.default_agent`, `PermissionReply` implemented.
 > - 🖥️ **GUI (minimal):** the Shift+click New session dialog lists every agent (refreshed with `ListAgents`), greys out unavailable ones with the reason; ACP sessions open in the chat with no Console toggle; tabs show the agent's name when it isn't Claude.
 > - 🧪 **Tests:** a fake ACP agent (`apps/vibed/tests/fixtures/fake_acp_agent.py`) drives `apps/vibed/tests/acp.rs`: chat events, image + attachment blocks, edit + permission + write + attribution, shell-made changes, read, escape refused, plan, cancel, stop/restart with `session/load`, daemon restart, agent crash, forwarded permissions, and the registry/config edits. Real smoke: `scripts/acp-smoke.sh claude-acp`.
+> - 🔬 **Real smoke passed** (`scripts/acp-smoke.sh claude-acp`, 2026-12-21 01:35 CST, `@agentclientprotocol/claude-agent-acp` 0.118.1 over the existing Claude login): the session opened chat-only; Claude wrote `smoke.txt` with a shell command and it was attributed to `{ main, claude-acp }`; an interrupted long turn ended `cancelled`; after Stop + Restart (`session/load`) it still knew a code word given only in the first message. No temp entries were left in `~/.claude.json`.
+
+> 🔎 **Progress check (2026-12-21 01:56 CST):** Phase 8 review fixes.
+> - ⏱️ `initialize` / `session/load` / `session/new` time out after 120 s each (first `npx` runs are slow): the chat gets "the agent didn't respond to … within 120 s", the agent is stopped and the session leaves Starting (Idle, the next message retries). Prompts have no timeout.
+> - 📬 ACP hooks, titles and permission asks travel on their own unbounded channel (not the lossy chat broadcast), through one relay per session into its hook queue: nothing is dropped and a slow snapshot in one session never delays another.
+> - 📸 A prompt is sent only once its turn's "before" snapshot was taken (2 s at most).
+> - 🔒 Agent file access refuses any `.git` path component, nested ones too.
+> - 📝 `config.toml` edits keep the file's mode and write through a symlinked config to its target.
+> - 🗒️ Only a turn's latest plan is logged (at the end of the turn); earlier updates are pushed live with the newest entry's seq and shown in place.
+> - ⚠️ `acp_auto_approve` documents its security implication (agent actions run unconfined as the daemon's user).
 
 ## ✨ Phase 9: Polish
 | # | Task | Status |

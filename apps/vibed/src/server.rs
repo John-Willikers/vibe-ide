@@ -11,10 +11,10 @@ use std::{fs, io};
 
 use anyhow::Context;
 use tokio::net::UnixListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 use vibe_agent::Touched;
-use vibe_core::ChatNotice;
+use vibe_core::{AcpNotice, ChatNotice};
 use vibe_core::{
     Config, CoreError, HookSetup, ProjectManager, SessionManager, prepare_socket_path,
 };
@@ -467,6 +467,10 @@ impl Server {
             Arc::clone(&state),
             state.sessions.subscribe_chat(),
         ));
+        let acp_task = state
+            .sessions
+            .take_acp_notices()
+            .map(|rx| tokio::spawn(forward_acp(Arc::clone(&state), rx)));
         let poller = tokio::spawn(poll_sessions(
             Arc::clone(&state),
             poll_interval,
@@ -510,6 +514,9 @@ impl Server {
         drop(listener);
         hook_task.abort();
         chat_task.abort();
+        if let Some(t) = acp_task {
+            t.abort();
+        }
         poller.abort();
         syncer.abort();
         if let Some(t) = watch_task {
@@ -542,22 +549,62 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
             }
-            // ACP sessions: attribution through the hook pipeline.
-            Ok(ChatNotice::Hook {
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// A session's ACP hooks on their way to its hook queue.
+type HookRelay = mpsc::UnboundedSender<(serde_json::Value, Option<oneshot::Sender<()>>)>;
+
+/// Apply what ACP sessions report (see [`AcpNotice`]). Nothing is dropped:
+/// each session's hooks go through its own unbounded relay into its hook
+/// queue, in order, so one session waiting on a slow snapshot (a full
+/// queue) never holds up another's hooks or permission requests.
+async fn forward_acp(state: Arc<State>, mut rx: mpsc::UnboundedReceiver<AcpNotice>) {
+    let mut relays: HashMap<String, HookRelay> = HashMap::new();
+    while let Some(notice) = rx.recv().await {
+        match notice {
+            AcpNotice::Hook {
                 session_id,
                 payload,
-            }) => hooks::submit(&state, &session_id, payload).await,
-            Ok(ChatNotice::Title { session_id, title }) => {
+                applied,
+            } => {
+                let relay = relays.entry(session_id.clone()).or_insert_with(|| {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let (st, sid) = (Arc::clone(&state), session_id.clone());
+                    tokio::spawn(async move {
+                        while let Some((payload, applied)) = rx.recv().await {
+                            hooks::submit(&st, &sid, payload, applied).await;
+                        }
+                    });
+                    tx
+                });
+                let _ = relay.send((payload, applied));
+            }
+            AcpNotice::Title { session_id, title } => {
                 let st = Arc::clone(&state);
                 let _ =
                     tokio::task::spawn_blocking(move || hooks::set_title(&st, &session_id, &title))
                         .await;
             }
-            Ok(ChatNotice::Agent { session_id, event }) => state.push_event(&session_id, event),
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
+            AcpNotice::Agent { session_id, event } => state.push_event(&session_id, event),
+        }
+        // Forget the relays of sessions that are gone (their tasks end).
+        if relays.len() > 16 {
+            let st = Arc::clone(&state);
+            let ids: Vec<String> = relays.keys().cloned().collect();
+            let alive = tokio::task::spawn_blocking(move || {
+                ids.into_iter()
+                    .filter(|id| st.sessions.get(id).is_ok())
+                    .collect::<HashSet<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            relays.retain(|id, _| alive.contains(id));
         }
     }
 }

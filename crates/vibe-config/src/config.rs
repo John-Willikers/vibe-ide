@@ -37,6 +37,14 @@ pub struct Config {
     /// `--dangerously-skip-permissions`. When off they are forwarded to
     /// the clients as `AgentEvent::PermissionAsk` and wait for a
     /// `PermissionReply`. Default `true`.
+    ///
+    /// Security: with this on, nothing stands between an agent and any
+    /// action it asks permission for: shell commands, edits, network
+    /// access, all as the daemon's user and not limited to the worktree
+    /// (only the client's own `fs/*` calls are confined to it). A prompt
+    /// injection in a file or web page the agent reads can therefore run
+    /// commands on the server. Turn it off for agents or repositories you
+    /// don't trust.
     pub acp_auto_approve: bool,
 }
 

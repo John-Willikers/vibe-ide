@@ -35,7 +35,7 @@ pub mod map;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -46,11 +46,11 @@ use agent_client_protocol::{Agent, ByteStreams, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use vibe_proto::{AgentEvent, ChatEvent, ContentBlock, SessionStatus};
 
-use crate::chat::{ChatNotice, ChatRuntime};
+use crate::chat::{AcpNotice, ChatRuntime};
 use crate::error::{CoreError, Result};
 use map::{AcpMapper, Mapped};
 
@@ -62,6 +62,13 @@ const STOP_EOF_GRACE: Duration = Duration::from_secs(2);
 const STOP_SIGNAL_GRACE: Duration = Duration::from_secs(1);
 /// Poll interval while waiting for process groups to go away.
 const GROUP_POLL: Duration = Duration::from_millis(20);
+/// How long `initialize`, `session/load` and `session/new` may take each
+/// (the first `npx` run of an adapter downloads it).
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Start of the error when a setup step timed out.
+const NO_RESPONSE: &str = "the agent didn't respond";
+/// How long a prompt waits for its turn's "before" snapshot.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(2);
 /// Stderr kept for error messages.
 const STDERR_KEEP: usize = 8 * 1024;
 
@@ -78,6 +85,9 @@ pub struct AcpLaunch {
     pub agent: String,
     /// Answer permission requests "allow" without asking.
     pub auto_approve: bool,
+    /// Limit for each of `initialize`, `session/load` and `session/new`
+    /// ([`SETUP_TIMEOUT`] normally).
+    pub setup_timeout: Duration,
 }
 
 /// `acp.json`.
@@ -106,7 +116,7 @@ pub struct AcpRuntime {
     chat: Arc<ChatRuntime>,
     /// The session's private state dir.
     dir: PathBuf,
-    notices: broadcast::Sender<ChatNotice>,
+    notices: mpsc::UnboundedSender<AcpNotice>,
     inner: Mutex<Inner>,
     exited: Condvar,
     /// Process groups of every agent process started; see
@@ -139,7 +149,7 @@ impl AcpRuntime {
         session_id: &str,
         chat: Arc<ChatRuntime>,
         dir: PathBuf,
-        notices: broadcast::Sender<ChatNotice>,
+        notices: mpsc::UnboundedSender<AcpNotice>,
     ) -> Arc<Self> {
         Arc::new(Self {
             session_id: session_id.to_string(),
@@ -197,14 +207,20 @@ impl AcpRuntime {
         if let Err(e) = self.chat.record(mapped.events) {
             eprintln!("vibe-core: chat log of {}: {e}", self.session_id);
         }
+        for event in mapped.live {
+            if let Err(e) = self.chat.announce_live(event) {
+                eprintln!("vibe-core: chat log of {}: {e}", self.session_id);
+            }
+        }
         for payload in mapped.hooks {
-            let _ = self.notices.send(ChatNotice::Hook {
+            let _ = self.notices.send(AcpNotice::Hook {
                 session_id: self.session_id.clone(),
                 payload,
+                applied: None,
             });
         }
         if let Some(title) = mapped.title {
-            let _ = self.notices.send(ChatNotice::Title {
+            let _ = self.notices.send(AcpNotice::Title {
                 session_id: self.session_id.clone(),
                 title,
             });
@@ -526,8 +542,7 @@ impl AcpRuntime {
         let cwd_r = launch.cwd.clone();
         let (cwd_w, me_w, sh_w) = (launch.cwd.clone(), Arc::clone(self), Arc::clone(&shared));
         let me = Arc::clone(self);
-        let cwd = launch.cwd.clone();
-        let agent_name = launch.agent.clone();
+        let launch_main = launch.clone();
         Client
             .v1()
             .name("vibe-ide")
@@ -579,7 +594,7 @@ impl AcpRuntime {
                 agent_client_protocol::on_receive_request!(),
             )
             .connect_with(transport, async move |cx| {
-                me.main_loop(generation, &cx, &shared, &cwd, &agent_name, &mut rx)
+                me.main_loop(generation, &cx, &shared, &launch_main, &mut rx)
                     .await
                     .map_err(|e| {
                         agent_client_protocol::Error::internal_error().data(Value::String(e))
@@ -629,7 +644,7 @@ impl AcpRuntime {
         let (tx, rx) = oneshot::channel();
         lock(&self.permissions).insert(request_id.clone(), tx);
         let title = req.tool_call.fields.title.clone().unwrap_or_default();
-        let _ = self.notices.send(ChatNotice::Agent {
+        let _ = self.notices.send(AcpNotice::Agent {
             session_id: self.session_id.clone(),
             event: AgentEvent::PermissionAsk {
                 request_id: request_id.clone(),
@@ -658,12 +673,18 @@ impl AcpRuntime {
         generation: u64,
         cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
         shared: &Shared,
-        cwd: &Path,
-        agent_name: &str,
+        launch: &AcpLaunch,
         rx: &mut mpsc::UnboundedReceiver<Cmd>,
     ) -> std::result::Result<(), String> {
-        let init = cx
-            .send_request(
+        let (cwd, agent_name, setup) = (
+            launch.cwd.as_path(),
+            launch.agent.as_str(),
+            launch.setup_timeout,
+        );
+        let init = setup_step(
+            setup,
+            "initialize",
+            cx.send_request(
                 acp::InitializeRequest::new(ProtocolVersion::V1)
                     .client_capabilities(
                         acp::ClientCapabilities::new().fs(acp::FileSystemCapabilities::new()
@@ -675,26 +696,29 @@ impl AcpRuntime {
                         env!("CARGO_PKG_VERSION"),
                     )),
             )
-            .block_task()
-            .await
-            .map_err(|e| format!("initialize failed: {}", error_text(&e)))?;
+            .block_task(),
+        )
+        .await?;
         let images = init.agent_capabilities.prompt_capabilities.image;
         let can_load = init.agent_capabilities.load_session;
         let stored = self.stored_session_id();
         let mut session = None;
         if let (true, Some(id)) = (can_load, stored.as_ref()) {
             shared.replaying.store(true, Ordering::SeqCst);
-            let loaded = cx
-                .send_request(acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf()))
-                .block_task()
-                .await;
+            let loaded = setup_step(
+                setup,
+                "session/load",
+                cx.send_request(acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf()))
+                    .block_task(),
+            )
+            .await;
             shared.replaying.store(false, Ordering::SeqCst);
             match loaded {
                 Ok(_) => session = Some(acp::SessionId::new(id.clone())),
+                Err(e) if e.starts_with(NO_RESPONSE) => return Err(e),
                 Err(e) => self.record(vec![ChatEvent::Status {
                     text: format!(
-                        "{agent_name} couldn't resume the conversation ({}); starting a new one",
-                        error_text(&e)
+                        "{agent_name} couldn't resume the conversation ({e}); starting a new one"
                     ),
                 }]),
             }
@@ -709,11 +733,13 @@ impl AcpRuntime {
         let session = match session {
             Some(s) => s,
             None => {
-                let new = cx
-                    .send_request(acp::NewSessionRequest::new(cwd.to_path_buf()))
-                    .block_task()
-                    .await
-                    .map_err(|e| format!("session/new failed: {}", error_text(&e)))?;
+                let new = setup_step(
+                    setup,
+                    "session/new",
+                    cx.send_request(acp::NewSessionRequest::new(cwd.to_path_buf()))
+                        .block_task(),
+                )
+                .await?;
                 if let Err(e) = self.store_session_id(&new.session_id.0) {
                     eprintln!(
                         "vibe-core: storing the ACP session of {}: {e}",
@@ -749,10 +775,20 @@ impl AcpRuntime {
             // Before the prompt: the "before" snapshot of the turn's
             // worktree-wide run is taken while the agent is still thinking.
             let hooks = lock(&shared.mapper).begin_turn();
-            self.emit(Mapped {
-                hooks,
-                ..Mapped::default()
-            });
+            let mut applied = Vec::new();
+            for payload in hooks {
+                let (tx, rx) = oneshot::channel();
+                let _ = self.notices.send(AcpNotice::Hook {
+                    session_id: self.session_id.clone(),
+                    payload,
+                    applied: Some(tx),
+                });
+                applied.push(rx);
+            }
+            for rx in applied {
+                // Dropped unapplied (no telemetry): don't wait.
+                let _ = tokio::time::timeout(SNAPSHOT_WAIT, rx).await;
+            }
             *lock(&shared.turn) = Some(Instant::now());
             let request = cx
                 .send_request(acp::PromptRequest::new(session.clone(), blocks))
@@ -886,6 +922,22 @@ struct Exit {
     ended: Option<Mapped>,
 }
 
+/// One setup request, bounded by [`SETUP_TIMEOUT`].
+async fn setup_step<T>(
+    limit: Duration,
+    what: &str,
+    request: impl std::future::Future<Output = std::result::Result<T, agent_client_protocol::Error>>,
+) -> std::result::Result<T, String> {
+    match tokio::time::timeout(limit, request).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(format!("{what} failed: {}", error_text(&e))),
+        Err(_) => Err(format!(
+            "{NO_RESPONSE} to {what} within {:.1} s",
+            limit.as_secs_f32()
+        )),
+    }
+}
+
 /// A protocol error as text: its message, plus its data when that's a
 /// string (our handlers put the reason there).
 fn error_text(e: &agent_client_protocol::Error) -> String {
@@ -944,6 +996,47 @@ fn tail(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_that_never_answers_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (notices, _) = tokio::sync::broadcast::channel(64);
+        let chat = ChatRuntime::new("s", dir.path().join("state"), notices);
+        let rt = AcpRuntime::new("s", Arc::clone(&chat), dir.path().join("state"), tx);
+        rt.start(&AcpLaunch {
+            command: "sleep".into(),
+            args: vec!["30".into()],
+            cwd: dir.path().to_path_buf(),
+            path_env: None,
+            env: vec![],
+            agent: "mute".into(),
+            auto_approve: true,
+            setup_timeout: Duration::from_millis(300),
+        })
+        .unwrap();
+        assert_eq!(chat.status(), SessionStatus::Starting);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rt.is_running() {
+            assert!(Instant::now() < deadline, "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(chat.status(), SessionStatus::Idle);
+        let (log, _) = chat.history(None, 10).unwrap();
+        let errors: Vec<String> = log
+            .into_iter()
+            .filter_map(|e| match e.event {
+                ChatEvent::Error { message } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("didn't respond to initialize"),
+            "{errors:?}"
+        );
+        rt.stop().unwrap();
+    }
 
     #[test]
     fn uris_and_blocks() {

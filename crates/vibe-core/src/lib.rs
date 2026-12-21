@@ -24,7 +24,7 @@ pub mod ring;
 pub mod sessions;
 pub mod snapshot;
 
-pub use chat::ChatNotice;
+pub use chat::{AcpNotice, ChatNotice};
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;

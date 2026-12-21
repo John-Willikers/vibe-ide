@@ -233,10 +233,17 @@ pub fn edit_config_file(
     Ok(config)
 }
 
-/// Replace `path` with `bytes` via a temp file in the same directory
-/// (mode 0600 on unix), fsynced, then renamed over it.
+/// Replace `path` with `bytes` via a temp file in the same directory,
+/// fsynced, then renamed over it. If `path` is a symlink, its target is
+/// replaced (the link stays). An existing file keeps its permissions; a new
+/// one is owner-only (0600 on unix).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    let existing = fs::metadata(&path).ok().map(|m| m.permissions());
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
@@ -256,9 +263,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(&tmp)?;
+        if let Some(perms) = existing {
+            f.set_permissions(perms)?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)?;
+        fs::rename(&tmp, &path)?;
         if let Ok(d) = fs::File::open(&dir) {
             let _ = d.sync_all();
         }
@@ -364,6 +374,38 @@ args = ["--yes"]
         assert!(save_agent("", &AgentSpec::pty("ab", " ")).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_keeps_mode_and_follows_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles/vibe.toml");
+        fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        fs::write(&real, "default_agent = \"claude\"\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&real, state.join(CONFIG_FILE)).unwrap();
+        edit_config_file(&state, |t| set_default_agent(t, "gemini")).unwrap();
+        let link = state.join(CONFIG_FILE);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::read_to_string(&real).unwrap().contains("gemini"));
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let names: Vec<_> = fs::read_dir(dir.path().join("dotfiles"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["vibe.toml"]);
+    }
+
     #[test]
     fn inline_agents_table_is_converted() {
         let text = "agents = { aider = { command = \"aider\" } }\n";
@@ -391,18 +433,19 @@ args = ["--yes"]
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, [CONFIG_FILE]);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        // Missing file: created.
+        // Missing file: created, owner-only.
         let fresh = tempfile::tempdir().unwrap();
         edit_config_file(fresh.path(), |t| {
             save_agent(t, &AgentSpec::acp("g2", "gemini", &["--acp"]))
         })
         .unwrap();
-        assert!(fresh.path().join(CONFIG_FILE).is_file());
+        let created = fresh.path().join(CONFIG_FILE);
+        assert!(created.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

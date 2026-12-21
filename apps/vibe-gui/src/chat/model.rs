@@ -509,6 +509,12 @@ impl ChatLog {
 
     fn apply_live(&mut self, seq: u64, event: ChatEvent) -> Push {
         let next_ok = match self.last_seq() {
+            // A live-only plan update (not in the log): it carries the
+            // newest entry's seq. Shown, not kept.
+            Some(last) if seq == last && matches!(event, ChatEvent::Plan { .. }) => {
+                self.transcript.apply(event);
+                return Push::Applied;
+            }
             Some(last) if seq <= last => return Push::Duplicate,
             Some(last) => seq == last + 1,
             // An empty log: the first entry (0- or 1-based).
@@ -949,6 +955,17 @@ mod tests {
         assert_eq!(log.push(2, start("m", None)), Push::Duplicate);
         assert_eq!(log.push(5, text("m", "x")), Push::Gap);
         assert_eq!(log.last_seq(), Some(2));
+        // A live plan update carries the newest seq: shown, not logged.
+        let plan = ChatEvent::Plan {
+            entries: vec![PlanEntry {
+                content: "fix".into(),
+                status: vibe_proto::PlanStatus::Pending,
+            }],
+        };
+        assert_eq!(log.push(2, plan.clone()), Push::Applied);
+        assert_eq!(log.last_seq(), Some(2));
+        assert!(matches!(log.transcript().rows().last(), Some(Row::Plan(_))));
+        assert_eq!(log.push(1, plan), Push::Duplicate);
     }
 
     #[test]

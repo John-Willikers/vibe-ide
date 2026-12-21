@@ -36,6 +36,8 @@ pub struct Mapped {
     pub hooks: Vec<Value>,
     /// A new session title.
     pub title: Option<String>,
+    /// Events to show live but not log (a plan the next one replaces).
+    pub live: Vec<ChatEvent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,8 @@ pub struct AcpMapper {
     tools: HashMap<String, Tool>,
     next_write: u64,
     next_turn: u64,
+    /// The turn's latest plan, logged when the turn ends.
+    plan: Option<ChatEvent>,
     /// The hook id of the running turn's worktree-wide "Bash" run.
     turn: Option<String>,
 }
@@ -123,6 +127,7 @@ impl AcpMapper {
             tools: HashMap::new(),
             next_write: 0,
             next_turn: 0,
+            plan: None,
             turn: None,
         }
     }
@@ -203,8 +208,8 @@ impl AcpMapper {
             acp::SessionUpdate::AgentThoughtChunk(c) => self.chunk(c, PartKind::Thinking),
             acp::SessionUpdate::ToolCall(call) => self.tool_call(call),
             acp::SessionUpdate::ToolCallUpdate(u) => self.tool_update(u),
-            acp::SessionUpdate::Plan(plan) => Mapped {
-                events: vec![ChatEvent::Plan {
+            acp::SessionUpdate::Plan(plan) => {
+                let event = ChatEvent::Plan {
                     entries: plan
                         .entries
                         .into_iter()
@@ -217,9 +222,13 @@ impl AcpMapper {
                             },
                         })
                         .collect(),
-                }],
-                ..Mapped::default()
-            },
+                };
+                self.plan = Some(event.clone());
+                Mapped {
+                    live: vec![event],
+                    ..Mapped::default()
+                }
+            }
             acp::SessionUpdate::SessionInfoUpdate(info) => Mapped {
                 title: match info.title {
                     agent_client_protocol::schema::MaybeUndefined::Value(t)
@@ -571,6 +580,9 @@ impl AcpMapper {
             out.hooks.push(self.turn_hook("PostToolUse", &id));
         }
         out.hooks.push(self.stop_hook());
+        if let Some(plan) = self.plan.take() {
+            out.events.push(plan);
+        }
         let (subtype, interrupted, is_error) = match (&stop, &error) {
             (_, Some(_)) => ("error".to_string(), false, true),
             (Some(r), None) => {
@@ -819,8 +831,10 @@ mod tests {
             {"content": "a", "priority": "high", "status": "completed"},
             {"content": "b", "priority": "low", "status": "in_progress"},
             {"content": "c", "priority": "medium", "status": "pending"}]})));
+        // Shown live, not logged...
+        assert!(p.events.is_empty());
         assert_eq!(
-            p.events,
+            p.live,
             [ChatEvent::Plan {
                 entries: vec![
                     PlanEntry {
@@ -838,6 +852,17 @@ mod tests {
                 ]
             }]
         );
+        // ...until the turn ends: only the latest plan goes to the log.
+        let p2 = m.update(upd(json!({"sessionUpdate": "plan", "entries": [
+            {"content": "a", "priority": "high", "status": "completed"}]})));
+        let end = m.end_turn(Some(acp::StopReason::EndTurn), None, 1);
+        let plans: Vec<&ChatEvent> = end
+            .events
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::Plan { .. }))
+            .collect();
+        assert_eq!(plans, [&p2.live[0]]);
+        assert!(matches!(end.events.last(), Some(ChatEvent::TurnResult(_))));
         let t = m.update(upd(json!({"sessionUpdate": "session_info_update",
             "title": "Fix the bug"})));
         assert_eq!(t.title.as_deref(), Some("Fix the bug"));
