@@ -12,13 +12,15 @@ use gpui_component::{
     spinner::Spinner,
     tooltip::Tooltip,
 };
-use vibe_proto::{FileScope, SessionInfo};
+use vibe_proto::SessionInfo;
 
 use crate::logic;
 use crate::logic::files::{self, FileTone};
 use crate::session_view::status_dot;
 
-use super::{Center, MONO, SessionAction, Workspace, WorkspaceEvent};
+use super::center::ActiveTab;
+use super::{MONO, SessionAction, Workspace, WorkspaceEvent};
+use crate::diff_view::DiffTarget;
 
 fn file_tone_color(tone: FileTone, cx: &App) -> Hsla {
     let t = cx.theme();
@@ -273,27 +275,71 @@ impl Workspace {
                 )
                 .into_any_element();
         }
-        let scope = FileScope::Session {
-            session_id: s.id.clone(),
-        };
-        let open_path = match &self.center {
-            Center::File(fv) if fv.scope == scope => Some(fv.path.as_str()),
-            _ => None,
-        };
+        let active_tab = self
+            .center_session(cx)
+            .filter(|sid| sid == &s.id)
+            .and_then(|_| self.active_tab(cx));
+        let n = s.files.len();
+        let (adds, dels) = s
+            .files
+            .iter()
+            .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
+        let all_active = active_tab == Some(ActiveTab::All);
+        row = row.child(
+            h_flex()
+                .id("file-tab-all")
+                .flex_shrink_0()
+                .h(px(24.))
+                .px_2()
+                .gap_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .when(all_active, |el| el.bg(theme.secondary_active))
+                .when(!all_active, |el| {
+                    el.hover(|st| st.bg(theme.secondary_hover))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.open_diff(DiffTarget::All, cx)))
+                .child(
+                    Icon::new(IconName::LayoutDashboard)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_color(theme.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!(
+                            "All changes · {n} file{}",
+                            if n == 1 { "" } else { "s" }
+                        )),
+                )
+                .when_some(files::churn_label(adds, dels), |el, c| {
+                    el.child(div().text_color(theme.muted_foreground).child(c))
+                }),
+        );
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .mx_1()
+                .w(px(1.))
+                .h(px(16.))
+                .bg(theme.border),
+        );
         for (ix, f) in files::sorted_files(&s.files).into_iter().enumerate() {
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
-            let active = open_path == Some(f.path.as_str());
+            let active = active_tab.as_ref() == Some(&ActiveTab::File(f.path.clone()));
             let tip: SharedString = if dir.is_empty() {
                 f.path.clone().into()
             } else {
                 format!("{dir}/").into()
             };
             let path = f.path.clone();
-            let scope = scope.clone();
             row = row.child(
                 h_flex()
                     .id(("file-tab", ix))
+                    .flex_shrink_0()
                     .h(px(24.))
                     .px_2()
                     .gap_1p5()
@@ -303,8 +349,8 @@ impl Workspace {
                     .when(active, |el| el.bg(theme.secondary_active))
                     .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_file(scope.clone(), path.clone(), window, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_diff(DiffTarget::File(path.clone()), cx)
                     }))
                     .child(
                         div()

@@ -183,7 +183,7 @@ const SELECTION_BG: Rgb = Rgb {
 };
 
 /// `(family, fallbacks)` chosen once per process.
-fn font_choice(window: &Window) -> &'static (String, Vec<String>) {
+pub(crate) fn font_choice(window: &Window) -> &'static (String, Vec<String>) {
     static CHOICE: OnceLock<(String, Vec<String>)> = OnceLock::new();
     CHOICE.get_or_init(|| {
         let available = window.text_system().all_font_names();

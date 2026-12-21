@@ -17,7 +17,8 @@
 //! This module holds the state and the daemon message handling; the rest
 //! is split by area: [`sessions`] (create / restart / stop / end requests),
 //! [`explorer`] (`ListDir` trees and refreshes), [`center`] (the session
-//! panel or a file view), [`dialogs`] and [`chrome`] (header and tab rows).
+//! panel, a file view, a diff or an image, see [`crate::diff_view`]),
+//! [`dialogs`] and [`chrome`] (header and tab rows).
 
 mod center;
 mod chrome;
@@ -54,7 +55,7 @@ use sessions::SessionAction;
 
 /// Delay before the second `ListSessions` after a reconnect.
 const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
-const MONO: &str = "DejaVu Sans Mono";
+pub(crate) const MONO: &str = "DejaVu Sans Mono";
 
 /// Emitted to the app shell.
 #[derive(Debug, Clone)]
@@ -175,6 +176,7 @@ impl Workspace {
         self.backend = backend;
         // Terminals re-attach from their last offsets.
         self.terminals.set_backend(self.backend.clone(), cx);
+        self.center_set_backend(cx);
         self.resync_task = None;
         if reconnected {
             self.load_sessions(cx);
@@ -277,7 +279,7 @@ impl Workspace {
             .collect();
         let prev = std::mem::replace(&mut self.sessions, next);
         for id in gone {
-            self.forget_session(&id);
+            self.forget_session(&id, cx);
         }
         // Refresh the explorer of sessions whose changed files moved.
         let moved: Vec<String> = self
@@ -314,7 +316,7 @@ impl Workspace {
         }
         if ended {
             self.clock.forget(&id);
-            self.forget_session(&id);
+            self.forget_session(&id, cx);
         } else if files_moved {
             self.mark_dirty(&id);
         }
@@ -331,7 +333,7 @@ impl Workspace {
         }
     }
 
-    fn forget_session(&mut self, id: &str) {
+    fn forget_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.session_views.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
@@ -340,6 +342,11 @@ impl Workspace {
         self.dirty_scopes.remove(&key);
         if let Center::File(fv) = &self.center
             && fv.scope == key
+        {
+            self.center = Center::Session;
+        }
+        if let Center::Diff(_) | Center::Image(_) = &self.center
+            && self.center_session(cx).as_deref() == Some(id)
         {
             self.center = Center::Session;
         }
@@ -359,6 +366,7 @@ impl Workspace {
             self.center = Center::Session;
             self.ensure_explorer(cx);
         }
+        self.forward_files(cx);
         self.schedule_refresh(cx);
         cx.notify();
     }

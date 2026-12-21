@@ -24,6 +24,7 @@ mod view;
 use gpui::{App, KeyBinding, NoAction};
 
 pub use router::TerminalRouter;
+pub(crate) use view::font_choice;
 pub use view::{TerminalEvent, TerminalView};
 
 /// Key context of a focused terminal.

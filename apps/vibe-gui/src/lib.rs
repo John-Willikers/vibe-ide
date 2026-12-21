@@ -14,6 +14,7 @@
 pub mod app;
 pub mod backend;
 pub mod cli;
+pub mod diff_view;
 pub mod events;
 pub mod logic;
 pub mod modal;

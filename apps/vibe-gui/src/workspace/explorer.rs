@@ -17,7 +17,7 @@ use vibe_proto::{ClientMsg, FileScope, ServerMsg};
 use crate::backend::error_text;
 use crate::logic::explorer::{ExplorerTree, Row, Toggle};
 
-use super::{Center, Workspace};
+use super::Workspace;
 
 /// Coalesces explorer refreshes triggered by `SessionUpdated`.
 const EXPLORER_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -147,10 +147,7 @@ impl Workspace {
         let rows: Rc<Vec<Row>> = tree.map(ExplorerTree::rows).unwrap_or_default();
         let root_loading = tree.is_none_or(|t| !t.is_loaded("") && t.is_loading(""));
         let root_error = tree.and_then(|t| t.root_error()).map(str::to_string);
-        let open_path = match &self.center {
-            Center::File(fv) if fv.scope == scope => Some(fv.path.clone()),
-            _ => None,
-        };
+        let open_path = self.open_path_in(&scope, cx);
 
         let header = h_flex()
             .flex_shrink_0()
