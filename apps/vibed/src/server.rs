@@ -459,12 +459,22 @@ impl Server {
     }
 
     /// [`with_updates`](Self::with_updates) as `[updates]` in
-    /// `config.toml` says (`vibed serve`).
+    /// `config.toml` says (`vibed serve`). `VIBED_UPDATES=off` in the
+    /// environment turns polling off whatever the config says (tests and
+    /// scripts that run the real binary set it).
     pub fn with_config_updates(self) -> Self {
-        let opts = crate::updates::UpdaterOptions::from_config(
+        let mut opts = crate::updates::UpdaterOptions::from_config(
             &self.state.config.updates,
             &self.state.config.state_dir,
         );
+        if std::env::var(crate::updates::OFF_ENV).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        }) {
+            opts.enabled = false;
+        }
         self.with_updates(opts)
     }
 

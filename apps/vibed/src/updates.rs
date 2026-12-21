@@ -57,6 +57,8 @@ pub const KEEP: usize = 2;
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The installer download is killed after this long.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The first check runs this long after the daemon starts.
+pub const FIRST_CHECK: Duration = Duration::from_secs(5);
 /// Download progress is published at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// Release notes listed at most.
@@ -81,6 +83,9 @@ pub struct UpdaterOptions {
     /// Workflow file name, e.g. `ci.yml`.
     pub workflow: String,
     pub interval: Duration,
+    /// Wait this long after startup before the first check (a daemon
+    /// started only for a moment never asks GitHub).
+    pub first_check: Duration,
     /// The `gh` to run; `None`: found on the agent `PATH` (or a usual
     /// install location).
     pub gh: Option<PathBuf>,
@@ -99,6 +104,7 @@ impl UpdaterOptions {
             branch: c.branch.clone(),
             workflow: c.workflow.clone(),
             interval: Duration::from_secs(c.interval_mins.max(1) * 60),
+            first_check: FIRST_CHECK,
             gh: c.gh.as_ref().map(PathBuf::from),
             dir: state_dir.join("updates"),
             keep: KEEP,
@@ -136,6 +142,9 @@ pub struct Updater {
     /// Release notes per (from commit, to commit).
     notes: Mutex<HashMap<(String, String), Vec<String>>>,
 }
+
+/// `VIBED_UPDATES=off` keeps `vibed serve` from polling GitHub.
+pub const OFF_ENV: &str = "VIBED_UPDATES";
 
 /// Why updates are off, for clients that ask anyway.
 pub const OFF_TEXT: &str =
@@ -191,6 +200,7 @@ impl Updater {
         }
         let me = Arc::clone(self);
         Some(tokio::spawn(async move {
+            tokio::time::sleep(me.opts.first_check).await;
             loop {
                 me.check_now();
                 tokio::time::sleep(me.opts.interval).await;
@@ -1048,6 +1058,7 @@ mod tests {
                 branch: "master".into(),
                 workflow: "ci.yml".into(),
                 interval: Duration::from_secs(600),
+                first_check: Duration::ZERO,
                 gh: None,
                 dir: tmp.path().into(),
                 keep: KEEP,

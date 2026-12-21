@@ -10,6 +10,8 @@
 #      SETTINGS_SHOT_HOLD=N stops after opening the session and waits N
 #      seconds (DISPLAY and WID are printed) for poking around by hand.
 set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/xvfb.sh

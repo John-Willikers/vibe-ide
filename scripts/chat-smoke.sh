@@ -25,6 +25,8 @@
 #
 # Env: CHAT_SMOKE_KEEP=1 keeps the temp dir (vibed.log, chat.jsonl).
 set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TIMEOUT=${1:-300}
 command -v claude >/dev/null || { echo "chat-smoke: claude is not on PATH" >&2; exit 1; }

@@ -25,6 +25,8 @@
 #      (prints DISPLAY and the window id, for calibrating coordinates),
 #      FAKE_CLAUDE_PACE scales the fake's delays.
 set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/xvfb.sh

@@ -99,6 +99,7 @@ impl Fixture {
             branch: "master".into(),
             workflow: "ci.yml".into(),
             interval: Duration::from_secs(3600),
+            first_check: Duration::ZERO,
             gh: Some(self.path().join("bin/gh")),
             dir: self.updates(),
             keep: 2,

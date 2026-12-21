@@ -17,6 +17,8 @@
 #      GUI_SHOT_EXTRA=1 adds: validation error in the dialog (04), Escape,
 #      "Add existing folder" with an external repo (05), search (06).
 set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/xvfb.sh
