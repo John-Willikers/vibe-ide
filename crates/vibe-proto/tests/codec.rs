@@ -572,6 +572,14 @@ fn server_samples() -> Vec<ServerMsg> {
         suggested_body: "Generated in Vibe IDE".into(),
         pr_url: None,
         merged: false,
+        large_files: vec![LargeFile {
+            path: "data/dump.sql".into(),
+            bytes: 9 << 20,
+        }],
+        uncommitted_dirs: vec![DirCount {
+            path: "node_modules/".into(),
+            files: 1234,
+        }],
     })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),

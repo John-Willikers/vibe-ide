@@ -613,6 +613,8 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             session_id,
             cleanup,
         } => {
+            // Never pull the worktree out from under a running merge.
+            let _merging = state.merging.session(&session_id)?;
             sessions.end(&session_id, cleanup)?;
             ServerMsg::Ok
         }

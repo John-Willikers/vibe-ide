@@ -592,6 +592,34 @@ pub struct MergePreview {
     pub pr_url: Option<String>,
     /// The session was already merged (locally or its PR).
     pub merged: bool,
+    /// Uncommitted files over [`LARGE_FILE_BYTES`] that a merge would
+    /// commit, biggest first: candidates for `.gitignore`.
+    pub large_files: Vec<LargeFile>,
+    /// When more than [`MANY_UNCOMMITTED`] files are uncommitted, where they
+    /// are: uncommitted files per top-level directory, most first (at most
+    /// 10; root-level files aren't counted). Empty otherwise.
+    pub uncommitted_dirs: Vec<DirCount>,
+}
+
+/// Uncommitted file size above which [`MergePreview::large_files`] warns.
+pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Uncommitted file count above which [`MergePreview::uncommitted_dirs`]
+/// is filled.
+pub const MANY_UNCOMMITTED: u32 = 200;
+
+/// A big file in a [`MergePreview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargeFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// Uncommitted files under one top-level path in a [`MergePreview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirCount {
+    /// Top-level directory, with a trailing `/`.
+    pub path: String,
+    pub files: u32,
 }
 
 /// State of a GitHub pull request.

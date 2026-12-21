@@ -24,22 +24,29 @@
 //! `vibe_core::agent_env`) and runs with prompts disabled and a timeout.
 //! Every step that can fail for a user-fixable reason (dirty checkout,
 //! conflicts, push or gh errors) is reported as `ok: false` with a message
-//! rather than as a protocol error. One merge operation per session runs at
-//! a time; a second one gets `Conflict`.
+//! rather than as a protocol error.
+//!
+//! Locks: one merge operation (`Merge`, `MergePr`) per session at a time; a
+//! second one, or an `EndSession` meanwhile, gets `Conflict` ("merge in
+//! progress"). Operations that touch a main checkout (local merges, the
+//! pull after `MergePr`) also hold a per-repo lock, so two sessions of one
+//! project never merge into it at once: the second local merge gets
+//! `ok: false` saying another merge is running. Push and pull are killed
+//! after `vibe_git::NETWORK_TIMEOUT`, `gh` after [`GH_TIMEOUT`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vibe_core::{CoreError, FilesSummary};
-use vibe_git::{CliGit, GitBackend, GitError};
+use vibe_git::{CliGit, GitBackend, GitError, NETWORK_TIMEOUT, output_with_timeout};
 use vibe_proto::{
-    ArchivedSession, ChangedFile, ErrorCode, MergePreview, MergeResult, MergeStrategy, PrCheck,
-    PrMergeMethod, PrMergeable, PrState, PrStatus, SessionInfo,
+    ArchivedSession, ChangedFile, DirCount, ErrorCode, LARGE_FILE_BYTES, LargeFile,
+    MANY_UNCOMMITTED, MergePreview, MergeResult, MergeStrategy, PrCheck, PrMergeMethod,
+    PrMergeable, PrState, PrStatus, SessionInfo,
 };
 
 use crate::server::State;
@@ -81,36 +88,50 @@ impl From<GitError> for MergeFail {
 
 type Result<T> = std::result::Result<T, MergeFail>;
 
-/// Sessions with a merge operation in flight.
+/// Sessions and main checkouts with a merge operation in flight.
 #[derive(Debug, Default)]
 pub(crate) struct MergeLocks(Mutex<HashSet<String>>);
 
-/// Held while a session's merge operation runs.
-struct MergeGuard<'a> {
+/// Held while a merge operation runs; released on drop.
+#[derive(Debug)]
+pub(crate) struct MergeGuard<'a> {
     locks: &'a MergeLocks,
-    id: String,
+    key: String,
 }
 
 impl MergeLocks {
-    fn take(&self, id: &str) -> Result<MergeGuard<'_>> {
+    /// `None` if `key` is held already.
+    fn try_take(&self, key: String) -> Option<MergeGuard<'_>> {
         let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !set.insert(id.to_string()) {
-            return Err(MergeFail::new(
+        // Lazily (`then`, not `then_some`): a guard built for a busy key
+        // would be dropped right here, with the set locked, and its `Drop`
+        // would deadlock on the set (and release the holder's key).
+        set.insert(key.clone())
+            .then(|| MergeGuard { locks: self, key })
+    }
+
+    /// The session's lock, or `Conflict` "merge in progress".
+    pub(crate) fn session(&self, id: &str) -> Result<MergeGuard<'_>> {
+        self.try_take(format!("session:{id}")).ok_or_else(|| {
+            MergeFail::new(
                 ErrorCode::Conflict,
-                format!("a merge of session {id} is already running"),
-            ));
-        }
-        Ok(MergeGuard {
-            locks: self,
-            id: id.to_string(),
+                format!("merge in progress for session {id}; try again when it finishes"),
+            )
         })
+    }
+
+    /// The lock of the main checkout at `repo`, `None` while another merge
+    /// into it runs.
+    fn repo(&self, repo: &Path) -> Option<MergeGuard<'_>> {
+        let canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+        self.try_take(format!("repo:{}", canon.display()))
     }
 }
 
 impl Drop for MergeGuard<'_> {
     fn drop(&mut self) {
         let mut set = self.locks.0.lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&self.id);
+        set.remove(&self.key);
     }
 }
 
@@ -157,12 +178,19 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let git = CliGit;
     let files = git.changed_files(&c.worktree, &c.base)?;
     let ahead_commits = git.count_commits(&c.worktree, &c.base, "HEAD")?;
-    let uncommitted_files = git.uncommitted_count(&c.worktree)?;
+    let uncommitted = git.uncommitted_paths(&c.worktree)?;
+    let uncommitted_files = u32::try_from(uncommitted.len()).unwrap_or(u32::MAX);
     let snapshot = git.snapshot_commit(&c.worktree)?;
     let check = git.merge_check(&c.repo, &c.base, &snapshot)?;
-    let remote_url = git.remote_url(&c.repo, REMOTE)?;
+    let remote_url = git.remote_url(&c.repo, REMOTE)?.map(|u| redact_url(&u));
     let merge = state.sessions.merge_state(session_id)?;
     Ok(MergePreview {
+        large_files: large_files(&c.worktree, &uncommitted),
+        uncommitted_dirs: if uncommitted_files > MANY_UNCOMMITTED {
+            dir_counts(&uncommitted)
+        } else {
+            Vec::new()
+        },
         session_id: session_id.to_string(),
         base: c.base.clone(),
         branch: c.info.branch.clone(),
@@ -187,7 +215,7 @@ pub(crate) fn merge(
     session_id: &str,
     strategy: MergeStrategy,
 ) -> Result<MergeResult> {
-    let _guard = state.merging.take(session_id)?;
+    let _guard = state.merging.session(session_id)?;
     let c = ctx(state, session_id)?;
     match strategy {
         MergeStrategy::Local => {
@@ -209,6 +237,15 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
     let git = CliGit;
     let sid = &c.info.id;
     let repo = c.repo.display();
+    let Some(_repo_guard) = state.merging.repo(&c.repo) else {
+        return Ok(result(
+            sid,
+            false,
+            format!(
+                "Another session is merging into the main checkout at {repo} right now. Try again when it finishes."
+            ),
+        ));
+    };
     match git.current_branch(&c.repo)? {
         Some(b) if b == c.base => {}
         found => {
@@ -323,7 +360,7 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
             format!("Nothing to merge: {} has no changes.", c.info.branch),
         ));
     }
-    if let Err(e) = git.push_branch(&c.worktree, REMOTE, &c.info.branch) {
+    if let Err(e) = git.push_branch(&c.worktree, REMOTE, &c.info.branch, NETWORK_TIMEOUT) {
         return Ok(result(
             sid,
             false,
@@ -340,17 +377,15 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
             )
         });
     }
-    let args: [&OsStr; 10] = [
-        "pr".as_ref(),
-        "create".as_ref(),
-        "--base".as_ref(),
-        c.base.as_ref(),
-        "--head".as_ref(),
-        c.info.branch.as_ref(),
-        "--title".as_ref(),
-        title.as_ref(),
-        "--body".as_ref(),
-        body.as_ref(),
+    // `--flag=value`, so a title or body starting with '-' is never read
+    // as an option.
+    let args = [
+        "pr".to_string(),
+        "create".to_string(),
+        format!("--base={}", c.base),
+        format!("--head={}", c.info.branch),
+        format!("--title={title}"),
+        format!("--body={body}"),
     ];
     let out = match run_gh(state, &gh, &c.worktree, &args) {
         Ok(out) => out,
@@ -427,7 +462,7 @@ pub(crate) fn merge_pr(
     session_id: &str,
     method: PrMergeMethod,
 ) -> Result<MergeResult> {
-    let _guard = state.merging.take(session_id)?;
+    let _guard = state.merging.session(session_id)?;
     let (url, _, dir) = pr_of(state, session_id)?;
     let Some(gh) = gh_path(state) else {
         return Ok(result(
@@ -470,9 +505,15 @@ pub(crate) fn merge_pr(
     // Best effort: bring the main checkout's base up to date.
     if let Ok(c) = ctx(state, session_id) {
         let git = CliGit;
+        let repo_guard = state.merging.repo(&c.repo);
         let on_base = git.current_branch(&c.repo).ok().flatten().as_deref() == Some(&c.base);
-        if on_base && git.is_clean(&c.repo).unwrap_or(false) {
-            match git.pull_ff(&c.repo, REMOTE, &c.base) {
+        if repo_guard.is_none() {
+            message.push_str(&format!(
+                " Didn't pull {} in the main checkout: another merge into it is running.",
+                c.base
+            ));
+        } else if on_base && git.is_clean(&c.repo).unwrap_or(false) {
+            match git.pull_ff(&c.repo, REMOTE, &c.base, NETWORK_TIMEOUT) {
                 Ok(()) => message.push_str(&format!(" Pulled {} in the main checkout.", c.base)),
                 Err(e) => message.push_str(&format!(
                     " Could not pull {} in the main checkout: {}",
@@ -569,44 +610,6 @@ fn run_gh<S: AsRef<OsStr>>(
     output_with_timeout(cmd, GH_TIMEOUT)
 }
 
-/// `cmd.output()`, but killed (and an error) after `timeout`.
-fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Output> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let drain = |mut r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
-            buf
-        })
-    };
-    let stdout = drain(Box::new(child.stdout.take().expect("piped stdout")));
-    let stderr = drain(Box::new(child.stderr.take().expect("piped stderr")));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("timed out after {}s", timeout.as_secs()),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    Ok(Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
-}
-
 /// Parse `gh pr view --json state,mergeable,statusCheckRollup,url`.
 pub fn parse_pr_view(session_id: &str, json: &[u8]) -> std::result::Result<PrStatus, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
@@ -672,6 +675,55 @@ pub fn parse_pr_view(session_id: &str, json: &[u8]) -> std::result::Result<PrSta
         mergeable,
         checks,
     })
+}
+
+// ---- preview warnings ----------------------------------------------------
+
+/// Uncommitted files over [`LARGE_FILE_BYTES`], biggest first.
+fn large_files(worktree: &Path, uncommitted: &[String]) -> Vec<LargeFile> {
+    let mut big: Vec<LargeFile> = uncommitted
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::symlink_metadata(worktree.join(p)).ok()?;
+            (meta.is_file() && meta.len() > LARGE_FILE_BYTES).then(|| LargeFile {
+                path: p.clone(),
+                bytes: meta.len(),
+            })
+        })
+        .collect();
+    big.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    big
+}
+
+/// Uncommitted files per top-level directory (`dir/`), most first, at
+/// most 10. Root-level files aren't counted.
+pub fn dir_counts(paths: &[String]) -> Vec<DirCount> {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for (dir, _) in paths.iter().filter_map(|p| p.split_once('/')) {
+        *counts.entry(format!("{dir}/")).or_default() += 1;
+    }
+    let mut v: Vec<DirCount> = counts
+        .into_iter()
+        .map(|(path, files)| DirCount { path, files })
+        .collect();
+    v.sort_by(|a, b| b.files.cmp(&a.files).then_with(|| a.path.cmp(&b.path)));
+    v.truncate(10);
+    v
+}
+
+/// `url` without credentials: `https://user:token@host/x` -> `https://host/x`.
+/// scp-like `user@host:path` remotes carry a login name, not a secret, and
+/// are kept as they are.
+pub fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{}{}", &url[..scheme_end + 3], &rest[at + 1..]),
+        None => url.to_string(),
+    }
 }
 
 // ---- text ----------------------------------------------------------------
@@ -820,6 +872,70 @@ mod tests {
             Some("https://github.com/o/r/pull/9")
         );
         assert_eq!(find_url("nothing here"), None);
+    }
+
+    #[test]
+    fn a_busy_lock_is_refused_and_kept() {
+        let locks = MergeLocks::default();
+        let held = locks.session("a").unwrap();
+        assert_eq!(locks.session("a").unwrap_err().code, ErrorCode::Conflict);
+        // The refusal didn't release the holder's lock.
+        assert!(locks.session("a").is_err());
+        assert!(locks.session("b").is_ok());
+        let repo = locks.repo(Path::new("/nonexistent/repo")).unwrap();
+        assert!(locks.repo(Path::new("/nonexistent/repo")).is_none());
+        drop((held, repo));
+        assert!(locks.session("a").is_ok());
+        assert!(locks.repo(Path::new("/nonexistent/repo")).is_some());
+    }
+
+    #[test]
+    fn redacts_credentials_from_remote_urls() {
+        assert_eq!(
+            redact_url("https://user:ghp_secret@github.com/o/r.git"),
+            "https://github.com/o/r.git"
+        );
+        assert_eq!(
+            redact_url("https://tok@github.com/o/r"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(
+            redact_url("ssh://git@host:22/o/r.git"),
+            "ssh://host:22/o/r.git"
+        );
+        assert_eq!(
+            redact_url("https://github.com/o/r@x"),
+            "https://github.com/o/r@x"
+        );
+        assert_eq!(
+            redact_url("git@github.com:o/r.git"),
+            "git@github.com:o/r.git"
+        );
+        assert_eq!(redact_url("/srv/git/r.git"), "/srv/git/r.git");
+    }
+
+    #[test]
+    fn counts_uncommitted_files_per_top_level_dir() {
+        let mut paths: Vec<String> = (0..12).map(|i| format!("node_modules/m{i}/x.js")).collect();
+        paths.extend(["a.txt".into(), "src/x.rs".into(), "src/y.rs".into()]);
+        let c = dir_counts(&paths);
+        assert_eq!(
+            c[0],
+            DirCount {
+                path: "node_modules/".into(),
+                files: 12
+            }
+        );
+        assert_eq!(
+            c[1],
+            DirCount {
+                path: "src/".into(),
+                files: 2
+            }
+        );
+        assert_eq!(c.len(), 2, "root files aren't counted");
+        let many: Vec<String> = (0..15).map(|i| format!("d{i:02}/f")).collect();
+        assert_eq!(dir_counts(&many).len(), 10);
     }
 
     #[test]

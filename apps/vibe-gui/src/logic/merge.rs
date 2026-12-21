@@ -16,6 +16,64 @@ pub enum Strategy {
     PullRequest,
 }
 
+/// Warning about what a merge would commit: big files, or a flood of
+/// uncommitted files (e.g. a build directory missing from `.gitignore`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkWarning {
+    pub headline: String,
+    /// One line per large file / busy directory.
+    pub lines: Vec<String>,
+}
+
+/// `None` when the preview has nothing to warn about.
+pub fn bulk_warning(p: &MergePreview) -> Option<BulkWarning> {
+    let mut lines: Vec<String> = p
+        .large_files
+        .iter()
+        .map(|f| format!("{}  ({})", f.path, human_bytes(f.bytes)))
+        .collect();
+    lines.extend(p.uncommitted_dirs.iter().map(|d| {
+        format!(
+            "{}  ({} file{})",
+            d.path,
+            d.files,
+            if d.files == 1 { "" } else { "s" }
+        )
+    }));
+    let headline = match (p.large_files.len(), p.uncommitted_dirs.is_empty()) {
+        (0, true) => return None,
+        (0, false) => format!(
+            "{} uncommitted files would be committed",
+            p.uncommitted_files
+        ),
+        (n, true) => format!(
+            "{n} large file{} would be committed",
+            if n == 1 { "" } else { "s" }
+        ),
+        (n, false) => format!(
+            "{} uncommitted files, {n} of them large, would be committed",
+            p.uncommitted_files
+        ),
+    };
+    Some(BulkWarning {
+        headline: format!("{headline}. Add them to .gitignore first if they don't belong in git."),
+        lines,
+    })
+}
+
+/// `5.2 MB`-style size (powers of 1024, one decimal from MB up).
+pub fn human_bytes(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    match n {
+        n if n >= GB => format!("{:.1} GB", n as f64 / GB as f64),
+        n if n >= MB => format!("{:.1} MB", n as f64 / MB as f64),
+        n if n >= KB => format!("{} KB", n / KB),
+        n => format!("{n} B"),
+    }
+}
+
 /// The header's "Merge…" button: something to merge, or a PR to follow.
 pub fn merge_button_enabled(changed_files: usize, has_pr: bool) -> bool {
     changed_files > 0 || has_pr
@@ -272,7 +330,50 @@ mod tests {
             suggested_body: "body".into(),
             pr_url: None,
             merged: false,
+            large_files: vec![],
+            uncommitted_dirs: vec![],
         }
+    }
+
+    #[test]
+    fn bulk_warnings() {
+        use vibe_proto::{DirCount, LargeFile};
+        assert_eq!(bulk_warning(&preview()), None);
+        let mut p = preview();
+        p.large_files = vec![LargeFile {
+            path: "dump.sql".into(),
+            bytes: 6 << 20,
+        }];
+        let w = bulk_warning(&p).unwrap();
+        assert!(w.headline.starts_with("1 large file would be committed."));
+        assert!(w.headline.contains(".gitignore"));
+        assert_eq!(w.lines, ["dump.sql  (6.0 MB)"]);
+        p.uncommitted_files = 240;
+        p.uncommitted_dirs = vec![DirCount {
+            path: "node_modules/".into(),
+            files: 238,
+        }];
+        let w = bulk_warning(&p).unwrap();
+        assert!(
+            w.headline
+                .starts_with("240 uncommitted files, 1 of them large")
+        );
+        assert_eq!(w.lines[1], "node_modules/  (238 files)");
+        p.large_files.clear();
+        assert!(
+            bulk_warning(&p)
+                .unwrap()
+                .headline
+                .starts_with("240 uncommitted files would be committed.")
+        );
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024 + 300_000), "5.3 MB");
+        assert_eq!(human_bytes(3 << 30), "3.0 GB");
     }
 
     fn check(status: &str, conclusion: &str) -> PrCheck {

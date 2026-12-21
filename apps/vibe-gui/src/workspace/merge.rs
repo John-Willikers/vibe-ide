@@ -605,7 +605,8 @@ impl Workspace {
         if let Some(preview) = &p.preview {
             col = col
                 .child(self.render_merge_summary(preview, cx))
-                .child(self.render_conflicts(preview, &p.conflicts, cx));
+                .child(self.render_conflicts(preview, &p.conflicts, cx))
+                .children(rules::bulk_warning(preview).map(|w| bulk_box(w, cx)));
             col = match &p.stage {
                 Stage::Form => col.child(self.render_merge_form(p, preview, cx)),
                 Stage::LocalMerged { message } => col
@@ -1176,6 +1177,35 @@ fn archived_row(ix: usize, a: &ArchivedSession, cx: &gpui::App) -> AnyElement {
                     )
                 }),
         )
+        .into_any_element()
+}
+
+/// Yellow box listing large files / busy directories a merge would commit.
+fn bulk_box(w: rules::BulkWarning, cx: &gpui::App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(theme.warning.opacity(0.12))
+        .text_sm()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .text_color(theme.warning)
+                .child(Icon::new(IconName::TriangleAlert).small().flex_shrink_0())
+                .child(div().flex_1().min_w_0().child(w.headline)),
+        )
+        .children(w.lines.into_iter().map(|l| {
+            div()
+                .pl_6()
+                .font_family(MONO)
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(l)
+        }))
         .into_any_element()
 }
 

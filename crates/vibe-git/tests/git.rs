@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 
 use tempfile::TempDir;
-use vibe_git::{Blob, CliGit, GitBackend, GitError, MergeCheck};
+use vibe_git::{Blob, CliGit, GitBackend, GitError, MergeCheck, NETWORK_TIMEOUT};
 use vibe_proto::{ChangedFile, FileStatus};
 
 static ENV: Once = Once::new();
@@ -828,17 +828,25 @@ fn snapshot_commit_drives_a_merge_check_with_uncommitted_conflicts() {
 }
 
 #[test]
-fn uncommitted_count_and_is_clean() {
+fn uncommitted_paths_and_is_clean() {
     let (_tmp, _repo, wt) = repo_with_worktree();
-    assert_eq!(CliGit.uncommitted_count(&wt).unwrap(), 0);
+    assert!(CliGit.uncommitted_paths(&wt).unwrap().is_empty());
     assert!(CliGit.is_clean(&wt).unwrap());
     write(&wt, "u/one.txt", "1\n");
     write(&wt, "u/two.txt", "2\n");
-    assert_eq!(CliGit.uncommitted_count(&wt).unwrap(), 2);
+    assert_eq!(
+        CliGit.uncommitted_paths(&wt).unwrap(),
+        ["u/one.txt", "u/two.txt"]
+    );
     assert!(CliGit.is_clean(&wt).unwrap(), "untracked files don't count");
     git(&wt, &["mv", "rename_me.txt", "renamed.txt"]);
     write(&wt, "modify.txt", "changed\n");
-    assert_eq!(CliGit.uncommitted_count(&wt).unwrap(), 4);
+    let mut paths = CliGit.uncommitted_paths(&wt).unwrap();
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["modify.txt", "renamed.txt", "u/one.txt", "u/two.txt"]
+    );
     assert!(!CliGit.is_clean(&wt).unwrap());
 }
 
@@ -906,7 +914,9 @@ fn remote_url_push_and_pull_ff() {
 
     write(&wt, "pushed.txt", "p\n");
     commit_all(&wt, "to push");
-    CliGit.push_branch(&wt, "origin", "s1").unwrap();
+    CliGit
+        .push_branch(&wt, "origin", "s1", NETWORK_TIMEOUT)
+        .unwrap();
     assert_eq!(
         git(&bare, &["rev-parse", "s1"]),
         git(&wt, &["rev-parse", "HEAD"])
@@ -930,10 +940,60 @@ fn remote_url_push_and_pull_ff() {
     );
     git(&other, &["merge", "-q", "--ff-only", "origin/s1"]);
     git(&other, &["push", "-q", "origin", "master"]);
-    CliGit.pull_ff(&repo, "origin", "master").unwrap();
+    CliGit
+        .pull_ff(&repo, "origin", "master", NETWORK_TIMEOUT)
+        .unwrap();
     assert!(repo.join("pushed.txt").exists());
 
     // Push errors surface (no such remote).
-    let err = CliGit.push_branch(&wt, "nowhere", "s1").unwrap_err();
+    let err = CliGit
+        .push_branch(&wt, "nowhere", "s1", NETWORK_TIMEOUT)
+        .unwrap_err();
     assert!(matches!(err, GitError::Command { .. }), "{err:?}");
+}
+
+#[test]
+fn output_with_timeout_kills_the_whole_group() {
+    setup();
+    let ok = vibe_git::output_with_timeout(
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", "printf out; printf err >&2"]);
+            c
+        },
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(ok.status.success());
+    assert_eq!((&ok.stdout[..], &ok.stderr[..]), (&b"out"[..], &b"err"[..]));
+
+    // A grandchild holding the pipes open must not stall the timeout.
+    let started = std::time::Instant::now();
+    let mut c = Command::new("sh");
+    c.args(["-c", "sleep 30 & sleep 30"]);
+    let err = vibe_git::output_with_timeout(c, std::time::Duration::from_millis(300)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn push_and_pull_time_out_on_a_hung_remote() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    // An ssh "client" that never answers (core.sshCommand is respected).
+    git(&repo, &["config", "core.sshCommand", "sleep 30 #"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", "ssh://hung.invalid/repo.git"],
+    );
+    let t = std::time::Duration::from_millis(500);
+    let started = std::time::Instant::now();
+    let err = CliGit.push_branch(&wt, "origin", "s1", t).unwrap_err();
+    assert!(
+        matches!(&err, GitError::TimedOut { command, after }
+            if command.starts_with("git push") && *after == t),
+        "{err:?}"
+    );
+    let err = CliGit.pull_ff(&repo, "origin", "master", t).unwrap_err();
+    assert!(matches!(err, GitError::TimedOut { .. }), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

@@ -12,8 +12,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use vibe_proto::{ChangedFile, FileStatus};
+
+/// How long a network git command (push, pull) may run.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Identity used for commits vibed makes when the user has none configured.
 const FALLBACK_NAME: &str = "Vibe IDE";
@@ -62,6 +66,8 @@ pub enum GitError {
     /// option, or (for worktree bases) does not name a commit.
     #[error("invalid ref: {0:?}")]
     InvalidRef(String),
+    #[error("{command} timed out after {}s", .after.as_secs())]
+    TimedOut { command: String, after: Duration },
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -147,8 +153,9 @@ pub trait GitBackend: Send + Sync {
     /// use it for dry runs like [`merge_check`](Self::merge_check).
     fn snapshot_commit(&self, worktree: &Path) -> Result<String>;
     /// Paths `git status` reports in `dir`: modified, staged, deleted and
-    /// untracked (non-ignored).
-    fn uncommitted_count(&self, dir: &Path) -> Result<u32>;
+    /// untracked (non-ignored, every file of an untracked directory), in
+    /// git's order. Renames report the new path.
+    fn uncommitted_paths(&self, dir: &Path) -> Result<Vec<String>>;
     /// True when no tracked file in `dir` differs from HEAD (index or
     /// working tree). Untracked files don't count.
     fn is_clean(&self, dir: &Path) -> Result<bool>;
@@ -157,10 +164,12 @@ pub trait GitBackend: Send + Sync {
     /// URL of `remote`, `None` if there is no such remote.
     fn remote_url(&self, repo: &Path, remote: &str) -> Result<Option<String>>;
     /// `git push -u <remote> <branch>` (no prompts: a missing credential is
-    /// an error, never a hang).
-    fn push_branch(&self, dir: &Path, remote: &str, branch: &str) -> Result<()>;
-    /// `git pull --ff-only <remote> <branch>` in `repo`.
-    fn pull_ff(&self, repo: &Path, remote: &str, branch: &str) -> Result<()>;
+    /// an error, never a hang), killed with [`GitError::TimedOut`] after
+    /// `timeout` (vibed uses [`NETWORK_TIMEOUT`]).
+    fn push_branch(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
+    /// `git pull --ff-only <remote> <branch>` in `repo`, with a timeout like
+    /// [`push_branch`](Self::push_branch).
+    fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
 }
 
 /// A file's contents at some revision, see [`GitBackend::file_at_limited`].
@@ -957,21 +966,23 @@ impl GitBackend for CliGit {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    fn uncommitted_count(&self, dir: &Path) -> Result<u32> {
+    fn uncommitted_paths(&self, dir: &Path) -> Result<Vec<String>> {
         let out = run(
             dir,
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
         )?;
         // Records are "XY path\0", renames add "\0<from>".
-        let mut count = 0u32;
+        let mut paths = Vec::new();
         let mut fields = out.split(|&b| b == 0).filter(|f| !f.is_empty());
         while let Some(rec) = fields.next() {
-            count += 1;
+            if rec.len() > 3 {
+                paths.push(String::from_utf8_lossy(&rec[3..]).into_owned());
+            }
             if matches!(rec.first(), Some(b'R') | Some(b'C')) {
                 fields.next();
             }
         }
-        Ok(count)
+        Ok(paths)
     }
 
     fn is_clean(&self, dir: &Path) -> Result<bool> {
@@ -1005,30 +1016,87 @@ impl GitBackend for CliGit {
         Err(command_error(repo, &["remote", "get-url", remote], &out))
     }
 
-    fn push_branch(&self, dir: &Path, remote: &str, branch: &str) -> Result<()> {
+    fn push_branch(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
         check_ref(remote)?;
         check_ref(branch)?;
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let args = ["push", "--porcelain", "-u", remote, refspec.as_str()];
-        let out = run_with_stdin(dir, &args, &[], &no_prompt_ssh(dir))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(command_error(dir, &args, &out))
-        }
+        run_network(dir, &args, timeout)
     }
 
-    fn pull_ff(&self, repo: &Path, remote: &str, branch: &str) -> Result<()> {
+    fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
         check_ref(remote)?;
         check_ref(branch)?;
         let args = ["pull", "-q", "--ff-only", "--no-rebase", remote, branch];
-        let out = run_with_stdin(repo, &args, &[], &no_prompt_ssh(repo))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(command_error(repo, &args, &out))
-        }
+        run_network(repo, &args, timeout)
     }
+}
+
+/// A network git command: no ssh prompts, killed after `timeout`.
+fn run_network(dir: &Path, args: &[&str], timeout: Duration) -> Result<()> {
+    let mut cmd = git_cmd(dir, args);
+    for (k, v) in no_prompt_ssh(dir) {
+        cmd.env(k, v);
+    }
+    match output_with_timeout(cmd, timeout) {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(command_error(dir, args, &out)),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(GitError::TimedOut {
+            command: format!("git {}", args.join(" ")),
+            after: timeout,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `cmd.output()` with stdin closed, but killed after `timeout` (an
+/// [`std::io::ErrorKind::TimedOut`] error). On unix the command runs in
+/// its own process group and the whole group is killed, so helpers it
+/// started (ssh, credential helpers) can't keep it alive.
+pub fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Output> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let stderr = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: plain syscall on the group we created above.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // The readers finish once the last group member is gone;
+            // don't wait for them.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs_f32()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// Run git with `stdin` fed to it and extra environment variables.
