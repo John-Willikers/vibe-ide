@@ -90,9 +90,12 @@ impl Config {
         Ok(config)
     }
 
-    /// The daemon socket for this state dir; see [`crate::socket`].
-    pub fn socket_path(&self) -> PathBuf {
-        crate::socket::socket_path(&self.state_dir)
+    /// The daemon socket to bind or connect to for this state dir, via
+    /// [`crate::socket::prepare_socket_path`]: if it is the `/tmp` fallback,
+    /// its directory is created 0700 if missing and must otherwise be ours
+    /// and private, else this errors.
+    pub fn socket_path(&self) -> Result<PathBuf> {
+        crate::socket::prepare_socket_path(&self.state_dir)
     }
 
     /// `projects_root/.worktrees`.

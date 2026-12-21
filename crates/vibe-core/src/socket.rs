@@ -10,8 +10,15 @@
 //!
 //! `<hash>` is a stable FNV-1a hash of the absolute state dir, so the daemon
 //! and every client agree on the path without talking to each other. Both
-//! sides must use [`prepare_socket_path`] (or [`socket_path`] when nothing
-//! should be created), never build the path themselves.
+//! sides must use [`prepare_socket_path`] (or `Config::socket_path`, which
+//! calls it) before binding or connecting, never build the path themselves.
+//!
+//! Note: which fallback is chosen depends on `XDG_RUNTIME_DIR` (set, absolute
+//! and short enough). The daemon and its clients must therefore see the same
+//! `XDG_RUNTIME_DIR`; e.g. a daemon started from a desktop session and a
+//! client in an ssh session without it would look in different places.
+//! `vibed attach` sidesteps this for remote clients, since it resolves the
+//! path itself on the daemon's host.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -27,21 +34,37 @@ pub const SOCKET_FILE: &str = "vibed.sock";
 /// Longest socket path that fits `sun_path` (108 bytes minus the NUL).
 pub const MAX_SOCKET_PATH: usize = 107;
 
-/// The socket path for `state_dir` (see the module docs). Pure: touches
-/// nothing on disk. Prefer [`prepare_socket_path`] before binding or
-/// connecting, which also checks the fallback directory is private.
+/// Base directory of the last-resort fallback.
+const TMP_BASE: &str = "/tmp";
+
+/// The socket path for `state_dir` (see the module docs), for display and
+/// diagnostics only. It checks nothing, so never bind or connect with it:
+/// use [`prepare_socket_path`].
 pub fn socket_path(state_dir: &Path) -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    resolve(state_dir, runtime_dir.as_deref(), euid()).path
+    resolve(
+        state_dir,
+        runtime_dir.as_deref(),
+        Path::new(TMP_BASE),
+        euid(),
+    )
+    .path
 }
 
-/// [`socket_path`], after making sure a `/tmp` fallback directory exists,
-/// is owned by the current user and is not accessible to anyone else (so
-/// no other user can plant a socket there). Call it from both the daemon
-/// (before binding) and clients (before connecting).
+/// The socket path to bind or connect to for `state_dir`. When it is the
+/// `/tmp/vibed-<uid>` fallback, that directory is created (mode 0700) if
+/// missing, and an existing one must be a real directory (not a symlink),
+/// owned by us, with no group/other permissions; otherwise this errors
+/// instead of trusting a socket another user could have planted. Creating
+/// the directory from a client is deliberate: whoever creates it first owns
+/// it, so it is safer for us to claim it than to leave the name free.
 pub fn prepare_socket_path(state_dir: &Path) -> Result<PathBuf> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let r = resolve(state_dir, runtime_dir.as_deref(), euid());
+    prepare(state_dir, runtime_dir.as_deref(), Path::new(TMP_BASE))
+}
+
+fn prepare(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path) -> Result<PathBuf> {
+    let r = resolve(state_dir, runtime_dir, tmp_base, euid());
     if let Some(dir) = &r.private_dir {
         ensure_private_owned_dir(dir)?;
     }
@@ -55,7 +78,7 @@ struct Resolved {
     private_dir: Option<PathBuf>,
 }
 
-fn resolve(state_dir: &Path, runtime_dir: Option<&Path>, uid: u32) -> Resolved {
+fn resolve(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path, uid: u32) -> Resolved {
     let direct = state_dir.join(SOCKET_FILE);
     if fits(&direct) {
         return Resolved {
@@ -74,7 +97,7 @@ fn resolve(state_dir: &Path, runtime_dir: Option<&Path>, uid: u32) -> Resolved {
             };
         }
     }
-    let dir = PathBuf::from(format!("/tmp/vibed-{uid}"));
+    let dir = tmp_base.join(format!("vibed-{uid}"));
     Resolved {
         path: dir.join(format!("{hash}.sock")),
         private_dir: Some(dir),
@@ -98,7 +121,9 @@ fn euid() -> u32 {
 }
 
 /// Create `dir` with mode 0700 if missing; otherwise require that it is a
-/// real directory (not a symlink) owned by us, and tighten it to 0700.
+/// real directory (not a symlink), owned by us, with no group/other
+/// permissions. An existing open directory is an error rather than being
+/// tightened: something may already have been planted in it.
 fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
@@ -106,15 +131,13 @@ fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != euid() {
+    if !meta.is_dir() || meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
         return Err(CoreError::Config(format!(
-            "{} must be a directory owned by uid {}; remove it or set XDG_RUNTIME_DIR",
+            "{} must be a directory owned by uid {} with mode 0700; \
+             remove it or set XDG_RUNTIME_DIR",
             dir.display(),
             euid()
         )));
-    }
-    if meta.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -122,6 +145,10 @@ fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn t() -> &'static Path {
+        Path::new(TMP_BASE)
+    }
 
     fn deep(len: usize) -> PathBuf {
         let mut p = PathBuf::from("/home/u");
@@ -136,6 +163,7 @@ mod tests {
         let r = resolve(
             Path::new("/home/u/.vibe"),
             Some(Path::new("/run/user/1")),
+            t(),
             1,
         );
         assert_eq!(r.path, Path::new("/home/u/.vibe/vibed.sock"));
@@ -147,15 +175,15 @@ mod tests {
         // "/" + name + "/vibed.sock" is exactly MAX_SOCKET_PATH bytes.
         let fit = PathBuf::from(format!("/{}", "a".repeat(MAX_SOCKET_PATH - 12)));
         assert_eq!(fit.join(SOCKET_FILE).as_os_str().len(), MAX_SOCKET_PATH);
-        assert_eq!(resolve(&fit, None, 1).path, fit.join(SOCKET_FILE));
+        assert_eq!(resolve(&fit, None, t(), 1).path, fit.join(SOCKET_FILE));
         let over = PathBuf::from(format!("{}x", fit.display()));
-        assert_ne!(resolve(&over, None, 1).path, over.join(SOCKET_FILE));
+        assert_ne!(resolve(&over, None, t(), 1).path, over.join(SOCKET_FILE));
     }
 
     #[test]
     fn long_state_dir_falls_back_to_runtime_dir_then_tmp() {
         let state = deep(200);
-        let r = resolve(&state, Some(Path::new("/run/user/1000")), 1000);
+        let r = resolve(&state, Some(Path::new("/run/user/1000")), t(), 1000);
         let name = r.path.file_name().unwrap().to_str().unwrap().to_string();
         assert_eq!(r.path.parent().unwrap(), Path::new("/run/user/1000"));
         assert!(
@@ -166,12 +194,20 @@ mod tests {
         assert_eq!(r.private_dir, None);
 
         // Deterministic and specific to the state dir.
-        assert_eq!(resolve(&state, Some(Path::new("/run/user/1000")), 1000), r);
-        let other = resolve(&state.join("x"), Some(Path::new("/run/user/1000")), 1000);
+        assert_eq!(
+            resolve(&state, Some(Path::new("/run/user/1000")), t(), 1000),
+            r
+        );
+        let other = resolve(
+            &state.join("x"),
+            Some(Path::new("/run/user/1000")),
+            t(),
+            1000,
+        );
         assert_ne!(other.path, r.path);
 
         for runtime in [None, Some(Path::new("relative")), Some(deep(150).as_path())] {
-            let r = resolve(&state, runtime, 1000);
+            let r = resolve(&state, runtime, t(), 1000);
             assert_eq!(r.private_dir.as_deref(), Some(Path::new("/tmp/vibed-1000")));
             assert!(r.path.starts_with("/tmp/vibed-1000/"));
             assert!(fits(&r.path));
@@ -179,19 +215,45 @@ mod tests {
     }
 
     #[test]
-    fn private_dir_is_created_0700_and_must_be_ours() {
+    fn fallback_dir_is_created_0700_and_must_be_private_and_ours() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sockdir");
-        ensure_private_owned_dir(&dir).unwrap();
+        let state = deep(200);
+        let dir = tmp.path().join(format!("vibed-{}", euid()));
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        ensure_private_owned_dir(&dir).unwrap();
-        assert_eq!(mode(&dir), 0o700);
 
-        // A symlink (e.g. planted by someone else) is refused.
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(ensure_private_owned_dir(&link).is_err());
+        // Fresh: created owner-only, socket inside it.
+        let sock = prepare(&state, None, tmp.path()).unwrap();
+        assert_eq!(sock.parent().unwrap(), dir);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(prepare(&state, None, tmp.path()).unwrap(), sock);
+
+        // World-writable: refused, not silently tightened.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(prepare(&state, None, tmp.path()).is_err());
+        assert_eq!(mode(&dir), 0o777);
+        fs::remove_dir(&dir).unwrap();
+
+        // A symlink in its place (e.g. planted by another user) is refused.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&elsewhere)
+            .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        assert!(prepare(&state, None, tmp.path()).is_err());
+        fs::remove_file(&dir).unwrap();
+
+        // A plain file in its place is refused too.
+        fs::write(&dir, "x").unwrap();
+        assert!(prepare(&state, None, tmp.path()).is_err());
+    }
+
+    /// A directory owned by someone else (root's `/`) is refused.
+    #[test]
+    fn foreign_owned_dir_is_refused() {
+        if euid() == 0 {
+            return; // root owns everything; nothing to check
+        }
+        assert!(ensure_private_owned_dir(Path::new("/")).is_err());
     }
 }

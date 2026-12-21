@@ -263,13 +263,24 @@ async fn poll_sessions(state: Arc<State>, interval: Duration, files_refresh: Dur
                     // First sight of the session: read once whatever its state.
                     _ => true,
                 };
-                if due {
-                    s.files = st.sessions.changed_files(&s.id).unwrap_or_default();
-                    next_marks.insert(s.id.clone(), (offset, Instant::now()));
+                let fresh = if due {
+                    // On error (e.g. git busy or the worktree briefly gone)
+                    // keep the old view and don't record the read, so the
+                    // next tick tries again.
+                    st.sessions.changed_files(&s.id).ok()
                 } else {
-                    s.files = old_files.cloned().unwrap_or_default();
-                    if let Some(m) = mark {
-                        next_marks.insert(s.id.clone(), m);
+                    None
+                };
+                match fresh {
+                    Some(files) => {
+                        s.files = files;
+                        next_marks.insert(s.id.clone(), (offset, Instant::now()));
+                    }
+                    None => {
+                        s.files = old_files.cloned().unwrap_or_default();
+                        if let Some(m) = mark {
+                            next_marks.insert(s.id.clone(), m);
+                        }
                     }
                 }
             }
