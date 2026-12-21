@@ -168,6 +168,7 @@ impl Workspace {
                             // Ended is final: no reply can be newer.
                             this.apply_session(info, Source::Push, cx);
                         }
+                        this.load_archived(cx);
                     }
                     Err(e) => {
                         if open && let Some(Dialog::EndSession(d)) = &mut this.dialog {

@@ -18,12 +18,14 @@
 //! is split by area: [`sessions`] (create / restart / stop / end requests),
 //! [`explorer`] (`ListDir` trees and refreshes), [`center`] (the session
 //! panel, a file view, a diff or an image, see [`crate::diff_view`]),
-//! [`dialogs`] and [`chrome`] (header and tab rows).
+//! [`dialogs`], [`chrome`] (header and tab rows) and [`merge`] (the
+//! "Ready to merge" panel and the archived-sessions list).
 
 mod center;
 mod chrome;
 mod dialogs;
 mod explorer;
+mod merge;
 mod sessions;
 
 use std::collections::{HashMap, HashSet};
@@ -34,12 +36,14 @@ use gpui::{
     AnyWindowHandle, Context, Entity, EventEmitter, Render, SharedString, Task, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, WindowExt,
+    ActiveTheme, WindowExt, h_flex,
     notification::Notification,
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
-use vibe_proto::{ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo, SessionStatus};
+use vibe_proto::{
+    ArchivedSession, ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo, SessionStatus,
+};
 
 use crate::backend::{Backend, error_text};
 use crate::events::PtyChunk;
@@ -51,6 +55,7 @@ use crate::terminal::TerminalRouter;
 
 use center::Center;
 use dialogs::Dialog;
+use merge::MergePanel;
 use sessions::SessionAction;
 
 /// Delay before the second `ListSessions` after a reconnect.
@@ -97,6 +102,13 @@ pub struct Workspace {
     clock: UpdateClock,
     /// Second `ListSessions` once a reconnect has settled.
     resync_task: Option<Task<()>>,
+    /// The "Ready to merge" panel, when open.
+    merge_panel: Option<MergePanel>,
+    /// Pull request URL per session, as learned from the daemon.
+    known_prs: HashMap<String, String>,
+    /// This project's ended sessions, newest first.
+    archived: Vec<ArchivedSession>,
+    archived_open: bool,
 }
 
 /// Where a `SessionInfo` came from.
@@ -149,8 +161,13 @@ impl Workspace {
             refresh_task: None,
             clock: UpdateClock::default(),
             resync_task: None,
+            merge_panel: None,
+            known_prs: HashMap::new(),
+            archived: Vec::new(),
+            archived_open: false,
         };
         ws.load_sessions(cx);
+        ws.load_archived(cx);
         ws.ensure_explorer(cx);
         ws
     }
@@ -172,6 +189,8 @@ impl Workspace {
                 Dialog::EndSession(d) => d.busy = false,
             }
         }
+        // Requests of the old connection are dropped; reopen to retry.
+        self.merge_panel = None;
         let reconnected = backend.is_some();
         self.backend = backend;
         // Terminals re-attach from their last offsets.
@@ -180,6 +199,7 @@ impl Workspace {
         self.resync_task = None;
         if reconnected {
             self.load_sessions(cx);
+            self.load_archived(cx);
             // Pushes that raced the reconnect (e.g. a session created just
             // before it) are picked up by a second listing once it settles.
             let token = self.generation.current();
@@ -335,6 +355,14 @@ impl Workspace {
 
     fn forget_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.session_views.remove(id);
+        self.known_prs.remove(id);
+        if self
+            .merge_panel
+            .as_ref()
+            .is_some_and(|p| p.session_id == id)
+        {
+            self.merge_panel = None;
+        }
         let key = FileScope::Session {
             session_id: id.to_string(),
         };
@@ -428,6 +456,8 @@ impl Render for Workspace {
         let session_tabs = self.render_session_tabs(cx);
         let file_tabs = self.render_file_tabs(cx);
         let center = self.render_center(cx);
+        let merge_panel = self.render_merge_panel(cx);
+        let archived = self.render_archived_dropdown(cx);
         let dialog = self.render_dialog(cx);
         let theme = cx.theme();
         v_flex()
@@ -450,11 +480,18 @@ impl Render for Workspace {
                                     .bg(theme.background)
                                     .child(session_tabs)
                                     .child(file_tabs)
-                                    .child(div().flex_1().min_h_0().child(center)),
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .child(div().flex_1().min_w_0().h_full().child(center))
+                                            .children(merge_panel),
+                                    ),
                             ),
                         ),
                 ),
             )
+            .children(archived)
             .children(dialog)
     }
 }
