@@ -18,7 +18,8 @@
 //! An interrupt (`control_request` `interrupt`) ends the turn with a user
 //! message `[Request interrupted by user]` and a `result` of subtype
 //! `error_during_execution`, without `message_stop`; the process keeps
-//! serving.
+//! serving. A `rate_limit_event` (the account's plan limits, after a
+//! request) is no chat event: it comes back as [`LineInfo::rate_limit`].
 
 use std::collections::HashSet;
 
@@ -52,6 +53,29 @@ pub struct LineInfo {
     pub init: bool,
     /// `result`: the turn is over.
     pub result: bool,
+    /// `rate_limit_event`: the account's plan limits.
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// A `rate_limit_event`: the account's plan limits after a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimit {
+    pub status: String,
+    pub overage_status: Option<String>,
+    pub overage_disabled_reason: Option<String>,
+    pub using_overage: bool,
+    /// Sorted by kind.
+    pub windows: Vec<RateWindow>,
+}
+
+/// One limit window (`five_hour`, `seven_day`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateWindow {
+    pub kind: String,
+    /// Basis points (0.19 = 1900).
+    pub used_bp: u32,
+    /// Unix seconds.
+    pub resets_at: Option<u64>,
 }
 
 /// Turns stream-json stdout lines into [`ChatEvent`]s. One per process.
@@ -100,6 +124,7 @@ impl StreamParser {
             Some("stream_event") => self.stream_event(&v, parent, &mut out),
             Some("assistant") => self.assistant(&v, parent, &mut out),
             Some("user") => self.user(&v, parent, &mut out),
+            Some("rate_limit_event") => info.rate_limit = rate_limit(&v),
             Some("result") => {
                 info.result = true;
                 self.close_all(&mut out);
@@ -392,6 +417,49 @@ impl StreamParser {
 
 fn str_field(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// A `rate_limit_event`'s `rate_limit_info`. Its `unifiedWindows` lists
+/// every window; without them, the event's own `rateLimitType` is the one.
+fn rate_limit(v: &Value) -> Option<RateLimit> {
+    let r = v.get("rate_limit_info")?;
+    let bp = |w: &Value| {
+        w.get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .map(|u| (u * 10_000.0).round() as u32)
+    };
+    let mut windows: Vec<RateWindow> = match r.get("unifiedWindows").and_then(Value::as_object) {
+        Some(m) => m
+            .iter()
+            .filter_map(|(k, w)| {
+                Some(RateWindow {
+                    kind: k.clone(),
+                    used_bp: bp(w)?,
+                    resets_at: w.get("resetsAt").and_then(Value::as_u64),
+                })
+            })
+            .collect(),
+        None => match (str_field(r, "rateLimitType"), bp(r)) {
+            (Some(kind), Some(used_bp)) => vec![RateWindow {
+                kind,
+                used_bp,
+                resets_at: r.get("resetsAt").and_then(Value::as_u64),
+            }],
+            _ => Vec::new(),
+        },
+    };
+    windows.sort_by(|a, b| a.kind.cmp(&b.kind));
+    Some(RateLimit {
+        status: str_field(r, "status").unwrap_or_default(),
+        overage_status: str_field(r, "overageStatus"),
+        overage_disabled_reason: str_field(r, "overageDisabledReason"),
+        using_overage: r
+            .get("isUsingOverage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        windows,
+    })
 }
 
 fn tool_use(id: &str, b: &Value, parent: &Option<String>) -> Option<ChatEvent> {
@@ -893,7 +961,6 @@ mod tests {
     fn statuses_and_garbage() {
         let mut p = StreamParser::new();
         assert!(p.feed("not json").0.is_empty());
-        assert!(p.feed(r#"{"type":"rate_limit_event"}"#).0.is_empty());
         assert!(
             p.feed(r#"{"type":"system","subtype":"status","status":"requesting"}"#)
                 .0
@@ -908,6 +975,60 @@ mod tests {
                 text: "API retry 2/10: overloaded".into()
             }]
         );
+    }
+
+    #[test]
+    fn rate_limit_event_is_reported() {
+        let mut p = StreamParser::new();
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798203600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798203600},"five_hour":{"utilization":0.625,"resetsAt":1798100000}}},"uuid":"u","session_id":"s"}"#;
+        let (events, info) = p.feed(line);
+        assert!(events.is_empty());
+        let rl = info.rate_limit.expect("rate limit");
+        assert_eq!(rl.status, "allowed");
+        assert_eq!(rl.overage_status.as_deref(), Some("rejected"));
+        assert_eq!(
+            rl.overage_disabled_reason.as_deref(),
+            Some("out_of_credits")
+        );
+        assert!(!rl.using_overage);
+        assert_eq!(
+            rl.windows,
+            vec![
+                RateWindow {
+                    kind: "five_hour".into(),
+                    used_bp: 6250,
+                    resets_at: Some(1_798_100_000)
+                },
+                RateWindow {
+                    kind: "seven_day".into(),
+                    used_bp: 1900,
+                    resets_at: Some(1_798_203_600)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rate_limit_event_without_unified_windows_uses_its_own_type() {
+        let mut p = StreamParser::new();
+        let (_, info) = p.feed(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.91,"resetsAt":5}}"#,
+        );
+        let rl = info.rate_limit.unwrap();
+        assert_eq!(
+            rl.windows,
+            vec![RateWindow {
+                kind: "five_hour".into(),
+                used_bp: 9100,
+                resets_at: Some(5)
+            }]
+        );
+    }
+
+    #[test]
+    fn bare_rate_limit_event_reports_nothing() {
+        let mut p = StreamParser::new();
+        assert_eq!(p.feed(r#"{"type":"rate_limit_event"}"#).1.rate_limit, None);
     }
 
     #[test]
