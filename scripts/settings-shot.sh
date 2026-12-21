@@ -168,7 +168,9 @@ nav() { # section y in the settings sidebar
 APPEARANCE=114 TERMINAL=148 EDITOR=182 SESSIONS=216 VOICE=250 CONNECTION=284 KEYS=318 AGENTS=352
 
 # ---- settings, dark ----------------------------------------------------------
-key ctrl+comma              # from the focused terminal
+key ctrl+comma              # from the terminal: reaches the program, not us
+sleep 0.5
+click 1572 21               # the gear
 sleep "$WAIT"
 shot 01-settings-appearance-dark.png
 nav $TERMINAL
@@ -212,7 +214,7 @@ sleep 1
 shot 12-palette-commands-dark.png
 key Escape
 sleep 0.5
-key ctrl+p
+key ctrl+shift+o            # the file finder (Ctrl+P stays the shell's)
 sleep 2
 xdotool type --delay 80 sess
 sleep 1
@@ -222,7 +224,7 @@ sleep "$WAIT"
 shot 14-file-opened-dark.png
 
 # ---- light theme --------------------------------------------------------------
-key ctrl+comma
+click 1572 21               # the gear
 sleep 1
 nav $APPEARANCE
 click 960 169               # Light
