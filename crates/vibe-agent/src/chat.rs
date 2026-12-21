@@ -421,34 +421,41 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
 
 /// A `rate_limit_event`'s `rate_limit_info`. Its `unifiedWindows` lists
 /// every window; without them, the event's own `rateLimitType` is the one.
+/// Highest utilization kept, in basis points (100×): a bad reading shows
+/// as pegged, not as millions of percent.
+const MAX_USED_BP: u32 = 1_000_000;
+
 fn rate_limit(v: &Value) -> Option<RateLimit> {
-    let r = v.get("rate_limit_info")?;
+    let r = v.get("rate_limit_info").filter(|r| r.is_object())?;
     let bp = |w: &Value| {
         w.get("utilization")
             .and_then(Value::as_f64)
             .filter(|u| u.is_finite() && *u >= 0.0)
-            .map(|u| (u * 10_000.0).round() as u32)
+            .map(|u| ((u * 10_000.0).round() as u32).min(MAX_USED_BP))
     };
-    let mut windows: Vec<RateWindow> = match r.get("unifiedWindows").and_then(Value::as_object) {
-        Some(m) => m
-            .iter()
-            .filter_map(|(k, w)| {
-                Some(RateWindow {
-                    kind: k.clone(),
-                    used_bp: bp(w)?,
-                    resets_at: w.get("resetsAt").and_then(Value::as_u64),
-                })
+    let mut windows: Vec<RateWindow> = r
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, w)| {
+            Some(RateWindow {
+                kind: k.clone(),
+                used_bp: bp(w)?,
+                resets_at: w.get("resetsAt").and_then(Value::as_u64),
             })
-            .collect(),
-        None => match (str_field(r, "rateLimitType"), bp(r)) {
-            (Some(kind), Some(used_bp)) => vec![RateWindow {
-                kind,
-                used_bp,
-                resets_at: r.get("resetsAt").and_then(Value::as_u64),
-            }],
-            _ => Vec::new(),
-        },
-    };
+        })
+        .collect();
+    // No usable unified windows: the event's own window, if it has one.
+    if windows.is_empty()
+        && let (Some(kind), Some(used_bp)) = (str_field(r, "rateLimitType"), bp(r))
+    {
+        windows.push(RateWindow {
+            kind,
+            used_bp,
+            resets_at: r.get("resetsAt").and_then(Value::as_u64),
+        });
+    }
     windows.sort_by(|a, b| a.kind.cmp(&b.kind));
     Some(RateLimit {
         status: str_field(r, "status").unwrap_or_default(),
@@ -1029,6 +1036,25 @@ mod tests {
     fn bare_rate_limit_event_reports_nothing() {
         let mut p = StreamParser::new();
         assert_eq!(p.feed(r#"{"type":"rate_limit_event"}"#).1.rate_limit, None);
+    }
+
+    #[test]
+    fn odd_rate_limit_events() {
+        let mut p = StreamParser::new();
+        let rl = |p: &mut StreamParser, l: &str| p.feed(l).1.rate_limit;
+        assert_eq!(
+            rl(
+                &mut p,
+                r#"{"type":"rate_limit_event","rate_limit_info":null}"#
+            ),
+            None
+        );
+        // Empty unified windows fall back to the event's own window.
+        let r = rl(&mut p, r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.5,"unifiedWindows":{}}}"#).unwrap();
+        assert_eq!(r.windows[0].used_bp, 5000);
+        // Absurd readings are capped.
+        let r = rl(&mut p, r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":1e30}}"#).unwrap();
+        assert_eq!(r.windows[0].used_bp, MAX_USED_BP);
     }
 
     #[test]

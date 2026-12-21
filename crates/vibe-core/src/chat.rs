@@ -1307,7 +1307,7 @@ mod tests {
         let mut rx = rt.notices.subscribe();
         let lines = [
             r#"{"type":"system","subtype":"init","model":"m"}"#,
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798203600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798203600}}},"uuid":"u","session_id":"s"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798203600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798203600}}},"uuid":"u","session_id":"claude-sess"}"#,
             r#"{"type":"result","subtype":"success","is_error":false}"#,
         ];
         let script = lines
