@@ -546,6 +546,12 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 });
             }
             Ok(ChatNotice::Status { session_id }) => {
+                if state.sessions.pending_switch_due(&session_id) {
+                    // The turn a `SwitchView` waited for is over. Not
+                    // awaited: stopping the chat process takes a moment.
+                    let (st, sid) = (Arc::clone(&state), session_id.clone());
+                    tokio::task::spawn_blocking(move || finish_pending_switch(&st, &sid));
+                }
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
             }
@@ -553,6 +559,21 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
             }
             Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Make a switch to the console that waited for a chat turn (blocking),
+/// and publish the session.
+fn finish_pending_switch(st: &State, session_id: &str) {
+    match st.sessions.finish_pending_switch(session_id) {
+        Ok(Some(_)) => {
+            st.publish(session_id);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("vibed: switching {session_id} to the console after its turn: {e}");
+            st.publish(session_id);
         }
     }
 }
@@ -663,6 +684,11 @@ fn poll_once(
             // First sight of the session: read once whatever its state.
             _ => true,
         };
+        if s.pending_view.is_some() && st.sessions.pending_switch_due(&s.id) {
+            // Missed notice (lag), or a queued message that never got a
+            // turn of its own.
+            finish_pending_switch(st, &s.id);
+        }
         if due && st.refresh_files(&s.id) {
             next_marks.insert(s.id.clone(), (offset, Instant::now()));
         } else if let Some(m) = mark {
@@ -882,6 +908,7 @@ mod tests {
             files,
             created_at: 0,
             editing: vec![],
+            pending_view: None,
         }
     }
 

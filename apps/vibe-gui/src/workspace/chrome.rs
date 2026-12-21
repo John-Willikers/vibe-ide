@@ -145,12 +145,22 @@ impl Workspace {
         let theme = cx.theme();
         let shown = switch.shown();
         let connected = self.backend.is_some();
+        // Console asked for mid-turn: the chat stays until the turn ends.
+        let waiting = shown == ViewMode::Chat && switch.waiting() == Some(ViewMode::Console);
         let segment =
-            |mode: ViewMode, label: &'static str, icon: Lucide| {
+            |mode: ViewMode, id: &'static str, icon: Lucide| {
                 let active = shown == mode;
-                let busy = active && switch.is_switching();
+                let after_turn = waiting && mode == ViewMode::Console;
+                let busy = (active && switch.is_switching()) || after_turn;
+                // Clicking the chat while waiting cancels the switch.
+                let clickable = connected && (!active || waiting);
+                let label = if after_turn {
+                    "Console after this turn…"
+                } else {
+                    id
+                };
                 h_flex()
-                    .id(label)
+                    .id(id)
                     .h(px(24.))
                     .px_2p5()
                     .gap_1p5()
@@ -168,7 +178,7 @@ impl Workspace {
                                 .hover(|st| st.text_color(theme.foreground))
                         })
                     })
-                    .when(!active && connected, |el| {
+                    .when(clickable && !after_turn, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_selected_view(Some(mode), cx)
                         }))
@@ -176,6 +186,13 @@ impl Workspace {
                     .tooltip(move |window, cx| {
                         let hint = crate::commands::hint(Command::ToggleChatView, cx);
                         Tooltip::new(match mode {
+                            ViewMode::Console if after_turn => {
+                                "Claude is still working: the console opens when this turn ends"
+                                    .to_string()
+                            }
+                            ViewMode::Chat if waiting => {
+                                format!("Stay in the chat (cancel the switch){hint}")
+                            }
                             ViewMode::Console => format!("The agent's terminal{hint}"),
                             ViewMode::Chat => format!("Conversation view{hint}"),
                         })

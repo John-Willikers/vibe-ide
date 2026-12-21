@@ -3,7 +3,9 @@
 //! run with `-p` it reads user messages from stdin and answers each with
 //! `system/init`, a streamed assistant message (text, then a Bash
 //! tool use), a tool result and a `result`. A message containing "slow"
-//! instead streams some text and waits for the interrupt control request.
+//! instead streams some text and waits for the interrupt control request;
+//! one containing "gated" streams some text and answers once the file
+//! `release` exists.
 //! `--resume` of a session it never started fails like Claude does. Every
 //! start is appended to `argv.log` and every stdin line to `stdin.log`.
 #![cfg(unix)]
@@ -59,6 +61,11 @@ while IFS= read -r line; do
   n=$((n+1)); id="msg_$n"
   echo '{"type":"system","subtype":"init","model":"fake-model","session_id":"'"$SID"'"}'
   echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"'$id'","model":"fake-model"}},"parent_tool_use_id":null}'
+  case "$line" in
+    *gated*)
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"waiting at the gate"}},"parent_tool_use_id":null}'
+      while [ ! -f "$D/release" ]; do sleep 0.05; done ;;
+  esac
   case "$line" in
     *slow*)
       echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"thinking slowly"}},"parent_tool_use_id":null}'
@@ -862,6 +869,196 @@ async fn chat_process_crash_is_reported() {
     w.until("idle", |s| s.status == SessionStatus::Idle).await;
     send(&c, &sid, text("ping")).await.unwrap();
     assert_eq!(w.turn(1).await.text, "pong");
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// Console → Chat, then a "gated" turn that is running (its text arrived).
+async fn gated_turn(dirs: &Dirs) -> (Daemon, Client, Watch, String) {
+    let daemon = Daemon::start(dirs).await;
+    let (c, mut w, info) = setup(&daemon).await;
+    let sid = info.id.clone();
+    w.output("CONSOLE:").await;
+    assert_eq!(switch(&c, &sid, ViewMode::Chat).await.view, ViewMode::Chat);
+    send(&c, &sid, text("a gated question")).await.unwrap();
+    w.chat(
+        "gated text",
+        |e| matches!(e, ChatEvent::TextDelta { text, .. } if text == "waiting at the gate"),
+    )
+    .await;
+    w.until("working", |s| s.status == SessionStatus::Working)
+        .await;
+    (daemon, c, w, sid)
+}
+
+fn interrupted(dirs: &Dirs) -> bool {
+    dirs.stdin()
+        .iter()
+        .any(|l| l.contains(r#""subtype":"interrupt""#))
+}
+
+/// Starts of the console agent (no `-p`).
+fn console_starts(dirs: &Dirs) -> usize {
+    dirs.argv()
+        .iter()
+        .filter(|l| *l != "EXIT" && !format!(" {l} ").contains(" -p "))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switch_to_console_waits_for_the_running_turn() {
+    let dirs = Dirs::new();
+    let (daemon, c, mut w, sid) = gated_turn(&dirs).await;
+
+    // Mid-turn: recorded, not done; the turn keeps running.
+    let info = switch(&c, &sid, ViewMode::Console).await;
+    assert_eq!(info.view, ViewMode::Chat);
+    assert_eq!(info.pending_view, Some(ViewMode::Console));
+    assert_eq!(info.status, SessionStatus::Working);
+    // Asking again changes nothing.
+    let again = switch(&c, &sid, ViewMode::Console).await;
+    assert_eq!(again.pending_view, Some(ViewMode::Console));
+    // A few poller ticks: still waiting, nothing stopped or interrupted.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!interrupted(&dirs), "{:?}", dirs.stdin());
+    assert!(
+        !dirs.argv().contains(&"EXIT".to_string()),
+        "{:?}",
+        dirs.argv()
+    );
+    assert_eq!(console_starts(&dirs), 1);
+    assert_eq!(w.last.as_ref().unwrap().view, ViewMode::Chat);
+
+    // The turn ends normally, then the switch happens by itself.
+    std::fs::write(dirs.tmp.path().join("release"), "").unwrap();
+    let r = w.turn(1).await;
+    assert!(!r.interrupted && !r.is_error, "{r:?}");
+    assert_eq!(r.text, "pong");
+    let done = w
+        .until("console after the turn", |s| s.view == ViewMode::Console)
+        .await;
+    assert_eq!(done.pending_view, None);
+    eventually("console restart", || console_starts(&dirs) == 2).await;
+    let argv = dirs.argv();
+    assert!(
+        argv.contains(&"EXIT".to_string()),
+        "chat process saw stdin close: {argv:?}"
+    );
+    assert!(!interrupted(&dirs), "{:?}", dirs.stdin());
+    assert_eq!(send(&c, &sid, text("hi")).await, Err(ErrorCode::Conflict));
+
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_back_to_chat_cancels_the_pending_switch() {
+    let dirs = Dirs::new();
+    let (daemon, c, mut w, sid) = gated_turn(&dirs).await;
+
+    let info = switch(&c, &sid, ViewMode::Console).await;
+    assert_eq!(info.pending_view, Some(ViewMode::Console));
+    let info = switch(&c, &sid, ViewMode::Chat).await;
+    assert_eq!(info.view, ViewMode::Chat);
+    assert_eq!(info.pending_view, None);
+
+    std::fs::write(dirs.tmp.path().join("release"), "").unwrap();
+    let r = w.turn(1).await;
+    assert!(!r.interrupted, "{r:?}");
+    w.until("idle", |s| s.status == SessionStatus::Idle).await;
+    // Several poller ticks: still the chat, the process still there.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let info = match c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Sessions(list) => list.into_iter().find(|s| s.id == sid).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(info.view, ViewMode::Chat);
+    assert_eq!(info.pending_view, None);
+    assert_eq!(console_starts(&dirs), 1, "{:?}", dirs.argv());
+    assert!(
+        !dirs.argv().contains(&"EXIT".to_string()),
+        "{:?}",
+        dirs.argv()
+    );
+    // The same process takes the next message.
+    send(&c, &sid, text("ping")).await.unwrap();
+    assert_eq!(w.turn(2).await.text, "pong");
+
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switch_view_now_interrupts_the_turn() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon).await;
+    let sid = info.id.clone();
+    w.output("CONSOLE:").await;
+    switch(&c, &sid, ViewMode::Chat).await;
+    send(&c, &sid, text("be slow")).await.unwrap();
+    w.chat(
+        "slow text",
+        |e| matches!(e, ChatEvent::TextDelta { text, .. } if text == "thinking slowly"),
+    )
+    .await;
+    // A pending switch first: "now" replaces it.
+    let info = switch(&c, &sid, ViewMode::Console).await;
+    assert_eq!(info.pending_view, Some(ViewMode::Console));
+
+    let info = match c
+        .request(ClientMsg::SwitchViewNow {
+            session_id: sid.clone(),
+            view: ViewMode::Console,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::SessionUpdated(info) => info,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(info.view, ViewMode::Console);
+    assert_eq!(info.pending_view, None);
+    assert!(interrupted(&dirs), "{:?}", dirs.stdin());
+    let r = w.turn(1).await;
+    assert!(r.interrupted, "{r:?}");
+    eventually("console restart", || console_starts(&dirs) == 2).await;
+
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_message_gets_its_turn_before_the_switch() {
+    let dirs = Dirs::new();
+    let (daemon, c, mut w, sid) = gated_turn(&dirs).await;
+    // Sent during the turn: Claude answers it after.
+    send(&c, &sid, text("ping queued")).await.unwrap();
+    let info = switch(&c, &sid, ViewMode::Console).await;
+    assert_eq!(info.pending_view, Some(ViewMode::Console));
+
+    std::fs::write(dirs.tmp.path().join("release"), "").unwrap();
+    let done = w
+        .until("console after both turns", |s| s.view == ViewMode::Console)
+        .await;
+    assert_eq!(done.pending_view, None);
+    let results: Vec<_> = w
+        .chat
+        .iter()
+        .filter_map(|(_, e)| match e {
+            ChatEvent::TurnResult(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results.iter().all(|r| !r.interrupted), "{results:?}");
+    assert!(!interrupted(&dirs), "{:?}", dirs.stdin());
+    eventually("console restart", || console_starts(&dirs) == 2).await;
+
     drop(c);
     daemon.shutdown().await;
 }

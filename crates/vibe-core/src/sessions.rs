@@ -971,6 +971,8 @@ impl SessionManager {
     pub fn stop(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        // A stopped agent stays stopped: no console starts after the turn.
+        s.chat.set_pending_console(false);
         s.acp.stop()?;
         s.chat.stop()?;
         s.rt.stop()?;
@@ -1001,6 +1003,7 @@ impl SessionManager {
     ) -> Result<(SessionInfo, Vec<String>)> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        s.chat.set_pending_console(false);
         s.acp.stop()?;
         s.chat.stop()?;
         s.rt.stop()?;
@@ -1312,8 +1315,55 @@ impl SessionManager {
     }
 
     /// Move the session between the console (PTY) and the conversation
-    /// view. See `ClientMsg::SwitchView`.
+    /// view. See `ClientMsg::SwitchView`: to the console while a chat turn
+    /// runs, the switch waits for the turn to end
+    /// ([`finish_pending_switch`](Self::finish_pending_switch) makes it).
     pub fn switch_view(&self, session_id: &str, view: ViewMode) -> Result<SessionInfo> {
+        self.switch_view_inner(session_id, view, false)
+    }
+
+    /// [`switch_view`](Self::switch_view) without waiting: a running chat
+    /// turn is interrupted (`ClientMsg::SwitchViewNow`).
+    pub fn switch_view_now(&self, session_id: &str, view: ViewMode) -> Result<SessionInfo> {
+        self.switch_view_inner(session_id, view, true)
+    }
+
+    /// Make a switch to the console that waited for a chat turn, once that
+    /// turn is over. `Some` (the new info) when it switched.
+    pub fn finish_pending_switch(&self, session_id: &str) -> Result<Option<SessionInfo>> {
+        let s = self.session(session_id)?;
+        if !s.chat.pending_console() || s.chat.turn_active() {
+            return Ok(None);
+        }
+        let _op = lock_op(&s.chat);
+        if !s.chat.pending_console() || s.chat.turn_active() {
+            return Ok(None);
+        }
+        s.chat.set_pending_console(false);
+        if s.rt.status() == SessionStatus::Ended || s.record.acp || !s.chat_view() {
+            s.chat.notify_status();
+            return Ok(None);
+        }
+        eprintln!("vibe-core: {session_id}: the chat turn ended, switching to the console");
+        let r = self.to_console(&s, session_id);
+        s.chat.notify_status();
+        r.map(|()| Some(info(&s)))
+    }
+
+    /// Whether a pending switch of `session_id` could be made now (cheap,
+    /// no lock held: [`finish_pending_switch`](Self::finish_pending_switch)
+    /// checks again).
+    pub fn pending_switch_due(&self, session_id: &str) -> bool {
+        self.session(session_id)
+            .is_ok_and(|s| s.chat.pending_console() && !s.chat.turn_active())
+    }
+
+    fn switch_view_inner(
+        &self,
+        session_id: &str,
+        view: ViewMode,
+        now: bool,
+    ) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
         if s.rt.status() == SessionStatus::Ended {
@@ -1329,7 +1379,15 @@ impl SessionManager {
             };
         }
         match view {
-            ViewMode::Chat if !s.chat_view() => {
+            ViewMode::Chat if s.chat_view() => {
+                if s.chat.set_pending_console(false) {
+                    eprintln!(
+                        "vibe-core: {session_id}: the pending switch to the console is cancelled"
+                    );
+                    s.chat.notify_status();
+                }
+            }
+            ViewMode::Chat => {
                 let spec = self.agent_spec(&s)?;
                 if spec.hooks != HookFlavor::Claude {
                     return Err(CoreError::Invalid(format!(
@@ -1351,27 +1409,50 @@ impl SessionManager {
                 s.chat.notify_status();
             }
             ViewMode::Console if s.chat_view() => {
-                s.chat.stop()?;
-                self.mark_transcript_imported(&s);
-                // Start the console before flipping the view, so the old
-                // console's exit status never shows. (`op` keeps a chat
-                // process from starting meanwhile.)
-                let launched = if s.rt.is_running() {
-                    Ok(())
-                } else {
-                    self.agent_spec(&s).and_then(|spec| {
-                        let command = self.resolve_command(&spec.command)?;
-                        let resume = self.conversation_exists(session_id);
-                        self.launch(&s, &spec, &command, resume, None)
-                    })
-                };
-                self.set_chat_view(&s, false)?;
+                if !now && s.chat.turn_active() {
+                    // Never cut the user's turn short: switch once it ends.
+                    if s.chat.set_pending_console(true) {
+                        eprintln!(
+                            "vibe-core: {session_id}: a chat turn is running, switching to the console when it ends"
+                        );
+                        s.chat.notify_status();
+                    }
+                    return Ok(info(&s));
+                }
+                if s.chat.turn_active() {
+                    eprintln!(
+                        "vibe-core: {session_id}: switching to the console now, interrupting the chat turn"
+                    );
+                }
+                s.chat.set_pending_console(false);
+                let r = self.to_console(&s, session_id);
                 s.chat.notify_status();
-                launched?;
+                r?;
             }
-            _ => {}
+            ViewMode::Console => {}
         }
         Ok(info(&s))
+    }
+
+    /// Stop the chat process and restart the agent in the terminal, then
+    /// flip the view. The caller holds `op` and announces the change.
+    fn to_console(&self, s: &Session, session_id: &str) -> Result<()> {
+        s.chat.stop()?;
+        self.mark_transcript_imported(s);
+        // Start the console before flipping the view, so the old console's
+        // exit status never shows. (`op` keeps a chat process from starting
+        // meanwhile.)
+        let launched = if s.rt.is_running() {
+            Ok(())
+        } else {
+            self.agent_spec(s).and_then(|spec| {
+                let command = self.resolve_command(&spec.command)?;
+                let resume = self.conversation_exists(session_id);
+                self.launch(s, &spec, &command, resume, None)
+            })
+        };
+        self.set_chat_view(s, false)?;
+        launched
     }
 
     /// Send a user message to a chat-view session (starting Claude if
@@ -1419,7 +1500,7 @@ impl SessionManager {
         if s.record.acp {
             s.acp.interrupt();
         } else if s.chat_view() {
-            s.chat.interrupt();
+            s.chat.interrupt("client request (Interrupt)");
         } else if s.rt.is_running() {
             s.rt.write_input(b"\x1b")?;
         }
@@ -1770,6 +1851,7 @@ fn info(s: &Session) -> SessionInfo {
         files: Vec::new(),
         created_at: r.created_at,
         editing: Vec::new(),
+        pending_view: s.chat.pending_console().then_some(ViewMode::Console),
     }
 }
 

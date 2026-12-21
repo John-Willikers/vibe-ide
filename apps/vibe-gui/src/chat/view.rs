@@ -40,6 +40,12 @@ const STOP_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(15);
 pub enum ChatViewEvent {
     /// Open the diff of this worktree-relative file.
     OpenDiff(String),
+    /// "Switch now (stops Claude)" on the pending-switch banner.
+    SwitchNow,
+    /// "Stay in Chat" on the pending-switch banner.
+    StayInChat,
+    /// A send (uploads + `ChatSend`) finished, taken or not.
+    SendFinished,
 }
 
 /// A file or image waiting in the composer.
@@ -110,6 +116,12 @@ pub struct ChatView {
     /// Uploads + ChatSend in flight.
     pub(super) sending: bool,
     pub(super) stopping: bool,
+    /// Keeps the click (or key) that sent a message from stopping it.
+    pub(super) stop_guard: logic::StopGuard,
+    /// Bumps per send (the Stop button's fade-in starts over).
+    pub(super) sends: u64,
+    /// The session moves to the console when this turn ends (banner).
+    pub(super) switch_after_turn: bool,
     pub(super) voice: VoiceUi,
     pub(super) focus: FocusHandle,
     pub(super) focus_pending: bool,
@@ -158,6 +170,9 @@ impl ChatView {
             pasted: 0,
             sending: false,
             stopping: false,
+            stop_guard: logic::StopGuard::default(),
+            sends: 0,
+            switch_after_turn: false,
             voice: VoiceUi::default(),
             focus: cx.focus_handle(),
             focus_pending: true,
@@ -176,6 +191,40 @@ impl ChatView {
     /// A turn is running (from the log).
     pub fn is_running(&self) -> bool {
         self.log.transcript().is_running()
+    }
+
+    /// Uploads or a `ChatSend` are in flight.
+    pub fn is_sending(&self) -> bool {
+        self.sending
+    }
+
+    /// Show (or hide) the "switching to Console when this turn ends"
+    /// banner.
+    pub fn set_switch_after_turn(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.switch_after_turn != on {
+            self.switch_after_turn = on;
+            cx.notify();
+        }
+    }
+
+    /// Note a send for the Stop guard, and redraw once Stop may show and
+    /// once it arms.
+    fn guard_stop(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        self.stop_guard.sent(now);
+        self.sends += 1;
+        cx.spawn(async move |this, cx| {
+            for wait in [
+                logic::STOP_REVEAL_DELAY,
+                logic::STOP_ARM_DELAY - logic::STOP_REVEAL_DELAY,
+            ] {
+                cx.background_executor().timer(wait).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_worktree(&mut self, worktree: &str) {
@@ -706,6 +755,7 @@ impl ChatView {
         }
         // The draft and attachments stay until the daemon took the message
         // (a failed upload or ChatSend keeps them for another try).
+        self.guard_stop(cx);
         let attachments = &self.attachments;
         let sent_ids: Vec<u64> = attachments.iter().map(|a| a.id).collect();
         self.sending = true;
@@ -774,8 +824,12 @@ impl ChatView {
                     return;
                 }
                 this.sending = false;
+                cx.emit(ChatViewEvent::SendFinished);
                 match result {
                     Ok(()) => {
+                        // The turn starts now (uploads may have taken a
+                        // while): Stop waits from here.
+                        this.guard_stop(cx);
                         // Clear what was sent (not what was typed since).
                         if this.draft(cx) == raw
                             && let Some(i) = &this.input
@@ -795,12 +849,21 @@ impl ChatView {
         .detach();
     }
 
-    /// Stop the running turn.
-    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+    /// Stop the running turn (the Stop button or Escape: always the
+    /// user's doing). Ignored right after a send, see [`logic::StopGuard`].
+    pub(super) fn stop(&mut self, source: &str, cx: &mut Context<Self>) {
         let Some(b) = &self.backend else { return };
         if self.stopping {
             return;
         }
+        if !self.stop_guard.armed(std::time::Instant::now()) {
+            log::info!(
+                "chat {}: {source} ignored, a message was just sent",
+                self.session_id
+            );
+            return;
+        }
+        log::info!("chat {}: Interrupt ({source})", self.session_id);
         self.stopping = true;
         let fut = b.request(ClientMsg::Interrupt {
             session_id: self.session_id.clone(),

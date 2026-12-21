@@ -16,13 +16,26 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
-use vibe_proto::{ChatEvent, ClientMsg, SessionInfo, SessionStatus, ViewMode};
+use vibe_proto::{ChatEvent, ClientMsg, ServerMsg, SessionInfo, SessionStatus, ViewMode};
 
 use crate::backend::error_text;
-use crate::chat::logic::ViewSwitch;
+use crate::chat::logic::{SwitchPlan, ViewSwitch};
 use crate::chat::{ChatView, ChatViewEvent};
 use crate::logic::sessions::{self, StatusTone};
 use crate::terminal::{TerminalEvent, TerminalRouter, TerminalView};
+
+/// A view request, as sent to the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    /// `SwitchView` shown right away.
+    Now(ViewMode),
+    /// `SwitchView { Console }` that waits for the chat turn.
+    AfterTurn,
+    /// `SwitchView { Chat }` cancelling that wait.
+    Cancel,
+    /// `SwitchViewNow { Console }`.
+    Immediately,
+}
 
 /// Emitted to the workspace.
 #[derive(Debug, Clone)]
@@ -46,6 +59,9 @@ pub struct SessionView {
     switch: ViewSwitch,
     /// Bumps per switch request; stale replies are dropped.
     switch_token: u64,
+    /// Console was asked for while the chat's message was still being
+    /// sent: ask the daemon once it was taken (it then waits for the turn).
+    switch_after_send: bool,
     /// Focus the terminal on the next render (tab shown or selected).
     focus_pending: bool,
     _subs: Vec<Subscription>,
@@ -73,9 +89,18 @@ impl SessionView {
         let backend = router.backend();
         let worktree = info.worktree_path.clone();
         let chat = cx.new(|cx| ChatView::new(id.clone(), worktree, backend, chat_active, cx));
-        let chat_sub = cx.subscribe(&chat, move |_, _, ev: &ChatViewEvent, cx| match ev {
+        let chat_sub = cx.subscribe(&chat, move |this, _, ev: &ChatViewEvent, cx| match ev {
             ChatViewEvent::OpenDiff(path) => {
                 cx.emit(SessionViewEvent::OpenDiff(id.clone(), path.clone()))
+            }
+            ChatViewEvent::SwitchNow => this.switch_now(cx),
+            ChatViewEvent::StayInChat => this.request_view(ViewMode::Chat, cx),
+            ChatViewEvent::SendFinished => {
+                if std::mem::take(&mut this.switch_after_send)
+                    && this.switch.deferring == Some(Some(ViewMode::Console))
+                {
+                    this.send_switch(Switch::AfterTurn, cx);
+                }
             }
         });
         Self {
@@ -86,6 +111,7 @@ impl SessionView {
             chat,
             router,
             switch_token: 0,
+            switch_after_send: false,
             focus_pending: true,
             _subs: vec![sub, chat_sub],
         }
@@ -101,11 +127,13 @@ impl SessionView {
             self.chat
                 .update(cx, |c, _| c.set_worktree(&info.worktree_path));
             let view = info.view;
+            self.switch.set_after_turn(info.pending_view);
             self.info = info;
             self.label = label.into();
             if self.switch.on_info(view) {
                 self.view_moved(view, cx);
             }
+            self.sync_chat_banner(cx);
             cx.notify();
         }
     }
@@ -127,52 +155,142 @@ impl SessionView {
         self.switch
     }
 
-    /// Switch to the other view.
+    /// Switch to the other view (back to the chat while a switch waits
+    /// for the turn: that cancels it).
     pub fn toggle_view(&mut self, cx: &mut Context<Self>) {
         let to = self.switch.toggled();
         self.request_view(to, cx);
     }
 
-    /// Ask the daemon to move the session to `to` (`SwitchView`).
+    /// Ask the daemon to move the session to `to` (`SwitchView`). To the
+    /// console while a chat turn runs (or a message is on its way), the
+    /// chat stays until the turn ends: the daemon switches then.
     pub fn request_view(&mut self, to: ViewMode, cx: &mut Context<Self>) {
+        if self.router.backend().is_none() {
+            cx.emit(SessionViewEvent::Error("Not connected to vibed.".into()));
+            return;
+        }
+        let (running, sending) = {
+            let chat = self.chat.read(cx);
+            (chat.is_running(), chat.is_sending())
+        };
+        match self.switch.plan(to, running || sending) {
+            SwitchPlan::Nothing => {}
+            SwitchPlan::Now => {
+                if self.switch.begin(to) {
+                    self.focus_pending = true;
+                    self.send_switch(Switch::Now(to), cx);
+                }
+            }
+            SwitchPlan::AfterTurn => {
+                self.switch.defer(Some(ViewMode::Console));
+                if sending && !running {
+                    // The daemon sees no turn yet: ask once it has one.
+                    self.switch_after_send = true;
+                } else {
+                    self.send_switch(Switch::AfterTurn, cx);
+                }
+            }
+            SwitchPlan::CancelAfterTurn => {
+                self.switch_after_send = false;
+                self.switch.defer(None);
+                self.send_switch(Switch::Cancel, cx);
+            }
+        }
+        self.sync_chat_banner(cx);
+        cx.notify();
+    }
+
+    /// "Switch now": to the console right away, stopping Claude's turn
+    /// (`SwitchViewNow`).
+    pub fn switch_now(&mut self, cx: &mut Context<Self>) {
+        if self.router.backend().is_none() {
+            cx.emit(SessionViewEvent::Error("Not connected to vibed.".into()));
+            return;
+        }
+        self.switch_after_send = false;
+        self.switch.deferring = None;
+        if self.switch.begin(ViewMode::Console) {
+            self.focus_pending = true;
+            self.send_switch(Switch::Immediately, cx);
+        }
+        self.sync_chat_banner(cx);
+        cx.notify();
+    }
+
+    /// Tell the chat whether to show "switching to Console when this turn
+    /// ends".
+    fn sync_chat_banner(&mut self, cx: &mut Context<Self>) {
+        let waiting = self.switch.waiting() == Some(ViewMode::Console)
+            && self.switch.shown() == ViewMode::Chat;
+        self.chat
+            .update(cx, |c, cx| c.set_switch_after_turn(waiting, cx));
+    }
+
+    fn send_switch(&mut self, how: Switch, cx: &mut Context<Self>) {
         let Some(b) = self.router.backend() else {
+            self.switch.fail();
+            self.sync_chat_banner(cx);
             cx.emit(SessionViewEvent::Error("Not connected to vibed.".into()));
             return;
         };
-        if !self.switch.begin(to) {
-            return;
-        }
         self.switch_token += 1;
         let token = self.switch_token;
         let generation = self.router.generation();
-        self.focus_pending = true;
-        let fut = b.request(ClientMsg::SwitchView {
-            session_id: self.info.id.clone(),
-            view: to,
-        });
+        let session_id = self.info.id.clone();
+        let msg = match how {
+            Switch::Now(view) => ClientMsg::SwitchView { session_id, view },
+            Switch::AfterTurn => ClientMsg::SwitchView {
+                session_id,
+                view: ViewMode::Console,
+            },
+            Switch::Cancel => ClientMsg::SwitchView {
+                session_id,
+                view: ViewMode::Chat,
+            },
+            Switch::Immediately => ClientMsg::SwitchViewNow {
+                session_id,
+                view: ViewMode::Console,
+            },
+        };
+        let fut = b.request(msg);
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
             let _ = this.update(cx, |this, cx| {
                 if this.router.generation() != generation {
                     this.switch.fail();
+                    this.sync_chat_banner(cx);
                     cx.notify();
                     return;
                 }
+                let current = this.switch_token == token;
                 match reply {
                     // The new info is also pushed to every connection;
                     // the workspace applies that one.
-                    Ok(_) => {
-                        if this.switch_token == token {
-                            this.switch.done(to);
+                    Ok(reply) => {
+                        if current {
+                            if let ServerMsg::SessionUpdated(info) = &reply
+                                && info.view == this.switch.current
+                            {
+                                this.switch.set_after_turn(info.pending_view);
+                            }
+                            match how {
+                                Switch::Now(to) => this.switch.done(to),
+                                Switch::Immediately => this.switch.done(ViewMode::Console),
+                                Switch::AfterTurn => {
+                                    this.switch.deferred_done(Some(ViewMode::Console))
+                                }
+                                Switch::Cancel => this.switch.deferred_done(None),
+                            }
                         }
                     }
                     Err(e) => {
-                        if this.switch_token == token {
+                        if current {
                             this.switch.fail();
                         }
-                        let what = match to {
-                            ViewMode::Chat => "Switch to chat",
-                            ViewMode::Console => "Switch to console",
+                        let what = match how {
+                            Switch::Now(ViewMode::Chat) | Switch::Cancel => "Switch to chat",
+                            _ => "Switch to console",
                         };
                         cx.emit(SessionViewEvent::Error(format!(
                             "{what}: {}",
@@ -180,11 +298,11 @@ impl SessionView {
                         )));
                     }
                 }
+                this.sync_chat_banner(cx);
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 
     /// A pushed chat event for this session.
@@ -197,7 +315,9 @@ impl SessionView {
     pub fn set_backend(&mut self, cx: &mut Context<Self>) {
         let b = self.router.backend();
         self.switch.fail();
+        self.switch_after_send = false;
         self.chat.update(cx, |c, cx| c.set_backend(b, cx));
+        self.sync_chat_banner(cx);
     }
 
     pub fn chat(&self) -> &Entity<ChatView> {

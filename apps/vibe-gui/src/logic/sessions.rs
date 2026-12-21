@@ -282,6 +282,7 @@ pub(crate) mod tests {
             files: vec![],
             created_at,
             editing: vec![],
+            pending_view: None,
         }
     }
 
