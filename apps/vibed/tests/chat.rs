@@ -113,6 +113,7 @@ command = "{agent}"
 args = ["--session-id", "{{session_id}}"]
 resume_args = ["--resume", "{{session_id}}"]
 hooks = "claude"
+session_prompt = true
 "#,
             root = d.root().display(),
             agent = agent.display(),
@@ -525,6 +526,7 @@ async fn console_to_chat_and_back() {
         "--include-partial-messages",
         "--permission-prompts none",
         "--settings",
+        "--append-system-prompt",
     ] {
         assert!(chat_argv.contains(flag), "{flag} missing: {chat_argv}");
     }
@@ -582,9 +584,10 @@ async fn console_to_chat_and_back() {
     eventually("console restart", || dirs.argv().len() >= 4).await;
     let argv = dirs.argv();
     assert_eq!(argv[2], "EXIT", "chat process saw stdin close: {argv:?}");
-    assert!(!argv[3].contains("-p"), "{argv:?}");
+    assert!(!format!(" {} ", argv[3]).contains(" -p "), "{argv:?}");
     assert!(argv[3].contains(&format!("--resume {sid}")), "{argv:?}");
     assert!(argv[3].contains("--settings"), "{argv:?}");
+    assert!(argv[3].contains("--append-system-prompt"), "{argv:?}");
     assert_eq!(send(&c, &sid, text("hi")).await, Err(ErrorCode::Conflict));
     // Re-attach to see the resumed console.
     c.request(ClientMsg::Attach {
