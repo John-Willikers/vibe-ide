@@ -15,9 +15,10 @@ on:
 
 # A new push to the same PR cancels the run still in progress. Master and
 # manual runs always finish, so every master commit gets its build artifacts.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# This is set per job (the `concurrency:` in each job), not for the whole
+# workflow: with a workflow-level group the new run stays pending until every
+# job of the old one has stopped, and a macOS job cancelled just as it got a
+# runner once held the next Windows installer back for 5 minutes.
 
 permissions:
   contents: read
@@ -47,6 +48,9 @@ jobs:
   # scripts (scripts/*-shot.sh) need a Vulkan-capable X server and are not
   # run here.
   linux:
+    concurrency:
+      group: ci-${{ github.ref }}-${{ github.job }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +90,9 @@ jobs:
 
   # Type-check the GUI and daemon on macOS; test the portable crates.
   macos:
+    concurrency:
+      group: ci-${{ github.ref }}-${{ github.job }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,6 +120,9 @@ jobs:
   # Type-check the GUI on Windows (no local daemon there; it connects with
   # --remote); test the portable crates.
   windows:
+    concurrency:
+      group: ci-${{ github.ref }}-${{ github.job }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +158,9 @@ jobs:
   # (~3 min) and the installer job only picks it up after its own, much
   # longer, compile, so nothing waits on it.
   vibed-linux:
+    concurrency:
+      group: ci-${{ github.ref }}-${{ github.job }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -185,6 +198,9 @@ jobs:
   # rust-lld. It waits for vibed-linux only after compiling, by polling for
   # that job's artifact, so the two never run back to back.
   windows-installer:
+    concurrency:
+      group: ci-${{ github.ref }}-${{ github.job }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -323,6 +339,9 @@ jobs:
   # macOS and Linux GUI builds: manual runs only. Tagged releases build
   # every platform with the full release profile (release.yml).
   gui-builds:
+    concurrency:
+      group: ci-${{ github.ref }}-${{ github.job }}-${{ matrix.name }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     if: github.event_name == 'workflow_dispatch'
     needs: vibed-linux
     strategy:
