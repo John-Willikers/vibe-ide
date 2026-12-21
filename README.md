@@ -18,6 +18,7 @@ Every package also holds `vibed-linux-x86_64` and `vibed-linux-aarch64` next to 
 
 **Test builds**: every pull request and every master push builds a Windows installer in CI, alongside the checks. On a PR, a bot comment links the `VibeIDE-Setup-x.y.z-x86_64.exe` of the latest push (one comment, updated on every push); for master, open the run on the [Actions](https://github.com/John-Willikers/vibe-ide/actions/workflows/ci.yml) tab. Each run has the installer as a plain `.exe`, the same installer as `vibe-ide-windows-installer`, and the portable zip (sign in to GitHub to download). These are built with the `ci-release` profile (release optimizations, stripped) and the rust-lld linker; tagged releases use the `release` profile and MSVC link.exe. macOS and Linux builds come from **Run workflow** on the CI workflow (artifacts `vibe-gui-macos-arm64` and `vibe-gui-linux-x86_64`; GitHub's artifact zips drop the executable bit, so run `chmod +x vibe-gui vibed vibed-linux-*` after unzipping) or from the Release workflow below.
 
+<!-- CI warm-cache timing check -->
 ### Cutting a release
 
 The version comes from `version` in the root `Cargo.toml` (`[workspace.package]`). Bump it if needed, merge to master, then tag:
