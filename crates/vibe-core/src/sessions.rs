@@ -94,6 +94,10 @@ struct SessionRecord {
     /// branch no longer differs from its base).
     #[serde(default)]
     merged_files: Option<FilesSummary>,
+    /// Title of the merge commit or PR, kept for the archive when the
+    /// session has no title of its own.
+    #[serde(default)]
+    merge_title: Option<String>,
 }
 
 /// Count of changed files and lines.
@@ -343,6 +347,7 @@ impl SessionManager {
             pr_number: None,
             merged_at: None,
             merged_files: None,
+            merge_title: None,
         };
         let mut args = spec.render_args(&id, false, &record.extra_args);
         if let Some(prompt) = opts.prompt {
@@ -488,6 +493,12 @@ impl SessionManager {
             r.pr_url = Some(url.to_string());
             r.pr_number = number;
         })
+    }
+
+    /// Remember the title used for the session's merge commit or PR; the
+    /// archive shows it when the session has no title (persisted).
+    pub fn set_merge_title(&self, session_id: &str, title: &str) -> Result<()> {
+        self.update_record(session_id, |r| r.merge_title = Some(title.to_string()))
     }
 
     /// Record that the session's branch was merged now, with the
@@ -643,7 +654,7 @@ impl SessionManager {
         let archived = ArchiveRecord {
             id: r.id.clone(),
             project_id: r.project_id.clone(),
-            title: r.title.clone(),
+            title: r.title.clone().or_else(|| r.merge_title.clone()),
             branch: r.branch.clone(),
             base: r.base.clone(),
             agent: r.agent.clone(),

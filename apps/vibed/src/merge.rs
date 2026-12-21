@@ -267,6 +267,7 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
         Err(e) => return Ok(result(sid, false, format!("Merge failed: {e}"))),
     }
     state.sessions.mark_merged(sid, FilesSummary::of(&files))?;
+    remember_title(state, sid, title);
     Ok(result(
         sid,
         true,
@@ -374,6 +375,7 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         return Ok(result(sid, false, format!("gh pr create failed: {detail}")));
     };
     state.sessions.set_pr(sid, &url, pr_number(&url))?;
+    remember_title(state, sid, title);
     Ok(MergeResult {
         pr_url: Some(url.clone()),
         ..result(sid, true, format!("Opened pull request {url}"))
@@ -509,6 +511,12 @@ fn pr_of(state: &State, session_id: &str) -> Result<(String, Option<u64>, PathBu
         state.sessions.project_path(session_id)?
     };
     Ok((url, merge.pr_number, dir))
+}
+
+fn remember_title(state: &State, session_id: &str, title: &str) {
+    if let Err(e) = state.sessions.set_merge_title(session_id, title) {
+        eprintln!("vibed: could not record the merge title of session {session_id}: {e}");
+    }
 }
 
 fn mark_merged_now(state: &State, session_id: &str) {

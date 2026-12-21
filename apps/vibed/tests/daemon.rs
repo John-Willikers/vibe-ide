@@ -2574,6 +2574,7 @@ async fn local_merge_commits_uncommitted_work_and_merges() {
     assert_eq!(archived.len(), 1);
     let a = &archived[0];
     assert_eq!(a.id, info.id);
+    assert_eq!(a.title.as_deref(), Some("Add greeting"));
     assert_eq!(a.branch, info.branch);
     assert_eq!(a.base, "master");
     assert!(a.merged_at.is_some());
@@ -2764,6 +2765,7 @@ async fn pull_request_flow_with_fake_gh() {
     };
     assert_eq!(archived.len(), 1);
     assert_eq!(archived[0].pr_url.as_deref(), Some(url));
+    assert_eq!(archived[0].title.as_deref(), Some("Add feature"));
     assert!(archived[0].merged_at.is_some());
     assert_eq!(archived[0].files_changed, 2);
     d.shutdown().await;
