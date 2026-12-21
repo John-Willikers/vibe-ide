@@ -7,6 +7,7 @@ license.workspace = true
 description = "Git layer for vibed: repos, worktrees, changed files, merges"
 
 [dependencies]
+tempfile.workspace = true
 thiserror.workspace = true
 vibe-proto.workspace = true
 

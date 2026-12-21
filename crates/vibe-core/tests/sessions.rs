@@ -1062,3 +1062,64 @@ fn prompt_follows_separator_and_is_not_resent_on_restart() {
     sm.restart(&sid).unwrap();
     wait_output(&sm, &sid, &format!("ARGS:resume {sid} --settings x.json|"));
 }
+
+#[test]
+fn ended_sessions_are_archived_with_pr_and_merge_facts() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    assert!(sm.archived("proj").unwrap().is_empty());
+    let a = sm.create("proj", opts("echo")).unwrap();
+    let b = sm.create("proj", opts("echo")).unwrap();
+    std::fs::write(Path::new(&a.worktree_path).join("f.txt"), "1\n2\n").unwrap();
+
+    sm.set_pr(&b.id, "https://github.com/u/p/pull/3", Some(3))
+        .unwrap();
+    sm.mark_merged(
+        &b.id,
+        vibe_core::FilesSummary {
+            files: 2,
+            additions: 5,
+            deletions: 1,
+        },
+    )
+    .unwrap();
+    let st = sm.merge_state(&b.id).unwrap();
+    assert_eq!(st.pr_number, Some(3));
+    assert!(st.merged_at.is_some());
+
+    // Persisted: a new manager sees the PR.
+    drop(sm);
+    let sm = fx.manager();
+    assert_eq!(
+        sm.merge_state(&b.id).unwrap().pr_url.as_deref(),
+        Some("https://github.com/u/p/pull/3")
+    );
+
+    sm.end(&a.id, true).unwrap();
+    sm.end(&b.id, true).unwrap();
+    let archived = sm.archived("proj").unwrap();
+    assert_eq!(archived.len(), 2);
+    // Newest first.
+    assert_eq!(archived[0].id, b.id);
+    assert_eq!(
+        archived[0].pr_url.as_deref(),
+        Some("https://github.com/u/p/pull/3")
+    );
+    assert!(archived[0].merged_at.is_some());
+    assert_eq!(
+        (
+            archived[0].files_changed,
+            archived[0].additions,
+            archived[0].deletions
+        ),
+        (2, 5, 1)
+    );
+    assert_eq!(archived[1].id, a.id);
+    assert_eq!(archived[1].merged_at, None);
+    // Summarized from the worktree before it was removed.
+    assert_eq!((archived[1].files_changed, archived[1].additions), (1, 2));
+    assert_eq!(archived[1].branch, a.branch);
+    assert_eq!(archived[1].base, "master");
+    assert!(sm.archived("other").unwrap().is_empty());
+    assert!(fx.state.path().join("archive.json").exists());
+}

@@ -24,5 +24,5 @@ pub mod snapshot;
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;
-pub use sessions::{Attachment, CreateOpts, SessionManager};
+pub use sessions::{Attachment, CreateOpts, FilesSummary, MergeState, SessionManager};
 pub use socket::{prepare_socket_path, socket_path};
