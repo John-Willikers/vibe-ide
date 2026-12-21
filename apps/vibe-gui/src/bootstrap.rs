@@ -53,11 +53,23 @@ pub const SSH_ENV: &str = "VIBE_SSH";
 pub const BUNDLE_DIR_ENV: &str = "VIBE_BUNDLE_DIR";
 
 /// Reports the os/arch and the installed `vibed` (or `missing`).
-pub const PROBE_SCRIPT: &str = "uname -sm; ~/.vibe/bin/vibed --version 2>/dev/null || echo missing";
+pub fn probe_script() -> String {
+    format!(
+        "uname -sm; {} --version 2>/dev/null || echo missing",
+        crate::cli::remote_vibed()
+    )
+}
 
 /// Stop the running daemon (if any) with the installed binary; the next
 /// attach starts a fresh one.
-pub const STOP_SCRIPT: &str = "\"$HOME/.vibe/bin/vibed\" stop";
+pub fn stop_script() -> String {
+    let d = crate::cli::remote_dir();
+    if crate::cli::is_dev_remote() {
+        format!("\"$HOME/{d}/bin/vibed\" --state-dir \"$HOME/{d}\" stop")
+    } else {
+        format!("\"$HOME/{d}/bin/vibed\" stop")
+    }
+}
 
 /// Exit status of [`upload_script`] when the upload arrived incomplete or
 /// corrupted.
@@ -74,7 +86,7 @@ pub const UPLOAD_BAD_BINARY: i32 = 5;
 /// file on any failure. Prints the binary's `--version`.
 pub fn upload_script(size: u64, sha256: &str, want: &VibedVersion) -> String {
     format!(
-        r#"d="$HOME/.vibe/bin"; t="$d/vibed.new.$$"
+        r#"d="$HOME/{dir}/bin"; t="$d/vibed.new.$$"
 mkdir -p "$d" || exit 1
 # Leftovers of interrupted uploads (not a concurrent one: older than 1 h).
 find "$d" -maxdepth 1 -name 'vibed.new.*' -mmin +60 -exec rm -f {{}} + 2>/dev/null
@@ -94,6 +106,7 @@ mv -f "$t" "$d/vibed" || exit 1
 "#,
         corrupt = UPLOAD_CORRUPT,
         bad = UPLOAD_BAD_BINARY,
+        dir = crate::cli::remote_dir(),
     )
 }
 
@@ -273,7 +286,7 @@ pub struct Probe {
     pub installed: Option<VibedVersion>,
 }
 
-/// Parse [`PROBE_SCRIPT`]'s output. Login noise printed by shell startup
+/// Parse [`probe_script`]'s output. Login noise printed by shell startup
 /// files before it is skipped: the answer is the last `vibed …`/`missing`
 /// line and the `uname` line right before it.
 pub fn parse_probe(stdout: &str) -> anyhow::Result<Probe> {
@@ -408,8 +421,9 @@ pub fn find_bundled(probe: &Probe, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> 
     };
     anyhow::bail!(
         "cannot install vibed on this server: {what}. Install it by hand: build it on the \
-         server with `cargo build --release -p vibed` and copy it to ~/.vibe/bin/vibed \
-         (see \"Server setup\" in the README)."
+         server with `cargo build --release -p vibed` and copy it to {} \
+         (see \"Server setup\" in the README).",
+        crate::cli::remote_vibed()
     )
 }
 
@@ -711,7 +725,7 @@ pub fn ensure_vibed(
     progress: &mut dyn FnMut(Step),
 ) -> anyhow::Result<Outcome> {
     progress(Step::Checking);
-    let out = run_script(shell, PROBE_SCRIPT, None, cancel)?;
+    let out = run_script(shell, &probe_script(), None, cancel)?;
     if out.code != Some(0) {
         return Err(failed("checking the server", shell, &out));
     }
@@ -728,7 +742,7 @@ pub fn ensure_vibed(
     match plan(&probe, want) {
         Plan::UpToDate if restart_if_current => {
             progress(Step::Restarting);
-            let out = run_script(shell, STOP_SCRIPT, None, cancel)?;
+            let out = run_script(shell, &stop_script(), None, cancel)?;
             if out.code != Some(0) {
                 return Err(failed("restarting the daemon", shell, &out));
             }
@@ -755,7 +769,7 @@ pub fn ensure_vibed(
                 return Err(failed("uploading vibed", shell, &out));
             }
             progress(Step::Restarting);
-            let out = run_script(shell, STOP_SCRIPT, None, cancel)?;
+            let out = run_script(shell, &stop_script(), None, cancel)?;
             let restart_failed = (out.code != Some(0)).then(|| {
                 let why = tail(&out.stderr, STDERR_TAIL);
                 log::warn!("installed vibed {want}, but stopping the old daemon failed: {why}");

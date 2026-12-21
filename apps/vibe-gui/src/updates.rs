@@ -126,6 +126,13 @@ impl UpdateCenter {
     /// Ask the daemon; `force` makes it ask GitHub now. The status says
     /// "Checking…" at once.
     pub fn check(&mut self, force: bool, cx: &mut Context<Self>) {
+        if crate::cli::is_dev_remote() {
+            // A development build: installing an update would replace the
+            // real app with master's build.
+            self.request_error = Some("This is a development build: no updates.".into());
+            cx.notify();
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             self.request_error = Some("Not connected to the server.".into());
             cx.notify();

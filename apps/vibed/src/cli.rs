@@ -87,8 +87,14 @@ fn serve(state_dir: PathBuf) -> anyhow::Result<()> {
             eprintln!("vibed: agent PATH = {}", path.to_string_lossy());
             Some(path)
         })
-        .await?
-        .with_config_updates();
+        .await?;
+        // App updates are for the real daemon (~/.vibe): a development one
+        // in another state dir (a dev GUI's ~/.vibe-dev) doesn't fetch them.
+        let server = if Config::default_state_dir().is_ok_and(|d| d == state_dir) {
+            server.with_config_updates()
+        } else {
+            server
+        };
         eprintln!(
             "vibed {} listening on {} (pid {})",
             vibed::vibe_build_info().display(),

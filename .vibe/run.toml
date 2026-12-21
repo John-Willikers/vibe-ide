@@ -11,11 +11,22 @@ package = "vibe-gui"
 triple = "x86_64-pc-windows-gnu"
 profile = "ci-release"
 dockerfile = ".vibe/windows/Dockerfile"
-# Shipped next to vibe-gui.exe (vibe-voice's build script puts them there).
+# Also this branch's vibed for the server: the dev GUI installs and runs it
+# in ~/.vibe-dev (--remote-dir), so it never replaces your real daemon in
+# ~/.vibe, and protocol changes can be tried before they're merged.
+build = """
+cargo zigbuild --profile ci-release --locked -p vibed --target x86_64-unknown-linux-gnu.2.31
+mkdir -p /cache/target/dev-bundle
+cp /cache/target/x86_64-unknown-linux-gnu/ci-release/vibed /cache/target/dev-bundle/vibed-linux-x86_64
+"""
+# Shipped next to vibe-gui.exe: the sherpa DLLs (vibe-voice's build script
+# puts them there) and the server's vibed (the bootstrap looks for it there).
 artifacts = [
   "/cache/target/x86_64-pc-windows-gnu/ci-release/sherpa-onnx-c-api.dll",
   "/cache/target/x86_64-pc-windows-gnu/ci-release/onnxruntime.dll",
+  "/cache/target/dev-bundle/vibed-linux-x86_64",
 ]
+args = ["--remote-dir", ".vibe-dev"]
 
 # A quick server-side target: the Run crate's own tests.
 [[target]]

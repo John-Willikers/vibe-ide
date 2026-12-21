@@ -27,6 +27,13 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub vibed: Option<PathBuf>,
 
+    /// The folder under the server's home holding vibed and its state.
+    /// Default `.vibe`. A development build (e.g. started by Run) uses its
+    /// own, like `.vibe-dev`, so it installs and talks to its own daemon and
+    /// never replaces the real one. Same as VIBE_REMOTE_DIR.
+    #[arg(long, value_name = "NAME")]
+    pub remote_dir: Option<String>,
+
     /// Windows: write logs to the terminal that started vibe-gui instead of
     /// %LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log (same as
     /// VIBE_GUI_CONSOLE=1). Read in main before parsing; no effect elsewhere.
@@ -92,8 +99,39 @@ pub fn resolve_vibed(
     PathBuf::from("vibed")
 }
 
+/// The default remote folder (`~/.vibe`).
+pub const DEFAULT_REMOTE_DIR: &str = ".vibe";
+/// Env var: the remote folder (see [`Cli::remote_dir`]).
+pub const REMOTE_DIR_ENV: &str = "VIBE_REMOTE_DIR";
+
+/// Whether `name` is a plain folder name under `~` (no `/`, no `..`).
+pub fn valid_remote_dir(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The remote folder holding vibed and its state: `--remote-dir` (set into
+/// [`REMOTE_DIR_ENV`] by main), else `.vibe`.
+pub fn remote_dir() -> String {
+    std::env::var(REMOTE_DIR_ENV)
+        .ok()
+        .filter(|d| valid_remote_dir(d))
+        .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string())
+}
+
+/// A development build talking to its own daemon (not `~/.vibe`).
+pub fn is_dev_remote() -> bool {
+    remote_dir() != DEFAULT_REMOTE_DIR
+}
+
 /// Path of `vibed` on a remote host, relative to the remote shell's `~`.
-pub const REMOTE_VIBED: &str = "~/.vibe/bin/vibed";
+pub fn remote_vibed() -> String {
+    format!("~/{}/bin/vibed", remote_dir())
+}
 
 /// argv for bridging to a local daemon over stdio (starting it if needed).
 pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
@@ -119,13 +157,26 @@ pub fn remote_attach_argv(host: &str) -> Vec<OsString> {
 pub fn remote_attach_argv_with(ssh: &std::ffi::OsStr, host: &str) -> Vec<OsString> {
     let mut argv = vec![ssh.to_os_string()];
     argv.extend(crate::bootstrap::SSH_OPTIONS.map(OsString::from));
-    argv.extend(["--", host, REMOTE_VIBED, "attach"].map(OsString::from));
+    argv.extend(["--", host].map(OsString::from));
+    argv.push(remote_vibed().into());
+    if is_dev_remote() {
+        argv.extend(["--state-dir".into(), format!("~/{}", remote_dir()).into()]);
+    }
+    argv.push("attach".into());
     argv
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_dir_names_are_plain() {
+        assert!(valid_remote_dir(".vibe-dev"));
+        for bad in ["", ".", "..", "a/b", "../x", "a b", "~"] {
+            assert!(!valid_remote_dir(bad), "{bad}");
+        }
+    }
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("vibe-gui").chain(args.iter().copied()))

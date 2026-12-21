@@ -692,7 +692,11 @@ impl VibeApp {
                         div()
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.primary)
-                            .child("Vibe IDE"),
+                            .child(if crate::cli::is_dev_remote() {
+                                format!("Vibe IDE · dev (~/{})", crate::cli::remote_dir())
+                            } else {
+                                "Vibe IDE".to_string()
+                            }),
                     )
                     .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
                     .child(

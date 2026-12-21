@@ -42,8 +42,11 @@ RUN sh compile-shaders.sh /build/src/shaders.hlsl /build/fxc/fxc.exe /out
 # too old for whisper.cpp.
 FROM rust:trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      mingw-w64 cmake clang libclang-dev bzip2 curl \
+      mingw-w64 cmake clang libclang-dev bzip2 curl python3-pip \
  && rm -rf /var/lib/apt/lists/* \
+ # cargo-zigbuild (with zig): the dev build's own vibed for the server,
+ # linked against glibc 2.31 like CI's (the server is Ubuntu 20.04).
+ && pip3 install --break-system-packages --no-cache-dir cargo-zigbuild \
  # whisper.cpp needs std::thread etc.: the posix-threads mingw flavour.
  && update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix \
  && update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix \
