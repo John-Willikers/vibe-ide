@@ -15,10 +15,11 @@ on:
 
 # A new push to the same PR cancels the run still in progress. Master and
 # manual runs always finish, so every master commit gets its build artifacts.
-# This is set per job (the `concurrency:` in each job), not for the whole
-# workflow: with a workflow-level group the new run stays pending until every
-# job of the old one has stopped, and a macOS job cancelled just as it got a
-# runner once held the next Windows installer back for 5 minutes.
+# This is set per job, not for the whole workflow: with one workflow-level
+# group the new run stays pending until every job of the old one has
+# stopped, and a macOS job cancelled just as it got a runner once held the
+# next Windows installer back for 5 minutes. Each job's group names the job
+# literally (github.job is empty when job-level concurrency is evaluated).
 
 permissions:
   contents: read
@@ -49,7 +50,7 @@ jobs:
   # run here.
   linux:
     concurrency:
-      group: ci-${{ github.ref }}-${{ github.job }}
+      group: ci-${{ github.ref }}-linux
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
@@ -91,7 +92,7 @@ jobs:
   # Type-check the GUI and daemon on macOS; test the portable crates.
   macos:
     concurrency:
-      group: ci-${{ github.ref }}-${{ github.job }}
+      group: ci-${{ github.ref }}-macos
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: macos-latest
     steps:
@@ -121,7 +122,7 @@ jobs:
   # --remote); test the portable crates.
   windows:
     concurrency:
-      group: ci-${{ github.ref }}-${{ github.job }}
+      group: ci-${{ github.ref }}-windows
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
     steps:
@@ -159,7 +160,7 @@ jobs:
   # longer, compile, so nothing waits on it.
   vibed-linux:
     concurrency:
-      group: ci-${{ github.ref }}-${{ github.job }}
+      group: ci-${{ github.ref }}-vibed-linux
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-22.04
     steps:
@@ -199,7 +200,7 @@ jobs:
   # that job's artifact, so the two never run back to back.
   windows-installer:
     concurrency:
-      group: ci-${{ github.ref }}-${{ github.job }}
+      group: ci-${{ github.ref }}-windows-installer
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
     timeout-minutes: 45
@@ -340,7 +341,7 @@ jobs:
   # every platform with the full release profile (release.yml).
   gui-builds:
     concurrency:
-      group: ci-${{ github.ref }}-${{ github.job }}-${{ matrix.name }}
+      group: ci-${{ github.ref }}-gui-builds-${{ matrix.name }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     if: github.event_name == 'workflow_dispatch'
     needs: vibed-linux
