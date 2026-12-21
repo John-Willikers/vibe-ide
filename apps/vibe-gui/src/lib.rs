@@ -13,12 +13,15 @@
 
 pub mod app;
 pub mod backend;
+pub mod bootstrap;
 pub mod cli;
 pub mod diff_view;
 pub mod events;
+pub mod host_picker;
 pub mod logic;
 pub mod modal;
 pub mod project_list;
 pub mod session_view;
+pub mod settings;
 pub mod terminal;
 pub mod workspace;

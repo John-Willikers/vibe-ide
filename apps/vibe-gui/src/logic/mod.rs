@@ -6,6 +6,7 @@
 
 pub mod explorer;
 pub mod files;
+pub mod hosts;
 pub mod sessions;
 
 use chrono::{DateTime, Datelike, TimeZone};

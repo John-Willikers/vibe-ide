@@ -1,8 +1,14 @@
 //! The app shell: window root view, connection lifecycle, top bar and screen
-//! switching (Connecting → ProjectList ⇄ Workspace placeholder).
+//! switching (host picker → Connecting → ProjectList ⇄ Workspace).
+//!
+//! Connecting to a remote host first runs the bootstrap
+//! ([`crate::bootstrap`]), whose steps show on the Connecting screen. A lost
+//! connection is retried with backoff ([`hosts::reconnect_delay`]: 1 s,
+//! 2 s, 4 s… up to 30 s); reconnects only re-run the bootstrap when the
+//! daemon refuses our protocol version.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -19,15 +25,21 @@ use gpui_component::{
 use tokio::runtime::Handle;
 use vibe_proto::{ProjectInfo, ServerMsg};
 
-use crate::backend::{Backend, Connection, Welcome};
+use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome};
+use crate::bootstrap::Step;
 use crate::cli::Target;
 use crate::events::{self, EventBatch, PtyChunk};
+use crate::host_picker::{HostPicker, HostPickerEvent};
+use crate::logic::hosts;
 use crate::project_list::{ProjectList, ProjectListEvent};
+use crate::settings::{HostChoice, Settings};
 use crate::workspace::{Workspace, WorkspaceEvent};
 
 /// What fills the window below the top bar.
 #[derive(Debug, Clone)]
 pub enum Screen {
+    /// The Connect screen: choose a host.
+    Picker,
     Connecting,
     ConnectFailed(SharedString),
     ProjectList,
@@ -38,14 +50,21 @@ pub enum Screen {
 /// Connection state shown in the top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Link {
+    /// No target yet (host picker).
+    Idle,
+    /// A connection attempt is in flight.
     Connecting,
     Up,
+    /// Lost: the next attempt is scheduled (`retry_at`).
+    Waiting,
+    /// The first connection failed; retried by hand.
     Down,
 }
 
 pub struct VibeApp {
     rt: Handle,
-    target: Target,
+    /// `None` while the host picker is shown.
+    target: Option<Target>,
     vibed: PathBuf,
     screen: Screen,
     link: Link,
@@ -54,19 +73,31 @@ pub struct VibeApp {
     welcome: Option<Welcome>,
     /// Why the last reconnect attempt failed (shown in the banner).
     reconnect_error: Option<SharedString>,
+    /// The current connect step (bootstrap progress).
+    progress: Option<SharedString>,
+    /// Reconnect attempts since the last successful connection.
+    attempt: u32,
+    /// When the next automatic reconnect starts.
+    retry_at: Option<Instant>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
     projects: Entity<ProjectList>,
+    picker: Entity<HostPicker>,
     /// Bumped per connection attempt; stale results/events are ignored.
     generation: u64,
     connect_task: Option<Task<()>>,
+    progress_task: Option<Task<()>>,
+    retry_task: Option<Task<()>>,
     events_task: Option<Task<()>>,
-    _sub: gpui::Subscription,
+    _subs: Vec<gpui::Subscription>,
     _ws_sub: Option<gpui::Subscription>,
 }
 
 impl VibeApp {
+    /// `target`: from the command line; `None` opens the host picker.
     pub fn new(
         rt: Handle,
-        target: Target,
+        target: Option<Target>,
         vibed: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -79,38 +110,155 @@ impl VibeApp {
                 ProjectListEvent::Open(p) => this.open_workspace(p.clone(), window, cx),
             },
         );
+        let picker = cx.new(|cx| HostPicker::new(window, cx));
+        let picker_sub = cx.subscribe_in(
+            &picker,
+            window,
+            |this, _, ev: &HostPickerEvent, _, cx| match ev {
+                HostPickerEvent::Connect(choice) => this.choose(choice.clone(), cx),
+            },
+        );
+        let settings_path = Settings::default_path();
+        let settings = settings_path
+            .as_deref()
+            .map(Settings::load)
+            .unwrap_or_default();
         let mut app = Self {
             rt,
-            target,
+            target: None,
             vibed,
-            screen: Screen::Connecting,
-            link: Link::Connecting,
+            screen: Screen::Picker,
+            link: Link::Idle,
             backend: None,
             welcome: None,
             reconnect_error: None,
+            progress: None,
+            attempt: 0,
+            retry_at: None,
+            settings,
+            settings_path,
             projects,
+            picker,
             generation: 0,
             connect_task: None,
+            progress_task: None,
+            retry_task: None,
             events_task: None,
-            _sub: sub,
+            _subs: vec![sub, picker_sub],
             _ws_sub: None,
         };
-        app.connect(cx);
+        match target {
+            Some(t) => {
+                if let Target::Remote { host } = &t {
+                    app.remember(&HostChoice::Remote(host.clone()));
+                }
+                app.target = Some(t);
+                app.connect(cx);
+            }
+            None => app.show_picker(window, cx),
+        }
         app
     }
 
-    /// (Re)connect. The first time this shows the Connecting screen; on a
-    /// reconnect the current screen stays and the top bar shows progress.
+    fn remember(&mut self, choice: &HostChoice) {
+        self.settings.remember(choice);
+        if let Some(p) = &self.settings_path
+            && let Err(e) = self.settings.save(p)
+        {
+            log::warn!("cannot save {}: {e}", p.display());
+        }
+    }
+
+    /// The host picker chose `choice`: connect to it.
+    fn choose(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
+        let target = match &choice {
+            HostChoice::Remote(host) => Target::Remote { host: host.clone() },
+            HostChoice::Local => match vibe_config::Config::default_state_dir() {
+                Ok(state_dir) => Target::Local { state_dir },
+                Err(e) => {
+                    self.link = Link::Down;
+                    self.screen = Screen::ConnectFailed(format!("{e:#}").into());
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        self.remember(&choice);
+        self.target = Some(target);
+        self.welcome = None;
+        self.connect(cx);
+    }
+
+    /// Drop the connection (if any) and show the host picker.
+    fn show_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.connect_task = None;
+        self.progress_task = None;
+        self.retry_task = None;
+        self.events_task = None;
+        self.retry_at = None;
+        self.attempt = 0;
+        self.backend = None;
+        self.welcome = None;
+        self.reconnect_error = None;
+        self.progress = None;
+        self.target = None;
+        self.link = Link::Idle;
+        self._ws_sub = None;
+        self.screen = Screen::Picker;
+        self.projects
+            .update(cx, |list, cx| list.set_backend(None, cx));
+        let settings = self.settings.clone();
+        self.picker
+            .update(cx, |p, cx| p.reload(&settings, window, cx));
+        cx.notify();
+    }
+
+    /// (Re)connect now. The first time this shows the Connecting screen
+    /// and runs the remote bootstrap; on a reconnect the current screen
+    /// stays, the banner shows progress, and the bootstrap only runs if the
+    /// daemon refuses our protocol version.
     fn connect(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
         self.generation += 1;
         let generation = self.generation;
         self.link = Link::Connecting;
         self.reconnect_error = None;
-        if self.welcome.is_none() {
+        self.progress = None;
+        self.retry_at = None;
+        self.retry_task = None;
+        let bootstrap = if self.welcome.is_none() {
             self.screen = Screen::Connecting;
-        }
+            BootstrapMode::Always
+        } else {
+            BootstrapMode::OnVersionMismatch
+        };
         self.events_task = None;
-        let fut = Backend::connect(self.rt.clone(), self.target.clone(), self.vibed.clone());
+        let (tx, rx) = async_channel::unbounded::<Step>();
+        self.progress_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(step) = rx.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.progress = Some(step.to_string().into());
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+        let fut = Backend::connect_with(
+            self.rt.clone(),
+            target,
+            self.vibed.clone(),
+            ConnectOptions {
+                bootstrap,
+                progress: Some(tx),
+            },
+        );
         self.connect_task = Some(cx.spawn(async move |this, cx| {
             let result = fut.await;
             let _ = this.update(cx, |this, cx| {
@@ -138,6 +286,9 @@ impl VibeApp {
                 self.welcome = Some(backend.welcome().clone());
                 self.backend = Some(backend.clone());
                 self.link = Link::Up;
+                self.attempt = 0;
+                self.progress = None;
+                self.progress_task = None;
                 if matches!(self.screen, Screen::Connecting | Screen::ConnectFailed(_)) {
                     self.screen = Screen::ProjectList;
                 }
@@ -183,10 +334,13 @@ impl VibeApp {
             Err(e) => {
                 let msg: SharedString = format!("{e:#}").into();
                 log::warn!("connect failed: {msg}");
-                self.link = Link::Down;
+                self.progress = None;
+                self.progress_task = None;
                 if self.welcome.is_some() {
                     self.reconnect_error = Some(msg);
+                    self.schedule_reconnect(cx);
                 } else {
+                    self.link = Link::Down;
                     self.screen = Screen::ConnectFailed(msg);
                 }
             }
@@ -229,8 +383,53 @@ impl VibeApp {
             if let Screen::Workspace(ws) = &self.screen {
                 ws.update(cx, |ws, cx| ws.set_backend(None, cx));
             }
+            self.schedule_reconnect(cx);
             cx.notify();
         }
+    }
+
+    /// Reconnect automatically after the next backoff delay; the banner
+    /// counts down meanwhile.
+    fn schedule_reconnect(&mut self, cx: &mut Context<Self>) {
+        let delay = hosts::reconnect_delay(self.attempt);
+        self.attempt = self.attempt.saturating_add(1);
+        let at = Instant::now() + delay;
+        self.retry_at = Some(at);
+        self.link = Link::Waiting;
+        let generation = self.generation;
+        self.retry_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                // Wake on each whole second left, for the countdown.
+                let frac = Duration::from_nanos((left.as_nanos() % 1_000_000_000) as u64);
+                let step = if frac.is_zero() {
+                    Duration::from_secs(1)
+                } else {
+                    frac
+                };
+                cx.background_executor().timer(step).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation && this.retry_at == Some(at) {
+                    this.connect(cx);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Whole seconds until the scheduled reconnect (rounded up).
+    fn retry_in_secs(&self) -> Option<u64> {
+        self.retry_at.map(|at| {
+            let left = at.saturating_duration_since(Instant::now());
+            left.as_secs() + u64::from(left.subsec_nanos() > 0)
+        })
     }
 
     /// PTY output for one attached session, already batched: to the open
@@ -269,19 +468,28 @@ impl VibeApp {
     }
 
     fn host_label(&self) -> String {
-        match &self.welcome {
-            Some(w) => w.host.clone(),
-            None => self.target.label(),
+        match (&self.welcome, &self.target) {
+            (Some(w), _) => w.host.clone(),
+            (None, Some(t)) => t.label(),
+            (None, None) => "not connected".into(),
         }
+    }
+
+    fn target_label(&self) -> String {
+        self.target.as_ref().map_or_else(String::new, Target::label)
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (dot, status): (Hsla, &str) = match self.link {
-            Link::Up => (theme.success, "connected"),
-            Link::Connecting => (theme.warning, "connecting…"),
-            Link::Down => (theme.danger, "disconnected"),
+        let had_connection = self.welcome.is_some();
+        let pill: Option<(Hsla, &str)> = match self.link {
+            Link::Idle => None,
+            Link::Up => Some((theme.success, "connected")),
+            Link::Connecting if !had_connection => Some((theme.warning, "connecting…")),
+            Link::Connecting | Link::Waiting => Some((theme.warning, "reconnecting…")),
+            Link::Down => Some((theme.danger, "offline")),
         };
+        let can_switch = !matches!(self.screen, Screen::Picker);
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -312,7 +520,19 @@ impl VibeApp {
                                     .text_color(theme.muted_foreground),
                             )
                             .child(self.host_label()),
-                    ),
+                    )
+                    .when(can_switch, |el| {
+                        el.child(
+                            Button::new("switch-host")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronsUpDown)
+                                .label("Switch host")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.show_picker(window, cx)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -322,20 +542,46 @@ impl VibeApp {
                     .when_some(self.welcome.as_ref(), |el, w| {
                         el.child(format!("vibed {}", w.daemon_version))
                     })
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(div().size(px(8.)).rounded_full().bg(dot))
-                            .child(status),
-                    ),
+                    .when_some(pill, |el, (dot, status)| {
+                        el.child(
+                            h_flex()
+                                .id("link-pill")
+                                .gap_1p5()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(dot.opacity(0.5))
+                                .bg(dot.opacity(0.12))
+                                .text_color(theme.foreground)
+                                .child(div().size(px(7.)).rounded_full().bg(dot))
+                                .child(status),
+                        )
+                    }),
             )
     }
 
     fn render_disconnected_banner(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let text = match &self.reconnect_error {
-            Some(e) => format!("Reconnect failed: {e}"),
-            None => format!("Lost the connection to vibed on {}.", self.host_label()),
+        let host = self.host_label();
+        let text = match (self.link, self.retry_in_secs()) {
+            (Link::Connecting, _) => match &self.progress {
+                Some(step) => format!("Reconnecting to {host}: {step}"),
+                None => format!("Reconnecting to {host}…"),
+            },
+            (_, retry) => {
+                let why = match &self.reconnect_error {
+                    // The first line: the banner is one line high.
+                    Some(e) => {
+                        format!("Reconnect failed: {}", e.lines().next().unwrap_or_default())
+                    }
+                    None => format!("Lost the connection to vibed on {host}."),
+                };
+                match retry {
+                    Some(n) => format!("{why} Reconnecting in {n}s…"),
+                    None => why,
+                }
+            }
         };
         h_flex()
             .flex_shrink_0()
@@ -364,11 +610,13 @@ impl VibeApp {
     fn render_connecting(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let detail = match &self.target {
-            Target::Local { state_dir } => {
+            Some(Target::Local { state_dir }) => {
                 format!("local daemon · state dir {}", state_dir.display())
             }
-            Target::Remote { host } => format!("ssh {host}"),
+            Some(Target::Remote { host }) => format!("ssh {host}"),
+            None => String::new(),
         };
+        let step = self.progress.clone().unwrap_or_else(|| "Starting…".into());
         v_flex()
             .size_full()
             .items_center()
@@ -376,6 +624,7 @@ impl VibeApp {
             .gap_3()
             .child(Spinner::new().large())
             .child(div().text_lg().child("Connecting to vibed…"))
+            .child(div().text_sm().child(step))
             .child(
                 div()
                     .text_sm()
@@ -404,22 +653,38 @@ impl VibeApp {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("Could not connect to {}", self.target.label())),
+                    .child(format!("Could not connect to {}", self.target_label())),
             )
             .child(
-                div()
-                    .max_w(px(640.))
+                v_flex()
+                    .max_w(px(760.))
                     .text_sm()
-                    .text_center()
                     .text_color(theme.muted_foreground)
-                    .child(err.clone()),
+                    .children(
+                        err.lines()
+                            .map(|l| div().child(l.to_string()))
+                            .collect::<Vec<_>>(),
+                    ),
             )
             .child(
-                Button::new("retry")
-                    .primary()
-                    .icon(IconName::RefreshCw)
-                    .label("Retry")
-                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("retry")
+                            .primary()
+                            .icon(IconName::RefreshCw)
+                            .label("Retry")
+                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                    )
+                    .child(
+                        Button::new("failed-switch-host")
+                            .outline()
+                            .icon(IconName::ChevronsUpDown)
+                            .label("Switch host")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.show_picker(window, cx)),
+                            ),
+                    ),
             )
     }
 }
@@ -427,6 +692,7 @@ impl VibeApp {
 impl Render for VibeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.screen.clone() {
+            Screen::Picker => self.picker.clone().into_any_element(),
             Screen::Connecting => self.render_connecting(cx).into_any_element(),
             Screen::ConnectFailed(e) => self.render_connect_failed(&e, cx).into_any_element(),
             Screen::ProjectList => self.projects.clone().into_any_element(),
@@ -447,7 +713,7 @@ impl Render for VibeApp {
 }
 
 /// Start the gpui app and open the main window. Blocks until the app quits.
-pub fn run(rt: Handle, target: Target, vibed: PathBuf) {
+pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(move |cx: &mut App| {

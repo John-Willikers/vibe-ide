@@ -27,6 +27,7 @@ use tokio::runtime::{Handle, Runtime};
 use vibe_proto::{AgentInfo, ClientMsg, ProjectInfo, ServerMsg};
 use vibe_transport::{Client, ClientEvent, TransportError};
 
+use crate::bootstrap::{self, Step, VibedVersion};
 use crate::cli::{self, Target};
 
 /// How long the `Hello`/`Welcome` handshake may take. Generous: `vibed
@@ -84,6 +85,29 @@ pub struct Backend {
     welcome: Arc<Welcome>,
 }
 
+/// When [`Backend::connect_with`] runs the remote bootstrap
+/// ([`crate::bootstrap`]). Local targets never bootstrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BootstrapMode {
+    /// Never: just connect.
+    #[default]
+    Never,
+    /// Probe (and install/upgrade if needed) before connecting: the first
+    /// connection to a host.
+    Always,
+    /// Only if the handshake fails with a protocol `VersionMismatch`
+    /// (reconnects: the daemon may have been swapped meanwhile).
+    OnVersionMismatch,
+}
+
+/// Options for [`Backend::connect_with`].
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    pub bootstrap: BootstrapMode,
+    /// Receives each [`Step`] as it starts, for the Connecting screen.
+    pub progress: Option<async_channel::Sender<Step>>,
+}
+
 /// What [`Backend::connect`] returns: the backend plus the stream of
 /// everything the daemon pushes. The receiver yields
 /// [`ClientEvent::Disconnected`] last, then closes.
@@ -104,30 +128,46 @@ impl Backend {
         target: Target,
         vibed: PathBuf,
     ) -> impl Future<Output = anyhow::Result<Connection>> + Send + 'static {
+        Self::connect_with(rt, target, vibed, ConnectOptions::default())
+    }
+
+    /// [`connect`](Self::connect), running the remote bootstrap as
+    /// `opts.bootstrap` says: before connecting, and/or once more (forcing
+    /// a daemon restart) when the handshake reports a protocol mismatch.
+    pub fn connect_with(
+        rt: Handle,
+        target: Target,
+        vibed: PathBuf,
+        opts: ConnectOptions,
+    ) -> impl Future<Output = anyhow::Result<Connection>> + Send + 'static {
         let task = rt.spawn({
             let rt = rt.clone();
             async move {
-                let client = open(&target, &vibed).await?;
-                // Drain before anything else: requests (even the handshake)
-                // can stall behind an undrained event buffer.
-                let events = spawn_drain(&client);
-                let welcome =
-                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, client.handshake()).await {
-                        Ok(Ok(msg)) => Welcome::from_msg(msg).context("handshake: no Welcome")?,
-                        Ok(Err(e)) => return Err(handshake_error(&target, e)),
-                        Err(_) => anyhow::bail!(
-                            "the daemon did not answer within {}s",
-                            HANDSHAKE_TIMEOUT.as_secs()
-                        ),
-                    };
-                anyhow::Ok(Connection {
-                    backend: Backend {
-                        rt,
-                        client,
-                        welcome: Arc::new(welcome),
-                    },
-                    events,
-                })
+                let report = |step: Step| {
+                    if let Some(tx) = &opts.progress {
+                        let _ = tx.try_send(step);
+                    }
+                };
+                let host = match &target {
+                    Target::Remote { host } => Some(host.clone()),
+                    Target::Local { .. } => None,
+                };
+                let mut may_bootstrap = host.is_some() && opts.bootstrap != BootstrapMode::Never;
+                if let (Some(host), BootstrapMode::Always) = (&host, opts.bootstrap) {
+                    run_bootstrap(host, false, opts.progress.clone()).await?;
+                }
+                loop {
+                    report(Step::Connecting);
+                    match handshaken(&rt, &target, &vibed).await {
+                        Err(e) if may_bootstrap && is_version_mismatch(&e) => {
+                            log::warn!("{e:#}: updating the server's vibed");
+                            may_bootstrap = false;
+                            let host = host.as_deref().expect("remote");
+                            run_bootstrap(host, true, opts.progress.clone()).await?;
+                        }
+                        other => return other,
+                    }
+                }
             }
         });
         async move { task.await.context("connect task failed")? }
@@ -180,6 +220,71 @@ impl Backend {
             }
         }
     }
+}
+
+/// Open and handshake one connection.
+async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Result<Connection> {
+    let client = open(target, vibed).await?;
+    // Drain before anything else: requests (even the handshake) can stall
+    // behind an undrained event buffer.
+    let events = spawn_drain(&client);
+    let welcome = match tokio::time::timeout(HANDSHAKE_TIMEOUT, client.handshake()).await {
+        Ok(Ok(msg)) => Welcome::from_msg(msg).context("handshake: no Welcome")?,
+        Ok(Err(e)) => return Err(handshake_error(target, e)),
+        Err(_) => anyhow::bail!(
+            "the daemon did not answer within {}s",
+            HANDSHAKE_TIMEOUT.as_secs()
+        ),
+    };
+    Ok(Connection {
+        backend: Backend {
+            rt: rt.clone(),
+            client,
+            welcome: Arc::new(welcome),
+        },
+        events,
+    })
+}
+
+/// Make the server's vibed match this GUI ([`bootstrap::ensure_vibed`]
+/// over ssh, on a blocking thread).
+async fn run_bootstrap(
+    host: &str,
+    restart_if_current: bool,
+    progress: Option<async_channel::Sender<Step>>,
+) -> anyhow::Result<()> {
+    let shell = bootstrap::SshShell::new(host);
+    let outcome = tokio::task::spawn_blocking(move || {
+        bootstrap::ensure_vibed(
+            &shell,
+            &VibedVersion::ours(),
+            &bootstrap::bundle_dirs(),
+            restart_if_current,
+            &mut |step| {
+                log::info!("bootstrap: {step}");
+                if let Some(tx) = &progress {
+                    let _ = tx.try_send(step);
+                }
+            },
+        )
+    })
+    .await
+    .context("bootstrap task failed")??;
+    log::info!("bootstrap: {outcome:?}");
+    Ok(())
+}
+
+/// True if `e` is the daemon refusing our protocol version.
+pub fn is_version_mismatch(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<TransportError>(),
+            Some(TransportError::Server {
+                code: vibe_proto::ErrorCode::VersionMismatch,
+                ..
+            })
+        )
+    })
 }
 
 /// User-facing text for a request error: the daemon's own message for a
@@ -302,6 +407,23 @@ mod tests {
         assert_eq!(w.host, "box");
         assert_eq!(w.daemon_version, "0.1.0");
         assert!(Welcome::from_msg(ServerMsg::Ok).is_none());
+    }
+
+    #[test]
+    fn version_mismatch_is_recognised_through_context() {
+        let target = Target::Remote { host: "h".into() };
+        let e = handshake_error(
+            &target,
+            TransportError::Server {
+                code: vibe_proto::ErrorCode::VersionMismatch,
+                message: "client 3, server 2".into(),
+            },
+        );
+        assert!(is_version_mismatch(&e));
+        assert!(!is_version_mismatch(&handshake_error(
+            &target,
+            TransportError::Disconnected
+        )));
     }
 
     #[test]

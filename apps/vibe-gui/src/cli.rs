@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-/// `vibe-gui [--state-dir DIR] [--remote HOST] [--vibed PATH]`
+/// `vibe-gui [--state-dir DIR] [--remote HOST] [--vibed PATH]`. Without
+/// `--remote` or `--state-dir` the GUI opens on the host picker.
 #[derive(Debug, Clone, Parser)]
 #[command(name = "vibe-gui", version, about = "Vibe IDE")]
 pub struct Cli {
@@ -48,28 +49,19 @@ impl Target {
 }
 
 impl Cli {
-    /// The connection target. `default_state_dir` is only called for a
-    /// local target without `--state-dir`.
-    pub fn target(
-        &self,
-        default_state_dir: impl FnOnce() -> anyhow::Result<PathBuf>,
-    ) -> anyhow::Result<Target> {
+    /// The connection target given on the command line: `--remote HOST`,
+    /// or a local daemon with `--state-dir DIR`. `None` without either:
+    /// the GUI shows the host picker.
+    pub fn target(&self) -> anyhow::Result<Option<Target>> {
         if let Some(host) = &self.remote {
-            let host = host.trim();
-            if host.is_empty() {
-                anyhow::bail!("--remote needs a host name");
-            }
-            // Would be parsed by ssh as an option, not a host.
-            if host.starts_with('-') || host.chars().any(char::is_whitespace) {
-                anyhow::bail!("invalid --remote host {host:?}");
-            }
-            return Ok(Target::Remote { host: host.into() });
+            let host = crate::logic::hosts::validate_host(host)
+                .map_err(|e| anyhow::anyhow!("--remote: {e}"))?;
+            return Ok(Some(Target::Remote { host }));
         }
-        let state_dir = match &self.state_dir {
-            Some(d) => d.clone(),
-            None => default_state_dir()?,
-        };
-        Ok(Target::Local { state_dir })
+        Ok(self
+            .state_dir
+            .clone()
+            .map(|state_dir| Target::Local { state_dir }))
     }
 }
 
@@ -111,20 +103,28 @@ pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
 /// protocol is binary. `BatchMode`: the GUI has no terminal for password
 /// prompts, so fail fast instead of hanging (use keys / an ssh agent).
 /// `--`: the host can never be parsed as an ssh option.
+/// The ssh program is `$VIBE_SSH` or `ssh` ([`crate::bootstrap::ssh_program`]).
 pub fn remote_attach_argv(host: &str) -> Vec<OsString> {
-    [
-        "ssh",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "--",
-        host,
-        REMOTE_VIBED,
-        "attach",
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect()
+    remote_attach_argv_with(&crate::bootstrap::ssh_program(), host)
+}
+
+/// [`remote_attach_argv`] with an explicit ssh program.
+pub fn remote_attach_argv_with(ssh: &std::ffi::OsStr, host: &str) -> Vec<OsString> {
+    let mut argv = vec![ssh.to_os_string()];
+    argv.extend(
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "--",
+            host,
+            REMOTE_VIBED,
+            "attach",
+        ]
+        .into_iter()
+        .map(OsString::from),
+    );
+    argv
 }
 
 #[cfg(test)]
@@ -135,27 +135,21 @@ mod tests {
         Cli::try_parse_from(std::iter::once("vibe-gui").chain(args.iter().copied()))
     }
 
-    fn home_state() -> anyhow::Result<PathBuf> {
-        Ok(PathBuf::from("/home/u/.vibe"))
-    }
-
     #[test]
-    fn no_args_is_local_default_state_dir() {
-        let t = parse(&[]).unwrap().target(home_state).unwrap();
+    fn no_args_means_the_host_picker() {
+        assert_eq!(parse(&[]).unwrap().target().unwrap(), None);
         assert_eq!(
-            t,
-            Target::Local {
-                state_dir: "/home/u/.vibe".into()
-            }
+            parse(&["--vibed", "/x/vibed"]).unwrap().target().unwrap(),
+            None
         );
-        assert_eq!(t.label(), "local");
     }
 
     #[test]
-    fn state_dir_flag_wins_and_default_is_not_consulted() {
+    fn state_dir_flag_is_a_local_target() {
         let t = parse(&["--state-dir", "/tmp/s"])
             .unwrap()
-            .target(|| anyhow::bail!("must not be called"))
+            .target()
+            .unwrap()
             .unwrap();
         assert_eq!(
             t,
@@ -163,13 +157,15 @@ mod tests {
                 state_dir: "/tmp/s".into()
             }
         );
+        assert_eq!(t.label(), "local");
     }
 
     #[test]
     fn remote_flag_gives_remote_target() {
         let t = parse(&["--remote", "me@devbox"])
             .unwrap()
-            .target(|| anyhow::bail!("must not be called"))
+            .target()
+            .unwrap()
             .unwrap();
         assert_eq!(
             t,
@@ -184,7 +180,7 @@ mod tests {
     fn remote_rejects_option_like_or_empty_hosts() {
         for bad in ["-oProxyCommand=x", " ", "a b"] {
             let cli = parse(&[&format!("--remote={bad}")]).unwrap();
-            assert!(cli.target(home_state).is_err(), "{bad:?} accepted");
+            assert!(cli.target().is_err(), "{bad:?} accepted");
         }
     }
 
@@ -227,7 +223,7 @@ mod tests {
             ["/b/vibed", "attach", "--state-dir", "/s"].map(OsString::from)
         );
         assert_eq!(
-            remote_attach_argv("box"),
+            remote_attach_argv_with("ssh".as_ref(), "box"),
             [
                 "ssh",
                 "-T",
