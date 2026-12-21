@@ -42,6 +42,14 @@ fn transcribes_speech_with_tiny_en() {
         lower.contains("hello") && lower.contains("test"),
         "unexpected transcript {text:?}"
     );
+    // Silence and a plain tone are not speech: no invented "Thank you.".
+    assert_eq!(
+        stt.transcribe(&Recording::from_samples(vec![0.0; 32_000]))
+            .unwrap(),
+        ""
+    );
+    let tone = (0..32_000).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect();
+    assert_eq!(stt.transcribe(&Recording::from_samples(tone)).unwrap(), "");
     // The model stays loaded: a second transcriber is instant.
     let started = std::time::Instant::now();
     let _again = transcriber(&cfg).unwrap();

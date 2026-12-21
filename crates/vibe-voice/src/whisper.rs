@@ -106,8 +106,10 @@ impl WhisperTranscriber {
 }
 
 /// Tuned for dictation: greedy decoding (beam search costs ~1.5x for
-/// little gain on clean speech), no timestamps, one segment, blank and
-/// non-speech tokens suppressed. The full 30 s audio context is kept:
+/// little gain on clean speech), one segment, blank and non-speech tokens
+/// suppressed. Timestamp tokens stay on: they cost nothing measurable and
+/// without them whisper.cpp reports no no-speech probability (a tone came
+/// back as "you"). The full 30 s audio context is kept:
 /// shrinking it to the clip length was 3-5x faster but made tiny.en and
 /// base.en repeat themselves on some clips.
 fn params(language: Option<&str>, threads: i32) -> FullParams<'_, 'static> {
@@ -116,7 +118,8 @@ fn params(language: Option<&str>, threads: i32) -> FullParams<'_, 'static> {
     p.set_language(Some(language.unwrap_or("auto")));
     p.set_translate(false);
     p.set_no_context(true);
-    p.set_no_timestamps(true);
+    p.set_no_timestamps(false);
+    p.set_token_timestamps(false);
     p.set_single_segment(true);
     p.set_suppress_blank(true);
     p.set_suppress_nst(true);
@@ -126,6 +129,14 @@ fn params(language: Option<&str>, threads: i32) -> FullParams<'_, 'static> {
     p.set_print_timestamps(false);
     p
 }
+
+/// Below this peak level a clip is treated as silence (about -50 dBFS):
+/// Whisper tends to invent "Thank you." for silence.
+const SILENCE_PEAK: f32 = 0.003;
+
+/// Segments Whisper itself rates as more likely non-speech are dropped
+/// (a tone or room noise otherwise comes back as "Bye.").
+const NO_SPEECH_PROB: f32 = 0.6;
 
 /// Whisper needs at least one second; shorter clips are padded with silence.
 fn padded(samples: &[f32]) -> std::borrow::Cow<'_, [f32]> {
@@ -164,6 +175,9 @@ impl Transcriber for WhisperTranscriber {
         if rec.is_empty() {
             return Err(VoiceError::EmptyRecording);
         }
+        if rec.peak() < SILENCE_PEAK {
+            return Ok(String::new());
+        }
         let started = std::time::Instant::now();
         let mut state = self
             .ctx
@@ -175,6 +189,11 @@ impl Transcriber for WhisperTranscriber {
             .map_err(|e| VoiceError::Local(e.to_string()))?;
         let mut segments = Vec::new();
         for segment in state.as_iter() {
+            let p = segment.no_speech_probability();
+            if p > NO_SPEECH_PROB {
+                log::debug!("whisper: dropping a segment (no-speech {p:.2})");
+                continue;
+            }
             let s = segment
                 .to_str_lossy()
                 .map_err(|e| VoiceError::Local(e.to_string()))?;
