@@ -1,0 +1,143 @@
+//! Server setup decisions (no gpui): what each fix is called, which
+//! problems open Settings → Server setup by themselves, and how a
+//! readiness item looks.
+
+use vibe_proto::{Readiness, ReadinessItem, ReadinessState, SetupAction};
+
+/// Items that stop sessions from working: when one of these needs
+/// attention right after connecting, Settings → Server setup opens by
+/// itself (once per host per app run). The rest only light the top-bar
+/// pill.
+pub const BLOCKING: [&str; 3] = ["git", "claude", "claude-login"];
+
+/// Should the setup screen open by itself for this check?
+pub fn should_auto_open(r: &Readiness) -> bool {
+    r.items
+        .iter()
+        .any(|i| BLOCKING.contains(&i.id.as_str()) && i.state.needs_attention())
+}
+
+/// How many items want the user's attention (for the top-bar pill).
+pub fn attention_count(r: &Readiness) -> usize {
+    r.items.iter().filter(|i| i.state.needs_attention()).count()
+}
+
+/// The top-bar pill's text, when something needs attention.
+pub fn pill_label(r: &Readiness) -> Option<String> {
+    match attention_count(r) {
+        0 => None,
+        1 => Some("Setup: 1 to fix".into()),
+        n => Some(format!("Setup: {n} to fix")),
+    }
+}
+
+/// A button's label for `action` on `item` (an item that is already fine
+/// offers softer wording: "Switch account" rather than "Log in").
+pub fn action_label(action: SetupAction, item: &ReadinessItem) -> &'static str {
+    let ok = item.state == ReadinessState::Ok;
+    match action {
+        SetupAction::InstallClaude => "Install Claude Code",
+        SetupAction::UpdateClaude => "Update",
+        SetupAction::LoginClaude if ok => "Switch account",
+        SetupAction::LoginClaude => "Log in with Claude",
+        SetupAction::LoginClaudeConsole => "Use a Console account",
+        SetupAction::ClaudeSetupToken => "Long-lived token",
+        SetupAction::ConnectGitHub => "Connect GitHub",
+        SetupAction::ShareGitHubWithGit => "Use it for git",
+        SetupAction::SetGitIdentity if ok => "Change",
+        SetupAction::SetGitIdentity => "Set name & email",
+    }
+}
+
+/// The first action is the recommended one, unless the item is fine.
+pub fn is_primary(index: usize, item: &ReadinessItem) -> bool {
+    index == 0 && item.state != ReadinessState::Ok
+}
+
+/// What an action does, as a tooltip.
+pub fn action_hint(action: SetupAction) -> &'static str {
+    match action {
+        SetupAction::InstallClaude => {
+            "Runs the official installer (curl -fsSL https://claude.ai/install.sh | bash) in a terminal on the server."
+        }
+        SetupAction::UpdateClaude => "Runs `claude update` on the server.",
+        SetupAction::LoginClaude => {
+            "Runs `claude auth login`: open the sign-in page, then paste the code it shows into the terminal."
+        }
+        SetupAction::LoginClaudeConsole => {
+            "Runs `claude auth login --console`: an Anthropic Console account, billed by API usage."
+        }
+        SetupAction::ClaudeSetupToken => {
+            "Runs `claude setup-token`: a long-lived token, for servers without a browser login."
+        }
+        SetupAction::ConnectGitHub => {
+            "Logs the server's GitHub CLI in: you enter a short code on github.com."
+        }
+        SetupAction::ShareGitHubWithGit => {
+            "Runs `gh auth setup-git`, so git push and clone over HTTPS sign in as your GitHub account."
+        }
+        SetupAction::SetGitIdentity => "git config --global user.name / user.email on the server.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, state: ReadinessState) -> ReadinessItem {
+        ReadinessItem {
+            id: id.into(),
+            title: id.into(),
+            state,
+            detail: String::new(),
+            actions: vec![],
+        }
+    }
+
+    fn readiness(items: Vec<ReadinessItem>) -> Readiness {
+        Readiness {
+            items,
+            checked_at: 0,
+        }
+    }
+
+    #[test]
+    fn only_blocking_problems_open_the_screen() {
+        let r = readiness(vec![
+            item("claude", ReadinessState::Ok),
+            item("claude-login", ReadinessState::Ok),
+            item("github", ReadinessState::NeedsLogin),
+            item("node", ReadinessState::Optional),
+        ]);
+        assert!(!should_auto_open(&r));
+        assert_eq!(attention_count(&r), 1);
+        assert_eq!(pill_label(&r).as_deref(), Some("Setup: 1 to fix"));
+
+        let r = readiness(vec![
+            item("claude", ReadinessState::Missing),
+            item("git-identity", ReadinessState::Warning),
+        ]);
+        assert!(should_auto_open(&r));
+        assert_eq!(pill_label(&r).as_deref(), Some("Setup: 2 to fix"));
+
+        let r = readiness(vec![item("node", ReadinessState::Optional)]);
+        assert_eq!(pill_label(&r), None);
+    }
+
+    #[test]
+    fn labels_soften_when_fine() {
+        let ok = item("claude-login", ReadinessState::Ok);
+        let bad = item("claude-login", ReadinessState::NeedsLogin);
+        assert_eq!(
+            action_label(SetupAction::LoginClaude, &ok),
+            "Switch account"
+        );
+        assert_eq!(
+            action_label(SetupAction::LoginClaude, &bad),
+            "Log in with Claude"
+        );
+        assert!(is_primary(0, &bad));
+        assert!(!is_primary(0, &ok));
+        assert!(!is_primary(1, &bad));
+    }
+}

@@ -1,7 +1,8 @@
 //! Diff colors: syntax classes (ids from `vibe_diff::style`) and the
-//! added / removed / hunk tints, GitHub-inspired, one palette per theme
-//! ([`DARK`], [`LIGHT`]). Colors are `0xRRGGBBAA`; the view converts them
-//! with `gpui::rgba`.
+//! added / removed / hunk tints. Each theme file brings its own
+//! (`crate::themes`); [`DARK`] and [`LIGHT`] (GitHub-inspired) are the
+//! fallbacks for what a theme leaves out. Colors are `0xRRGGBBAA`; the
+//! view converts them with `gpui::rgba`.
 
 /// Diff colors for one theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,22 +78,22 @@ pub const LIGHT: DiffPalette = DiffPalette {
     ],
 };
 
-/// The palette for a dark or light UI theme.
+/// The fallback palette for a dark or light UI theme.
 pub fn for_theme(dark: bool) -> &'static DiffPalette {
     if dark { &DARK } else { &LIGHT }
 }
 
-static LIGHT_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CURRENT: std::sync::RwLock<DiffPalette> = std::sync::RwLock::new(DARK);
 
-/// The palette of the current theme (set by [`set_dark`] when the theme
-/// changes; rows are drawn by free functions without an app context).
-pub fn current() -> &'static DiffPalette {
-    for_theme(!LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed))
+/// The palette of the current theme (set by [`set_current`] when the
+/// theme changes; rows are drawn by free functions without an app context).
+pub fn current() -> DiffPalette {
+    *CURRENT.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Record the UI theme for [`current`].
-pub fn set_dark(dark: bool) {
-    LIGHT_THEME.store(!dark, std::sync::atomic::Ordering::Relaxed);
+/// Record the active theme's palette for [`current`].
+pub fn set_current(p: DiffPalette) {
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = p;
 }
 
 impl DiffPalette {
@@ -191,10 +192,6 @@ mod tests {
         use crate::terminal::palette::contrast;
         assert_eq!(for_theme(true), &DARK);
         assert_eq!(for_theme(false), &LIGHT);
-        set_dark(false);
-        assert_eq!(current(), &LIGHT);
-        set_dark(true);
-        assert_eq!(current(), &DARK);
         // Code colors against the theme's (near) background.
         for (p, bg) in [(&DARK, 0x0d1117ffu32), (&LIGHT, 0xffffffff)] {
             for c in p

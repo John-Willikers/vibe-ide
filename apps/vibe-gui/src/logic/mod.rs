@@ -4,10 +4,11 @@
 //! utilities. Submodules: [`sessions`] (session tabs), [`files`] (changed
 //! files and the file view), [`explorer`] (the lazy directory tree),
 //! [`keymap`] (commands and key bindings), [`fuzzy`] (palette matching),
-//! [`crawl`] (the file finder's index).
+//! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets).
 
 pub mod agents;
 pub mod crawl;
+pub mod editor;
 pub mod explorer;
 pub mod files;
 pub mod fuzzy;
@@ -15,6 +16,7 @@ pub mod hosts;
 pub mod keymap;
 pub mod merge;
 pub mod sessions;
+pub mod setup;
 pub mod updates;
 
 use chrono::{DateTime, Datelike, TimeZone};

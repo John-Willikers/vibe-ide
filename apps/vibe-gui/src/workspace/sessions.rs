@@ -67,7 +67,8 @@ impl Workspace {
                             && crate::app_settings::get(cx).sessions.default_view
                                 == crate::settings::DefaultView::Chat;
                         this.apply_session(info, Source::Reply(stamp), cx);
-                        this.select_session(id, cx);
+                        this.select_session(id.clone(), cx);
+                        this.open_pending(&id, cx);
                         if to_chat {
                             this.toggle_selected_view(Some(vibe_proto::ViewMode::Chat), cx);
                         }
@@ -84,6 +85,7 @@ impl Workspace {
     }
 
     pub(super) fn fail_create(&mut self, msg: String, in_dialog: bool, cx: &mut Context<Self>) {
+        self.pending_open = None;
         if in_dialog && let Some(Dialog::NewSession(d)) = &mut self.dialog {
             d.busy = false;
             d.error = Some(msg.into());

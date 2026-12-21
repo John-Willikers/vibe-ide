@@ -320,6 +320,84 @@ fn client_samples() -> Vec<ClientMsg> {
             build: 58,
             offset: 3 * 1024 * 1024,
         },
+        ClientMsg::WriteFile {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            path: "src/main.rs".into(),
+            bytes: b"fn main() {}\n".to_vec(),
+            expected_sha: Some(
+                "ea7aea198bbc8d387f817cb25b26970bde89c202f662017a10346e2d6b79c117".into(),
+            ),
+        },
+        ClientMsg::WriteFile {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            path: "new.txt".into(),
+            bytes: vec![],
+            expected_sha: None,
+        },
+        ClientMsg::CreatePath {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            path: "docs/notes".into(),
+            dir: true,
+        },
+        ClientMsg::RenamePath {
+            scope: FileScope::Session {
+                session_id: "s1".into(),
+            },
+            from: "a.md".into(),
+            to: "docs/b.md".into(),
+        },
+        ClientMsg::DeletePath {
+            scope: FileScope::Project {
+                project_id: "my-app".into(),
+            },
+            path: "old".into(),
+        },
+        ClientMsg::TidyDictation {
+            text: "hey cloud fix the bug in the voice you eye".into(),
+            vocabulary: vec!["Vibe IDE".into(), "vibed".into()],
+            context: "Option A or B?".into(),
+            model: "sonnet".into(),
+        },
+        ClientMsg::TidyDictation {
+            text: String::new(),
+            vocabulary: vec![],
+            context: String::new(),
+            model: String::new(),
+        },
+        ClientMsg::GetReadiness { refresh: true },
+        ClientMsg::RunSetupAction {
+            action: SetupAction::LoginClaudeConsole,
+        },
+        ClientMsg::StopTool {
+            id: "tool-1a2b".into(),
+        },
+        ClientMsg::SetGitIdentity {
+            name: "John Willikers".into(),
+            email: "jw@example.com".into(),
+        },
+        ClientMsg::ListConnectors,
+        ClientMsg::ConnectorLogin {
+            provider: "github".into(),
+            host: None,
+        },
+        ClientMsg::ConnectorLogin {
+            provider: "github".into(),
+            host: Some("ghe.example.com".into()),
+        },
+        ClientMsg::ConnectorCancelLogin {
+            provider: "github".into(),
+            host: "github.com".into(),
+        },
+        ClientMsg::ConnectorLogout {
+            provider: "github".into(),
+            host: "github.com".into(),
+        },
         ClientMsg::GetUsageHistory {
             from_hour: 499_000,
             to_hour: 499_744,
@@ -854,6 +932,73 @@ fn server_samples() -> Vec<ServerMsg> {
         bytes: vec![],
         total: 4,
     });
+    v.push(ServerMsg::TidiedDictation {
+        text: "Hey Claude, fix the bug in the voice UI.".into(),
+    });
+    v.push(ServerMsg::Readiness(Box::new(Readiness {
+        items: vec![
+            ReadinessItem {
+                id: "claude".into(),
+                title: "Claude Code".into(),
+                state: ReadinessState::Missing,
+                detail: "not installed".into(),
+                actions: vec![SetupAction::InstallClaude],
+            },
+            ReadinessItem {
+                id: "git".into(),
+                title: "git".into(),
+                state: ReadinessState::Ok,
+                detail: "2.25.1".into(),
+                actions: vec![],
+            },
+        ],
+        checked_at: 1_766_300_000,
+    })));
+    let tool = ToolTerminal {
+        id: "tool-1a2b".into(),
+        title: "Log in to Claude Code".into(),
+        command: "claude auth login".into(),
+        status: SessionStatus::Working,
+        link: None,
+    };
+    v.push(ServerMsg::ToolStarted(tool.clone()));
+    v.push(ServerMsg::ToolUpdated(ToolTerminal {
+        status: SessionStatus::Exited { code: Some(0) },
+        link: Some("https://claude.com/cai/oauth/authorize?code=true".into()),
+        ..tool
+    }));
+    v.push(ServerMsg::Connectors(vec![
+        ConnectorStatus {
+            provider: "github".into(),
+            provider_name: "GitHub".into(),
+            host: "github.com".into(),
+            available: true,
+            reason: None,
+            state: ConnectorState::LoggingIn {
+                user_code: "8767-1309".into(),
+                verification_uri: "https://github.com/login/device".into(),
+            },
+            account: None,
+            shared_with_git: false,
+            error: None,
+        },
+        ConnectorStatus {
+            provider: "github".into(),
+            provider_name: "GitHub".into(),
+            host: "ghe.example.com".into(),
+            available: true,
+            reason: None,
+            state: ConnectorState::LoggedIn,
+            account: Some(ConnectorAccount {
+                login: "octo".into(),
+                name: Some("Octo Cat".into()),
+                scopes: vec!["repo".into(), "workflow".into()],
+            }),
+            shared_with_git: true,
+            error: Some("rate limited".into()),
+        },
+    ]));
+    v.push(ServerMsg::Connectors(vec![]));
     v.push(ServerMsg::UsageLimits(UsageLimits {
         accounts: vec![AccountLimits {
             agent: "claude".into(),
@@ -1310,8 +1455,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_14() {
-    assert_eq!(PROTOCOL_VERSION, 14);
+fn protocol_version_is_17() {
+    assert_eq!(PROTOCOL_VERSION, 17);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

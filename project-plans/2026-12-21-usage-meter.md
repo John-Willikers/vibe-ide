@@ -23,7 +23,7 @@
 - **The price table maps each model to $/MTok** for input, output, cache write and cache read. It is built in, can be overridden in `config.toml` `[usage.prices]`, and drives the API-equivalent cost.
 - **The overage ledger** lives in `~/.vibe/usage/overage.jsonl`. We append a start or stop line whenever `isUsingOverage` flips. Overage cost is the API-equivalent cost of the tokens used inside those spans.
 
-### 📡 Protocol (append-only, bump 13 → 14)
+### 📡 Protocol (append-only; was 13 → 14, now 17 after merging master at 16)
 - `UsageLimits { accounts: Vec<AccountLimits> }`: vibed pushes it on every change and on connect.
 - `GetUsageHistory { from_hour, to_hour }` returns `UsageHistory { rows: Vec<UsageRow>, skipped_lines, unpriced_models, scanned_at }`.
 - Plan name and price are a GUI setting (`Settings.usage`). `[usage]` in `config.toml` holds price overrides and the ntfy topic.
@@ -63,6 +63,7 @@
 | M.7 | ✅ Full test pass, clippy/fmt, screenshots, PR installer on the user's PC | ⬜ |
 
 ## 🔎 Progress checks
+- 2026-12-21 17:40 CST: 🔀 merged master (file edits, dictation tidy, server setup; protocol 16) into this branch. Our usage messages now come after master's, and the protocol is **17**. Full workspace tests, clippy and fmt are green. Also fixed (`9a9c5af`): a session showed Idle while Claude worked on a turn it started itself after a background task.
 - 2026-12-21 16:45 CST: 🛰️ Tasks 2–5 done and reviewed. Claude's rate-limit events are parsed (empty or junk events are ignored, readings capped), the chat runtime announces them, and vibed keeps a per-account limits store (`limits.json`, overage ledger, 3 h of samples that reset with the window) and pushes `UsageLimits` to every client on connect and on change. Now on Tasks 6+7 (price table + transcript scanner).
 - 2026-12-21 15:45 CST: 🧱 Task 1 (protocol 14 types) done, spec + quality reviewed; TokenCounts math made saturating. Now on Tasks 2+3 (parse `rate_limit_event`, chat notice).
 - 2026-12-21 15:20 CST: 🗺️ implementation plan written: [2026-12-21-usage-meter-implementation.md](2026-12-21-usage-meter-implementation.md) (13 TDD tasks). Changed one design detail: buckets are hourly UTC, and the GUI rolls them up into local days. Waiting on the user to pick how to execute.
