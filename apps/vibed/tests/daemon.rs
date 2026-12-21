@@ -2066,3 +2066,61 @@ async fn watcher_reports_index_and_head_changes() {
 
     d.shutdown().await;
 }
+
+/// A file that can't be read is reported `too_large` (no rows); the rest
+/// of the diff still comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_diff_survives_an_unreadable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let info = diff_fixture(&d, &c).await;
+    let locked = Path::new(&info.worktree_path).join("added.rs");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        eprintln!("skipped: running with permission overrides (root?)");
+        d.shutdown().await;
+        return;
+    }
+    let all = get_diff(&c, &info.id, None, DiffMode::Unified).await;
+    let f = all.iter().find(|f| f.path == "added.rs").unwrap();
+    assert!(f.too_large && f.rows.is_empty(), "{f:?}");
+    let m = all.iter().find(|f| f.path == "mod.rs").unwrap();
+    assert!(!m.too_large && !m.rows.is_empty());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    d.shutdown().await;
+}
+
+/// The base side of a blob over the 8 MiB `ReadFile` cap is refused
+/// without being read.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_file_at_base_refuses_large_blobs() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    std::fs::write(repo.join("big.bin"), vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+    std::fs::write(repo.join("small.bin"), b"\0small").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "blobs"]);
+    let info = create_session(&c, "demo", None).await;
+    let read = |path: &str| {
+        c.request(ClientMsg::ReadFileAt {
+            session_id: info.id.clone(),
+            path: path.into(),
+            side: DiffSide::Base,
+        })
+    };
+    assert_eq!(
+        server_code(read("big.bin").await),
+        ErrorCode::InvalidRequest
+    );
+    assert!(matches!(
+        read("small.bin").await.unwrap(),
+        ServerMsg::FileContent {
+            is_binary: true,
+            ..
+        }
+    ));
+    d.shutdown().await;
+}

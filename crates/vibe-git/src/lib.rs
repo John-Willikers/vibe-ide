@@ -114,6 +114,16 @@ pub trait GitBackend: Send + Sync {
     /// Contents of `path` (repo-root relative) at `rev`; `None` if the path
     /// does not exist there. Errors if `rev` itself is invalid.
     fn file_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>>;
+    /// Like [`file_at`](Self::file_at), but a blob over `limit` bytes is
+    /// not read: `Blob { too_large: true, bytes: [] }`. `None` if the path
+    /// doesn't exist at `rev` or isn't a file (e.g. a directory).
+    fn file_at_limited(
+        &self,
+        dir: &Path,
+        rev: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<Blob>>;
     /// Errors with [`GitError::NoMergeBase`] for unrelated histories.
     fn merge_base(&self, dir: &Path, a: &str, b: &str) -> Result<String>;
     /// Dry-run merge of `branch` into `target` without touching any checkout.
@@ -121,6 +131,15 @@ pub trait GitBackend: Send + Sync {
     /// `git merge --no-ff` of `branch` into the main checkout `repo`, which
     /// must be clean and on its default branch. Aborts on conflicts.
     fn merge_local(&self, repo: &Path, branch: &str, message: &str) -> Result<()>;
+}
+
+/// A file's contents at some revision, see [`GitBackend::file_at_limited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blob {
+    /// Empty when `too_large`.
+    pub bytes: Vec<u8>,
+    /// Bigger than the requested limit; not read.
+    pub too_large: bool,
 }
 
 /// [`GitBackend`] that runs the `git` binary.
@@ -383,6 +402,25 @@ fn parse_raw_numstat(bytes: &[u8]) -> Result<(Vec<RawEntry>, LineStats)> {
     Ok((entries, stats))
 }
 
+impl CliGit {
+    /// Does `rev` name something with a tree?
+    fn file_at_rev_ok(&self, dir: &Path, rev: &str) -> Result<bool> {
+        let tree = format!("{rev}^{{tree}}");
+        Ok(run_raw(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &tree,
+            ],
+        )?
+        .status
+        .success())
+    }
+}
+
 impl GitBackend for CliGit {
     fn init_repo(&self, path: &Path) -> Result<()> {
         fs::create_dir_all(path)?;
@@ -583,23 +621,81 @@ impl GitBackend for CliGit {
             return Ok(Some(out.stdout));
         }
         // Distinguish "path not in rev" from "rev doesn't exist".
-        let tree = format!("{rev}^{{tree}}");
-        let rev_ok = run_raw(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &tree,
-            ],
-        )?
-        .status
-        .success();
-        if rev_ok {
+        if self.file_at_rev_ok(dir, rev)? {
             Ok(None)
         } else {
             Err(command_error(dir, &["cat-file", "blob", &object], &out))
+        }
+    }
+
+    fn file_at_limited(
+        &self,
+        dir: &Path,
+        rev: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<Blob>> {
+        check_ref(rev)?;
+        // Type and size first (one process, object name on stdin so no
+        // part of it can be read as an option), then the blob by oid.
+        let object = format!("{rev}:{path}");
+        if object.contains('\n') {
+            return Err(GitError::InvalidRef(object));
+        }
+        let args = [
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ];
+        let mut child = git_cmd(dir, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(format!("{object}\n").as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(command_error(dir, &args, &out));
+        }
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // "<object> missing" (or "ambiguous"): the path or the rev is missing.
+        // Checked first: the echoed object name may itself contain spaces.
+        if line.ends_with(" missing") || line.ends_with(" ambiguous") {
+            return match self.file_at_rev_ok(dir, rev)? {
+                true => Ok(None),
+                false => Err(GitError::InvalidRef(rev.to_string())),
+            };
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        match fields.as_slice() {
+            [oid, "blob", size] => {
+                let size: u64 = size.parse().map_err(|_| GitError::Command {
+                    args: args.iter().map(|a| a.to_string()).collect(),
+                    code: out.status.code(),
+                    stderr: format!("unexpected output: {line}"),
+                })?;
+                if size > limit {
+                    return Ok(Some(Blob {
+                        bytes: Vec::new(),
+                        too_large: true,
+                    }));
+                }
+                let bytes = run(dir, &["cat-file", "blob", oid])?;
+                Ok(Some(Blob {
+                    bytes,
+                    too_large: false,
+                }))
+            }
+            // Exists but isn't a file (tree, submodule commit).
+            [_, _, _] => Ok(None),
+            _ => Err(GitError::Command {
+                args: args.iter().map(|a| a.to_string()).collect(),
+                code: out.status.code(),
+                stderr: format!("unexpected output: {line}"),
+            }),
         }
     }
 

@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 
 use tempfile::TempDir;
-use vibe_git::{CliGit, GitBackend, GitError, MergeCheck};
+use vibe_git::{Blob, CliGit, GitBackend, GitError, MergeCheck};
 use vibe_proto::{ChangedFile, FileStatus};
 
 static ENV: Once = Once::new();
@@ -349,6 +349,53 @@ fn file_at_and_merge_base() {
     );
     assert_eq!(CliGit.file_at(&wt, "HEAD", "nope.txt").unwrap(), None);
     assert!(CliGit.file_at(&wt, "no-such-rev", "keep.txt").is_err());
+}
+
+#[test]
+fn file_at_limited_checks_the_size_before_reading() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    write(&wt, "big.txt", "x".repeat(1000));
+    commit_all(&wt, "big");
+    let base = git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(
+        CliGit.file_at_limited(&wt, &base, "big.txt", 1000).unwrap(),
+        Some(Blob {
+            bytes: "x".repeat(1000).into_bytes(),
+            too_large: false
+        })
+    );
+    assert_eq!(
+        CliGit.file_at_limited(&wt, &base, "big.txt", 999).unwrap(),
+        Some(Blob {
+            bytes: vec![],
+            too_large: true
+        })
+    );
+    assert_eq!(
+        CliGit.file_at_limited(&wt, &base, "nope.txt", 10).unwrap(),
+        None
+    );
+    assert!(
+        CliGit
+            .file_at_limited(&wt, "no-such-rev", "big.txt", 10)
+            .is_err()
+    );
+    assert!(
+        CliGit
+            .file_at_limited(&wt, "no-such-rev", "a b c", 10)
+            .is_err()
+    );
+    assert_eq!(
+        CliGit.file_at_limited(&wt, "HEAD", "a b c", 10).unwrap(),
+        None
+    );
+    // A directory is not a blob.
+    write(&wt, "dir/f.txt", "f\n");
+    commit_all(&wt, "dir");
+    assert_eq!(
+        CliGit.file_at_limited(&wt, "HEAD", "dir", 10).unwrap(),
+        None
+    );
 }
 
 /// Branch `s1` changes keep.txt line 1; optionally master does too.

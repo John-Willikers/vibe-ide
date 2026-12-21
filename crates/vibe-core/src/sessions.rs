@@ -350,10 +350,19 @@ impl SessionManager {
     }
 
     /// Contents of `path` (worktree-root relative) at commit `rev` in the
-    /// session's repository; `None` if the path doesn't exist there.
-    pub fn file_at(&self, session_id: &str, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    /// session's repository, unless bigger than `limit` (then not read);
+    /// `None` if the path isn't a file there.
+    pub fn file_at(
+        &self,
+        session_id: &str,
+        rev: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<vibe_git::Blob>> {
         let s = self.session(session_id)?;
-        Ok(self.git.file_at(&s.record.worktree_path, rev, path)?)
+        Ok(self
+            .git
+            .file_at_limited(&s.record.worktree_path, rev, path, limit)?)
     }
 
     /// Start the agent again with its `resume_args`. Errors with

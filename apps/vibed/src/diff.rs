@@ -14,8 +14,11 @@
 //!   GUI can ask for them one at a time with `path: Some(..)`).
 //! - After [`HIGHLIGHT_BUDGET`] of diffing, later files are diffed without
 //!   syntax highlighting or word emphasis.
-//! - Any one working-tree file over [`vibe_diff::TOO_LARGE_BYTES`] is
-//!   reported `too_large` without being read.
+//! - Any one file over [`vibe_diff::TOO_LARGE_BYTES`] on either side is
+//!   reported `too_large` without being read (git blob sizes are checked
+//!   with `cat-file --batch-check` first).
+//! - A file that can't be read (permissions, git error) is also reported
+//!   `too_large`, so one bad file doesn't fail the whole diff.
 //!
 //! ## Response size
 //! A frame may be at most [`vibe_proto::MAX_FRAME_LEN`] (16 MiB). Each reply
@@ -27,7 +30,8 @@
 //!
 //! ## Expand cache
 //! `ExpandDiff` needs the same old/new text the diff was computed from. The
-//! decoded text of recently diffed files is cached ([`DiffCache`]) keyed by
+//! decoded text of files diffed one at a time (`GetDiff` with a path, or a
+//! previous expand) is cached ([`DiffCache`]) keyed by
 //! session, path, merge-base oid and the working file's identity (size,
 //! mtime, ctime, inode), so an expand is one `git merge-base` plus a stat
 //! and a re-diff of cached text. Entries expire after [`CACHE_TTL`]; at most
@@ -262,14 +266,15 @@ fn read_pair(
     };
     let old = match f.status {
         FileStatus::Added | FileStatus::Untracked => Vec::new(),
-        _ => state
+        _ => match state
             .sessions
-            .file_at(sid, base, old_path_of(f))?
-            .unwrap_or_default(),
+            .file_at(sid, base, old_path_of(f), TOO_LARGE_BYTES as u64)?
+        {
+            Some(b) if b.too_large => return Ok(Content::TooLarge),
+            Some(b) => b.bytes,
+            None => Vec::new(),
+        },
     };
-    if old.len() > TOO_LARGE_BYTES {
-        return Ok(Content::TooLarge);
-    }
     Ok(Content::Bytes { old, new, stamp })
 }
 
@@ -287,9 +292,9 @@ fn too_large(f: &ChangedFile) -> FileDiff {
     }
 }
 
-/// Diff one file and remember its text for `ExpandDiff`.
+/// Diff one file; with `cache`, remember its text for `ExpandDiff`.
 fn diff_one(
-    state: &State,
+    cache: Option<&State>,
     sid: &str,
     base: &str,
     f: &ChangedFile,
@@ -307,7 +312,10 @@ fn diff_one(
         mode,
         &options(&f.path, fancy),
     );
-    if !fd.binary && !fd.too_large {
+    if let Some(state) = cache
+        && !fd.binary
+        && !fd.too_large
+    {
         let key = CacheKey {
             session: sid.to_owned(),
             path: f.path.clone(),
@@ -353,13 +361,20 @@ pub fn get_diff(state: &State, sid: &str, path: Option<&str>, mode: DiffMode) ->
             files.push(too_large(f));
             continue;
         }
-        match read_pair(state, sid, worktree, &base, f)? {
-            Content::TooLarge => files.push(too_large(f)),
-            Content::Bytes { old, new, stamp } => {
+        match read_pair(state, sid, worktree, &base, f) {
+            // An unreadable file (permissions, vanished blob, git error)
+            // is reported like a too-large one rather than failing the
+            // whole diff; the protocol has no per-file error field.
+            Err(_) | Ok(Content::TooLarge) => files.push(too_large(f)),
+            Ok(Content::Bytes { old, new, stamp }) => {
                 read_bytes += old.len() + new.len();
                 let fancy = started.elapsed() < HIGHLIGHT_BUDGET;
+                // Only a single-file diff warms the expand cache: a
+                // whole-session diff would just churn it (and copy every
+                // file); an expand there recomputes on demand.
+                let cache = path.is_some().then_some(state);
                 files.push(diff_one(
-                    state,
+                    cache,
                     sid,
                     &base,
                     f,
@@ -444,16 +459,19 @@ pub fn read_file_at(state: &State, sid: &str, path: &str, side: DiffSide) -> Res
         }
         DiffSide::Base => {
             let base = state.sessions.diff_base(sid)?;
-            let bytes = state.sessions.file_at(sid, &base, path)?.ok_or_else(|| {
-                DiffError::new(ErrorCode::NotFound, format!("{path}: not in the diff base"))
-            })?;
-            if bytes.len() as u64 > MAX_READ_FILE {
+            let blob = state
+                .sessions
+                .file_at(sid, &base, path, MAX_READ_FILE)?
+                .ok_or_else(|| {
+                    DiffError::new(ErrorCode::NotFound, format!("{path}: not in the diff base"))
+                })?;
+            if blob.too_large {
                 return Err(DiffError::new(
                     ErrorCode::InvalidRequest,
                     format!("{path} is larger than {MAX_READ_FILE} bytes"),
                 ));
             }
-            bytes
+            blob.bytes
         }
     };
     let is_binary = bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0);
