@@ -2,6 +2,8 @@
 name = "vibe-proto"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Wire protocol (messages + framing) between vibed and its clients"
 
 [dependencies]

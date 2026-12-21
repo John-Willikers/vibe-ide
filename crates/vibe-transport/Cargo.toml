@@ -2,6 +2,8 @@
 name = "vibe-transport"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Client side of the vibed wire protocol: unix socket or child-process stdio"
 
 [dependencies]

@@ -2,6 +2,8 @@
 name = "vibed"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Headless Vibe IDE daemon: projects, sessions and PTYs over a unix socket"
 
 [lib]
