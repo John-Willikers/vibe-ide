@@ -1,0 +1,7 @@
+@@ -1,5 +1,5 @@
+   1 fn greet(name: &str) {          │    1 fn greet(name: &str) {
+   2-    println!("hello {}"[, name]); │    2+    println!("hello[,] {[name]}[!]");
+   3 }                               │    3 }
+   4                                 │    4
+   5 fn main() {                     │    5 fn main() {
+⋯ 2 unchanged lines (old 6, new 6)

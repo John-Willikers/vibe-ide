@@ -1,0 +1,10 @@
+⋯ 6 unchanged lines (old 1, new 1)
+@@ -7,7 +7,7 @@
+   7 row 7                           │    7 row 7
+   8 row 8                           │    8 row 8
+   9 row 9                           │    9 row 9
+  10-row [10]                        │   10+row [ten]
+  11 row 11                          │   11 row 11
+  12 row 12                          │   12 row 12
+  13 row 13                          │   13 row 13
+⋯ 7 unchanged lines (old 14, new 14)

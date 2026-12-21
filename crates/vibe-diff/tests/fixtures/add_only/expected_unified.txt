@@ -1,0 +1,6 @@
+@@ -1,4 +1,5 @@
+    1    1 │ one
+    2    2 │ two
++        3 │ two and a half
+    3    4 │ three
+    4    5 │ four
