@@ -18,7 +18,7 @@
 #
 # Shots: 01-picker, 02-checking, 03-uploading, 04-connected,
 # 05-reconnecting, 06-reconnected, 07-switch-host, 08-picker-down,
-# 09-picker-invalid.
+# 09-picker-invalid, 10-server-newer.
 #
 # Env: REMOTE_SHOT_KEEP=1 keeps the temp dir (logs).
 set -euo pipefail
@@ -142,7 +142,7 @@ shot 05-reconnecting.png
 sleep 6                       # 1 s backoff + 2 s fake ssh delay + connect
 shot 06-reconnected.png
 
-xdotool mousemove --window "$WID" 255 22 sleep 0.2 click 1   # "Switch host"
+xdotool mousemove --window "$WID" 140 22 sleep 0.2 click 1   # the host chip: switch host
 sleep 1
 shot 07-switch-host.png
 xdotool key Down              # fakebox -> old-box
@@ -152,6 +152,22 @@ xdotool type --delay 40 'not a host'
 xdotool key Return
 sleep 0.5
 shot 09-picker-invalid.png
+
+# A server with a *newer* vibed (same protocol): not downgraded, the GUI
+# connects and shows a warning. The fake answers --version and hands
+# everything else to the real binary.
+PROTO=$("$BIN/vibed" --version | sed -n 's/.*(protocol \([0-9]*\)).*/\1/p')
+# (The running daemon executes the old file: replace it, don't overwrite.)
+cat >"$SRV_HOME/.vibe/bin/vibed.fake" <<EOF
+#!/bin/sh
+[ "\$1" = --version ] && { echo "vibed 999.0.0 (protocol $PROTO)"; exit 0; }
+exec "$BIN/vibed" "\$@"
+EOF
+chmod 755 "$SRV_HOME/.vibe/bin/vibed.fake"
+mv -f "$SRV_HOME/.vibe/bin/vibed.fake" "$SRV_HOME/.vibe/bin/vibed"
+xdotool key ctrl+a BackSpace Up Return   # clear the field, back to fakebox
+sleep 9
+shot 10-server-newer.png
 
 if ! kill -0 "$GUI_PID" 2>/dev/null; then
   echo "remote-shot: vibe-gui exited early" >&2
