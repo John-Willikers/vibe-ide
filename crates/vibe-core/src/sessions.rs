@@ -603,6 +603,19 @@ impl SessionManager {
         }
     }
 
+    /// The Claude Code CLI for one-off requests (dictation clean-up): the
+    /// default agent's command when it is a Claude agent, else `claude`,
+    /// found on the agent `PATH`.
+    pub fn claude_command(&self) -> Result<PathBuf> {
+        let table = self.agent_table();
+        let command = table
+            .agents
+            .get(&table.default_agent)
+            .filter(|s| s.hooks == HookFlavor::Claude)
+            .map_or("claude", |s| s.command.as_str());
+        self.resolve_command(command)
+    }
+
     fn spec_named(&self, name: &str) -> Result<AgentSpec> {
         self.agent_table()
             .agents

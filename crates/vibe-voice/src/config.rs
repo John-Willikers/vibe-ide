@@ -18,7 +18,7 @@ pub const VIBE_KEY_ENV: &str = "VIBE_STT_API_KEY";
 pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 
 /// Voice input settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceConfig {
     /// Where speech is turned into text.
@@ -40,6 +40,38 @@ pub struct VoiceConfig {
     /// What produces the final text on stop (live dictation).
     #[serde(default)]
     pub final_pass: FinalPass,
+    /// Clean up the final text with Claude (on the server): misheard
+    /// words, punctuation, filler. On by default.
+    #[serde(default = "yes")]
+    pub tidy: bool,
+    /// The model for the clean-up (`sonnet`, `haiku`); `None`: the
+    /// server's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tidy_model: Option<String>,
+    /// Words the speaker uses (names, jargon), for the clean-up. (Not a
+    /// Whisper prompt: with one, whisper heard "you" in a plain tone.)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            provider: VoiceProvider::default(),
+            language: None,
+            input_device: None,
+            live: None,
+            live_engine: LiveEngine::default(),
+            final_pass: FinalPass::default(),
+            tidy: true,
+            tidy_model: None,
+            vocabulary: Vec::new(),
+        }
+    }
 }
 
 /// The live-dictation engine.
@@ -151,6 +183,14 @@ impl VoiceConfig {
         }
         self.provider = VoiceProvider::default();
         true
+    }
+
+    /// [`Self::vocabulary`] trimmed, without blanks.
+    pub fn vocabulary_words(&self) -> impl Iterator<Item = &str> {
+        self.vocabulary
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty())
     }
 
     /// Whether live transcription runs (see [`Self::live`]).
@@ -481,6 +521,9 @@ mod tests {
             live: Some(false),
             live_engine: LiveEngine::Whisper,
             final_pass: FinalPass::LiveText,
+            tidy: false,
+            tidy_model: Some("haiku".into()),
+            vocabulary: vec!["Vibe IDE".into()],
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"kind\":\"api\""), "{json}");
@@ -559,6 +602,7 @@ mod tests {
             live: None,
             live_engine: LiveEngine::default(),
             final_pass: FinalPass::default(),
+            ..VoiceConfig::default()
         };
         let mut c = legacy.clone();
         assert!(c.upgrade_legacy_default_with(no_env));
@@ -592,6 +636,31 @@ mod tests {
             ..VoiceConfig::default()
         };
         assert!(!inline.upgrade_legacy_default_with(no_env));
+    }
+
+    #[test]
+    fn tidy_defaults_on_and_old_settings_get_it() {
+        assert!(VoiceConfig::default().tidy);
+        let old: VoiceConfig =
+            serde_json::from_str(r#"{"provider":{"kind":"local","model":"base.en"}}"#).unwrap();
+        assert!(old.tidy && old.vocabulary.is_empty() && old.tidy_model.is_none());
+        let json = serde_json::to_string(&VoiceConfig::default()).unwrap();
+        assert!(
+            !json.contains("vocabulary") && !json.contains("tidy_model"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn vocabulary_words_skip_blanks() {
+        let cfg = VoiceConfig {
+            vocabulary: vec![" vibed ".into(), "".into(), "Tauri".into()],
+            ..VoiceConfig::default()
+        };
+        assert_eq!(
+            cfg.vocabulary_words().collect::<Vec<_>>(),
+            ["vibed", "Tauri"]
+        );
     }
 
     #[test]

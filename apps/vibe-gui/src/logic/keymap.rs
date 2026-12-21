@@ -46,6 +46,8 @@ pub enum Scope {
     App,
     /// In the chat composer only.
     Chat,
+    /// In the file editor only.
+    Editor,
 }
 
 impl Scope {
@@ -55,6 +57,7 @@ impl Scope {
             Scope::Global => None,
             Scope::App => Some("!VibeTerminal"),
             Scope::Chat => Some("ChatView"),
+            Scope::Editor => Some("VibeEditor"),
         }
     }
 }
@@ -129,11 +132,29 @@ commands! {
     Reconnect = "Reconnect", "Connection", App, "", "", true;
     VoiceSettings = "Voice settings…", "General", App, "", "", true;
     CheckForUpdates = "Check for updates", "General", App, "", "", true;
+    SaveFile = "Save file", "File", Editor, "ctrl-s", "cmd-s", true;
+    /// The editor's selection (with its path and lines) to the session's agent.
+    SendToChat = "Send selection to chat", "File", Editor, "ctrl-l", "cmd-l", true;
+    /// The editor's selection pasted raw into the session's console.
+    SendToConsole = "Send selection to console", "File", Editor, "ctrl-shift-l", "cmd-shift-l", true;
+    NewFile = "New file…", "File", App, "", "", true;
+    NewFolder = "New folder…", "File", App, "", "", true;
+    ExplorerShowMaster = "Explorer: show the main checkout (master)", "View", App, "", "", true;
+    ExplorerFollowSession = "Explorer: follow the selected session", "View", App, "", "", true;
     ToggleVoice = "Start / stop voice input", "Chat", Chat, "ctrl-shift-space", "ctrl-shift-space", false;
+    SwitchTheme = "Theme: Switch…", "General", App, "", "", true;
 }
 
 /// Category display order.
-pub const CATEGORIES: &[&str] = &["General", "Go", "Session", "View", "Connection", "Chat"];
+pub const CATEGORIES: &[&str] = &[
+    "General",
+    "Go",
+    "File",
+    "Session",
+    "View",
+    "Connection",
+    "Chat",
+];
 
 /// Commands grouped by category (in [`CATEGORIES`] order), keeping their
 /// order within a category.

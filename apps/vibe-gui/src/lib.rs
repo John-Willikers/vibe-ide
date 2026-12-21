@@ -14,6 +14,7 @@
 //! - [`badges`]: agent badges and pulsing dots (hook telemetry);
 //! - [`settings`] / [`app_settings`]: the settings file and the live copy;
 //!   [`settings_view`]: the Settings screen;
+//! - [`themes`]: the theme files (UI, syntax, diff and terminal colors);
 //! - [`commands`]: app commands as gpui actions and the keymap;
 //!   [`palette`]: the command palette and file finder;
 //! - [`updates`]: new builds from the server, the update pill and install.
@@ -42,6 +43,7 @@ pub mod settings;
 pub mod settings_view;
 pub mod setup;
 pub mod terminal;
+pub mod themes;
 pub mod updates;
 pub mod workspace;
 

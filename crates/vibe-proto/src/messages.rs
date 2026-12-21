@@ -146,6 +146,8 @@ pub enum ClientMsg {
     /// Write `bytes` to `path` (creating parent dirs; at most 8 MiB).
     /// Chat attachments go to `.vibe/attachments/<name>` of the session
     /// worktree; the daemon keeps `.vibe/` out of git. Replies `Ok`.
+    /// Session scope only (since protocol 14): the main checkout is
+    /// read-only.
     UploadFile {
         scope: FileScope,
         path: String,
@@ -307,6 +309,56 @@ pub enum ClientMsg {
         build: u64,
         offset: u64,
     },
+    /// Save `bytes` to the file `path` (replacing it atomically, creating
+    /// missing parent dirs; at most 8 MiB). With `expected_sha` (the
+    /// lowercase hex sha256 of what the client last read) the write is
+    /// refused with `Conflict` when the file on disk is different or gone,
+    /// so an editor never overwrites an agent's change unseen. Replies `Ok`.
+    ///
+    /// This and the other file edits below are session-scope only: the
+    /// project's main checkout is read-only (`InvalidRequest`). `.git` is
+    /// off-limits, and no path may contain `..` or go through a symlink.
+    WriteFile {
+        scope: FileScope,
+        path: String,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        expected_sha: Option<String>,
+    },
+    /// Create an empty file, or a directory when `dir` (missing parents
+    /// are created either way). `AlreadyExists` if `path` exists. Replies
+    /// `Ok`.
+    CreatePath {
+        scope: FileScope,
+        path: String,
+        dir: bool,
+    },
+    /// Rename or move `from` to `to` (creating `to`'s missing parents).
+    /// `AlreadyExists` if `to` exists. Replies `Ok`.
+    RenamePath {
+        scope: FileScope,
+        from: String,
+        to: String,
+    },
+    /// Delete the file or (recursively) the directory `path`; never the
+    /// root itself. Replies `Ok`.
+    DeletePath {
+        scope: FileScope,
+        path: String,
+    },
+    /// Clean up a voice dictation's transcript (misheard words,
+    /// punctuation, filler) with the server's agent CLI. Replies
+    /// [`ServerMsg::TidiedDictation`]; an error leaves the text as heard.
+    TidyDictation {
+        text: String,
+        /// Words the speaker uses (names, jargon), as spelled.
+        vocabulary: Vec<String>,
+        /// The end of the conversation so far (the agent's last reply),
+        /// to tell misheard words apart; may be empty.
+        context: String,
+        /// The model alias, e.g. `sonnet` or `haiku`; empty: the default.
+        model: String,
+    },
     /// What this server still needs before sessions can run (Claude Code
     /// installed and logged in, git set up, GitHub connected...). Replies
     /// [`ServerMsg::Readiness`]; from then on the daemon pushes a fresh
@@ -467,6 +519,10 @@ pub enum ServerMsg {
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
         total: u64,
+    },
+    /// Reply to [`ClientMsg::TidyDictation`].
+    TidiedDictation {
+        text: String,
     },
     /// Reply to [`ClientMsg::GetReadiness`], `SetGitIdentity` and
     /// `RunSetupAction { ShareGitHubWithGit }`; also pushed after every

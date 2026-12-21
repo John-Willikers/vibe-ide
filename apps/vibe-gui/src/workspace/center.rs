@@ -1,26 +1,23 @@
-//! The center pane: the selected session, a read-only file view, a diff
-//! (one changed file or "All changes") or an image (before / after).
+//! The center pane: the selected session, an open file (see [`super::editor`]),
+//! a diff (one changed file or "All changes") or an image (before / after).
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Window, div, px};
+use gpui::{
+    AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, div, px,
+};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, IconName,
     button::{Button, ButtonVariants},
-    h_flex,
-    input::{Editor, EditorState},
-    notification::Notification,
-    spinner::Spinner,
+    input::EditorState,
     v_flex,
 };
-use vibe_proto::{ClientMsg, FileScope, ServerMsg};
+use vibe_proto::FileScope;
 
-use crate::backend::error_text;
 use crate::diff_view::{
     self, DiffTarget, DiffView, DiffViewEvent, ImageSource, ImageView, ImageViewEvent,
 };
-use crate::logic::files::{self, Preview};
 
-use super::{Workspace, mono};
+use super::Workspace;
 
 pub(super) enum FileBody {
     Loading,
@@ -30,15 +27,61 @@ pub(super) enum FileBody {
     Error(SharedString),
 }
 
-pub(super) struct FileView {
+/// An open file: one editor tab.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FileKey {
     pub(super) scope: FileScope,
     pub(super) path: String,
+}
+
+/// What happened to an open file on disk behind the editor's back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DiskChange {
+    /// New content with this sha256.
+    Modified(String),
+    Deleted,
+}
+
+pub(super) struct FileView {
+    pub(super) key: FileKey,
     pub(super) body: FileBody,
+    /// The text as last loaded or saved: the buffer is dirty when it
+    /// differs.
+    pub(super) saved: SharedString,
+    /// sha256 of the file on disk as last read or written (`None`: not
+    /// read yet, or gone).
+    pub(super) disk_sha: Option<String>,
+    pub(super) dirty: bool,
+    pub(super) saving: bool,
+    /// Changed on disk while the buffer was dirty: the editor shows a bar.
+    pub(super) disk_change: Option<DiskChange>,
+    pub(super) _sub: Option<Subscription>,
+}
+
+impl FileView {
+    pub(super) fn new(key: FileKey) -> Self {
+        Self {
+            key,
+            body: FileBody::Loading,
+            saved: SharedString::default(),
+            disk_sha: None,
+            dirty: false,
+            saving: false,
+            disk_change: None,
+            _sub: None,
+        }
+    }
+
+    /// The main checkout is never edited (see [`Workspace::offer_master_session`]).
+    pub(super) fn read_only(&self) -> bool {
+        matches!(self.key.scope, FileScope::Project { .. })
+    }
 }
 
 pub(super) enum Center {
     Session,
-    File(FileView),
+    /// One of [`Workspace::open_files`].
+    File(FileKey),
     Diff(Entity<DiffView>),
     Image(Entity<ImageView>),
 }
@@ -59,7 +102,7 @@ impl Workspace {
                 ImageSource::Session { session_id, .. } => Some(session_id.clone()),
                 ImageSource::File { .. } => None,
             },
-            Center::File(fv) => match &fv.scope {
+            Center::File(key) => match &key.scope {
                 FileScope::Session { session_id } => Some(session_id.clone()),
                 FileScope::Project { .. } => None,
             },
@@ -85,7 +128,7 @@ impl Workspace {
     /// The explorer's highlighted file: a plain or image view of `scope`.
     pub(super) fn open_path_in(&self, scope: &FileScope, cx: &gpui::App) -> Option<String> {
         match &self.center {
-            Center::File(fv) if &fv.scope == scope => Some(fv.path.clone()),
+            Center::File(key) if &key.scope == scope => Some(key.path.clone()),
             Center::Image(v) => match v.read(cx).source() {
                 ImageSource::File { scope: s, path } if s == scope => Some(path.clone()),
                 _ => None,
@@ -152,7 +195,7 @@ impl Workspace {
 
     /// The image viewer for `source`; false (nothing opened) when its path
     /// isn't an image.
-    fn open_image(
+    pub(super) fn open_image(
         &mut self,
         source: ImageSource,
         changed: &[vibe_proto::ChangedFile],
@@ -208,81 +251,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn open_file(
-        &mut self,
-        scope: FileScope,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let source = ImageSource::File {
-            scope: scope.clone(),
-            path: path.clone(),
-        };
-        if self.open_image(source, &[], cx) {
-            return;
-        }
-        let Some(b) = &self.backend else {
-            window.push_notification(Notification::error("Not connected to vibed."), cx);
-            return;
-        };
-        let fut = b.request(ClientMsg::ReadFile {
-            scope: scope.clone(),
-            path: path.clone(),
-        });
-        self.center = Center::File(FileView {
-            scope: scope.clone(),
-            path: path.clone(),
-            body: FileBody::Loading,
-        });
-        let token = self.generation.current();
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let reply = fut.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if !this.generation.is_current(token) {
-                    return;
-                }
-                // Only if this file is still the one on screen.
-                let Center::File(fv) = &this.center else {
-                    return;
-                };
-                if fv.path != path || fv.scope != scope {
-                    return;
-                }
-                let body = match reply {
-                    Ok(ServerMsg::FileContent {
-                        bytes, is_binary, ..
-                    }) => {
-                        let len = bytes.len() as u64;
-                        match files::preview_mode(&path, len) {
-                            _ if is_binary => FileBody::Binary(len),
-                            Preview::TooLarge => FileBody::TooLarge(len),
-                            mode => {
-                                let text = String::from_utf8_lossy(&bytes).into_owned();
-                                let editor = cx.new(|cx| {
-                                    let mut state = EditorState::new(window, cx).line_number(true);
-                                    // Large files stay plain: highlighting
-                                    // them would stall the UI thread.
-                                    if let Preview::Highlighted(lang) = mode {
-                                        state = state.language(lang);
-                                    }
-                                    state.default_value(text)
-                                });
-                                FileBody::Text(editor)
-                            }
-                        }
-                    }
-                    Ok(other) => FileBody::Error(format!("unexpected reply: {other:?}").into()),
-                    Err(e) => FileBody::Error(error_text(&e).into()),
-                };
-                this.center = Center::File(FileView { scope, path, body });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// Back to the session panel, with keyboard focus in its terminal.
     pub(super) fn close_file(&mut self, cx: &mut Context<Self>) {
         self.center = Center::Session;
@@ -298,7 +266,7 @@ impl Workspace {
 
     pub(super) fn render_center(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match &self.center {
-            Center::File(fv) => return self.render_file_view(fv, cx),
+            Center::File(key) => return self.render_file_view(&key.clone(), cx),
             Center::Diff(v) => return v.clone().into_any_element(),
             Center::Image(v) => return v.clone().into_any_element(),
             Center::Session => {}
@@ -342,114 +310,6 @@ impl Workspace {
                         this.on_new_session(ev, window, cx)
                     })),
             )
-            .into_any_element()
-    }
-
-    pub(super) fn render_file_view(&self, fv: &FileView, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let where_label = match &fv.scope {
-            FileScope::Session { session_id } => self
-                .sessions
-                .iter()
-                .find(|s| &s.id == session_id)
-                .map(|s| self.numbers.label(s))
-                .unwrap_or_else(|| "session".into()),
-            FileScope::Project { .. } => "project".into(),
-        };
-        let header = h_flex()
-            .flex_shrink_0()
-            .h(px(32.))
-            .px_3()
-            .gap_2()
-            .justify_between()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.4))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        Icon::new(IconName::File)
-                            .small()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_family(mono())
-                            .truncate()
-                            .child(fv.path.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("· {where_label} · read-only")),
-                    ),
-            )
-            .child(
-                Button::new("close-file")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip("Close file")
-                    .on_click(cx.listener(|this, _, _, cx| this.close_file(cx))),
-            );
-        let body: AnyElement = match &fv.body {
-            FileBody::Loading => h_flex()
-                .p_4()
-                .gap_2()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(Spinner::new().small())
-                .child("Loading…")
-                .into_any_element(),
-            FileBody::Text(editor) => div()
-                .size_full()
-                .font_family(mono())
-                .text_sm()
-                .child(Editor::new(editor).readonly(true).bordered(false).h_full())
-                .into_any_element(),
-            FileBody::Binary(n) => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(theme.muted_foreground)
-                .child(Icon::new(IconName::File).size(px(36.)))
-                .child(format!("Binary file, {}", files::size_label(*n)))
-                .into_any_element(),
-            FileBody::TooLarge(n) => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(theme.muted_foreground)
-                .child(Icon::new(IconName::File).size(px(36.)))
-                .child(format!(
-                    "File too large to preview ({})",
-                    files::size_label(*n)
-                ))
-                .into_any_element(),
-            FileBody::Error(e) => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::CircleX)
-                        .size(px(32.))
-                        .text_color(theme.danger),
-                )
-                .child(div().text_sm().text_color(theme.danger).child(e.clone()))
-                .into_any_element(),
-        };
-        v_flex()
-            .size_full()
-            .child(header)
-            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 }

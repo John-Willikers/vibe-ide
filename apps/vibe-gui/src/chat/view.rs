@@ -744,6 +744,15 @@ impl ChatView {
         if self.sending {
             return;
         }
+        if matches!(
+            self.voice.state,
+            super::voice_ui::VoiceState::Tidying { .. }
+        ) {
+            // Sent once Claude's clean text is in.
+            self.voice.send_after_tidy = true;
+            cx.notify();
+            return;
+        }
         let Some(b) = self.backend.clone() else {
             self.toast("Not connected to vibed.", cx);
             return;
@@ -899,8 +908,9 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Insert `text` at the composer's cursor.
-    pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Insert a snippet (a file reference, code) at the composer's cursor
+    /// on lines of its own, and focus the composer.
+    pub fn insert_snippet(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.ensure_input(window, cx);
         let (before, after) = {
             let i = input.read(cx);
@@ -911,12 +921,23 @@ impl ChatView {
                 v.get(at..).unwrap_or_default().to_string(),
             )
         };
-        if let Some(ins) = super::voice::insertion(&before, &after, text) {
-            input.update(cx, |i, cx| {
-                i.insert(ins, window, cx);
-                i.focus(window, cx);
-            });
-        }
+        let lead = if before.is_empty() || before.ends_with("\n\n") {
+            ""
+        } else if before.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let tail = if after.is_empty() || after.starts_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let ins = format!("{lead}{text}{tail}");
+        input.update(cx, |i, cx| {
+            i.insert(ins, window, cx);
+            i.focus(window, cx);
+        });
         cx.notify();
     }
 

@@ -16,7 +16,7 @@ use gpui::{
     Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Subscription,
     Task, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
-use gpui_component::{ActiveTheme, WindowExt, notification::Notification};
+use gpui_component::{WindowExt, notification::Notification};
 use vibe_proto::{ClientMsg, ErrorCode};
 use vibe_term::{
     CursorShape, Frame, MouseEvent as TermMouseEvent, MouseEventKind, Rgb, SelectionKind, Side,
@@ -131,8 +131,8 @@ pub struct TerminalView {
     marked: Option<String>,
     rows: RowRuns,
     text_runs: Vec<TextRun>,
-    /// The palette in use is the dark one.
-    dark: Option<bool>,
+    /// The theme palette in use.
+    palette: Option<vibe_term::Palette>,
     /// Settings as of the last layout.
     config: TermConfig,
     /// Blinking: the cursor is drawn in this half-period.
@@ -260,13 +260,13 @@ impl TerminalView {
         router.register_view(&session_id, cx.entity().downgrade());
         let release = cx.on_release(|this: &mut Self, _cx: &mut App| this.release());
         let config = current_config(cx);
-        let dark = cx.theme().is_dark();
+        let colors = palette::current();
         let mut view = Self {
             session_id,
             router,
             model: {
                 let mut m = TermModel::new(cols, rows, config.scrollback);
-                m.set_palette(palette::for_theme(dark));
+                m.set_palette(colors);
                 m
             },
             frame: Frame::default(),
@@ -293,7 +293,7 @@ impl TerminalView {
             marked: None,
             rows: RowRuns::default(),
             text_runs: Vec::new(),
-            dark: Some(dark),
+            palette: Some(colors),
             config,
             blink_on: true,
             blink_task: None,
@@ -725,10 +725,10 @@ impl TerminalView {
                 self.restart_blink(cx);
             }
         }
-        let dark = cx.theme().is_dark();
-        if self.dark != Some(dark) {
-            self.dark = Some(dark);
-            self.model.set_palette(palette::for_theme(dark));
+        let colors = palette::current();
+        if self.palette != Some(colors) {
+            self.palette = Some(colors);
+            self.model.set_palette(colors);
             self.model.render_into(&mut self.frame);
         }
         let key = metrics_key(&self.config);
@@ -804,7 +804,6 @@ impl TerminalView {
             (CursorShape::Block, CursorPref::Underline) => CursorShape::Underline,
             (shape, _) => shape,
         };
-        let dark = self.dark.unwrap_or(true);
         let width = if cur.wide { 2 } else { 1 };
         let mut invert: Option<(usize, CursorCell)> = None;
         if show_cursor {
@@ -847,7 +846,7 @@ impl TerminalView {
                 |c| f.zerowidth_of(c),
                 glyphs::is_custom,
                 default_bg,
-                palette::selection_bg(dark),
+                palette::selection(),
                 cursor,
                 &mut self.rows,
             );
@@ -980,6 +979,12 @@ impl TerminalView {
         if let Some(text) = self.model.selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    /// Paste `text` as if from the clipboard (bracketed when the program
+    /// asked for it, so nothing runs until Enter).
+    pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.paste_text(text, cx);
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {

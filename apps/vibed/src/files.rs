@@ -1,4 +1,6 @@
-//! `ListDir` / `ReadFile` / `UploadFile`: access below a project or session root.
+//! `ListDir` / `ReadFile` / `UploadFile` and the file edits (`WriteFile`,
+//! `CreatePath`, `RenamePath`, `DeletePath`): access below a project or
+//! session root.
 //!
 //! Paths from the client are relative to the root. After joining, the result
 //! is canonicalized (resolving `..` and symlinks) and must still be inside the
@@ -173,24 +175,140 @@ pub fn read_file(root: &Path, rel: &str) -> Result<(Vec<u8>, bool), FileError> {
 /// file itself may not be a symlink or a directory. Written to a temp file
 /// and renamed into place.
 pub fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), FileError> {
+    write_file_checked(root, rel, bytes, None)
+}
+
+/// [`write_file`], refused with `Conflict` when `expected_sha` is given
+/// and the file isn't there with that (lowercase hex sha256) content.
+pub fn write_file_checked(
+    root: &Path,
+    rel: &str,
+    bytes: &[u8],
+    expected_sha: Option<&str>,
+) -> Result<(), FileError> {
     if bytes.len() > MAX_UPLOAD_FILE {
         return Err(FileError::new(
             ErrorCode::InvalidRequest,
-            format!("upload larger than {MAX_UPLOAD_FILE} bytes"),
+            format!("file larger than {MAX_UPLOAD_FILE} bytes"),
         ));
     }
+    let target = writable_path(root, rel, true)?;
+    let meta = fs::symlink_metadata(&target).ok();
+    if let Some(meta) = &meta
+        && !meta.is_file()
+    {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("{rel} exists and is not a regular file"),
+        ));
+    }
+    if let Some(want) = expected_sha {
+        let current = match meta {
+            Some(_) => Some(sha256_hex(
+                &fs::read(&target).map_err(|e| FileError::io(rel, e))?,
+            )),
+            None => None,
+        };
+        if current.as_deref() != Some(want) {
+            return Err(FileError::new(
+                ErrorCode::Conflict,
+                match current {
+                    Some(_) => format!("{rel} changed on disk"),
+                    None => format!("{rel} was deleted on disk"),
+                },
+            ));
+        }
+    }
+    let parent = target.parent().expect("a joined file path has a parent");
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| FileError::io(rel, e))?;
+    io::Write::write_all(&mut tmp, bytes).map_err(|e| FileError::io(rel, e))?;
+    tmp.persist(&target)
+        .map_err(|e| FileError::io(rel, e.error))?;
+    Ok(())
+}
+
+/// Create an empty file, or a directory when `dir`, at `rel` (and its
+/// missing parents). `AlreadyExists` if something is there.
+pub fn create_path(root: &Path, rel: &str, dir: bool) -> Result<(), FileError> {
+    let target = writable_path(root, rel, true)?;
+    let made = if dir {
+        fs::create_dir(&target)
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map(drop)
+    };
+    made.map_err(|e| exists_or_io(rel, e))
+}
+
+/// Rename or move `from` to `to` (creating `to`'s missing parents). A
+/// symlink is moved as the link itself. `AlreadyExists` if `to` exists.
+pub fn rename_path(root: &Path, from: &str, to: &str) -> Result<(), FileError> {
+    let source = writable_path(root, from, false)?;
+    fs::symlink_metadata(&source).map_err(|e| FileError::io(from, e))?;
+    let from_parts: Vec<_> = Path::new(from).components().collect();
+    if Path::new(to)
+        .components()
+        .collect::<Vec<_>>()
+        .starts_with(&from_parts)
+    {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("can't move {from} into itself"),
+        ));
+    }
+    let target = writable_path(root, to, true)?;
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(FileError::new(
+            ErrorCode::AlreadyExists,
+            format!("{to} already exists"),
+        ));
+    }
+    fs::rename(&source, &target).map_err(|e| FileError::io(from, e))
+}
+
+/// Delete the file (or symlink) `rel`, or the directory `rel` with
+/// everything in it.
+pub fn delete_path(root: &Path, rel: &str) -> Result<(), FileError> {
+    let target = writable_path(root, rel, false)?;
+    let meta = fs::symlink_metadata(&target).map_err(|e| FileError::io(rel, e))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(&target)
+    } else {
+        fs::remove_file(&target)
+    }
+    .map_err(|e| FileError::io(rel, e))
+}
+
+/// Where an edit of `rel` lands: `rel` must name something below the root
+/// (not the root itself), with only plain components and nothing inside
+/// `.git`. Its parents are walked one component at a time, never through
+/// a symlink, so nothing outside the root is touched; missing ones are
+/// created when `create_parents`, else they are `NotFound`. The last
+/// component is not checked: it may be missing, or be a symlink (the edit
+/// then acts on the link, not its target).
+fn writable_path(root: &Path, rel: &str, create_parents: bool) -> Result<PathBuf, FileError> {
     let rel_path = Path::new(rel);
-    let name = rel_path
-        .file_name()
-        .filter(|_| {
-            matches!(
-                rel_path.components().next_back(),
-                Some(Component::Normal(_))
-            )
-        })
-        .ok_or_else(|| {
-            FileError::new(ErrorCode::InvalidRequest, format!("not a file path: {rel}"))
-        })?;
+    if rel_path
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("path must be relative, without `..`: {rel}"),
+        ));
+    }
+    let name = match rel_path.components().next_back() {
+        Some(Component::Normal(name)) => name,
+        _ => {
+            return Err(FileError::new(
+                ErrorCode::InvalidRequest,
+                format!("not a path below the root: {rel:?}"),
+            ));
+        }
+    };
     if HIDDEN
         .iter()
         .any(|h| rel_path.components().any(|c| c.as_os_str() == *h))
@@ -200,17 +318,6 @@ pub fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), FileError>
             format!("can't write inside .git: {rel}"),
         ));
     }
-    if rel_path
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(FileError::new(
-            ErrorCode::InvalidRequest,
-            format!("upload path must be relative, without `..`: {rel}"),
-        ));
-    }
-    // Walk (and create) the parents one component at a time, never
-    // through a symlink, so nothing is created outside the root.
     let mut parent = root
         .canonicalize()
         .map_err(|e| FileError::io(&root.display().to_string(), e))?;
@@ -220,7 +327,7 @@ pub fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), FileError>
         };
         parent.push(part);
         let meta = match fs::symlink_metadata(&parent) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create_parents => {
                 match fs::create_dir(&parent) {
                     Ok(()) => continue,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -237,20 +344,24 @@ pub fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), FileError>
             ));
         }
     }
-    let target = parent.join(name);
-    if let Ok(meta) = fs::symlink_metadata(&target)
-        && !meta.is_file()
-    {
-        return Err(FileError::new(
-            ErrorCode::InvalidRequest,
-            format!("{rel} exists and is not a regular file"),
-        ));
+    Ok(parent.join(name))
+}
+
+fn exists_or_io(rel: &str, e: io::Error) -> FileError {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        FileError::new(ErrorCode::AlreadyExists, format!("{rel} already exists"))
+    } else {
+        FileError::io(rel, e)
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| FileError::io(rel, e))?;
-    io::Write::write_all(&mut tmp, bytes).map_err(|e| FileError::io(rel, e))?;
-    tmp.persist(&target)
-        .map_err(|e| FileError::io(rel, e.error))?;
-    Ok(())
+}
+
+/// Lowercase hex sha256 of `bytes` (what `WriteFile.expected_sha` holds).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Where session uploads (chat attachments) may go.
@@ -452,5 +563,92 @@ mod tests {
         assert!(s.len() <= MAX_ATTACHMENT_NAME, "{}", s.len());
         assert!(s.ends_with(".gz"));
         assert_eq!(sanitize_attachment_name(&s), s, "idempotent");
+    }
+
+    #[test]
+    fn write_file_checked_refuses_stale_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        fs::write(r.join("a.txt"), "one").unwrap();
+        let sha = sha256_hex(b"one");
+        write_file_checked(r, "a.txt", b"two", Some(&sha)).unwrap();
+        assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"two");
+        // The client still thinks it's "one": refused, nothing written.
+        let e = write_file_checked(r, "a.txt", b"three", Some(&sha)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Conflict);
+        assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"two");
+        let e = write_file_checked(r, "gone.txt", b"x", Some(&sha)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Conflict);
+        assert!(!r.join("gone.txt").exists());
+        write_file_checked(r, "a.txt", b"four", None).unwrap();
+        assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"four");
+    }
+
+    #[test]
+    fn create_rename_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        create_path(r, "docs/notes", true).unwrap();
+        assert!(r.join("docs/notes").is_dir());
+        create_path(r, "docs/notes/todo.md", false).unwrap();
+        assert_eq!(fs::read(r.join("docs/notes/todo.md")).unwrap(), b"");
+        for (path, dir) in [("docs/notes", true), ("docs/notes/todo.md", false)] {
+            let e = create_path(r, path, dir).unwrap_err();
+            assert_eq!(e.code, ErrorCode::AlreadyExists, "{path}");
+        }
+
+        rename_path(r, "docs/notes/todo.md", "plans/todo.md").unwrap();
+        assert!(r.join("plans/todo.md").is_file());
+        assert!(!r.join("docs/notes/todo.md").exists());
+        fs::write(r.join("b.md"), "b").unwrap();
+        let e = rename_path(r, "b.md", "plans/todo.md").unwrap_err();
+        assert_eq!(e.code, ErrorCode::AlreadyExists);
+        let e = rename_path(r, "docs", "docs/inner").unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+        let e = rename_path(r, "missing", "x").unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+
+        delete_path(r, "docs").unwrap();
+        assert!(!r.join("docs").exists());
+        delete_path(r, "b.md").unwrap();
+        assert!(!r.join("b.md").exists());
+        let e = delete_path(r, "b.md").unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn edits_stay_inside_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let r = root.path();
+        fs::create_dir(r.join(".git")).unwrap();
+        fs::write(r.join(".git/HEAD"), "ref").unwrap();
+        fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), r.join("out")).unwrap();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/../../x",
+            "/etc/x",
+            ".git/HEAD",
+            ".git",
+        ] {
+            let e = delete_path(r, bad).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "delete {bad:?}");
+            let e = create_path(r, bad, false).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "create {bad:?}");
+            let e = rename_path(r, "out", bad).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "rename to {bad:?}");
+        }
+        // Through the symlink: refused; on the symlink: acts on the link.
+        let e = delete_path(r, "out/keep.txt").unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+        let e = rename_path(r, "out/keep.txt", "here.txt").unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+        delete_path(r, "out").unwrap();
+        assert!(outside.path().join("keep.txt").exists());
+        assert!(r.join(".git/HEAD").exists());
     }
 }

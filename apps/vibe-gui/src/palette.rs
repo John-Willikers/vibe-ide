@@ -1,5 +1,6 @@
 //! The command palette (Ctrl+Shift+P / Cmd+Shift+P) and its pickers: the
-//! file finder (Ctrl+P), "Open project…" and "Go to session…". One
+//! file finder (Ctrl+P), "Open project…", "Go to session…" and "Theme:
+//! Switch…" (which previews the highlighted theme, [`PaletteEvent::Highlight`]). One
 //! search field over a fuzzy-ranked list ([`crate::logic::fuzzy`]);
 //! ↑/↓ move, Enter runs, Escape closes. The app shell fills the items and
 //! runs what was picked ([`PaletteEvent::Pick`]).
@@ -37,6 +38,7 @@ pub enum Mode {
     Files,
     Projects,
     Sessions,
+    Themes,
 }
 
 impl Mode {
@@ -46,6 +48,7 @@ impl Mode {
             Mode::Files => "Search files by name (type > for commands)",
             Mode::Projects => "Open a project…",
             Mode::Sessions => "Go to a session…",
+            Mode::Themes => "Select a theme (↑/↓ to preview)…",
         }
     }
 
@@ -55,6 +58,7 @@ impl Mode {
             Mode::Files => "No matching file",
             Mode::Projects => "No matching project",
             Mode::Sessions => "No matching session",
+            Mode::Themes => "No matching theme",
         }
     }
 }
@@ -69,6 +73,8 @@ pub enum Pick {
     Project(String),
     /// A session id.
     Session(String),
+    /// A theme name; `None`: follow the OS.
+    Theme(Option<SharedString>),
 }
 
 /// One entry.
@@ -90,6 +96,8 @@ pub enum PaletteEvent {
     Pick(Pick),
     /// Switch to another mode (`>` in the file finder).
     Mode(Mode),
+    /// Another entry is highlighted (↑/↓, typing).
+    Highlight(Pick),
     Close,
 }
 
@@ -155,6 +163,26 @@ impl CommandPalette {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Highlight the entry that does `pick` (if listed).
+    pub fn select(&mut self, pick: &Pick, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .results
+            .iter()
+            .position(|(ix, _)| self.items[*ix].pick == *pick)
+        {
+            self.selected = pos;
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    fn highlighted_changed(&self, cx: &mut Context<Self>) {
+        if let Some((ix, _)) = self.results.get(self.selected) {
+            cx.emit(PaletteEvent::Highlight(self.items[*ix].pick.clone()));
+        }
     }
 
     pub fn query(&self, cx: &App) -> String {
@@ -225,6 +253,7 @@ impl CommandPalette {
         }
         self.rank(&q);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.highlighted_changed(cx);
         cx.notify();
     }
 
@@ -237,6 +266,7 @@ impl CommandPalette {
         self.selected = (self.selected as isize + delta).rem_euclid(n as isize) as usize;
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        self.highlighted_changed(cx);
         cx.notify();
     }
 
@@ -479,6 +509,7 @@ impl Render for CommandPalette {
                             Mode::Files => Lucide::Search,
                             Mode::Projects => Lucide::Folder,
                             Mode::Sessions => Lucide::Layers,
+                            Mode::Themes => Lucide::Palette,
                         })
                         .small()
                         .text_color(theme.muted_foreground),

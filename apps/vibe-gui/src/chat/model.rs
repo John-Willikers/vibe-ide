@@ -183,6 +183,30 @@ impl Transcript {
         &self.rows
     }
 
+    /// The text of the last top-level assistant message (empty if none):
+    /// context for cleaning up a dictated reply to it.
+    pub fn last_assistant_text(&self) -> String {
+        self.rows
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                Row::Assistant { id, .. } => self.messages.get(id),
+                _ => None,
+            })
+            .map(|m| {
+                m.parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Text(t) => Some(t.trim()),
+                        _ => None,
+                    })
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .unwrap_or_default()
+    }
+
     pub fn message(&self, id: &str) -> Option<&AssistantMsg> {
         self.messages.get(id)
     }
@@ -700,6 +724,27 @@ mod tests {
                 event,
             })
             .collect()
+    }
+
+    #[test]
+    fn last_assistant_text_is_the_newest_top_level_reply() {
+        assert_eq!(Transcript::default().last_assistant_text(), "");
+        let t = Transcript::from_events(&[
+            user("u1", "hi"),
+            start("a1", None),
+            text("a1", "Old reply."),
+            end("a1"),
+            user("u2", "next"),
+            start("a2", None),
+            text("a2", "Pick "),
+            text("a2", "A or B?"),
+            tool("a2", "t1", "Task", None),
+            start("s1", Some("t1")),
+            text("s1", "sub-agent chatter"),
+            end("s1"),
+            end("a2"),
+        ]);
+        assert_eq!(t.last_assistant_text(), "Pick A or B?");
     }
 
     #[test]

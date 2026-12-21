@@ -6,7 +6,7 @@
 ## 🧭 Design
 
 ### 1. 🩺 Server readiness ("Setup" checklist)
-- On connect, `vibed` runs a **readiness probe** and pushes `ServerReadiness{items}` (new protocol message, append-only, protocol 13 → 14). Each item has an id, a state (`ok`, `missing`, `needs_login`, `outdated`, `error`), a one-line detail and an optional fix action:
+- On connect, `vibed` runs a **readiness probe** and pushes `ServerReadiness{items}` (new protocol message, append-only, protocol 13 → 16 (master took 14 and 15 meanwhile)). Each item has an id, a state (`ok`, `missing`, `needs_login`, `outdated`, `error`), a one-line detail and an optional fix action:
   - `git` (version, `user.name`/`user.email` set?)
   - `node` / `npx` (needed only by the ACP presets)
   - `claude`: installed? (`find_in_path` on the login-shell PATH, which covers `~/.local/bin`) and logged in? (`claude auth status --json` → `loggedIn`, `authMethod`, `email`)
@@ -34,7 +34,7 @@
   - Capability methods returning `Unsupported` by default: `list_repos`, `create_repo`, `ci_runs_for_branch`, `ci_run_logs`, `rerun`, `pull_request_for_branch`…
 - **Why device flow:** the GUI is on Windows and the daemon is on a server with no browser and no public callback URL. The **OAuth 2.0 Device Authorization Grant** needs neither: Vibe shows a code, you type it at `github.com/login/device`, and the server polls until approved. GitHub supports it for OAuth Apps (after you tick "Enable Device Flow"), and GitLab supports it from 17.1 (the app needs the `device_code` grant type). Device flow needs no client secret, so no secret ships in the binary.
 - **Token storage:** on the server only, at `~/.vibe/connectors/<provider>@<host>.toml`, mode `0600`, owned by the user. The GUI never sees a token; it gets `Account` info and capability results over the existing connection. Logout revokes the token where the provider allows and deletes the file.
-- **Protocol (14):** `ListConnectors`, `ConnectorLogin{provider, host}` → `ConnectorDeviceCode{…}` → `ConnectorAccount{…}` (pushed when approved, expired or denied), `ConnectorLogout`, plus the capability requests in §5.
+- **Protocol (16):** `ListConnectors`, `ConnectorLogin{provider, host}` → `ConnectorDeviceCode{…}` → `ConnectorAccount{…}` (pushed when approved, expired or denied), `ConnectorLogout`, plus the capability requests in §5.
 
 ### 4. 🐙 GitHub connector (first implementation)
 - **No OAuth App of our own (user decision, 2026-12-21).** The GitHub connector logs in *through the server's `gh`*: `gh auth login --web` already runs GitHub's device flow with gh's own OAuth App. `vibed` drives it, picks the one-time code out of its output and shows it in the GUI. The connector then reads the token with `gh auth token`. A `client_id` setting stays possible later if we ever want our own app.
@@ -118,3 +118,4 @@
   - 🔀 The app now owns one terminal router for the connection, shared by the workspace's session terminals and the setup terminal, so every PTY channel reaches its view.
   - 🧪 `scripts/setup-shot.sh` (Xvfb, fake claude/gh) runs the whole flow: auto-open, login through the terminal with a pasted code, GitHub device login, git identity saved, all green, pill gone. The full workspace test suite passes (904 tests; `vibe-watch` has a timing flake under full-suite load, unrelated, passes alone). clippy is clean. `settings-shot.sh`/`update-shot.sh` nav coordinates were moved for the two new sections.
   - 🔭 Ready for Milestone C (separate session): `vibe-connect::Connector` already declares `list_repos`, `create_repo`, `pull_request_for_branch`, `ci_runs_for_branch`, `ci_run_log`, `ci_rerun_failed` (default `Unsupported`). The GitHub connector fills them in with `gh api`, and protocol 15 adds the requests.
+- 2026-12-21: 🔀 merged master (file edits took protocol 14, dictation tidy took 15). Server setup and connectors are now **protocol 16**, appended after master's messages. 935 tests pass, clippy is clean, and `setup-shot.sh` is all green again.

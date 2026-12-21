@@ -25,6 +25,7 @@ mod center;
 mod chrome;
 mod commands;
 mod dialogs;
+mod editor;
 mod explorer;
 mod merge;
 mod sessions;
@@ -91,6 +92,15 @@ pub struct Workspace {
     sessions_error: Option<SharedString>,
     selected: Option<String>,
     center: Center,
+    /// Editor tabs, in opening order (see [`editor`]).
+    open_files: Vec<center::FileView>,
+    /// The explorer shows this scope instead of following the selected
+    /// session (master, or another session's worktree).
+    explorer_pin: Option<FileScope>,
+    /// A name being typed in the explorer (new file / folder, rename).
+    explorer_edit: Option<explorer::InlineEdit>,
+    /// The file to open in the session being created (from master).
+    pending_open: Option<String>,
     /// One lazily loaded tree per scope.
     trees: HashMap<FileScope, ExplorerTree>,
     session_views: HashMap<String, Entity<SessionView>>,
@@ -170,6 +180,10 @@ impl Workspace {
             sessions_error: None,
             selected: None,
             center: Center::Session,
+            open_files: Vec::new(),
+            explorer_pin: None,
+            explorer_edit: None,
+            pending_open: None,
             trees: HashMap::new(),
             session_views: HashMap::new(),
             dialog: None,
@@ -211,6 +225,8 @@ impl Workspace {
             match d {
                 Dialog::NewSession(d) => d.busy = false,
                 Dialog::EndSession(d) => d.busy = false,
+                Dialog::Delete(d) => d.busy = false,
+                Dialog::Unsaved(_) | Dialog::Master(_) => {}
             }
         }
         // Requests of the old connection are dropped; reopen to retry.
@@ -488,10 +504,18 @@ impl Workspace {
         self.trees.remove(&key);
         self.crawls.remove(&key);
         self.dirty_scopes.remove(&key);
-        if let Center::File(fv) = &self.center
-            && fv.scope == key
+        // The worktree is gone: so are its tabs, unsaved or not.
+        self.open_files.retain(|f| f.key.scope != key);
+        if let Center::File(k) = &self.center
+            && k.scope == key
         {
             self.center = Center::Session;
+        }
+        if self.explorer_pin.as_ref() == Some(&key) {
+            self.explorer_pin = None;
+        }
+        if self.explorer_edit.as_ref().is_some_and(|e| e.scope == key) {
+            self.explorer_edit = None;
         }
         if let Center::Diff(_) | Center::Image(_) = &self.center
             && self.center_session(cx).as_deref() == Some(id)
