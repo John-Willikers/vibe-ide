@@ -6,7 +6,7 @@ use vibe_gui::{app, backend, cli};
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = cli::Cli::parse();
-    let target = match args.target(|| Ok(vibe_config::Config::default_state_dir()?)) {
+    let target = match args.target() {
         Ok(t) => t,
         Err(e) => {
             eprintln!("vibe-gui: {e:#}");

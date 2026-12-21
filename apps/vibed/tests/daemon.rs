@@ -2160,3 +2160,137 @@ async fn get_diff_files_returns_only_the_asked_paths_still_changed() {
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::InvalidRequest), "{err:?}");
 }
+
+#[test]
+fn version_flag_includes_the_protocol() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vibed"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!(
+            "vibed {} (protocol {PROTOCOL_VERSION})",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[test]
+fn stop_without_a_daemon_succeeds() {
+    let dirs = Dirs::new();
+    // A stale lock file (from a daemon that died) is not a running daemon.
+    std::fs::write(dirs.state().join(vibed::LOCK_FILE), "999999\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vibed"))
+        .args(["stop", "--state-dir"])
+        .arg(dirs.state())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
+    assert_eq!(
+        vibed::lock::stop(&dirs.tmp.path().join("nowhere"), T).unwrap(),
+        vibed::Stopped::NotRunning
+    );
+}
+
+/// `vibed stop` shuts a daemon down gracefully; a new daemon (e.g. after a
+/// binary upgrade) lists its sessions as Exited, and Restart resumes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_then_new_daemon_resumes_sessions() {
+    let dirs = Dirs::new();
+    let state = dirs.state();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibed"));
+    cmd.arg("attach").arg("--state-dir").arg(&state);
+    let c = Client::connect_command(cmd).await.unwrap();
+    let mut ev = c.events().unwrap();
+    tokio::time::timeout(T, c.handshake())
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = vibed::lock::holder_pid(&state)
+        .unwrap()
+        .expect("daemon pid");
+    let mut guard = KillGuard(Some(pid));
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", None).await;
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    PtyLog::new(channel, from)
+        .until(&mut ev, |t| t.contains("hello"))
+        .await;
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibed"))
+        .args(["stop", "--state-dir"])
+        .arg(&state)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("stopped (pid {pid})")),
+        "{out:?}"
+    );
+    assert!(!alive(pid), "daemon exited");
+    guard.0 = None;
+    assert_eq!(vibed::lock::holder_pid(&state).unwrap(), None);
+    assert!(!vibed::socket_path(&state).exists());
+    drop(c);
+
+    // A new daemon on the same state dir.
+    let server = vibed::Server::bind(&state).await.unwrap();
+    let sock = server.socket_path().to_path_buf();
+    let (stop, rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(server.run(async {
+        let _ = rx.await;
+    }));
+    let c = Client::connect_unix(&sock).await.unwrap();
+    let mut ev = c.events().unwrap();
+    c.handshake().await.unwrap();
+    let ServerMsg::Sessions(list) = c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, info.id);
+    assert!(
+        matches!(list[0].status, SessionStatus::Exited { .. }),
+        "{:?}",
+        list[0].status
+    );
+    let r = c
+        .request(ClientMsg::RestartSession {
+            session_id: info.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::SessionUpdated(_)), "{r:?}");
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    PtyLog::new(channel, from)
+        .until(&mut ev, |t| t.contains("hello"))
+        .await;
+    let _ = stop.send(());
+    tokio::time::timeout(T, join)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// `stop` never signals a lock holder that isn't vibed: this test binary
+/// holds the lock itself and must survive.
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_refuses_a_lock_holder_that_is_not_vibed() {
+    let dirs = Dirs::new();
+    let _lock = vibed::DaemonLock::acquire(&dirs.state()).unwrap();
+    assert_eq!(
+        vibed::lock::holder_pid(&dirs.state()).unwrap(),
+        Some(std::process::id() as i32)
+    );
+    let err = format!("{:#}", vibed::lock::stop(&dirs.state(), T).unwrap_err());
+    assert!(err.contains("not a vibed process"), "{err}");
+}

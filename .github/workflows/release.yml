@@ -15,8 +15,40 @@ permissions:
   contents: write
 
 jobs:
+  # The Linux daemon that ships in every archive: the GUI uploads it to
+  # servers that lack a matching one. cargo-zigbuild against glibc 2.31 so
+  # it runs on servers as old as Ubuntu 20.04; x86_64 and aarch64.
+  vibed-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vibed-linux
+      - name: Install cargo-zigbuild
+        run: |
+          pip3 install --user cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          mkdir -p dist
+          for arch in x86_64 aarch64; do
+            cargo zigbuild --release --locked --target "$arch-unknown-linux-gnu.2.31" -p vibed
+            cp "target/$arch-unknown-linux-gnu/release/vibed" "dist/vibed-linux-$arch"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibed-linux
+          path: dist/*
+          if-no-files-found: error
+
   build:
     name: build (${{ matrix.name }})
+    needs: vibed-linux
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,8 +66,8 @@ jobs:
           - name: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
-          # The GUI is built natively; vibed with cargo-zigbuild against
-          # glibc 2.31 so it runs on servers as old as Ubuntu 20.04.
+          # The GUI is built natively; its local vibed is the portable
+          # vibed-linux-x86_64.
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -65,17 +97,14 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui -p vibed
 
-      - name: Install cargo-zigbuild
-        if: runner.os == 'Linux'
-        run: |
-          pip3 install --user cargo-zigbuild
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
       - name: Build (Linux)
         if: runner.os == 'Linux'
-        run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui
-          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.31 -p vibed
+        run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vibed-linux
+          path: vibed-linux
 
       - name: Package
         shell: bash
@@ -85,23 +114,32 @@ jobs:
           out="dist/$name"
           mkdir -p "$out"
           bin="target/${{ matrix.target }}/release"
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            cp "$bin/vibe-gui.exe" "$out/"
-          else
-            cp "$bin/vibe-gui" "$bin/vibed" "$out/"
-          fi
+          case "${{ runner.os }}" in
+            Windows) cp "$bin/vibe-gui.exe" "$out/" ;;
+            macOS) cp "$bin/vibe-gui" "$bin/vibed" "$out/" ;;
+            Linux)
+              cp "$bin/vibe-gui" "$out/"
+              cp vibed-linux/vibed-linux-x86_64 "$out/vibed"
+              ;;
+          esac
+          cp vibed-linux/vibed-linux-x86_64 vibed-linux/vibed-linux-aarch64 "$out/"
+          chmod 755 "$out"/vibed*
           cat > "$out/README.txt" <<'EOF'
           Vibe IDE - https://github.com/John-Willikers/vibe-ide
 
-          vibe-gui   the desktop app
-          vibed      the daemon (Linux/macOS only)
+          vibe-gui              the desktop app
+          vibed                 the daemon for local mode (Linux/macOS only)
+          vibed-linux-x86_64,   the daemon for Linux servers; vibe-gui
+          vibed-linux-aarch64   uploads it for you (keep them next to vibe-gui)
 
-          Remote (any OS): put vibed on the server at ~/.vibe/bin/vibed, then
+          Remote (any OS): run vibe-gui and pick a host, or
             vibe-gui --remote <ssh-host>
           where <ssh-host> is a host or alias from your ssh config (the same
           name you use with VS Code Remote-SSH). Key-based ssh auth is required.
+          vibe-gui installs or upgrades ~/.vibe/bin/vibed on the server itself.
 
-          Local (Linux/macOS): run vibe-gui; it starts the vibed next to it.
+          Local (Linux/macOS): run vibe-gui and pick "This computer"; it starts
+          the vibed next to it.
 
           macOS: if Gatekeeper blocks it, run
             xattr -d com.apple.quarantine vibe-gui vibed

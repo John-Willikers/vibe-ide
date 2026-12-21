@@ -22,6 +22,19 @@ pub mod lock;
 pub mod server;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
-pub use lock::{DaemonLock, LOCK_FILE, LockError};
+pub use lock::{DaemonLock, LOCK_FILE, LockError, Stopped};
 pub use server::Server;
+/// `vibed --version` prints `vibed <VERSION> (protocol <N>)`; the GUI's
+/// remote bootstrap parses it to decide whether to upgrade the server.
+pub fn version_line() -> String {
+    format!(
+        "{} (protocol {})",
+        env!("CARGO_PKG_VERSION"),
+        vibe_proto::PROTOCOL_VERSION
+    )
+}
+
+/// How long `vibed stop` waits for the daemon to exit.
+pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub use vibe_core::socket::{MAX_SOCKET_PATH, SOCKET_FILE, prepare_socket_path, socket_path};
