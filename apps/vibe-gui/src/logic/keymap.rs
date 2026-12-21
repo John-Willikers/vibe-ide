@@ -127,6 +127,10 @@ commands! {
     Merge = "Merge…", "Session", App, "", "", true;
     RestartSession = "Restart session", "Session", App, "", "", true;
     StopSession = "Stop session", "Session", App, "", "", true;
+    /// Build and run the session's selected run target (.vibe/run.toml).
+    StartRun = "Run: build and run", "Session", App, "f5", "f5", true;
+    StopRun = "Run: stop", "Session", App, "shift-f5", "shift-f5", true;
+    ToggleRunView = "Run: show / hide the Run view", "Session", App, "", "", true;
     EndSession = "End session…", "Session", App, "", "", true;
     SwitchHost = "Switch host…", "Connection", App, "", "", true;
     Reconnect = "Reconnect", "Connection", App, "", "", true;

@@ -22,6 +22,7 @@ use crate::backend::error_text;
 use crate::chat::logic::{SwitchPlan, ViewSwitch};
 use crate::chat::{ChatView, ChatViewEvent};
 use crate::logic::sessions::{self, StatusTone};
+use crate::run_view::{RunView, RunViewEvent};
 use crate::terminal::{TerminalEvent, TerminalRouter, TerminalView};
 
 /// A view request, as sent to the daemon.
@@ -55,6 +56,12 @@ pub struct SessionView {
     label: SharedString,
     terminal: Entity<TerminalView>,
     chat: Entity<ChatView>,
+    /// The Run view (shown instead of the agent while `run_shown`).
+    run: Entity<RunView>,
+    run_shown: bool,
+    /// **Send to agent** text waiting for a render (inserting into the chat
+    /// composer needs the window).
+    pending_snippet: Option<String>,
     router: TerminalRouter,
     switch: ViewSwitch,
     /// Bumps per switch request; stale replies are dropped.
@@ -103,17 +110,25 @@ impl SessionView {
                 }
             }
         });
+        let run = cx.new(|cx| RunView::new(info.id.clone(), router.clone(), cx));
+        let run_sub = cx.subscribe(&run, |this, _, ev: &RunViewEvent, cx| match ev {
+            RunViewEvent::SendToAgent(text) => this.send_to_agent(text.clone(), cx),
+            RunViewEvent::Error(m) => cx.emit(SessionViewEvent::Error(m.clone())),
+        });
         Self {
             switch: ViewSwitch::new(info.view),
             info,
             label: label.into(),
             terminal,
             chat,
+            run,
+            run_shown: false,
+            pending_snippet: None,
             router,
             switch_token: 0,
             switch_after_send: false,
             focus_pending: true,
-            _subs: vec![sub, chat_sub],
+            _subs: vec![sub, chat_sub, run_sub],
         }
     }
 
@@ -310,9 +325,42 @@ impl SessionView {
         self.chat.update(cx, |c, cx| c.on_event(seq, event, cx));
     }
 
+    /// The Run view.
+    pub fn run_view(&self) -> &Entity<RunView> {
+        &self.run
+    }
+
+    /// The Run view is shown (instead of the console or chat).
+    pub fn run_shown(&self) -> bool {
+        self.run_shown
+    }
+
+    /// Show or hide the Run view.
+    pub fn set_run_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.run_shown != shown {
+            self.run_shown = shown;
+            self.focus_pending = true;
+            cx.notify();
+        }
+    }
+
+    /// Hand `text` to the agent: into the chat composer (Chat), or pasted
+    /// into the agent's terminal (Console); the Run view steps aside.
+    pub fn send_to_agent(&mut self, text: String, cx: &mut Context<Self>) {
+        self.run_shown = false;
+        if self.switch.shown() == ViewMode::Chat {
+            self.pending_snippet = Some(text);
+        } else {
+            self.terminal.update(cx, |t, cx| t.paste(&text, cx));
+        }
+        self.focus_pending = true;
+        cx.notify();
+    }
+
     /// New connection (or none) for the chat (the terminal goes through
     /// the router).
     pub fn set_backend(&mut self, cx: &mut Context<Self>) {
+        self.run.update(cx, |r, cx| r.set_backend(cx));
         let b = self.router.backend();
         self.switch.fail();
         self.switch_after_send = false;
@@ -369,6 +417,15 @@ pub fn status_dot(tone: StatusTone, cx: &App) -> AnyElement {
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chat = self.switch.shown() == ViewMode::Chat;
+        if let Some(text) = self.pending_snippet.take() {
+            self.chat
+                .update(cx, |c, cx| c.insert_snippet(&text, window, cx));
+        }
+        if self.run_shown {
+            return v_flex()
+                .size_full()
+                .child(self.run.clone().into_any_element());
+        }
         // Also when nothing has focus (e.g. a popup that held it closed).
         if std::mem::take(&mut self.focus_pending) || window.focused(cx).is_none() {
             if chat {

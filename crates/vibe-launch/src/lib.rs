@@ -27,7 +27,12 @@ pub struct Process {
 
 impl Process {
     /// Start `program` with `args` in `cwd`; output goes to `on_output`.
-    pub fn spawn(program: &Path, args: &[String], cwd: &Path, on_output: OnOutput) -> io::Result<Self> {
+    pub fn spawn(
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        on_output: OnOutput,
+    ) -> io::Result<Self> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
@@ -55,8 +60,14 @@ impl Process {
             return Err(e);
         }
         for out in [
-            child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>),
-            child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
+            child
+                .stdout
+                .take()
+                .map(|o| Box::new(o) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|e| Box::new(e) as Box<dyn Read + Send>),
         ]
         .into_iter()
         .flatten()
@@ -166,7 +177,11 @@ mod windows {
         pub fn assign(&self, child: &Child) -> io::Result<()> {
             // SAFETY: both handles are valid for the call.
             let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
-            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
 
         pub fn terminate(&self) {
@@ -195,7 +210,10 @@ mod tests {
     fn collect() -> (OnOutput, Arc<Mutex<Vec<u8>>>) {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let b = Arc::clone(&buf);
-        (Arc::new(move |d: &[u8]| b.lock().unwrap().extend_from_slice(d)), buf)
+        (
+            Arc::new(move |d: &[u8]| b.lock().unwrap().extend_from_slice(d)),
+            buf,
+        )
     }
 
     fn wait_exit(p: &Process) -> ExitStatus {

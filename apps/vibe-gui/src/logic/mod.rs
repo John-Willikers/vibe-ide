@@ -15,6 +15,7 @@ pub mod fuzzy;
 pub mod hosts;
 pub mod keymap;
 pub mod merge;
+pub mod run;
 pub mod sessions;
 pub mod setup;
 pub mod updates;

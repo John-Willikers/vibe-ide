@@ -88,12 +88,14 @@ impl Workspace {
                     .is_some_and(|p| p.session_id == s.id);
                 let sid = s.id.clone();
                 let toggle = self.render_view_toggle(&s.id, cx);
+                let run_button = self.render_run_button(&s.id, cx);
                 el.child(
                     h_flex()
                         .gap_3()
                         .flex_shrink_0()
                         .text_sm()
                         .children(toggle)
+                        .children(run_button)
                         .child(
                             div()
                                 .font_family(mono())
@@ -131,6 +133,39 @@ impl Workspace {
                 )
             })
             .into_any_element()
+    }
+
+    /// The Run button for session `id`: shows its Run view; a dot while
+    /// something runs.
+    fn render_run_button(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        let view = self.session_views.get(id)?.read(cx);
+        let shown = view.run_shown();
+        let run = view.run_view().read(cx);
+        let live = run.is_live();
+        let (_, tone) = logic::run::status(run.run(), &logic::run::ClientPhase::Idle);
+        let theme = cx.theme();
+        let dot = match (live, tone) {
+            (true, _) => Some(theme.success),
+            (false, logic::run::Tone::Bad) => Some(theme.danger),
+            _ => None,
+        };
+        Some(
+            Button::new("run-view-toggle")
+                .small()
+                .ghost()
+                .icon(Lucide::Play)
+                .label("Run")
+                .selected(shown)
+                .tooltip(format!(
+                    "Build and run this session's worktree{}",
+                    crate::commands::hint(Command::ToggleRunView, cx)
+                ))
+                .when_some(dot, |b, color| {
+                    b.child(div().size(px(7.)).rounded_full().bg(color))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_run_view(false, cx)))
+                .into_any_element(),
+        )
     }
 
     /// The Console | Chat segmented control for session `id`.
