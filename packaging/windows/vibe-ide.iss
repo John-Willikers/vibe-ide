@@ -47,7 +47,10 @@ UninstallDisplayName=Vibe IDE
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
-; Close a running vibe-gui before replacing it on upgrade.
+; Close a running vibe-gui before replacing it on upgrade (also in a
+; silent install: the in-app updater passes /CLOSEAPPLICATIONS too). Setup
+; never restarts it through the Restart Manager; the [Run] entry below
+; relaunches it after an in-app update instead.
 CloseApplications=yes
 RestartApplications=no
 
@@ -66,4 +69,19 @@ Name: "{userprograms}\Vibe IDE"; Filename: "{app}\vibe-gui.exe"; WorkingDir: "{a
 Name: "{userdesktop}\Vibe IDE"; Filename: "{app}\vibe-gui.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+; Interactive installs: the usual "Launch Vibe IDE" checkbox.
 Filename: "{app}\vibe-gui.exe"; Description: "{cm:LaunchProgram,Vibe IDE}"; Flags: nowait postinstall skipifsilent
+; In-app updates run this installer with
+;   /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART /RELAUNCH=1
+; and quit. A silent install still processes postinstall entries that lack
+; skipifsilent (there is no Finished page to untick them), so this one
+; starts the new version; skipifnotsilent keeps it out of interactive
+; installs, and ShouldRelaunch out of silent installs without /RELAUNCH=1.
+Filename: "{app}\vibe-gui.exe"; Description: "{cm:LaunchProgram,Vibe IDE}"; Flags: nowait postinstall skipifnotsilent runasoriginaluser; Check: ShouldRelaunch
+
+[Code]
+{ /RELAUNCH=1 on the command line: start Vibe IDE once a silent install is done. }
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
