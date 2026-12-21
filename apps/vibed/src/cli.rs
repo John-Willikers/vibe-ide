@@ -1,15 +1,16 @@
 //! `vibed` CLI: `serve` (default) runs the daemon in the foreground,
-//! `attach` bridges stdio to it (starting it if needed).
+//! `attach` bridges stdio to it (starting it if needed), `stop` shuts the
+//! running daemon down gracefully.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use vibe_core::Config;
 
 #[derive(Debug, Parser)]
-#[command(name = "vibed", version, about = "Vibe IDE daemon")]
+#[command(name = "vibed", about = "Vibe IDE daemon")]
 struct Cli {
     /// State directory (config.toml, vibed.sock, vibed.lock). Default: ~/.vibe
     #[arg(long, value_name = "DIR", global = true)]
@@ -25,10 +26,20 @@ enum Cmd {
     Serve,
     /// Bridge stdin/stdout to the daemon socket, starting the daemon if needed.
     Attach,
+    /// Shut the running daemon down gracefully (SIGTERM; sessions are
+    /// saved and come back as Exited) and wait up to 5 s for it to exit.
+    /// Succeeds when no daemon is running.
+    Stop,
 }
 
 pub fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // `--version` carries the protocol version (see `vibed::version_line`).
+    let version: &'static str = Box::leak(vibed::version_line().into_boxed_str());
+    let matches = Cli::command().version(version).get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(e) => e.exit(),
+    };
     let state_dir = match cli.state_dir {
         Some(d) => Ok(d),
         None => Config::default_state_dir().map_err(anyhow::Error::from),
@@ -36,6 +47,7 @@ pub fn main() -> ExitCode {
     let result = state_dir.and_then(|dir| match cli.command.unwrap_or(Cmd::Serve) {
         Cmd::Serve => serve(dir),
         Cmd::Attach => vibed::bridge::run(&dir),
+        Cmd::Stop => stop(&dir),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -52,6 +64,14 @@ pub fn main() -> ExitCode {
             }
         }
     }
+}
+
+fn stop(state_dir: &std::path::Path) -> anyhow::Result<()> {
+    match vibed::lock::stop(state_dir, vibed::STOP_TIMEOUT)? {
+        vibed::Stopped::NotRunning => eprintln!("vibed: not running"),
+        vibed::Stopped::Stopped(pid) => eprintln!("vibed: stopped (pid {pid})"),
+    }
+    Ok(())
 }
 
 fn serve(state_dir: PathBuf) -> anyhow::Result<()> {
