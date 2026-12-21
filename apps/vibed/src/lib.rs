@@ -17,6 +17,7 @@
 mod agents;
 pub mod bridge;
 mod conn;
+mod dictation;
 mod diff;
 pub mod files;
 mod hooks;

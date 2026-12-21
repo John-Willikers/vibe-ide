@@ -358,6 +358,18 @@ fn client_samples() -> Vec<ClientMsg> {
             },
             path: "old".into(),
         },
+        ClientMsg::TidyDictation {
+            text: "hey cloud fix the bug in the voice you eye".into(),
+            vocabulary: vec!["Vibe IDE".into(), "vibed".into()],
+            context: "Option A or B?".into(),
+            model: "sonnet".into(),
+        },
+        ClientMsg::TidyDictation {
+            text: String::new(),
+            vocabulary: vec![],
+            context: String::new(),
+            model: String::new(),
+        },
     ]
 }
 
@@ -888,6 +900,9 @@ fn server_samples() -> Vec<ServerMsg> {
         bytes: vec![],
         total: 4,
     });
+    v.push(ServerMsg::TidiedDictation {
+        text: "Hey Claude, fix the bug in the voice UI.".into(),
+    });
     v
 }
 
@@ -1306,8 +1321,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_14() {
-    assert_eq!(PROTOCOL_VERSION, 14);
+fn protocol_version_is_15() {
+    assert_eq!(PROTOCOL_VERSION, 15);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

@@ -23,6 +23,22 @@ use crate::chat::logic;
 use crate::chat::voice::{self, ProviderKind};
 use crate::model_downloads::{self, ModelStatus};
 
+/// The vocabulary box's text as words: split on commas and new lines,
+/// trimmed, blanks and repeats dropped.
+pub fn split_vocabulary(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+    {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(w)) {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
 /// The voice form's fields.
 pub struct VoiceForm {
     pub kind: ProviderKind,
@@ -39,6 +55,12 @@ pub struct VoiceForm {
     pub live: Option<bool>,
     pub live_engine: LiveEngine,
     pub final_pass: FinalPass,
+    /// Clean up the final text with Claude.
+    pub tidy: bool,
+    /// `None`: the server's default (Sonnet).
+    pub tidy_model: Option<String>,
+    /// Words to expect, comma-separated.
+    pub vocabulary: Entity<InputState>,
     /// A large model was clicked: asking before choosing it.
     pub confirm_large: Option<ModelKind>,
     /// Saved since the last edit (shows "Saved").
@@ -99,6 +121,13 @@ impl VoiceForm {
             live: cfg.live,
             live_engine: cfg.live_engine,
             final_pass: cfg.final_pass,
+            tidy: cfg.tidy,
+            tidy_model: cfg.tidy_model.clone(),
+            vocabulary: field(
+                cfg.vocabulary.join(", "),
+                "e.g. vibed, Tauri, Hytale, Sam Willikers",
+                false,
+            ),
             confirm_large: None,
             saved: false,
         }
@@ -113,6 +142,9 @@ impl VoiceForm {
         cfg.live = self.live;
         cfg.live_engine = self.live_engine;
         cfg.final_pass = self.final_pass;
+        cfg.tidy = self.tidy;
+        cfg.tidy_model = self.tidy_model.clone();
+        cfg.vocabulary = split_vocabulary(&self.vocabulary.read(cx).value());
         cfg.provider = match self.kind {
             ProviderKind::Local => VoiceProvider::Local {
                 model: self.local_model,
@@ -488,6 +520,67 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn render_tidy(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.voice;
+        let theme = cx.theme();
+        let note = |t: &'static str| div().text_xs().text_color(theme.muted_foreground).child(t);
+        let haiku = p.tidy_model.as_deref() == Some("haiku");
+        let choice = |id: &'static str, text: &'static str, selected: bool| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(text)
+                .selected(selected)
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Switch::new("voice-tidy")
+                            .checked(p.tidy)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.voice.tidy = *checked;
+                                this.voice.saved = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(note(
+                        "When you finish talking, Claude on the server fixes misheard words \
+                         (\u{201c}cloud\u{201d} \u{2192} Claude), punctuation and filler, using \
+                         the conversation as context. Your words stay greyed until it's done \
+                         (a few seconds); if it fails they're kept as heard.",
+                    )),
+            )
+            .when(p.tidy, |el| {
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(div().w(gpui::px(90.)).text_xs().child("Model"))
+                        .child(
+                            choice("voice-tidy-sonnet", "Sonnet (best with accents)", !haiku)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.voice.tidy_model = None;
+                                    this.voice.saved = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            choice("voice-tidy-haiku", "Haiku", haiku).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.voice.tidy_model = Some("haiku".into());
+                                    this.voice.saved = false;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn save_voice(&mut self, cx: &mut Context<Self>) {
         let base = crate::app_settings::get(cx).voice.clone();
         let cfg = self.voice.config(&base, cx);
@@ -508,6 +601,7 @@ impl SettingsView {
         let p = &self.voice;
         let models_list = (p.kind == ProviderKind::Local).then(|| self.render_models(cx));
         let live_settings = (p.kind == ProviderKind::Local).then(|| self.render_live(cx));
+        let tidy = self.render_tidy(cx);
         let theme = cx.theme();
         let label = |t: &'static str| {
             div()
@@ -618,7 +712,15 @@ impl SettingsView {
         if let Some(live) = live_settings {
             form = form.child(label("Live transcription")).child(live);
         }
-        form.child(label("Language (blank: auto-detect)"))
+        form.child(label("Tidy with Claude"))
+            .child(tidy)
+            .child(label("Words to expect (comma-separated)"))
+            .child(Input::new(&p.vocabulary).small())
+            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                "Names and jargon you say often, so Claude spells them right when \
+                         it tidies your words.",
+            ))
+            .child(label("Language (blank: auto-detect)"))
             .child(Input::new(&p.language).small())
             .child(
                 h_flex()
@@ -643,5 +745,19 @@ impl SettingsView {
                     }),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_vocabulary;
+
+    #[test]
+    fn vocabulary_splits_on_commas_and_lines() {
+        assert_eq!(
+            split_vocabulary(" vibed, Tauri ,\nHytale,, vibed ,VIBED\n "),
+            ["vibed", "Tauri", "Hytale"]
+        );
+        assert!(split_vocabulary(" , \n").is_empty());
     }
 }
