@@ -34,9 +34,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      # Stable key; separate from CI (different env, so a different hash).
       - uses: Swatinem/rust-cache@v2
         with:
-          key: vibed-linux
+          shared-key: vibed-linux
+          cache-on-failure: true
       - name: Install cargo-zigbuild
         run: |
           pip3 install --user cargo-zigbuild
@@ -49,7 +51,7 @@ jobs:
             cp "target/$arch-unknown-linux-gnu/release/vibed" "dist/vibed-linux-$arch"
           done
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vibed-linux
           path: dist/*
@@ -94,9 +96,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # One cache per target for the full release profile. Tags are rare, so
+      # these are often evicted; CI's ci-release caches are separate.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          cache-on-failure: true
 
       - name: System libraries for gpui
         if: runner.os == 'Linux'
@@ -110,7 +115,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.packages }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: vibed-linux
           path: vibed-linux
@@ -127,7 +132,7 @@ jobs:
             linux-*) packaging/linux/package.sh "$bin" vibed-linux ;;
           esac
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vibe-ide-${{ matrix.name }}
           path: dist/*
@@ -138,7 +143,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -148,7 +153,7 @@ jobs:
           chmod 755 vibed-linux-*
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vibe-ide-release
           path: dist/*

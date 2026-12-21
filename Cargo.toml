@@ -83,3 +83,15 @@ gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 # (`Unable to load cmd_begin_debug_utils_label_ext`).
 [profile.dev.package.wgpu-types]
 debug-assertions = false
+
+# CI test builds (per-PR Windows installer, manual CI runs): same speed as
+# release at runtime, but built in parallel across more codegen units and
+# stripped. Tagged releases (release.yml) keep the plain release profile.
+# Output lands in target/ci-release/.
+[profile.ci-release]
+inherits = "release"
+debug = 0
+strip = true
+codegen-units = 256
+lto = false
+incremental = false
