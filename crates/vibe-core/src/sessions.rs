@@ -240,6 +240,12 @@ impl SessionManager {
         self.session(session_id)?.rt.resize(cols, rows)
     }
 
+    /// Total bytes of output the session has produced so far (the ring's
+    /// end offset). Cheap: one lock, no copying.
+    pub fn output_offset(&self, session_id: &str) -> Result<u64> {
+        Ok(self.session(session_id)?.rt.output_offset())
+    }
+
     /// Current `(cols, rows)` of the session's terminal.
     pub fn term_size(&self, session_id: &str) -> Result<(u16, u16)> {
         Ok(self.session(session_id)?.rt.size())

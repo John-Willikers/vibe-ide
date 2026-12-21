@@ -17,7 +17,7 @@
 //! Lock order when nested: `proc` before `out` before a reply queue.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::mpsc;
@@ -237,7 +237,81 @@ struct Running {
     /// before it reaps it.
     pid: Option<u32>,
     master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: Arc<Mutex<PtyWriter>>,
+    /// Write end of the "exited" pipe; dropping it (with `Running`, in
+    /// `on_exit`) wakes every write blocked in [`PtyWriter::write_all`].
+    _exited_tx: OwnedFd,
+}
+
+/// Interruptible writer to the PTY master: a non-blocking dup of the master
+/// that polls for writability together with the process's "exited" pipe,
+/// so a write into an agent that stopped reading returns
+/// [`CoreError::NotRunning`] once the agent is gone instead of blocking
+/// forever (it would otherwise keep its caller's thread and a dup of the
+/// master alive).
+struct PtyWriter {
+    fd: OwnedFd,
+    exited: OwnedFd,
+    session_id: String,
+}
+
+impl PtyWriter {
+    fn write_all(&self, mut buf: &[u8]) -> Result<()> {
+        let not_running = || CoreError::NotRunning(self.session_id.clone());
+        while !buf.is_empty() {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.exited.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fds` is a valid array of 2 pollfds that outlives the call.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e.into());
+            }
+            // Process gone, or every holder of the slave side closed it.
+            if fds[1].revents != 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                return Err(not_running());
+            }
+            if fds[0].revents & libc::POLLOUT == 0 {
+                continue;
+            }
+            // SAFETY: writes from a valid slice into a descriptor we own.
+            let n = unsafe { libc::write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.kind() {
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
+                    _ if e.raw_os_error() == Some(libc::EIO) => return Err(not_running()),
+                    _ => return Err(e.into()),
+                }
+            }
+            buf = &buf[n as usize..];
+        }
+        Ok(())
+    }
+}
+
+/// Set `O_NONBLOCK` on `fd`'s open file description (shared with its dups).
+fn set_nonblocking(fd: &OwnedFd) -> std::io::Result<()> {
+    // SAFETY: fcntl F_GETFL/F_SETFL on a descriptor we own; no pointers.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 impl Running {
@@ -416,11 +490,20 @@ impl Runtime {
                 .as_raw_fd()
                 .ok_or_else(|| CoreError::Pty("pty master has no fd".into()))?;
             let reader = File::from(dup_cloexec(master_fd)?);
-            let writer = pair.master.take_writer().map_err(pty_err)?;
+            let write_fd = dup_cloexec(master_fd)?;
+            // Shared by every dup of the master: the reader copes with
+            // EAGAIN, the writer polls.
+            set_nonblocking(&write_fd)?;
+            let (exited_rx, exited_tx) = pipe_cloexec()?;
+            let writer = PtyWriter {
+                fd: write_fd,
+                exited: exited_rx,
+                session_id: self.session_id.clone(),
+            };
             let (wake_rx, wake_tx) = pipe_cloexec()?;
-            Ok::<_, CoreError>((reader, writer, wake_rx, wake_tx))
+            Ok::<_, CoreError>((reader, writer, exited_tx, wake_rx, wake_tx))
         })();
-        let (reader, writer, wake_rx, wake_tx) = match setup {
+        let (reader, writer, exited_tx, wake_rx, wake_tx) = match setup {
             Ok(v) => v,
             Err(e) => {
                 let _ = child.kill();
@@ -447,6 +530,7 @@ impl Runtime {
             pid,
             master: pair.master,
             writer: Arc::clone(&writer),
+            _exited_tx: exited_tx,
         });
         proc.status = SessionStatus::Working;
         drop(proc);
@@ -454,16 +538,14 @@ impl Runtime {
         // Replies thread: ends when the reader drops `reply_tx`. Bounded:
         // if the agent stops reading its input, replies pile up no further
         // than this and later ones are dropped (a late answer to a terminal
-        // query is worthless). A grandchild that holds the slave open and
-        // never reads can thus pin only this thread (blocked in `write`)
-        // and the master fd, never the runtime's ring or terminal.
+        // query is worthless). Its writes are interrupted when the agent
+        // exits, so it ends with the process.
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(REPLY_QUEUE);
         let spawned_replies = thread::Builder::new()
             .name("vibe-pty-replies".into())
             .spawn(move || {
                 for bytes in reply_rx {
-                    let mut w = lock(&writer);
-                    if w.write_all(&bytes).and_then(|()| w.flush()).is_err() {
+                    if lock(&writer).write_all(&bytes).is_err() {
                         break;
                     }
                 }
@@ -553,7 +635,14 @@ impl Runtime {
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => break, // EIO once the slave side is closed
             };
             let chunk = Bytes::copy_from_slice(&buf[..n]);
@@ -591,25 +680,35 @@ impl Runtime {
     }
 
     fn on_exit(&self, generation: u64, code: Option<i32>) {
+        // Status first: a subscriber that sees the stream close must already
+        // see the exit status.
+        {
+            let mut proc = lock(&self.proc);
+            if proc
+                .running
+                .as_ref()
+                .is_some_and(|r| r.generation == generation)
+            {
+                // Drops master + writer and wakes blocked writes.
+                proc.running = None;
+                if proc.status != SessionStatus::Ended {
+                    proc.status = SessionStatus::Exited { code };
+                }
+            }
+        }
         {
             let mut out = lock(&self.out);
+            // A restart in between has a newer generation and its own `tx`.
             if out.generation == generation {
                 out.tx = None; // closes every live receiver after its backlog
             }
         }
-        let mut proc = lock(&self.proc);
-        if proc
-            .running
-            .as_ref()
-            .is_some_and(|r| r.generation == generation)
-        {
-            proc.running = None; // drops master + writer
-            if proc.status != SessionStatus::Ended {
-                proc.status = SessionStatus::Exited { code };
-            }
-        }
-        drop(proc);
         self.exited.notify_all();
+    }
+
+    /// Absolute offset one past the newest output byte.
+    pub fn output_offset(&self) -> u64 {
+        lock(&self.out).ring.end_offset()
     }
 
     /// See [`Attachment`]. `since_offset`:
@@ -651,11 +750,10 @@ impl Runtime {
             Some(r) => Arc::clone(&r.writer),
             None => return Err(CoreError::NotRunning(self.session_id.clone())),
         };
-        // Not under `proc`: a write can block while the child isn't reading.
-        let mut w = lock(&writer);
-        w.write_all(bytes)?;
-        w.flush()?;
-        Ok(())
+        // Not under `proc`: a write can block while the child isn't reading
+        // (until it exits, which interrupts the write).
+        let w = lock(&writer);
+        w.write_all(bytes)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {

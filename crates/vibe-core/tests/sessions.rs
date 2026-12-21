@@ -945,3 +945,70 @@ fn kitty_keyboard_query_is_answered_and_tracks_pushed_flags() {
         .unwrap();
     assert!(contains(&snap, b"\x1b[>5u"));
 }
+
+// ------------------------------------------------------- daemon integration
+
+#[test]
+fn blocked_write_input_fails_promptly_when_the_session_ends() {
+    let fx = Fixture::new();
+    // Never reads its input, so a large write fills the PTY and blocks.
+    // Raw mode: in canonical mode the line discipline would silently drop
+    // input past a full line buffer instead of blocking the writer.
+    let sm = Arc::new(manager_with(
+        &fx,
+        vec![sh_agent("deaf", "stty raw -echo; printf 'hi\\n'; sleep 30")],
+    ));
+    let sid = sm.create("proj", opts("deaf")).unwrap().id;
+    wait_output(&sm, &sid, "hi");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let (sm, sid) = (Arc::clone(&sm), sid.clone());
+        // Not scoped: if the write never returns, the thread leaks rather
+        // than hanging the test.
+        std::thread::spawn(move || {
+            let _ = tx.send(sm.write_input(&sid, &vec![b'x'; 1 << 20]));
+        });
+    }
+    // Give the write time to fill the buffer and block.
+    let early = rx.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "write should be blocked: {early:?}");
+    sm.end(&sid, true).unwrap();
+    let res = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("write still blocked after end()");
+    let err = res.unwrap_err();
+    assert!(matches!(err, CoreError::NotRunning(_)), "{err:?}");
+}
+
+#[test]
+fn status_is_exited_by_the_time_the_stream_closes() {
+    let fx = Fixture::new();
+    let sm = manager_with(&fx, vec![sh_agent("exit7", "read x; exit 7")]);
+    for _ in 0..10 {
+        let sid = sm.create("proj", opts("exit7")).unwrap().id;
+        let mut a = sm.attach(&sid, None).unwrap();
+        sm.write_input(&sid, b"\n").unwrap();
+        drain_to_close(&mut a);
+        assert_eq!(
+            sm.get(&sid).unwrap().status,
+            SessionStatus::Exited { code: Some(7) }
+        );
+    }
+}
+
+#[test]
+fn output_offset_is_the_ring_end() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let sid = sm.create("proj", opts("echo")).unwrap().id;
+    wait_output(&sm, &sid, "hello");
+    assert_eq!(
+        sm.output_offset(&sid).unwrap(),
+        full_output(&sm, &sid).len() as u64
+    );
+    assert!(matches!(
+        sm.output_offset("nope").unwrap_err(),
+        CoreError::SessionNotFound(_)
+    ));
+}
