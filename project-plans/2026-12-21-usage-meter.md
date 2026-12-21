@@ -1,0 +1,66 @@
+# 📊 Vibe IDE: Usage Meter, Plan
+
+> Author: John-Willikers. Times are America/Chicago. Branch: `vibe/8f6f18c2`.
+> Goal: see how hard you're leaning on your agent plans, live, so you can open session #4 or ease off. A small top-bar pill shows the plan limits and any overage. Settings → Usage shows weekly and monthly history with what it would have cost on the API.
+
+## 🧭 Design (agreed with the user)
+
+### 🏗️ Data sources (vibed)
+- **Live limits come from Claude Code's `rate_limit_event`.** It shows up in stream-json on every run. A real sample:
+  `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798203600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798203600}}}}`
+  - `crates/vibe-agent/src/chat.rs` parses it into `ChatEvent::RateLimit`. Today the parser drops it.
+  - vibed keeps one latest snapshot per account. The snapshot holds each window's utilization and reset time, plus `status`, `overageStatus`, `overageDisabledReason`, `isUsingOverage` and `seen_at`.
+  - The snapshot is published on a watch channel. Each connection relays it to its GUI, the same pattern as `updates.rs`.
+  - The snapshot is saved to `~/.vibe/usage/limits.json`, so it survives restarts.
+  - **Updates are passive only (the user picked option A).** There is no polling of private endpoints. When everything is idle, the GUI shows "as of N min ago".
+- **History comes from the agents' own local logs (the user picked option A).**
+  - Claude: `~/.claude/projects/**/*.jsonl`, the assistant messages. For each message we take the timestamp, model, input, output, cache-write and cache-read tokens, and the project dir.
+  - Messages are deduplicated by message id (+ request id), because a streamed message is written more than once.
+  - Usage rolls up into **daily buckets** (America/Chicago days) of agent × model × project, cached at `~/.vibe/usage/daily.json`.
+  - Each file keeps a read offset, so a rescan reads only the new lines.
+  - A scan runs when a GUI asks, and every ~2 min while the panel is open.
+  - The `UsageSource` trait lets Codex (`~/.codex/sessions`) and others plug in later. Codex and Gemini are not installed on the server today, so Claude ships first.
+- **The price table maps each model to $/MTok** for input, output, cache write and cache read. It is built in, can be overridden in `config.toml` `[usage.prices]`, and drives the API-equivalent cost.
+- **The overage ledger** lives in `~/.vibe/usage/overage.jsonl`. We append a start or stop line whenever `isUsingOverage` flips. Overage cost is the API-equivalent cost of the tokens used inside those spans.
+
+### 📡 Protocol (append-only, bump 13 → 14)
+- `UsageLimits { accounts: Vec<AccountLimits> }`: vibed pushes it on every change and on connect.
+- `GetUsageHistory { from, to }` returns `UsageHistory { days: Vec<DayUsage>, skipped_lines, unpriced_models }`.
+- Plan price: `[usage] plan_name, plan_monthly_usd` in `config.toml`. It is edited through the existing config-edit path.
+
+### 🚦 Quick view (GUI top bar)
+- The pill sits next to the update pill and reads `Claude  5h 62% · wk 19%`. Its color follows the fullest window: 🟢 < 75%, 🟡 75–90%, 🔴 > 90%. The pill dims when the data is stale, and its tooltip says "as of …".
+- **Overage**: when `isUsingOverage` is true, the pill turns orange and reads "Overage". The drop-down shows when overage started and the estimated overage cost so far. When overage is off or out of credits, it says "No extra usage — you'll be stopped at 100%."
+- **The drop-down** has:
+  - one bar per window, with its reset time;
+  - a **pace line** ("at this pace you hit 100% ~3:40 PM"), computed from the recent utilization slope;
+  - the number of sessions working now;
+  - a "Full usage →" link.
+- **Notifications**: a desktop toast, plus optional ntfy, fire once per window when it crosses 90%, and once when overage starts.
+
+### 📊 Settings → Usage
+- **Range**: Week | Month, with ◀ ▶ to step back. Weeks run Monday to Sunday, and days are cut at Chicago midnight.
+- **Tiles**: total tokens, API-equivalent cost, what you paid (the plan price prorated over the range), the value multiple, and the overage cost (shown only when it isn't zero). The plan price is an inline field, and the value tile hides when it's unset.
+- **Chart**: a daily bar of API-equivalent $, stacked by model, with an orange cap for overage. Hovering a bar shows the tokens by type and the cost.
+- **Breakdowns**: tables by project, by model and by agent.
+- **Errors**: lines that fail to parse are skipped and counted in the footer. Unpriced models show "—" with a "set price" hint. With no `~/.claude`, the panel shows an empty state that explains why.
+
+### ✅ Testing
+- Scanner fixtures cover dedup, resuming from an offset, Chicago-midnight bucketing and cost math.
+- A recorded `rate_limit_event` drives the parser and the overage-ledger tests.
+- The pill color, pace math and staleness live in pure `logic/` functions, with unit tests.
+- Finally, a manual run on the user's Windows PC with the per-PR installer.
+
+## 🗂️ Tasks
+| # | Task | Status |
+|---|---|---|
+| M.1 | 🧩 `rate_limit_event` → `ChatEvent::RateLimit` (vibe-agent) + tests | ⬜ |
+| M.2 | 🛰️ vibed limits store: per-account snapshot, watch channel, `limits.json`, overage ledger | ⬜ |
+| M.3 | 📜 vibed usage scanner: Claude jsonl reader, dedup, offsets, daily buckets, price table, config | ⬜ |
+| M.4 | 📡 Protocol 14: `UsageLimits`, `GetUsageHistory`/`UsageHistory`, transport + codec tests | ⬜ |
+| M.5 | 🚦 GUI pill + drop-down (bars, resets, pace, overage, sessions working) + 90%/overage notifications | ⬜ |
+| M.6 | 📊 GUI Settings → Usage (range, tiles, chart, breakdowns, plan price) | ⬜ |
+| M.7 | ✅ Full test pass, clippy/fmt, screenshots, PR installer on the user's PC | ⬜ |
+
+## 🔎 Progress checks
+- 2026-12-21 14:52 CST: 📝 the design was agreed with the user in brainstorming (plan limits + overage in the quick view, history + API-equivalent cost in Settings, logs as the history source, passive limits only). Plan written. Next: M.1.
