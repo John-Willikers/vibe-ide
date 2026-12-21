@@ -10,23 +10,23 @@ use vibe_voice::{
 /// The provider choices of the voice settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
+    /// whisper.cpp in-process, offline (the default).
+    Local,
     OpenAi,
     Groq,
     /// Any other OpenAI-compatible endpoint (a local server, ...).
     Custom,
-    /// whisper.cpp in-process (builds with the `local-whisper` feature).
-    Local,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 4] = [Self::OpenAi, Self::Groq, Self::Custom, Self::Local];
+    pub const ALL: [ProviderKind; 4] = [Self::Local, Self::OpenAi, Self::Groq, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
             Self::Groq => "Groq",
             Self::Custom => "Custom URL",
-            Self::Local => "Local whisper",
+            Self::Local => "Local (offline)",
         }
     }
 }
@@ -74,9 +74,7 @@ pub fn with_kind(cfg: &VoiceConfig, kind: ProviderKind) -> VoiceConfig {
         ProviderKind::OpenAi => api(OPENAI_BASE_URL, OPENAI_MODEL),
         ProviderKind::Groq => api(GROQ_BASE_URL, GROQ_MODEL),
         ProviderKind::Custom => api("http://localhost:8000/v1", OPENAI_MODEL),
-        ProviderKind::Local => VoiceProvider::Local {
-            model_path: "ggml-base.en.bin".into(),
-        },
+        ProviderKind::Local => VoiceProvider::default(),
     };
     VoiceConfig {
         provider,
@@ -86,7 +84,7 @@ pub fn with_kind(cfg: &VoiceConfig, kind: ProviderKind) -> VoiceConfig {
 
 /// Whether this build can transcribe locally.
 pub fn local_available() -> bool {
-    cfg!(feature = "local-whisper")
+    vibe_voice::LOCAL_WHISPER
 }
 
 /// The API key is stored in the settings file (plain text).
@@ -154,14 +152,17 @@ mod tests {
 
     #[test]
     fn kinds() {
-        assert_eq!(kind_of(&VoiceConfig::default()), ProviderKind::OpenAi);
+        assert_eq!(kind_of(&VoiceConfig::default()), ProviderKind::Local);
+        assert_eq!(ProviderKind::ALL[0], ProviderKind::Local);
+        let openai = with_kind(&VoiceConfig::default(), ProviderKind::OpenAi);
+        assert_eq!(openai.provider, VoiceProvider::openai());
         assert_eq!(kind_of(&api(GROQ_BASE_URL, None, None)), ProviderKind::Groq);
         assert_eq!(
             kind_of(&api("http://127.0.0.1:9000/v1", None, None)),
             ProviderKind::Custom
         );
-        let local = with_kind(&VoiceConfig::default(), ProviderKind::Local);
-        assert_eq!(kind_of(&local), ProviderKind::Local);
+        let local = with_kind(&openai, ProviderKind::Local);
+        assert_eq!(local, VoiceConfig::default());
     }
 
     #[test]

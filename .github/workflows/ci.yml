@@ -47,6 +47,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Local Whisper end to end: download tiny.en (cached, hash-checked)
+      # and transcribe a speech clip with the whisper.cpp built here.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper-models
+          key: whisper-models-tiny.en-v1
+      - name: Whisper speech test
+        env:
+          VIBE_MODELS_DIR: ${{ runner.temp }}/whisper-models
+        run: cargo test -p vibe-voice --test whisper_speech -- --ignored --nocapture
 
   # Type-check the GUI and daemon on macOS; test the portable crates.
   macos:
@@ -57,6 +67,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p vibe-gui -p vibed
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-agent -p vibe-voice
+      # Local Whisper end to end: download tiny.en (cached, hash-checked)
+      # and transcribe a speech clip with the whisper.cpp built here.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper-models
+          key: whisper-models-tiny.en-v1
+      - name: Whisper speech test
+        env:
+          VIBE_MODELS_DIR: ${{ runner.temp }}/whisper-models
+        run: cargo test -p vibe-voice --test whisper_speech -- --ignored --nocapture
 
   # Type-check the GUI on Windows (no local daemon there; it connects with
   # --remote); test the portable crates.
@@ -64,10 +84,25 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
+      - name: libclang for bindgen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p vibe-gui
       - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
+      # Local Whisper end to end: download tiny.en (cached, hash-checked)
+      # and transcribe a speech clip with the whisper.cpp built here.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper-models
+          key: whisper-models-tiny.en-v1
+      - name: Whisper speech test
+        env:
+          VIBE_MODELS_DIR: ${{ runner.temp }}/whisper-models
+        run: cargo test -p vibe-voice --test whisper_speech -- --ignored --nocapture
 
   # The Linux daemon that ships inside every GUI artifact: the GUI uploads
   # it to servers that lack a matching one (apps/vibe-gui/src/bootstrap.rs).
@@ -125,6 +160,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
+      - name: libclang for bindgen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - name: System libraries for gpui
         if: runner.os == 'Linux'
         run: |
@@ -138,6 +178,12 @@ jobs:
         with:
           key: release
       - run: cargo build --release ${{ matrix.packages }}
+      # Starts (all DLLs/dylibs resolve) and prints its version, no window.
+      - name: Smoke test
+        shell: bash
+        run: |
+          ls -l target/release/vibe-gui target/release/vibe-gui.exe 2>/dev/null || true
+          target/release/vibe-gui --version
       - uses: actions/download-artifact@v4
         with:
           name: vibed-linux

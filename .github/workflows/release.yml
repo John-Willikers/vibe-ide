@@ -86,6 +86,11 @@ jobs:
             packages: -p vibe-gui
     steps:
       - uses: actions/checkout@v4
+      # whisper-rs runs bindgen: use the preinstalled LLVM's libclang.
+      - name: libclang for bindgen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

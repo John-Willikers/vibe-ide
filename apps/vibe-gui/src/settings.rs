@@ -429,7 +429,7 @@ mod tests {
         );
         s.save_to(&p).unwrap();
         assert_eq!(Settings::load_from(&p), s);
-        // Missing: the default (OpenAI).
+        // Missing: the default (local Whisper).
         assert_eq!(
             Settings::default().voice,
             vibe_voice::VoiceConfig::default()

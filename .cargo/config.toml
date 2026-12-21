@@ -1,0 +1,6 @@
+# Read by whisper-rs-sys's build script (it forwards every GGML_* variable to
+# whisper.cpp's cmake). GGML_NATIVE=OFF stops ggml compiling for the build
+# machine's CPU (-march=native), which would crash on older user CPUs; the
+# portable x86-64 baseline it falls back to is AVX2/FMA/F16C (Haswell, 2013+).
+[env]
+GGML_NATIVE = "OFF"

@@ -272,18 +272,20 @@ impl ChatView {
                     )
                     .into_any_element()
             }
-            VoiceState::Starting | VoiceState::Transcribing => Button::new("mic")
-                .ghost()
-                .small()
-                .loading(true)
-                .icon(Lucide::Mic)
-                .tooltip(if matches!(self.voice.state, VoiceState::Starting) {
-                    "Opening the microphone…"
-                } else {
-                    "Transcribing…"
-                })
-                .into_any_element(),
-            VoiceState::Idle => Button::new("mic")
+            VoiceState::Starting | VoiceState::Transcribing | VoiceState::Downloading { .. } => {
+                Button::new("mic")
+                    .ghost()
+                    .small()
+                    .loading(true)
+                    .icon(Lucide::Mic)
+                    .tooltip(match self.voice.state {
+                        VoiceState::Starting => "Opening the microphone…",
+                        VoiceState::Downloading { .. } => "Downloading the speech model…",
+                        _ => "Transcribing…",
+                    })
+                    .into_any_element()
+            }
+            VoiceState::Idle | VoiceState::NeedsModel { .. } => Button::new("mic")
                 .ghost()
                 .small()
                 .icon(Lucide::Mic)
@@ -320,6 +322,7 @@ impl ChatView {
         let stop_visible = buttons.stop && self.stop_guard.visible(std::time::Instant::now());
         let attachments = self.render_attachments(cx);
         let mic = self.render_mic(cx);
+        let voice_prompt = self.render_voice_prompt(cx);
         let theme = cx.theme();
         let textarea = Textarea::new(&input)
             .appearance(false)
@@ -417,7 +420,7 @@ impl ChatView {
                         .child(div().px_2().pt_1p5().child(textarea))
                         .child(actions),
                 )
-                .child(
+                .child(voice_prompt.unwrap_or_else(|| {
                     div()
                         .text_center()
                         .text_xs()
@@ -426,8 +429,9 @@ impl ChatView {
                         } else {
                             theme.warning
                         })
-                        .child(hint),
-                ),
+                        .child(hint)
+                        .into_any_element()
+                })),
         )
         .into_any_element()
     }

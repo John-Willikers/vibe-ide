@@ -7,8 +7,10 @@ license.workspace = true
 description = "Push-to-talk voice capture (cpal) and speech-to-text for Vibe IDE"
 
 [features]
-default = []
-# Local transcription with whisper.cpp. Needs cmake and a C++ toolchain.
+default = ["local-whisper"]
+# Local transcription with whisper.cpp (on by default: the GUI ships it).
+# Builds whisper.cpp from source: needs cmake and a C/C++ toolchain
+# (libclang optional; bindgen falls back to bundled bindings).
 local-whisper = ["dep:whisper-rs"]
 
 [dependencies]
@@ -17,9 +19,13 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
+dirs.workspace = true
+# Model download verification (already in the tree).
+sha2 = "=0.11.3"
 # Blocking HTTP client; TLS backend chosen per platform below.
 ureq = { version = "=3.6.0", default-features = false }
-whisper-rs = { version = "=0.16.0", optional = true }
+# log_backend: whisper.cpp/ggml logs go to `log` instead of stderr.
+whisper-rs = { version = "=0.16.0", optional = true, features = ["log_backend"] }
 
 # Windows / macOS: the OS TLS stack (SChannel / Security.framework) and trust
 # store. Pure-Rust bindings, so no C toolchain is needed (and corporate
@@ -34,3 +40,8 @@ rustls = { version = "=0.23.49", default-features = false, features = ["ring", "
 
 [dev-dependencies]
 toml.workspace = true
+tempfile.workspace = true
+
+[[example]]
+name = "whisper_bench"
+required-features = ["local-whisper"]

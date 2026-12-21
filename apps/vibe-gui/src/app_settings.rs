@@ -24,7 +24,16 @@ pub fn get(cx: &App) -> &Settings {
 /// Load the settings file and apply it. Call once, after
 /// `gpui_component::init` and the other key binding setup.
 pub fn init(cx: &mut App) {
-    init_with(Settings::load(), cx);
+    let mut settings = Settings::load();
+    // Older GUIs saved the then-default OpenAI provider even for users who
+    // never set voice up: without a key that can't work, so they get the
+    // new default (local Whisper).
+    if settings.voice.upgrade_legacy_default() {
+        log::info!("voice: switching the unconfigured OpenAI default to local Whisper");
+        let voice = settings.voice.clone();
+        settings = Settings::update(|s| s.voice = voice);
+    }
+    init_with(settings, cx);
 }
 
 /// [`init`] with given settings (tests, previews).

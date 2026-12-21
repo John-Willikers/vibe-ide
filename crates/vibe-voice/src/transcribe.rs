@@ -104,7 +104,7 @@ impl OpenAiCompatTranscriber {
 
 /// Windows / macOS: the OS TLS stack with the system trust store.
 #[cfg(any(windows, target_os = "macos"))]
-fn tls_config() -> ureq::tls::TlsConfig {
+pub(crate) fn tls_config() -> ureq::tls::TlsConfig {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
@@ -114,7 +114,7 @@ fn tls_config() -> ureq::tls::TlsConfig {
 
 /// Elsewhere: rustls on ring with Mozilla's roots.
 #[cfg(not(any(windows, target_os = "macos")))]
-fn tls_config() -> ureq::tls::TlsConfig {
+pub(crate) fn tls_config() -> ureq::tls::TlsConfig {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     // ring's provider is deprecated only for lacking post-quantum key exchange.
     #[allow(deprecated)]

@@ -1,0 +1,676 @@
+//! Whisper models for local transcription: which ones exist, where they
+//! live on disk, and a verified, resumable, cancellable download from the
+//! official whisper.cpp repository on Hugging Face.
+//!
+//! ```no_run
+//! use vibe_voice::models::{self, ModelKind};
+//!
+//! let path = models::ensure(ModelKind::BaseEn, |done, total| {
+//!     println!("{done} / {total} bytes");
+//! })?;
+//! # let _ = path;
+//! # Ok::<(), vibe_voice::VoiceError>(())
+//! ```
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{Result, VoiceError};
+
+/// Where the ggml models are downloaded from.
+pub const MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+
+/// Overrides the models directory (tests, portable installs).
+pub const MODELS_DIR_ENV: &str = "VIBE_MODELS_DIR";
+
+/// A Whisper model from the whisper.cpp repository. `*En` models are
+/// English-only: smaller vocabulary work, better English accuracy at the
+/// same size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ModelKind {
+    /// 75 MB, fastest, rougher.
+    #[serde(rename = "tiny.en")]
+    TinyEn,
+    /// 75 MB, multilingual.
+    #[serde(rename = "tiny")]
+    Tiny,
+    /// 141 MB: the default (good dictation accuracy, fast on any CPU).
+    #[default]
+    #[serde(rename = "base.en")]
+    BaseEn,
+    /// 141 MB, multilingual.
+    #[serde(rename = "base")]
+    Base,
+    /// 465 MB, more accurate, ~3x slower than base.
+    #[serde(rename = "small.en")]
+    SmallEn,
+    /// 465 MB, multilingual.
+    #[serde(rename = "small")]
+    Small,
+    /// 547 MB, multilingual, near large-v3 quality (quantized q5_0).
+    #[serde(rename = "large-v3-turbo-q5_0")]
+    LargeV3TurboQ5,
+}
+
+impl ModelKind {
+    /// Every model, smallest first.
+    pub const ALL: [ModelKind; 7] = [
+        Self::TinyEn,
+        Self::Tiny,
+        Self::BaseEn,
+        Self::Base,
+        Self::SmallEn,
+        Self::Small,
+        Self::LargeV3TurboQ5,
+    ];
+
+    /// whisper.cpp's name, e.g. `base.en` (also the serde form).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::TinyEn => "tiny.en",
+            Self::Tiny => "tiny",
+            Self::BaseEn => "base.en",
+            Self::Base => "base",
+            Self::SmallEn => "small.en",
+            Self::Small => "small",
+            Self::LargeV3TurboQ5 => "large-v3-turbo-q5_0",
+        }
+    }
+
+    /// The model for `id` (`base.en`, ...).
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+
+    /// A name for the settings UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TinyEn => "Tiny (English)",
+            Self::Tiny => "Tiny (multilingual)",
+            Self::BaseEn => "Base (English)",
+            Self::Base => "Base (multilingual)",
+            Self::SmallEn => "Small (English)",
+            Self::Small => "Small (multilingual)",
+            Self::LargeV3TurboQ5 => "Large v3 Turbo (multilingual)",
+        }
+    }
+
+    /// `ggml-base.en.bin`.
+    pub fn file_name(self) -> String {
+        format!("ggml-{}.bin", self.id())
+    }
+
+    /// Download URL.
+    pub fn url(self) -> String {
+        format!("{MODEL_BASE_URL}/{}", self.file_name())
+    }
+
+    /// Exact file size in bytes.
+    pub fn size_bytes(self) -> u64 {
+        self.meta().0
+    }
+
+    /// SHA-256 of the file (lowercase hex): the Git LFS object id published
+    /// by the Hugging Face repository. tiny.en and base.en were also checked
+    /// by downloading and hashing them.
+    pub fn sha256(self) -> &'static str {
+        self.meta().1
+    }
+
+    fn meta(self) -> (u64, &'static str) {
+        match self {
+            Self::TinyEn => (
+                77_704_715,
+                "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+            ),
+            Self::Tiny => (
+                77_691_713,
+                "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+            ),
+            Self::BaseEn => (
+                147_964_211,
+                "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+            ),
+            Self::Base => (
+                147_951_465,
+                "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+            ),
+            Self::SmallEn => (
+                487_614_201,
+                "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
+            ),
+            Self::Small => (
+                487_601_967,
+                "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+            ),
+            Self::LargeV3TurboQ5 => (
+                574_041_195,
+                "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+            ),
+        }
+    }
+
+    /// English-only model (`*.en`).
+    pub fn english_only(self) -> bool {
+        self.id().ends_with(".en")
+    }
+
+    /// `141 MB` (binary megabytes, as file managers show them).
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+}
+
+impl std::fmt::Display for ModelKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+/// `141 MB` for a byte count (MiB, rounded).
+pub fn size_label(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib >= 1024.0 {
+        format!("{:.1} GB", mib / 1024.0)
+    } else {
+        format!("{} MB", mib.round() as u64)
+    }
+}
+
+/// The models directory: `%LOCALAPPDATA%\Vibe IDE\models` on Windows,
+/// `~/Library/Application Support/Vibe IDE/models` on macOS,
+/// `~/.local/share/vibe-ide/models` elsewhere; `VIBE_MODELS_DIR` overrides.
+pub fn models_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os(MODELS_DIR_ENV).filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let base = if cfg!(target_os = "macos") {
+        dirs::data_dir()
+    } else {
+        dirs::data_local_dir()
+    };
+    base.map(|b| models_dir_in(&b, std::env::consts::OS))
+        .ok_or_else(|| VoiceError::Config("no data directory to store voice models in".into()))
+}
+
+/// The models directory under the platform data dir `base` for `os`
+/// (`std::env::consts::OS`).
+fn models_dir_in(base: &Path, os: &str) -> PathBuf {
+    let app = match os {
+        "windows" | "macos" => "Vibe IDE",
+        _ => "vibe-ide",
+    };
+    base.join(app).join("models")
+}
+
+/// Where `kind` is (or will be) stored.
+pub fn path(kind: ModelKind) -> Result<PathBuf> {
+    Ok(models_dir()?.join(kind.file_name()))
+}
+
+/// Whether `kind` is downloaded (by size; the hash was checked on download).
+pub fn is_installed(kind: ModelKind) -> bool {
+    path(kind).is_ok_and(|p| file_ok(&p, kind.size_bytes()))
+}
+
+fn file_ok(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+}
+
+/// Returns the path of `kind`, downloading it first if it is missing.
+/// Blocking: run it on a background thread. `progress(downloaded, total)`
+/// is called as bytes arrive.
+pub fn ensure(kind: ModelKind, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
+    ensure_with(kind, &AtomicBool::new(false), progress)
+}
+
+/// [`ensure`], stopping with [`VoiceError::Cancelled`] once `cancel` is set.
+/// A cancelled or interrupted download resumes where it stopped next time.
+pub fn ensure_with(
+    kind: ModelKind,
+    cancel: &AtomicBool,
+    progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    let dest = path(kind)?;
+    if file_ok(&dest, kind.size_bytes()) {
+        return Ok(dest);
+    }
+    let expected = Expected {
+        size: kind.size_bytes(),
+        sha256: kind.sha256().to_string(),
+    };
+    download(&kind.url(), &dest, &expected, cancel, progress)?;
+    Ok(dest)
+}
+
+/// What a download must turn out to be.
+#[derive(Debug, Clone)]
+pub(crate) struct Expected {
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Downloads `url` to `dest` through `dest.part`: resumes a partial file
+/// (HTTP Range), checks size and SHA-256, then renames into place.
+pub(crate) fn download(
+    url: &str,
+    dest: &Path,
+    expected: &Expected,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    let dir = dest
+        .parent()
+        .ok_or_else(|| VoiceError::Config(format!("bad model path {}", dest.display())))?;
+    fs::create_dir_all(dir)?;
+    let part = part_path(dest);
+    let total = expected.size;
+
+    // Hash what an earlier attempt left (it is resumed, not refetched).
+    let mut hasher = Sha256::new();
+    let mut have = 0u64;
+    if let Ok(mut f) = File::open(&part) {
+        let len = f.metadata()?.len();
+        if len > 0 && len <= total {
+            have = copy_hashing(&mut f, &mut hasher, cancel)?;
+        }
+    }
+    // A complete `.part` (never renamed, or corrupt) skips the request and
+    // is verified below.
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        // No per-read idle timeout in ureq: bound the body by a slow
+        // (100 kB/s) transfer of the whole file.
+        .timeout_recv_body(Some(Duration::from_secs((total / 100_000).max(600))))
+        .http_status_as_error(false)
+        .user_agent(concat!("vibe-ide/", env!("CARGO_PKG_VERSION")))
+        .tls_config(crate::transcribe::tls_config())
+        .build()
+        .new_agent();
+
+    if have < total {
+        let mut req = agent.get(url);
+        if have > 0 {
+            req = req.header("Range", format!("bytes={have}-"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| VoiceError::Download(format!("{url}: {e}")))?;
+        let status = resp.status().as_u16();
+        let mut file = match status {
+            206 if have > 0 => {
+                let mut f = OpenOptions::new().write(true).open(&part)?;
+                f.set_len(have)?;
+                f.seek(SeekFrom::End(0))?;
+                f
+            }
+            200 => {
+                // Full body (no resume support, or nothing to resume).
+                hasher = Sha256::new();
+                have = 0;
+                File::create(&part)?
+            }
+            416 => {
+                // The partial file is not a prefix of this one: restart.
+                let _ = fs::remove_file(&part);
+                return Err(VoiceError::Download(format!(
+                    "{url}: server refused to resume (HTTP 416); try again"
+                )));
+            }
+            s => {
+                return Err(VoiceError::Download(format!("{url}: HTTP {s}")));
+            }
+        };
+        progress(have, total);
+        let mut body = resp.into_body();
+        let mut reader = body.as_reader();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                file.flush()?;
+                return Err(VoiceError::Cancelled);
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    file.flush()?;
+                    return Err(VoiceError::Download(format!(
+                        "connection lost after {} of {}: {e}",
+                        size_label(have),
+                        size_label(total)
+                    )));
+                }
+            };
+            if have + n as u64 > total {
+                drop(file);
+                let _ = fs::remove_file(&part);
+                return Err(VoiceError::Download(format!(
+                    "{url}: more data than the expected {total} bytes"
+                )));
+            }
+            file.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            have += n as u64;
+            progress(have, total);
+        }
+        file.sync_all()?;
+    }
+
+    if have != total {
+        return Err(VoiceError::Download(format!(
+            "download ended early: {} of {}",
+            size_label(have),
+            size_label(total)
+        )));
+    }
+    let actual = hex(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(&expected.sha256) {
+        let _ = fs::remove_file(&part);
+        return Err(VoiceError::Download(format!(
+            "checksum mismatch for {} (expected {}, got {actual}); the file was deleted",
+            dest.display(),
+            expected.sha256
+        )));
+    }
+    fs::rename(&part, dest)?;
+    Ok(())
+}
+
+fn copy_hashing(f: &mut File, hasher: &mut Sha256, cancel: &AtomicBool) -> Result<u64> {
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut n_total = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VoiceError::Cancelled);
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(n_total);
+        }
+        hasher.update(&buf[..n]);
+        n_total += n as u64;
+    }
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn sha(data: &[u8]) -> String {
+        hex(&Sha256::digest(data))
+    }
+
+    /// How the mock server answers one request.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// Honors `Range`.
+        Normal,
+        /// Sends a `Content-Length` of the whole body but closes after
+        /// `n` bytes.
+        CutAfter(usize),
+        /// Ignores `Range` (always 200 with the whole body).
+        NoRanges,
+    }
+
+    /// A one-file HTTP/1.1 server on 127.0.0.1; `modes[i]` answers request
+    /// `i` (the last one repeats). Returns the URL and the request count.
+    fn serve(body: Vec<u8>, modes: Vec<Mode>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let i = counter.fetch_add(1, Ordering::SeqCst);
+                let mode = modes[i.min(modes.len() - 1)];
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut range_start = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("range: bytes=") {
+                        range_start = v.trim().trim_end_matches('-').parse::<usize>().ok();
+                    }
+                }
+                let (status, slice) = match (mode, range_start) {
+                    (Mode::NoRanges, _) | (_, None) => ("200 OK", &body[..]),
+                    (_, Some(s)) => ("206 Partial Content", &body[s..]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let send = match mode {
+                    Mode::CutAfter(n) => &slice[..n.min(slice.len())],
+                    _ => slice,
+                };
+                let _ = stream.write_all(send);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/ggml-test.bin"), count)
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn model_table_is_consistent() {
+        for k in ModelKind::ALL {
+            assert_eq!(ModelKind::from_id(k.id()), Some(k));
+            assert_eq!(k.sha256().len(), 64);
+            assert!(k.url().ends_with(&format!("/ggml-{}.bin", k.id())));
+            assert_eq!(
+                serde_json::to_string(&k).unwrap(),
+                format!("\"{}\"", k.id())
+            );
+        }
+        assert_eq!(ModelKind::default(), ModelKind::BaseEn);
+        assert_eq!(ModelKind::BaseEn.size_label(), "141 MB");
+        assert_eq!(ModelKind::TinyEn.size_label(), "74 MB");
+        assert!(ModelKind::BaseEn.english_only() && !ModelKind::Base.english_only());
+        assert_eq!(
+            ModelKind::BaseEn.url(),
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+        );
+    }
+
+    #[test]
+    fn models_dir_per_platform() {
+        let base = Path::new("/data");
+        assert_eq!(
+            models_dir_in(base, "windows"),
+            Path::new("/data/Vibe IDE/models")
+        );
+        assert_eq!(
+            models_dir_in(base, "macos"),
+            Path::new("/data/Vibe IDE/models")
+        );
+        assert_eq!(
+            models_dir_in(base, "linux"),
+            Path::new("/data/vibe-ide/models")
+        );
+        // The real one ends the same way on this platform.
+        if std::env::var_os(MODELS_DIR_ENV).is_none() {
+            let p = path(ModelKind::TinyEn).unwrap();
+            assert!(p.ends_with("models/ggml-tiny.en.bin"), "{}", p.display());
+        }
+    }
+
+    #[test]
+    fn download_verifies_and_renames() {
+        let body = payload();
+        let (url, _) = serve(body.clone(), vec![Mode::Normal]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("sub").join("m.bin");
+        let exp = Expected {
+            size: body.len() as u64,
+            sha256: sha(&body),
+        };
+        let mut last = (0, 0);
+        download(&url, &dest, &exp, &AtomicBool::new(false), |d, t| {
+            assert!(d >= last.0);
+            last = (d, t);
+        })
+        .unwrap();
+        assert_eq!(last, (body.len() as u64, body.len() as u64));
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert!(!part_path(&dest).exists());
+    }
+
+    #[test]
+    fn hash_mismatch_deletes_the_file() {
+        let body = payload();
+        let (url, _) = serve(body.clone(), vec![Mode::Normal]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.bin");
+        let exp = Expected {
+            size: body.len() as u64,
+            sha256: sha(b"something else"),
+        };
+        let err = download(&url, &dest, &exp, &AtomicBool::new(false), |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+    }
+
+    #[test]
+    fn interrupted_download_resumes() {
+        let body = payload();
+        let (url, count) = serve(body.clone(), vec![Mode::CutAfter(100_000), Mode::Normal]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.bin");
+        let exp = Expected {
+            size: body.len() as u64,
+            sha256: sha(&body),
+        };
+        let cancel = AtomicBool::new(false);
+        let err = download(&url, &dest, &exp, &cancel, |_, _| {}).unwrap_err();
+        assert!(matches!(err, VoiceError::Download(_)), "{err}");
+        assert!(!dest.exists());
+        assert_eq!(fs::metadata(part_path(&dest)).unwrap().len(), 100_000);
+
+        // The second attempt asks for the rest only.
+        let mut first = None;
+        download(&url, &dest, &exp, &cancel, |d, _| {
+            first.get_or_insert(d);
+        })
+        .unwrap();
+        assert_eq!(first, Some(100_000));
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resume_without_range_support_restarts() {
+        let body = payload();
+        let (url, _) = serve(body.clone(), vec![Mode::NoRanges]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.bin");
+        fs::write(part_path(&dest), &body[..5000]).unwrap();
+        let exp = Expected {
+            size: body.len() as u64,
+            sha256: sha(&body),
+        };
+        download(&url, &dest, &exp, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), body);
+    }
+
+    #[test]
+    fn cancel_stops_and_keeps_the_partial_file() {
+        let body = payload();
+        let (url, _) = serve(body.clone(), vec![Mode::Normal]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.bin");
+        let exp = Expected {
+            size: body.len() as u64,
+            sha256: sha(&body),
+        };
+        let cancel = AtomicBool::new(false);
+        let err = download(&url, &dest, &exp, &cancel, |d, _| {
+            if d > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, VoiceError::Cancelled), "{err}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn http_errors_are_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let exp = Expected {
+            size: 10,
+            sha256: sha(b"0123456789"),
+        };
+        let err = download(
+            &format!("http://{addr}/x.bin"),
+            &dir.path().join("x.bin"),
+            &exp,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("HTTP 404"), "{err}");
+    }
+
+    /// Downloads the real tiny.en (75 MB) into a temp dir:
+    /// `cargo test -p vibe-voice -- --ignored real_download`
+    #[test]
+    #[ignore = "downloads 75 MB from huggingface.co"]
+    fn real_download_tiny_en() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(ModelKind::TinyEn.file_name());
+        let kind = ModelKind::TinyEn;
+        let exp = Expected {
+            size: kind.size_bytes(),
+            sha256: kind.sha256().into(),
+        };
+        download(&kind.url(), &dest, &exp, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().len(), kind.size_bytes());
+    }
+}
