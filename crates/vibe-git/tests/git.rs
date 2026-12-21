@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 
 use tempfile::TempDir;
-use vibe_git::{Blob, CliGit, GitBackend, GitError, MergeCheck};
+use vibe_git::{Blob, CliGit, GitBackend, GitError, MergeCheck, NETWORK_TIMEOUT};
 use vibe_proto::{ChangedFile, FileStatus};
 
 static ENV: Once = Once::new();
@@ -744,4 +744,256 @@ fn changed_files_stamp_tracks_content_edits() {
     // Nothing touched: stable.
     let again = g.changed_files(&wt, "master").unwrap();
     assert_eq!(after, again);
+}
+
+// ---- Phase 6: commit, snapshot, merge into, remotes --------------------
+
+#[test]
+fn commit_all_commits_everything_and_reports_nothing_to_do() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    assert!(!CliGit.commit_all(&wt, "nothing").unwrap());
+    write(&wt, "modify.txt", "1\nTWO\n3\n");
+    write(&wt, "new/file.txt", "n\n");
+    fs::remove_file(wt.join("delete.txt")).unwrap();
+    write(&wt, "debug.log", "ignored\n");
+    let msg = "-starts with a dash\n\nBody line\n";
+    assert!(CliGit.commit_all(&wt, msg).unwrap());
+    assert_eq!(git(&wt, &["log", "-1", "--format=%B"]), format!("{msg}\n"));
+    // Identity fallback (the test env has no global identity).
+    assert_eq!(
+        git(&wt, &["log", "-1", "--format=%an <%ae>"]).trim(),
+        "Vibe IDE <vibe@localhost>"
+    );
+    // Only the ignored file is left.
+    assert!(git(&wt, &["status", "--porcelain"]).is_empty());
+    assert!(wt.join("debug.log").exists());
+    assert!(!CliGit.commit_all(&wt, "again").unwrap());
+}
+
+#[test]
+fn commit_all_uses_the_repo_identity_when_set() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    git(&repo, &["config", "user.name", "Repo Owner"]);
+    git(&repo, &["config", "user.email", "owner@example.com"]);
+    write(&wt, "x.txt", "x\n");
+    assert!(CliGit.commit_all(&wt, "x").unwrap());
+    assert_eq!(
+        git(&wt, &["log", "-1", "--format=%an <%ae>"]).trim(),
+        "Repo Owner <owner@example.com>"
+    );
+}
+
+#[test]
+fn snapshot_commit_captures_uncommitted_work_without_touching_index() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(CliGit.snapshot_commit(&wt).unwrap(), head, "clean = HEAD");
+
+    write(&wt, "modify.txt", "1\nTWO\n3\n");
+    write(&wt, "untracked.txt", "u\n");
+    write(&wt, "staged.txt", "s\n");
+    git(&wt, &["add", "staged.txt"]);
+    let status_before = git(&wt, &["status", "--porcelain"]);
+    let snap = CliGit.snapshot_commit(&wt).unwrap();
+    assert_ne!(snap, head);
+    assert_eq!(git(&wt, &["rev-parse", &format!("{snap}^")]).trim(), head);
+    assert_eq!(
+        git(&wt, &["show", &format!("{snap}:modify.txt")]),
+        "1\nTWO\n3\n"
+    );
+    assert_eq!(git(&wt, &["show", &format!("{snap}:untracked.txt")]), "u\n");
+    assert_eq!(git(&wt, &["show", &format!("{snap}:staged.txt")]), "s\n");
+    // HEAD, index and working tree are unchanged.
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), status_before);
+}
+
+#[test]
+fn snapshot_commit_drives_a_merge_check_with_uncommitted_conflicts() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    // master changes keep.txt line 1; the worktree changes it too, uncommitted.
+    write(&repo, "keep.txt", "MASTER\nb\nc\n");
+    commit_all(&repo, "master edit");
+    write(&wt, "keep.txt", "SESSION\nb\nc\n");
+    // Committed state alone merges cleanly.
+    assert!(CliGit.merge_check(&repo, "master", "s1").unwrap().clean);
+    let snap = CliGit.snapshot_commit(&wt).unwrap();
+    assert_eq!(
+        CliGit.merge_check(&repo, "master", &snap).unwrap(),
+        MergeCheck {
+            clean: false,
+            conflicts: vec!["keep.txt".into()]
+        }
+    );
+}
+
+#[test]
+fn uncommitted_paths_and_is_clean() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    assert!(CliGit.uncommitted_paths(&wt).unwrap().is_empty());
+    assert!(CliGit.is_clean(&wt).unwrap());
+    write(&wt, "u/one.txt", "1\n");
+    write(&wt, "u/two.txt", "2\n");
+    assert_eq!(
+        CliGit.uncommitted_paths(&wt).unwrap(),
+        ["u/one.txt", "u/two.txt"]
+    );
+    assert!(CliGit.is_clean(&wt).unwrap(), "untracked files don't count");
+    git(&wt, &["mv", "rename_me.txt", "renamed.txt"]);
+    write(&wt, "modify.txt", "changed\n");
+    let mut paths = CliGit.uncommitted_paths(&wt).unwrap();
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["modify.txt", "renamed.txt", "u/one.txt", "u/two.txt"]
+    );
+    assert!(!CliGit.is_clean(&wt).unwrap());
+}
+
+#[test]
+fn count_commits_between_refs() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    assert_eq!(CliGit.count_commits(&wt, "master", "HEAD").unwrap(), 0);
+    write(&wt, "a.txt", "a\n");
+    commit_all(&wt, "a");
+    write(&wt, "b.txt", "b\n");
+    commit_all(&wt, "b");
+    assert_eq!(CliGit.count_commits(&wt, "master", "HEAD").unwrap(), 2);
+    assert!(matches!(
+        CliGit.count_commits(&wt, "-x", "HEAD"),
+        Err(GitError::InvalidRef(_))
+    ));
+}
+
+#[test]
+fn merge_into_targets_the_given_branch() {
+    let (tmp, repo, _wt) = repo_with_worktree();
+    git(&repo, &["branch", "develop"]);
+    let wt2 = tmp.path().join("worktrees").join("s2");
+    CliGit
+        .create_worktree(&repo, &wt2, "s2", "develop")
+        .unwrap();
+    write(&wt2, "dev.txt", "d\n");
+    commit_all(&wt2, "dev work");
+    // master is checked out: merging into develop is refused.
+    let err = CliGit
+        .merge_into(&repo, "develop", "s2", "Merge s2")
+        .unwrap_err();
+    assert!(
+        matches!(&err, GitError::WrongBranch { expected, found }
+            if expected == "develop" && found.as_deref() == Some("master")),
+        "{err:?}"
+    );
+    git(&repo, &["checkout", "-q", "develop"]);
+    CliGit
+        .merge_into(&repo, "develop", "s2", "Merge s2 into develop")
+        .unwrap();
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%s"]).trim(),
+        "Merge s2 into develop"
+    );
+    assert!(repo.join("dev.txt").exists());
+    assert!(!git(&repo, &["ls-tree", "master", "dev.txt"]).contains("dev.txt"));
+}
+
+#[test]
+fn remote_url_push_and_pull_ff() {
+    let (tmp, repo, wt) = repo_with_worktree();
+    assert_eq!(CliGit.remote_url(&repo, "origin").unwrap(), None);
+    let bare = tmp.path().join("origin.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    assert_eq!(
+        CliGit.remote_url(&repo, "origin").unwrap().as_deref(),
+        bare.to_str()
+    );
+    git(&repo, &["push", "-q", "origin", "master"]);
+
+    write(&wt, "pushed.txt", "p\n");
+    commit_all(&wt, "to push");
+    CliGit
+        .push_branch(&wt, "origin", "s1", NETWORK_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        git(&bare, &["rev-parse", "s1"]),
+        git(&wt, &["rev-parse", "HEAD"])
+    );
+    // Upstream is set.
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "s1@{upstream}"]).trim(),
+        "origin/s1"
+    );
+
+    // Someone merges s1 into master on the remote; pull fast-forwards.
+    let other = tmp.path().join("other");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["merge", "-q", "--ff-only", "origin/s1"]);
+    git(&other, &["push", "-q", "origin", "master"]);
+    CliGit
+        .pull_ff(&repo, "origin", "master", NETWORK_TIMEOUT)
+        .unwrap();
+    assert!(repo.join("pushed.txt").exists());
+
+    // Push errors surface (no such remote).
+    let err = CliGit
+        .push_branch(&wt, "nowhere", "s1", NETWORK_TIMEOUT)
+        .unwrap_err();
+    assert!(matches!(err, GitError::Command { .. }), "{err:?}");
+}
+
+#[test]
+fn output_with_timeout_kills_the_whole_group() {
+    setup();
+    let ok = vibe_git::output_with_timeout(
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", "printf out; printf err >&2"]);
+            c
+        },
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(ok.status.success());
+    assert_eq!((&ok.stdout[..], &ok.stderr[..]), (&b"out"[..], &b"err"[..]));
+
+    // A grandchild holding the pipes open must not stall the timeout.
+    let started = std::time::Instant::now();
+    let mut c = Command::new("sh");
+    c.args(["-c", "sleep 30 & sleep 30"]);
+    let err = vibe_git::output_with_timeout(c, std::time::Duration::from_millis(300)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn push_and_pull_time_out_on_a_hung_remote() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    // An ssh "client" that never answers (core.sshCommand is respected).
+    git(&repo, &["config", "core.sshCommand", "sleep 30 #"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", "ssh://hung.invalid/repo.git"],
+    );
+    let t = std::time::Duration::from_millis(500);
+    let started = std::time::Instant::now();
+    let err = CliGit.push_branch(&wt, "origin", "s1", t).unwrap_err();
+    assert!(
+        matches!(&err, GitError::TimedOut { command, after }
+            if command.starts_with("git push") && *after == t),
+        "{err:?}"
+    );
+    let err = CliGit.pull_ff(&repo, "origin", "master", t).unwrap_err();
+    assert!(matches!(err, GitError::TimedOut { .. }), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

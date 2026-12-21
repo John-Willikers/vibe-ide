@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vibe_git::GitBackend;
-use vibe_proto::{ChangedFile, SessionInfo, SessionStatus, ViewMode};
+use vibe_proto::{ArchivedSession, ChangedFile, SessionInfo, SessionStatus, ViewMode};
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
@@ -27,6 +27,10 @@ use crate::ring::DEFAULT_RING_CAPACITY;
 pub use crate::pty::{Attachment, BROADCAST_CAPACITY, Chunk};
 
 const SESSIONS_FILE: &str = "sessions.json";
+/// Ended sessions, see [`SessionManager::archived`].
+pub const ARCHIVE_FILE: &str = "archive.json";
+/// Archive entries kept (oldest dropped first).
+pub const ARCHIVE_MAX: usize = 1000;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 /// Total time [`SessionManager::shutdown`] waits for agents after SIGHUP.
@@ -78,12 +82,106 @@ struct SessionRecord {
     created_at: i64,
     #[serde(default)]
     title: Option<String>,
+    /// The session's GitHub pull request, once opened.
+    #[serde(default)]
+    pr_url: Option<String>,
+    #[serde(default)]
+    pr_number: Option<u64>,
+    /// Unix seconds the branch was merged (locally, or its PR).
+    #[serde(default)]
+    merged_at: Option<i64>,
+    /// Changed-files summary taken when it was merged (after a merge the
+    /// branch no longer differs from its base).
+    #[serde(default)]
+    merged_files: Option<FilesSummary>,
+    /// Title of the merge commit or PR, kept for the archive when the
+    /// session has no title of its own.
+    #[serde(default)]
+    merge_title: Option<String>,
+}
+
+/// Count of changed files and lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesSummary {
+    pub files: u32,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+impl FilesSummary {
+    pub fn of(files: &[ChangedFile]) -> Self {
+        files.iter().fold(
+            Self {
+                files: u32::try_from(files.len()).unwrap_or(u32::MAX),
+                ..Self::default()
+            },
+            |acc, f| Self {
+                additions: acc.additions.saturating_add(f.additions),
+                deletions: acc.deletions.saturating_add(f.deletions),
+                ..acc
+            },
+        )
+    }
+}
+
+/// Merge/PR facts about a session, see [`SessionManager::merge_state`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeState {
+    pub pr_url: Option<String>,
+    pub pr_number: Option<u64>,
+    pub merged_at: Option<i64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SessionsFile {
     #[serde(default)]
     sessions: Vec<SessionRecord>,
+}
+
+/// `archive.json`: ended sessions, oldest first.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ArchiveFile {
+    #[serde(default)]
+    sessions: Vec<ArchiveRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArchiveRecord {
+    id: String,
+    project_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    branch: String,
+    base: String,
+    agent: String,
+    #[serde(default)]
+    pr_url: Option<String>,
+    #[serde(default)]
+    merged_at: Option<i64>,
+    created_at: i64,
+    ended_at: i64,
+    #[serde(default)]
+    files: FilesSummary,
+}
+
+impl ArchiveRecord {
+    fn to_info(&self) -> ArchivedSession {
+        ArchivedSession {
+            id: self.id.clone(),
+            project_id: self.project_id.clone(),
+            title: self.title.clone(),
+            branch: self.branch.clone(),
+            base: self.base.clone(),
+            agent: self.agent.clone(),
+            pr_url: self.pr_url.clone(),
+            merged_at: self.merged_at,
+            created_at: self.created_at,
+            ended_at: self.ended_at,
+            files_changed: self.files.files,
+            additions: self.files.additions,
+            deletions: self.files.deletions,
+        }
+    }
 }
 
 struct Session {
@@ -102,6 +200,8 @@ pub struct SessionManager {
     /// `None`. See [`with_agent_path`](Self::with_agent_path).
     agent_path: Option<OsString>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Serializes read-modify-write of `archive.json`.
+    archive: Mutex<()>,
 }
 
 impl SessionManager {
@@ -130,6 +230,7 @@ impl SessionManager {
             ring_capacity: DEFAULT_RING_CAPACITY,
             agent_path: None,
             sessions: Mutex::new(sessions),
+            archive: Mutex::new(()),
         };
         if manager.lock().len() != total {
             manager.persist(&manager.lock())?;
@@ -242,6 +343,11 @@ impl SessionManager {
             extra_args: opts.extra_args,
             created_at: now(),
             title: None,
+            pr_url: None,
+            pr_number: None,
+            merged_at: None,
+            merged_files: None,
+            merge_title: None,
         };
         let mut args = spec.render_args(&id, false, &record.extra_args);
         if let Some(prompt) = opts.prompt {
@@ -365,6 +471,102 @@ impl SessionManager {
             .file_at_limited(&s.record.worktree_path, rev, path, limit)?)
     }
 
+    /// Path of the main checkout of the session's project.
+    pub fn project_path(&self, session_id: &str) -> Result<PathBuf> {
+        let s = self.session(session_id)?;
+        self.projects.path_of(&s.record.project_id)
+    }
+
+    /// The session's PR and merge facts.
+    pub fn merge_state(&self, session_id: &str) -> Result<MergeState> {
+        let r = &self.session(session_id)?.record;
+        Ok(MergeState {
+            pr_url: r.pr_url.clone(),
+            pr_number: r.pr_number,
+            merged_at: r.merged_at,
+        })
+    }
+
+    /// Remember the session's pull request (persisted).
+    pub fn set_pr(&self, session_id: &str, url: &str, number: Option<u64>) -> Result<()> {
+        self.update_record(session_id, |r| {
+            r.pr_url = Some(url.to_string());
+            r.pr_number = number;
+        })
+    }
+
+    /// Remember the title used for the session's merge commit or PR; the
+    /// archive shows it when the session has no title (persisted).
+    pub fn set_merge_title(&self, session_id: &str, title: &str) -> Result<()> {
+        self.update_record(session_id, |r| r.merge_title = Some(title.to_string()))
+    }
+
+    /// Record that the session's branch was merged now, with the
+    /// changed-files summary from just before the merge (persisted).
+    pub fn mark_merged(&self, session_id: &str, files: FilesSummary) -> Result<()> {
+        let at = now();
+        self.update_record(session_id, |r| {
+            r.merged_at = Some(at);
+            r.merged_files = Some(files);
+        })
+    }
+
+    /// Ended sessions of `project_id`, newest first.
+    pub fn archived(&self, project_id: &str) -> Result<Vec<ArchivedSession>> {
+        let _guard = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        let file = load_archive(&self.config.state_dir.join(ARCHIVE_FILE))?;
+        Ok(file
+            .sessions
+            .iter()
+            .rev()
+            .filter(|r| r.project_id == project_id)
+            .map(ArchiveRecord::to_info)
+            .collect())
+    }
+
+    /// Replace the session's record with `f` applied to a copy and persist;
+    /// the old record stays if persisting fails.
+    fn update_record(&self, session_id: &str, f: impl FnOnce(&mut SessionRecord)) -> Result<()> {
+        let mut map = self.lock();
+        let old = map
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.to_string()))?;
+        let mut record = old.record.clone();
+        f(&mut record);
+        map.insert(
+            session_id.to_string(),
+            Arc::new(Session {
+                record,
+                rt: Arc::clone(&old.rt),
+            }),
+        );
+        if let Err(e) = self.persist(&map) {
+            map.insert(session_id.to_string(), old);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Append an ended session to `archive.json` (best effort for the
+    /// caller: the session is gone either way).
+    fn archive_record(&self, record: ArchiveRecord) -> Result<()> {
+        let _guard = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.config.state_dir.join(ARCHIVE_FILE);
+        // A file we can't read is never overwritten; keep it for the user.
+        let mut file = load_archive(&path)?;
+        file.sessions.retain(|r| r.id != record.id);
+        file.sessions.push(record);
+        if file.sessions.len() > ARCHIVE_MAX {
+            let excess = file.sessions.len() - ARCHIVE_MAX;
+            file.sessions.drain(..excess);
+        }
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|e| CoreError::SessionState(format!("serialize archive: {e}")))?;
+        write_atomic(&path, &json)?;
+        Ok(())
+    }
+
     /// Start the agent again with its `resume_args`. Errors with
     /// [`CoreError::AlreadyRunning`] if its process is alive.
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {
@@ -401,11 +603,16 @@ impl SessionManager {
         Ok(info(&s))
     }
 
-    /// Stop the agent and forget the session. With `cleanup`, also remove
-    /// the worktree and force-delete its branch (unmerged work is lost).
+    /// Stop the agent, archive the session (see
+    /// [`archived`](Self::archived)) and forget it. With `cleanup`, also
+    /// remove the worktree and force-delete its branch: unmerged work is
+    /// lost, and a branch merged through a squash/rebase PR (whose commits
+    /// aren't ancestors of the base) is deleted too.
     pub fn end(&self, session_id: &str, cleanup: bool) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         s.rt.stop()?;
+        // Re-read: a merge may have updated the record meanwhile.
+        let s = self.session(session_id)?;
         // Marking it ended first blocks a concurrent `restart`.
         let previous = s.rt.mark_ended()?;
         let result = self.finish_end(&s, cleanup);
@@ -418,6 +625,15 @@ impl SessionManager {
 
     fn finish_end(&self, s: &Session, cleanup: bool) -> Result<()> {
         let r = &s.record;
+        // Summarize before the worktree goes away.
+        let files = match r.merged_files {
+            Some(f) => f,
+            None => self
+                .git
+                .changed_files(&r.worktree_path, &r.base)
+                .map(|f| FilesSummary::of(&f))
+                .unwrap_or_default(),
+        };
         if cleanup {
             let repo = self.projects.path_of(&r.project_id)?;
             self.git
@@ -433,6 +649,25 @@ impl SessionManager {
                 map.insert(r.id.clone(), removed);
             }
             return Err(e);
+        }
+        drop(map);
+        let archived = ArchiveRecord {
+            id: r.id.clone(),
+            project_id: r.project_id.clone(),
+            title: r.title.clone().or_else(|| r.merge_title.clone()),
+            branch: r.branch.clone(),
+            base: r.base.clone(),
+            agent: r.agent.clone(),
+            pr_url: r.pr_url.clone(),
+            merged_at: r.merged_at,
+            created_at: r.created_at,
+            ended_at: now(),
+            files,
+        };
+        if let Err(e) = self.archive_record(archived) {
+            // The session already ended; losing its archive entry is not
+            // worth failing the request over.
+            eprintln!("vibe-core: could not archive session {}: {e}", r.id);
         }
         Ok(())
     }
@@ -510,6 +745,15 @@ fn info(s: &Session) -> SessionInfo {
         view: ViewMode::Console,
         files: Vec::new(),
         created_at: r.created_at,
+    }
+}
+
+fn load_archive(path: &Path) -> Result<ArchiveFile> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| CoreError::SessionState(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ArchiveFile::default()),
+        Err(e) => Err(e.into()),
     }
 }
 

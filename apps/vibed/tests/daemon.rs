@@ -19,8 +19,9 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use vibe_proto::{
     AgentInfo, ClientMsg, DiffMode, DiffSide, Envelope, ErrorCode, FileDiff, FileScope, FileStatus,
-    Frame, FrameCodec, GLOBAL_CHANNEL, MergeStrategy, Message, PROTOCOL_VERSION, RowKind,
-    ServerMsg, SessionInfo, SessionStatus, SplitRow, ViewMode,
+    Frame, FrameCodec, GLOBAL_CHANNEL, MergePreview, MergeResult, MergeStrategy, Message,
+    PROTOCOL_VERSION, PrMergeMethod, PrMergeable, PrState, RowKind, ServerMsg, SessionInfo,
+    SessionStatus, SplitRow, ViewMode,
 };
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
@@ -113,8 +114,19 @@ impl Daemon {
     }
 
     async fn start_with(poll: Duration) -> Self {
+        Self::start_custom(poll, |_| None).await
+    }
+
+    /// Start with the agent `PATH` returned by `agent_path` (called with
+    /// the fresh temp dirs before the daemon binds); `None` keeps the
+    /// test process's own.
+    async fn start_custom(
+        poll: Duration,
+        agent_path: impl FnOnce(&Dirs) -> Option<std::ffi::OsString>,
+    ) -> Self {
         let dirs = Dirs::new();
-        let server = vibed::Server::bind(&dirs.state())
+        let path = agent_path(&dirs);
+        let server = vibed::Server::bind_with_agent_path(&dirs.state(), move || path)
             .await
             .unwrap()
             .with_poll_interval(poll);
@@ -355,10 +367,6 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             session_id: sid(),
             request_id: "r".into(),
             allow: true,
-        },
-        ClientMsg::Merge {
-            session_id: sid(),
-            strategy: MergeStrategy::Local,
         },
         ClientMsg::UploadFile {
             scope: FileScope::Session { session_id: sid() },
@@ -2293,4 +2301,689 @@ fn stop_refuses_a_lock_holder_that_is_not_vibed() {
     );
     let err = format!("{:#}", vibed::lock::stop(&dirs.state(), T).unwrap_err());
     assert!(err.contains("not a vibed process"), "{err}");
+}
+
+// ------------------------------------------------------------------ merge
+
+/// Output of git in `dir` (throwaway identity); panics on failure.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A fake `gh` in `<tmp>/bin`: logs each call's argv (one `[arg]` per
+/// argument, one call per line) to `<tmp>/gh.log`; `pr create` prints a
+/// PR url, `pr view` prints `<tmp>/pr.json`, `pr merge` flips that
+/// fixture's state to MERGED. Anything else fails. Never reaches GitHub.
+fn fake_gh(dirs: &Dirs) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = dirs.tmp.path();
+    let bin = tmp.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        tmp.join("pr.json"),
+        r#"{"state":"OPEN","mergeable":"MERGEABLE","url":"https://github.com/example/demo/pull/7",
+"statusCheckRollup":[
+ {"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"},
+ {"__typename":"CheckRun","name":"test","status":"IN_PROGRESS","conclusion":""},
+ {"__typename":"StatusContext","context":"ci/lint","state":"FAILURE"}]}"#,
+    )
+    .unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+for a in "$@"; do printf '[%s]' "$a"; done >> '{log}'
+echo >> '{log}'
+# Simulate a slow GitHub when asked to.
+[ -f '{delay}' ] && sleep "$(cat '{delay}')"
+case "$1 $2" in
+  "pr create") echo "https://github.com/example/demo/pull/7" ;;
+  "pr view") cat '{json}' ;;
+  "pr merge") sed -i 's/"OPEN"/"MERGED"/' '{json}' ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+"#,
+        log = tmp.join("gh.log").display(),
+        json = tmp.join("pr.json").display(),
+        delay = tmp.join("gh.delay").display(),
+    );
+    let gh = bin.join("gh");
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // First on the agent PATH, so it shadows any real gh.
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+/// An agent PATH with `sh` and `cat` only: no `gh` anywhere.
+fn no_gh(dirs: &Dirs) -> std::ffi::OsString {
+    let bin = dirs.tmp.path().join("nogh");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["sh", "cat"] {
+        let real = ["/bin", "/usr/bin"]
+            .iter()
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .unwrap();
+        std::os::unix::fs::symlink(real, bin.join(tool)).unwrap();
+    }
+    bin.into_os_string()
+}
+
+fn gh_calls(d: &Daemon) -> Vec<String> {
+    std::fs::read_to_string(d.dirs.tmp.path().join("gh.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// Project `name` with `shared.txt` committed on master, plus a session.
+async fn merge_fixture(d: &Daemon, c: &Client, name: &str) -> (PathBuf, SessionInfo) {
+    create_project(c, name).await;
+    let repo = d.dirs.root().join(name);
+    std::fs::write(repo.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let info = create_session(c, name, None).await;
+    (repo, info)
+}
+
+async fn preview(c: &Client, sid: &str) -> MergePreview {
+    match c
+        .request(ClientMsg::MergePreview {
+            session_id: sid.into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergePreview(p) => *p,
+        other => panic!("expected MergePreview, got {other:?}"),
+    }
+}
+
+async fn merge(c: &Client, sid: &str, strategy: MergeStrategy) -> MergeResult {
+    match c
+        .request(ClientMsg::Merge {
+            session_id: sid.into(),
+            strategy,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergeResult(r) => r,
+        other => panic!("expected MergeResult, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_preview_clean_then_conflicting() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(no_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("shared.txt"), "ONE (session)\ntwo\nthree\n").unwrap();
+    std::fs::write(wt.join("new.txt"), "a\nb\n").unwrap();
+    std::fs::write(wt.join("committed.txt"), "c\n").unwrap();
+    git(wt, &["add", "committed.txt"]);
+    git(wt, &["commit", "-q", "-m", "session commit"]);
+
+    let p = preview(&c, &info.id).await;
+    assert_eq!(p.session_id, info.id);
+    assert_eq!(p.base, "master");
+    assert_eq!(p.branch, info.branch);
+    assert_eq!(p.ahead_commits, 1);
+    assert_eq!(p.uncommitted_files, 2);
+    let paths: Vec<_> = p.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["committed.txt", "new.txt", "shared.txt"]);
+    assert!(p.clean, "{p:?}");
+    assert!(p.conflicts.is_empty());
+    assert!(!p.has_remote);
+    assert_eq!(p.remote_url, None);
+    assert!(!p.gh_available);
+    assert_eq!(p.suggested_title, format!("Vibe session {}", &info.id[..8]));
+    assert!(
+        p.suggested_body.contains("- `shared.txt` (+1 −1)"),
+        "{}",
+        p.suggested_body
+    );
+    assert!(p.suggested_body.contains("Generated in Vibe IDE"));
+    assert_eq!(p.pr_url, None);
+    assert!(!p.merged);
+    // The pre-check didn't touch the session's index or HEAD.
+    assert_eq!(git_out(wt, &["rev-list", "--count", "master..HEAD"]), "1");
+    // (git_out trims, so the leading " " of " M" is gone; nothing staged.)
+    assert_eq!(
+        git_out(wt, &["status", "--porcelain"]),
+        "M shared.txt\n?? new.txt"
+    );
+    assert_eq!(git_out(wt, &["diff", "--cached", "--name-only"]), "");
+
+    // master changes the same line the session changed (uncommitted).
+    std::fs::write(repo.join("shared.txt"), "ONE (master)\ntwo\nthree\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "master edit"]);
+    let p = preview(&c, &info.id).await;
+    assert!(!p.clean);
+    assert_eq!(p.conflicts, ["shared.txt"]);
+
+    // A local merge refuses without committing anything.
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(!r.ok);
+    assert_eq!(r.conflicts, ["shared.txt"]);
+    assert!(r.message.contains("conflict"), "{}", r.message);
+    assert_eq!(git_out(wt, &["rev-list", "--count", "master..HEAD"]), "1");
+    assert!(git_out(wt, &["status", "--porcelain"]).contains("M shared.txt"));
+    assert_eq!(git_out(&repo, &["log", "-1", "--format=%s"]), "master edit");
+
+    // Without gh, a PR is refused with a reason.
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "t".into(),
+            body: "b".into(),
+        },
+    )
+    .await;
+    assert!(!r.ok);
+    assert!(r.message.contains("gh"), "{}", r.message);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_merge_commits_uncommitted_work_and_merges() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("shared.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    std::fs::write(wt.join("hello.txt"), "hello\n").unwrap();
+
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::LocalWithMessage {
+            title: "Add greeting".into(),
+            body: "Says hello.".into(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert!(r.conflicts.is_empty());
+    assert_eq!(r.pr_url, None);
+
+    // The session branch got a commit with the message...
+    assert_eq!(
+        git_out(wt, &["log", "-1", "--format=%B", &info.branch]),
+        "Add greeting\n\nSays hello."
+    );
+    assert_eq!(git_out(wt, &["status", "--porcelain"]), "");
+    // ...and master a --no-ff merge commit holding the change.
+    assert_eq!(
+        git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "master"
+    );
+    let parents = git_out(&repo, &["log", "-1", "--format=%P"]);
+    assert_eq!(parents.split_whitespace().count(), 2);
+    assert!(parents.contains(&git_out(&repo, &["rev-parse", &info.branch])));
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%s"]),
+        "Add greeting"
+    );
+    assert!(
+        git_out(&repo, &["log", "-1", "--format=%b"])
+            .contains(&format!("Merge branch '{}' into master", info.branch))
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(git_out(&repo, &["status", "--porcelain"]), "");
+    assert!(preview(&c, &info.id).await.merged);
+
+    // End of session: worktree and branch go, the archive keeps it.
+    let r = c
+        .request(ClientMsg::EndSession {
+            session_id: info.id.clone(),
+            cleanup: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+    assert!(!wt.exists());
+    assert_eq!(git_out(&repo, &["branch", "--list", &info.branch]), "");
+    let archived = match c
+        .request(ClientMsg::ListArchived {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Archived(a) => a,
+        other => panic!("expected Archived, got {other:?}"),
+    };
+    assert_eq!(archived.len(), 1);
+    let a = &archived[0];
+    assert_eq!(a.id, info.id);
+    assert_eq!(a.title.as_deref(), Some("Add greeting"));
+    assert_eq!(a.branch, info.branch);
+    assert_eq!(a.base, "master");
+    assert!(a.merged_at.is_some());
+    assert_eq!(a.pr_url, None);
+    assert_eq!((a.files_changed, a.additions, a.deletions), (2, 2, 0));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_merge_refuses_a_dirty_or_wrong_branch_main_checkout() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("hello.txt"), "hello\n").unwrap();
+    let master_before = git_out(&repo, &["rev-parse", "master"]);
+
+    std::fs::write(repo.join("shared.txt"), "dirty\n").unwrap();
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(!r.ok);
+    assert!(r.message.contains("uncommitted changes"), "{}", r.message);
+    // Nothing was committed in the session either.
+    assert_eq!(git_out(wt, &["status", "--porcelain"]), "?? hello.txt");
+    git(&repo, &["checkout", "--", "shared.txt"]);
+
+    git(&repo, &["checkout", "-q", "-b", "elsewhere"]);
+    let r = merge(&c, &info.id, MergeStrategy::Local).await;
+    assert!(!r.ok);
+    assert!(
+        r.message.contains("'elsewhere', not 'master'"),
+        "{}",
+        r.message
+    );
+    assert_eq!(git_out(&repo, &["rev-parse", "master"]), master_before);
+    assert_eq!(git_out(wt, &["status", "--porcelain"]), "?? hello.txt");
+    assert!(!preview(&c, &info.id).await.merged);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_request_flow_with_fake_gh() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("feature.txt"), "feature\n").unwrap();
+
+    let p = preview(&c, &info.id).await;
+    assert!(p.has_remote && p.gh_available, "{p:?}");
+    assert_eq!(p.remote_url.as_deref(), bare.to_str());
+    // No PR yet: PrStatus is NotFound, without calling gh.
+    let r = c
+        .request(ClientMsg::PrStatus {
+            session_id: info.id.clone(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+    assert!(gh_calls(&d).is_empty());
+
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "Add feature".into(),
+            body: "Feature body".into(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    let url = "https://github.com/example/demo/pull/7";
+    assert_eq!(r.pr_url.as_deref(), Some(url));
+    // Committed and pushed.
+    assert_eq!(
+        git_out(wt, &["log", "-1", "--format=%B"]),
+        "Add feature\n\nFeature body"
+    );
+    assert_eq!(
+        git_out(&bare, &["rev-parse", &info.branch]),
+        git_out(wt, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        gh_calls(&d),
+        [format!(
+            "[pr][create][--base=master][--head={}][--title=Add feature][--body=Feature body]",
+            info.branch
+        )]
+    );
+    let p = preview(&c, &info.id).await;
+    assert_eq!(p.pr_url.as_deref(), Some(url));
+    assert!(!p.merged);
+
+    let status = match c
+        .request(ClientMsg::PrStatus {
+            session_id: info.id.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::PrStatus(s) => s,
+        other => panic!("expected PrStatus, got {other:?}"),
+    };
+    assert_eq!(status.session_id, info.id);
+    assert_eq!(status.url, url);
+    assert_eq!(status.number, 7);
+    assert_eq!(status.state, PrState::Open);
+    assert_eq!(status.mergeable, PrMergeable::Mergeable);
+    let checks: Vec<_> = status
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.status.as_str(), c.conclusion.as_str()))
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            ("build", "COMPLETED", "SUCCESS"),
+            ("test", "IN_PROGRESS", ""),
+            ("ci/lint", "COMPLETED", "FAILURE"),
+        ]
+    );
+    assert_eq!(
+        gh_calls(&d)[1],
+        format!("[pr][view][{url}][--json][state,mergeable,statusCheckRollup,url]")
+    );
+
+    // A second PullRequest pushes to the same PR instead of opening one.
+    std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "More".into(),
+            body: String::new(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.pr_url.as_deref(), Some(url));
+    assert_eq!(gh_calls(&d).len(), 2, "no second pr create");
+    assert_eq!(
+        git_out(&bare, &["rev-parse", &info.branch]),
+        git_out(wt, &["rev-parse", "HEAD"])
+    );
+
+    let r = match c
+        .request(ClientMsg::MergePr {
+            session_id: info.id.clone(),
+            method: PrMergeMethod::Squash,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergeResult(r) => r,
+        other => panic!("expected MergeResult, got {other:?}"),
+    };
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.pr_url.as_deref(), Some(url));
+    assert_eq!(
+        gh_calls(&d)[2],
+        format!("[pr][merge][{url}][--squash][--delete-branch=false]")
+    );
+    assert!(preview(&c, &info.id).await.merged);
+
+    // Ending removes the (squash-merged, so not an ancestor) branch too.
+    c.request(ClientMsg::EndSession {
+        session_id: info.id.clone(),
+        cleanup: true,
+    })
+    .await
+    .unwrap();
+    assert!(!wt.exists());
+    assert_eq!(git_out(&repo, &["branch", "--list", &info.branch]), "");
+    let archived = match c
+        .request(ClientMsg::ListArchived {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Archived(a) => a,
+        other => panic!("expected Archived, got {other:?}"),
+    };
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].pr_url.as_deref(), Some(url));
+    assert_eq!(archived[0].title.as_deref(), Some("Add feature"));
+    assert!(archived[0].merged_at.is_some());
+    assert_eq!(archived[0].files_changed, 2);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_failure_is_reported_not_hidden() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    // An origin that doesn't exist.
+    let missing = d.dirs.tmp.path().join("missing.git");
+    git(
+        &repo,
+        &["remote", "add", "origin", missing.to_str().unwrap()],
+    );
+    std::fs::write(Path::new(&info.worktree_path).join("f.txt"), "f\n").unwrap();
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "T".into(),
+            body: "B".into(),
+        },
+    )
+    .await;
+    assert!(!r.ok);
+    assert!(r.message.starts_with("git push failed"), "{}", r.message);
+    assert!(gh_calls(&d).is_empty(), "no PR without a push");
+    let r = c
+        .request(ClientMsg::ListArchived {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Archived(vec![]));
+    d.shutdown().await;
+}
+
+/// Wait until `cond` holds (polling), or panic after `T`.
+async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + T;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_session_and_a_second_merge_wait_for_a_running_merge() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    std::fs::write(Path::new(&info.worktree_path).join("f.txt"), "f\n").unwrap();
+    std::fs::write(d.dirs.tmp.path().join("gh.delay"), "2").unwrap();
+
+    let running = tokio::spawn({
+        let c = c.clone();
+        let sid = info.id.clone();
+        async move {
+            merge(
+                &c,
+                &sid,
+                MergeStrategy::PullRequest {
+                    title: "T".into(),
+                    body: "B".into(),
+                },
+            )
+            .await
+        }
+    });
+    // gh logs its call before sleeping: the merge is now in flight.
+    eventually("gh pr create", || !gh_calls(&d).is_empty()).await;
+
+    let end = c
+        .request(ClientMsg::EndSession {
+            session_id: info.id.clone(),
+            cleanup: true,
+        })
+        .await;
+    match end {
+        Err(TransportError::Server { code, message }) => {
+            assert_eq!(code, ErrorCode::Conflict);
+            assert!(message.contains("merge in progress"), "{message}");
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+    assert!(Path::new(&info.worktree_path).exists());
+    let again = c
+        .request(ClientMsg::Merge {
+            session_id: info.id.clone(),
+            strategy: MergeStrategy::Local,
+        })
+        .await;
+    assert_eq!(server_code(again), ErrorCode::Conflict);
+
+    let r = running.await.unwrap();
+    assert!(r.ok, "{r:?}");
+    // Released: ending works now.
+    let r = c
+        .request(ClientMsg::EndSession {
+            session_id: info.id.clone(),
+            cleanup: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_merges_into_one_checkout_are_serialized() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    eprintln!("T1");
+    let (repo, a) = merge_fixture(&d, &c, "demo").await;
+    eprintln!("T2");
+    let b = create_session(&c, "demo", None).await;
+    std::fs::write(Path::new(&a.worktree_path).join("a.txt"), "a\n").unwrap();
+    std::fs::write(Path::new(&b.worktree_path).join("b.txt"), "b\n").unwrap();
+    // A slow merge into the main checkout: its hook marks, then sleeps.
+    let marker = d.dirs.tmp.path().join("merging");
+    let hook = repo.join(".git/hooks/pre-merge-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 2\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let first = tokio::spawn({
+        let c = c.clone();
+        let sid = a.id.clone();
+        async move { merge(&c, &sid, MergeStrategy::Local).await }
+    });
+    eprintln!("T3");
+    eventually("the first merge's hook", || marker.exists()).await;
+    eprintln!("T4");
+    let r = merge(&c, &b.id, MergeStrategy::Local).await;
+    assert!(!r.ok);
+    assert!(
+        r.message
+            .contains("Another session is merging into the main checkout"),
+        "{}",
+        r.message
+    );
+    // Refused before committing anything.
+    assert_eq!(
+        git_out(Path::new(&b.worktree_path), &["status", "--porcelain"]),
+        "?? b.txt"
+    );
+    eprintln!("T5");
+    let r = first.await.unwrap();
+    eprintln!("T6");
+    assert!(r.ok, "{r:?}");
+    std::fs::remove_file(&hook).unwrap();
+    let r = merge(&c, &b.id, MergeStrategy::Local).await;
+    assert!(r.ok, "{r:?}");
+    assert!(repo.join("a.txt").exists() && repo.join("b.txt").exists());
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_redacts_remote_credentials_and_warns_about_bulk() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(no_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://someone:ghp_SECRET@example.invalid/o/demo.git",
+        ],
+    );
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("small.txt"), "s\n").unwrap();
+    let p = preview(&c, &info.id).await;
+    assert_eq!(
+        p.remote_url.as_deref(),
+        Some("https://example.invalid/o/demo.git")
+    );
+    assert!(p.large_files.is_empty());
+    assert!(p.uncommitted_dirs.is_empty(), "only 1 uncommitted file");
+
+    // Two big files and 205 generated files.
+    std::fs::write(wt.join("dump.sql"), vec![b'x'; 6 << 20]).unwrap();
+    std::fs::create_dir_all(wt.join("data")).unwrap();
+    std::fs::write(wt.join("data/huge.bin"), vec![0u8; 7 << 20]).unwrap();
+    std::fs::write(wt.join("almost.bin"), vec![0u8; 5 << 20]).unwrap(); // not over
+    std::fs::create_dir_all(wt.join("gen")).unwrap();
+    for i in 0..205 {
+        std::fs::write(wt.join(format!("gen/f{i}.txt")), "g\n").unwrap();
+    }
+    let p = preview(&c, &info.id).await;
+    let big: Vec<_> = p
+        .large_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.bytes))
+        .collect();
+    assert_eq!(big, [("data/huge.bin", 7 << 20), ("dump.sql", 6 << 20)]);
+    assert_eq!(p.uncommitted_files, 209);
+    assert_eq!(p.uncommitted_dirs[0].path, "gen/");
+    assert_eq!(p.uncommitted_dirs[0].files, 205);
+    // Directories only: gen/ and data/.
+    assert_eq!(p.uncommitted_dirs.len(), 2);
+    assert_eq!(p.uncommitted_dirs[1].path, "data/");
+    d.shutdown().await;
 }

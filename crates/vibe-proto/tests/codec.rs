@@ -219,6 +219,30 @@ fn client_samples() -> Vec<ClientMsg> {
             paths: vec!["src/a.rs".into(), "logo.png".into()],
             mode: DiffMode::Unified,
         },
+        ClientMsg::Merge {
+            session_id: sid(),
+            strategy: MergeStrategy::LocalWithMessage {
+                title: "Fix login".into(),
+                body: String::new(),
+            },
+        },
+        ClientMsg::MergePreview { session_id: sid() },
+        ClientMsg::PrStatus { session_id: sid() },
+        ClientMsg::MergePr {
+            session_id: sid(),
+            method: PrMergeMethod::Squash,
+        },
+        ClientMsg::MergePr {
+            session_id: sid(),
+            method: PrMergeMethod::Merge,
+        },
+        ClientMsg::MergePr {
+            session_id: sid(),
+            method: PrMergeMethod::Rebase,
+        },
+        ClientMsg::ListArchived {
+            project_id: "my-app".into(),
+        },
     ]
 }
 
@@ -532,6 +556,65 @@ fn server_samples() -> Vec<ServerMsg> {
         session_id: sid(),
         event,
     }));
+    v.push(ServerMsg::MergePreview(Box::new(MergePreview {
+        session_id: sid(),
+        base: "master".into(),
+        branch: "vibe/0b6c3a0e".into(),
+        ahead_commits: 2,
+        uncommitted_files: 1,
+        files: session().files,
+        clean: false,
+        conflicts: vec!["src/a.rs".into()],
+        has_remote: true,
+        remote_url: Some("git@github.com:u/my-app.git".into()),
+        gh_available: false,
+        suggested_title: "Fix login".into(),
+        suggested_body: "Generated in Vibe IDE".into(),
+        pr_url: None,
+        merged: false,
+        large_files: vec![LargeFile {
+            path: "data/dump.sql".into(),
+            bytes: 9 << 20,
+        }],
+        uncommitted_dirs: vec![DirCount {
+            path: "node_modules/".into(),
+            files: 1234,
+        }],
+    })));
+    for (state, mergeable) in [
+        (PrState::Open, PrMergeable::Mergeable),
+        (PrState::Merged, PrMergeable::Unknown),
+        (PrState::Closed, PrMergeable::Conflicting),
+    ] {
+        v.push(ServerMsg::PrStatus(PrStatus {
+            session_id: sid(),
+            url: "https://github.com/u/my-app/pull/7".into(),
+            number: 7,
+            state,
+            mergeable,
+            checks: vec![PrCheck {
+                name: "build".into(),
+                status: "COMPLETED".into(),
+                conclusion: "SUCCESS".into(),
+            }],
+        }));
+    }
+    v.push(ServerMsg::Archived(vec![]));
+    v.push(ServerMsg::Archived(vec![ArchivedSession {
+        id: sid(),
+        project_id: "my-app".into(),
+        title: Some("Fix login".into()),
+        branch: "vibe/0b6c3a0e".into(),
+        base: "master".into(),
+        agent: "claude".into(),
+        pr_url: Some("https://github.com/u/my-app/pull/7".into()),
+        merged_at: Some(1_766_300_000),
+        created_at: 1_766_200_000,
+        ended_at: 1_766_300_100,
+        files_changed: 3,
+        additions: 40,
+        deletions: 2,
+    }]));
     v
 }
 
@@ -932,8 +1015,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_6() {
-    assert_eq!(PROTOCOL_VERSION, 6);
+fn protocol_version_is_7() {
+    assert_eq!(PROTOCOL_VERSION, 7);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

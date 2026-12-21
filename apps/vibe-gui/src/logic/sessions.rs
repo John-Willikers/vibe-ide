@@ -248,6 +248,11 @@ impl SessionNumbers {
         }
     }
 
+    /// The cleaned title the program in `id`'s terminal set, if any.
+    pub fn term_title(&self, id: &str) -> Option<String> {
+        self.term_titles.get(id).cloned()
+    }
+
     /// The program in `id`'s terminal set its title (`None`: reset).
     /// Returns true when the stored title changed.
     pub fn set_term_title(&mut self, id: &str, title: Option<&str>) -> bool {

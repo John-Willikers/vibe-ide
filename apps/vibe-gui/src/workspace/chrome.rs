@@ -3,7 +3,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, WeakEntity, div, px};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     menu::{ContextMenuExt, PopupMenuItem},
@@ -65,6 +65,13 @@ impl Workspace {
             )
             .when_some(session, |el, s| {
                 let tone = logic::sessions::status_tone(&s.status);
+                let can_merge = self.backend.is_some()
+                    && logic::merge::merge_button_enabled(s.files.len(), self.has_known_pr(&s.id));
+                let panel_open = self
+                    .merge_panel
+                    .as_ref()
+                    .is_some_and(|p| p.session_id == s.id);
+                let sid = s.id.clone();
                 el.child(
                     h_flex()
                         .gap_3()
@@ -82,6 +89,27 @@ impl Workspace {
                                     .text_color(theme.muted_foreground)
                                     .child(logic::sessions::status_label(&s.status)),
                             ),
+                        )
+                        .child(
+                            Button::new("merge-open")
+                                .small()
+                                .outline()
+                                .icon(IconName::ArrowDown)
+                                .label("Merge…")
+                                .selected(panel_open)
+                                .disabled(!can_merge)
+                                .tooltip(if can_merge {
+                                    "Merge this session into its base branch or open a PR"
+                                } else {
+                                    "No changes to merge yet"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if panel_open {
+                                        this.close_merge_panel(cx);
+                                    } else {
+                                        this.open_merge_panel(sid.clone(), window, cx);
+                                    }
+                                })),
                         ),
                 )
             })
@@ -124,6 +152,7 @@ impl Workspace {
                     .child(err.clone()),
             );
         }
+        let archived = self.render_archived_button(cx);
         row.child(
             div().px_1().child(
                 Button::new("new-session")
@@ -138,6 +167,7 @@ impl Workspace {
                     })),
             ),
         )
+        .children(archived)
         .into_any_element()
     }
 

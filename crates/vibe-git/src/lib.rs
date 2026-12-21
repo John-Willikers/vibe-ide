@@ -12,8 +12,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use vibe_proto::{ChangedFile, FileStatus};
+
+/// How long a network git command (push, pull) may run.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Identity used for commits vibed makes when the user has none configured.
 const FALLBACK_NAME: &str = "Vibe IDE";
@@ -62,6 +66,8 @@ pub enum GitError {
     /// option, or (for worktree bases) does not name a commit.
     #[error("invalid ref: {0:?}")]
     InvalidRef(String),
+    #[error("{command} timed out after {}s", .after.as_secs())]
+    TimedOut { command: String, after: Duration },
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -131,6 +137,39 @@ pub trait GitBackend: Send + Sync {
     /// `git merge --no-ff` of `branch` into the main checkout `repo`, which
     /// must be clean and on its default branch. Aborts on conflicts.
     fn merge_local(&self, repo: &Path, branch: &str, message: &str) -> Result<()>;
+    /// Like [`merge_local`](Self::merge_local), into `target` instead of the
+    /// default branch: `repo` must be clean (tracked files) and have
+    /// `target` checked out ([`GitError::WrongBranch`] /
+    /// [`GitError::DirtyWorktree`] otherwise).
+    fn merge_into(&self, repo: &Path, target: &str, branch: &str, message: &str) -> Result<()>;
+    /// `git add -A` and commit everything in `worktree` with `message`
+    /// (identity fallback applied). `false` if there was nothing to commit.
+    fn commit_all(&self, worktree: &Path, message: &str) -> Result<bool>;
+    /// A commit holding the working tree of `worktree` as it is on disk
+    /// (uncommitted and untracked, non-ignored files included), with HEAD as
+    /// its parent, built through a temporary index so the real index and
+    /// HEAD are untouched. Returns HEAD's own oid when nothing is
+    /// uncommitted. The commit object is unreferenced (git gc collects it);
+    /// use it for dry runs like [`merge_check`](Self::merge_check).
+    fn snapshot_commit(&self, worktree: &Path) -> Result<String>;
+    /// Paths `git status` reports in `dir`: modified, staged, deleted and
+    /// untracked (non-ignored, every file of an untracked directory), in
+    /// git's order. Renames report the new path.
+    fn uncommitted_paths(&self, dir: &Path) -> Result<Vec<String>>;
+    /// True when no tracked file in `dir` differs from HEAD (index or
+    /// working tree). Untracked files don't count.
+    fn is_clean(&self, dir: &Path) -> Result<bool>;
+    /// Number of commits in `to` that aren't in `from` (`from..to`).
+    fn count_commits(&self, dir: &Path, from: &str, to: &str) -> Result<u32>;
+    /// URL of `remote`, `None` if there is no such remote.
+    fn remote_url(&self, repo: &Path, remote: &str) -> Result<Option<String>>;
+    /// `git push -u <remote> <branch>` (no prompts: a missing credential is
+    /// an error, never a hang), killed with [`GitError::TimedOut`] after
+    /// `timeout` (vibed uses [`NETWORK_TIMEOUT`]).
+    fn push_branch(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
+    /// `git pull --ff-only <remote> <branch>` in `repo`, with a timeout like
+    /// [`push_branch`](Self::push_branch).
+    fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
 }
 
 /// A file's contents at some revision, see [`GitBackend::file_at_limited`].
@@ -785,8 +824,14 @@ impl GitBackend for CliGit {
     }
 
     fn merge_local(&self, repo: &Path, branch: &str, message: &str) -> Result<()> {
-        check_ref(branch)?;
         let target = self.default_branch(repo)?;
+        self.merge_into(repo, &target, branch, message)
+    }
+
+    fn merge_into(&self, repo: &Path, target: &str, branch: &str, message: &str) -> Result<()> {
+        check_ref(branch)?;
+        check_ref(target)?;
+        let target = target.to_string();
         let current = self.current_branch(repo)?;
         if current.as_deref() != Some(target.as_str()) {
             return Err(GitError::WrongBranch {
@@ -830,5 +875,267 @@ impl GitBackend for CliGit {
         } else {
             Err(GitError::Conflicts(conflicts))
         }
+    }
+
+    fn commit_all(&self, worktree: &Path, message: &str) -> Result<bool> {
+        run(worktree, &["add", "-A"])?;
+        // Exit 1 = no differences against HEAD: nothing staged.
+        let staged = run_raw(worktree, &["diff", "--cached", "--quiet", "--no-ext-diff"])?;
+        match staged.status.code() {
+            Some(0) => return Ok(false),
+            Some(1) => {}
+            _ => {
+                return Err(command_error(
+                    worktree,
+                    &["diff", "--cached", "--quiet"],
+                    &staged,
+                ));
+            }
+        }
+        // `-F -` (message on stdin) so a message starting with '-' or
+        // holding newlines is passed verbatim; no hooks: this is vibed's
+        // own bookkeeping commit, not the user's.
+        let mut args = identity_fallback_args(worktree)?;
+        args.extend(
+            [
+                "commit",
+                "-q",
+                "--no-verify",
+                "--cleanup=verbatim",
+                "-F",
+                "-",
+            ]
+            .map(String::from),
+        );
+        let out = run_with_stdin(worktree, &args, message.as_bytes(), &[])?;
+        if !out.status.success() {
+            return Err(command_error(worktree, &args, &out));
+        }
+        Ok(true)
+    }
+
+    fn snapshot_commit(&self, worktree: &Path) -> Result<String> {
+        let head = run_string(worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        // Start from a copy of the real index (keeps its stat cache, so
+        // `add -A` only rehashes files that changed).
+        let index = run_string(
+            worktree,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?;
+        let tmp = tempfile::Builder::new()
+            .prefix("vibe-snapshot-index")
+            .tempfile()?;
+        match fs::copy(&index, tmp.path()) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", tmp.path().as_os_str())];
+        let with_index = |args: &[&str]| -> Result<Vec<u8>> {
+            let out = run_with_stdin(worktree, args, &[], &env)?;
+            if out.status.success() {
+                Ok(out.stdout)
+            } else {
+                Err(command_error(worktree, args, &out))
+            }
+        };
+        with_index(&["add", "-A"])?;
+        let tree = String::from_utf8_lossy(&with_index(&["write-tree"])?)
+            .trim()
+            .to_string();
+        let head_tree = run_string(worktree, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+        if tree == head_tree {
+            return Ok(head);
+        }
+        let mut args = identity_fallback_args(worktree)?;
+        args.extend(
+            [
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                "vibe: snapshot of uncommitted work",
+            ]
+            .map(String::from),
+        );
+        let out = run_raw(worktree, &args)?;
+        if !out.status.success() {
+            return Err(command_error(worktree, &args, &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn uncommitted_paths(&self, dir: &Path) -> Result<Vec<String>> {
+        let out = run(
+            dir,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?;
+        // Records are "XY path\0", renames add "\0<from>".
+        let mut paths = Vec::new();
+        let mut fields = out.split(|&b| b == 0).filter(|f| !f.is_empty());
+        while let Some(rec) = fields.next() {
+            if rec.len() > 3 {
+                paths.push(String::from_utf8_lossy(&rec[3..]).into_owned());
+            }
+            if matches!(rec.first(), Some(b'R') | Some(b'C')) {
+                fields.next();
+            }
+        }
+        Ok(paths)
+    }
+
+    fn is_clean(&self, dir: &Path) -> Result<bool> {
+        let status = run(
+            dir,
+            &["status", "--porcelain", "-z", "--untracked-files=no"],
+        )?;
+        Ok(status.is_empty())
+    }
+
+    fn count_commits(&self, dir: &Path, from: &str, to: &str) -> Result<u32> {
+        check_ref(from)?;
+        check_ref(to)?;
+        let range = format!("{from}..{to}");
+        let n = run_string(dir, &["rev-list", "--count", "--end-of-options", &range])?;
+        n.parse()
+            .map_err(|_| GitError::Parse(format!("rev-list --count: {n:?}")))
+    }
+
+    fn remote_url(&self, repo: &Path, remote: &str) -> Result<Option<String>> {
+        check_ref(remote)?;
+        let out = run_raw(repo, &["remote", "get-url", "--", remote])?;
+        if out.status.success() {
+            let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok((!url.is_empty()).then_some(url));
+        }
+        // Exit 2: no such remote.
+        if out.status.code() == Some(2) {
+            return Ok(None);
+        }
+        Err(command_error(repo, &["remote", "get-url", remote], &out))
+    }
+
+    fn push_branch(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(branch)?;
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let args = ["push", "--porcelain", "-u", remote, refspec.as_str()];
+        run_network(dir, &args, timeout)
+    }
+
+    fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(branch)?;
+        let args = ["pull", "-q", "--ff-only", "--no-rebase", remote, branch];
+        run_network(repo, &args, timeout)
+    }
+}
+
+/// A network git command: no ssh prompts, killed after `timeout`.
+fn run_network(dir: &Path, args: &[&str], timeout: Duration) -> Result<()> {
+    let mut cmd = git_cmd(dir, args);
+    for (k, v) in no_prompt_ssh(dir) {
+        cmd.env(k, v);
+    }
+    match output_with_timeout(cmd, timeout) {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(command_error(dir, args, &out)),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(GitError::TimedOut {
+            command: format!("git {}", args.join(" ")),
+            after: timeout,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `cmd.output()` with stdin closed, but killed after `timeout` (an
+/// [`std::io::ErrorKind::TimedOut`] error). On unix the command runs in
+/// its own process group and the whole group is killed, so helpers it
+/// started (ssh, credential helpers) can't keep it alive.
+pub fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Output> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let stderr = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: plain syscall on the group we created above.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // The readers finish once the last group member is gone;
+            // don't wait for them.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs_f32()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// Run git with `stdin` fed to it and extra environment variables.
+fn run_with_stdin<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    stdin: &[u8],
+    env: &[(&str, &OsStr)],
+) -> Result<Output> {
+    let mut cmd = git_cmd(dir, args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        use std::io::Write;
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        // A command that doesn't read its stdin closes the pipe early.
+        match pipe.write_all(stdin) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// For network commands: make ssh fail instead of prompting (host keys,
+/// passphrases) unless the user configured their own ssh command.
+fn no_prompt_ssh(dir: &Path) -> Vec<(&'static str, &'static OsStr)> {
+    let configured = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || run_raw(dir, &["config", "--get", "core.sshCommand"]).is_ok_and(|o| o.status.success());
+    if configured {
+        Vec::new()
+    } else {
+        vec![("GIT_SSH_COMMAND", OsStr::new("ssh -o BatchMode=yes"))]
     }
 }
