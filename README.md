@@ -9,7 +9,9 @@ See [`foundation.md`](foundation.md) for the vision and [`project-plans/`](proje
 ## Install
 
 - **Releases**: grab the archive for your platform from [Releases](https://github.com/John-Willikers/vibe-ide/releases) (`vibe-ide-windows-x86_64.zip`, `vibe-ide-macos-arm64.tar.gz`, `vibe-ide-macos-x86_64.tar.gz`, `vibe-ide-linux-x86_64.tar.gz`).
-- **Latest build**: every CI run on the [Actions](https://github.com/John-Willikers/vibe-ide/actions/workflows/ci.yml) tab has `vibe-gui-windows-x86_64`, `vibe-gui-macos-arm64` and `vibe-gui-linux-x86_64` artifacts (you need to be signed in to GitHub to download them).
+- **Latest build**: every CI run on master on the [Actions](https://github.com/John-Willikers/vibe-ide/actions/workflows/ci.yml) tab has `vibe-gui-windows-x86_64`, `vibe-gui-macos-arm64` and `vibe-gui-linux-x86_64` artifacts (you need to be signed in to GitHub to download them).
+
+Every archive and artifact also holds `vibed-linux-x86_64` and `vibed-linux-aarch64`. Keep them in the same folder as `vibe-gui`: the GUI uploads the right one to your server when it connects (see below), so you never install or upgrade the server by hand.
 
 The binaries aren't signed yet, so:
 
@@ -18,11 +20,19 @@ The binaries aren't signed yet, so:
 
 ## Use it with a remote server (any OS, including Windows)
 
+Run `vibe-gui`. The **Connect** screen lists the `Host` entries of your ssh config, the hosts you used recently and (on Linux/macOS) "This computer"; type any other host in the field. Your last choice is preselected, so Enter reconnects to it. **Switch host** in the top bar brings the screen back. To skip it:
+
 ```
 vibe-gui --remote <ssh-host>
 ```
 
-`<ssh-host>` is anything `ssh` accepts: `user@server`, or a `Host` alias from your ssh config. It's the same name you use in VS Code Remote-SSH. On Windows the config file is `C:\Users\<you>\.ssh\config`. The GUI runs `ssh -T -o BatchMode=yes -- <ssh-host> ~/.vibe/bin/vibed attach`, which starts the daemon if it isn't already running. So:
+`<ssh-host>` is anything `ssh` accepts: `user@server`, or a `Host` alias from your ssh config. It's the same name you use in VS Code Remote-SSH. On Windows the config file is `C:\Users\<you>\.ssh\config`.
+
+**The GUI installs and upgrades the server's daemon for you.** On connect it checks `~/.vibe/bin/vibed --version` on the server over ssh. If it's missing, or its version or protocol differs from the GUI's, it uploads the matching `vibed-linux-x86_64`/`vibed-linux-aarch64` from next to `vibe-gui` (the Connecting screen shows the progress), stops the old daemon and swaps the new binary in. Running sessions are saved and come back as Exited; **Restart** resumes them. Then it runs `ssh -T -o BatchMode=yes -- <ssh-host> ~/.vibe/bin/vibed attach`, which starts the daemon if it isn't already running.
+
+If the connection drops, the GUI reconnects on its own (after 1 s, 2 s, 4 s… up to 30 s; **Reconnect** retries right away), and every terminal picks up where it left off.
+
+So:
 
 - **Key-based auth is required.** There's no password prompt (BatchMode). Check that `ssh <ssh-host> true` works without asking for anything.
 - **Windows** needs the OpenSSH client. It's usually already installed; if not, go to Settings → System → Optional features → Add "OpenSSH Client".
@@ -30,7 +40,7 @@ vibe-gui --remote <ssh-host>
 
 ## Server setup
 
-On the Linux (or macOS) machine that holds your code:
+Usually there's nothing to do: the GUI installs `vibed` on Linux x86_64 and aarch64 servers (glibc 2.31+, so Ubuntu 20.04 and up) by itself. Install it by hand only for other servers (macOS, other architectures), or if you build the GUI yourself without the `vibed-linux-*` files next to it. On the machine that holds your code:
 
 ```sh
 # needs Rust (https://rustup.rs) and git
@@ -39,7 +49,7 @@ cargo build --release -p vibed
 install -Dm755 target/release/vibed ~/.vibe/bin/vibed
 ```
 
-You can also copy `vibed` out of a release archive (the Linux one runs on glibc 2.31+, so Ubuntu 20.04 and up). After an upgrade, stop the old daemon with `pkill -x vibed`. The next connection starts the new one.
+You can also copy `vibed-linux-x86_64` or `vibed-linux-aarch64` out of a release archive to `~/.vibe/bin/vibed`. After an upgrade, stop the old daemon with `~/.vibe/bin/vibed stop` (sessions are saved; they come back as Exited). The next connection starts the new one.
 
 - **Projects** are folders in `~/vibed/`. Each session gets a worktree under `~/vibed/.worktrees/`.
 - **Agents** must be on the PATH of your login shell (e.g. `claude` in `~/.local/bin`). When the daemon starts, it reads your login shell's `PATH`, so agents are found the same way they are in a normal terminal.
@@ -63,7 +73,9 @@ resume_args = ["--dangerously-skip-permissions", "--resume", "{session_id}"]
 
 ## Local mode (Linux and macOS)
 
-Just run `vibe-gui`. It starts a local daemon on its own if `vibed` is next to it or on your `PATH`. You can pick a specific one with `--vibed <path>`.
+Run `vibe-gui` and pick **This computer** (or pass `--state-dir ~/.vibe` to skip the Connect screen). It starts a local daemon on its own if `vibed` is next to it or on your `PATH`. You can pick a specific one with `--vibed <path>`.
+
+The GUI's own settings (last host, recent hosts) live in `gui.json` in the platform config folder: `~/.config/vibe-ide/` on Linux, `~/Library/Application Support/vibe-ide/` on macOS, `%APPDATA%\vibe-ide\` on Windows.
 
 ## Build from source on Windows
 
@@ -79,7 +91,7 @@ Just run `vibe-gui`. It starts a local daemon on its own if `vibed` is next to i
    target\release\vibe-gui.exe --remote <ssh-host>
    ```
 
-The first build takes a while. Set up the server first (see above).
+The first build takes a while. A source build has no `vibed-linux-*` next to it, so either copy them from a release or CI artifact into `target\release\`, or set up the server by hand (see above).
 
 ## Build from source on Linux/macOS
 

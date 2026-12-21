@@ -18,10 +18,12 @@ Protocol rule: each track appends new enum variants at the end and bumps `PROTOC
 ## 🌐 Phase 7: Remote bootstrap (Track C)
 | # | Task | Status |
 |---|---|---|
-| 7.1 | 📦 **CI and releases ship a Linux `vibed` with every GUI build.** It's built with zigbuild against glibc 2.31 and named `vibed-linux-x86_64` (plus an aarch64 build), and it sits next to `vibe-gui.exe` / `vibe-gui`. | ⬜ |
-| 7.2 | 🚚 **Bootstrap in the GUI.**<br>• Probe: `ssh host 'uname -sm; ~/.vibe/bin/vibed --version'`.<br>• If the daemon is missing or its version differs, upload the matching binary with `ssh host 'cat > ~/.vibe/bin/vibed.new'`, `chmod +x`, and swap it in atomically.<br>• Ask the old daemon to shut down gracefully. Sessions persist and come back as Exited, ready to resume.<br>• Progress shows in the Connecting screen. | ⬜ |
-| 7.3 | 🔁 **Reconnect with backoff** (1 s → 30 s, plus a manual button). Every terminal re-attaches from its offset, and a status pill in the title bar shows the connection state. | ⬜ |
-| 7.4 | 🖥️ **Host picker.** On launch with no flags, show a "Connect" screen listing the hosts in `~/.ssh/config`, the last-used hosts, and "This computer" (on non-Windows). Remember the last choice. | ⬜ |
+| 7.1 | 📦 **CI and releases ship a Linux `vibed` with every GUI build.** It's built with zigbuild against glibc 2.31 and named `vibed-linux-x86_64` (plus an aarch64 build), and it sits next to `vibe-gui.exe` / `vibe-gui`. | ✅ |
+| 7.2 | 🚚 **Bootstrap in the GUI.**<br>• Probe: `ssh host 'uname -sm; ~/.vibe/bin/vibed --version'`.<br>• If the daemon is missing or its version differs, upload the matching binary with `ssh host 'cat > ~/.vibe/bin/vibed.new'`, `chmod +x`, and swap it in atomically.<br>• Ask the old daemon to shut down gracefully. Sessions persist and come back as Exited, ready to resume.<br>• Progress shows in the Connecting screen. | ✅ |
+| 7.3 | 🔁 **Reconnect with backoff** (1 s → 30 s, plus a manual button). Every terminal re-attaches from its offset, and a status pill in the title bar shows the connection state. | ✅ |
+| 7.4 | 🖥️ **Host picker.** On launch with no flags, show a "Connect" screen listing the hosts in `~/.ssh/config`, the last-used hosts, and "This computer" (on non-Windows). Remember the last choice. | ✅ |
+
+> 🔎 **Progress check (2026-12-20 23:00 CST):** Phase 7 is built on `feat/phase-7-remote-bootstrap`. `vibed --version` now reports the protocol, and there is a new `vibed stop` subcommand. `apps/vibe-gui/src/bootstrap.rs` has the probe, upload, swap and restart steps, and its tests run against a fake server. Reconnects back off from 1 s to 30 s, and the Connect screen lists hosts. The CI `vibed-linux` job uses zigbuild (glibc 2.31) to build x86_64 and aarch64 binaries. To check it visually, run `scripts/remote-shot.sh`, which uses a fake ssh.
 
 ## 🕵️ Phase 4: Agent telemetry (Track A)
 | # | Task | Status |
