@@ -607,6 +607,7 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                 let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || st.publish(&session_id)).await;
             }
+            Ok(ChatNotice::RateLimit { .. }) => {}
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 eprintln!("vibed: {n} chat notices dropped (clients re-sync from history)");
             }

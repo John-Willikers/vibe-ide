@@ -86,6 +86,11 @@ pub enum ChatNotice {
     },
     /// The session's chat status (or view) changed: re-read its info.
     Status { session_id: String },
+    /// The agent reported its account's plan limits.
+    RateLimit {
+        session_id: String,
+        limit: vibe_agent::RateLimit,
+    },
 }
 
 /// What ACP sessions tell the daemon that must never be dropped (unlike
@@ -540,6 +545,13 @@ impl ChatRuntime {
                 continue;
             }
             let (events, info) = lock(parser).feed(text);
+            // Not a chat log entry: announced even before `system/init`.
+            if let Some(limit) = info.rate_limit.clone() {
+                let _ = self.notices.send(ChatNotice::RateLimit {
+                    session_id: self.session_id.clone(),
+                    limit,
+                });
+            }
             let mut emit = events;
             // A queued message's turn starting after the previous result.
             let queued_turn;
@@ -1199,15 +1211,16 @@ mod tests {
         );
     }
 
+    /// Run by `sh`, not executed: a script just written can't be exec'd
+    /// while another test's fork still holds it open (`ETXTBSY`).
     fn fake(dir: &Path, script: &str) -> ChatLaunch {
-        use std::os::unix::fs::PermissionsExt;
-        let cmd = dir.join("fake-claude");
-        fs::write(&cmd, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("fake-claude");
+        fs::write(&path, format!("{script}\n")).unwrap();
+        let args = vec![path.to_string_lossy().into_owned()];
         ChatLaunch {
-            command: cmd,
-            resume_args: vec![],
-            fresh_args: vec![],
+            command: "/bin/sh".into(),
+            resume_args: args.clone(),
+            fresh_args: args,
             cwd: dir.to_path_buf(),
             path_env: None,
             env: vec![],
@@ -1285,6 +1298,65 @@ mod tests {
         assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(false));
         assert_eq!(read_line_capped(&mut r, &mut buf, 10).unwrap(), Some(false));
         assert_eq!(buf, b"0123456789");
+    }
+
+    #[test]
+    fn rate_limits_are_announced_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let mut rx = rt.notices.subscribe();
+        let lines = [
+            r#"{"type":"system","subtype":"init","model":"m"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798203600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798203600}}},"uuid":"u","session_id":"s"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false}"#,
+        ];
+        let script = lines
+            .iter()
+            .map(|l| format!("echo '{l}'"))
+            .chain(["while read -r l; do :; done".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        rt.start(&fake(dir.path(), &script)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limit = loop {
+            match rx.try_recv() {
+                Ok(ChatNotice::RateLimit { session_id, limit }) => {
+                    assert_eq!(session_id, "s");
+                    break limit;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "no rate limit notice");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(limit.status, "allowed");
+        assert_eq!(limit.windows.len(), 1);
+        assert_eq!(limit.windows[0].kind, "seven_day");
+        assert_eq!(limit.windows[0].used_bp, 1900);
+        // Only the turn's result reached the chat log.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let page = loop {
+            let (page, _) = rt.history(None, 100).unwrap();
+            if !page.is_empty() {
+                break page;
+            }
+            assert!(Instant::now() < deadline, "no turn result");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            matches!(
+                &page[..],
+                [ChatEntry {
+                    event: ChatEvent::TurnResult(_),
+                    ..
+                }]
+            ),
+            "{page:?}"
+        );
+        rt.stop().unwrap();
     }
 
     #[test]
