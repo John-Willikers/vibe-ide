@@ -158,11 +158,13 @@ impl ChatRuntime {
         lock(&self.inner).proc.is_some()
     }
 
-    /// Status from the agent's hooks; ignored without a process. True if
-    /// it changed.
+    /// Status from the agent's hooks; ignored without a process. Idle is
+    /// left to the stream (a turn's `result`): the headless process's
+    /// `SessionStart` hook would otherwise flash Idle mid-turn. True if it
+    /// changed.
     pub fn set_agent_status(&self, status: SessionStatus) -> bool {
         let mut inner = lock(&self.inner);
-        if inner.proc.is_none() || inner.status == status {
+        if inner.proc.is_none() || inner.status == status || status == SessionStatus::Idle {
             return false;
         }
         inner.status = status;
@@ -300,6 +302,9 @@ impl ChatRuntime {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("VIBE_SESSION_ID", &self.session_id);
+        for k in crate::agent_env::PARENT_SESSION_ENV {
+            cmd.env_remove(k);
+        }
         if let Some(p) = &launch.path_env {
             cmd.env("PATH", p);
         }

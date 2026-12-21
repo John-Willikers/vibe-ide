@@ -76,9 +76,11 @@ pub const CHAT_ARGS: [&str; 11] = [
     "--permission-prompts",
     "none",
 ];
-/// How long a console agent gets to react to SIGINT before it is hung up
-/// when the session switches to the chat view.
-const CONSOLE_INTERRUPT_GRACE: Duration = Duration::from_millis(500);
+/// How long a console agent gets to quit by itself (see [`quit_console`])
+/// before it is hung up when the session switches to the chat view.
+const CONSOLE_QUIT_GRACE: Duration = Duration::from_secs(3);
+/// Pause between the Ctrl-C presses of [`quit_console`].
+const CONSOLE_QUIT_PRESS: Duration = Duration::from_millis(250);
 /// Total time [`SessionManager::shutdown`] waits for agents after SIGHUP.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -1157,13 +1159,14 @@ impl SessionManager {
                         spec.name
                     )));
                 }
-                if s.rt.is_running() {
-                    // Let it stop the turn and save, then hang up.
-                    s.rt.interrupt();
-                    s.rt.wait_stopped(Instant::now() + CONSOLE_INTERRUPT_GRACE);
-                }
-                s.rt.stop()?;
+                // The view first, so the console agent's exit never shows
+                // as the session's status.
                 self.set_chat_view(&s, true)?;
+                quit_console(&s.rt);
+                if let Err(e) = s.rt.stop() {
+                    let _ = self.set_chat_view(&s, false);
+                    return Err(e);
+                }
                 if let Err(e) = self.import_transcript(&s) {
                     eprintln!("vibe-core: importing the transcript of {session_id}: {e}");
                 }
@@ -1172,14 +1175,21 @@ impl SessionManager {
             ViewMode::Console if s.chat_view() => {
                 s.chat.stop()?;
                 self.mark_transcript_imported(&s);
+                // Start the console before flipping the view, so the old
+                // console's exit status never shows. (`op` keeps a chat
+                // process from starting meanwhile.)
+                let launched = if s.rt.is_running() {
+                    Ok(())
+                } else {
+                    self.agent_spec(&s).and_then(|spec| {
+                        let command = self.resolve_command(&spec.command)?;
+                        let resume = self.conversation_exists(session_id);
+                        self.launch(&s, &spec, &command, resume, None)
+                    })
+                };
                 self.set_chat_view(&s, false)?;
                 s.chat.notify_status();
-                if !s.rt.is_running() {
-                    let spec = self.agent_spec(&s)?;
-                    let command = self.resolve_command(&spec.command)?;
-                    let resume = self.conversation_exists(session_id);
-                    self.launch(&s, &spec, &command, resume, None)?;
-                }
+                launched?;
             }
             _ => {}
         }
@@ -1407,6 +1417,22 @@ impl Drop for SessionManager {
 
 /// Extra agent arguments and environment for hook telemetry.
 type HookLaunch = (Vec<String>, Vec<(String, String)>);
+
+/// Ask a console Claude to quit the way a user would: Ctrl-C presses
+/// (the first stops a running turn, the next ones exit), so it saves its
+/// transcript before going. Then waits up to [`CONSOLE_QUIT_GRACE`]; the
+/// caller stops whatever is left.
+fn quit_console(rt: &Runtime) {
+    for _ in 0..3 {
+        if !rt.is_running() || rt.write_input(b"\x03").is_err() {
+            return;
+        }
+        if rt.wait_stopped(Instant::now() + CONSOLE_QUIT_PRESS) {
+            return;
+        }
+    }
+    rt.wait_stopped(Instant::now() + CONSOLE_QUIT_GRACE);
+}
 
 /// Hold the session's view/process lock (see [`ChatRuntime::op`]).
 fn lock_op(chat: &ChatRuntime) -> MutexGuard<'_, ()> {

@@ -521,6 +521,9 @@ impl Runtime {
         let mut cmd = CommandBuilder::new(spec.command);
         cmd.args(spec.args);
         cmd.cwd(spec.cwd);
+        for k in crate::agent_env::PARENT_SESSION_ENV {
+            cmd.env_remove(k);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("VIBE_SESSION_ID", &self.session_id);
@@ -830,13 +833,6 @@ impl Runtime {
         out.cols = cols;
         out.rows = rows;
         Ok(())
-    }
-
-    /// Send SIGINT to the running process (if any) without waiting.
-    pub fn interrupt(&self) {
-        if let Some(r) = &mut lock(&self.proc).running {
-            r.signal(libc::SIGINT);
-        }
     }
 
     /// Send SIGHUP to the running process (if any) without waiting.
