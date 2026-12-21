@@ -108,6 +108,9 @@ pub struct TerminalView {
     attach_retry: Option<Task<()>>,
     /// The daemon says the session is gone: stop attaching.
     session_gone: bool,
+    /// A local log ([`TerminalView::log`]): fed with [`TerminalView::feed`],
+    /// never attached to the daemon.
+    detached: bool,
     /// Focus in/out listeners (registered on first render: they need a window).
     focus_subs: Vec<Subscription>,
     focus: FocusHandle,
@@ -256,8 +259,20 @@ impl TerminalView {
         exited: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(session_id, router, exited, false, cx)
+    }
+
+    fn build(
+        session_id: String,
+        router: TerminalRouter,
+        exited: bool,
+        detached: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (cols, rows) = router.last_grid().unwrap_or(INITIAL_GRID);
-        router.register_view(&session_id, cx.entity().downgrade());
+        if !detached {
+            router.register_view(&session_id, cx.entity().downgrade());
+        }
         let release = cx.on_release(|this: &mut Self, _cx: &mut App| this.release());
         let config = current_config(cx);
         let colors = palette::current();
@@ -275,6 +290,7 @@ impl TerminalView {
             attach_token: 0,
             attach_retry: None,
             session_gone: false,
+            detached,
             focus_subs: Vec::new(),
             focus: cx.focus_handle(),
             window: None,
@@ -303,6 +319,18 @@ impl TerminalView {
         view
     }
 
+    /// A read-only terminal fed locally with [`feed`](Self::feed) (a
+    /// client run's output), not attached to any daemon stream.
+    pub fn log(router: TerminalRouter, cx: &mut Context<Self>) -> Self {
+        Self::build(String::new(), router, true, true, cx)
+    }
+
+    /// Show `bytes` (terminal output, ANSI allowed) in a [`log`](Self::log).
+    pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.model.feed(bytes);
+        self.after_output(cx);
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
@@ -318,6 +346,9 @@ impl TerminalView {
 
     /// The view is going away: stop routing and stop the daemon's pump.
     fn release(&mut self) {
+        if self.detached {
+            return;
+        }
         self.router.unregister_view(&self.session_id);
         if let Some(ch) = self.channel.take() {
             self.router.retire_channel(ch);
@@ -341,6 +372,9 @@ impl TerminalView {
     /// daemon says the session no longer exists.
     fn attach_try(&mut self, since: Option<u64>, attempt: u32, cx: &mut Context<Self>) {
         self.attach_retry = None;
+        if self.detached {
+            return;
+        }
         let Some(backend) = self.router.backend() else {
             return;
         };
@@ -635,6 +669,9 @@ impl TerminalView {
     // ---- output to the PTY ----------------------------------------------
 
     fn queue(&mut self, msg: Outgoing, cx: &mut Context<Self>) {
+        if self.detached {
+            return;
+        }
         match (self.outbox.back_mut(), msg) {
             (Some(Outgoing::Input(buf)), Outgoing::Input(more)) => buf.extend(more),
             (Some(last @ Outgoing::Resize(..)), m @ Outgoing::Resize(..)) => *last = m,

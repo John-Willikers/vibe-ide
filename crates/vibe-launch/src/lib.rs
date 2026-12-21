@@ -1,0 +1,255 @@
+//! Run a program on the user's machine (a client run's artifact) with its
+//! stdout and stderr captured, and kill it **with everything it started**.
+//!
+//! - Windows: the process is put in a Job Object that kills its members
+//!   when the job closes, so [`Process::kill`] (and dropping the
+//!   [`Process`], e.g. when the IDE exits) ends the whole tree. Console
+//!   programs get no console window (their output comes here); GUI
+//!   programs open their windows as usual.
+//! - Unix: the process leads its own process group, which is killed.
+
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+
+/// Receives output chunks (stdout and stderr interleaved), on reader
+/// threads.
+pub type OnOutput = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// A launched program.
+pub struct Process {
+    child: Mutex<Child>,
+    #[cfg(windows)]
+    job: windows::Job,
+}
+
+impl Process {
+    /// Start `program` with `args` in `cwd`; output goes to `on_output`.
+    pub fn spawn(program: &Path, args: &[String], cwd: &Path, on_output: OnOutput) -> io::Result<Self> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            /// No console window for console programs.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(windows)]
+        let job = windows::Job::new()?;
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            return Err(e);
+        }
+        for out in [
+            child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>),
+            child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let on_output = Arc::clone(&on_output);
+            thread::Builder::new()
+                .name("vibe-launch-out".into())
+                .spawn(move || pump(out, on_output))?;
+        }
+        Ok(Self {
+            child: Mutex::new(child),
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child().id()
+    }
+
+    /// Its exit status, once it exited.
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.child().try_wait()
+    }
+
+    /// Kill it and everything it started.
+    pub fn kill(&self) {
+        #[cfg(windows)]
+        self.job.terminate();
+        let mut child = self.child();
+        #[cfg(unix)]
+        if child.try_wait().ok().flatten().is_none() {
+            // SAFETY: killpg with a pid we spawned as a group leader.
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn pump(mut from: Box<dyn Read + Send>, on_output: OnOutput) {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => on_output(&buf[..n]),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    /// A Job Object that kills its processes when closed.
+    pub struct Job(HANDLE);
+
+    // SAFETY: a job handle may be used from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub fn new() -> io::Result<Self> {
+            // SAFETY: plain Win32 calls with valid (null or owned) arguments.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let job = Self(h);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        pub fn assign(&self, child: &Child) -> io::Result<()> {
+            // SAFETY: both handles are valid for the call.
+            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: valid job handle.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: we own the handle; closing it kills the members.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn collect() -> (OnOutput, Arc<Mutex<Vec<u8>>>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let b = Arc::clone(&buf);
+        (Arc::new(move |d: &[u8]| b.lock().unwrap().extend_from_slice(d)), buf)
+    }
+
+    fn wait_exit(p: &Process) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(s) = p.try_wait().unwrap() {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "exited in time");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn captures_stdout_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, buf) = collect();
+        let p = Process::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "echo out; echo err >&2; exit 3".into()],
+            dir.path(),
+            out,
+        )
+        .unwrap();
+        assert_eq!(wait_exit(&p).code(), Some(3));
+        thread::sleep(Duration::from_millis(100));
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("out") && text.contains("err"), "{text:?}");
+    }
+
+    #[test]
+    fn kill_takes_the_children_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, buf) = collect();
+        let p = Process::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 60 & echo $!; wait".into()],
+            dir.path(),
+            out,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            let t = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            if let Ok(pid) = t.trim().parse::<i32>() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        p.kill();
+        thread::sleep(Duration::from_millis(100));
+        // SAFETY: signal 0 only checks existence.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "the grandchild was killed");
+    }
+}
