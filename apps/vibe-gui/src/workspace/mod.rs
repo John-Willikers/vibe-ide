@@ -37,16 +37,18 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, WindowExt, h_flex,
-    notification::Notification,
+    notification::{Notification, NotificationType},
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
 use vibe_proto::{
-    ArchivedSession, ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo, SessionStatus,
+    AgentEvent, ArchivedSession, ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo,
+    SessionStatus,
 };
 
 use crate::backend::{Backend, error_text};
 use crate::events::PtyChunk;
+use crate::logic::agents::{self, Attention};
 use crate::logic::explorer::ExplorerTree;
 use crate::logic::sessions::{SessionNumbers, UpdateClock};
 use crate::logic::{self, Debounce, Generation};
@@ -109,7 +111,14 @@ pub struct Workspace {
     /// This project's ended sessions, newest first.
     archived: Vec<ArchivedSession>,
     archived_open: bool,
+    /// The agent's latest notification text per session (e.g. "Claude
+    /// needs your permission to use Bash"), for the attention toast.
+    notices: HashMap<String, String>,
 }
+
+/// Marker type keying the per-session attention toasts (a newer one
+/// replaces the older).
+struct AttentionToast;
 
 /// Where a `SessionInfo` came from.
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +174,7 @@ impl Workspace {
             known_prs: HashMap::new(),
             archived: Vec::new(),
             archived_open: false,
+            notices: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -270,6 +280,12 @@ impl Workspace {
                     self.apply_session(info.clone(), Source::Push, cx)
                 }
                 ServerMsg::Sessions(list) => self.replace_sessions(list.clone(), Source::Push, cx),
+                ServerMsg::AgentEvent {
+                    session_id,
+                    event: AgentEvent::Notification { message, .. },
+                } => {
+                    self.notices.insert(session_id.clone(), message.clone());
+                }
                 _ => {}
             }
         }
@@ -301,6 +317,17 @@ impl Workspace {
         for id in gone {
             self.forget_session(&id, cx);
         }
+        let changes: Vec<(String, Option<SessionStatus>)> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let before = prev.iter().find(|p| p.id == s.id).map(|p| p.status.clone());
+                (s.id.clone(), before)
+            })
+            .collect();
+        for (id, before) in changes {
+            self.check_attention(&id, before.as_ref(), cx);
+        }
         // Refresh the explorer of sessions whose changed files moved.
         let moved: Vec<String> = self
             .sessions
@@ -331,9 +358,15 @@ impl Workspace {
         let files_moved =
             logic::sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
         let prev_ids = logic::sessions::tab_ids(&self.sessions);
+        let before = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.status.clone());
         if !logic::sessions::apply_update(&mut self.sessions, info, &self.project.id) {
             return;
         }
+        self.check_attention(&id, before.as_ref(), cx);
         if ended {
             self.clock.forget(&id);
             self.forget_session(&id, cx);
@@ -341,6 +374,55 @@ impl Workspace {
             self.mark_dirty(&id);
         }
         self.after_sessions_changed(&prev_ids, cx);
+    }
+
+    /// A session went Idle after working, or started waiting for input:
+    /// unless the user is looking at it (window focused and its tab
+    /// selected), show a toast, and when the window isn't focused also post
+    /// it to the OS notification center and ask the OS to flag the window
+    /// (taskbar flash on Windows, urgency hint on X11, dock bounce on macOS).
+    fn check_attention(
+        &mut self,
+        id: &str,
+        before: Option<&SessionStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        if s.status == SessionStatus::Working {
+            // A new turn: the old notice is stale.
+            self.notices.remove(id);
+        }
+        let Some(why) = agents::attention(before, &s.status) else {
+            return;
+        };
+        let label = self.numbers.label(s);
+        let text = agents::attention_text(&label, why, self.notices.get(id).map(String::as_str));
+        let visible = self.selected.as_deref() == Some(id);
+        let kind = match why {
+            Attention::Done => NotificationType::Success,
+            Attention::NeedsInput => NotificationType::Warning,
+        };
+        let key = SharedString::from(id.to_string());
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let focused = window.is_window_active();
+                if focused && visible {
+                    return;
+                }
+                let mut n = Notification::new()
+                    .message(text)
+                    .with_type(kind)
+                    .id1::<AttentionToast>(key);
+                if !focused {
+                    n = n.in_app_and_system();
+                    window.request_attention();
+                }
+                window.push_notification(n, cx);
+            });
+        });
     }
 
     /// Queue an explorer refresh for a session's worktree (if it is shown).
@@ -363,6 +445,7 @@ impl Workspace {
         {
             self.merge_panel = None;
         }
+        self.notices.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
         };

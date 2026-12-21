@@ -57,10 +57,27 @@ pub fn flatten(
     headers: bool,
     folded: impl Fn(usize) -> bool,
 ) -> Vec<PaintRow> {
+    flatten_visible(files, mode, headers, folded, |_| false)
+}
+
+/// [`flatten`] leaving out the files for which `hidden` is true (e.g. the
+/// "All changes" view filtered to one agent's files).
+pub fn flatten_visible(
+    files: &[FileDiff],
+    mode: DiffMode,
+    headers: bool,
+    folded: impl Fn(usize) -> bool,
+    hidden: impl Fn(usize) -> bool,
+) -> Vec<PaintRow> {
     let mut out = Vec::new();
+    let mut shown = 0;
     for (file, f) in files.iter().enumerate() {
+        if hidden(file) {
+            continue;
+        }
+        shown += 1;
         if headers {
-            if file > 0 {
+            if shown > 1 {
                 out.push(PaintRow::Gap);
             }
             out.push(PaintRow::FileHeader { file });
@@ -682,6 +699,9 @@ mod tests {
         let text = file(vec![hunk(), ctx(1, 1)], vec![]);
         let files = [bin, big, empty, text.clone(), text];
         let rows = flatten(&files, DiffMode::Unified, true, |f| f == 4);
+        // Hidden files leave no header and no gap.
+        let shown = flatten_visible(&files, DiffMode::Unified, true, |_| true, |f| f != 2);
+        assert_eq!(shown, [PaintRow::FileHeader { file: 2 }]);
         assert_eq!(
             rows,
             [

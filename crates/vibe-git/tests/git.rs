@@ -997,3 +997,47 @@ fn push_and_pull_time_out_on_a_hung_remote() {
     assert!(matches!(err, GitError::TimedOut { .. }), "{err:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
+
+#[test]
+fn status_snapshot_lists_uncommitted_paths_with_stamps() {
+    use vibe_git::{StatusSnapshot, main_repo_root, status_changed_since, status_snapshot};
+    let (_tmp, repo, wt) = repo_with_worktree();
+    let StatusSnapshot::Stamps(empty) = status_snapshot(&wt, 10).unwrap() else {
+        panic!("too many");
+    };
+    assert!(empty.is_empty());
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    write(&wt, "dir/new.txt", "x\n");
+    write(&wt, "other.txt", "y\n");
+    let StatusSnapshot::Stamps(snap) = status_snapshot(&wt, 10).unwrap() else {
+        panic!("too many");
+    };
+    let paths: Vec<&str> = snap.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths.len(), 2);
+    assert!(paths.contains(&"dir/new.txt") && paths.contains(&"other.txt"));
+    assert!(snap.iter().all(|(_, s)| *s != 0));
+    assert_eq!(status_snapshot(&wt, 1).unwrap(), StatusSnapshot::TooMany);
+    let mut since = status_changed_since(&wt, start).unwrap();
+    since.sort();
+    assert_eq!(since, ["dir/new.txt", "other.txt"]);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    assert!(status_changed_since(&wt, later).unwrap().is_empty());
+
+    // Both a worktree and the repo itself resolve to the main checkout.
+    let canon = |p: &Path| p.canonicalize().unwrap();
+    assert_eq!(canon(&main_repo_root(&wt).unwrap()), canon(&repo));
+    assert_eq!(canon(&main_repo_root(&repo).unwrap()), canon(&repo));
+}
+
+#[test]
+fn status_snapshot_sees_renames_both_ways() {
+    use vibe_git::{StatusSnapshot, status_snapshot};
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    git(&wt, &["mv", "keep.txt", "moved.txt"]);
+    let StatusSnapshot::Stamps(snap) = status_snapshot(&wt, 10).unwrap() else {
+        panic!("too many");
+    };
+    let mut paths: Vec<&str> = snap.iter().map(|(p, _)| p.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["keep.txt", "moved.txt"]);
+}

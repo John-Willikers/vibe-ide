@@ -1,14 +1,17 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Agent telemetry, without I/O beyond reading a transcript file:
+//!
+//! - [`hook`]: Claude Code hook payloads (what `vibe-hook` forwards) parsed
+//!   into a [`hook::Hook`];
+//! - [`tracker`]: per-session edit attribution ("which agent touched which
+//!   file"), "editing now" state and the status machine;
+//! - [`title`]: session titles from the transcript JSONL, plus helpers for
+//!   the `claude -p` fallback;
+//! - [`settings`]: the per-session `--settings` JSON registering `vibe-hook`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod hook;
+pub mod settings;
+pub mod title;
+pub mod tracker;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use hook::{Hook, HookKind};
+pub use tracker::{BashSnapshot, Outcome, Snapshot, SnapshotNeed, Touched, Tracker, next_status};

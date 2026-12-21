@@ -40,14 +40,14 @@ Decisions you made:
 | 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ✅ Merged (PR #2), 191 tests (2026-12-20 19:58 CST) |
 | 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ✅ Merged (PR #3) |
 | 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ✅ Merged (PR #4) |
-| 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | 🟡 In progress, parallel track (2026-12-20 22:58 CST) |
-| 5 | 💬 Conversation view: chat, images, files, voice | ⬜ |
-| 6 | 🔀 Merge, PR and end-of-session flow | 🟡 In progress, parallel track (2026-12-20 22:58 CST) |
-| 7 | 🌐 Remote over SSH: daemon bootstrap and reconnect | 🟡 In progress, parallel track (2026-12-20 22:58 CST) |
+| 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | 🟡 Approved; rebasing for PR (2026-12-20 23:55 CST) |
+| 5 | 💬 Conversation view: chat, images, files, voice | 🟡 5.3 voice crate in progress (2026-12-20 23:55 CST) |
+| 6 | 🔀 Merge, PR and end-of-session flow | ✅ Merged (PR #6) |
+| 7 | 🌐 Remote over SSH: daemon bootstrap and reconnect | ✅ Merged (PR #5) |
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** three parallel tracks. Phase 7 (remote bootstrap), Phase 4 (telemetry) and Phase 6 (merge/PR), each in its own worktree. (2026-12-20 22:58 CST)
+**Currently working on:** Phase 4 rebase and PR, plus Phase 5 voice crate. Then the Phase 5 chat driver and UI, Phase 8 ACP and Phase 9 polish. (2026-12-20 23:55 CST)
 
 ---
 

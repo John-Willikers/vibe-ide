@@ -98,6 +98,8 @@ pub(crate) struct SpawnSpec<'a> {
     pub cwd: &'a Path,
     /// `PATH` for the process; inherited from the daemon when `None`.
     pub path_env: Option<&'a OsStr>,
+    /// Extra environment variables.
+    pub env: &'a [(String, String)],
 }
 
 pub(crate) struct Runtime {
@@ -472,6 +474,24 @@ impl Runtime {
         lock(&self.proc).running.is_some()
     }
 
+    /// Set the status a running agent reported (through its hooks). Ignored
+    /// while no process runs, so a late hook can't hide an exit. True if
+    /// the status changed.
+    pub fn set_agent_status(&self, status: SessionStatus) -> bool {
+        let mut proc = lock(&self.proc);
+        if proc.running.is_none()
+            || matches!(
+                proc.status,
+                SessionStatus::Ended | SessionStatus::Exited { .. }
+            )
+            || proc.status == status
+        {
+            return false;
+        }
+        proc.status = status;
+        true
+    }
+
     /// Current terminal size as `(cols, rows)`.
     pub fn size(&self) -> (u16, u16) {
         let out = lock(&self.out);
@@ -506,6 +526,9 @@ impl Runtime {
         cmd.env("VIBE_SESSION_ID", &self.session_id);
         if let Some(path) = spec.path_env {
             cmd.env("PATH", path);
+        }
+        for (k, v) in spec.env {
+            cmd.env(k, v);
         }
         let mut child = pair
             .slave
@@ -925,6 +948,7 @@ mod tests {
             args: &args,
             cwd: dir.path(),
             path_env: None,
+            env: &[],
         })
         .unwrap();
         wait_for("exit", Duration::from_secs(5), || {

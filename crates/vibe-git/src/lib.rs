@@ -378,6 +378,89 @@ fn changed(
     }
 }
 
+/// A light snapshot of a worktree's uncommitted changes, for attributing
+/// what a shell command changed: see [`status_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusSnapshot {
+    /// Path (worktree-root relative) -> [`file_stamp`], for every path in
+    /// `git status` (both sides of a rename).
+    Stamps(Vec<(String, u64)>),
+    /// More entries than the limit: no stamps were taken.
+    TooMany,
+}
+
+/// `git status --porcelain -z -uall` plus a stat of each listed path (no
+/// diffs, no blob reads): cheap enough to run before and after every shell
+/// command. Above `limit` entries nothing is stat'ed ([`StatusSnapshot::TooMany`]).
+pub fn status_snapshot(worktree: &Path, limit: usize) -> Result<StatusSnapshot> {
+    let paths = status_paths(worktree)?;
+    if paths.len() > limit {
+        return Ok(StatusSnapshot::TooMany);
+    }
+    Ok(StatusSnapshot::Stamps(
+        paths
+            .into_iter()
+            .map(|p| {
+                let stamp = file_stamp(&worktree.join(&p));
+                (p, stamp)
+            })
+            .collect(),
+    ))
+}
+
+/// Paths in `git status --porcelain -z -uall` (worktree-root relative;
+/// renames give both paths) whose file was modified at or after `since`,
+/// or is gone. The fallback when a snapshot was [`StatusSnapshot::TooMany`].
+pub fn status_changed_since(worktree: &Path, since: std::time::SystemTime) -> Result<Vec<String>> {
+    Ok(status_paths(worktree)?
+        .into_iter()
+        .filter(|p| match fs::symlink_metadata(worktree.join(p)) {
+            Ok(m) => m.modified().is_ok_and(|t| t >= since),
+            Err(_) => true,
+        })
+        .collect())
+}
+
+fn status_paths(worktree: &Path) -> Result<Vec<String>> {
+    let out = run(worktree, &["status", "--porcelain", "-z", "-uall"])?;
+    Ok(parse_porcelain_z(&out))
+}
+
+/// Paths of `git status --porcelain -z` output: `XY path\0`, and for
+/// renames/copies `XY new\0old\0`.
+fn parse_porcelain_z(out: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut it = out.split(|&b| b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = it.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&entry[..2], &entry[3..]);
+        paths.push(String::from_utf8_lossy(path).into_owned());
+        if (xy.contains(&b'R') || xy.contains(&b'C'))
+            && let Some(old) = it.next()
+        {
+            paths.push(String::from_utf8_lossy(old).into_owned());
+        }
+    }
+    paths
+}
+
+/// The main checkout of the repository `dir` belongs to (for a linked
+/// worktree, the repo it was added from): the parent of
+/// `git rev-parse --path-format=absolute --git-common-dir`.
+pub fn main_repo_root(dir: &Path) -> Result<PathBuf> {
+    let out = run(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = PathBuf::from(String::from_utf8_lossy(&out).trim());
+    common
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| GitError::NotARepo(dir.to_path_buf()))
+}
+
 /// [`ChangedFile::stamp`] of a working-tree file: FNV-1a of its mtime (ns)
 /// and size, never 0; 0 when it can't be stat'ed. Symlinks are not followed.
 pub fn file_stamp(path: &Path) -> u64 {

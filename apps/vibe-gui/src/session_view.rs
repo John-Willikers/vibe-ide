@@ -6,7 +6,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, EventEmitter, Hsla, Render, SharedString, Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, EventEmitter, Hsla, Render, SharedString, Subscription,
+    Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable,
@@ -98,13 +99,18 @@ pub fn tone_color(tone: StatusTone, cx: &App) -> Hsla {
     }
 }
 
-/// A small round status dot.
-pub fn status_dot(tone: StatusTone, cx: &App) -> impl IntoElement {
-    div()
+/// A small round status dot; it pulses while the session waits for input.
+pub fn status_dot(tone: StatusTone, cx: &App) -> AnyElement {
+    let dot = div()
         .flex_shrink_0()
         .size(px(8.))
         .rounded_full()
-        .bg(tone_color(tone, cx))
+        .bg(tone_color(tone, cx));
+    if tone == StatusTone::Input {
+        crate::badges::pulsing("status-dot-pulse", dot)
+    } else {
+        dot.into_any_element()
+    }
 }
 
 impl Render for SessionView {

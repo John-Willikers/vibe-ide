@@ -4,5 +4,12 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Agent telemetry: Claude Code hook payloads, edit attribution, status, titles"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vibe-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

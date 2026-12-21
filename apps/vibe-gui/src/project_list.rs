@@ -10,6 +10,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
     notification::Notification,
@@ -63,10 +64,12 @@ impl DialogKind {
         }
     }
 
-    fn request(self, value: String) -> ClientMsg {
+    /// `trust`: the "Trust this folder for Claude Code" box (adding an
+    /// existing folder; a new project is always trusted).
+    fn request(self, value: String, trust: bool) -> ClientMsg {
         match self {
             DialogKind::NewProject => ClientMsg::CreateProject { name: value },
-            DialogKind::AddExisting => ClientMsg::AddExistingProject { path: value },
+            DialogKind::AddExisting => ClientMsg::AddExistingProject { path: value, trust },
         }
     }
 }
@@ -79,6 +82,8 @@ struct Dialog {
     input: Entity<InputState>,
     error: Option<SharedString>,
     busy: bool,
+    /// "Trust this folder for Claude Code" (Add existing only).
+    trust: bool,
     _sub: Subscription,
 }
 
@@ -224,6 +229,7 @@ impl ProjectList {
             input,
             error: None,
             busy: false,
+            trust: true,
             _sub: sub,
         });
         cx.notify();
@@ -261,7 +267,7 @@ impl ProjectList {
         dialog.busy = true;
         dialog.error = None;
         let (id, kind) = (dialog.id, dialog.kind);
-        let fut = backend.project_request(kind.request(value));
+        let fut = backend.project_request(kind.request(value, dialog.trust));
         let token = self.generation.current();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -541,6 +547,24 @@ impl ProjectList {
                 v_flex()
                     .gap_2()
                     .child(Input::new(&dialog.input).disabled(dialog.busy))
+                    .when(kind == DialogKind::AddExisting, |el| {
+                        el.child(
+                            Checkbox::new("dialog-trust")
+                                .label("Trust this folder for Claude Code")
+                                .tooltip(
+                                    "Sessions start without Claude's \"Do you trust this \
+                                     folder?\" prompt",
+                                )
+                                .checked(dialog.trust)
+                                .disabled(dialog.busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(d) = &mut this.dialog {
+                                        d.trust = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
                     .when_some(dialog.error.clone(), |el, err| {
                         el.child(modal::error_line(err, cx))
                     }),

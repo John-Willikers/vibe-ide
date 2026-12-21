@@ -13,6 +13,7 @@
 pub use vibe_config::{agents, config, socket};
 
 pub mod agent_env;
+pub mod claude_trust;
 pub mod error;
 pub mod fsutil;
 pub mod projects;
@@ -24,5 +25,5 @@ pub mod snapshot;
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;
-pub use sessions::{Attachment, CreateOpts, FilesSummary, MergeState, SessionManager};
+pub use sessions::{Attachment, CreateOpts, FilesSummary, HookSetup, MergeState, SessionManager};
 pub use socket::{prepare_socket_path, socket_path};

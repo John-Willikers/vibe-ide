@@ -4,5 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "The `vibed hook` command hook: stdin to the daemon's hook socket, std only"
 
 [dependencies]
+

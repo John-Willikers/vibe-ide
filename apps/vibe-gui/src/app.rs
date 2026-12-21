@@ -816,6 +816,9 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(move |cx: &mut App| {
+            // Before any window or notification (Windows AppUserModelID,
+            // the name OS notifications show).
+            cx.set_app_identity("vibe-ide", "Vibe IDE");
             gpui_component::init(cx);
             crate::terminal::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);

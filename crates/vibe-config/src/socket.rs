@@ -38,6 +38,35 @@ use crate::error::Result;
 /// File name of the socket inside the state dir.
 pub const SOCKET_FILE: &str = "vibed.sock";
 
+/// File name of the hook socket inside the state dir: where `vibe-hook`
+/// (run by agents as a command hook) reports hook events. Its fallbacks
+/// follow the same rules as the main socket's, with a `-hooks` suffix
+/// (`vibed-<hash>-hooks.sock`, `/tmp/vibed-<uid>/<hash>-hooks.sock`).
+pub const HOOK_SOCKET_FILE: &str = "hooks.sock";
+
+/// Which of the daemon's sockets to resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Main,
+    Hooks,
+}
+
+impl Kind {
+    fn file(self) -> &'static str {
+        match self {
+            Kind::Main => SOCKET_FILE,
+            Kind::Hooks => HOOK_SOCKET_FILE,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Kind::Main => "",
+            Kind::Hooks => "-hooks",
+        }
+    }
+}
+
 /// Longest socket path that fits `sun_path`, minus the NUL: 108 bytes on
 /// Linux, 104 on macOS and the BSDs.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -55,7 +84,8 @@ const TMP_BASE: &str = "/tmp";
 /// use [`prepare_socket_path`].
 pub fn socket_path(state_dir: &Path) -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    resolve(
+    resolve_kind(
+        Kind::Main,
         state_dir,
         runtime_dir.as_deref(),
         Path::new(TMP_BASE),
@@ -77,6 +107,24 @@ pub fn prepare_socket_path(state_dir: &Path) -> Result<PathBuf> {
     prepare(state_dir, runtime_dir.as_deref(), Path::new(TMP_BASE))
 }
 
+/// [`prepare_socket_path`] for the hook socket ([`HOOK_SOCKET_FILE`]).
+#[cfg(unix)]
+pub fn prepare_hook_socket_path(state_dir: &Path) -> Result<PathBuf> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    prepare_kind(
+        Kind::Hooks,
+        state_dir,
+        runtime_dir.as_deref(),
+        Path::new(TMP_BASE),
+    )
+}
+
+/// Non-unix: there is no local daemon, so there is no socket to prepare.
+#[cfg(not(unix))]
+pub fn prepare_hook_socket_path(_state_dir: &Path) -> Result<PathBuf> {
+    prepare_socket_path(_state_dir)
+}
+
 /// Non-unix: there is no local daemon, so there is no socket to prepare.
 #[cfg(not(unix))]
 pub fn prepare_socket_path(_state_dir: &Path) -> Result<PathBuf> {
@@ -87,7 +135,17 @@ pub fn prepare_socket_path(_state_dir: &Path) -> Result<PathBuf> {
 
 #[cfg(unix)]
 fn prepare(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path) -> Result<PathBuf> {
-    let r = resolve(state_dir, runtime_dir, tmp_base, euid());
+    prepare_kind(Kind::Main, state_dir, runtime_dir, tmp_base)
+}
+
+#[cfg(unix)]
+fn prepare_kind(
+    kind: Kind,
+    state_dir: &Path,
+    runtime_dir: Option<&Path>,
+    tmp_base: &Path,
+) -> Result<PathBuf> {
+    let r = resolve_kind(kind, state_dir, runtime_dir, tmp_base, euid());
     if let Some(dir) = &r.private_dir {
         ensure_private_owned_dir(dir)?;
     }
@@ -101,8 +159,19 @@ struct Resolved {
     private_dir: Option<PathBuf>,
 }
 
+#[cfg(test)]
 fn resolve(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path, uid: u32) -> Resolved {
-    let direct = state_dir.join(SOCKET_FILE);
+    resolve_kind(Kind::Main, state_dir, runtime_dir, tmp_base, uid)
+}
+
+fn resolve_kind(
+    kind: Kind,
+    state_dir: &Path,
+    runtime_dir: Option<&Path>,
+    tmp_base: &Path,
+    uid: u32,
+) -> Resolved {
+    let direct = state_dir.join(kind.file());
     if fits(&direct) {
         return Resolved {
             path: direct,
@@ -112,7 +181,7 @@ fn resolve(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path, uid: u
     let abs = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
     let hash = format!("{:016x}", fnv1a(abs.as_os_str()));
     if let Some(rt) = runtime_dir.filter(|d| d.is_absolute()) {
-        let p = rt.join(format!("vibed-{hash}.sock"));
+        let p = rt.join(format!("vibed-{hash}{}.sock", kind.suffix()));
         if fits(&p) {
             return Resolved {
                 path: p,
@@ -122,7 +191,7 @@ fn resolve(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path, uid: u
     }
     let dir = tmp_base.join(format!("vibed-{uid}"));
     Resolved {
-        path: dir.join(format!("{hash}.sock")),
+        path: dir.join(format!("{hash}{}.sock", kind.suffix())),
         private_dir: Some(dir),
     }
 }
@@ -280,6 +349,24 @@ mod tests {
         // A plain file in its place is refused too.
         fs::write(&dir, "x").unwrap();
         assert!(prepare(&state, None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn hook_socket_sits_next_to_the_main_one_with_distinct_fallbacks() {
+        let short = Path::new("/home/u/.vibe");
+        let r = resolve_kind(Kind::Hooks, short, None, t(), 1);
+        assert_eq!(r.path, Path::new("/home/u/.vibe/hooks.sock"));
+        let state = deep(200);
+        for runtime in [Some(Path::new("/run/user/1000")), None] {
+            let main = resolve_kind(Kind::Main, &state, runtime, t(), 1000);
+            let hooks = resolve_kind(Kind::Hooks, &state, runtime, t(), 1000);
+            assert_ne!(main.path, hooks.path);
+            assert_eq!(main.path.parent(), hooks.path.parent());
+            assert_eq!(main.private_dir, hooks.private_dir);
+            assert!(fits(&hooks.path));
+            let name = hooks.path.file_name().unwrap().to_str().unwrap();
+            assert!(name.ends_with("-hooks.sock"), "{name}");
+        }
     }
 
     /// A directory owned by someone else (root's `/`) is refused.

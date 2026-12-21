@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod socket;
 
+pub use agents::HookFlavor;
 pub use config::Config;
 pub use error::{ConfigError, Result};
-pub use socket::{prepare_socket_path, socket_path};
+pub use socket::{prepare_hook_socket_path, prepare_socket_path, socket_path};

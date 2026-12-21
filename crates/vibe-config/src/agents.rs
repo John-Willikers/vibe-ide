@@ -11,6 +11,7 @@
 //! [agents.aider]                   # a new agent: `command` is required
 //! command = "aider"
 //! args = []
+//! hooks = "none"                   # "claude" = speaks Claude Code hooks
 //! ```
 //!
 //! `{session_id}` in `args`/`resume_args` is replaced with the session id.
@@ -34,6 +35,21 @@ pub struct AgentSpec {
     /// Arguments to resume a session after its process exited. Falls back
     /// to `args` when empty.
     pub resume_args: Vec<String>,
+    /// Which hook telemetry the agent supports. With [`HookFlavor::Claude`]
+    /// the daemon passes `--settings <file>` registering `vibe-hook` (on
+    /// every start, resume included) to learn status, edits and titles.
+    pub hooks: HookFlavor,
+}
+
+/// Hook telemetry an agent CLI understands (`hooks = "..."` in config.toml).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookFlavor {
+    /// No telemetry: status is just running / exited.
+    #[default]
+    None,
+    /// Claude Code command hooks, registered through `--settings <json file>`.
+    Claude,
 }
 
 impl AgentSpec {
@@ -54,6 +70,7 @@ impl AgentSpec {
                 s("--resume"),
                 s(SESSION_ID_PLACEHOLDER),
             ],
+            hooks: HookFlavor::Claude,
         }
     }
 
@@ -85,6 +102,7 @@ pub(crate) struct AgentOverride {
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
     pub resume_args: Option<Vec<String>>,
+    pub hooks: Option<HookFlavor>,
 }
 
 /// Merge config tables over the built-ins. A new agent must set `command`.
@@ -104,6 +122,9 @@ pub(crate) fn merge_agents(
                 if let Some(r) = o.resume_args {
                     spec.resume_args = r;
                 }
+                if let Some(h) = o.hooks {
+                    spec.hooks = h;
+                }
                 spec
             }
             None => AgentSpec {
@@ -112,6 +133,7 @@ pub(crate) fn merge_agents(
                     .ok_or_else(|| format!("agents.{name}: missing `command`"))?,
                 args: o.args.unwrap_or_default(),
                 resume_args: o.resume_args.unwrap_or_default(),
+                hooks: o.hooks.unwrap_or_default(),
                 name: name.clone(),
             },
         };
@@ -159,6 +181,7 @@ mod tests {
             command: "x".into(),
             args: vec!["--id={session_id}!".into()],
             resume_args: vec![],
+            hooks: HookFlavor::None,
         };
         assert_eq!(spec.render_args("s1", false, &[]), ["--id=s1!"]);
         // Empty resume_args falls back to args.
@@ -181,6 +204,7 @@ mod tests {
                     command: Some("aider".into()),
                     args: Some(vec!["--yes".into()]),
                     resume_args: None,
+                    hooks: None,
                 },
             ),
         ]);
@@ -189,6 +213,9 @@ mod tests {
         assert_eq!(agents["claude"].args, AgentSpec::claude().args);
         assert_eq!(agents["aider"].name, "aider");
         assert_eq!(agents["aider"].args, ["--yes"]);
+        // Claude speaks hooks by default; a new agent doesn't.
+        assert_eq!(agents["claude"].hooks, HookFlavor::Claude);
+        assert_eq!(agents["aider"].hooks, HookFlavor::None);
     }
 
     #[test]

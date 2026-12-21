@@ -5,6 +5,11 @@ mod cli;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
+    // `vibed hook` runs on every agent tool call: skip clap, tokio and the
+    // config entirely and get back to the agent in milliseconds.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("hook")) {
+        vibe_hook::run_and_exit();
+    }
     cli::main()
 }
 

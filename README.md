@@ -52,6 +52,9 @@ install -Dm755 target/release/vibed ~/.vibe/bin/vibed
 
 You can also copy `vibed-linux-x86_64` or `vibed-linux-aarch64` out of a release archive to `~/.vibe/bin/vibed`. After an upgrade, stop the old daemon with `~/.vibe/bin/vibed stop` (sessions are saved; they come back as Exited). The next connection starts the new one.
 
+- **Agent telemetry**: for Claude Code sessions the daemon passes `--settings <file>` registering `vibed hook` (the daemon binary itself) as a command hook, merged with your own hooks, never replacing them. That's how tabs learn which agent or sub-agent edited which file, what's being edited right now, whether the agent is working, idle or waiting for you, and the session's title. Edits made through shell commands are attributed by comparing `git status` before and after each command, so anything else that changes files meanwhile (a dev server, your editor) is credited to that command too.
+- **Claude Code trust**: a project you create in the IDE (or add with "Trust this folder for Claude Code" ticked) is marked trusted in `~/.claude.json`, so its sessions don't stop at Claude's "Do you trust this folder?" prompt. Only that one key is changed. Turn it off with `trust_projects = false`.
+
 - **Projects** are folders in `~/vibed/`. Each session gets a worktree under `~/vibed/.worktrees/`.
 - **Agents** must be on the PATH of your login shell (e.g. `claude` in `~/.local/bin`). When the daemon starts, it reads your login shell's `PATH`, so agents are found the same way they are in a normal terminal.
 - **Config** is optional, in `~/.vibe/config.toml`:
@@ -59,12 +62,18 @@ You can also copy `vibed-linux-x86_64` or `vibed-linux-aarch64` out of a release
 ```toml
 # projects_root = "~/vibed"
 default_agent = "claude"
+# Name untitled Claude sessions after their first turn with a quick
+# `claude -p --model haiku` call (default true).
+# auto_title = true
+# Mark created projects (and added ones you tick) trusted for Claude Code.
+# trust_projects = true
 
 # The built-in claude agent; override any field.
 [agents.claude]
 command = "claude"
 args = ["--dangerously-skip-permissions", "--session-id", "{session_id}"]
 resume_args = ["--dangerously-skip-permissions", "--resume", "{session_id}"]
+hooks = "claude"   # telemetry through `vibed hook`; "none" turns it off
 
 # Any other CLI agent:
 # [agents.aider]

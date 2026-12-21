@@ -22,6 +22,16 @@ pub struct Config {
     pub default_agent: String,
     /// Built-in agents merged with `[agents.<name>]` tables.
     pub agents: BTreeMap<String, AgentSpec>,
+    /// When a hook-enabled session has no title after its first turn, ask
+    /// the agent CLI for a short one (`claude -p --model haiku ...`, in the
+    /// background). Default `true`.
+    pub auto_title: bool,
+    /// Mark projects as trusted for Claude Code (`~/.claude.json`) when the
+    /// user consents in the IDE: creating a project there, or adding an
+    /// existing one with "Trust this folder" ticked. Sessions of a trusted
+    /// project then start without Claude's "trust this folder?" prompt.
+    /// Default `true`.
+    pub trust_projects: bool,
 }
 
 /// On-disk shape of `<state_dir>/config.toml`. Every field is optional;
@@ -30,6 +40,8 @@ pub struct Config {
 struct ConfigFile {
     projects_root: Option<String>,
     default_agent: Option<String>,
+    auto_title: Option<bool>,
+    trust_projects: Option<bool>,
     #[serde(default)]
     agents: BTreeMap<String, AgentOverride>,
 }
@@ -42,6 +54,8 @@ impl Config {
             state_dir,
             default_agent: agents::DEFAULT_AGENT.to_string(),
             agents: agents::builtin_agents(),
+            auto_title: true,
+            trust_projects: true,
         }
     }
 
@@ -81,6 +95,12 @@ impl Config {
         if let Some(name) = file.default_agent {
             config.default_agent = name;
         }
+        if let Some(auto) = file.auto_title {
+            config.auto_title = auto;
+        }
+        if let Some(trust) = file.trust_projects {
+            config.trust_projects = trust;
+        }
         if !config.agents.contains_key(&config.default_agent) {
             return Err(ConfigError::Invalid(format!(
                 "default_agent {:?} is not a configured agent",
@@ -97,6 +117,13 @@ impl Config {
     /// (no local daemon there).
     pub fn socket_path(&self) -> Result<PathBuf> {
         crate::socket::prepare_socket_path(&self.state_dir)
+    }
+
+    /// The socket `vibe-hook` reports agent hook events to, prepared like
+    /// [`socket_path`](Self::socket_path) (`<state_dir>/hooks.sock`, or a
+    /// short fallback).
+    pub fn hook_socket_path(&self) -> Result<PathBuf> {
+        crate::socket::prepare_hook_socket_path(&self.state_dir)
     }
 
     /// `projects_root/.worktrees`.

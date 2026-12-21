@@ -42,12 +42,13 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    ChangedFile, ClientMsg, DiffMode, DiffRow, ErrorCode, FileDiff, FileStatus, RowKind, ServerMsg,
-    SplitRow,
+    AgentRef, ChangedFile, ClientMsg, DiffMode, DiffRow, ErrorCode, FileDiff, FileStatus, RowKind,
+    ServerMsg, SplitRow,
 };
 use vibe_transport::TransportError;
 
 use crate::backend::{Backend, error_text};
+use crate::logic::agents;
 use crate::logic::files::{self, FileTone};
 use crate::logic::{Debounce, Generation};
 
@@ -166,6 +167,10 @@ pub struct DiffView {
     focus_pending: bool,
     /// A `scroll_to_row` the list hasn't laid out yet.
     pending_top: Option<usize>,
+    /// The session's changed files (with their agents), as last pushed.
+    changed: Vec<ChangedFile>,
+    /// "All changes" shows only files this agent touched.
+    agent_filter: Option<AgentRef>,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffView {}
@@ -223,6 +228,8 @@ impl DiffView {
             focus: cx.focus_handle(),
             focus_pending: true,
             pending_top: None,
+            changed: changed.to_vec(),
+            agent_filter: None,
         };
         v.fetch(cx);
         v
@@ -257,6 +264,13 @@ impl DiffView {
     /// The session's changed files moved: refetch (debounced) what
     /// changed, by counts, status or content stamp.
     pub fn on_files(&mut self, changed: &[ChangedFile], cx: &mut Context<Self>) {
+        if self.changed != changed {
+            self.changed = changed.to_vec();
+            if self.agent_filter.is_some() {
+                self.rebuild_rows();
+            }
+            cx.notify();
+        }
         let sig = model::signature(changed, self.target.path());
         if sig == self.signature {
             return;
@@ -476,13 +490,34 @@ impl DiffView {
     fn rebuild_rows(&mut self) {
         let files = &self.files;
         let folded = &self.folded;
-        self.rows = model::flatten(
+        self.rows = model::flatten_visible(
             files,
             self.files_mode,
             self.target == DiffTarget::All,
             |i| folded.contains(&files[i].path),
+            |i| self.is_hidden(&files[i].path),
         );
         self.painted.borrow_mut().clear();
+    }
+
+    /// Left out by the agent filter ("All changes" only).
+    fn is_hidden(&self, path: &str) -> bool {
+        match (&self.target, &self.agent_filter) {
+            (DiffTarget::All, Some(a)) => !agents::touched_by(&self.changed, path, &a.id),
+            _ => false,
+        }
+    }
+
+    /// Show only `agent`'s files, or everything again if it was the filter.
+    fn toggle_agent_filter(&mut self, agent: AgentRef, cx: &mut Context<Self>) {
+        self.agent_filter = if self.agent_filter.as_ref() == Some(&agent) {
+            None
+        } else {
+            Some(agent)
+        };
+        self.rebuild_rows();
+        self.scroll_to_row(0);
+        cx.notify();
     }
 
     fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
@@ -760,6 +795,7 @@ impl DiffView {
     // ---- rendering -----------------------------------------------------------
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let agent_filter = (self.target == DiffTarget::All).then(|| self.render_agent_filter(cx));
         let theme = cx.theme();
         let mut left = h_flex().gap_2().min_w_0().flex_1();
         match &self.target {
@@ -784,11 +820,14 @@ impl DiffView {
                 }
             }
             DiffTarget::All => {
-                let (a, d) = self
-                    .stats
+                let visible: Vec<usize> = (0..self.files.len())
+                    .filter(|&i| !self.is_hidden(&self.files[i].path))
+                    .collect();
+                let (a, d) = visible
                     .iter()
+                    .filter_map(|&i| self.stats.get(i))
                     .fold((0, 0), |(a, d), (x, y)| (a + x, d + y));
-                let n = self.files.len();
+                let n = visible.len();
                 left = left
                     .child(
                         div()
@@ -803,6 +842,7 @@ impl DiffView {
                             .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
                     )
                     .child(churn(a, d, cx));
+                left = left.children(agent_filter);
             }
         }
         if (self.fetching || !self.expanding.is_empty()) && matches!(self.load, Load::Ready) {
@@ -893,6 +933,48 @@ impl DiffView {
             .child(left)
             .child(right)
             .into_any_element()
+    }
+
+    /// "All changes": one badge per agent that touched a file; clicking
+    /// one shows only that agent's files (clicking it again, all files).
+    fn render_agent_filter(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let list = agents::session_agents(&self.changed);
+        let mut row = h_flex().gap_1().flex_shrink_0();
+        if list.is_empty() {
+            return row.into_any_element();
+        }
+        row = row.child(div().text_xs().text_color(theme.muted_foreground).child(
+            if self.agent_filter.is_some() {
+                "Only:"
+            } else {
+                "Agents:"
+            },
+        ));
+        for (i, a) in list.into_iter().enumerate() {
+            let on = self.agent_filter.as_ref() == Some(&a);
+            let dim = self.agent_filter.is_some() && !on;
+            let agent = a.clone();
+            row = row.child(
+                div()
+                    .id(("diff-agent-filter", i))
+                    .p(px(2.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(on, |el| el.border_1().border_color(theme.foreground))
+                    .when(dim, |el| el.opacity(0.4))
+                    .hover(|st| st.bg(theme.secondary_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_agent_filter(agent.clone(), cx)
+                    }))
+                    .child(crate::badges::agent_badge(
+                        ("diff-agent-badge", i),
+                        &a,
+                        false,
+                    )),
+            );
+        }
+        row.into_any_element()
     }
 
     /// Centered placeholder for a single file that has no rows.
