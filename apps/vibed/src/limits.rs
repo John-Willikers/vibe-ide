@@ -109,7 +109,6 @@ impl Limits {
     }
 
     /// Every change from now on (the current value counts as seen).
-    #[allow(dead_code)] // relayed to clients in the next change
     pub fn subscribe(&self) -> watch::Receiver<UsageLimits> {
         self.tx.subscribe()
     }

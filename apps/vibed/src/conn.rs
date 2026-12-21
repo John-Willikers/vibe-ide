@@ -259,6 +259,10 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
             update_client,
             out.clone(),
         )));
+        let _limits = AbortOnDrop(tokio::spawn(forward_limits(
+            Arc::clone(&state.limits),
+            out.clone(),
+        )));
         conn.run(&mut reader).await;
         // Dropping `conn` and `_updates` aborts pumps and request tasks,
         // releasing their queue senders.
@@ -1112,6 +1116,21 @@ async fn forward_update_info(
             .control(None, ServerMsg::UpdateInfo(Box::new(info)))
             .await
         {
+            return;
+        }
+    }
+}
+
+/// Push `UsageLimits` now and whenever they change. A client that falls
+/// behind only gets the latest value.
+async fn forward_limits(limits: Arc<crate::limits::Limits>, out: Out) {
+    let mut rx = limits.subscribe();
+    loop {
+        let v = rx.borrow_and_update().clone();
+        if !out.control(None, ServerMsg::UsageLimits(v)).await {
+            return;
+        }
+        if rx.changed().await.is_err() {
             return;
         }
     }
