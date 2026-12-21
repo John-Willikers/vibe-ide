@@ -101,12 +101,20 @@ impl ProjectManager {
             });
         }
         for ext in &reg.external {
-            if ext.path.is_dir() {
+            // An internal folder with the same id wins; don't list it twice.
+            let shadowed = out.iter().any(|r| r.id == ext.id);
+            if !shadowed && ext.path.is_dir() {
                 out.push(external_resolved(ext));
             }
         }
 
-        let mut infos: Vec<_> = out.into_iter().map(|r| self.info(r, &reg)).collect();
+        let mut infos: Vec<_> = out
+            .into_iter()
+            .map(|r| {
+                let last = reg.last_opened.get(&r.id).copied();
+                self.info(r, last)
+            })
+            .collect();
         infos.sort_by(|a, b| {
             b.last_opened
                 .cmp(&a.last_opened)
@@ -175,43 +183,51 @@ impl ProjectManager {
             return Err(CoreError::NotAGitRepo(canon));
         }
 
-        let mut reg = self.lock();
-        // Re-check under the lock: another caller may have raced us here.
-        if let Some(existing) = reg.external.iter().find(|e| e.path == canon) {
-            let r = external_resolved(existing);
-            return Ok(self.info(r, &reg));
-        }
-        let id = self.unique_external_id(&reg, &canon);
-        let mut next = reg.clone();
-        next.external.push(ExternalEntry {
-            id: id.clone(),
-            path: canon.clone(),
-        });
-        self.persist(&next)?;
-        *reg = next;
-        let r = Resolved {
-            id,
-            name: display_name(&canon),
-            path: canon,
-            external: true,
+        let (resolved, last) = {
+            let mut reg = self.lock();
+            // Re-check under the lock: another caller may have raced us here.
+            if let Some(existing) = reg.external.iter().find(|e| e.path == canon) {
+                let last = reg.last_opened.get(&existing.id).copied();
+                (external_resolved(existing), last)
+            } else {
+                let id = self.unique_external_id(&reg, &canon);
+                let mut next = reg.clone();
+                next.external.push(ExternalEntry {
+                    id: id.clone(),
+                    path: canon.clone(),
+                });
+                self.persist(&next)?;
+                *reg = next;
+                let r = Resolved {
+                    id,
+                    name: display_name(&canon),
+                    path: canon,
+                    external: true,
+                };
+                (r, None)
+            }
         };
-        Ok(self.info(r, &reg))
+        // Git runs outside the lock.
+        Ok(self.info(resolved, last))
     }
 
     pub fn get(&self, id: &str) -> Result<ProjectInfo> {
         let reg = self.lock().clone();
         let r = self.resolve(id, &reg)?;
-        Ok(self.info(r, &reg))
+        let last = reg.last_opened.get(&r.id).copied();
+        Ok(self.info(r, last))
     }
 
     /// [`get`](Self::get) and record that the project was opened now.
     pub fn open(&self, id: &str) -> Result<ProjectInfo> {
-        self.resolve(id, &self.lock().clone())?;
+        let snapshot = self.lock().clone();
+        self.resolve(id, &snapshot)?;
         self.touch(id)
     }
 
     pub fn path_of(&self, id: &str) -> Result<PathBuf> {
-        Ok(self.resolve(id, &self.lock().clone())?.path)
+        let snapshot = self.lock().clone();
+        Ok(self.resolve(id, &snapshot)?.path)
     }
 
     // ------------------------------------------------------------ internals
@@ -249,15 +265,12 @@ impl ProjectManager {
             .ok_or_else(|| CoreError::NotFound(id.to_string()))
     }
 
-    fn info(&self, r: Resolved, reg: &Registry) -> ProjectInfo {
-        // A broken repo shouldn't hide the project; it just shows no branch.
-        let branch = if self.git.is_repo(&r.path) {
-            self.git.current_branch(&r.path).ok().flatten()
-        } else {
-            None
-        };
+    /// Runs git; never call with the registry lock held.
+    fn info(&self, r: Resolved, last_opened: Option<i64>) -> ProjectInfo {
+        // Non-repos and broken repos still show up, just without a branch.
+        let branch = self.git.current_branch(&r.path).ok().flatten();
         ProjectInfo {
-            last_opened: reg.last_opened.get(&r.id).copied(),
+            last_opened,
             id: r.id,
             name: r.name,
             path: r.path.to_string_lossy().into_owned(),
@@ -269,13 +282,17 @@ impl ProjectManager {
 
     /// Set `last_opened[id] = now`, persist, and return the project.
     fn touch(&self, id: &str) -> Result<ProjectInfo> {
-        let mut reg = self.lock();
-        let mut next = reg.clone();
-        next.last_opened.insert(id.to_string(), now());
-        self.persist(&next)?;
-        *reg = next;
-        let r = self.resolve(id, &reg)?;
-        Ok(self.info(r, &reg))
+        let ts = now();
+        let snapshot = {
+            let mut reg = self.lock();
+            let mut next = reg.clone();
+            next.last_opened.insert(id.to_string(), ts);
+            self.persist(&next)?;
+            *reg = next;
+            reg.clone()
+        };
+        let r = self.resolve(id, &snapshot)?;
+        Ok(self.info(r, Some(ts)))
     }
 
     /// `ext-<basename>`, then `-2`, `-3`, ... until it clashes with neither a
@@ -325,9 +342,11 @@ fn external_resolved(e: &ExternalEntry) -> Resolved {
     }
 }
 
-/// Rules for names of new projects.
+/// Rules for names of new projects. The `ext-` prefix is reserved for
+/// external project ids.
 fn validate_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
+        && !name.starts_with(EXTERNAL_PREFIX)
         && name.len() <= MAX_NAME_LEN
         && !name.starts_with('.')
         && !name.starts_with('-')

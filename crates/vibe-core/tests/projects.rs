@@ -324,8 +324,69 @@ fn add_existing_rejects_root_and_hidden_dirs_in_root() {
     let m = f.manager();
     let wt = f.root.path().join(".worktrees/x");
     CliGit.init_repo(&wt).unwrap();
-    assert!(m.add_existing(f.root.path()).is_err());
-    assert!(m.add_existing(&wt).is_err());
+    assert!(matches!(
+        m.add_existing(f.root.path()),
+        Err(CoreError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        m.add_existing(&wt),
+        Err(CoreError::InvalidPath { .. })
+    ));
+}
+
+#[test]
+fn add_existing_deeper_path_in_root_resolves_to_project() {
+    let f = Fixture::new();
+    let m = f.manager();
+    m.create("inner").unwrap();
+    let src = f.root.path().join("inner/src");
+    fs::create_dir_all(&src).unwrap();
+    let p = m.add_existing(&src).unwrap();
+    assert_eq!(p.id, "inner");
+    assert!(!p.external);
+}
+
+#[test]
+fn add_existing_leaves_last_opened_unset() {
+    let f = Fixture::new();
+    let outside = TempDir::new().unwrap();
+    let m = f.manager();
+    let p = m
+        .add_existing(&external_repo(outside.path(), "fresh"))
+        .unwrap();
+    assert_eq!(p.last_opened, None);
+    assert_eq!(m.get(&p.id).unwrap().last_opened, None);
+}
+
+#[test]
+fn ext_prefix_is_reserved_for_external_projects() {
+    let f = Fixture::new();
+    let m = f.manager();
+    assert!(matches!(
+        m.create("ext-foo"),
+        Err(CoreError::InvalidName(_))
+    ));
+    // "extfoo" / "ext" alone are fine.
+    m.create("ext").unwrap();
+    m.create("extfoo").unwrap();
+}
+
+#[test]
+fn external_colliding_with_internal_folder_is_listed_once() {
+    let f = Fixture::new();
+    let outside = TempDir::new().unwrap();
+    let m = f.manager();
+    let p = m
+        .add_existing(&external_repo(outside.path(), "foo"))
+        .unwrap();
+    assert_eq!(p.id, "ext-foo");
+    // Someone makes a same-named folder in the root by hand afterwards.
+    CliGit.init_repo(&f.root.path().join("ext-foo")).unwrap();
+
+    let list = m.list().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].id, "ext-foo");
+    assert!(!list[0].external, "the internal folder wins: {list:?}");
 }
 
 #[test]
