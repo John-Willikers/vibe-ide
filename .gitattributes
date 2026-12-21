@@ -1,0 +1,2 @@
+# Raw terminal recordings: never convert line endings (Windows checkouts).
+*.pty binary
