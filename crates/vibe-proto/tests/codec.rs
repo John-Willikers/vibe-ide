@@ -1310,7 +1310,7 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_13() {
+fn protocol_version_is_14() {
     assert_eq!(PROTOCOL_VERSION, 14);
 }
 
