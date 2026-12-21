@@ -1,0 +1,69 @@
+# 🚀 Vibe IDE: MVP Push, Phases 4–9
+
+> Parent plan: [`2026-12-21-vibe-ide-foundation.md`](2026-12-21-vibe-ide-foundation.md). Executed with subagent-driven development: one implementer per task, then a spec review and a quality review. Each track runs in its own worktree and branch, and merges through its own PR.
+> Author: John-Willikers. Times are America/Chicago. The user runs the GUI on **Windows** with `--remote <host>`; `vibed` runs on the Linux server.
+
+## 🗺️ Order and parallelism
+1. Finish **Phase 3** (diffs) and merge it.
+2. In parallel, from master:
+   - **Track C: 🌐 Phase 7, remote bootstrap.** Goes first in importance, so each new GUI build keeps the server's daemon at a matching version without manual steps.
+   - **Track A: 🕵️ Phase 4, agent telemetry.**
+   - **Track B: 🔀 Phase 6, merge and PR.**
+3. **💬 Phase 5, conversation view**, after A, since it reuses the hook events.
+4. **🤖 Phase 8, ACP adapters.**
+5. **✨ Phase 9, polish and packaging.**
+
+Protocol rule: each track appends new enum variants at the end and bumps `PROTOCOL_VERSION`. Conflicts get resolved at merge time, with one more version bump if needed.
+
+## 🌐 Phase 7: Remote bootstrap (Track C)
+| # | Task | Status |
+|---|---|---|
+| 7.1 | 📦 **CI and releases ship a Linux `vibed` with every GUI build.** It's built with zigbuild against glibc 2.31 and named `vibed-linux-x86_64` (plus an aarch64 build), and it sits next to `vibe-gui.exe` / `vibe-gui`. | ⬜ |
+| 7.2 | 🚚 **Bootstrap in the GUI.**<br>• Probe: `ssh host 'uname -sm; ~/.vibe/bin/vibed --version'`.<br>• If the daemon is missing or its version differs, upload the matching binary with `ssh host 'cat > ~/.vibe/bin/vibed.new'`, `chmod +x`, and swap it in atomically.<br>• Ask the old daemon to shut down gracefully. Sessions persist and come back as Exited, ready to resume.<br>• Progress shows in the Connecting screen. | ⬜ |
+| 7.3 | 🔁 **Reconnect with backoff** (1 s → 30 s, plus a manual button). Every terminal re-attaches from its offset, and a status pill in the title bar shows the connection state. | ⬜ |
+| 7.4 | 🖥️ **Host picker.** On launch with no flags, show a "Connect" screen listing the hosts in `~/.ssh/config`, the last-used hosts, and "This computer" (on non-Windows). Remember the last choice. | ⬜ |
+
+## 🕵️ Phase 4: Agent telemetry (Track A)
+| # | Task | Status |
+|---|---|---|
+| 4.1 | 🪝 **`vibe-hook` binary.** It reads the hook JSON from stdin, sends it to the daemon socket with the session token, and returns within milliseconds; on failure it exits 0 silently. `vibed` generates a per-session `--settings` JSON registering it for PreToolUse, PostToolUse, SubagentStart, SubagentStop, Stop, Notification, SessionStart and UserPromptSubmit. The hooks are re-passed on every resume. | ⬜ |
+| 4.2 | 🧭 **Attribution and status in the daemon.**<br>• Edits with no `agent_id` belong to the main agent; otherwise to `agent_id`/`agent_type`.<br>• Each `ChangedFile.agents` list is filled in. Bash edits are attributed by comparing a git status snapshot before and after; parallel Bash runs mark the file uncertain.<br>• Session status comes from the hooks: Working on UserPromptSubmit or PreToolUse, NeedsInput on Notification(permission_prompt / idle_prompt), Idle on Stop.<br>• `AgentEvent` gets pushed to clients. | ⬜ |
+| 4.3 | 🏷️ **Titles.** The terminal's OSC title is already used in the GUI. Add a daemon-side title from the transcript JSONL (`agent-name`, then `ai-title`), with a cheap `claude -p --model haiku` fallback. | ⬜ |
+| 4.4 | 🎯 **GUI badges.**<br>• A pulsing "editing now" dot on file tabs and in the explorer (PreToolUse → PostToolUse).<br>• Agent badges in a color per agent, with a tooltip naming the agent type. Clicking one filters the diff to that agent's hunks; record hunks per tool_use (stretch goal).<br>• A real status dot on each session tab. A desktop notification and a tab flash on Stop or NeedsInput when the window isn't focused. | ⬜ |
+
+## 🔀 Phase 6: Merge and PR (Track B)
+| # | Task | Status |
+|---|---|---|
+| 6.1 | 🛰️ **Daemon merge.** `Merge{session_id, strategy}` runs:<br>• **Pre-check:** `git merge-tree --write-tree` against base, returning the conflict list.<br>• **Local:** auto-commit the uncommitted work with a message from the title (optional, asked in the UI), then `merge --no-ff` in the main checkout.<br>• **PR:** push the branch, then `gh pr create --base <base> --head <branch> --title --body`, returning the PR url and number.<br>• Also add `PrStatus{session}` (gh pr view --json) and `MergePr`. | ⬜ |
+| 6.2 | 🔚 **End of session.** After a successful merge (or a PR merged), stop the agent, remove the worktree and branch, and archive the session; it stays listed as archived with its title and PR link. | ⬜ |
+| 6.3 | 🖥️ **"Ready to merge" panel in the GUI.**<br>• A button in the session header opens a panel with the diff stats, the commit message or PR title/body (pre-filled from the session title and changed files), a Local / GitHub PR choice (PR only when a remote exists), the conflict pre-check result, and Merge.<br>• For a PR: show the link, the checks status, and a "Merge PR" button.<br>• On success, close the tab with a toast. | ⬜ |
+
+## 💬 Phase 5: Conversation view
+| # | Task | Status |
+|---|---|---|
+| 5.1 | 🛰️ **Chat driver in the daemon.** Runs `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --resume <id> --dangerously-skip-permissions --settings <hooks>`. `SwitchView` stops the PTY process with SIGINT and resumes the session in chat mode, or the reverse; there is a per-session lock. `ChatSend` takes blocks (text, image base64, file). Events are normalized to `AgentEvent` (MessageDelta, ToolStart/End, TurnDone). `Interrupt` is supported. | ⬜ |
+| 5.2 | 🖥️ **Chat UI.**<br>• Message list: markdown (gpui-component), streaming deltas, collapsible tool-call cards that link to the diff, and sub-agent threads.<br>• Composer: multi-line input, paste or drop images, attach files (uploaded into the worktree), and send / stop.<br>• A Console/Chat toggle per session. | ⬜ |
+| 5.3 | 🎤 **Voice.** `vibe-voice` on the GUI side uses cpal to capture audio. Transcription is through an API (OpenAI-compatible endpoint plus key in settings) by default, with local whisper-rs as an optional feature. A push-to-talk mic button fills in the composer. | ⬜ |
+
+## 🤖 Phase 8: Model-agnostic
+| # | Task | Status |
+|---|---|---|
+| 8.1 | **`AcpAdapter`** using agent-client-protocol 5.9, for agents that support it: Gemini CLI, OpenCode, Codex via `codex-acp`, and Claude via `claude-agent-acp`. Maps ACP session updates to `AgentEvent` and file edits to attribution. Chat-only (no PTY), or a PTY with the CLI's own TUI. | ⬜ |
+| 8.2 | **Agent registry UI.** Settings to add or edit agents (name, command, args, protocol pty or acp, icon). A per-project default agent. The UI gates features on each agent's capabilities. | ⬜ |
+
+## ✨ Phase 9: Polish
+| # | Task | Status |
+|---|---|---|
+| 9.1 | ⚙️ **Settings screen:** font, font size, theme (dark/light), scrollback, default agent and its args, voice provider. Also a keybindings file and a command palette (Ctrl+Shift+P). | ⬜ |
+| 9.2 | 📦 **Packaging:** a Windows installer (MSI via cargo-wix, or a zip with an icon), a macOS .app bundle, a Linux tarball. App icon. A release workflow on `v*` tags. | ⬜ |
+| 9.3 | 🧹 **Cleanup:** remove unused workspace dependencies; tidy the docs. | ⬜ |
+
+## ✅ MVP definition of done
+From Windows, `vibe-gui.exe --remote host` lets you:
+1. Pick a project, then open two Claude sessions.
+2. Watch the file tabs update with agent badges and status.
+3. Switch a session to chat and send a screenshot.
+4. Review the diffs.
+5. Merge one session locally and open a PR from the other.
+
+The sessions end cleanly. A new GUI build upgrades the server daemon by itself.

@@ -38,8 +38,8 @@ Decisions you made:
 |---|---|---|
 | 0 | 🧱 Repo bootstrap and workspace skeleton | ✅ Merged (PR #1) |
 | 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ✅ Merged (PR #2), 191 tests (2026-12-20 19:58 CST) |
-| 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | 🟡 2.1 ✅ 2.2 ✅ 2.3 🔍 2.4 🔨 (2026-12-20 20:36 CST) |
-| 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ⬜ |
+| 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ✅ Merged (PR #3) |
+| 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | 🟡 Review fixes in progress (2026-12-20 22:43 CST) |
 | 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | ⬜ |
 | 5 | 💬 Conversation view: chat, images, files, voice | ⬜ |
 | 6 | 🔀 Merge, PR and end-of-session flow | ⬜ |
@@ -47,7 +47,7 @@ Decisions you made:
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** Phase 2. Workspace screen (2.3) is in review. Live terminal view (2.4) is being built, including a run of real Claude Code inside it. (2026-12-20 20:36 CST)
+**Currently working on:** pushing to the MVP. Phase 3 is being finished; Phases 7, 4 and 6 run next in parallel. See [mvp-remaining-phases](2026-12-21-mvp-remaining-phases.md). (2026-12-20 22:43 CST)
 
 ---
 
