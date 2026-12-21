@@ -787,7 +787,7 @@ mod tests {
         // The grandchild ignores SIGHUP and holds the PTY slave for 8 s.
         let args = vec![
             "-c".to_string(),
-            "trap '' HUP; sleep 8 & printf hi; exit 0".to_string(),
+            "trap '' HUP; sleep 8 & echo $! > pid; printf hi; exit 0".to_string(),
         ];
         rt.spawn(SpawnSpec {
             command: "sh",
@@ -807,5 +807,13 @@ mod tests {
             DRAIN_GRACE + Duration::from_secs(2),
             || weak.upgrade().is_none(),
         );
+        // Don't leave the background job behind.
+        let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: plain syscall; `pid` is our still-running grandchild.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 }
