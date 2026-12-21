@@ -83,6 +83,9 @@ pub struct AcpMapper {
     msg: Option<OpenMsg>,
     tools: HashMap<String, Tool>,
     next_write: u64,
+    next_turn: u64,
+    /// The hook id of the running turn's worktree-wide "Bash" run.
+    turn: Option<String>,
 }
 
 fn is_edit(kind: Option<acp::ToolKind>) -> bool {
@@ -119,6 +122,8 @@ impl AcpMapper {
             msg: None,
             tools: HashMap::new(),
             next_write: 0,
+            next_turn: 0,
+            turn: None,
         }
     }
 
@@ -496,6 +501,31 @@ impl AcpMapper {
         out
     }
 
+    /// A turn starts: a worktree-wide `Bash` run, so the daemon snapshots
+    /// the worktree now and at [`end_turn`](Self::end_turn), and credits
+    /// every file that changed in between (and wasn't attributed through a
+    /// file edit) to the agent. Agents run shell commands themselves, so
+    /// that's how their shell edits are seen. Caveat as for Claude's Bash
+    /// runs: other changes made during the turn are credited too.
+    pub fn begin_turn(&mut self) -> Vec<Value> {
+        self.next_turn += 1;
+        let id = format!("acp-turn-{}-{}", self.prefix, self.next_turn);
+        self.turn = Some(id.clone());
+        vec![self.turn_hook("PreToolUse", &id)]
+    }
+
+    fn turn_hook(&self, event: &str, id: &str) -> Value {
+        json!({
+            "hook_event_name": event,
+            "tool_name": "Bash",
+            "tool_use_id": id,
+            "tool_input": { "command": format!("({} turn)", self.agent) },
+            "agent_id": "main",
+            "agent_type": self.agent,
+            "cwd": self.cwd,
+        })
+    }
+
     /// The agent wrote `path` through `fs/write_text_file`: attribute it
     /// (a `Write` that starts and ends at once).
     pub fn file_written(&mut self, path: &Path) -> Vec<Value> {
@@ -537,6 +567,9 @@ impl AcpMapper {
         }
         self.tools.clear();
         self.close_message(&mut out);
+        if let Some(id) = self.turn.take() {
+            out.hooks.push(self.turn_hook("PostToolUse", &id));
+        }
         out.hooks.push(self.stop_hook());
         let (subtype, interrupted, is_error) = match (&stop, &error) {
             (_, Some(_)) => ("error".to_string(), false, true),
@@ -750,6 +783,17 @@ mod tests {
             .map(|h| h["hook_event_name"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["PostToolUseFailure", "Stop"]);
+        // A turn is a worktree-wide Bash run, ended before `Stop`.
+        let pre = m.begin_turn();
+        assert_eq!(pre[0]["tool_name"], "Bash");
+        assert_eq!(pre[0]["hook_event_name"], "PreToolUse");
+        let ended = m.end_turn(Some(acp::StopReason::EndTurn), None, 1);
+        assert_eq!(ended.hooks[0]["tool_use_id"], pre[0]["tool_use_id"]);
+        assert_eq!(ended.hooks[0]["hook_event_name"], "PostToolUse");
+        assert_eq!(ended.hooks[1]["hook_event_name"], "Stop");
+        let hook = vibe_agent::Hook::parse(&pre[0]).unwrap();
+        assert!(hook.is_tool("Bash"));
+        assert_eq!(hook.agent.kind, "gemini");
         match end.events.last().unwrap() {
             ChatEvent::TurnResult(r) => {
                 assert!(r.interrupted);

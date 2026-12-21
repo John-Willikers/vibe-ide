@@ -15,6 +15,7 @@ unknown id fails like a real agent's would.
   "escape" fs/write_text_file outside the worktree; says what the client answered
   "read"   fs/read_text_file hello.txt and echo it
   "plan"   a plan update
+  "shell"  writes shell.txt itself (like a shell command), as an execute call
   "die"    a chunk, then exit with code 3 mid-turn
   else     a thought, then "pong" (+ " IMAGE_OK" / " FILE_OK <uri>" for
            image / resource_link blocks)
@@ -24,6 +25,7 @@ Every turn but "slow"/"die" ends with stopReason end_turn.
 import json
 import os
 import sys
+import time
 
 args = sys.argv[1:]
 DIR = args[args.index("--dir") + 1]
@@ -151,6 +153,18 @@ def prompt(msg):
         r = request("fs/read_text_file",
                     {"sessionId": sid, "path": os.path.join(cwd, "hello.txt")})
         chunk(sid, "read: " + r.get("result", {}).get("content", repr(r.get("error"))))
+        return {"stopReason": "end_turn"}
+    if "shell" in text:
+        time.sleep(0.3)  # "thinking": the turn's before-snapshot is taken
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_sh",
+                     "title": "echo > shell.txt", "kind": "execute",
+                     "status": "in_progress",
+                     "rawInput": {"command": "echo from shell > shell.txt"}})
+        with open(os.path.join(cwd, "shell.txt"), "w") as f:
+            f.write("from shell\n")
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_sh",
+                     "status": "completed", "rawOutput": ""})
+        chunk(sid, "shelled")
         return {"stopReason": "end_turn"}
     if "plan" in text:
         update(sid, {"sessionUpdate": "plan", "entries": [

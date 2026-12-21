@@ -746,6 +746,13 @@ impl AcpRuntime {
                 }
             };
             let blocks = prompt_blocks(&prompt.blocks, images, agent_name);
+            // Before the prompt: the "before" snapshot of the turn's
+            // worktree-wide run is taken while the agent is still thinking.
+            let hooks = lock(&shared.mapper).begin_turn();
+            self.emit(Mapped {
+                hooks,
+                ..Mapped::default()
+            });
             *lock(&shared.turn) = Some(Instant::now());
             let request = cx
                 .send_request(acp::PromptRequest::new(session.clone(), blocks))

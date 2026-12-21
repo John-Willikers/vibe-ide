@@ -481,7 +481,10 @@ async fn acp_session_chats_edits_and_attributes() {
         .await;
     assert!(s.editing.is_empty(), "{:?}", s.editing);
     let started = w
-        .event("ToolStart", |e| matches!(e, AgentEvent::ToolStart { .. }))
+        .event(
+            "ToolStart",
+            |e| matches!(e, AgentEvent::ToolStart { tool_name, .. } if tool_name == "Write"),
+        )
         .await;
     assert!(
         matches!(&started, AgentEvent::ToolStart { agent, paths, .. }
@@ -514,6 +517,28 @@ async fn acp_session_chats_edits_and_attributes() {
         _ => unreachable!(),
     }
     w.turn(5).await;
+
+    // Files the agent changes itself (shell commands) are credited to it
+    // too: the turn is one worktree-wide run.
+    send(&c, &sid, text("run a shell command")).await;
+    w.text("shelled").await;
+    w.turn(6).await;
+    w.until("shell.txt attributed", |s| {
+        s.files
+            .iter()
+            .any(|f| f.path == "shell.txt" && f.agents == [fake.clone()])
+    })
+    .await;
+    let bash = w
+        .chat(
+            "the shell call",
+            |e| matches!(e, ChatEvent::ToolUse { name, .. } if name == "Bash"),
+        )
+        .await;
+    assert!(
+        matches!(&bash, ChatEvent::ToolUse { input_json, .. } if input_json.contains("echo from shell")),
+        "{bash:?}"
+    );
 
     // Chat only.
     let code = fails(
@@ -551,7 +576,7 @@ async fn acp_session_chats_edits_and_attributes() {
                 .iter()
                 .filter(|e| matches!(e.event, ChatEvent::TurnResult(_)))
                 .count();
-            assert_eq!(results, 5);
+            assert_eq!(results, 6);
         }
         other => panic!("{other:?}"),
     }
