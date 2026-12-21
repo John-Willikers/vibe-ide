@@ -1,7 +1,13 @@
 //! Where the daemon's unix socket lives for a given state dir.
 //!
+//! Unix only in practice: on other platforms [`socket_path`] still returns
+//! the nominal `<state_dir>/vibed.sock` for display, but
+//! [`prepare_socket_path`] fails (there is no local daemon there yet; use a
+//! remote one over ssh).
+//!
 //! Normally `<state_dir>/vibed.sock`. A unix socket path must fit in
-//! `sockaddr_un.sun_path` (108 bytes on Linux, including the NUL), so when
+//! `sockaddr_un.sun_path` (108 bytes on Linux, 104 on macOS, including the
+//! NUL), so when
 //! that path is too long the socket moves to a short, per-state-dir path:
 //!
 //! - `$XDG_RUNTIME_DIR/vibed-<hash>.sock` (a per-user 0700 dir), or
@@ -21,18 +27,25 @@
 //! path itself on the daemon's host.
 
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 
 /// File name of the socket inside the state dir.
 pub const SOCKET_FILE: &str = "vibed.sock";
 
-/// Longest socket path that fits `sun_path` (108 bytes minus the NUL).
+/// Longest socket path that fits `sun_path`, minus the NUL: 108 bytes on
+/// Linux, 104 on macOS and the BSDs.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const MAX_SOCKET_PATH: usize = 107;
+/// Longest socket path that fits `sun_path`, minus the NUL: 108 bytes on
+/// Linux, 104 on macOS and the BSDs.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const MAX_SOCKET_PATH: usize = 103;
 
 /// Base directory of the last-resort fallback.
 const TMP_BASE: &str = "/tmp";
@@ -58,11 +71,21 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
 /// instead of trusting a socket another user could have planted. Creating
 /// the directory from a client is deliberate: whoever creates it first owns
 /// it, so it is safer for us to claim it than to leave the name free.
+#[cfg(unix)]
 pub fn prepare_socket_path(state_dir: &Path) -> Result<PathBuf> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     prepare(state_dir, runtime_dir.as_deref(), Path::new(TMP_BASE))
 }
 
+/// Non-unix: there is no local daemon, so there is no socket to prepare.
+#[cfg(not(unix))]
+pub fn prepare_socket_path(_state_dir: &Path) -> Result<PathBuf> {
+    Err(crate::error::ConfigError::Unsupported(
+        "local daemon not supported on this platform yet; use --remote HOST".into(),
+    ))
+}
+
+#[cfg(unix)]
 fn prepare(state_dir: &Path, runtime_dir: Option<&Path>, tmp_base: &Path) -> Result<PathBuf> {
     let r = resolve(state_dir, runtime_dir, tmp_base, euid());
     if let Some(dir) = &r.private_dir {
@@ -110,20 +133,31 @@ fn fits(p: &Path) -> bool {
 
 /// 64-bit FNV-1a: tiny and stable across builds (unlike `DefaultHasher`).
 fn fnv1a(s: &OsStr) -> u64 {
-    s.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    // Raw bytes on unix, so the hash (and thus the path) is unchanged there.
+    s.as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
 }
 
+#[cfg(unix)]
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// Non-unix: only names the (never used) `/tmp` fallback dir.
+#[cfg(not(unix))]
+fn euid() -> u32 {
+    0
 }
 
 /// Create `dir` with mode 0700 if missing; otherwise require that it is a
 /// real directory (not a symlink), owned by us, with no group/other
 /// permissions. An existing open directory is an error rather than being
 /// tightened: something may already have been planted in it.
+#[cfg(unix)]
 fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
@@ -132,7 +166,7 @@ fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
     }
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(CoreError::Config(format!(
+        return Err(crate::error::ConfigError::Invalid(format!(
             "{} must be a directory owned by uid {} with mode 0700; \
              remove it or set XDG_RUNTIME_DIR",
             dir.display(),
@@ -142,7 +176,7 @@ fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

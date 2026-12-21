@@ -4,5 +4,55 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Vibe IDE desktop GUI (gpui): talks to vibed over vibe-transport"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibe-gui"
+path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+# Syntax highlighting for the read-only file view: the languages
+# logic::files::language_for_path maps to (json comes with `tree-sitter`).
+gpui-component = { workspace = true, features = [
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-make",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
+gpui-kit-assets.workspace = true
+log.workspace = true
+tokio.workspace = true
+vibe-config.workspace = true
+vibe-proto.workspace = true
+vibe-term.workspace = true
+vibe-transport.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# In-process daemon for the backend integration test (the daemon is unix-only).
+[target.'cfg(unix)'.dev-dependencies]
+vibed.workspace = true

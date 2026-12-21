@@ -1,0 +1,138 @@
+name: Release
+
+# Push a tag like `v0.1.0` to build every platform and publish a GitHub
+# Release. Run it by hand (workflow_dispatch) to get the archives as
+# workflow artifacts without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GUI only: the daemon is unix-only. Console subsystem on purpose:
+          # the ssh child process needs a console to attach to.
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          # Cross-compiled on the Apple Silicon runner.
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          # The GUI is built natively; vibed with cargo-zigbuild against
+          # glibc 2.31 so it runs on servers as old as Ubuntu 20.04.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: System libraries for gpui
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype6-dev libasound2-dev \
+            libx11-xcb-dev libxcb-xkb-dev
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui -p vibed
+
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: |
+          pip3 install --user cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p vibe-gui
+          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.31 -p vibed
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="vibe-ide-${{ matrix.name }}"
+          out="dist/$name"
+          mkdir -p "$out"
+          bin="target/${{ matrix.target }}/release"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            cp "$bin/vibe-gui.exe" "$out/"
+          else
+            cp "$bin/vibe-gui" "$bin/vibed" "$out/"
+          fi
+          cat > "$out/README.txt" <<'EOF'
+          Vibe IDE - https://github.com/John-Willikers/vibe-ide
+
+          vibe-gui   the desktop app
+          vibed      the daemon (Linux/macOS only)
+
+          Remote (any OS): put vibed on the server at ~/.vibe/bin/vibed, then
+            vibe-gui --remote <ssh-host>
+          where <ssh-host> is a host or alias from your ssh config (the same
+          name you use with VS Code Remote-SSH). Key-based ssh auth is required.
+
+          Local (Linux/macOS): run vibe-gui; it starts the vibed next to it.
+
+          macOS: if Gatekeeper blocks it, run
+            xattr -d com.apple.quarantine vibe-gui vibed
+          Windows: SmartScreen may warn on first run: More info -> Run anyway.
+          EOF
+          cd dist
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            7z a "$name.zip" "$name" >/dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-ide-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

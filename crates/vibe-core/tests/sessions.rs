@@ -2,6 +2,7 @@
 //! running small `sh` scripts as fake agents.
 //!
 //! Like `tests/projects.rs`, git is pointed at an empty global config.
+#![cfg(unix)] // the daemon is unix-only
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -296,6 +297,70 @@ fn unknown_agent_and_project_are_errors_and_leave_nothing_behind() {
     let err = sm.create("missing", opts("echo")).unwrap_err();
     assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
     assert!(sm.list(None).is_empty());
+}
+
+/// A manager whose "fake" agent runs `vibe-fake-agent`, a script that
+/// exists only in the returned bin dir.
+fn fake_agent_manager(fx: &Fixture) -> (SessionManager, TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = TempDir::new().unwrap();
+    let script = bin.path().join("vibe-fake-agent");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'FAKE:%s|\\n' \"$PATH\"\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = fx.config();
+    config.agents.insert(
+        "fake".into(),
+        AgentSpec {
+            name: "fake".into(),
+            command: "vibe-fake-agent".into(),
+            args: vec![],
+            resume_args: vec![],
+        },
+    );
+    let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
+    (sm, bin)
+}
+
+#[test]
+fn agent_found_only_in_the_injected_path_is_spawned_with_it() {
+    let fx = Fixture::new();
+    let (sm, bin) = fake_agent_manager(&fx);
+    let path = format!("{}:/usr/bin:/bin", bin.path().display());
+    let sm = sm.with_agent_path(path.clone().into());
+    let info = sm.create("proj", opts("fake")).unwrap();
+    wait_output(&sm, &info.id, &format!("FAKE:{path}|"));
+
+    // Restart resolves it the same way.
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    wait_until("second FAKE line", || {
+        full_output(&sm, &info.id)
+            .windows(5)
+            .filter(|w| w == b"FAKE:")
+            .count()
+            >= 2
+    });
+}
+
+#[test]
+fn missing_agent_command_is_a_clear_error_and_leaves_nothing_behind() {
+    let fx = Fixture::new();
+    let (sm, _bin) = fake_agent_manager(&fx);
+    // Not in the daemon's own PATH either.
+    let sm = sm.with_agent_path("/nonexistent-a:/nonexistent-b".into());
+    let err = sm.create("proj", opts("fake")).unwrap_err();
+    assert!(matches!(err, CoreError::AgentNotFound { .. }), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "agent command `vibe-fake-agent` not found on PATH \
+         (searched: /nonexistent-a:/nonexistent-b)"
+    );
+    assert!(sm.list(None).is_empty());
+    assert_eq!(git(&fx.project_path(), &["branch", "--list", "vibe/*"]), "");
 }
 
 #[test]
@@ -717,48 +782,6 @@ fn corrupted_sessions_file_is_an_error() {
     let fx = Fixture::new();
     std::fs::write(fx.state.path().join("sessions.json"), "{nope").unwrap();
     assert!(SessionManager::new(fx.config(), fx.projects.clone(), Arc::new(CliGit)).is_err());
-}
-
-// ------------------------------------------------------------------ config
-
-#[test]
-fn default_config_launches_claude_skipping_permissions() {
-    let c = Config::for_dirs("/r".into(), "/s".into());
-    assert_eq!(c.default_agent, "claude");
-    let args = c.agents["claude"].render_args("SID", false, &[]);
-    assert_eq!(c.agents["claude"].command, "claude");
-    assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
-    let i = args.iter().position(|a| a == "--session-id").unwrap();
-    assert_eq!(args[i + 1], "SID");
-}
-
-#[test]
-fn config_toml_agents_merge_over_builtins() {
-    let text = r#"
-        projects_root = "/tmp/x"
-        default_agent = "aider"
-
-        [agents.aider]
-        command = "aider"
-        args = ["--yes", "{session_id}"]
-
-        [agents.claude]
-        command = "/opt/bin/claude"
-    "#;
-    let c = Config::parse(Path::new("/s"), text).unwrap();
-    assert_eq!(c.default_agent, "aider");
-    assert_eq!(
-        c.agents["aider"].render_args("S", false, &[]),
-        ["--yes", "S"]
-    );
-    assert_eq!(c.agents["claude"].command, "/opt/bin/claude");
-    assert_eq!(c.agents["claude"].args, AgentSpec::claude().args);
-}
-
-#[test]
-fn config_rejects_unknown_default_agent_and_commandless_agent() {
-    assert!(Config::parse(Path::new("/s"), "default_agent = \"ghost\"").is_err());
-    assert!(Config::parse(Path::new("/s"), "[agents.x]\nargs = []").is_err());
 }
 
 // ------------------------------------------------- terminal query replies

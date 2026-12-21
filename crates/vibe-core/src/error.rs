@@ -28,6 +28,8 @@ pub enum CoreError {
     NotRunning(String),
     #[error("unknown agent {0:?}")]
     UnknownAgent(String),
+    #[error("agent command `{command}` not found on PATH (searched: {searched})")]
+    AgentNotFound { command: String, searched: String },
     #[error("pty error: {0}")]
     Pty(String),
     #[error("session state error: {0}")]
@@ -39,3 +41,14 @@ pub enum CoreError {
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+impl From<vibe_config::ConfigError> for CoreError {
+    fn from(e: vibe_config::ConfigError) -> Self {
+        match e {
+            vibe_config::ConfigError::Io(e) => CoreError::Io(e),
+            vibe_config::ConfigError::Invalid(m) | vibe_config::ConfigError::Unsupported(m) => {
+                CoreError::Config(m)
+            }
+        }
+    }
+}

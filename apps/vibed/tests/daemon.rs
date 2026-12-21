@@ -4,6 +4,7 @@
 //! Every test gets its own temp dir holding the state dir and the projects
 //! root, so nothing touches the real `~/.vibe` or `~/vibed`. Git is pointed
 //! at an empty global config, as in vibe-core's tests.
+#![cfg(unix)] // the daemon is unix-only
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -1431,11 +1432,15 @@ async fn long_state_dir_uses_a_short_socket_path() {
     let root = tmp.path().join("projects");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("config.toml"), config_toml(&root)).unwrap();
-    assert!(state.join(vibed::SOCKET_FILE).as_os_str().len() > 107);
+    assert!(state.join(vibed::SOCKET_FILE).as_os_str().len() > vibed::MAX_SOCKET_PATH);
 
     let server = vibed::Server::bind(&state).await.unwrap();
     let sock = server.socket_path().to_path_buf();
-    assert!(sock.as_os_str().len() <= 107, "{}", sock.display());
+    assert!(
+        sock.as_os_str().len() <= vibed::MAX_SOCKET_PATH,
+        "{}",
+        sock.display()
+    );
     assert!(!sock.starts_with(&state));
     assert_eq!(sock, vibed::socket_path(&state));
     let (stop, rx) = oneshot::channel::<()>();

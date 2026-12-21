@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::agents::{self, AgentOverride, AgentSpec};
-use crate::error::{CoreError, Result};
+use crate::error::{ConfigError, Result};
 
 /// Name of the folder under the projects root holding session worktrees.
 pub const WORKTREES_DIR: &str = ".worktrees";
@@ -71,18 +71,18 @@ impl Config {
     /// Build a config from `config.toml` text without touching the disk.
     pub fn parse(state_dir: &Path, toml_text: &str) -> Result<Self> {
         let file: ConfigFile =
-            toml::from_str(toml_text).map_err(|e| CoreError::Config(e.to_string()))?;
+            toml::from_str(toml_text).map_err(|e| ConfigError::Invalid(e.to_string()))?;
         let projects_root = match file.projects_root {
             Some(p) => expand_tilde(&p)?,
             None => home()?.join("vibed"),
         };
         let mut config = Self::for_dirs(projects_root, state_dir.to_path_buf());
-        config.agents = agents::merge_agents(file.agents).map_err(CoreError::Config)?;
+        config.agents = agents::merge_agents(file.agents).map_err(ConfigError::Invalid)?;
         if let Some(name) = file.default_agent {
             config.default_agent = name;
         }
         if !config.agents.contains_key(&config.default_agent) {
-            return Err(CoreError::Config(format!(
+            return Err(ConfigError::Invalid(format!(
                 "default_agent {:?} is not a configured agent",
                 config.default_agent
             )));
@@ -93,7 +93,8 @@ impl Config {
     /// The daemon socket to bind or connect to for this state dir, via
     /// [`crate::socket::prepare_socket_path`]: if it is the `/tmp` fallback,
     /// its directory is created 0700 if missing and must otherwise be ours
-    /// and private, else this errors.
+    /// and private, else this errors. Always an error on non-unix platforms
+    /// (no local daemon there).
     pub fn socket_path(&self) -> Result<PathBuf> {
         crate::socket::prepare_socket_path(&self.state_dir)
     }
@@ -118,6 +119,7 @@ impl Config {
 
 /// `mkdir -p` with mode 0700 for newly created dirs; chmod 0700 the leaf
 /// if it already exists with any group/other permission bits.
+#[cfg(unix)]
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new()
@@ -131,8 +133,15 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Non-unix: no permission bits to manage; just `mkdir -p`.
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
+
 fn home() -> Result<PathBuf> {
-    dirs::home_dir().ok_or_else(|| CoreError::Config("cannot determine home directory".into()))
+    dirs::home_dir().ok_or_else(|| ConfigError::Invalid("cannot determine home directory".into()))
 }
 
 /// Expand a leading `~` or `~/`; other paths are returned unchanged.
@@ -146,7 +155,7 @@ fn expand_tilde(p: &str) -> Result<PathBuf> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

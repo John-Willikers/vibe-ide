@@ -1,0 +1,452 @@
+//! The Workspace screen for one project:
+//!
+//! ```text
+//! ┌ ← Back  host › project ──────────────── ⎇ branch ● status ┐
+//! │ EXPLORER     │ [● Session 1 ×] [● Session 2 ×]  ＋        │  row 1: sessions
+//! │ ▸ src        │ U newfile.txt  M README.md +1             │  row 2: changed files
+//! │   README.md  │                                           │
+//! │              │  session panel / read-only file view      │
+//! └──────────────┴───────────────────────────────────────────┘
+//! ```
+//!
+//! The explorer lists the selected session's worktree (or the project root
+//! when there is no session) lazily via `ListDir`, one cached tree per
+//! scope. Session tabs follow `ListSessions`, `SessionUpdated` and
+//! unsolicited `Sessions` pushes. Pure rules live in [`crate::logic`].
+//!
+//! This module holds the state and the daemon message handling; the rest
+//! is split by area: [`sessions`] (create / restart / stop / end requests),
+//! [`explorer`] (`ListDir` trees and refreshes), [`center`] (the session
+//! panel or a file view), [`dialogs`] and [`chrome`] (header and tab rows).
+
+mod center;
+mod chrome;
+mod dialogs;
+mod explorer;
+mod sessions;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyWindowHandle, Context, Entity, EventEmitter, Render, SharedString, Task, Window, div, px,
+};
+use gpui_component::{
+    ActiveTheme, WindowExt,
+    notification::Notification,
+    resizable::{h_resizable, resizable_panel},
+    v_flex,
+};
+use vibe_proto::{ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo, SessionStatus};
+
+use crate::backend::{Backend, error_text};
+use crate::events::PtyChunk;
+use crate::logic::explorer::ExplorerTree;
+use crate::logic::sessions::{SessionNumbers, UpdateClock};
+use crate::logic::{self, Debounce, Generation};
+use crate::session_view::{SessionView, SessionViewEvent};
+use crate::terminal::TerminalRouter;
+
+use center::Center;
+use dialogs::Dialog;
+use sessions::SessionAction;
+
+/// Delay before the second `ListSessions` after a reconnect.
+const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
+const MONO: &str = "DejaVu Sans Mono";
+
+/// Emitted to the app shell.
+#[derive(Debug, Clone)]
+pub enum WorkspaceEvent {
+    /// Back to the project list.
+    Back,
+}
+
+pub struct Workspace {
+    /// For toasts from async results.
+    window: AnyWindowHandle,
+    backend: Option<Backend>,
+    host: String,
+    agents: Vec<SharedString>,
+    default_agent: SharedString,
+    project: ProjectInfo,
+    /// Tabs: this project's live sessions in creation order.
+    sessions: Vec<SessionInfo>,
+    numbers: SessionNumbers,
+    sessions_loaded: bool,
+    sessions_error: Option<SharedString>,
+    selected: Option<String>,
+    center: Center,
+    /// One lazily loaded tree per scope.
+    trees: HashMap<FileScope, ExplorerTree>,
+    session_views: HashMap<String, Entity<SessionView>>,
+    /// Routes PTY channels to the session views' terminals.
+    terminals: TerminalRouter,
+    dialog: Option<Dialog>,
+    next_dialog_id: u64,
+    creating: bool,
+    /// Bumped on reconnect; async results from an older connection are dropped.
+    generation: Generation,
+    /// Scopes whose open folders should be re-listed (debounced).
+    dirty_scopes: HashSet<FileScope>,
+    refresh_debounce: Debounce,
+    refresh_task: Option<Task<()>>,
+    /// Orders request replies against pushes (see `UpdateClock`).
+    clock: UpdateClock,
+    /// Second `ListSessions` once a reconnect has settled.
+    resync_task: Option<Task<()>>,
+}
+
+/// Where a `SessionInfo` came from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// A daemon push (`SessionUpdated` / `Sessions`) or a local fact:
+    /// always the newest view.
+    Push,
+    /// The reply to a request sent at this clock stamp; ignored for
+    /// sessions updated since.
+    Reply(u64),
+}
+
+impl EventEmitter<WorkspaceEvent> for Workspace {}
+
+impl Workspace {
+    pub fn new(
+        backend: Backend,
+        project: ProjectInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let welcome = backend.welcome().clone();
+        let mut ws = Self {
+            window: window.window_handle(),
+            host: welcome.host.clone(),
+            agents: welcome
+                .agents
+                .iter()
+                .map(|a| SharedString::from(a.name.clone()))
+                .collect(),
+            default_agent: welcome.default_agent.clone().into(),
+            terminals: TerminalRouter::new(Some(backend.clone())),
+            backend: Some(backend),
+            project,
+            sessions: Vec::new(),
+            numbers: SessionNumbers::default(),
+            sessions_loaded: false,
+            sessions_error: None,
+            selected: None,
+            center: Center::Session,
+            trees: HashMap::new(),
+            session_views: HashMap::new(),
+            dialog: None,
+            next_dialog_id: 0,
+            creating: false,
+            generation: Generation::default(),
+            dirty_scopes: HashSet::new(),
+            refresh_debounce: Debounce::default(),
+            refresh_task: None,
+            clock: UpdateClock::default(),
+            resync_task: None,
+        };
+        ws.load_sessions(cx);
+        ws.ensure_explorer(cx);
+        ws
+    }
+
+    pub fn project(&self) -> &ProjectInfo {
+        &self.project
+    }
+
+    /// New connection (or none while disconnected). On reconnect the
+    /// sessions and every open folder are reloaded.
+    pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
+        self.generation.bump();
+        self.refresh_task = None;
+        self.refresh_debounce.cancel();
+        self.creating = false;
+        if let Some(d) = &mut self.dialog {
+            match d {
+                Dialog::NewSession(d) => d.busy = false,
+                Dialog::EndSession(d) => d.busy = false,
+            }
+        }
+        let reconnected = backend.is_some();
+        self.backend = backend;
+        // Terminals re-attach from their last offsets.
+        self.terminals.set_backend(self.backend.clone(), cx);
+        self.resync_task = None;
+        if reconnected {
+            self.load_sessions(cx);
+            // Pushes that raced the reconnect (e.g. a session created just
+            // before it) are picked up by a second listing once it settles.
+            let token = self.generation.current();
+            self.resync_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RESYNC_AFTER_RECONNECT).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation.is_current(token) {
+                        this.load_sessions(cx);
+                    }
+                });
+            }));
+            let scopes: Vec<FileScope> = self.trees.keys().cloned().collect();
+            self.dirty_scopes.extend(scopes);
+            self.refresh_dirty(cx);
+            self.ensure_explorer(cx);
+        }
+        cx.notify();
+    }
+
+    // ---- sessions --------------------------------------------------------
+
+    fn load_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let fut = b.request(ClientMsg::ListSessions {
+            project_id: Some(self.project.id.clone()),
+        });
+        let token = self.generation.current();
+        let stamp = self.clock.stamp();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                this.sessions_loaded = true;
+                match reply {
+                    Ok(ServerMsg::Sessions(list)) => {
+                        this.sessions_error = None;
+                        this.replace_sessions(list, Source::Reply(stamp), cx);
+                    }
+                    Ok(other) => {
+                        this.sessions_error = Some(format!("unexpected reply: {other:?}").into())
+                    }
+                    Err(e) => this.sessions_error = Some(error_text(&e).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// PTY output for one channel (one batch): to its session's terminal.
+    pub fn dispatch_pty(&mut self, channel: u32, chunks: Vec<PtyChunk>, cx: &mut Context<Self>) {
+        self.terminals.dispatch(channel, chunks, cx);
+    }
+
+    /// Stream resets (unsolicited `Attached`) in `msgs`. The app applies
+    /// these before the batch's PTY bytes.
+    pub fn reset_streams(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
+        self.terminals.on_server_msgs(msgs, cx);
+    }
+
+    /// Unsolicited daemon messages routed here by the app.
+    pub fn on_server_msgs(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
+        for msg in msgs {
+            match msg {
+                ServerMsg::SessionUpdated(info) => {
+                    self.apply_session(info.clone(), Source::Push, cx)
+                }
+                ServerMsg::Sessions(list) => self.replace_sessions(list.clone(), Source::Push, cx),
+                _ => {}
+            }
+        }
+    }
+
+    fn replace_sessions(&mut self, all: Vec<SessionInfo>, source: Source, cx: &mut Context<Self>) {
+        let next = match source {
+            Source::Push => {
+                for s in all.iter().filter(|s| s.project_id == self.project.id) {
+                    self.clock.mark(&s.id);
+                }
+                logic::sessions::tab_sessions(all, &self.project.id)
+            }
+            Source::Reply(stamp) => logic::sessions::merge_reply_list(
+                &self.sessions,
+                all,
+                &self.project.id,
+                &self.clock,
+                stamp,
+            ),
+        };
+        let gone: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| !next.iter().any(|n| n.id == s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        let prev = std::mem::replace(&mut self.sessions, next);
+        for id in gone {
+            self.forget_session(&id);
+        }
+        // Refresh the explorer of sessions whose changed files moved.
+        let moved: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| logic::sessions::files_changed(prev.iter().find(|p| p.id == s.id), s))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in moved {
+            self.mark_dirty(&id);
+        }
+        let prev_ids = logic::sessions::tab_ids(&prev);
+        self.after_sessions_changed(&prev_ids, cx);
+    }
+
+    fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
+        if info.project_id != self.project.id {
+            return;
+        }
+        if let Source::Reply(stamp) = source
+            && self.clock.is_stale(&info.id, stamp)
+        {
+            // A push newer than this reply already arrived.
+            return;
+        }
+        self.clock.mark(&info.id);
+        let id = info.id.clone();
+        let ended = info.status == SessionStatus::Ended;
+        let files_moved =
+            logic::sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
+        let prev_ids = logic::sessions::tab_ids(&self.sessions);
+        if !logic::sessions::apply_update(&mut self.sessions, info, &self.project.id) {
+            return;
+        }
+        if ended {
+            self.clock.forget(&id);
+            self.forget_session(&id);
+        } else if files_moved {
+            self.mark_dirty(&id);
+        }
+        self.after_sessions_changed(&prev_ids, cx);
+    }
+
+    /// Queue an explorer refresh for a session's worktree (if it is shown).
+    fn mark_dirty(&mut self, session_id: &str) {
+        let key = FileScope::Session {
+            session_id: session_id.to_string(),
+        };
+        if self.trees.contains_key(&key) {
+            self.dirty_scopes.insert(key);
+        }
+    }
+
+    fn forget_session(&mut self, id: &str) {
+        self.session_views.remove(id);
+        let key = FileScope::Session {
+            session_id: id.to_string(),
+        };
+        self.trees.remove(&key);
+        self.dirty_scopes.remove(&key);
+        if let Center::File(fv) = &self.center
+            && fv.scope == key
+        {
+            self.center = Center::Session;
+        }
+    }
+
+    fn after_sessions_changed(&mut self, prev: &[String], cx: &mut Context<Self>) {
+        self.numbers.assign(&self.sessions);
+        for s in self.sessions.clone() {
+            // Views (and their terminals) exist as soon as the session does.
+            let view = self.session_view(&s, cx);
+            let label = self.numbers.label(&s);
+            view.update(cx, |v, cx| v.set_info(s, label, cx));
+        }
+        let next = logic::sessions::reselect(self.selected.as_deref(), prev, &self.sessions);
+        if next != self.selected {
+            self.selected = next;
+            self.center = Center::Session;
+            self.ensure_explorer(cx);
+        }
+        self.schedule_refresh(cx);
+        cx.notify();
+    }
+
+    fn selected_session(&self) -> Option<&SessionInfo> {
+        let id = self.selected.as_deref()?;
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(v) = self.session_views.get(&id) {
+            v.update(cx, |v, cx| v.request_focus(cx));
+        }
+        self.selected = Some(id);
+        self.center = Center::Session;
+        self.ensure_explorer(cx);
+        cx.notify();
+    }
+
+    fn session_view(&mut self, s: &SessionInfo, cx: &mut Context<Self>) -> Entity<SessionView> {
+        if let Some(v) = self.session_views.get(&s.id) {
+            return v.clone();
+        }
+        let label = self.numbers.label(s);
+        let info = s.clone();
+        let router = self.terminals.clone();
+        let view = cx.new(|cx| SessionView::new(info, label, router, cx));
+        cx.subscribe(&view, |this, _, ev: &SessionViewEvent, cx| match ev {
+            SessionViewEvent::Restart(id) => {
+                this.session_action(SessionAction::Restart, id.clone(), cx)
+            }
+            SessionViewEvent::Title(id, title) => {
+                if this.numbers.set_term_title(id, title.as_deref()) {
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        self.session_views.insert(s.id.clone(), view.clone());
+        view
+    }
+
+    /// Show an error toast. Works from any context (deferred to the window).
+    fn toast_later(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let msg = msg.into();
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(msg), cx)
+            });
+        });
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.render_header(cx);
+        let explorer = self.render_explorer(cx);
+        let session_tabs = self.render_session_tabs(cx);
+        let file_tabs = self.render_file_tabs(cx);
+        let center = self.render_center(cx);
+        let dialog = self.render_dialog(cx);
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .relative()
+            .child(header)
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("workspace-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(260.))
+                                .size_range(px(160.)..px(560.))
+                                .child(explorer),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                v_flex()
+                                    .size_full()
+                                    .bg(theme.background)
+                                    .child(session_tabs)
+                                    .child(file_tabs)
+                                    .child(div().flex_1().min_h_0().child(center)),
+                            ),
+                        ),
+                ),
+            )
+            .children(dialog)
+    }
+}

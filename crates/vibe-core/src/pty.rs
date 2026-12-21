@@ -16,6 +16,7 @@
 //!
 //! Lock order when nested: `proc` before `out` before a reply queue.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -91,9 +92,12 @@ pub struct Attachment {
 
 /// What to run.
 pub(crate) struct SpawnSpec<'a> {
-    pub command: &'a str,
+    /// Program to run; resolved to an absolute path by the caller.
+    pub command: &'a OsStr,
     pub args: &'a [String],
     pub cwd: &'a Path,
+    /// `PATH` for the process; inherited from the daemon when `None`.
+    pub path_env: Option<&'a OsStr>,
 }
 
 pub(crate) struct Runtime {
@@ -363,6 +367,7 @@ fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
 }
 
 /// Close-on-exec pipe as (read end, write end).
+#[cfg(target_os = "linux")]
 fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` is a valid 2-element array for pipe2 to fill.
@@ -371,6 +376,28 @@ fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: both are freshly created descriptors owned by us.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Close-on-exec pipe as (read end, write end). No `pipe2` here (macOS):
+/// `pipe` then `FD_CLOEXEC`. Not atomic against a concurrent fork+exec in
+/// another thread, which could inherit the fds for that instant; harmless
+/// here (the pipe only wakes a poll loop).
+#[cfg(not(target_os = "linux"))]
+fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe to fill.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both are freshly created descriptors owned by us.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [&r, &w] {
+        // SAFETY: fcntl on a valid owned fd; takes no pointers.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((r, w))
 }
 
 /// Block until `pid` has exited, without reaping it.
@@ -477,6 +504,9 @@ impl Runtime {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("VIBE_SESSION_ID", &self.session_id);
+        if let Some(path) = spec.path_env {
+            cmd.env("PATH", path);
+        }
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -891,9 +921,10 @@ mod tests {
             "trap '' HUP; sleep 8 & echo $! > pid; printf hi; exit 0".to_string(),
         ];
         rt.spawn(SpawnSpec {
-            command: "sh",
+            command: OsStr::new("sh"),
             args: &args,
             cwd: dir.path(),
+            path_env: None,
         })
         .unwrap();
         wait_for("exit", Duration::from_secs(5), || {

@@ -6,6 +6,7 @@
 //! until [`SessionManager::restart`] resumes them.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -97,6 +98,9 @@ pub struct SessionManager {
     projects: Arc<ProjectManager>,
     git: Arc<dyn GitBackend>,
     ring_capacity: usize,
+    /// `PATH` agents are looked up in and run with; the daemon's own when
+    /// `None`. See [`with_agent_path`](Self::with_agent_path).
+    agent_path: Option<OsString>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
 }
 
@@ -124,6 +128,7 @@ impl SessionManager {
             projects,
             git,
             ring_capacity: DEFAULT_RING_CAPACITY,
+            agent_path: None,
             sessions: Mutex::new(sessions),
         };
         if manager.lock().len() != total {
@@ -152,6 +157,36 @@ impl SessionManager {
         self
     }
 
+    /// `PATH` to find agent commands in and to give agents (vibed passes
+    /// [`crate::agent_env::resolve_agent_path`]). Without it the daemon's
+    /// own `PATH` is searched and inherited.
+    pub fn with_agent_path(mut self, path: OsString) -> Self {
+        self.agent_path = Some(path);
+        self
+    }
+
+    /// The agent `PATH` set with [`with_agent_path`](Self::with_agent_path).
+    pub fn agent_path(&self) -> Option<&OsStr> {
+        self.agent_path.as_deref()
+    }
+
+    /// `command` as an absolute path (unless it already contains `/`),
+    /// looked up in the agent `PATH`.
+    fn resolve_command(&self, command: &str) -> Result<PathBuf> {
+        let own;
+        let path = match &self.agent_path {
+            Some(p) => p.as_os_str(),
+            None => {
+                own = std::env::var_os("PATH").unwrap_or_default();
+                own.as_os_str()
+            }
+        };
+        crate::agent_env::find_in_path(command, path).ok_or_else(|| CoreError::AgentNotFound {
+            command: command.to_string(),
+            searched: path.to_string_lossy().into_owned(),
+        })
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -169,6 +204,7 @@ impl SessionManager {
             .get(&agent)
             .cloned()
             .ok_or_else(|| CoreError::UnknownAgent(agent.clone()))?;
+        let command = self.resolve_command(&spec.command)?;
         let repo = self.projects.path_of(project_id)?;
 
         let id = Uuid::new_v4().to_string();
@@ -213,9 +249,10 @@ impl SessionManager {
             args.push(prompt);
         }
         if let Err(e) = rt.spawn(SpawnSpec {
-            command: &spec.command,
+            command: command.as_os_str(),
             args: &args,
             cwd: &worktree,
+            path_env: self.agent_path.as_deref(),
         }) {
             rollback();
             return Err(e);
@@ -313,11 +350,13 @@ impl SessionManager {
             .agents
             .get(&r.agent)
             .ok_or_else(|| CoreError::UnknownAgent(r.agent.clone()))?;
+        let command = self.resolve_command(&spec.command)?;
         let args = spec.render_args(&r.id, true, &r.extra_args);
         s.rt.spawn(SpawnSpec {
-            command: &spec.command,
+            command: command.as_os_str(),
             args: &args,
             cwd: &r.worktree_path,
+            path_env: self.agent_path.as_deref(),
         })?;
         Ok(info(&s))
     }

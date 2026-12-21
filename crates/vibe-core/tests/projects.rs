@@ -3,6 +3,7 @@
 //!
 //! The test process points git at an empty global config (no identity, no
 //! commit signing) so the developer's real config can't leak in.
+#![cfg(unix)] // the daemon is unix-only
 
 use std::fs;
 use std::path::Path;
@@ -78,79 +79,6 @@ fn external_repo(parent: &Path, name: &str) -> std::path::PathBuf {
 
 fn ids(m: &ProjectManager) -> Vec<String> {
     m.list().unwrap().into_iter().map(|p| p.id).collect()
-}
-
-// ---------------------------------------------------------------- config
-
-#[test]
-fn config_for_dirs_and_worktrees_root() {
-    let f = Fixture::new();
-    let c = f.config();
-    assert_eq!(c.projects_root, f.root.path());
-    assert_eq!(c.state_dir, f.state.path());
-    assert_eq!(c.worktrees_root(), f.root.path().join(".worktrees"));
-}
-
-#[test]
-fn config_load_reads_projects_root_and_creates_dirs() {
-    let f = Fixture::new();
-    let state = f.state.path().join("nested-state");
-    fs::create_dir_all(&state).unwrap();
-    let root = f.root.path().join("my-projects");
-    fs::write(
-        state.join("config.toml"),
-        format!("projects_root = {:?}\n", root.to_str().unwrap()),
-    )
-    .unwrap();
-
-    let c = Config::load(&state).unwrap();
-    assert_eq!(c.projects_root, root);
-    assert_eq!(c.state_dir, state);
-    assert!(root.is_dir());
-}
-
-#[test]
-fn config_defaults_projects_root_to_home_vibed() {
-    // `parse` only: `load` would create the real ~/vibed. No test may touch
-    // the real home directory.
-    let f = Fixture::new();
-    let c = Config::parse(f.state.path(), "").unwrap();
-    assert_eq!(c.state_dir, f.state.path());
-    assert_eq!(c.projects_root, dirs::home_dir().unwrap().join("vibed"));
-}
-
-#[test]
-fn config_load_creates_projects_root_and_worktrees_root() {
-    let f = Fixture::new();
-    let root = f.root.path().join("a/b/projects");
-    fs::write(
-        f.state.path().join("config.toml"),
-        format!("projects_root = {:?}\n", root.to_str().unwrap()),
-    )
-    .unwrap();
-    let c = Config::load(f.state.path()).unwrap();
-    assert_eq!(c.projects_root, root);
-    assert!(root.is_dir());
-    assert!(c.worktrees_root().is_dir());
-    assert_eq!(c.worktrees_root(), root.join(".worktrees"));
-}
-
-#[test]
-fn config_load_expands_tilde() {
-    let f = Fixture::new();
-    // Don't create dirs in the real home: only check the parse/expand step.
-    let c = Config::parse(f.state.path(), "projects_root = \"~/x/y\"\n").unwrap();
-    assert_eq!(c.projects_root, dirs::home_dir().unwrap().join("x/y"));
-}
-
-#[test]
-fn config_load_rejects_bad_toml() {
-    let f = Fixture::new();
-    fs::write(f.state.path().join("config.toml"), "projects_root = [").unwrap();
-    assert!(matches!(
-        Config::load(f.state.path()),
-        Err(CoreError::Config(_))
-    ));
 }
 
 // ---------------------------------------------------------------- list / create

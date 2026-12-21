@@ -2,9 +2,17 @@
 //!
 //! All operations are synchronous and may block on the filesystem or git;
 //! async callers should go through `spawn_blocking`.
+//!
+//! Platforms: Linux and macOS (the daemon is unix-only; the crate is empty
+//! elsewhere).
+#![cfg(unix)]
 
-pub mod agents;
-pub mod config;
+// Config, agent specs and socket paths live in the portable `vibe-config`
+// crate (the GUI needs them too); re-exported so `vibe_core::config::...`
+// etc. keep working.
+pub use vibe_config::{agents, config, socket};
+
+pub mod agent_env;
 pub mod error;
 pub mod fsutil;
 pub mod projects;
@@ -12,7 +20,6 @@ pub mod pty;
 pub mod ring;
 pub mod sessions;
 pub mod snapshot;
-pub mod socket;
 
 pub use config::Config;
 pub use error::{CoreError, Result};

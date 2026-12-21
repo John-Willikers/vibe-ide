@@ -84,6 +84,17 @@ impl Server {
     /// fallback path when that is too long for a unix socket (see
     /// [`vibe_core::socket`]). Fails if another daemon holds the lock.
     pub async fn bind(state_dir: &Path) -> anyhow::Result<Self> {
+        Self::bind_with_agent_path(state_dir, || None).await
+    }
+
+    /// [`bind`](Self::bind), then (once the lock is held, so a second
+    /// daemon exits right away) call `agent_path` for the `PATH` agents are
+    /// found in and run with; `None` keeps the daemon's own. `vibed serve`
+    /// passes the login shell's (see [`vibe_core::agent_env`]).
+    pub async fn bind_with_agent_path(
+        state_dir: &Path,
+        agent_path: impl FnOnce() -> Option<std::ffi::OsString> + Send + 'static,
+    ) -> anyhow::Result<Self> {
         let state_dir = state_dir.to_path_buf();
         let (config, lock, socket_path) = tokio::task::spawn_blocking(move || {
             let config = Config::load(&state_dir)
@@ -119,7 +130,11 @@ impl Server {
         let (projects, sessions) = tokio::task::spawn_blocking(move || {
             let git = Arc::new(CliGit);
             let projects = Arc::new(ProjectManager::new(cfg.clone(), git.clone())?);
-            let sessions = Arc::new(SessionManager::new(cfg, Arc::clone(&projects), git)?);
+            let mut sessions = SessionManager::new(cfg, Arc::clone(&projects), git)?;
+            if let Some(path) = agent_path() {
+                sessions = sessions.with_agent_path(path);
+            }
+            let sessions = Arc::new(sessions);
             Ok::<_, CoreError>((projects, sessions))
         })
         .await??;
@@ -332,7 +347,8 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
         CoreError::InvalidName(_)
         | CoreError::NotAGitRepo(_)
         | CoreError::InvalidPath { .. }
-        | CoreError::UnknownAgent(_) => ErrorCode::InvalidRequest,
+        | CoreError::UnknownAgent(_)
+        | CoreError::AgentNotFound { .. } => ErrorCode::InvalidRequest,
         CoreError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         CoreError::NotFound(_) | CoreError::SessionNotFound(_) => ErrorCode::NotFound,
         CoreError::AlreadyRunning(_) | CoreError::NotRunning(_) => ErrorCode::Conflict,
