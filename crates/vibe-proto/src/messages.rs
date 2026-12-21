@@ -307,6 +307,19 @@ pub enum ClientMsg {
         build: u64,
         offset: u64,
     },
+    /// Clean up a voice dictation's transcript (misheard words,
+    /// punctuation, filler) with the server's agent CLI. Replies
+    /// [`ServerMsg::TidiedDictation`]; an error leaves the text as heard.
+    TidyDictation {
+        text: String,
+        /// Words the speaker uses (names, jargon), as spelled.
+        vocabulary: Vec<String>,
+        /// The end of the conversation so far (the agent's last reply),
+        /// to tell misheard words apart; may be empty.
+        context: String,
+        /// The model alias, e.g. `sonnet` or `haiku`; empty: the default.
+        model: String,
+    },
 }
 
 /// Bytes per [`ServerMsg::UpdateChunk`].
@@ -413,6 +426,10 @@ pub enum ServerMsg {
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
         total: u64,
+    },
+    /// Reply to [`ClientMsg::TidyDictation`].
+    TidiedDictation {
+        text: String,
     },
 }
 

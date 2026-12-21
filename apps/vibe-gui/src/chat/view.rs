@@ -744,6 +744,15 @@ impl ChatView {
         if self.sending {
             return;
         }
+        if matches!(
+            self.voice.state,
+            super::voice_ui::VoiceState::Tidying { .. }
+        ) {
+            // Sent once Claude's clean text is in.
+            self.voice.send_after_tidy = true;
+            cx.notify();
+            return;
+        }
         let Some(b) = self.backend.clone() else {
             self.toast("Not connected to vibed.", cx);
             return;
@@ -896,27 +905,6 @@ impl ChatView {
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    /// Insert `text` at the composer's cursor.
-    pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.ensure_input(window, cx);
-        let (before, after) = {
-            let i = input.read(cx);
-            let v = i.value();
-            let at = i.cursor().min(v.len());
-            (
-                v.get(..at).unwrap_or_default().to_string(),
-                v.get(at..).unwrap_or_default().to_string(),
-            )
-        };
-        if let Some(ins) = super::voice::insertion(&before, &after, text) {
-            input.update(cx, |i, cx| {
-                i.insert(ins, window, cx);
-                i.focus(window, cx);
-            });
-        }
         cx.notify();
     }
 

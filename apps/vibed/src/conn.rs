@@ -483,6 +483,24 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::TidyDictation {
+                text,
+                vocabulary,
+                context,
+                model,
+            } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // ~3 s of `claude -p`: never in the request loop.
+                self.tasks.spawn(async move {
+                    let reply = crate::dictation::tidy(st, text, vocabulary, context, model)
+                        .await
+                        .map(|text| ServerMsg::TidiedDictation { text })
+                        .map_err(|e| Fail::new(ErrorCode::Internal, e));
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             other => {
                 if let ClientMsg::EndSession { session_id, .. } = &other {
                     self.retire_input(session_id);
