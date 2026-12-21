@@ -1,10 +1,12 @@
-//! GUI settings persisted as JSON in the platform config dir
+//! The GUI's per-user settings: one JSON file in the platform config dir
 //! (`~/.config/vibe-ide/gui.json` on Linux, `%APPDATA%\vibe-ide\gui.json`
 //! on Windows, `~/Library/Application Support/vibe-ide/gui.json` on macOS).
 //!
-//! For now: the last host the user connected to and recently used hosts,
-//! for the host picker. Unknown fields are ignored and missing ones take
-//! their defaults, so older and newer builds can share the file.
+//! Every field has a default and unknown keys are ignored, so older and
+//! newer GUIs can share the file; a missing or invalid file means defaults.
+//! Writers go through [`Settings::update`] (load, change, save) so one
+//! feature never drops another's keys, and saves are atomic: a uniquely
+//! named temp file, fsynced and renamed over the old one.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,15 @@ use serde::{Deserialize, Serialize};
 
 /// Recent hosts kept.
 pub const MAX_RECENT: usize = 8;
+
+/// Diff viewer layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLayout {
+    #[default]
+    Split,
+    Unified,
+}
 
 /// Where the GUI connects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,43 +47,95 @@ impl HostChoice {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// The host chosen last; preselected in the picker.
+    /// Split or unified diffs.
+    pub diff_layout: DiffLayout,
+    /// The host chosen last; preselected in the host picker.
     pub last_host: Option<HostChoice>,
     /// Remote hosts connected to, most recent first.
     pub recent_hosts: Vec<String>,
 }
 
-impl Settings {
-    /// `<config dir>/vibe-ide/gui.json`, if the platform has a config dir.
-    pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("vibe-ide").join("gui.json"))
-    }
+/// `<config dir>/vibe-ide/gui.json`; `None` when there is no config dir.
+pub fn default_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("vibe-ide").join("gui.json"))
+}
 
-    /// Settings from `path`; defaults if it is missing or unreadable (a
-    /// broken file is logged, and replaced on the next save).
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("ignoring {}: {e}", path.display());
+impl Settings {
+    /// Settings from `path`; defaults when the file is missing or invalid.
+    pub fn load_from(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                log::warn!("ignoring invalid settings {}: {e}", path.display());
                 Self::default()
             }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
-                log::warn!("cannot read {}: {e}", path.display());
+                if e.kind() != io::ErrorKind::NotFound {
+                    log::warn!("cannot read {}: {e}", path.display());
+                }
                 Self::default()
             }
         }
     }
 
-    /// Write to `path` atomically (temp file + rename), creating its dir.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(&tmp, text + "\n")?;
-        std::fs::rename(&tmp, path)
+    /// Write to `path` (creating its directory) through a uniquely named
+    /// temp file that is fsynced and renamed over it, so a crash or two
+    /// GUIs saving at once never leave half a file.
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        use std::io::Write as _;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        let write = || -> io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            // Persist the rename itself (best effort: not every platform
+            // can open a directory).
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+            Ok(())
+        };
+        write().inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
+    /// Load `path`, apply `change`, save; returns the saved settings.
+    pub fn update_at(path: &Path, change: impl FnOnce(&mut Self)) -> io::Result<Self> {
+        let mut s = Self::load_from(path);
+        change(&mut s);
+        s.save_to(path)?;
+        Ok(s)
+    }
+
+    /// [`Settings::load_from`] the default path.
+    pub fn load() -> Self {
+        default_path().map_or_else(Self::default, |p| Self::load_from(&p))
+    }
+
+    /// [`Settings::update_at`] the default path (logs failures). Returns
+    /// the settings after the change, even if saving failed.
+    pub fn update(change: impl FnOnce(&mut Self)) -> Self {
+        let Some(p) = default_path() else {
+            let mut s = Self::default();
+            change(&mut s);
+            return s;
+        };
+        let mut fallback = None;
+        let result = Self::update_at(&p, |s| {
+            change(s);
+            fallback = Some(s.clone());
+        });
+        result.unwrap_or_else(|e| {
+            log::warn!("could not save settings to {}: {e}", p.display());
+            fallback.unwrap_or_default()
+        })
     }
 
     /// Record a connection to `choice`: it becomes the last host, and a
@@ -92,6 +155,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_or_invalid_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        assert_eq!(Settings::load_from(&p), Settings::default());
+        assert_eq!(Settings::default().diff_layout, DiffLayout::Split);
+        std::fs::write(&p, b"{ not json").unwrap();
+        assert_eq!(Settings::load_from(&p), Settings::default());
+    }
+
+    #[test]
+    fn round_trips_and_creates_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nested/vibe-ide/gui.json");
+        let mut s = Settings {
+            diff_layout: DiffLayout::Unified,
+            ..Settings::default()
+        };
+        s.remember(&HostChoice::Remote("devbox".into()));
+        s.save_to(&p).unwrap();
+        assert_eq!(Settings::load_from(&p), s);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("\"diff_layout\": \"unified\""), "{text}");
+        assert!(text.contains(r#""kind": "remote""#), "{text}");
+        // No temp files left behind; saving again replaces the file.
+        Settings::default().save_to(&p).unwrap();
+        assert_eq!(Settings::load_from(&p), Settings::default());
+        let entries: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+    }
+
+    #[test]
+    fn unknown_and_missing_keys_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        std::fs::write(&p, br#"{"future": 1, "diff_layout": "unified"}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.diff_layout, DiffLayout::Unified);
+        assert!(s.recent_hosts.is_empty());
+        std::fs::write(&p, b"{}").unwrap();
+        assert_eq!(Settings::load_from(&p), Settings::default());
+    }
+
+    #[test]
+    fn updates_keep_the_other_features_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        Settings::update_at(&p, |s| s.remember(&HostChoice::Remote("box".into()))).unwrap();
+        Settings::update_at(&p, |s| s.diff_layout = DiffLayout::Unified).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.diff_layout, DiffLayout::Unified);
+        assert_eq!(s.recent_hosts, ["box"]);
+        assert_eq!(s.last_host, Some(HostChoice::Remote("box".into())));
+    }
+
+    #[test]
     fn remember_orders_and_caps_recent_hosts() {
         let mut s = Settings::default();
         for i in 0..10 {
@@ -103,23 +221,5 @@ mod tests {
         s.remember(&HostChoice::Local);
         assert_eq!(s.last_host, Some(HostChoice::Local));
         assert_eq!(s.recent_hosts[0], "h5");
-    }
-
-    #[test]
-    fn round_trips_and_tolerates_bad_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("sub/gui.json");
-        assert_eq!(Settings::load(&path), Settings::default());
-        let mut s = Settings::default();
-        s.remember(&HostChoice::Remote("devbox".into()));
-        s.save(&path).unwrap();
-        assert_eq!(Settings::load(&path), s);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(r#""kind": "remote""#), "{text}");
-        std::fs::write(&path, "{not json").unwrap();
-        assert_eq!(Settings::load(&path), Settings::default());
-        // Unknown fields are fine.
-        std::fs::write(&path, r#"{"recent_hosts":["a"],"theme":"x"}"#).unwrap();
-        assert_eq!(Settings::load(&path).recent_hosts, ["a"]);
     }
 }

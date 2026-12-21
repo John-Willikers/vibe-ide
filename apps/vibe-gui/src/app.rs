@@ -79,8 +79,6 @@ pub struct VibeApp {
     attempt: u32,
     /// When the next automatic reconnect starts.
     retry_at: Option<Instant>,
-    settings: Settings,
-    settings_path: Option<PathBuf>,
     projects: Entity<ProjectList>,
     picker: Entity<HostPicker>,
     /// Bumped per connection attempt; stale results/events are ignored.
@@ -118,11 +116,6 @@ impl VibeApp {
                 HostPickerEvent::Connect(choice) => this.choose(choice.clone(), cx),
             },
         );
-        let settings_path = Settings::default_path();
-        let settings = settings_path
-            .as_deref()
-            .map(Settings::load)
-            .unwrap_or_default();
         let mut app = Self {
             rt,
             target: None,
@@ -135,8 +128,6 @@ impl VibeApp {
             progress: None,
             attempt: 0,
             retry_at: None,
-            settings,
-            settings_path,
             projects,
             picker,
             generation: 0,
@@ -161,12 +152,7 @@ impl VibeApp {
     }
 
     fn remember(&mut self, choice: &HostChoice) {
-        self.settings.remember(choice);
-        if let Some(p) = &self.settings_path
-            && let Err(e) = self.settings.save(p)
-        {
-            log::warn!("cannot save {}: {e}", p.display());
-        }
+        Settings::update(|s| s.remember(choice));
     }
 
     /// The host picker chose `choice`: connect to it.
@@ -208,7 +194,7 @@ impl VibeApp {
         self.screen = Screen::Picker;
         self.projects
             .update(cx, |list, cx| list.set_backend(None, cx));
-        let settings = self.settings.clone();
+        let settings = Settings::load();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
         cx.notify();

@@ -54,7 +54,7 @@ use crate::logic::{Debounce, Generation};
 use super::model::{self, Expand, LayoutRow, Notice, PaintRow, Range3, Signature};
 use super::palette as pal;
 use super::runs::{self, Painted};
-use super::settings::{DiffLayout, GuiSettings};
+use crate::settings::{DiffLayout, Settings};
 
 /// Height of every list row (uniform_list needs one height).
 const ROW_H: f32 = 20.0;
@@ -191,7 +191,7 @@ impl DiffView {
         changed: &[ChangedFile],
         cx: &mut Context<Self>,
     ) -> Self {
-        let layout = GuiSettings::load().diff_layout;
+        let layout = Settings::load().diff_layout;
         let mut v = Self {
             backend,
             signature: model::signature(changed, target.path()),
@@ -490,11 +490,10 @@ impl DiffView {
             return;
         }
         self.layout = layout;
-        let settings = GuiSettings {
-            diff_layout: layout,
-        };
         cx.background_executor()
-            .spawn(async move { settings.save() })
+            .spawn(async move {
+                Settings::update(|s| s.diff_layout = layout);
+            })
             .detach();
         self.fetch(cx);
         cx.notify();
