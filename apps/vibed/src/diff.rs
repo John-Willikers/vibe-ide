@@ -341,6 +341,14 @@ fn find_changed(state: &State, sid: &str, path: &str) -> Result<ChangedFile> {
 }
 
 /// `GetDiff`.
+///
+/// Known race (accepted): `diff_base` and `changed_files` each compute
+/// their own merge-base. If HEAD moves between the two calls (an agent
+/// commits or resets), the old-side content can come from a different
+/// merge-base than the one the file list was computed against, so a
+/// file's rows or status may briefly disagree. It is self-correcting: the
+/// HEAD/ref change is a watcher event, which re-reads the files and
+/// publishes `SessionUpdated`, and the GUI refetches the diff on that.
 pub fn get_diff(state: &State, sid: &str, path: Option<&str>, mode: DiffMode) -> Result<ServerMsg> {
     if let Some(p) = path {
         check_rel(p)?;
