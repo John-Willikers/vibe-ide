@@ -73,6 +73,7 @@ fn session() -> SessionInfo {
             },
         ],
         created_at: 1_766_300_123,
+        editing: vec!["a.txt".into()],
     }
 }
 
@@ -91,6 +92,7 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::CreateProject { name: "new".into() },
         ClientMsg::AddExistingProject {
             path: "/src/thing".into(),
+            trust: true,
         },
         ClientMsg::OpenProject {
             project_id: "my-app".into(),
@@ -1015,8 +1017,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_7() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+fn protocol_version_is_8() {
+    assert_eq!(PROTOCOL_VERSION, 8);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

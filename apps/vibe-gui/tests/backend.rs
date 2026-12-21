@@ -30,7 +30,11 @@ fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
         state.join("config.toml"),
-        format!("projects_root = \"{}\"\n", projects.display()),
+        // trust_projects off: never touch the real ~/.claude.json.
+        format!(
+            "projects_root = \"{}\"\ntrust_projects = false\n",
+            projects.display()
+        ),
     )
     .unwrap();
     (tmp, state, projects)

@@ -1,6 +1,7 @@
 //! `vibed` CLI: `serve` (default) runs the daemon in the foreground,
 //! `attach` bridges stdio to it (starting it if needed), `stop` shuts the
-//! running daemon down gracefully.
+//! running daemon down gracefully. `vibed hook` (the agent hook) is
+//! handled in `main` before this parser ever runs.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +31,9 @@ enum Cmd {
     /// saved and come back as Exited) and wait up to 5 s for it to exit.
     /// Succeeds when no daemon is running.
     Stop,
+    /// Agent command hook: forward a Claude Code hook's stdin to the
+    /// daemon (registered by the daemon itself; not for interactive use).
+    Hook,
 }
 
 pub fn main() -> ExitCode {
@@ -48,6 +52,7 @@ pub fn main() -> ExitCode {
         Cmd::Serve => serve(dir),
         Cmd::Attach => vibed::bridge::run(&dir),
         Cmd::Stop => stop(&dir),
+        Cmd::Hook => vibe_hook::run_and_exit(),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

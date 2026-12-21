@@ -9,10 +9,12 @@
 //! - [`events`]: batching daemon events into one UI update;
 //! - [`project_list`]: the Project list screen;
 //! - [`terminal`]: the live session terminal (Task 2.4);
-//! - [`logic`]: pure helpers (filtering, labels), unit tested.
+//! - [`logic`]: pure helpers (filtering, labels), unit tested;
+//! - [`badges`]: agent badges and pulsing dots (hook telemetry).
 
 pub mod app;
 pub mod backend;
+pub mod badges;
 pub mod bootstrap;
 pub mod cli;
 pub mod diff_view;

@@ -1,5 +1,6 @@
 //! The explorer: lazy `ListDir` trees per scope, debounced refreshes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,9 +13,11 @@ use gpui_component::{
     spinner::Spinner,
     v_flex,
 };
-use vibe_proto::{ClientMsg, FileScope, ServerMsg};
+use vibe_proto::{AgentRef, ClientMsg, FileScope, ServerMsg};
 
 use crate::backend::error_text;
+use crate::badges;
+use crate::logic::agents;
 use crate::logic::explorer::{ExplorerTree, Row, Toggle};
 
 use super::Workspace;
@@ -148,6 +151,14 @@ impl Workspace {
         let root_loading = tree.is_none_or(|t| !t.is_loaded("") && t.is_loading(""));
         let root_error = tree.and_then(|t| t.root_error()).map(str::to_string);
         let open_path = self.open_path_in(&scope, cx);
+        // Telemetry for the selected session's worktree.
+        let marks = Rc::new(match (&scope, self.selected_session()) {
+            (FileScope::Session { .. }, Some(s)) => RowMarks {
+                agents: agents::by_path(&s.files),
+                editing: s.editing.iter().cloned().collect(),
+            },
+            _ => RowMarks::default(),
+        });
 
         let header = h_flex()
             .flex_shrink_0()
@@ -221,11 +232,19 @@ impl Workspace {
                 hover: theme.list_hover,
                 active: theme.list_active,
                 danger: theme.danger,
+                editing: theme.warning,
             };
             uniform_list("explorer-rows", rows.len(), move |range, _window, _cx| {
                 range
                     .map(|ix| {
-                        render_row(ix, &rows[ix], open_path.as_deref(), &colors, this.clone())
+                        render_row(
+                            ix,
+                            &rows[ix],
+                            open_path.as_deref(),
+                            &colors,
+                            &marks,
+                            this.clone(),
+                        )
                     })
                     .collect()
             })
@@ -253,6 +272,31 @@ struct RowColors {
     hover: Hsla,
     active: Hsla,
     danger: Hsla,
+    editing: Hsla,
+}
+
+/// Hook telemetry shown on explorer rows.
+#[derive(Default)]
+struct RowMarks {
+    /// File path -> agents that touched it, and whether that is a guess.
+    agents: BTreeMap<String, (Vec<AgentRef>, bool)>,
+    /// Files an agent is writing right now.
+    editing: BTreeSet<String>,
+}
+
+impl RowMarks {
+    /// `path` is being edited, or (a folder) holds a file that is.
+    fn editing(&self, path: &str, is_dir: bool) -> bool {
+        if is_dir {
+            let prefix = format!("{path}/");
+            self.editing
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&prefix))
+        } else {
+            self.editing.contains(path)
+        }
+    }
 }
 
 fn render_row(
@@ -260,8 +304,11 @@ fn render_row(
     row: &Row,
     open_path: Option<&str>,
     c: &RowColors,
+    marks: &RowMarks,
     ws: WeakEntity<Workspace>,
 ) -> AnyElement {
+    let editing = marks.editing(&row.path, row.is_dir);
+    let touched = (!row.is_dir).then(|| marks.agents.get(&row.path)).flatten();
     let indent = 8. + 14. * row.depth as f32;
     let active = open_path == Some(row.path.as_str());
     let chevron = if row.is_dir {
@@ -308,6 +355,17 @@ fn render_row(
             c.muted.opacity(0.8)
         }))
         .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+        .when(editing, |el| {
+            el.child(badges::editing_dot(("explorer-editing", ix), c.editing))
+        })
+        .when_some(touched, |el, (agents, uncertain)| {
+            el.child(badges::agent_badges(
+                format!("explorer-agents-{ix}"),
+                agents,
+                *uncertain,
+                c.muted,
+            ))
+        })
         .when(row.loading, |el| el.child(Spinner::new().xsmall()))
         .when_some(row.error.clone(), |el, e| {
             el.child(
@@ -321,4 +379,24 @@ fn render_row(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_show_editing_of_files_below_them() {
+        let marks = RowMarks {
+            agents: BTreeMap::new(),
+            editing: ["src/a/b.rs".to_string(), "top.txt".to_string()].into(),
+        };
+        assert!(marks.editing("src", true));
+        assert!(marks.editing("src/a", true));
+        assert!(!marks.editing("sr", true));
+        assert!(!marks.editing("src/a/b", true));
+        assert!(marks.editing("src/a/b.rs", false));
+        assert!(marks.editing("top.txt", false));
+        assert!(!marks.editing("top", true));
+    }
 }

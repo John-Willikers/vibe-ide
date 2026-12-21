@@ -48,6 +48,11 @@ pub enum ClientMsg {
     },
     AddExistingProject {
         path: String,
+        /// The user ticked "Trust this folder for Claude Code": the daemon
+        /// marks the repo trusted (when its `trust_projects` is on), so
+        /// sessions skip Claude's trust prompt. (`CreateProject` always
+        /// does: creating a project in the IDE is that consent.)
+        trust: bool,
     },
     OpenProject {
         project_id: String,
@@ -324,6 +329,10 @@ pub struct SessionInfo {
     pub files: Vec<ChangedFile>,
     /// Unix seconds.
     pub created_at: i64,
+    /// Worktree-relative paths an agent is writing right now (between a
+    /// file tool's `ToolStart` and `ToolEnd`), for "editing now" markers.
+    /// Always empty for agents without hook telemetry.
+    pub editing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,11 +376,29 @@ pub enum FileStatus {
     Untracked,
 }
 
-/// Identifies the main agent (`id == "main"`) or a subagent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Identifies the main agent (`id == "main"`, `kind == "main"`) or a
+/// subagent (`id` = Claude's `agent_id`, `kind` = its `agent_type`, e.g.
+/// `general-purpose`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AgentRef {
     pub id: String,
     pub kind: String,
+}
+
+impl AgentRef {
+    /// Id and kind of the main agent.
+    pub const MAIN: &'static str = "main";
+
+    pub fn main() -> Self {
+        Self {
+            id: Self::MAIN.into(),
+            kind: Self::MAIN.into(),
+        }
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.id == Self::MAIN
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

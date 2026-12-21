@@ -4,6 +4,7 @@
 //! utilities. Submodules: [`sessions`] (session tabs), [`files`] (changed
 //! files and the file view), [`explorer`] (the lazy directory tree).
 
+pub mod agents;
 pub mod explorer;
 pub mod files;
 pub mod hosts;

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::TryRecvError;
 use vibe_core::agents::AgentSpec;
-use vibe_core::sessions::{Attachment, CreateOpts, SessionManager};
+use vibe_core::sessions::{Attachment, CreateOpts, HookSetup, SessionManager};
 use vibe_core::{Config, CoreError, ProjectManager};
 use vibe_git::CliGit;
 use vibe_proto::{SessionStatus, ViewMode};
@@ -41,6 +41,7 @@ fn sh_agent(name: &str, script: &str) -> AgentSpec {
         command: "sh".into(),
         args: vec!["-c".into(), script.into()],
         resume_args: vec![],
+        hooks: Default::default(),
     }
 }
 
@@ -61,6 +62,17 @@ fn test_agents() -> Vec<AgentSpec> {
             "printf 'ENV:%s:%s:%s|\\n' \"$TERM\" \"$COLORTERM\" \"$VIBE_SESSION_ID\"; pwd; exec cat",
         ),
         AgentSpec {
+            name: "hooked".into(),
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"printf 'HOOKED:%s|%s|%s|%s|\n' "$*" "$VIBE_HOOK_SOCK" "$VIBE_SESSION_ID" "$VIBE_HOOK_TOKEN"; exec cat"#.into(),
+                "argv0".into(),
+            ],
+            resume_args: vec![],
+            hooks: vibe_config::HookFlavor::Claude,
+        },
+        AgentSpec {
             name: "argv".into(),
             command: "sh".into(),
             args: vec![
@@ -77,6 +89,7 @@ fn test_agents() -> Vec<AgentSpec> {
                 "resume".into(),
                 "{session_id}".into(),
             ],
+            hooks: Default::default(),
         },
     ]
 }
@@ -319,6 +332,7 @@ fn fake_agent_manager(fx: &Fixture) -> (SessionManager, TempDir) {
             command: "vibe-fake-agent".into(),
             args: vec![],
             resume_args: vec![],
+            hooks: Default::default(),
         },
     );
     let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
@@ -374,6 +388,7 @@ fn failed_spawn_rolls_back_worktree_and_branch() {
             command: "/definitely/not/a/binary".into(),
             args: vec![],
             resume_args: vec![],
+            hooks: Default::default(),
         },
     );
     let sm = SessionManager::new(config, fx.projects.clone(), Arc::new(CliGit)).unwrap();
@@ -1122,4 +1137,137 @@ fn ended_sessions_are_archived_with_pr_and_merge_facts() {
     assert_eq!(archived[1].base, "master");
     assert!(sm.archived("other").unwrap().is_empty());
     assert!(fx.state.path().join("archive.json").exists());
+}
+
+#[test]
+fn hooked_agents_get_settings_env_and_a_token_on_every_start() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    // Without a hook setup nothing is passed.
+    let plain = sm.create("proj", opts("hooked")).unwrap();
+    wait_output(&sm, &plain.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &plain.id)).into_owned();
+    assert!(out.contains(&format!("HOOKED:||{}||", plain.id)), "{out}");
+    assert!(!sm.verify_hook_token(&plain.id, ""));
+
+    let sm = sm.with_hooks(HookSetup {
+        command: vec!["/opt/vibe dir/vibed".into(), "hook".into()],
+        socket: "/run/hooks.sock".into(),
+    });
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                prompt: Some("do it".into()),
+                ..opts("hooked")
+            },
+        )
+        .unwrap();
+    let settings = sm.session_dir(&info.id).join("settings.json");
+    wait_output(&sm, &info.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    let line = out.lines().find(|l| l.contains("HOOKED:")).unwrap();
+    let fields: Vec<&str> = line.trim_start_matches("HOOKED:").split('|').collect();
+    assert_eq!(
+        fields[0],
+        format!("--settings {} -- do it", settings.display())
+    );
+    assert_eq!(fields[1], "/run/hooks.sock");
+    assert_eq!(fields[2], info.id);
+    let token = fields[3].to_string();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(sm.verify_hook_token(&info.id, &token));
+    assert!(!sm.verify_hook_token(&info.id, &"0".repeat(64)));
+    assert!(!sm.verify_hook_token(&plain.id, &token));
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(
+        json["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "'/opt/vibe dir/vibed' hook"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(settings.parent().unwrap()), 0o700);
+    assert_eq!(mode(&settings), 0o600);
+
+    // Hook status applies only while the agent runs.
+    assert!(sm.set_agent_status(&info.id, SessionStatus::Idle).unwrap());
+    assert_eq!(sm.get(&info.id).unwrap().status, SessionStatus::Idle);
+    assert!(!sm.set_agent_status(&info.id, SessionStatus::Idle).unwrap());
+
+    // Resume: settings again (no prompt), and a new token.
+    sm.stop(&info.id).unwrap();
+    assert!(
+        !sm.set_agent_status(&info.id, SessionStatus::Working)
+            .unwrap()
+    );
+    assert!(matches!(
+        sm.get(&info.id).unwrap().status,
+        SessionStatus::Exited { .. }
+    ));
+    sm.restart(&info.id).unwrap();
+    wait_until("second start", || {
+        String::from_utf8_lossy(&full_output(&sm, &info.id))
+            .matches("HOOKED:")
+            .count()
+            == 2
+    });
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    let line = out.lines().rfind(|l| l.contains("HOOKED:")).unwrap();
+    let fields: Vec<&str> = line.trim_start_matches("HOOKED:").split('|').collect();
+    assert_eq!(fields[0], format!("--settings {}", settings.display()));
+    assert_ne!(fields[3], token);
+    assert!(sm.verify_hook_token(&info.id, fields[3]));
+    assert!(!sm.verify_hook_token(&info.id, &token));
+
+    // Title and touched persist; ending removes the session dir.
+    assert!(sm.set_title(&info.id, "A title").unwrap());
+    assert!(!sm.set_title(&info.id, "A title").unwrap());
+    let touched = std::collections::BTreeMap::from([(
+        "a.txt".to_string(),
+        vibe_agent::Touched {
+            agents: vec![vibe_proto::AgentRef::main()],
+            uncertain: true,
+        },
+    )]);
+    sm.set_touched(&info.id, touched.clone()).unwrap();
+    drop(sm);
+    let sm = fx.manager();
+    assert_eq!(sm.get(&info.id).unwrap().title.as_deref(), Some("A title"));
+    assert_eq!(sm.touched(&info.id).unwrap(), touched);
+    sm.end(&info.id, true).unwrap();
+    assert!(!settings.parent().unwrap().exists());
+}
+
+#[test]
+fn archive_prefers_the_hook_title_and_merge_bookkeeping_keeps_hook_state() {
+    let fx = Fixture::new();
+    let sm = fx.manager().with_hooks(HookSetup {
+        command: vec!["/x/vibed".into(), "hook".into()],
+        socket: "/run/h.sock".into(),
+    });
+    let s = sm.create("proj", opts("hooked")).unwrap();
+    wait_output(&sm, &s.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &s.id)).into_owned();
+    let line = out.lines().find(|l| l.contains("HOOKED:")).unwrap();
+    let token = line
+        .trim_end_matches('|')
+        .rsplit('|')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(sm.verify_hook_token(&s.id, &token));
+    // Merge bookkeeping replaces the record; the live title and the
+    // running agent's token must survive it, and later title updates too.
+    sm.set_merge_title(&s.id, "Merge commit title").unwrap();
+    assert!(sm.verify_hook_token(&s.id, &token));
+    assert!(sm.set_title(&s.id, "Hook title").unwrap());
+    sm.set_pr(&s.id, "https://github.com/u/p/pull/9", Some(9))
+        .unwrap();
+    assert_eq!(sm.get(&s.id).unwrap().title.as_deref(), Some("Hook title"));
+    sm.end(&s.id, true).unwrap();
+    let archived = sm.archived("proj").unwrap();
+    assert_eq!(archived[0].title.as_deref(), Some("Hook title"));
 }

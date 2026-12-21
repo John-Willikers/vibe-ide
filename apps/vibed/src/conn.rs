@@ -14,7 +14,8 @@
 //!   Input needs no `Attach`; the writer lives until `EndSession` or
 //!   disconnect (not `Detach`), so there is one writer per (connection,
 //!   session) and input order is preserved;
-//! - one forwarder task relays daemon-wide `SessionUpdated` events.
+//! - one forwarder task relays daemon-wide `SessionUpdated` and
+//!   `AgentEvent` pushes.
 //!
 //! `Attach`/`Detach` run inline, in arrival order. `PtyInput`/`PtyResize` are
 //! queued in arrival order (their `Ok` means "queued"; a later write failure
@@ -56,7 +57,7 @@ use vibe_proto::{
 use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
 use crate::merge;
-use crate::server::{State, error_code};
+use crate::server::{Push, State, error_code};
 
 /// Inbound frame limit until a valid `Hello`.
 pub const PRE_AUTH_MAX_FRAME: usize = 64 * 1024;
@@ -577,9 +578,18 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             }
             ServerMsg::Projects(list)
         }
-        ClientMsg::CreateProject { name } => ServerMsg::ProjectOpened(projects.create(&name)?),
-        ClientMsg::AddExistingProject { path } => {
-            ServerMsg::ProjectOpened(projects.add_existing(std::path::Path::new(&path))?)
+        ClientMsg::CreateProject { name } => {
+            // Creating the project in the IDE is consent to trust it.
+            let p = projects.create(&name)?;
+            trust_project(state, &p.path);
+            ServerMsg::ProjectOpened(p)
+        }
+        ClientMsg::AddExistingProject { path, trust } => {
+            let p = projects.add_existing(std::path::Path::new(&path))?;
+            if trust {
+                trust_project(state, &p.path);
+            }
+            ServerMsg::ProjectOpened(p)
         }
         ClientMsg::OpenProject { project_id } => {
             let mut p = projects.open(&project_id)?;
@@ -606,7 +616,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             sessions
                 .list(project_id.as_deref())
                 .into_iter()
-                .map(|s| with_cached_files(state, s))
+                .map(|s| state.with_cached_files(s))
                 .collect(),
         ),
         ClientMsg::EndSession {
@@ -619,10 +629,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ServerMsg::Ok
         }
         ClientMsg::RestartSession { session_id } => {
-            ServerMsg::SessionUpdated(with_cached_files(state, sessions.restart(&session_id)?))
+            ServerMsg::SessionUpdated(state.with_cached_files(sessions.restart(&session_id)?))
         }
         ClientMsg::StopSession { session_id } => {
-            ServerMsg::SessionUpdated(with_cached_files(state, sessions.stop(&session_id)?))
+            ServerMsg::SessionUpdated(state.with_cached_files(sessions.stop(&session_id)?))
         }
         ClientMsg::ListDir { scope, path } => {
             let root = scope_root(state, &scope)?;
@@ -690,6 +700,15 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ));
         }
     })
+}
+
+/// Mark a project trusted for Claude Code (see
+/// `vibe_core::claude_trust`). Not fatal: the project is there either way,
+/// Claude just asks about trust on the first session.
+fn trust_project(state: &State, path: &str) {
+    if let Err(e) = state.sessions.trust_project(std::path::Path::new(path)) {
+        eprintln!("vibed: could not mark {path} trusted for Claude Code: {e}");
+    }
 }
 
 fn scope_root(state: &State, scope: &FileScope) -> Result<std::path::PathBuf, Fail> {
@@ -799,7 +818,7 @@ async fn pump_ended(state: &Arc<State>, out: &Out, session_id: &str, channel: u3
     })
     .await;
     let msg = match got {
-        Ok(info) => ServerMsg::SessionUpdated(with_cached_files(state, info)),
+        Ok(info) => ServerMsg::SessionUpdated(state.with_cached_files(info)),
         Err(f) => ServerMsg::Error {
             code: f.code,
             message: format!("stream for session {session_id} ended: {}", f.message),
@@ -813,21 +832,13 @@ async fn pump_ended(state: &Arc<State>, out: &Out, session_id: &str, channel: u3
     .await;
 }
 
-/// Fill `files` from the poller's cache (vibe-core leaves it empty).
-fn with_cached_files(state: &State, mut info: SessionInfo) -> SessionInfo {
-    if let Some(f) = state.files().get(&info.id) {
-        info.files = f.clone();
-    }
-    info
-}
-
 /// All sessions with cached changed files, as for `ListSessions`.
 async fn session_list(state: Arc<State>) -> Option<Vec<SessionInfo>> {
     let st = Arc::clone(&state);
     let list = blocking(move || Ok(st.sessions.list(None))).await.ok()?;
     Some(
         list.into_iter()
-            .map(|s| with_cached_files(&state, s))
+            .map(|s| state.with_cached_files(s))
             .collect(),
     )
 }
@@ -901,16 +912,18 @@ async fn send_pty(out: &Out, channel: u32, offset: u64, bytes: Bytes) -> bool {
     .await
 }
 
-/// Relay `SessionUpdated` events. If this connection fell behind and some
-/// were dropped, push a full `Sessions` list instead so the client resyncs.
-async fn forward_updates<F, Fut>(mut rx: broadcast::Receiver<SessionInfo>, out: Out, resync: F)
+/// Relay `SessionUpdated` / `AgentEvent` pushes. If this connection fell
+/// behind and some were dropped, push a full `Sessions` list instead so the
+/// client resyncs (dropped agent events are gone; they are advisory).
+async fn forward_updates<F, Fut>(mut rx: broadcast::Receiver<Push>, out: Out, resync: F)
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Option<Vec<SessionInfo>>>,
 {
     loop {
         let msg = match rx.recv().await {
-            Ok(info) => ServerMsg::SessionUpdated(info),
+            Ok(Push::Session(info)) => ServerMsg::SessionUpdated(info),
+            Ok(Push::Event { session_id, event }) => ServerMsg::AgentEvent { session_id, event },
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,
@@ -974,6 +987,7 @@ mod tests {
             view: ViewMode::Console,
             files: vec![],
             created_at: 0,
+            editing: vec![],
         }
     }
 
@@ -991,8 +1005,8 @@ mod tests {
     #[tokio::test]
     async fn lagging_update_forwarder_pushes_a_full_session_list() {
         let (tx, rx) = broadcast::channel(1);
-        tx.send(info("old1")).unwrap();
-        tx.send(info("old2")).unwrap(); // evicts old1: the receiver lags
+        tx.send(Push::Session(info("old1"))).unwrap();
+        tx.send(Push::Session(info("old2"))).unwrap(); // evicts old1: the receiver lags
         let (out_tx, mut out_rx) = mpsc::channel(8);
         let task = tokio::spawn(forward_updates(rx, Out(out_tx), || async {
             Some(vec![info("all")])

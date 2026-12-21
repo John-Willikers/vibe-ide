@@ -1,6 +1,6 @@
-//! The daemon: lock, socket, accept loop, session-update poller, shutdown.
+//! The daemon: lock, sockets, accept loops, session-update poller, shutdown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -13,12 +13,19 @@ use anyhow::Context;
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
-use vibe_core::{Config, CoreError, ProjectManager, SessionManager, prepare_socket_path};
+use vibe_agent::Touched;
+use vibe_core::{
+    Config, CoreError, HookSetup, ProjectManager, SessionManager, prepare_socket_path,
+};
 use vibe_git::{CliGit, GitError};
-use vibe_proto::{ChangedFile, ErrorCode, SessionInfo, SessionStatus};
+use vibe_proto::{AgentEvent, ChangedFile, ErrorCode, SessionInfo, SessionStatus};
 
 use crate::conn;
+use crate::hooks::{self, Telemetry};
 use crate::lock::DaemonLock;
+
+/// The `vibed` subcommand agents run as their hook.
+pub const HOOK_SUBCOMMAND: &str = "hook";
 
 /// How often sessions are polled for status/title/file changes.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -28,7 +35,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const FILES_REFRESH: Duration = Duration::from_secs(10);
 /// Quiet time after a worktree change before its files are re-read.
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
-/// `SessionUpdated` events buffered per connection before it lags.
+/// Pushes buffered per connection before it lags.
 const UPDATES_CAPACITY: usize = 256;
 
 /// Internal counters, for tests and diagnostics.
@@ -57,8 +64,9 @@ pub(crate) struct State {
     pub host: String,
     /// Effective uid of the daemon; only peers with the same uid may connect.
     pub uid: u32,
-    /// `SessionUpdated` fan-out to every authenticated connection.
-    pub updates: broadcast::Sender<SessionInfo>,
+    /// `SessionUpdated` / `AgentEvent` fan-out to every authenticated
+    /// connection.
+    pub updates: broadcast::Sender<Push>,
     /// Latest changed files per session (fills `ListSessions`).
     pub files: Mutex<FilesCache>,
     /// What was last broadcast per session, so the poller and the watcher
@@ -71,6 +79,18 @@ pub(crate) struct State {
     pub diff_cache: crate::diff::DiffCache,
     /// Sessions with a merge in flight (one at a time per session).
     pub merging: crate::merge::MergeLocks,
+    /// Hook-driven attribution and "editing now" state.
+    pub telemetry: Telemetry,
+}
+
+/// Something every client should hear about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Push {
+    Session(SessionInfo),
+    Event {
+        session_id: String,
+        event: AgentEvent,
+    },
 }
 
 impl State {
@@ -89,15 +109,38 @@ impl State {
     /// rather than passed in: the poller and the watcher both publish, and
     /// a caller holding an older snapshot must never send it after a newer
     /// one went out. `false` if the session no longer exists.
-    fn publish(&self, id: &str) -> bool {
+    pub(crate) fn publish(&self, id: &str) -> bool {
         let mut published = self.published();
-        let Ok(info) = self.sessions.get(id) else {
+        let Ok(mut info) = self.sessions.get(id) else {
             return false;
         };
-        if let Some(sent) = announce(&mut published, &self.files(), info) {
-            let _ = self.updates.send(sent);
+        info.editing = self.telemetry.editing(id);
+        let touched = self.sessions.touched(id).unwrap_or_default();
+        if let Some(sent) = announce(&mut published, &self.files(), &touched, info) {
+            let _ = self.updates.send(Push::Session(sent));
         }
         true
+    }
+
+    /// Push an agent event to every client.
+    pub(crate) fn push_event(&self, id: &str, event: AgentEvent) {
+        let _ = self.updates.send(Push::Event {
+            session_id: id.to_string(),
+            event,
+        });
+    }
+
+    /// `info` (as vibe-core returns it) with the cached changed files,
+    /// their attribution and the "editing now" paths filled in.
+    pub(crate) fn with_cached_files(&self, mut info: SessionInfo) -> SessionInfo {
+        if let Some(f) = self.files().get(&info.id) {
+            info.files = f.clone();
+        }
+        if let Ok(touched) = self.sessions.touched(&info.id) {
+            vibe_agent::tracker::annotate(&touched, &mut info.files);
+        }
+        info.editing = self.telemetry.editing(&info.id);
+        info
     }
 
     /// Re-read one session's changed files (blocking). `true` if they
@@ -117,11 +160,16 @@ impl State {
 fn announce(
     published: &mut HashMap<String, SessionInfo>,
     files: &FilesCache,
+    touched: &BTreeMap<String, Touched>,
     mut info: SessionInfo,
 ) -> Option<SessionInfo> {
     info.files = files.get(&info.id).cloned().unwrap_or_default();
+    vibe_agent::tracker::annotate(touched, &mut info.files);
     let changed = published.get(&info.id).is_none_or(|old| {
-        old.status != info.status || old.title != info.title || old.files != info.files
+        old.status != info.status
+            || old.title != info.title
+            || old.files != info.files
+            || old.editing != info.editing
     });
     changed.then(|| {
         published.insert(info.id.clone(), info.clone());
@@ -173,7 +221,59 @@ pub struct Server {
     files_refresh: Duration,
     listener: UnixListener,
     socket_path: PathBuf,
+    hook_listener: UnixListener,
+    hook_socket_path: PathBuf,
     lock: DaemonLock,
+}
+
+/// Bind a unix socket that only we can use (mode 0600 from the start),
+/// replacing a stale socket file (we hold the daemon lock).
+fn bind_private(path: &Path) -> anyhow::Result<UnixListener> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("removing {}", path.display()));
+        }
+    }
+    // Create the socket owner-only from the start (no window where it has
+    // umask permissions); the chmod below just makes that explicit. The
+    // umask is process-wide, so restore it right away.
+    // SAFETY: umask has no preconditions and cannot fail.
+    let old_umask = unsafe { libc::umask(0o077) };
+    let bound = UnixListener::bind(path);
+    // SAFETY: as above.
+    unsafe { libc::umask(old_umask) };
+    let listener = bound.with_context(|| format!("binding {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", path.display()))?;
+    Ok(listener)
+}
+
+/// The running `vibed` (for `<vibed> hook`); `None` when this process
+/// isn't `vibed` (e.g. a test binary running the server in-process).
+fn default_hook_exe() -> Option<PathBuf> {
+    vibed_exe(std::env::current_exe().ok()?)
+}
+
+/// `exe` if it is named `vibed`. On Linux, an executable replaced while
+/// running (an upgrade) reads back as "<path> (deleted)"; the new file at
+/// `<path>` is the one to run.
+fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
+    let text = exe.to_string_lossy();
+    let exe = match text.strip_suffix(" (deleted)") {
+        Some(live) if Path::new(live).is_file() => PathBuf::from(live),
+        _ => exe.clone(),
+    };
+    (exe.file_name()? == "vibed").then_some(exe)
+}
+
+/// The hook command for `exe`: `[exe, "hook"]`.
+fn hook_setup(exe: PathBuf, socket: PathBuf) -> HookSetup {
+    HookSetup {
+        command: vec![exe.to_string_lossy().into_owned(), HOOK_SUBCOMMAND.into()],
+        socket,
+    }
 }
 
 impl Server {
@@ -194,37 +294,26 @@ impl Server {
         agent_path: impl FnOnce() -> Option<std::ffi::OsString> + Send + 'static,
     ) -> anyhow::Result<Self> {
         let state_dir = state_dir.to_path_buf();
-        let (config, lock, socket_path) = tokio::task::spawn_blocking(move || {
-            let config = Config::load(&state_dir)
-                .with_context(|| format!("loading config from {}", state_dir.display()))?;
-            let lock = DaemonLock::acquire(&state_dir)?;
-            let socket_path =
-                prepare_socket_path(&config.state_dir).context("preparing the socket directory")?;
-            anyhow::Ok((config, lock, socket_path))
-        })
-        .await??;
+        let (config, lock, socket_path, hook_socket_path) =
+            tokio::task::spawn_blocking(move || {
+                let config = Config::load(&state_dir)
+                    .with_context(|| format!("loading config from {}", state_dir.display()))?;
+                let lock = DaemonLock::acquire(&state_dir)?;
+                let socket_path = prepare_socket_path(&config.state_dir)
+                    .context("preparing the socket directory")?;
+                let hook_socket_path = config
+                    .hook_socket_path()
+                    .context("preparing the hook socket directory")?;
+                anyhow::Ok((config, lock, socket_path, hook_socket_path))
+            })
+            .await??;
 
-        // We hold the lock, so any socket file left behind is stale.
-        match fs::remove_file(&socket_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| format!("removing {}", socket_path.display()));
-            }
-        }
-        // Create the socket owner-only from the start (no window where it has
-        // umask permissions); the chmod below just makes that explicit. The
-        // umask is process-wide, so restore it right away.
-        // SAFETY: umask has no preconditions and cannot fail.
-        let old_umask = unsafe { libc::umask(0o077) };
-        let bound = UnixListener::bind(&socket_path);
-        // SAFETY: as above.
-        unsafe { libc::umask(old_umask) };
-        let listener = bound.with_context(|| format!("binding {}", socket_path.display()))?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod {}", socket_path.display()))?;
+        // We hold the lock, so any socket files left behind are stale.
+        let listener = bind_private(&socket_path)?;
+        let hook_listener = bind_private(&hook_socket_path)?;
 
         let cfg = config.clone();
+        let hook_socket = hook_socket_path.clone();
         let (projects, sessions) = tokio::task::spawn_blocking(move || {
             let git = Arc::new(CliGit);
             let projects = Arc::new(ProjectManager::new(cfg.clone(), git.clone())?);
@@ -232,6 +321,10 @@ impl Server {
             if let Some(path) = agent_path() {
                 sessions = sessions.with_agent_path(path);
             }
+            if let Some(exe) = default_hook_exe() {
+                sessions = sessions.with_hooks(hook_setup(exe, hook_socket.clone()));
+            }
+            sessions.set_claude_config(vibe_core::claude_trust::default_config_file());
             let sessions = Arc::new(sessions);
             Ok::<_, CoreError>((projects, sessions))
         })
@@ -259,6 +352,7 @@ impl Server {
             stats: Arc::new(Stats::default()),
             diff_cache: Default::default(),
             merging: Default::default(),
+            telemetry: Telemetry::new(hooks::default_transcript_root()),
         });
         Ok(Self {
             state,
@@ -267,8 +361,41 @@ impl Server {
             files_refresh: FILES_REFRESH,
             listener,
             socket_path,
+            hook_listener,
+            hook_socket_path,
             lock,
         })
+    }
+
+    /// The `vibed` executable agents run as `<it> hook` (default: this
+    /// process, when it is `vibed`); `None` turns hook telemetry off.
+    /// Applies to agents started from now on.
+    pub fn with_hook_exe(self, vibed: Option<PathBuf>) -> Self {
+        let socket = self.hook_socket_path.clone();
+        self.state
+            .sessions
+            .set_hooks(vibed.map(|exe| hook_setup(exe, socket)));
+        self
+    }
+
+    /// Claude Code's config file to record folder trust in (default
+    /// `~/.claude.json`, see `vibe_core::claude_trust`); `None` never
+    /// touches it. Tests point it at a temp file.
+    pub fn with_claude_config(self, file: Option<PathBuf>) -> Self {
+        self.state.sessions.set_claude_config(file);
+        self
+    }
+
+    /// Where agent transcripts may be read from for titles (default
+    /// Claude Code's `~/.claude/projects`); `None`: never.
+    pub fn with_transcript_root(self, root: Option<PathBuf>) -> Self {
+        self.state.telemetry.set_transcript_root(root);
+        self
+    }
+
+    /// The socket `vibe-hook` connects to.
+    pub fn hook_socket_path(&self) -> &Path {
+        &self.hook_socket_path
     }
 
     /// Change how often sessions are polled for `SessionUpdated` (default
@@ -318,8 +445,11 @@ impl Server {
             files_refresh,
             listener,
             socket_path,
+            hook_listener,
+            hook_socket_path,
             lock,
         } = self;
+        let hook_task = tokio::spawn(hooks::serve(Arc::clone(&state), hook_listener));
         let poller = tokio::spawn(poll_sessions(
             Arc::clone(&state),
             poll_interval,
@@ -361,6 +491,7 @@ impl Server {
         }
 
         drop(listener);
+        hook_task.abort();
         poller.abort();
         syncer.abort();
         if let Some(t) = watch_task {
@@ -370,6 +501,7 @@ impl Server {
         let sessions = Arc::clone(&state.sessions);
         let _ = tokio::task::spawn_blocking(move || sessions.shutdown()).await;
         let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_file(&hook_socket_path);
         drop(lock);
         Ok(())
     }
@@ -453,9 +585,10 @@ fn poll_once(
     };
     for mut s in gone {
         s.status = SessionStatus::Ended;
-        let _ = st.updates.send(s);
+        let _ = st.updates.send(Push::Session(s));
     }
     st.files().retain(&ids);
+    st.telemetry.retain(&ids);
     next_marks
 }
 
@@ -605,6 +738,19 @@ mod tests {
     use super::*;
     use vibe_proto::{FileStatus, ViewMode};
 
+    #[test]
+    fn hook_exe_is_vibed_even_after_an_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vibed = tmp.path().join("vibed");
+        std::fs::write(&vibed, "").unwrap();
+        assert_eq!(vibed_exe(vibed.clone()), Some(vibed.clone()));
+        let deleted = PathBuf::from(format!("{} (deleted)", vibed.display()));
+        assert_eq!(vibed_exe(deleted), Some(vibed));
+        assert_eq!(vibed_exe(tmp.path().join("daemon-1234abcd")), None);
+        let setup = hook_setup("/x/vibed".into(), "/s".into());
+        assert_eq!(setup.command, ["/x/vibed", "hook"]);
+    }
+
     fn file(path: &str) -> ChangedFile {
         ChangedFile {
             path: path.into(),
@@ -629,6 +775,7 @@ mod tests {
             view: ViewMode::Console,
             files,
             created_at: 0,
+            editing: vec![],
         }
     }
 
@@ -645,17 +792,23 @@ mod tests {
         assert!(!cache.store("s", old_seq, vec![file("old.rs")]));
 
         // Watcher publishes: the cache's files go out.
-        let sent = announce(&mut published, &cache, info(vec![])).expect("first publish");
+        let sent = announce(&mut published, &cache, &BTreeMap::new(), info(vec![]))
+            .expect("first publish");
         assert_eq!(sent.files, vec![file("new.rs")]);
         // Poller publishes its stale snapshot: the cache wins, nothing new.
         assert_eq!(
-            announce(&mut published, &cache, info(vec![file("old.rs")])),
+            announce(
+                &mut published,
+                &cache,
+                &BTreeMap::new(),
+                info(vec![file("old.rs")])
+            ),
             None
         );
         // A status change goes out, still with the latest files.
         let mut idle = info(vec![file("old.rs")]);
         idle.status = SessionStatus::Idle;
-        let sent = announce(&mut published, &cache, idle).expect("status change");
+        let sent = announce(&mut published, &cache, &BTreeMap::new(), idle).expect("status change");
         assert_eq!(sent.files, vec![file("new.rs")]);
     }
 
@@ -667,13 +820,17 @@ mod tests {
         let mut published = HashMap::new();
         let seq = cache.begin();
         cache.store("s", seq, vec![file("a.png")]);
-        assert!(announce(&mut published, &cache, info(vec![])).is_some());
-        assert_eq!(announce(&mut published, &cache, info(vec![])), None);
+        assert!(announce(&mut published, &cache, &BTreeMap::new(), info(vec![])).is_some());
+        assert_eq!(
+            announce(&mut published, &cache, &BTreeMap::new(), info(vec![])),
+            None
+        );
         let mut edited = file("a.png");
         edited.stamp = 2;
         let seq = cache.begin();
         cache.store("s", seq, vec![edited.clone()]);
-        let sent = announce(&mut published, &cache, info(vec![])).expect("stamp change");
+        let sent =
+            announce(&mut published, &cache, &BTreeMap::new(), info(vec![])).expect("stamp change");
         assert_eq!(sent.files, vec![edited]);
     }
 }

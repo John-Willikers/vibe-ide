@@ -281,6 +281,7 @@ pub(crate) mod tests {
             view: ViewMode::Console,
             files: vec![],
             created_at,
+            editing: vec![],
         }
     }
 

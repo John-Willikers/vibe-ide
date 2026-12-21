@@ -12,6 +12,7 @@ use gpui_component::{
 };
 use vibe_proto::SessionInfo;
 
+use crate::badges;
 use crate::logic;
 use crate::logic::files;
 use crate::session_view::status_dot;
@@ -345,6 +346,7 @@ impl Workspace {
                 .bg(theme.border),
         );
         for (ix, f) in files::sorted_files(&s.files).into_iter().enumerate() {
+            let editing = s.editing.contains(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab.as_ref() == Some(&ActiveTab::File(f.path.clone()));
@@ -378,8 +380,19 @@ impl Workspace {
                             .child(letter.to_string()),
                     )
                     .child(div().text_color(theme.foreground).child(name.to_string()))
+                    .when(editing, |el| {
+                        el.child(badges::editing_dot(("file-tab-editing", ix), theme.warning))
+                    })
                     .when_some(files::churn_label(f.additions, f.deletions), |el, c| {
                         el.child(div().text_color(theme.muted_foreground).child(c))
+                    })
+                    .when(!f.agents.is_empty(), |el| {
+                        el.child(badges::agent_badges(
+                            format!("file-tab-agents-{ix}"),
+                            &f.agents,
+                            f.uncertain,
+                            theme.muted_foreground,
+                        ))
                     }),
             );
         }

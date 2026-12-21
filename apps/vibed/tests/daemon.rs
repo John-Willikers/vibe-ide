@@ -49,6 +49,8 @@ fn config_toml(root: &Path) -> String {
     format!(
         r#"projects_root = "{root}"
 default_agent = "fake"
+# Never touch the real ~/.claude.json from tests.
+trust_projects = false
 
 [agents.fake]
 command = "sh"

@@ -62,6 +62,9 @@ pub struct Envelope {
 }
 
 /// One frame on the wire.
+// Control frames are the common case and are moved around a handful of
+// times at most; boxing them to shrink PtyData frames isn't worth it.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Control(Envelope),

@@ -1,0 +1,323 @@
+//! Marking folders as trusted for Claude Code, so sessions don't stop at
+//! its "Do you trust this folder?" prompt (whose default is "No, exit").
+//!
+//! Claude keeps trust in its global config (`~/.claude.json`, or
+//! `$CLAUDE_CONFIG_DIR/.claude.json`) as
+//! `projects["<abs path>"].hasTrustDialogAccepted = true`, keyed on the
+//! main repository root (a linked worktree resolves to the repo it was
+//! added from). vibed only ever sets it with the user's consent: creating a
+//! project in the IDE, or adding one with "Trust this folder" ticked; a
+//! session's worktree is added as a fallback only when its project root is
+//! already trusted.
+//!
+//! The file is Claude's and Claude rewrites it often, so an update is
+//! careful: read it, change only that one key (everything else kept as is,
+//! key order included), write a temp file in the same directory with the
+//! same permissions, check the file didn't change meanwhile, rename it
+//! over, then re-read to confirm; a lost race is retried. A file that isn't
+//! valid JSON is never overwritten. A symlinked config is written at its
+//! target (even a not-yet-existing one), never over the link.
+//!
+//! Without a lock shared with Claude there is still a tiny window: if
+//! Claude rewrites the file between our "unchanged?" check and our rename
+//! (microseconds), its change is lost, and if it writes back a copy it read
+//! before our rename, our key is (the re-read catches that one and
+//! retries). The first is the price of not locking a file Claude never
+//! locks either; it only ever costs Claude one of its own bookkeeping
+//! updates, which it repeats.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Map, Value, json};
+
+/// The per-project flag Claude Code checks.
+pub const TRUST_KEY: &str = "hasTrustDialogAccepted";
+/// Attempts before giving up on a file that keeps changing under us.
+const ATTEMPTS: usize = 5;
+const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Claude Code's global config file: `$CLAUDE_CONFIG_DIR/.claude.json`,
+/// else `$HOME/.claude.json`.
+pub fn default_config_file() -> Option<PathBuf> {
+    let nonempty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(dir) = nonempty("CLAUDE_CONFIG_DIR") {
+        return Some(PathBuf::from(dir).join(".claude.json"));
+    }
+    nonempty("HOME").map(|h| PathBuf::from(h).join(".claude.json"))
+}
+
+/// The keys `dir` is stored under: as given and, if different, canonical.
+fn keys(dir: &Path) -> Vec<String> {
+    let mut keys = vec![dir.to_string_lossy().into_owned()];
+    if let Ok(c) = fs::canonicalize(dir) {
+        let c = c.to_string_lossy().into_owned();
+        if !keys.contains(&c) {
+            keys.push(c);
+        }
+    }
+    keys
+}
+
+fn trusted_in(v: &Value, key: &str) -> bool {
+    v.get("projects")
+        .and_then(|p| p.get(key))
+        .and_then(|p| p.get(TRUST_KEY))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Whether Claude Code trusts `dir` according to `file`.
+pub fn is_trusted(file: &Path, dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(file) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    keys(dir).iter().any(|k| trusted_in(&v, k))
+}
+
+/// `file` with symlinks followed (with `read_link`, so a link to a file
+/// that doesn't exist yet still resolves to where it would be).
+fn resolve_links(file: &Path) -> PathBuf {
+    let mut p = file.to_path_buf();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => match fs::read_link(&p) {
+                Ok(t) if t.is_absolute() => p = t,
+                Ok(t) => p = p.parent().unwrap_or(Path::new("/")).join(t),
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    p
+}
+
+/// Length and mtime: enough to notice that Claude rewrote the file.
+fn signature(path: &Path) -> Option<(u64, SystemTime)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Mark every dir in `dirs` trusted in `file` (see the module docs). Ok
+/// once a re-read shows all of them trusted.
+pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
+    // Write where a symlinked config really lives, not over the link.
+    let target = resolve_links(file);
+    let keys: Vec<String> = dirs.iter().flat_map(|d| keys(d)).collect();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_DELAY);
+        }
+        let before = signature(&target);
+        let mut v: Value = match fs::read(&target) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is not valid JSON; not touching it: {e}",
+                        target.display()
+                    ),
+                )
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e),
+        };
+        if keys.iter().all(|k| trusted_in(&v, k)) {
+            return Ok(());
+        }
+        let Some(root) = v.as_object_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a JSON object; not touching it", target.display()),
+            ));
+        };
+        let projects = root
+            .entry("projects")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !projects.is_object() {
+            *projects = Value::Object(Map::new());
+        }
+        let projects = projects.as_object_mut().expect("just made an object");
+        for k in &keys {
+            let entry = projects
+                .entry(k.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(Map::new());
+            }
+            entry
+                .as_object_mut()
+                .expect("just made an object")
+                .insert(TRUST_KEY.into(), Value::Bool(true));
+        }
+        let mut bytes = serde_json::to_vec_pretty(&v).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        let dir = target.parent().unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        if let Ok(meta) = fs::metadata(&target) {
+            fs::set_permissions(tmp.path(), meta.permissions())?;
+        }
+        // Claude rewrote it while we were at it: start over from its version.
+        if signature(&target) != before {
+            continue;
+        }
+        tmp.persist(&target).map_err(|e| e.error)?;
+        // A concurrent writer may still have renamed its own copy over ours.
+        if keys.iter().all(|k| is_trusted(&target, Path::new(k))) {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} kept changing; could not mark {} trusted",
+        target.display(),
+        keys.join(", ")
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_one_key_and_keeps_everything_else_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".claude.json");
+        let original = r#"{
+  "numStartups": 42,
+  "zeta": {"b": 1, "a": [1, 2.5, "x"]},
+  "projects": {
+    "/other": {"allowedTools": [], "hasTrustDialogAccepted": false},
+    "/repo": {"lastCost": 0.25, "mcpServers": {}}
+  },
+  "alpha": "ünïcode"
+}"#;
+        fs::write(&file, original).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        trust(&file, &[PathBuf::from("/repo"), PathBuf::from("/new")]).unwrap();
+
+        let text = fs::read_to_string(&file).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        // Order of the top-level and nested keys is kept.
+        let top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(top, ["numStartups", "zeta", "projects", "alpha"]);
+        let zeta: Vec<&str> = v["zeta"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(zeta, ["b", "a"]);
+        assert_eq!(v["zeta"]["a"], json!([1, 2.5, "x"]));
+        assert_eq!(v["alpha"], "ünïcode");
+        assert_eq!(v["projects"]["/repo"]["lastCost"], 0.25);
+        assert_eq!(v["projects"]["/repo"][TRUST_KEY], true);
+        assert_eq!(v["projects"]["/new"][TRUST_KEY], true);
+        // Untouched entries stay untouched (even an explicit false).
+        assert_eq!(v["projects"]["/other"][TRUST_KEY], false);
+        assert!(is_trusted(&file, Path::new("/repo")));
+        assert!(!is_trusted(&file, Path::new("/other")));
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // No temp files left behind.
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        // Already trusted: the file isn't rewritten.
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        trust(&file, &[PathBuf::from("/repo")]).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn missing_file_is_created_and_broken_file_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".claude.json");
+        trust(&file, &[PathBuf::from("/p")]).unwrap();
+        assert!(is_trusted(&file, Path::new("/p")));
+
+        fs::write(&file, "{ not json").unwrap();
+        let err = trust(&file, &[PathBuf::from("/p")]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+        fs::write(&file, "[1, 2]").unwrap();
+        assert!(trust(&file, &[PathBuf::from("/p")]).is_err());
+        assert!(!is_trusted(
+            &tmp.path().join("missing.json"),
+            Path::new("/p")
+        ));
+    }
+
+    #[test]
+    fn symlinked_config_is_updated_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.json");
+        fs::write(&real, "{}").unwrap();
+        let link = tmp.path().join(".claude.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        trust(&link, &[PathBuf::from("/p")]).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(is_trusted(&real, Path::new("/p")));
+
+        // A dangling (relative) link: the target is created, the link kept.
+        let dangling = tmp.path().join("dangling.json");
+        std::os::unix::fs::symlink("sub/target.json", &dangling).unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        trust(&dangling, &[PathBuf::from("/q")]).unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(is_trusted(
+            &tmp.path().join("sub/target.json"),
+            Path::new("/q")
+        ));
+    }
+
+    #[test]
+    fn concurrent_rewrites_are_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".claude.json");
+        fs::write(&file, r#"{"n": 0}"#).unwrap();
+        // A "Claude" rewriting the whole file (without our key) in a loop.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (file, stop) = (file.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) && n < 3 {
+                    let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    let mut v = v;
+                    v["n"] = json!(n);
+                    let tmp = file.with_extension("w");
+                    fs::write(&tmp, serde_json::to_vec(&v).unwrap()).unwrap();
+                    fs::rename(&tmp, &file).unwrap();
+                    n += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        trust(&file, &[PathBuf::from("/p")]).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        // Our write landed after the writer's last one, or was redone.
+        trust(&file, &[PathBuf::from("/p")]).unwrap();
+        assert!(is_trusted(&file, Path::new("/p")));
+    }
+}

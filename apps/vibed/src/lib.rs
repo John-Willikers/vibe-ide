@@ -18,13 +18,15 @@ pub mod bridge;
 mod conn;
 mod diff;
 pub mod files;
+mod hooks;
 pub mod lock;
 pub mod merge;
 pub mod server;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
+pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT};
 pub use lock::{DaemonLock, LOCK_FILE, LockError, Stopped};
-pub use server::Server;
+pub use server::{HOOK_SUBCOMMAND, Server};
 /// `vibed --version` prints `vibed <VERSION> (protocol <N>)`; the GUI's
 /// remote bootstrap parses it to decide whether to upgrade the server.
 pub fn version_line() -> String {

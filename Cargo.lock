@@ -7201,6 +7201,12 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vibe-agent"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vibe-proto",
+]
 
 [[package]]
 name = "vibe-config"
@@ -7228,6 +7234,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "vibe-agent",
  "vibe-config",
  "vibe-git",
  "vibe-proto",
@@ -7362,9 +7369,11 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "vibe-agent",
  "vibe-core",
  "vibe-diff",
  "vibe-git",
+ "vibe-hook",
  "vibe-proto",
  "vibe-transport",
  "vibe-watch",

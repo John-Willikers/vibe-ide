@@ -13,14 +13,16 @@ bytes.workspace = true
 libc.workspace = true
 portable-pty.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+vibe-agent.workspace = true
 vibe-config.workspace = true
 vibe-git.workspace = true
 vibe-proto.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
