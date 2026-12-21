@@ -46,7 +46,7 @@ Protocol rule: each track appends new enum variants at the end and bumps `PROTOC
 |---|---|---|
 | 6.1 | 🛰️ **Daemon merge.** `Merge{session_id, strategy}` runs:<br>• **Pre-check:** `git merge-tree --write-tree` against base, returning the conflict list.<br>• **Local:** auto-commit the uncommitted work with a message from the title (optional, asked in the UI), then `merge --no-ff` in the main checkout.<br>• **PR:** push the branch, then `gh pr create --base <base> --head <branch> --title --body`, returning the PR url and number.<br>• Also add `PrStatus{session}` (gh pr view --json) and `MergePr`. | ✅ |
 | 6.2 | 🔚 **End of session.** After a successful merge (or a PR merged), stop the agent, remove the worktree and branch, and archive the session; it stays listed as archived with its title and PR link. | ✅ |
-| 6.3 | 🖥️ **"Ready to merge" panel in the GUI.**<br>• A button in the session header opens a panel with the diff stats, the commit message or PR title/body (pre-filled from the session title and changed files), a Local / GitHub PR choice (PR only when a remote exists), the conflict pre-check result, and Merge.<br>• For a PR: show the link, the checks status, and a "Merge PR" button.<br>• On success, close the tab with a toast. | 🔄 |
+| 6.3 | 🖥️ **"Ready to merge" panel in the GUI.**<br>• A button in the session header opens a panel with the diff stats, the commit message or PR title/body (pre-filled from the session title and changed files), a Local / GitHub PR choice (PR only when a remote exists), the conflict pre-check result, and Merge.<br>• For a PR: show the link, the checks status, and a "Merge PR" button.<br>• On success, close the tab with a toast. | ✅ |
 
 ## 💬 Phase 5: Conversation view
 | # | Task | Status |
