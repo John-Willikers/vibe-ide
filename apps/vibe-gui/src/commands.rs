@@ -50,7 +50,9 @@ actions!(
         EndSession,
         SwitchHost,
         Reconnect,
-        VoiceSettings
+        VoiceSettings,
+        /// Ask the server for a newer build of the app now.
+        CheckForUpdates
     ]
 );
 
@@ -80,6 +82,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::SwitchHost => Box::new(SwitchHost),
         Command::Reconnect => Box::new(Reconnect),
         Command::VoiceSettings => Box::new(VoiceSettings),
+        Command::CheckForUpdates => Box::new(CheckForUpdates),
         Command::ToggleVoice => Box::new(crate::chat::ToggleVoice),
     }
 }

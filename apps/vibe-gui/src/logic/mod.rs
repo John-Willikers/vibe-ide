@@ -15,6 +15,7 @@ pub mod hosts;
 pub mod keymap;
 pub mod merge;
 pub mod sessions;
+pub mod updates;
 
 use chrono::{DateTime, Datelike, TimeZone};
 use vibe_proto::ProjectInfo;

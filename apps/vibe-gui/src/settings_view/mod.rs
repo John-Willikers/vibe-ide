@@ -4,10 +4,12 @@
 //! live; Escape or × closes it.
 //!
 //! Sections: [`Section`]. Keybindings live in [`keys`], the voice form in
-//! [`voice`], the agents placeholder in [`agents`].
+//! [`voice`], the agents placeholder in [`agents`], updates and the
+//! version in [`updates`].
 
 mod agents;
 mod keys;
+mod updates;
 mod voice;
 
 use gpui::prelude::*;
@@ -44,10 +46,11 @@ pub enum Section {
     Connection,
     Keybindings,
     Agents,
+    Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::Appearance,
         Section::Terminal,
         Section::Editor,
@@ -56,6 +59,7 @@ impl Section {
         Section::Connection,
         Section::Keybindings,
         Section::Agents,
+        Section::Updates,
     ];
 
     pub fn title(self) -> &'static str {
@@ -68,6 +72,7 @@ impl Section {
             Section::Connection => "Connection",
             Section::Keybindings => "Keyboard shortcuts",
             Section::Agents => "Agents",
+            Section::Updates => "Updates & about",
         }
     }
 
@@ -81,6 +86,7 @@ impl Section {
             Section::Connection => Lucide::Globe,
             Section::Keybindings => Lucide::Keyboard,
             Section::Agents => Lucide::Bot,
+            Section::Updates => Lucide::CircleArrowUp,
         }
     }
 
@@ -96,6 +102,9 @@ impl Section {
             Section::Connection => "Hosts you connected to recently.",
             Section::Keybindings => "Click a shortcut, then press the new keys.",
             Section::Agents => "The coding agents sessions can run.",
+            Section::Updates => {
+                "New master builds, fetched by the server and installed in one click."
+            }
         }
     }
 }
@@ -121,6 +130,9 @@ pub struct SettingsView {
     capture_sub: Option<Subscription>,
     voice: VoiceForm,
     agents: agents::AgentsPane,
+    updates: Entity<crate::updates::UpdateCenter>,
+    /// The daemon's greeting (for the version shown under Updates).
+    welcome: Option<crate::backend::Welcome>,
     /// Last validation error (shown under the section title).
     error: Option<SharedString>,
     _subs: Vec<Subscription>,
@@ -159,6 +171,8 @@ impl SettingsView {
     pub fn new(
         section: Section,
         backend: Option<crate::backend::Backend>,
+        updates: Entity<crate::updates::UpdateCenter>,
+        welcome: Option<crate::backend::Welcome>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -174,6 +188,7 @@ impl SettingsView {
         });
         let key_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts…"));
         let subs = vec![
+            cx.observe(&updates, |_, _, cx| cx.notify()),
             cx.subscribe(
                 &font_select,
                 |_, _, ev: &SelectEvent<Vec<SharedString>>, cx| {
@@ -223,6 +238,8 @@ impl SettingsView {
             voice,
             error: None,
             agents: agents::AgentsPane::new(backend),
+            updates,
+            welcome,
             _subs: subs,
         }
     }
@@ -761,10 +778,12 @@ impl SettingsView {
             .child(nav)
             .child(div().flex_1())
             .child(
-                div()
+                v_flex()
                     .px_2()
+                    .gap_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .child(format!("Vibe IDE {}", crate::vibe_build_info().display()))
                     .child(format!("Saved to {path}")),
             )
             .into_any_element()
@@ -783,6 +802,7 @@ impl Render for SettingsView {
             Section::Connection => self.render_connection(cx),
             Section::Keybindings => self.render_keybindings(window, cx),
             Section::Agents => self.render_agents(cx),
+            Section::Updates => self.render_updates(cx),
         };
         let theme = cx.theme();
         let section = self.section;

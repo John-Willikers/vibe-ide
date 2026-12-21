@@ -56,6 +56,9 @@ impl AgentsPane {
 impl SettingsView {
     /// New connection (or none): reload the list when shown.
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
+        if let Some(b) = &backend {
+            self.welcome = Some(b.welcome().clone());
+        }
         self.agents.backend = backend;
         self.agents.list = None;
         self.agents.busy = false;

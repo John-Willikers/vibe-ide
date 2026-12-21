@@ -15,7 +15,8 @@
 //! - [`settings`] / [`app_settings`]: the settings file and the live copy;
 //!   [`settings_view`]: the Settings screen;
 //! - [`commands`]: app commands as gpui actions and the keymap;
-//!   [`palette`]: the command palette and file finder.
+//!   [`palette`]: the command palette and file finder;
+//! - [`updates`]: new builds from the server, the update pill and install.
 
 pub mod app;
 pub mod app_icon;
@@ -40,6 +41,7 @@ pub mod session_view;
 pub mod settings;
 pub mod settings_view;
 pub mod terminal;
+pub mod updates;
 pub mod workspace;
 
 /// This GUI's build: version, CI build number, commit (see

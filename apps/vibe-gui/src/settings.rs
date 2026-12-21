@@ -188,6 +188,25 @@ impl Default for SessionSettings {
     }
 }
 
+/// Settings → Updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Ask the daemon for new builds on connect and every 30 minutes.
+    pub auto_check: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            extra: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -202,6 +221,10 @@ pub struct Settings {
     pub appearance: AppearanceSettings,
     pub terminal: TerminalSettings,
     pub sessions: SessionSettings,
+    pub updates: UpdateSettings,
+    /// Set just before the app quits to install an update: the next
+    /// launch connects straight back to this host (and clears it).
+    pub resume_after_update: Option<HostChoice>,
     /// Key binding overrides: command id (`logic::keymap::Command::id`) →
     /// chord in gpui syntax ("ctrl-shift-p"); `""` unbinds. Commands not
     /// listed keep their default.
