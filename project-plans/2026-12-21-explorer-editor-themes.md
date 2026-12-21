@@ -1,0 +1,109 @@
+# 🗂️ Vibe IDE: Explorer, Editor, Themes & Send-to-Chat, Plan
+
+> Author: John-Willikers. Times are America/Chicago. Branch: `vibe/ba1b8f8f`.
+> Goal: make the left explorer a real one. You can create, rename and delete files, open them in a real editor and save them, pick Monokai Pro as a theme, send a highlighted part of a file to the chat or the console, and look at master or another worktree without leaving the session you're in.
+> Status: 📝 **waiting for approval.** Nothing is built yet.
+
+## 🔎 What's there today (from the code survey)
+- **Explorer** (`workspace/explorer.rs`, `logic/explorer.rs`): a lazy tree fed by `ListDir`. It always follows the selected session (`current_scope()`), falling back to the project checkout only when no session is selected. Clicking only opens a file. There's no right-click menu and no create, rename or delete.
+- **File view** (`workspace/center.rs`): gpui-component's `EditorState` with line numbers and syntax highlighting, rendered with `.readonly(true)`. It is already a real code editor with undo, multi-cursor, search and selection; it's just locked. There's one center slot (`Center::File`) and no open-file tabs.
+- **Protocol 13** (`vibe-proto`): `ReadFile`, `ListDir`, `UploadFile`. vibed already has a safe atomic `files::write_file` (it blocks `..`, absolute paths, symlink escapes and `.git`), but only uploads reach it. There's no rename, delete or mkdir. ⚠️ Project-scope `UploadFile` can write anywhere in the main checkout today. We'll tighten that while we're in there.
+- **Themes**: only Dark, Light and System (`settings.rs` `ThemePref`). gpui-component has a `ThemeRegistry` that loads Zed-style JSON themes, including syntax `highlight` colors. The diff and terminal palettes are hard-coded dark/light (`diff_view/palette.rs`, `terminal/palette.rs`).
+- **Hooks we can reuse**: `ChatView::insert_text` (`chat/view.rs:903`), `TerminalView::paste_text` (`terminal/view.rs:985`, bracketed paste, private today), `ContentBlock::File{path}` for real file references, the `ContextMenuExt` right-click menus (used on session tabs), and the `commands!` keymap macro.
+
+## 🧭 Design
+
+### 1. 📁 File operations (daemon + protocol 14)
+- New append-only messages:
+  - `WriteFile{scope, path, bytes, expected_sha?}`. The optional sha means that if an agent changed the file after you opened it, the save is refused and the app offers "Reload / Overwrite / Compare".
+  - `CreateDir{scope, path}`
+  - `RenamePath{scope, from, to}`
+  - `DeletePath{scope, path}`
+  - Replies `FileOpDone{op, path, sha}` / `FileOpError{op, path, reason}`.
+- All of these go through the existing `files::resolve` sandbox. `.git` stays off-limits. Delete moves the file to `<root>/.vibe/trash/<timestamp>/` instead of erasing it, so an oops can be undone with "Undo delete" in the toast.
+- Bump `PROTOCOL_VERSION` to 14. The GUI auto-upgrades the server's vibed on connect, as it does now.
+
+### 2. 🖱️ Explorer actions
+- A right-click menu on rows and on the empty area:
+  - New File…
+  - New Folder…
+  - Rename (F2)
+  - Delete (Del, with a confirm)
+  - Copy Path / Copy Relative Path
+  - Reveal in Terminal (`cd` into it)
+  - **Add to Chat** (attaches the file as a `ContentBlock::File` reference)
+- New and rename use an inline text box right in the tree, like VS Code. Enter commits, Esc cancels.
+- Toolbar buttons at the top of the explorer: ➕📄 New File, ➕📁 New Folder, 🔄 Refresh, ⊟ Collapse all.
+- The tree refreshes right after your own edits, without waiting for the 300 ms watcher debounce.
+
+### 3. ✏️ Editor
+- Turn on editing in the file view (drop `.readonly(true)`).
+- A dirty dot "●" shows on unsaved files. **Ctrl+S** saves through `WriteFile`. Closing or switching away from a dirty file asks Save / Discard / Cancel.
+- **Open-file tabs**: a tab strip above the editor so several files stay open at once, with middle-click to close and Ctrl+Tab to cycle. Each session (and each master/worktree view) keeps its own set of open tabs.
+- When the agent changes an open file on disk:
+  - clean buffer → it reloads quietly
+  - dirty buffer → a yellow bar says "Changed on disk: Reload / Keep mine / Compare"
+- Find (Ctrl+F) and Go to line (Ctrl+G) come from the editor component. We'll wire up the keys.
+- Out of scope for v1: LSP (go-to-definition, completions). The component supports it, so it can come in a later plan.
+
+### 4. 🎨 Themes (Monokai Pro + friends)
+- A new Settings → Appearance → **Theme** dropdown. It replaces Dark/Light/System and keeps those as entries.
+- Built-in themes, shipped as JSON and loaded through `ThemeRegistry`:
+  - **Monokai Pro** (classic)
+  - Monokai Pro Spectrum / Machine / Octagon / Ristretto / Classic filters
+  - One Dark
+  - The current Vibe Dark / Light
+  - Monokai Pro is a paid VS Code extension, but its palette is published and widely ported. We'll hand-build the JSON from the published hex colors.
+- Each theme covers:
+  - the UI chrome
+  - editor syntax highlighting
+  - **the diff view** (`DiffPalette` moves to read from the active theme)
+  - **the terminal's 16 ANSI colors** (`terminal/palette.rs` does the same)
+- Custom themes: drop a Zed-format `.json` into `%APPDATA%/vibe-ide/themes/` and it shows up live (`ThemeRegistry::watch_dir`).
+- A palette command **"Theme: Switch…"** previews each theme as you arrow through the list.
+
+### 5. 🔗 Send a selection to chat or the console
+- Highlight lines in the editor or the diff view, then right-click or press a hotkey:
+  - **Send to Chat** (`Ctrl+L`) inserts a fenced block into the composer at the cursor:
+    ```
+    `apps/vibe-gui/src/app.rs:120-134`
+    ```rust
+    …selected code…
+    ```
+    ```
+    The path and line range are there so the agent knows exactly where it came from.
+  - **Send to Console** (`Ctrl+Shift+L`) pastes the raw selection into that session's terminal with bracketed paste, so it doesn't run until you hit Enter. This makes `TerminalView::paste_text` public.
+  - **Add File to Chat** attaches the whole file by reference.
+- If the file belongs to a different worktree than the active session (for example when you're looking at master), the snippet says so: `master: path:lines`.
+
+### 6. 🌳 Switch worktrees and peek at master
+- An **explorer scope picker** at the top of the explorer, a dropdown:
+  - 🏠 **master (project checkout)**, read-only by default with a toggle to edit
+  - 🌿 each session's worktree, labelled with its session name and branch (Vibe Session 1–4…)
+  - "Follow active session" (today's behaviour, and the default)
+- Pick master and the explorer plus any files you open show master's copy, while your chat and terminal stay on the current session. No more spinning up an extra session just to look at master.
+- The file tab and the title show a badge (🏠 master / 🌿 session-3) so you always know which copy you're looking at.
+- A bonus palette command, **"Open file from master…"**, finds a file in master straight from the file finder.
+- Under the hood, `trees` is already keyed per `FileScope`, so this is mostly adding an explicit `explorer_scope` field instead of deriving it from the selected session.
+
+## 🗂️ Tasks
+| # | Task | Status |
+|---|---|---|
+| E.1 | 📡 Protocol 14 + vibed file ops (`WriteFile` with sha guard, `CreateDir`, `RenamePath`, `DeletePath` → `.vibe/trash`), lock down project-scope `UploadFile`, plus daemon tests | ⏳ |
+| E.2 | 🌳 Explorer scope picker (follow session / master / any worktree), badges, and "Open file from master…" | ⏳ |
+| E.3 | 🖱️ Explorer right-click menu, toolbar, inline new/rename, delete with confirm and undo | ⏳ |
+| E.4 | ✏️ Editable editor: open-file tabs, dirty state, Ctrl+S, changed-on-disk bar, unsaved-changes prompt, Ctrl+F/Ctrl+G | ⏳ |
+| E.5 | 🔗 Send to Chat / Send to Console / Add File to Chat from the editor, diff view and explorer, plus keybindings | ⏳ |
+| E.6 | 🎨 Theme registry: Monokai Pro (+ filters), One Dark, Vibe Dark/Light; diff and terminal palettes follow the theme; user themes folder; "Theme: Switch…" with live preview | ⏳ |
+| E.7 | ✅ Tests (proto codec, vibed file ops + sandbox, explorer/tab/dirty logic), clippy/fmt, screenshots, then a per-PR Windows installer sent to you via ntfy | ⏳ |
+
+Order: E.1 → E.2 → E.3 → E.4 → E.5. E.6 (themes) doesn't depend on the others, so a sub-agent works on it in parallel.
+
+## ❓ Decisions for you (my defaults in **bold**)
+1. When viewing master, should editing be **locked by default with an "Edit anyway" toggle**, or always editable?
+2. Should delete go to the **`.vibe/trash` folder with Undo**, or straight to permanent delete?
+3. Should Send to Chat use **`Ctrl+L`**, and Send to Console **`Ctrl+Shift+L`**? (Ctrl+L is what Cursor uses.)
+4. Monokai Pro filter: **Classic**, or Spectrum, Machine, Octagon or Ristretto as your default pick?
+
+## 🔎 Progress checks
+- 2026-12-21 14:39 CST: 📝 surveyed the code and wrote the plan. Waiting for approval before building.
