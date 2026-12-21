@@ -29,11 +29,15 @@ cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$app/Contents/MacOS
 chmod 755 "$app/Contents/MacOS/"*
 cp "$root/packaging/README.txt" "$stage/"
 
+# Drop extended attributes (e.g. from downloaded artifacts): they would
+# land in the zip as ._* files.
+xattr -cr "$stage"
+
 # Ad-hoc signature (no Apple identity): enough for Apple Silicon to run it
 # once the quarantine flag is cleared.
 codesign --force --deep --sign - "$app"
 codesign --verify --deep "$app"
 
-(cd "$dist/stage" && ditto -c -k --keepParent "$name" "$dist/$name.zip")
+(cd "$dist/stage" && ditto -c -k --norsrc --noextattr --keepParent "$name" "$dist/$name.zip")
 rm -rf "$dist/stage"
 ls -l "$dist"
