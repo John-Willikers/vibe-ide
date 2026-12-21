@@ -125,6 +125,9 @@ echo "fake agent in \$(pwd), mode \$(cat "$TMP/mode")"
 sleep 1
 if [ "\$(cat "$TMP/mode")" = conflict ]; then
   sed -i '1s/.*/# demo, renamed by the agent/' README.md
+  # Bulk the preview warns about: a big dump and a generated folder.
+  head -c 6500000 /dev/zero > dump.sql
+  mkdir -p gen && i=0 && while [ \$i -lt 210 ]; do echo \$i > gen/f\$i.txt; i=\$((i+1)); done
 else
   printf '\npub fn mul(a: u32, b: u32) -> u32 {\n    a * b\n}\n' >> src/app.rs
   printf 'pub fn clamp(v: i32) -> i32 {\n    v.clamp(0, 100)\n}\n' > src/util.rs
