@@ -1,5 +1,4 @@
-//! Windows: embed the app icon and version info into vibe-gui.exe.
-//! macOS: see the dead_strip_dylibs note in `main`.
+//! Windows only: embed the app icon and version info into vibe-gui.exe.
 //!
 //! gpui loads the window/taskbar icon from icon resource 1 of the running
 //! module, so the icon must have id 1. gpui embeds its own manifest
@@ -10,13 +9,6 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // sherpa-onnx (streaming live dictation) is loaded at runtime
-    // (vibe-voice/src/streaming.rs) and never called directly, but its
-    // -sys crate asks to link it: drop the unused dylib so the app starts
-    // without it (GNU ld's --as-needed and MSVC already do this).
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
-    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

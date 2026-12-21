@@ -13,10 +13,10 @@ default = ["local-whisper", "streaming"]
 # (libclang optional; bindgen falls back to bundled bindings).
 local-whisper = ["dep:whisper-rs"]
 # Streaming recognition for live dictation (sherpa-onnx, a streaming
-# Zipformer; Apache-2.0, onnxruntime MIT). sherpa-onnx-sys's build script
-# downloads the prebuilt shared libraries and copies them next to the
-# binaries; they are loaded at runtime (src/streaming.rs), never linked.
-streaming = ["dep:sherpa-onnx-sys", "dep:libloading"]
+# Zipformer; Apache-2.0, onnxruntime MIT). build.rs puts the prebuilt
+# shared libraries next to the binaries; src/streaming.rs loads them at
+# runtime (never linked).
+streaming = ["dep:libloading"]
 
 [dependencies]
 cpal.workspace = true
@@ -33,7 +33,6 @@ sha2 = "=0.11.3"
 ureq = { version = "=3.6.0", default-features = false }
 # log_backend: whisper.cpp/ggml logs go to `log` instead of stderr.
 whisper-rs = { version = "=0.16.0", optional = true, features = ["log_backend"] }
-sherpa-onnx-sys = { version = "=2.0.4", optional = true, default-features = false, features = ["shared"] }
 libloading = { version = "=0.8.9", optional = true }
 
 # Windows / macOS: the OS TLS stack (SChannel / Security.framework) and trust
@@ -46,6 +45,9 @@ ureq = { version = "=3.6.0", default-features = false, features = ["native-tls-n
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[build-dependencies]
+sha2 = "=0.11.3"
 
 [dev-dependencies]
 toml.workspace = true

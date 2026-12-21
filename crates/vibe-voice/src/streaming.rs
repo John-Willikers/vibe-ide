@@ -7,8 +7,8 @@
 //! comes from Whisper unless the user opts out.
 //!
 //! sherpa-onnx and onnxruntime are shared libraries next to the executable
-//! (`sherpa-onnx-c-api` + `onnxruntime`, copied there by sherpa-onnx-sys's
-//! build script and shipped by the installers), loaded at runtime: the app
+//! (`sherpa-onnx-c-api` + `onnxruntime`, put there by build.rs and shipped
+//! by the installers), loaded at runtime: the app
 //! starts without them and falls back to Whisper for live text. Linking
 //! them statically clashes with whisper.cpp's C++ runtime (std::regex
 //! built against another libstdc++ ABI on Linux, /MT vs /MD on Windows).
@@ -27,7 +27,114 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use sherpa_onnx_sys::online_asr as sys;
+/// The C API's types, as in sherpa-onnx v2.0.4's `c-api.h` (the version
+/// build.rs installs; layouts copied from sherpa-onnx-sys 2.0.4).
+#[allow(dead_code)]
+mod sys {
+    use std::ffi::{c_char, c_float};
+
+    #[repr(C)]
+    pub struct OnlineTransducerModelConfig {
+        pub encoder: *const c_char,
+        pub decoder: *const c_char,
+        pub joiner: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct OnlineParaformerModelConfig {
+        pub encoder: *const c_char,
+        pub decoder: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct OnlineZipformer2CtcModelConfig {
+        pub model: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct OnlineNemoCtcModelConfig {
+        pub model: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct OnlineToneCtcModelConfig {
+        pub model: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct KaldiModelConfig {
+        pub model_dir: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct OnlineModelConfig {
+        pub transducer: OnlineTransducerModelConfig,
+        pub paraformer: OnlineParaformerModelConfig,
+        pub zipformer2_ctc: OnlineZipformer2CtcModelConfig,
+        pub tokens: *const c_char,
+        pub num_threads: i32,
+        pub provider: *const c_char,
+        pub debug: i32,
+        pub model_type: *const c_char,
+        pub modeling_unit: *const c_char,
+        pub bpe_vocab: *const c_char,
+        pub tokens_buf: *const u8,
+        pub tokens_buf_size: i32,
+        pub nemo_ctc: OnlineNemoCtcModelConfig,
+        pub t_one_ctc: OnlineToneCtcModelConfig,
+        pub kaldi: KaldiModelConfig,
+    }
+
+    #[repr(C)]
+    pub struct FeatureConfig {
+        pub sample_rate: i32,
+        pub feature_dim: i32,
+    }
+
+    #[repr(C)]
+    pub struct OnlineCtcFstDecoderConfig {
+        pub graph: *const c_char,
+        pub max_active: i32,
+    }
+
+    #[repr(C)]
+    pub struct HomophoneReplacerConfig {
+        pub dict_dir: *const c_char,
+        pub lexicon: *const c_char,
+        pub rule_fsts: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct OnlineRecognizerConfig {
+        pub feat_config: FeatureConfig,
+        pub model_config: OnlineModelConfig,
+        pub decoding_method: *const c_char,
+        pub max_active_paths: i32,
+        pub enable_endpoint: i32,
+        pub rule1_min_trailing_silence: c_float,
+        pub rule2_min_trailing_silence: c_float,
+        pub rule3_min_utterance_length: c_float,
+        pub hotwords_file: *const c_char,
+        pub hotwords_score: c_float,
+        pub ctc_fst_decoder_config: OnlineCtcFstDecoderConfig,
+        pub rule_fsts: *const c_char,
+        pub rule_fars: *const c_char,
+        pub blank_penalty: c_float,
+        pub hotwords_buf: *const u8,
+        pub hotwords_buf_size: i32,
+        pub hr: HomophoneReplacerConfig,
+    }
+
+    #[repr(C)]
+    pub struct OnlineRecognizer {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct OnlineStream {
+        _private: [u8; 0],
+    }
+}
 
 use crate::error::{Result, VoiceError};
 use crate::recording::SAMPLE_RATE;
@@ -262,7 +369,7 @@ impl StreamingRecognizer {
                 tokens_buf_size: tokens.len() as i32,
                 nemo_ctc: sys::OnlineNemoCtcModelConfig { model: null },
                 t_one_ctc: sys::OnlineToneCtcModelConfig { model: null },
-                kaldi: sherpa_onnx_sys::kaldi::KaldiModelConfig { model_dir: null },
+                kaldi: sys::KaldiModelConfig { model_dir: null },
             },
             decoding_method: c"greedy_search".as_ptr(),
             max_active_paths: 4,
