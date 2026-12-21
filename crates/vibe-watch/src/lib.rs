@@ -59,6 +59,19 @@ pub enum WatchError {
     Io { path: PathBuf, source: io::Error },
     #[error("watcher: {0}")]
     Notify(#[from] notify::Error),
+    /// The total watch budget ([`WatchOptions::max_total`]) is used up.
+    #[error("watch budget exhausted")]
+    Budget,
+}
+
+/// How much of a root [`Watcher::watch`] covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watched {
+    /// Some directories aren't watched: the per-root
+    /// ([`WatchOptions::max_dirs`]) or total ([`WatchOptions::max_total`])
+    /// budget ran out. Changes there go unnoticed until the caller's
+    /// periodic refresh.
+    pub truncated: bool,
 }
 
 /// Tuning for [`Watcher`].
@@ -69,6 +82,23 @@ pub struct WatchOptions {
     pub ignore_dirs: Vec<String>,
     /// Linux: most directories watched per root.
     pub max_dirs: usize,
+    /// Most watched paths in total, across roots (shared paths count once).
+    /// `None`: [`default_total_budget`].
+    pub max_total: Option<usize>,
+}
+
+/// Half the per-user inotify limit (`/proc/sys/fs/inotify/max_user_watches`,
+/// 8192 if unreadable), leaving the rest for the user's other programs.
+/// Unlimited where watches aren't per directory.
+pub fn default_total_budget() -> usize {
+    if !MANUAL_RECURSION {
+        return usize::MAX;
+    }
+    let limit = fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(8192);
+    (limit / 2).max(1)
 }
 
 impl Default for WatchOptions {
@@ -78,6 +108,7 @@ impl Default for WatchOptions {
                 .map(String::from)
                 .to_vec(),
             max_dirs: 10_000,
+            max_total: None,
         }
     }
 }
@@ -141,6 +172,8 @@ struct Inner {
     debouncer: Mutex<Option<Debouncer<RecommendedWatcher, RecommendedCache>>>,
     state: Mutex<State>,
     opts: WatchOptions,
+    /// Resolved [`WatchOptions::max_total`].
+    budget: usize,
 }
 
 #[derive(Default)]
@@ -175,10 +208,12 @@ impl Watcher {
         let (raw_tx, raw_rx) = mpsc::channel::<DebounceEventResult>();
         let (tx, rx) = mpsc::channel();
         let debouncer = new_debouncer(debounce, None, raw_tx)?;
+        let budget = opts.max_total.unwrap_or_else(default_total_budget);
         let inner = Arc::new(Inner {
             debouncer: Mutex::new(Some(debouncer)),
             state: Mutex::new(State::default()),
             opts,
+            budget,
         });
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
@@ -206,7 +241,11 @@ impl Watcher {
 
     /// Watch the worktree `path` (and its git state) as `root_id`,
     /// replacing an earlier root with that id. Blocking: walks the tree.
-    pub fn watch(&self, root_id: &str, path: &Path) -> Result<(), WatchError> {
+    /// Git state is watched first (it's small and moves the diff the most),
+    /// then as much of the worktree as the budgets allow; see
+    /// [`Watched::truncated`]. Errors only if the worktree itself can't be
+    /// watched.
+    pub fn watch(&self, root_id: &str, path: &Path) -> Result<Watched, WatchError> {
         let worktree = path.canonicalize().map_err(|source| WatchError::Io {
             path: path.to_path_buf(),
             source,
@@ -215,29 +254,41 @@ impl Watcher {
         let (gitdir, common) = git_dirs(&worktree);
         let inner = &self.inner;
         let mut watched = HashSet::new();
+        let mut truncated = false;
+        // Git state is best effort: a missing refs dir must not fail the root.
+        for dir in gitdir.iter().chain(common.iter()) {
+            if let Err(WatchError::Budget) =
+                add_watch(inner, &mut watched, dir, RecursiveMode::NonRecursive)
+            {
+                truncated = true;
+            }
+        }
+        if let Some(c) = &common {
+            let refs = c.join("refs");
+            match if MANUAL_RECURSION {
+                add_tree(inner, &mut watched, &refs, false)
+            } else {
+                add_watch(inner, &mut watched, &refs, RecursiveMode::Recursive).map(|()| false)
+            } {
+                Ok(t) => truncated |= t,
+                Err(WatchError::Budget) => truncated = true,
+                Err(_) => {}
+            }
+        }
         let top = if MANUAL_RECURSION {
             add_tree(inner, &mut watched, &worktree, true)
         } else {
-            add_watch(inner, &mut watched, &worktree, RecursiveMode::Recursive)
+            add_watch(inner, &mut watched, &worktree, RecursiveMode::Recursive).map(|()| false)
         };
-        if let Err(e) = top {
-            for p in watched {
-                release(inner, &p);
+        match top {
+            Ok(t) => truncated |= t,
+            Err(WatchError::Budget) => truncated = true,
+            Err(e) => {
+                for p in watched {
+                    release(inner, &p);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        // Git state is best effort: a missing refs dir must not fail the root.
-        if let Some(g) = &gitdir {
-            let _ = add_watch(inner, &mut watched, g, RecursiveMode::NonRecursive);
-        }
-        if let Some(c) = &common {
-            let _ = add_watch(inner, &mut watched, c, RecursiveMode::NonRecursive);
-            let refs = c.join("refs");
-            let _ = if MANUAL_RECURSION {
-                add_tree(inner, &mut watched, &refs, false)
-            } else {
-                add_watch(inner, &mut watched, &refs, RecursiveMode::Recursive)
-            };
         }
         let mut st = lock(&inner.state);
         st.next_epoch += 1;
@@ -255,7 +306,7 @@ impl Watcher {
                 release(inner, &p);
             }
         }
-        Ok(())
+        Ok(Watched { truncated })
     }
 
     /// Stop watching `root_id` (no-op if unknown).
@@ -305,6 +356,13 @@ fn add_watch(
         }
         return Ok(());
     }
+    {
+        let st = lock(&inner.state);
+        // A path another root already watches costs nothing extra.
+        if !st.refcount.contains_key(path) && st.refcount.len() >= inner.budget {
+            return Err(WatchError::Budget);
+        }
+    }
     if let Some(d) = lock(&inner.debouncer).as_mut() {
         d.watch(path, mode)?;
     }
@@ -338,22 +396,34 @@ fn release(inner: &Inner, path: &Path) {
     }
 }
 
-/// Non-recursive watches on `dir` and every subdirectory (no symlinks, no
-/// ignored names when `filter`), up to the per-root budget.
+/// Non-recursive watches on `dir` and every subdirectory (no ignored
+/// names when `filter`), up to the per-root and total budgets. Symlinks
+/// are never followed: every directory is checked with `symlink_metadata`
+/// before it is watched or read. `Ok(true)` if a budget ran out.
 fn add_tree(
     inner: &Inner,
     watched: &mut HashSet<PathBuf>,
     dir: &Path,
     filter: bool,
-) -> Result<(), WatchError> {
+) -> Result<bool, WatchError> {
     let mut stack = vec![dir.to_path_buf()];
     let mut first = true;
     while let Some(d) = stack.pop() {
         if watched.len() >= inner.opts.max_dirs {
-            break;
+            return Ok(true);
         }
-        match add_watch(inner, watched, &d, RecursiveMode::NonRecursive) {
+        let is_real_dir = fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir());
+        let added = if is_real_dir {
+            add_watch(inner, watched, &d, RecursiveMode::NonRecursive)
+        } else {
+            Err(WatchError::Io {
+                path: d.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "not a directory"),
+            })
+        };
+        match added {
             Ok(()) => {}
+            Err(WatchError::Budget) => return Ok(true),
             // The top directory must be watchable; a subdirectory may vanish meanwhile.
             Err(e) if first => return Err(e),
             Err(_) => continue,
@@ -373,7 +443,7 @@ fn add_tree(
             stack.push(e.path());
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn is_ignored(name: &std::ffi::OsStr, ignore: &[String]) -> bool {
@@ -381,24 +451,41 @@ fn is_ignored(name: &std::ffi::OsStr, ignore: &[String]) -> bool {
 }
 
 /// The worktree's gitdir and the repository's common dir, if found.
+///
+/// A `.git` directory is both. A `.git` file (linked worktree) is only
+/// trusted if it points at `<common>/worktrees/<name>` whose `commondir`
+/// leads back to `<common>` and whose `gitdir` back-link names this
+/// worktree's `.git`, so a stray or forged `.git` file can't make us watch
+/// some other directory.
 fn git_dirs(worktree: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     let dot_git = worktree.join(".git");
-    let gitdir = match fs::symlink_metadata(&dot_git) {
-        Ok(m) if m.is_dir() => Some(dot_git),
-        Ok(m) if m.is_file() => fs::read_to_string(&dot_git).ok().and_then(|s| {
-            let p = s.lines().next()?.strip_prefix("gitdir:")?.trim().to_owned();
-            Some(worktree.join(p)) // `join` keeps an absolute `p` as is
-        }),
-        _ => None,
-    };
-    let Some(gitdir) = gitdir.and_then(|g| g.canonicalize().ok()) else {
-        return (None, None);
-    };
-    let common = match fs::read_to_string(gitdir.join("commondir")) {
-        Ok(s) => gitdir.join(s.trim()).canonicalize().ok(),
-        Err(_) => Some(gitdir.clone()),
-    };
-    (Some(gitdir), common)
+    match fs::symlink_metadata(&dot_git) {
+        Ok(m) if m.is_dir() => match dot_git.canonicalize() {
+            Ok(g) => (Some(g.clone()), Some(g)),
+            Err(_) => (None, None),
+        },
+        Ok(m) if m.is_file() => linked_git_dirs(worktree, &dot_git).unzip(),
+        _ => (None, None),
+    }
+}
+
+fn linked_git_dirs(worktree: &Path, dot_git: &Path) -> Option<(PathBuf, PathBuf)> {
+    let text = fs::read_to_string(dot_git).ok()?;
+    let p = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    // `join` keeps an absolute `p` as is.
+    let gitdir = worktree.join(p).canonicalize().ok()?;
+    let worktrees = gitdir.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    let common = worktrees.parent()?.to_path_buf();
+    let stated = fs::read_to_string(gitdir.join("commondir")).ok()?;
+    if gitdir.join(stated.trim()).canonicalize().ok()? != common {
+        return None;
+    }
+    let back = fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    let back = Path::new(back.trim()).canonicalize().ok()?;
+    (back == dot_git.canonicalize().ok()?).then_some((gitdir, common))
 }
 
 /// An empty [`WatchEvent`] for every root: "something may have changed".
@@ -449,7 +536,8 @@ fn dispatch(
                     per_root.entry(id.clone()).or_default().push(p.clone());
                     if MANUAL_RECURSION
                         && creates_dir(&ev.kind)
-                        && p.is_dir()
+                        // Never `is_dir()`: it follows a symlink out of the tree.
+                        && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
                         && let Some((_, filter)) =
                             root.trees().into_iter().find(|(t, _)| p.starts_with(t))
                     {
@@ -667,5 +755,92 @@ mod tests {
         let (g, c) = git_dirs(&repo);
         assert_eq!(g.unwrap(), common);
         assert_eq!(c.unwrap(), common);
+    }
+
+    /// Symlinked directories are never followed, neither when the tree is
+    /// walked nor when they appear later.
+    #[test]
+    fn symlinked_dirs_are_not_followed() {
+        let (tmp, _repo, wt) = repo_with_worktree();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, wt.join("early")).unwrap();
+        let (w, rx) = Watcher::new(DEBOUNCE).unwrap();
+        w.watch("s1", &wt).unwrap();
+        let before = w.watch_count();
+        std::os::unix::fs::symlink(&outside, wt.join("late")).unwrap();
+        // The symlink itself is a change in the worktree...
+        next_for(&rx, "s1", WAIT).expect("new symlink reported");
+        // ...and so is one renamed in (a rename event, which `is_dir()`
+        // would follow to the target).
+        std::os::unix::fs::symlink(&outside, tmp.path().join("staged")).unwrap();
+        fs::rename(tmp.path().join("staged"), wt.join("moved")).unwrap();
+        next_for(&rx, "s1", WAIT).expect("renamed symlink reported");
+        drain(&rx);
+        // ...but nothing behind either link is watched.
+        assert_eq!(w.watch_count(), before, "no watches through symlinks");
+        fs::write(outside.join("sub/f.txt"), "x").unwrap();
+        fs::write(outside.join("g.txt"), "x").unwrap();
+        assert_eq!(next_for(&rx, "s1", DEBOUNCE * 6), None);
+    }
+
+    /// A `.git` file pointing anywhere but a gitdir of this repo that links
+    /// back to the worktree is ignored.
+    #[test]
+    fn forged_gitdir_is_rejected() {
+        let (tmp, repo, wt) = repo_with_worktree();
+        let wt = wt.canonicalize().unwrap();
+        // Not under .git/worktrees/.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", elsewhere.display()),
+        )
+        .unwrap();
+        assert_eq!(git_dirs(&wt), (None, None));
+        // Under .git/worktrees/ but belonging to another worktree.
+        let wt2 = tmp.path().join("wt2");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+        );
+        let other = repo.join(".git/worktrees/wt2").canonicalize().unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+        assert_eq!(git_dirs(&wt), (None, None));
+    }
+
+    /// The total number of watches is capped across roots; a root that
+    /// doesn't fit is watched partially and reported truncated.
+    #[test]
+    fn total_watches_are_capped() {
+        let (tmp, repo, wt) = repo_with_worktree();
+        for i in 0..10 {
+            fs::create_dir_all(wt.join(format!("d{i}"))).unwrap();
+        }
+        let opts = WatchOptions {
+            max_total: Some(8),
+            ..WatchOptions::default()
+        };
+        let (w, _rx) = Watcher::with_options(DEBOUNCE, opts).unwrap();
+        let first = w.watch("s1", &wt).unwrap();
+        assert!(first.truncated, "{first:?}");
+        assert_eq!(w.watch_count(), 8);
+        // Nothing left for a second root.
+        let wt2 = tmp.path().join("wt2");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+        );
+        let second = w.watch("s2", &wt2).unwrap();
+        assert!(second.truncated);
+        assert!(w.watch_count() <= 8);
+        // Room again once the first goes.
+        w.unwatch("s1");
+        w.unwatch("s2");
+        let again = w.watch("s2", &wt2).unwrap();
+        assert!(!again.truncated, "{again:?}");
+        // Default budget derives from the kernel limit.
+        assert!(default_total_budget() > 0);
     }
 }
