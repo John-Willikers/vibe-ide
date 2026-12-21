@@ -73,7 +73,31 @@ pub fn derived_image(plan: &RunPlan) -> Option<(String, String)> {
     Some((format!("{IMAGE_REPO}:{hex}"), df))
 }
 
-/// The image the container runs.
+/// The tag of a Dockerfile-built image (one per container and target).
+pub fn dockerfile_tag(container: &str, target: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    format!("{IMAGE_REPO}-df:{}-{}", clean(container), clean(target))
+}
+
+/// The image the container runs (for a Dockerfile plan: [`dockerfile_tag`]).
+pub fn image_in(plan: &RunPlan, container: &str) -> String {
+    if plan.dockerfile.is_some() {
+        return dockerfile_tag(container, &plan.target);
+    }
+    image_for(plan)
+}
+
+/// The image the container runs, for plans without a Dockerfile.
 pub fn image_for(plan: &RunPlan) -> String {
     derived_image(plan)
         .map(|(tag, _)| tag)
@@ -104,11 +128,27 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
             "if ! {d} image inspect {tag_q} >/dev/null 2>&1; then\n  printf '\\033[1m▶ Preparing image %s (once)\\033[0m\\n' {tag_q}\n  {d} build --label {owner} -t {tag_q} {dir}\nfi"
         );
     }
+    if let Some(df) = &plan.dockerfile {
+        let file = sb.worktree.join(df);
+        let context = file.parent().unwrap_or(sb.worktree).to_path_buf();
+        let tag_q = quote(&dockerfile_tag(sb.container, &plan.target));
+        let _ = writeln!(
+            s,
+            "printf '\\033[1m▶ Building the image from %s\\033[0m\\n' {}\n{d} build --label {owner} -t {tag_q} -f {} {}",
+            quote(df),
+            quote(&file.to_string_lossy()),
+            quote(&context.to_string_lossy()),
+        );
+    }
     let _ = writeln!(s, "{d} rm -f {name} >/dev/null 2>&1 || true");
     let _ = writeln!(
         s,
         "printf '\\033[1m▶ %s\\033[0m\\n' {}",
-        quote(&format!("Running {} in {}", plan.target, image_for(plan)))
+        quote(&format!(
+            "Running {} in {}",
+            plan.target,
+            image_in(plan, sb.container)
+        ))
     );
 
     let mut args: Vec<String> = vec![
@@ -150,7 +190,7 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
     for (host, container) in sb.ports {
         args.extend(["-p".into(), format!("127.0.0.1:{host}:{container}")]);
     }
-    args.push(image_for(plan));
+    args.push(image_in(plan, sb.container));
     args.extend(["sh".into(), "-c".into(), command]);
     let _ = write!(s, "exec {d}");
     for a in &args {
@@ -262,6 +302,25 @@ mod tests {
         let mut q = p.clone();
         q.setup.push("true".into());
         assert_ne!(derived_image(&q).unwrap().0, tag);
+    }
+
+    #[test]
+    fn dockerfile_plans_build_their_image_each_run() {
+        let p = plan(
+            &parse(
+                "[[target]]\nname = \"win\"\nrun = \"t\"\ndockerfile = \".vibe/w/Dockerfile\"\n",
+            )
+            .unwrap()
+            .targets[0],
+        )
+        .unwrap();
+        let paths = paths();
+        let s = script(&p, &sandbox(&paths, &[])).unwrap();
+        assert!(
+            s.contains("build --label vibe.run.owner=own1 -t vibe-run-df:vibe-run-abc-win -f '/home/u/wt one/.vibe/w/Dockerfile' '/home/u/wt one/.vibe/w'"),
+            "{s}"
+        );
+        assert!(s.contains(" vibe-run-df:vibe-run-abc-win sh -c "), "{s}");
     }
 
     #[test]

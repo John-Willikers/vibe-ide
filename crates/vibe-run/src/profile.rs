@@ -63,6 +63,10 @@ pub struct Target {
     pub run_on: RunOn,
     /// The container image (the module's default when unset).
     pub image: Option<String>,
+    /// A Dockerfile in the repo (worktree-relative) to build the image from
+    /// instead of `image` + `setup`; its directory is the build context.
+    /// Rebuilt on every run (Docker's layer cache makes that quick).
+    pub dockerfile: Option<String>,
     /// Commands baked (as root) into a cached image on top of `image`.
     #[serde(default)]
     pub setup: Vec<String>,

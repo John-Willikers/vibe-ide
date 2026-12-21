@@ -601,7 +601,8 @@ fn summary(p: &RunPlan) -> String {
     }
     .and_then(|c| c.lines().last())
     .unwrap_or_default();
-    format!("{} · {} · {what}", p.module, p.image)
+    let image = p.dockerfile.as_deref().unwrap_or(&p.image);
+    format!("{} · {image} · {what}", p.module)
 }
 
 /// `vibe-run-<session id>`, safe for Docker names.

@@ -22,6 +22,8 @@ pub struct RunPlan {
     pub module: String,
     pub run_on: RunOn,
     pub image: String,
+    /// Build the image from this worktree-relative Dockerfile instead.
+    pub dockerfile: Option<String>,
     /// Baked (as root) into a cached image on top of `image`.
     pub setup: Vec<String>,
     /// Shell commands, run in [`WORK_DIR`]: the build, then the program.
@@ -93,6 +95,24 @@ pub fn plan(t: &Target) -> Result<RunPlan, PlanError> {
             format!("unknown module {name:?} (known: {})", known.join(", ")),
         )
     })?;
+    if let Some(df) = &t.dockerfile {
+        if t.image.is_some() || !t.setup.is_empty() {
+            return Err(err(
+                t,
+                "`dockerfile` replaces `image` and `setup`: use one or the other",
+            ));
+        }
+        let bad = df.is_empty()
+            || df.starts_with('/')
+            || df.contains('\\')
+            || df.split('/').any(|c| c == "..");
+        if bad {
+            return Err(err(
+                t,
+                format!("dockerfile {df:?} must be a path inside the repo"),
+            ));
+        }
+    }
     let mut p = m.plan(t)?;
     p.artifacts = p
         .artifacts
@@ -151,6 +171,7 @@ fn base_plan(t: &Target, default_image: &str) -> RunPlan {
         module: t.module_name().to_string(),
         run_on: t.run_on,
         image: t.image.clone().unwrap_or_else(|| default_image.to_string()),
+        dockerfile: t.dockerfile.clone(),
         setup: t.setup.clone(),
         build: t.build.clone(),
         run: t.run.clone(),
@@ -228,7 +249,8 @@ impl Module for Cargo {
             None => cmd,
         });
         let mut setup = Vec::new();
-        if let Some(tr) = &t.triple {
+        // A Dockerfile brings its own toolchain.
+        if let Some(tr) = t.triple.as_ref().filter(|_| t.dockerfile.is_none()) {
             if tr.ends_with("-windows-gnu") {
                 setup.push(
                     "apt-get update && apt-get install -y --no-install-recommends mingw-w64 && rm -rf /var/lib/apt/lists/*"
@@ -355,6 +377,23 @@ mod tests {
             p.command().unwrap().lines().last().unwrap(),
             p.build.as_deref().unwrap().lines().last().unwrap()
         );
+    }
+
+    #[test]
+    fn dockerfile_replaces_image_and_setup() {
+        let p = one(
+            "[[target]]\nname = \"gui\"\nmodule = \"cargo\"\nrun_on = \"client\"\npackage = \"g\"\n\
+             triple = \"x86_64-pc-windows-gnu\"\ndockerfile = \".vibe/win/Dockerfile\"\n",
+        )
+        .unwrap();
+        assert_eq!(p.dockerfile.as_deref(), Some(".vibe/win/Dockerfile"));
+        assert!(p.setup.is_empty(), "the Dockerfile brings the toolchain");
+        assert!(
+            one("[[target]]\nname = \"x\"\nrun = \"t\"\ndockerfile = \"D\"\nimage = \"i\"\n")
+                .is_err()
+        );
+        assert!(one("[[target]]\nname = \"x\"\nrun = \"t\"\ndockerfile = \"../D\"\n").is_err());
+        assert!(one("[[target]]\nname = \"x\"\nrun = \"t\"\ndockerfile = \"/D\"\n").is_err());
     }
 
     #[test]
