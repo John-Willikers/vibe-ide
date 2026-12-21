@@ -38,6 +38,10 @@ env:
 # master's. The installer and vibed-linux jobs may also save on a PR, which
 # only happens when the PR changes dependencies (an exact key hit never
 # saves), so later pushes to that PR stay warm.
+# rust-cache keys on Cargo.lock and member manifests but not on the root
+# Cargo.toml's [profile.*] tables: after a profile change it would restore
+# stale artifacts as a "full match" and never save a fresh cache. The "Hash
+# Cargo profiles" step puts a hash of those tables in its key (env-vars).
 jobs:
   # Everything: the daemon, the GUI and all tests. The Xvfb screenshot
   # scripts (scripts/*-shot.sh) need a Vulkan-capable X server and are not
@@ -57,8 +61,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: rui314/setup-mold@v1
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
           shared-key: linux
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -82,8 +90,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
           shared-key: macos
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -109,8 +121,12 @@ jobs:
         shell: pwsh
         run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
           shared-key: windows
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -138,8 +154,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
           shared-key: vibed-linux
           cache-on-failure: true
       - name: Install cargo-zigbuild
@@ -183,8 +203,12 @@ jobs:
         shell: pwsh
         run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
           shared-key: windows-ci-release
           cache-on-failure: true
       - name: Build
@@ -325,8 +349,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
         if: runner.os == 'Linux'
+      - name: Hash Cargo profiles
+        shell: bash
+        run: echo "VIBE_CARGO_PROFILES=$(awk '/^\[/{p=/^\[profile/} p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VIBE_CARGO_PROFILES"
           shared-key: ${{ runner.os }}-ci-release
           cache-on-failure: true
       - run: cargo build --locked --profile ci-release ${{ matrix.packages }}
