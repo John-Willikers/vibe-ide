@@ -1,0 +1,16 @@
+[package]
+name = "vibe-run"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Run profiles (.vibe/run.toml), runner modules and the Docker sandbox script for vibed's Run button"
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+sha2 = "=0.11.3"
+
+[dev-dependencies]
+tempfile.workspace = true
