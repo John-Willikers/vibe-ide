@@ -110,14 +110,29 @@ fn config_load_reads_projects_root_and_creates_dirs() {
 }
 
 #[test]
-fn config_load_without_file_uses_defaults_and_creates_state_dir() {
+fn config_defaults_projects_root_to_home_vibed() {
+    // `parse` only: `load` would create the real ~/vibed. No test may touch
+    // the real home directory.
     let f = Fixture::new();
-    let state = f.state.path().join("fresh");
-    let c = Config::load(&state).unwrap();
-    assert_eq!(c.state_dir, state);
-    assert!(state.is_dir());
-    let home = dirs::home_dir().unwrap();
-    assert_eq!(c.projects_root, home.join("vibed"));
+    let c = Config::parse(f.state.path(), "").unwrap();
+    assert_eq!(c.state_dir, f.state.path());
+    assert_eq!(c.projects_root, dirs::home_dir().unwrap().join("vibed"));
+}
+
+#[test]
+fn config_load_creates_projects_root_and_worktrees_root() {
+    let f = Fixture::new();
+    let root = f.root.path().join("a/b/projects");
+    fs::write(
+        f.state.path().join("config.toml"),
+        format!("projects_root = {:?}\n", root.to_str().unwrap()),
+    )
+    .unwrap();
+    let c = Config::load(f.state.path()).unwrap();
+    assert_eq!(c.projects_root, root);
+    assert!(root.is_dir());
+    assert!(c.worktrees_root().is_dir());
+    assert_eq!(c.worktrees_root(), root.join(".worktrees"));
 }
 
 #[test]
