@@ -63,4 +63,5 @@
 | M.7 | ✅ Full test pass, clippy/fmt, screenshots, PR installer on the user's PC | ⬜ |
 
 ## 🔎 Progress checks
+- 2026-12-21 15:20 CST: 🗺️ implementation plan written: [2026-12-21-usage-meter-implementation.md](2026-12-21-usage-meter-implementation.md) (13 TDD tasks). Changed one design detail: buckets are hourly UTC, and the GUI rolls them up into local days. Waiting on the user to pick how to execute.
 - 2026-12-21 14:52 CST: 📝 the design was agreed with the user in brainstorming (plan limits + overage in the quick view, history + API-equivalent cost in Settings, logs as the history source, passive limits only). Plan written. Next: M.1.
