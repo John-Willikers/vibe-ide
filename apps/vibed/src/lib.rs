@@ -25,6 +25,9 @@ pub mod lock;
 pub mod merge;
 pub mod server;
 pub mod updates;
+// Nothing serves the usage history yet (the connection wiring comes next).
+#[cfg_attr(not(test), allow(dead_code))]
+mod usage;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
 pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT};

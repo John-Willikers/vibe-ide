@@ -12,7 +12,8 @@ use crate::error::{ConfigError, Result};
 /// Name of the folder under the projects root holding session worktrees.
 pub const WORKTREES_DIR: &str = ".worktrees";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Not `Eq`: [`UsageConfig`] holds `f64` prices.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Every non-hidden folder directly in here is a project. Default `~/vibed`.
     pub projects_root: PathBuf,
@@ -48,6 +49,8 @@ pub struct Config {
     pub acp_auto_approve: bool,
     /// `[updates]`: fetching new app builds from GitHub for the clients.
     pub updates: UpdatesConfig,
+    /// `[usage]`: the usage meter's price overrides and alerts.
+    pub usage: UsageConfig,
 }
 
 /// `[updates]` in `config.toml`: the daemon polls a GitHub Actions
@@ -83,6 +86,70 @@ impl Default for UpdatesConfig {
     }
 }
 
+/// `[usage]` in `config.toml`: the usage meter.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageConfig {
+    /// `[usage.prices.<model>]`: $/MTok overrides, keyed by model id
+    /// (`claude-opus-5-5`) or a prefix of one. They win over the built-in
+    /// table.
+    pub prices: BTreeMap<String, ModelPrice>,
+    /// ntfy.sh topic for 90%/overage alerts; none: no ntfy.
+    pub ntfy_topic: Option<String>,
+}
+
+/// One model's API prices in $ per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct ModelPrice {
+    pub input: f64,
+    pub output: f64,
+    /// Default `input × 0.1`.
+    pub cache_read: Option<f64>,
+    /// Default `input × 1.25`.
+    pub cache_write_5m: Option<f64>,
+    /// Default `input × 2`.
+    pub cache_write_1h: Option<f64>,
+}
+
+impl ModelPrice {
+    /// Input and output prices, with the cache prices derived from input.
+    pub fn new(input: f64, output: f64) -> Self {
+        Self {
+            input,
+            output,
+            cache_read: None,
+            cache_write_5m: None,
+            cache_write_1h: None,
+        }
+    }
+
+    /// Cache-read $/MTok (default `input × 0.1`).
+    pub fn cache_read(&self) -> f64 {
+        self.cache_read.unwrap_or(self.input * 0.1)
+    }
+
+    /// 5-minute cache-write $/MTok (default `input × 1.25`).
+    pub fn cache_write_5m(&self) -> f64 {
+        self.cache_write_5m.unwrap_or(self.input * 1.25)
+    }
+
+    /// 1-hour cache-write $/MTok (default `input × 2`).
+    pub fn cache_write_1h(&self) -> f64 {
+        self.cache_write_1h.unwrap_or(self.input * 2.0)
+    }
+
+    /// Every price, defaults applied.
+    fn all(&self) -> [f64; 5] {
+        [
+            self.input,
+            self.output,
+            self.cache_read(),
+            self.cache_write_5m(),
+            self.cache_write_1h(),
+        ]
+    }
+}
+
 /// On-disk shape of `<state_dir>/config.toml`. Every field is optional;
 /// unknown keys are ignored so newer config files still load.
 #[derive(Debug, Default, Deserialize)]
@@ -95,6 +162,7 @@ struct ConfigFile {
     #[serde(default)]
     agents: BTreeMap<String, AgentOverride>,
     updates: Option<UpdatesConfig>,
+    usage: Option<UsageConfig>,
 }
 
 impl Config {
@@ -109,6 +177,7 @@ impl Config {
             trust_projects: true,
             acp_auto_approve: true,
             updates: UpdatesConfig::default(),
+            usage: UsageConfig::default(),
         }
     }
 
@@ -165,6 +234,16 @@ impl Config {
                 )));
             }
             config.updates = updates;
+        }
+        if let Some(usage) = file.usage {
+            for (model, price) in &usage.prices {
+                if !price.all().iter().all(|p| p.is_finite() && *p >= 0.0) {
+                    return Err(ConfigError::Invalid(format!(
+                        "[usage.prices.{model}] has a negative or non-finite price"
+                    )));
+                }
+            }
+            config.usage = usage;
         }
         if !config.agents.contains_key(&config.default_agent) {
             return Err(ConfigError::Invalid(format!(
