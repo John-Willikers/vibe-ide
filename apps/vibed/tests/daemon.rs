@@ -13,14 +13,14 @@ use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, Message,
     PROTOCOL_VERSION, ServerMsg, SessionInfo, SessionStatus,
 };
-use vibe_transport::{Client, ClientEvent, TransportError};
+use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
 static ENV: Once = Once::new();
 
@@ -50,6 +50,10 @@ default_agent = "fake"
 [agents.fake]
 command = "sh"
 args = ["-c", '''printf 'hello\n'; exec cat''']
+
+[agents.deaf]
+command = "sh"
+args = ["-c", "printf hi; sleep 30"]
 
 [agents.exit3]
 command = "sh"
@@ -102,8 +106,15 @@ struct Daemon {
 
 impl Daemon {
     async fn start() -> Self {
+        Self::start_with(vibed::server::POLL_INTERVAL).await
+    }
+
+    async fn start_with(poll: Duration) -> Self {
         let dirs = Dirs::new();
-        let server = vibed::Server::bind(&dirs.state()).await.unwrap();
+        let server = vibed::Server::bind(&dirs.state())
+            .await
+            .unwrap()
+            .with_poll_interval(poll);
         let sock = server.socket_path().to_path_buf();
         let (stop, rx) = oneshot::channel();
         let join = tokio::spawn(server.run(async {
@@ -118,7 +129,7 @@ impl Daemon {
     }
 
     /// Connected, handshaken client plus its event stream.
-    async fn client(&self) -> (Client, mpsc::Receiver<ClientEvent>) {
+    async fn client(&self) -> (Client, Events) {
         let c = Client::connect_unix(&self.sock).await.unwrap();
         let ev = c.events().unwrap();
         let welcome = c.handshake().await.unwrap();
@@ -232,7 +243,7 @@ impl PtyLog {
     }
 
     /// Read events until `done(text so far)` holds.
-    async fn until(&mut self, ev: &mut mpsc::Receiver<ClientEvent>, done: impl Fn(&str) -> bool) {
+    async fn until(&mut self, ev: &mut Events, done: impl Fn(&str) -> bool) {
         let deadline = Instant::now() + T;
         while !done(&self.text()) {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -250,7 +261,7 @@ impl PtyLog {
     }
 
     /// Read whatever arrives within `d`.
-    async fn drain(&mut self, ev: &mut mpsc::Receiver<ClientEvent>, d: Duration) {
+    async fn drain(&mut self, ev: &mut Events, d: Duration) {
         let deadline = Instant::now() + d;
         while let Ok(Some(e)) = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
@@ -1004,4 +1015,102 @@ async fn attach_bridge_starts_daemon() {
     );
     let log = std::fs::read_to_string(state.join(vibed::bridge::LOG_FILE)).unwrap();
     assert!(log.contains("listening on"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_dir_and_socket_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    // An existing, world-readable state dir gets tightened.
+    std::fs::set_permissions(dirs.state(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let server = vibed::Server::bind(&dirs.state()).await.unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dirs.state()), 0o700);
+    assert_eq!(mode(server.socket_path()), 0o600);
+    assert_eq!(mode(server.lock_path()), 0o600);
+    drop(server);
+}
+
+/// An agent that never reads stdin must not stall the connection: input
+/// beyond the per-session queue is refused with `Conflict`, while other
+/// requests and other sessions on the same connection keep working.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_backlog_does_not_block_the_connection() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let deaf = create_session(&c, "demo", Some("deaf")).await;
+
+    let chunk = {
+        let mut v = vec![b'x'; 4095];
+        v.push(b'\n');
+        v
+    };
+    let mut refused = None;
+    for i in 0..5000 {
+        let r = tokio::time::timeout(
+            T,
+            c.request(ClientMsg::PtyInput {
+                session_id: deaf.id.clone(),
+                bytes: chunk.clone(),
+            }),
+        )
+        .await
+        .expect("PtyInput must never block");
+        match r {
+            Ok(ServerMsg::Ok) => {}
+            Err(e) => {
+                assert_eq!(e.code(), Some(ErrorCode::Conflict), "{e}");
+                assert!(e.to_string().contains("input backlog"), "{e}");
+                refused = Some(i);
+                break;
+            }
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+    assert!(refused.is_some(), "the backlog never filled up");
+
+    let t0 = Instant::now();
+    assert_eq!(c.request(ClientMsg::Ping).await.unwrap(), ServerMsg::Pong);
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+
+    let echo = create_session(&c, "demo", None).await;
+    let (channel, from, _) = attach(&c, &echo.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    log.until(&mut ev, |t| t.contains("hello")).await;
+    c.request(ClientMsg::PtyInput {
+        session_id: echo.id.clone(),
+        bytes: b"still here\n".to_vec(),
+    })
+    .await
+    .unwrap();
+    log.until(&mut ev, |t| t.matches("still here").count() >= 2)
+        .await;
+    d.shutdown().await;
+}
+
+/// When an attached session's stream ends, the client is told right away
+/// (without waiting for the poller, which is effectively off here).
+#[tokio::test(flavor = "multi_thread")]
+async fn pump_end_sends_session_updated() {
+    let d = Daemon::start_with(Duration::from_secs(3600)).await;
+    let (c, mut ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let info = create_session(&c, "demo", Some("exit3")).await;
+    let (channel, _, _) = attach(&c, &info.id, None).await;
+    let deadline = Instant::now() + T;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::SessionUpdated(s)))) if s.id == info.id => {
+                assert_eq!(s.status, SessionStatus::Exited { code: Some(3) });
+                break;
+            }
+            Ok(Some(ClientEvent::Pty { channel: ch, .. })) => assert_eq!(ch, channel),
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => panic!("no SessionUpdated after the stream ended"),
+        }
+    }
+    d.shutdown().await;
 }

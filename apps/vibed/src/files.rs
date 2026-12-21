@@ -3,6 +3,16 @@
 //! Paths from the client are relative to the root. After joining, the result
 //! is canonicalized (resolving `..` and symlinks) and must still be inside the
 //! canonical root, so neither `..` nor a symlink can escape it.
+//!
+//! Known limitations (accepted for Phase 1; the peer is the same uid anyway):
+//! - Check-then-use race: a path component swapped for a symlink between
+//!   `canonicalize` and `open`/`read_dir` could still point outside the
+//!   root. Closing it needs `openat2(RESOLVE_BENEATH)` or a component-wise
+//!   `O_NOFOLLOW` walk.
+//! - A symlink inside the root that points at a *missing* target outside it
+//!   reports `NotFound` rather than `InvalidRequest`, revealing that the
+//!   target doesn't exist. `..` escapes are rejected lexically first, so
+//!   they never reveal anything.
 
 use std::fs;
 use std::io::{self, Read};

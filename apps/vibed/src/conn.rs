@@ -6,12 +6,24 @@
 //!   queue, so responses, PTY pumps and `SessionUpdated` events interleave
 //!   without tearing frames;
 //! - one pump task per attached session forwards its output as `PtyData`;
+//! - one input task per session written to (`PtyInput`/`PtyResize`), fed by
+//!   a bounded queue, so an agent that stops reading its stdin can't stall
+//!   the connection: when the queue is full the request fails with
+//!   `Conflict` ("input backlog") instead of blocking;
 //! - one forwarder task relays daemon-wide `SessionUpdated` events.
 //!
-//! Ordering-sensitive requests (`PtyInput`, `PtyResize`, `Attach`, `Detach`)
-//! run inline, in arrival order. Everything else (git, filesystem) runs as
-//! its own task so a slow `CreateSession` doesn't hold up keystrokes;
-//! responses carry the request's `req_id`, so they may complete out of order.
+//! `Attach`/`Detach` run inline, in arrival order. `PtyInput`/`PtyResize` are
+//! queued in arrival order (their `Ok` means "queued"; a later write failure
+//! is reported as an unsolicited `Error` on the session's input). Everything
+//! else (git, filesystem) runs as its own task so a slow `CreateSession`
+//! doesn't hold up keystrokes; responses carry the request's `req_id`, so
+//! they may complete out of order.
+//!
+//! Known vibe-core limitation: a PTY write blocked on an agent that isn't
+//! reading can stay blocked even after the agent exits (the write holds its
+//! own handle to the PTY master). Input therefore goes through a dedicated
+//! thread per (connection, session) instead of tokio's blocking pool; a
+//! stuck write leaks that thread but can't stall shutdown.
 //!
 //! Authentication: the peer must run as the daemon's uid (`SO_PEERCRED`).
 //! That is the whole story for the unix socket, so `Hello.token` is ignored.
@@ -45,6 +57,10 @@ pub const PRE_AUTH_MAX_FRAME: usize = 64 * 1024;
 const OUT_CAPACITY: usize = 256;
 /// Replay is split into frames of at most this many bytes.
 const PTY_CHUNK: usize = 64 * 1024;
+/// How long a pump whose stream closed waits for the exit status.
+const EXIT_STATUS_GRACE: Duration = Duration::from_secs(1);
+/// `PtyInput`/`PtyResize` requests queued per session before `Conflict`.
+pub const INPUT_QUEUE: usize = 64;
 /// How long a closing connection waits to flush its last frames.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// After closing, how long / how much unread peer input is discarded.
@@ -186,12 +202,15 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
             state: Arc::clone(&state),
             out: out.clone(),
             pumps: HashMap::new(),
+            inputs: HashMap::new(),
             next_channel: 1,
             tasks: JoinSet::new(),
         };
+        let st = Arc::clone(&state);
         let _updates = AbortOnDrop(tokio::spawn(forward_updates(
             state.updates.subscribe(),
             out.clone(),
+            move || session_list(Arc::clone(&st)),
         )));
         conn.run(&mut reader).await;
         // Dropping `conn` and `_updates` aborts pumps and request tasks,
@@ -276,6 +295,9 @@ struct Conn {
     out: Out,
     /// Session id -> its pump task.
     pumps: HashMap<String, AbortOnDrop>,
+    /// Session id -> its input queue. Dropping the sender (Detach,
+    /// disconnect) lets the writer thread drain what's queued and exit.
+    inputs: HashMap<String, mpsc::Sender<Input>>,
     next_channel: u32,
     /// Requests running concurrently with the read loop.
     tasks: JoinSet<()>,
@@ -355,23 +377,21 @@ impl Conn {
                 if let Some(p) = self.pumps.remove(&session_id) {
                     p.stop().await;
                 }
+                // Closing the queue lets already-queued input drain.
+                self.inputs.remove(&session_id);
                 Ok(ServerMsg::Ok)
             }
             ClientMsg::PtyInput { session_id, bytes } => {
-                let st = Arc::clone(&self.state);
-                blocking(move || Ok(st.sessions.write_input(&session_id, &bytes)?))
+                self.queue_input(session_id, Input::Bytes(Bytes::from(bytes)))
                     .await
-                    .map(|()| ServerMsg::Ok)
             }
             ClientMsg::PtyResize {
                 session_id,
                 cols,
                 rows,
             } => {
-                let st = Arc::clone(&self.state);
-                blocking(move || Ok(st.sessions.resize(&session_id, cols, rows)?))
+                self.queue_input(session_id, Input::Resize { cols, rows })
                     .await
-                    .map(|()| ServerMsg::Ok)
             }
             other => {
                 let st = Arc::clone(&self.state);
@@ -384,6 +404,42 @@ impl Conn {
             }
         };
         self.out.reply(req_id, reply).await
+    }
+
+    /// Queue input for the session's writer task, creating it on first use.
+    async fn queue_input(&mut self, session_id: String, input: Input) -> Reply {
+        if !self.inputs.contains_key(&session_id) {
+            // Fail fast for unknown sessions; later errors are reported async.
+            let st = Arc::clone(&self.state);
+            let sid = session_id.clone();
+            blocking(move || Ok(st.sessions.get(&sid).map(|_| ())?)).await?;
+            let (tx, rx) = mpsc::channel(INPUT_QUEUE);
+            let (st, out, sid) = (
+                Arc::clone(&self.state),
+                self.out.clone(),
+                session_id.clone(),
+            );
+            std::thread::Builder::new()
+                .name("vibed-input".into())
+                .spawn(move || input_loop(st, out, sid, rx))
+                .map_err(|e| Fail::new(ErrorCode::Internal, format!("input thread: {e}")))?;
+            self.inputs.insert(session_id.clone(), tx);
+        }
+        match self.inputs[&session_id].try_send(input) {
+            Ok(()) => Ok(ServerMsg::Ok),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Fail::new(
+                ErrorCode::Conflict,
+                format!("input backlog: session {session_id} is not reading its input"),
+            )),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                // The writer thread is gone (it panicked); start over next time.
+                self.inputs.remove(&session_id);
+                Err(Fail::new(
+                    ErrorCode::Internal,
+                    format!("input queue for session {session_id} closed; retry"),
+                ))
+            }
+        }
     }
 
     /// Bind the session to a fresh channel, reply `Attached`, then start
@@ -465,16 +521,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             };
             ServerMsg::SessionCreated(sessions.create(&project_id, opts)?)
         }
-        ClientMsg::ListSessions { project_id } => {
-            let mut list = sessions.list(project_id.as_deref());
-            let files = state.files();
-            for s in &mut list {
-                if let Some(f) = files.get(&s.id) {
-                    s.files = f.clone();
-                }
-            }
-            ServerMsg::Sessions(list)
-        }
+        ClientMsg::ListSessions { project_id } => ServerMsg::Sessions(
+            sessions
+                .list(project_id.as_deref())
+                .into_iter()
+                .map(|s| with_cached_files(state, s))
+                .collect(),
+        ),
         ClientMsg::EndSession {
             session_id,
             cleanup,
@@ -562,7 +615,11 @@ async fn pump(state: Arc<State>, out: Out, session_id: String, channel: u32, mut
                     next = end;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => break,
-                Err(broadcast::error::RecvError::Closed) => return,
+                Err(broadcast::error::RecvError::Closed) => {
+                    // The agent exited and all its output was sent.
+                    pump_ended(&state, &out, &session_id, channel).await;
+                    return;
+                }
             }
         }
 
@@ -571,7 +628,10 @@ async fn pump(state: Arc<State>, out: Out, session_id: String, channel: u32, mut
         let sid = session_id.clone();
         att = match blocking(move || Ok(st.sessions.attach(&sid, Some(next))?)).await {
             Ok(a) => a,
-            Err(_) => return, // session is gone
+            Err(_) => {
+                pump_ended(&state, &out, &session_id, channel).await;
+                return;
+            }
         };
         if att.replay_from != next || att.snapshot.is_some() {
             next = att.replay_from;
@@ -588,6 +648,93 @@ async fn pump(state: Arc<State>, out: Out, session_id: String, channel: u32, mut
     }
 }
 
+/// Tell the client its stream on `channel` ended: the session's current
+/// `SessionUpdated`, or an `Error` on that channel if the session is gone.
+async fn pump_ended(state: &Arc<State>, out: &Out, session_id: &str, channel: u32) {
+    let st = Arc::clone(state);
+    let sid = session_id.to_string();
+    // vibe-core closes the output stream just before it records the exit
+    // status, so give the status a moment to settle.
+    let got = blocking(move || {
+        let deadline = std::time::Instant::now() + EXIT_STATUS_GRACE;
+        loop {
+            let info = st.sessions.get(&sid)?;
+            if !crate::server::is_live(&info.status) || std::time::Instant::now() >= deadline {
+                return Ok(info);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await;
+    let msg = match got {
+        Ok(info) => ServerMsg::SessionUpdated(with_cached_files(state, info)),
+        Err(f) => ServerMsg::Error {
+            code: f.code,
+            message: format!("stream for session {session_id} ended: {}", f.message),
+        },
+    };
+    out.send(Frame::Control(Envelope {
+        channel,
+        req_id: None,
+        msg: Message::Server(msg),
+    }))
+    .await;
+}
+
+/// Fill `files` from the poller's cache (vibe-core leaves it empty).
+fn with_cached_files(state: &State, mut info: SessionInfo) -> SessionInfo {
+    if let Some(f) = state.files().get(&info.id) {
+        info.files = f.clone();
+    }
+    info
+}
+
+/// All sessions with cached changed files, as for `ListSessions`.
+async fn session_list(state: Arc<State>) -> Option<Vec<SessionInfo>> {
+    let st = Arc::clone(&state);
+    let list = blocking(move || Ok(st.sessions.list(None))).await.ok()?;
+    Some(
+        list.into_iter()
+            .map(|s| with_cached_files(&state, s))
+            .collect(),
+    )
+}
+
+/// Something to apply to a session's PTY, in order.
+#[derive(Debug)]
+enum Input {
+    Bytes(Bytes),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Apply queued input to the session one item at a time, on a dedicated
+/// thread. A write may block while the agent isn't reading, which only
+/// backs up this queue. It runs on its own thread rather than tokio's
+/// blocking pool because such a write can block indefinitely (see the
+/// module docs), and a stuck pool thread would keep the runtime from
+/// shutting down.
+fn input_loop(state: Arc<State>, out: Out, session_id: String, mut rx: mpsc::Receiver<Input>) {
+    while let Some(input) = rx.blocking_recv() {
+        let result = match input {
+            Input::Bytes(b) => state.sessions.write_input(&session_id, &b),
+            Input::Resize { cols, rows } => state.sessions.resize(&session_id, cols, rows),
+        };
+        if let Err(e) = result {
+            let frame = Frame::Control(Envelope {
+                channel: GLOBAL_CHANNEL,
+                req_id: None,
+                msg: Message::Server(ServerMsg::Error {
+                    code: error_code(&e),
+                    message: format!("input to session {session_id} failed: {e}"),
+                }),
+            });
+            if out.0.blocking_send(frame).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 async fn send_pty(out: &Out, channel: u32, offset: u64, bytes: Bytes) -> bool {
     out.send(Frame::PtyData {
         channel,
@@ -597,16 +744,24 @@ async fn send_pty(out: &Out, channel: u32, offset: u64, bytes: Bytes) -> bool {
     .await
 }
 
-async fn forward_updates(mut rx: broadcast::Receiver<SessionInfo>, out: Out) {
+/// Relay `SessionUpdated` events. If this connection fell behind and some
+/// were dropped, push a full `Sessions` list instead so the client resyncs.
+async fn forward_updates<F, Fut>(mut rx: broadcast::Receiver<SessionInfo>, out: Out, resync: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<SessionInfo>>>,
+{
     loop {
-        match rx.recv().await {
-            Ok(info) => {
-                if !out.control(None, ServerMsg::SessionUpdated(info)).await {
-                    return;
-                }
-            }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+        let msg = match rx.recv().await {
+            Ok(info) => ServerMsg::SessionUpdated(info),
+            Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
+                Some(list) => ServerMsg::Sessions(list),
+                None => continue,
+            },
             Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if !out.control(None, msg).await {
+            return;
         }
     }
 }
@@ -642,5 +797,58 @@ async fn feed(sink: &mut FramedWrite<OwnedWriteHalf, FrameCodec>, frame: Frame) 
             eprintln!("vibed: dropping unencodable frame: {e}");
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibe_proto::{SessionStatus, ViewMode};
+
+    fn info(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            project_id: "p".into(),
+            title: None,
+            branch: "b".into(),
+            worktree_path: "/w".into(),
+            agent: "a".into(),
+            status: SessionStatus::Idle,
+            view: ViewMode::Console,
+            files: vec![],
+            created_at: 0,
+        }
+    }
+
+    fn server_msg(f: Frame) -> ServerMsg {
+        match f {
+            Frame::Control(Envelope {
+                req_id: None,
+                msg: Message::Server(m),
+                ..
+            }) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lagging_update_forwarder_pushes_a_full_session_list() {
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(info("old1")).unwrap();
+        tx.send(info("old2")).unwrap(); // evicts old1: the receiver lags
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(forward_updates(rx, Out(out_tx), || async {
+            Some(vec![info("all")])
+        }));
+        assert_eq!(
+            server_msg(out_rx.recv().await.unwrap()),
+            ServerMsg::Sessions(vec![info("all")])
+        );
+        assert_eq!(
+            server_msg(out_rx.recv().await.unwrap()),
+            ServerMsg::SessionUpdated(info("old2"))
+        );
+        drop(tx);
+        task.await.unwrap();
     }
 }

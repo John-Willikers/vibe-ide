@@ -12,6 +12,28 @@
 //!
 //! `Client` is a cheap handle (`Arc` inside); clone it freely. The connection
 //! (and a spawned child process) is torn down when the last clone is dropped.
+//!
+//! # Runtime
+//!
+//! Every constructor spawns the connection's reader and writer onto the
+//! *current* tokio runtime, so call them from inside one. From a non-tokio
+//! thread (e.g. a GPUI app), enter a runtime first:
+//!
+//! ```ignore
+//! let rt = tokio::runtime::Runtime::new()?;
+//! let client = rt.block_on(Client::connect_unix(path))?;
+//! // or: let _guard = rt.handle().enter(); let client = Client::new(stream);
+//! ```
+//!
+//! The runtime must keep running (keep `rt` alive) for the client to work.
+//! [`Client::request`] futures can be awaited from any executor once built.
+//!
+//! # Events
+//!
+//! Take the [`Events`] receiver once with [`Client::events`] and drain it
+//! from a dedicated task, forwarding what the UI needs to the UI thread
+//! (e.g. through a channel the UI polls, or by notifying its executor);
+//! don't process PTY bytes on the reader's thread or block the drain loop.
 
 use std::collections::HashMap;
 use std::io;
@@ -33,8 +55,9 @@ use vibe_proto::{
     ServerMsg,
 };
 
-/// Events buffered for [`Client::events`] before the reader applies
+/// PTY events buffered for [`Client::events`] before the reader applies
 /// backpressure (it stops reading the stream until the buffer drains).
+/// Control events (`Server`, `Disconnected`) are not limited.
 pub const EVENT_CAPACITY: usize = 1024;
 
 /// Outbound frames queued before [`Client::request`] waits.
@@ -93,7 +116,7 @@ pub struct Client {
 struct Inner {
     shared: Arc<Shared>,
     out: mpsc::Sender<Frame>,
-    events: Mutex<Option<mpsc::Receiver<ClientEvent>>>,
+    events: Mutex<Option<Events>>,
     tasks: Vec<JoinHandle<()>>,
     /// Spawned with `kill_on_drop`, so dropping the last client kills it.
     _child: Option<Child>,
@@ -192,7 +215,8 @@ impl Client {
             closed: AtomicBool::new(false),
         });
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-        let (ev_tx, ev_rx) = mpsc::channel(EVENT_CAPACITY);
+        let (pty_tx, pty_rx) = mpsc::channel(EVENT_CAPACITY);
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(write_loop(
             FramedWrite::new(writer, FrameCodec::new()),
             out_rx,
@@ -200,14 +224,22 @@ impl Client {
         ));
         let reader = tokio::spawn(read_loop(
             FramedRead::new(reader, FrameCodec::new()),
-            ev_tx,
+            EventSink {
+                pty: pty_tx,
+                control: ctl_tx,
+            },
             Arc::clone(&shared),
         ));
         Self {
             inner: Arc::new(Inner {
                 shared,
                 out: out_tx,
-                events: Mutex::new(Some(ev_rx)),
+                events: Mutex::new(Some(Events {
+                    pty: pty_rx,
+                    control: ctl_rx,
+                    disconnected: false,
+                    done: false,
+                })),
                 tasks: vec![reader, writer],
                 _child: child,
             }),
@@ -216,9 +248,10 @@ impl Client {
 
     /// Take the event receiver. Returns `None` after the first call.
     ///
-    /// Drain it continuously: once [`EVENT_CAPACITY`] events are buffered
-    /// the reader stops, which also stalls responses to [`request`](Self::request).
-    pub fn events(&self) -> Option<mpsc::Receiver<ClientEvent>> {
+    /// Drain it continuously: once [`EVENT_CAPACITY`] PTY events are
+    /// buffered the reader pauses, which also delays responses to
+    /// [`request`](Self::request) until the buffer drains.
+    pub fn events(&self) -> Option<Events> {
         self.inner
             .events
             .lock()
@@ -301,11 +334,8 @@ async fn write_loop<W>(
     shared.close();
 }
 
-async fn read_loop<R>(
-    mut stream: FramedRead<R, FrameCodec>,
-    events: mpsc::Sender<ClientEvent>,
-    shared: Arc<Shared>,
-) where
+async fn read_loop<R>(mut stream: FramedRead<R, FrameCodec>, events: EventSink, shared: Arc<Shared>)
+where
     R: AsyncRead + Unpin,
 {
     while let Some(Ok(frame)) = stream.next().await {
@@ -348,8 +378,94 @@ async fn read_loop<R>(
             }
         };
         // A dropped receiver just means nobody listens for events.
-        let _ = events.send(event).await;
+        match event {
+            ClientEvent::Pty { .. } => {
+                let _ = events.pty.send(event).await;
+            }
+            _ => {
+                let _ = events.control.send(event);
+            }
+        }
     }
     shared.close();
-    let _ = events.send(ClientEvent::Disconnected).await;
+    // Unbounded: never blocks, even if nobody drains events. Dropping
+    // `events` afterwards closes the PTY channel, so `Events` knows when
+    // the last PTY bytes were delivered.
+    let _ = events.control.send(ClientEvent::Disconnected);
+}
+
+/// Reader-side halves of [`Events`].
+struct EventSink {
+    pty: mpsc::Sender<ClientEvent>,
+    control: mpsc::UnboundedSender<ClientEvent>,
+}
+
+/// Receiver for [`ClientEvent`]s, from [`Client::events`].
+///
+/// Control events (unsolicited `ServerMsg`s) travel on their own unbounded
+/// path and are returned before any buffered PTY bytes, so a backlog of
+/// terminal output never delays e.g. `SessionUpdated`. Consequently a
+/// control event can overtake PTY bytes that arrived before it; use the PTY
+/// offsets (and the `replay_from` of an unsolicited `Attached`) to order
+/// terminal data, and drop bytes whose offset isn't the one you expect.
+/// [`ClientEvent::Disconnected`] is always last: it is returned only after
+/// every buffered PTY event, and `recv` returns `None` after it.
+pub struct Events {
+    pty: mpsc::Receiver<ClientEvent>,
+    control: mpsc::UnboundedReceiver<ClientEvent>,
+    disconnected: bool,
+    done: bool,
+}
+
+impl Events {
+    /// Next event, or `None` once [`ClientEvent::Disconnected`] was returned.
+    pub async fn recv(&mut self) -> Option<ClientEvent> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if self.disconnected {
+                // Deliver the remaining PTY bytes, then the disconnect.
+                return match self.pty.recv().await {
+                    Some(e) => Some(e),
+                    None => {
+                        self.done = true;
+                        Some(ClientEvent::Disconnected)
+                    }
+                };
+            }
+            tokio::select! {
+                biased;
+                ctl = self.control.recv() => match ctl {
+                    Some(ClientEvent::Disconnected) | None => self.disconnected = true,
+                    Some(e) => return Some(e),
+                },
+                Some(e) = self.pty.recv() => return Some(e),
+            }
+        }
+    }
+
+    /// Non-blocking [`recv`](Self::recv): `None` if nothing is ready now.
+    pub fn try_recv(&mut self) -> Option<ClientEvent> {
+        if self.done {
+            return None;
+        }
+        if !self.disconnected {
+            match self.control.try_recv() {
+                Ok(ClientEvent::Disconnected) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.disconnected = true
+                }
+                Ok(e) => return Some(e),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+        match self.pty.try_recv() {
+            Ok(e) => Some(e),
+            Err(mpsc::error::TryRecvError::Disconnected) if self.disconnected => {
+                self.done = true;
+                Some(ClientEvent::Disconnected)
+            }
+            Err(_) => None,
+        }
+    }
 }

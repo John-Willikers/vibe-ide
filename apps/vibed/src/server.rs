@@ -54,6 +54,7 @@ impl State {
 /// A bound, not-yet-running daemon. See [`Server::bind`] and [`Server::run`].
 pub struct Server {
     state: Arc<State>,
+    poll_interval: Duration,
     listener: UnixListener,
     socket_path: PathBuf,
     lock: DaemonLock,
@@ -82,8 +83,15 @@ impl Server {
                 return Err(e).with_context(|| format!("removing {}", socket_path.display()));
             }
         }
-        let listener = UnixListener::bind(&socket_path)
-            .with_context(|| format!("binding {}", socket_path.display()))?;
+        // Create the socket owner-only from the start (no window where it has
+        // umask permissions); the chmod below just makes that explicit. The
+        // umask is process-wide, so restore it right away.
+        // SAFETY: umask has no preconditions and cannot fail.
+        let old_umask = unsafe { libc::umask(0o077) };
+        let bound = UnixListener::bind(&socket_path);
+        // SAFETY: as above.
+        unsafe { libc::umask(old_umask) };
+        let listener = bound.with_context(|| format!("binding {}", socket_path.display()))?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod {}", socket_path.display()))?;
 
@@ -109,10 +117,18 @@ impl Server {
         });
         Ok(Self {
             state,
+            poll_interval: POLL_INTERVAL,
             listener,
             socket_path,
             lock,
         })
+    }
+
+    /// Change how often sessions are polled for `SessionUpdated` (default
+    /// [`POLL_INTERVAL`]). Mostly for tests.
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -128,11 +144,12 @@ impl Server {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let Server {
             state,
+            poll_interval,
             listener,
             socket_path,
             lock,
         } = self;
-        let poller = tokio::spawn(poll_sessions(Arc::clone(&state)));
+        let poller = tokio::spawn(poll_sessions(Arc::clone(&state), poll_interval));
         let mut conns = JoinSet::new();
         tokio::pin!(shutdown);
 
@@ -168,9 +185,15 @@ impl Server {
 /// Sessions that disappeared are announced once with status `Ended`.
 ///
 /// Phase 1 stopgap: Phase 3/4 replace polling with file watchers and hooks.
-async fn poll_sessions(state: Arc<State>) {
+///
+/// TODO: skip `changed_files` (a git call per live session per tick) for
+/// sessions whose PTY output offset hasn't advanced since the last poll.
+/// vibe-core doesn't expose the current offset cheaply yet (only through
+/// `attach`, which may build a snapshot); add e.g.
+/// `SessionManager::output_offset(id)` and use it here.
+async fn poll_sessions(state: Arc<State>, interval: Duration) {
     let mut last: HashMap<String, SessionInfo> = HashMap::new();
-    let mut tick = tokio::time::interval(POLL_INTERVAL);
+    let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
@@ -220,7 +243,7 @@ async fn poll_sessions(state: Arc<State>) {
     }
 }
 
-fn is_live(status: &SessionStatus) -> bool {
+pub(crate) fn is_live(status: &SessionStatus) -> bool {
     matches!(
         status,
         SessionStatus::Starting

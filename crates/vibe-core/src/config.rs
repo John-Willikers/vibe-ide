@@ -96,12 +96,31 @@ impl Config {
     }
 
     /// Create the state dir, projects root and worktrees root if missing.
+    ///
+    /// The state dir holds the daemon socket and lock, so it is created
+    /// owner-only (0700), and an existing one that is group/world-accessible
+    /// is tightened to 0700.
     pub fn ensure_dirs(&self) -> Result<()> {
-        fs::create_dir_all(&self.state_dir)?;
+        ensure_private_dir(&self.state_dir)?;
         fs::create_dir_all(&self.projects_root)?;
         fs::create_dir_all(self.worktrees_root())?;
         Ok(())
     }
+}
+
+/// `mkdir -p` with mode 0700 for newly created dirs; chmod 0700 the leaf
+/// if it already exists with any group/other permission bits.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mode = fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn home() -> Result<PathBuf> {
@@ -116,5 +135,38 @@ fn expand_tilde(p: &str) -> Result<PathBuf> {
         Ok(home()?.join(rest))
     } else {
         Ok(PathBuf::from(p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn state_dir_is_created_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("a/state");
+        Config::for_dirs(tmp.path().join("projects"), state.clone())
+            .ensure_dirs()
+            .unwrap();
+        assert_eq!(mode(&state), 0o700);
+    }
+
+    #[test]
+    fn open_state_dir_is_tightened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        Config::for_dirs(tmp.path().join("projects"), state.clone())
+            .ensure_dirs()
+            .unwrap();
+        assert_eq!(mode(&state), 0o700);
     }
 }
