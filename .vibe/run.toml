@@ -1,0 +1,25 @@
+# Run targets for the Vibe IDE repo (the ▶ Run button). See crates/vibe-run.
+
+# The Windows GUI: cross-compiled on the server (MinGW, see
+# .vibe/windows/Dockerfile), shipped to your PC and launched there.
+# ci-release, not dev: the dev exe is ~1 GB.
+[[target]]
+name = "gui-windows"
+module = "cargo"
+run_on = "client"
+package = "vibe-gui"
+triple = "x86_64-pc-windows-gnu"
+profile = "ci-release"
+dockerfile = ".vibe/windows/Dockerfile"
+# Shipped next to vibe-gui.exe (vibe-voice's build script puts them there).
+artifacts = [
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/sherpa-onnx-c-api.dll",
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/onnxruntime.dll",
+]
+
+# A quick server-side target: the Run crate's own tests.
+[[target]]
+name = "test-run-crate"
+module = "command"
+image = "rust:bookworm"
+run = "cargo test -p vibe-run"
