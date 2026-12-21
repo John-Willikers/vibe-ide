@@ -48,7 +48,9 @@ pub(super) struct Attachment {
     pub name: String,
     pub bytes: Arc<Vec<u8>>,
     pub plan: Plan,
-    /// Thumbnail for images.
+    /// An image (shown as a thumbnail).
+    pub is_image: bool,
+    /// The downscaled thumbnail, once made.
     pub thumb: Option<Arc<Image>>,
 }
 
@@ -68,6 +70,9 @@ pub(super) struct History {
     pub error: Option<SharedString>,
     /// Gaps in a row; reset when a page syncs cleanly.
     pub resyncs: u32,
+    /// The last older page failed (or brought nothing): no more automatic
+    /// fetches until "Load earlier messages" is clicked.
+    pub older_failed: bool,
 }
 
 pub struct ChatView {
@@ -89,7 +94,13 @@ pub struct ChatView {
     /// New rows arrived while scrolled up.
     pub(super) unseen: bool,
     /// Decoded thumbnails of sent images, by (message id, index).
-    pub(super) thumbs: HashMap<(String, usize), Arc<Image>>,
+    pub(super) thumbs: HashMap<(String, usize), Option<Arc<Image>>>,
+    /// List rows to re-measure at the next draw.
+    pub(super) pending_remeasure: std::collections::BTreeSet<usize>,
+    /// Tool card summaries by tool id (with the input's length, to notice
+    /// a changed input).
+    pub(super) summaries:
+        std::cell::RefCell<HashMap<String, (usize, std::rc::Rc<super::tools::ToolSummary>)>>,
     // ---- composer ----
     /// Created on first render (it needs a window).
     pub(super) input: Option<Entity<TextareaState>>,
@@ -102,6 +113,8 @@ pub struct ChatView {
     pub(super) voice: VoiceUi,
     pub(super) focus: FocusHandle,
     pub(super) focus_pending: bool,
+    /// Last time the view was drawn (a hidden chat stops recording).
+    pub(super) drawn_at: std::time::Instant,
     pub(super) _subs: Vec<Subscription>,
     pub(super) _tasks: Vec<Task<()>>,
 }
@@ -137,6 +150,8 @@ impl ChatView {
             expanded: HashSet::new(),
             unseen: false,
             thumbs: HashMap::new(),
+            pending_remeasure: Default::default(),
+            summaries: Default::default(),
             input: None,
             attachments: Vec::new(),
             next_attachment: 0,
@@ -146,6 +161,7 @@ impl ChatView {
             voice: VoiceUi::default(),
             focus: cx.focus_handle(),
             focus_pending: true,
+            drawn_at: std::time::Instant::now(),
             _subs: vec![sub],
             _tasks: Vec::new(),
         };
@@ -179,6 +195,7 @@ impl ChatView {
         }
         if !active {
             self.log.begin_sync();
+            self.cancel_voice(cx);
         }
         cx.notify();
     }
@@ -191,6 +208,7 @@ impl ChatView {
         self.backend = backend;
         self.history.loading = false;
         self.history.loading_older = false;
+        self.history.older_failed = false;
         self.sending = false;
         self.stopping = false;
         self.log.begin_sync();
@@ -268,9 +286,21 @@ impl ChatView {
                 match reply {
                     Ok(ServerMsg::ChatHistory {
                         events, has_more, ..
-                    }) => this.on_page(events, has_more, true, cx),
-                    Ok(_) => {}
+                    }) => {
+                        let before = this.log.first_seq();
+                        this.on_page(events, has_more, true, cx);
+                        // A page that brought nothing older would be asked
+                        // for again and again: wait for a click.
+                        if this.log.has_more() && this.log.first_seq() == before {
+                            this.history.older_failed = true;
+                        }
+                    }
+                    Ok(other) => {
+                        this.history.older_failed = true;
+                        log::warn!("chat history: unexpected reply {other:?}");
+                    }
                     Err(e) => {
+                        this.history.older_failed = true;
                         this.toast(format!("Loading earlier messages: {}", error_text(&e)), cx)
                     }
                 }
@@ -348,21 +378,33 @@ impl ChatView {
         let rows = self.log.transcript().rows().len() + 1;
         let old = self.list_rows;
         let scrolled_up = self.scroller.read(cx).is_scrolled_up();
-        self.scroller.update(cx, |s, cx| {
-            if rows > old {
+        if rows > old {
+            self.scroller.update(cx, |s, cx| {
                 s.append(rows - old, cx);
-            }
-            for ix in dirty {
-                let list_ix = ix + 1;
-                if list_ix < old {
-                    s.remeasure_items(list_ix..list_ix + 1, cx);
-                }
-            }
-        });
+            });
+        }
+        // Streaming touches the same row dozens of times a second: mark it,
+        // re-measure once when drawing (see `flush_remeasure`).
+        self.pending_remeasure
+            .extend(dirty.into_iter().map(|ix| ix + 1).filter(|&ix| ix < old));
         if rows > old && scrolled_up {
             self.unseen = true;
         }
         self.list_rows = rows;
+    }
+
+    /// Re-measure the rows live events changed, once per frame.
+    pub(super) fn flush_remeasure(&mut self, cx: &mut Context<Self>) {
+        if self.pending_remeasure.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.pending_remeasure);
+        let count = self.list_rows;
+        self.scroller.update(cx, |s, cx| {
+            for ix in rows.into_iter().filter(|&ix| ix < count) {
+                s.remeasure_items(ix..ix + 1, cx);
+            }
+        });
     }
 
     /// Re-measure one transcript row (a card was expanded / collapsed).
@@ -400,20 +442,38 @@ impl ChatView {
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
     }
 
+    /// A sent image's thumbnail (downscaled on a background thread;
+    /// `None` until it is ready, drawn as a placeholder meanwhile).
     pub(super) fn thumb(
         &mut self,
         msg: &str,
         ix: usize,
-        media_type: &str,
         data: &Arc<[u8]>,
-    ) -> Arc<Image> {
-        self.thumbs
-            .entry((msg.to_string(), ix))
-            .or_insert_with(|| {
-                let format = ImageFormat::from_mime_type(media_type).unwrap_or(ImageFormat::Png);
-                Arc::new(Image::from_bytes(format, data.to_vec()))
-            })
-            .clone()
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<Image>> {
+        let key = (msg.to_string(), ix);
+        if let Some(t) = self.thumbs.get(&key) {
+            return t.clone();
+        }
+        self.thumbs.insert(key.clone(), None);
+        let data = data.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { attach::thumbnail_png(&data, attach::THUMB_MAX) });
+        cx.spawn(async move |this, cx| {
+            let png = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(png) = png {
+                    this.thumbs.insert(
+                        key,
+                        Some(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
     }
 
     // ---- composer ----------------------------------------------------------
@@ -482,16 +542,35 @@ impl ChatView {
                 return;
             }
         };
-        let thumb = attach::sniff_image(&bytes).and_then(|mt| {
-            ImageFormat::from_mime_type(mt).map(|f| Arc::new(Image::from_bytes(f, bytes.clone())))
-        });
+        let is_image = attach::sniff_image(&bytes).is_some();
         self.next_attachment += 1;
+        let id = self.next_attachment;
+        let bytes = Arc::new(bytes);
+        if is_image {
+            let data = bytes.clone();
+            let job = cx
+                .background_executor()
+                .spawn(async move { attach::thumbnail_png(&data, attach::THUMB_MAX) });
+            cx.spawn(async move |this, cx| {
+                let png = job.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let (Some(png), Some(a)) =
+                        (png, this.attachments.iter_mut().find(|a| a.id == id))
+                    {
+                        a.thumb = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.attachments.push(Attachment {
-            id: self.next_attachment,
+            id,
             name,
-            bytes: Arc::new(bytes),
+            bytes,
             plan,
-            thumb,
+            is_image,
+            thumb: None,
         });
         self.focus_pending = true;
         cx.notify();
@@ -576,9 +655,29 @@ impl ChatView {
             match entry {
                 gpui::ClipboardEntry::Image(img) => {
                     self.pasted += 1;
-                    let name = attach::pasted_name(self.pasted, img.format.mime_type());
-                    self.add_attachment(name, img.bytes.clone(), cx);
                     handled = true;
+                    if attach::sniff_image(&img.bytes).is_some() {
+                        let name = attach::pasted_name(self.pasted, img.format.mime_type());
+                        self.add_attachment(name, img.bytes.clone(), cx);
+                        continue;
+                    }
+                    // Windows hands screenshots over as a BMP (CF_DIB);
+                    // Claude takes PNG: re-encode off the UI thread.
+                    let n = self.pasted;
+                    let bytes = img.bytes.clone();
+                    let png = cx
+                        .background_executor()
+                        .spawn(async move { attach::to_png(&bytes) });
+                    cx.spawn(async move |this, cx| {
+                        let png = png.await;
+                        let _ = this.update(cx, |this, cx| match png {
+                            Some(png) => {
+                                this.add_attachment(attach::pasted_name(n, "image/png"), png, cx)
+                            }
+                            None => this.toast("Can't read the pasted image.", cx),
+                        });
+                    })
+                    .detach();
                 }
                 gpui::ClipboardEntry::ExternalPaths(p) => {
                     self.attach_paths(p.paths().to_vec(), cx);

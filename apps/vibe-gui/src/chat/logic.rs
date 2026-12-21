@@ -64,6 +64,45 @@ pub fn footer_parts(r: &TurnResult, cost_delta_micros: Option<u64>) -> Vec<Strin
     parts
 }
 
+// ---- links -------------------------------------------------------------------
+
+/// Whether a link in model output may be opened: plain web links only
+/// (`file:`, `smb:`, `ms-settings:` and custom protocols could act on the
+/// machine).
+pub fn link_allowed(url: &str) -> bool {
+    let u = url.trim_start().to_ascii_lowercase();
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+/// Whether `base_url` sends audio (and the key) unencrypted to another
+/// machine: `http://` to anything but a loopback host.
+pub fn insecure_remote_http(base_url: &str) -> bool {
+    let u = base_url.trim();
+    let Some(rest) = u
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &u[7..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, h)| h)
+            .split(':')
+            .next()
+            .unwrap_or_default()
+    };
+    let host = host.to_ascii_lowercase();
+    !(host == "localhost"
+        || host == "::1"
+        || host.starts_with("127.")
+        || host.ends_with(".localhost"))
+}
+
 // ---- composer ----------------------------------------------------------------
 
 /// Which buttons the composer shows.
@@ -191,6 +230,35 @@ impl ViewSwitch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_links_open() {
+        assert!(link_allowed("https://docs.rs/gpui"));
+        assert!(link_allowed("HTTP://example.com"));
+        for bad in [
+            "file:///etc/passwd",
+            "smb://server/share",
+            "ms-settings:privacy",
+            "vscode://open?x",
+            "javascript:alert(1)",
+            "http:evil",
+            "httpx://x",
+            "/relative/path",
+            "",
+        ] {
+            assert!(!link_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plain_http_to_another_host_is_flagged() {
+        assert!(insecure_remote_http("http://stt.example.com/v1"));
+        assert!(insecure_remote_http("http://10.0.0.5:8000/v1"));
+        assert!(!insecure_remote_http("http://localhost:8000/v1"));
+        assert!(!insecure_remote_http("http://127.0.0.1:9000/v1"));
+        assert!(!insecure_remote_http("http://[::1]:9000/v1"));
+        assert!(!insecure_remote_http("https://api.openai.com/v1"));
+    }
 
     #[test]
     fn durations() {

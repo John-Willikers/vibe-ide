@@ -149,19 +149,20 @@ impl ChatView {
                 Plan::Upload { image: true } => Some("sent as a file (over 5 MB)"),
                 _ => None,
             };
-            let chip: AnyElement = match &a.thumb {
-                Some(t) => div()
+            let chip: AnyElement = match a.is_image {
+                true => div()
                     .id(("attach-thumb", id as usize))
                     .relative()
                     .size(px(64.))
                     .rounded_lg()
                     .border_1()
                     .border_color(theme.border)
+                    .bg(theme.background)
                     .child(
-                        div().size_full().rounded_lg().overflow_hidden().child(
-                            img(t.clone())
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Cover),
+                        div().size_full().rounded_lg().overflow_hidden().children(
+                            a.thumb
+                                .clone()
+                                .map(|t| img(t).size_full().object_fit(gpui::ObjectFit::Cover)),
                         ),
                     )
                     .when_some(note, |el, n| {
@@ -171,7 +172,7 @@ impl ChatView {
                     })
                     .child(remove)
                     .into_any_element(),
-                None => div()
+                false => div()
                     .relative()
                     .child(file_chip(&a.name, theme.background, theme.border, cx))
                     .child(remove)
@@ -296,9 +297,20 @@ impl ChatView {
                 .child(Input::new(&p.model_path).small());
         } else {
             if p.kind == ProviderKind::Custom {
+                let insecure = logic::insecure_remote_http(&p.base_url.read(cx).value());
                 form = form
                     .child(label("Base URL (OpenAI-compatible)"))
-                    .child(Input::new(&p.base_url).small());
+                    .child(Input::new(&p.base_url).small())
+                    .when(insecure, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                .child("Plain http to another machine: your audio and key travel unencrypted."),
+                        )
+                    });
             }
             form = form
                 .child(label("Model"))
@@ -480,6 +492,8 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn_at = std::time::Instant::now();
+        self.flush_remeasure(cx);
         let input = self.ensure_input(window, cx);
         if std::mem::take(&mut self.focus_pending) {
             input.update(cx, |i, cx| i.focus(window, cx));

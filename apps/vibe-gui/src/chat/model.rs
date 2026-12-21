@@ -582,6 +582,9 @@ impl ChatLog {
             }
             self.synced = true;
         }
+        // TODO(perf): every page replays the whole log. Fine for the few
+        // thousand entries a session holds; prepend older pages to the
+        // transcript instead if long chats make this show.
         self.transcript = Transcript::from_events(self.entries.values());
         if self.synced && !older {
             for (seq, ev) in std::mem::take(&mut self.buffer) {

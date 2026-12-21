@@ -50,6 +50,32 @@ pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// An image in a format Claude doesn't take (BMP from the Windows
+/// clipboard, TIFF, ...) as PNG; `None` when it can't be decoded.
+pub fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// Longest side of a thumbnail, in pixels.
+pub const THUMB_MAX: u32 = 256;
+
+/// A PNG thumbnail of an image, at most `max` pixels on its longer side
+/// (small images keep their size); `None` when it can't be decoded.
+pub fn thumbnail_png(bytes: &[u8], max: u32) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width() > max || img.height() > max {
+        img.thumbnail(max, max)
+    } else {
+        img
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
 /// How to send `bytes` named `name`, or why not.
 pub fn plan(name: &str, bytes: &[u8]) -> Result<Plan, AttachError> {
     if bytes.is_empty() {
@@ -153,6 +179,30 @@ mod tests {
         assert_eq!(sniff_image(b"BM......"), None); // BMP: not for Claude
         assert_eq!(sniff_image(b"<svg"), None);
         assert_eq!(sniff_image(b""), None);
+    }
+
+    #[test]
+    fn thumbnails_are_small() {
+        let img = image::RgbImage::from_pixel(1000, 500, image::Rgb([1, 2, 3]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let t = thumbnail_png(&png.into_inner(), THUMB_MAX).unwrap();
+        let t = image::load_from_memory(&t).unwrap();
+        assert_eq!((t.width(), t.height()), (256, 128));
+        assert_eq!(thumbnail_png(b"nope", THUMB_MAX), None);
+    }
+
+    #[test]
+    fn bmp_pastes_become_png() {
+        let img = image::RgbImage::from_pixel(4, 3, image::Rgb([10, 20, 30]));
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+        let bmp = bmp.into_inner();
+        assert_eq!(sniff_image(&bmp), None);
+        let png = to_png(&bmp).unwrap();
+        assert_eq!(sniff_image(&png), Some("image/png"));
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 4);
+        assert_eq!(to_png(b"not an image"), None);
     }
 
     #[test]

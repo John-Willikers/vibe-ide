@@ -96,7 +96,14 @@ impl Settings {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
         let write = || -> io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
+            // Owner-only on Unix: the file may hold a speech-to-text API
+            // key. On Windows the per-user AppData folder's default ACL
+            // already keeps other users out.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts.open(&tmp)?;
             f.write_all(&json)?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)?;
@@ -206,6 +213,17 @@ mod tests {
         assert_eq!(v["last_host"]["kind"], "local", "{v}");
         std::fs::write(&p, b"{}").unwrap();
         assert_eq!(Settings::load_from(&p), Settings::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        Settings::default().save_to(&p).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     #[test]

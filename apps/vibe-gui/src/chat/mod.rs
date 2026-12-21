@@ -37,12 +37,15 @@ actions!(
     ]
 );
 
-/// Key bindings: Ctrl+Shift+J (Cmd+Shift+J on macOS) toggles Console/Chat
+/// Key bindings: Ctrl+Shift+J (Cmd+Shift+J on macOS only) toggles Console/Chat
 /// anywhere in a workspace; Ctrl+Shift+Space toggles the mic in the chat.
 pub fn init(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let toggle = "cmd-shift-j";
+    #[cfg(not(target_os = "macos"))]
+    let toggle = "ctrl-shift-j";
     cx.bind_keys([
-        KeyBinding::new("ctrl-shift-j", ToggleChatView, None),
-        KeyBinding::new("cmd-shift-j", ToggleChatView, None),
+        KeyBinding::new(toggle, ToggleChatView, None),
         KeyBinding::new("ctrl-shift-space", ToggleVoice, Some("ChatView")),
     ]);
 }

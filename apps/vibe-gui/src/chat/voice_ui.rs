@@ -16,6 +16,15 @@ use crate::settings::Settings;
 
 /// Meter refresh while recording.
 const TICK: Duration = Duration::from_millis(60);
+/// A recording whose chat hasn't been drawn for this long (another tab,
+/// the console, a file view) is dropped.
+const HIDDEN_CANCEL: Duration = Duration::from_millis(1000);
+
+/// The chat view recording right now: one microphone, one recording.
+#[derive(Default)]
+struct ActiveRecording(Option<gpui::WeakEntity<ChatView>>);
+
+impl gpui::Global for ActiveRecording {}
 
 #[derive(Default)]
 pub enum VoiceState {
@@ -80,6 +89,16 @@ impl ChatView {
     }
 
     fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Another chat's recording stops first.
+        let me = cx.entity().downgrade();
+        let other = cx
+            .try_global::<ActiveRecording>()
+            .and_then(|a| a.0.clone())
+            .filter(|w| w.entity_id() != me.entity_id());
+        if let Some(other) = other {
+            let _ = other.update(cx, |c, cx| c.cancel_voice(cx));
+        }
+        cx.set_global(ActiveRecording(Some(me)));
         let device = Settings::load().voice.input_device;
         self.voice.token += 1;
         let token = self.voice.token;
@@ -113,6 +132,11 @@ impl ChatView {
                                         else {
                                             return false;
                                         };
+                                        if this.drawn_at.elapsed() > HIDDEN_CANCEL {
+                                            // Not on screen any more.
+                                            this.cancel_voice(cx);
+                                            return false;
+                                        }
                                         if meter.limit_reached() {
                                             // Keep what fits: transcribe it
                                             // (deferred: that drops this task).
@@ -174,6 +198,9 @@ impl ChatView {
 
     /// Drop a recording without transcribing (Escape, view hidden).
     pub(super) fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.voice.state, VoiceState::Idle) {
+            return;
+        }
         self.voice.token += 1;
         self.voice._tick = None;
         if let VoiceState::Recording { recorder, .. } = std::mem::take(&mut self.voice.state) {

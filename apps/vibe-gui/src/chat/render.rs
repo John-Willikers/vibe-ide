@@ -5,7 +5,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, img, px, relative};
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable,
+    ActiveTheme, Icon, IconName, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     clipboard::Clipboard,
     h_flex,
@@ -105,18 +105,24 @@ impl ChatView {
             .into_any_element();
         }
         if self.log.has_more() {
-            // Scrolled to the top: fetch the page before.
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| this.fetch_older(cx));
-            })
-            .detach();
+            // Scrolled to the top: fetch the page before (unless the last
+            // try failed: then only on a click).
+            if !self.history.older_failed {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |this, cx| this.fetch_older(cx));
+                })
+                .detach();
+            }
             return column(
                 h_flex().justify_center().py_1().child(
                     Button::new("chat-older")
                         .ghost()
                         .xsmall()
                         .label("Load earlier messages")
-                        .on_click(cx.listener(|this, _, _, cx| this.fetch_older(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history.older_failed = false;
+                            this.fetch_older(cx)
+                        })),
                 ),
             )
             .into_any_element();
@@ -129,7 +135,7 @@ impl ChatView {
             .images
             .iter()
             .enumerate()
-            .map(|(i, im)| self.thumb(&u.id, i, &im.media_type, &im.data))
+            .map(|(i, im)| self.thumb(&u.id, i, &im.data, cx))
             .collect();
         let theme = cx.theme();
         let mut col = v_flex().w_full().items_end().gap_1p5();
@@ -142,7 +148,8 @@ impl ChatView {
                         .overflow_hidden()
                         .border_1()
                         .border_color(theme.border)
-                        .child(img(t).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .bg(theme.secondary)
+                        .children(t.map(|t| img(t).size_full().object_fit(gpui::ObjectFit::Cover)))
                 }),
             ));
         }
@@ -291,6 +298,20 @@ impl ChatView {
                 TextView::markdown(id, text.to_string())
                     .selectable(true)
                     .stream_fade(live)
+                    .on_link_click(|url, _, window, cx| {
+                        if logic::link_allowed(url) {
+                            cx.open_url(url);
+                        } else {
+                            // Never hand other schemes to the OS.
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
+                            window.push_notification(
+                                gpui_component::notification::Notification::warning(format!(
+                                    "Not opened (only http/https links open): {url} — copied to the clipboard"
+                                )),
+                                cx,
+                            );
+                        }
+                    })
                     .code_block_actions(|code, _, _| {
                         Clipboard::new("copy-code")
                             .value(code.code())
@@ -382,7 +403,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let s = tools::summarize(&call.name, &call.input_json, &self.worktree);
+        let s = self.summary(call);
         let key: SharedString = format!("tool:{}", call.id).into();
         let open = self.expanded.contains(&key);
         let row = call.row;
@@ -504,6 +525,23 @@ impl ChatView {
             card = card.child(self.render_sub_thread(t, call, depth, window, cx));
         }
         card.into_any_element()
+    }
+
+    /// The card's summary, computed once per tool call.
+    fn summary(&self, call: &ToolCall) -> std::rc::Rc<tools::ToolSummary> {
+        let mut cache = self.summaries.borrow_mut();
+        if let Some((len, s)) = cache.get(&call.id)
+            && *len == call.input_json.len()
+        {
+            return s.clone();
+        }
+        let s = std::rc::Rc::new(tools::summarize(
+            &call.name,
+            &call.input_json,
+            &self.worktree,
+        ));
+        cache.insert(call.id.clone(), (call.input_json.len(), s.clone()));
+        s
     }
 
     fn render_tool_details(&self, call: &ToolCall, cx: &mut Context<Self>) -> AnyElement {
