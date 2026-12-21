@@ -1,5 +1,12 @@
-//! Pure, GUI-free helpers for the project list: filtering and the labels
-//! shown on project cards. Everything here is unit tested.
+//! Pure, GUI-free helpers. Everything here is unit tested.
+//!
+//! This module: project list filtering and card labels, plus small shared
+//! utilities. Submodules: [`sessions`] (session tabs), [`files`] (changed
+//! files and the file view), [`explorer`] (the lazy directory tree).
+
+pub mod explorer;
+pub mod files;
+pub mod sessions;
 
 use chrono::{DateTime, Datelike, TimeZone};
 use vibe_proto::ProjectInfo;
