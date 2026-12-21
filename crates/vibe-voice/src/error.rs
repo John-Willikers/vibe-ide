@@ -1,0 +1,69 @@
+//! Error type for capture and transcription.
+
+/// Everything that can go wrong while recording or transcribing.
+///
+/// The `Display` text is meant to be shown to the user as-is.
+#[derive(Debug, thiserror::Error)]
+pub enum VoiceError {
+    /// The system has no audio input device at all.
+    #[error("no microphone found: connect a microphone or enable one in the system sound settings")]
+    NoMicrophone,
+
+    /// A specific device was asked for by name but is not present.
+    #[error("microphone \"{0}\" not found (it may have been unplugged)")]
+    DeviceNotFound(String),
+
+    /// The OS refused microphone access.
+    #[error("microphone permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// The device is in exclusive use by another application.
+    #[error("microphone is busy (another application may be using it)")]
+    DeviceBusy,
+
+    /// The device's native sample format is one we do not convert.
+    #[error("unsupported microphone sample format: {0}")]
+    UnsupportedFormat(String),
+
+    /// Any other audio backend failure.
+    #[error("audio error: {0}")]
+    Audio(String),
+
+    /// The recording contains no audio.
+    #[error("nothing was recorded")]
+    EmptyRecording,
+
+    /// No API key is configured for a hosted transcription service.
+    #[error(
+        "no speech-to-text API key: set the {0} environment variable or add a key in the voice settings"
+    )]
+    MissingApiKey(String),
+
+    /// The transcription request could not be sent or the response could not be read.
+    #[error("transcription request failed: {0}")]
+    Http(String),
+
+    /// The transcription service answered with a non-success status.
+    #[error("transcription service returned HTTP {status}: {message}")]
+    Api {
+        /// HTTP status code.
+        status: u16,
+        /// The service's error message (or a body excerpt).
+        message: String,
+    },
+
+    /// Local (whisper.cpp) transcription failed.
+    #[error("local transcription failed: {0}")]
+    Local(String),
+
+    /// The voice settings are invalid or name a provider this build lacks.
+    #[error("voice settings: {0}")]
+    Config(String),
+
+    /// I/O error (e.g. writing a WAV file).
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// `Result` alias for this crate.
+pub type Result<T, E = VoiceError> = std::result::Result<T, E>;

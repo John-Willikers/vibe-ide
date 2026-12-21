@@ -10,7 +10,8 @@ use gpui_component::{
     spinner::Spinner,
     tooltip::Tooltip,
 };
-use vibe_proto::SessionInfo;
+use gpui_kit_assets::IconName as Lucide;
+use vibe_proto::{SessionInfo, ViewMode};
 
 use crate::badges;
 use crate::logic;
@@ -73,11 +74,13 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|p| p.session_id == s.id);
                 let sid = s.id.clone();
+                let toggle = self.render_view_toggle(&s.id, cx);
                 el.child(
                     h_flex()
                         .gap_3()
                         .flex_shrink_0()
                         .text_sm()
+                        .children(toggle)
                         .child(
                             div()
                                 .font_family(MONO)
@@ -115,6 +118,73 @@ impl Workspace {
                 )
             })
             .into_any_element()
+    }
+
+    /// The Console | Chat segmented control for session `id`.
+    fn render_view_toggle(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        let view = self.session_views.get(id)?;
+        let switch = view.read(cx).view_switch();
+        let theme = cx.theme();
+        let shown = switch.shown();
+        let connected = self.backend.is_some();
+        let segment =
+            |mode: ViewMode, label: &'static str, icon: Lucide| {
+                let active = shown == mode;
+                let busy = active && switch.is_switching();
+                h_flex()
+                    .id(label)
+                    .h(px(24.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(active, |el| {
+                        el.bg(theme.background)
+                            .text_color(theme.foreground)
+                            .shadow_xs()
+                    })
+                    .when(!active, |el| {
+                        el.text_color(theme.muted_foreground).when(connected, |el| {
+                            el.cursor_pointer()
+                                .hover(|st| st.text_color(theme.foreground))
+                        })
+                    })
+                    .when(!active && connected, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_selected_view(Some(mode), cx)
+                        }))
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(match mode {
+                            ViewMode::Console => "The agent's terminal (Ctrl+Shift+J)",
+                            ViewMode::Chat => "Conversation view (Ctrl+Shift+J)",
+                        })
+                        .build(window, cx)
+                    })
+                    .child(if busy {
+                        Spinner::new().xsmall().into_any_element()
+                    } else {
+                        Icon::new(icon).xsmall().into_any_element()
+                    })
+                    .child(label)
+            };
+        Some(
+            h_flex()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded_lg()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .child(segment(
+                    ViewMode::Console,
+                    "Console",
+                    Lucide::SquareTerminal,
+                ))
+                .child(segment(ViewMode::Chat, "Chat", Lucide::MessageSquare))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_session_tabs(&self, cx: &mut Context<Self>) -> AnyElement {

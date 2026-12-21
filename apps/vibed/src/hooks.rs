@@ -404,6 +404,9 @@ async fn generate_title(state: Arc<State>, sid: String, prompt: String) {
     if let Some(path) = state.sessions.agent_path() {
         cmd.env("PATH", path);
     }
+    for k in vibe_core::agent_env::PARENT_SESSION_ENV {
+        cmd.env_remove(k);
+    }
     let run = async {
         let mut child = cmd.spawn().ok()?;
         let mut stdin = child.stdin.take()?;

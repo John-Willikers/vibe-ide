@@ -4,5 +4,33 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Push-to-talk voice capture (cpal) and speech-to-text for Vibe IDE"
+
+[features]
+default = []
+# Local transcription with whisper.cpp. Needs cmake and a C++ toolchain.
+local-whisper = ["dep:whisper-rs"]
 
 [dependencies]
+cpal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+# Blocking HTTP client; TLS backend chosen per platform below.
+ureq = { version = "=3.6.0", default-features = false }
+whisper-rs = { version = "=0.16.0", optional = true }
+
+# Windows / macOS: the OS TLS stack (SChannel / Security.framework) and trust
+# store. Pure-Rust bindings, so no C toolchain is needed (and corporate
+# root certificates just work).
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+# Elsewhere: rustls on ring (already in the workspace; avoids aws-lc's cmake).
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+toml.workspace = true

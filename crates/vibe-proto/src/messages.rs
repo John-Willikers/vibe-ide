@@ -87,13 +87,31 @@ pub enum ClientMsg {
         cols: u16,
         rows: u16,
     },
+    /// Send a user message to a chat-view session (`Conflict` in the
+    /// console view). Replies `Ok` once queued; the conversation arrives as
+    /// [`ServerMsg::ChatEvent`]s, starting with the `UserMessage`. A message
+    /// sent during a turn is queued by Claude for after it. Images: PNG,
+    /// JPEG, GIF or WebP, at most 5 MiB each (`InvalidRequest` otherwise).
+    /// `File` blocks name a worktree-relative path (upload attachments
+    /// first with `UploadFile` to `.vibe/attachments/<name>`); the agent
+    /// gets "Attached file: <absolute path>".
     ChatSend {
         session_id: String,
         blocks: Vec<ContentBlock>,
     },
+    /// Stop the current turn. Chat view: Claude ends it with a
+    /// `TurnResult { interrupted: true, .. }` and the session stays usable.
+    /// Console view: sends Escape to the terminal. Replies `Ok`.
     Interrupt {
         session_id: String,
     },
+    /// Move a session between the terminal (`Console`) and the
+    /// conversation view (`Chat`); it's the same Claude conversation. To
+    /// chat: the console agent is stopped and earlier turns are imported
+    /// into the chat log; Claude runs headless from the first `ChatSend`.
+    /// To console: the chat process is stopped and the agent restarted in
+    /// the terminal with `--resume` (re-`Attach`). Replies `SessionUpdated`
+    /// (also pushed to all connections); no-op if already in `view`.
     SwitchView {
         session_id: String,
         view: ViewMode,
@@ -112,6 +130,9 @@ pub enum ClientMsg {
         scope: FileScope,
         path: String,
     },
+    /// Write `bytes` to `path` (creating parent dirs; at most 8 MiB).
+    /// Chat attachments go to `.vibe/attachments/<name>` of the session
+    /// worktree; the daemon keeps `.vibe/` out of git. Replies `Ok`.
     UploadFile {
         scope: FileScope,
         path: String,
@@ -200,6 +221,17 @@ pub enum ClientMsg {
     ListArchived {
         project_id: String,
     },
+    /// A page of the session's chat log, oldest first: up to `limit`
+    /// entries with `seq < before` (the newest ones when `before` is
+    /// `None`). Replies [`ServerMsg::ChatHistory`]. Consecutive
+    /// `TextDelta`/`ThinkingDelta` of one message come back merged into one
+    /// entry carrying the last merged `seq`, so a page holds whole
+    /// messages' text and `seq`s stay valid to page/re-sync with.
+    ChatHistory {
+        session_id: String,
+        before: Option<u64>,
+        limit: u32,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.
@@ -268,6 +300,22 @@ pub enum ServerMsg {
     PrStatus(PrStatus),
     /// Reply to [`ClientMsg::ListArchived`], newest first.
     Archived(Vec<ArchivedSession>),
+    /// A new entry of a chat-view session's conversation, pushed to every
+    /// connection. `seq` is its position in the session's chat log
+    /// (strictly increasing per session); a client that sees a gap (or
+    /// reconnects) re-syncs with [`ClientMsg::ChatHistory`].
+    ChatEvent {
+        session_id: String,
+        seq: u64,
+        event: ChatEvent,
+    },
+    /// Reply to [`ClientMsg::ChatHistory`]: entries oldest first;
+    /// `has_more` when older entries exist before the first one.
+    ChatHistory {
+        session_id: String,
+        events: Vec<ChatEntry>,
+        has_more: bool,
+    },
 }
 
 /// Machine-readable error categories for [`ServerMsg::Error`].
@@ -721,4 +769,100 @@ pub struct ArchivedSession {
     pub files_changed: u32,
     pub additions: u32,
     pub deletions: u32,
+}
+
+/// One entry of a session's chat log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEntry {
+    pub seq: u64,
+    pub event: ChatEvent,
+}
+
+/// One step of a chat-view conversation, normalized from Claude's
+/// stream-json output (or imported from its transcript when a session
+/// switches from the console to chat).
+///
+/// An assistant message is `AssistantStart`, then its content in order
+/// (`ThinkingDelta` / `TextDelta` chunks, `ToolUse`s), then
+/// `AssistantEnd`. A `TextDelta` after a `ToolUse` of the same message
+/// starts a new paragraph. Messages of a sub-agent carry the
+/// `parent_tool_use_id` of the `Task`/`Agent` tool call that runs it.
+/// `id` is Claude's message id (`msg_...`) for assistant messages and a
+/// daemon-made id for user messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatEvent {
+    /// A message the user sent (or, imported, typed in the console).
+    /// `File` blocks are as sent; the agent got them as text.
+    UserMessage {
+        id: String,
+        blocks: Vec<ContentBlock>,
+    },
+    AssistantStart {
+        id: String,
+        parent_tool_use_id: Option<String>,
+        /// Model id, e.g. `claude-opus-5-5`; empty if unknown.
+        model: String,
+    },
+    TextDelta {
+        id: String,
+        text: String,
+    },
+    /// Thinking text. Claude often redacts it: an empty `text` just means
+    /// "thinking now" (sent once at the start of a thinking block).
+    ThinkingDelta {
+        id: String,
+        text: String,
+    },
+    ToolUse {
+        /// Assistant message id.
+        id: String,
+        tool_use_id: String,
+        name: String,
+        /// The tool input as JSON (at most 16 KiB, else cut and not valid JSON).
+        input_json: String,
+        parent_tool_use_id: Option<String>,
+    },
+    ToolResult {
+        tool_use_id: String,
+        is_error: bool,
+        /// The result's text (at most 16 KiB; images become `[image]`).
+        content_text: String,
+        parent_tool_use_id: Option<String>,
+    },
+    AssistantEnd {
+        id: String,
+    },
+    /// The turn is over (Claude's `result`): the session is idle again.
+    TurnResult(TurnResult),
+    /// Something went wrong outside a turn's result: the chat process
+    /// failed to start or died, or its output was unreadable.
+    Error {
+        message: String,
+    },
+    /// Transient progress worth showing, e.g. an API retry or compaction.
+    Status {
+        text: String,
+    },
+}
+
+/// Summary of a finished chat turn ([`ChatEvent::TurnResult`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnResult {
+    pub is_error: bool,
+    /// Claude's result subtype: `success`, `error_during_execution`,
+    /// `error_max_turns`, ...
+    pub subtype: String,
+    /// The turn ended because of [`ClientMsg::Interrupt`].
+    pub interrupted: bool,
+    pub duration_ms: u64,
+    /// Claude's running cost total for the session, in millionths of a
+    /// USD (`None` if not reported).
+    pub cost_usd_micros: Option<u64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub num_turns: u32,
+    /// The final result text (or error text), at most 16 KiB.
+    pub text: String,
 }

@@ -1,8 +1,10 @@
-//! The center panel for a session tab: the session's live terminal, plus a
-//! slim "Agent exited — Restart" bar once the agent is gone. The workspace
+//! The center panel for a session tab: the session's live terminal or its
+//! conversation view (Console | Chat, `SessionInfo.view`), plus a slim
+//! "Agent exited — Restart" bar once the agent is gone. The workspace
 //! keeps one `SessionView` per open session (created as soon as the
 //! session appears, so its terminal attaches and its title is known before
 //! the tab is first shown) and calls [`SessionView::set_info`] on updates.
+//! Both views stay alive across switches (scrollback, chat draft).
 
 use gpui::prelude::*;
 use gpui::{
@@ -14,8 +16,11 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
-use vibe_proto::{SessionInfo, SessionStatus};
+use vibe_proto::{ChatEvent, ClientMsg, SessionInfo, SessionStatus, ViewMode};
 
+use crate::backend::error_text;
+use crate::chat::logic::ViewSwitch;
+use crate::chat::{ChatView, ChatViewEvent};
 use crate::logic::sessions::{self, StatusTone};
 use crate::terminal::{TerminalEvent, TerminalRouter, TerminalView};
 
@@ -26,15 +31,24 @@ pub enum SessionViewEvent {
     Restart(String),
     /// The program in the terminal set (or reset) its title.
     Title(String, Option<String>),
+    /// Open the diff of a file (a chat tool card was clicked).
+    OpenDiff(String, String),
+    /// Show an error toast.
+    Error(String),
 }
 
 pub struct SessionView {
     info: SessionInfo,
     label: SharedString,
     terminal: Entity<TerminalView>,
+    chat: Entity<ChatView>,
+    router: TerminalRouter,
+    switch: ViewSwitch,
+    /// Bumps per switch request; stale replies are dropped.
+    switch_token: u64,
     /// Focus the terminal on the next render (tab shown or selected).
     focus_pending: bool,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<SessionViewEvent> for SessionView {}
@@ -48,18 +62,32 @@ impl SessionView {
     ) -> Self {
         let exited = sessions::is_exited(&info.status);
         let id = info.id.clone();
-        let terminal = cx.new(|cx| TerminalView::new(id.clone(), router, exited, cx));
+        let terminal = cx.new(|cx| TerminalView::new(id.clone(), router.clone(), exited, cx));
+        let tid = id.clone();
         let sub = cx.subscribe(&terminal, move |_, _, ev: &TerminalEvent, cx| {
             if let TerminalEvent::Title(t) = ev {
-                cx.emit(SessionViewEvent::Title(id.clone(), t.clone()));
+                cx.emit(SessionViewEvent::Title(tid.clone(), t.clone()));
+            }
+        });
+        let chat_active = info.view == ViewMode::Chat;
+        let backend = router.backend();
+        let worktree = info.worktree_path.clone();
+        let chat = cx.new(|cx| ChatView::new(id.clone(), worktree, backend, chat_active, cx));
+        let chat_sub = cx.subscribe(&chat, move |_, _, ev: &ChatViewEvent, cx| match ev {
+            ChatViewEvent::OpenDiff(path) => {
+                cx.emit(SessionViewEvent::OpenDiff(id.clone(), path.clone()))
             }
         });
         Self {
+            switch: ViewSwitch::new(info.view),
             info,
             label: label.into(),
             terminal,
+            chat,
+            router,
+            switch_token: 0,
             focus_pending: true,
-            _sub: sub,
+            _subs: vec![sub, chat_sub],
         }
     }
 
@@ -70,10 +98,110 @@ impl SessionView {
             if exited != sessions::is_exited(&self.info.status) {
                 self.terminal.update(cx, |t, cx| t.set_exited(exited, cx));
             }
+            self.chat
+                .update(cx, |c, _| c.set_worktree(&info.worktree_path));
+            let view = info.view;
             self.info = info;
             self.label = label.into();
+            if self.switch.on_info(view) {
+                self.view_moved(view, cx);
+            }
             cx.notify();
         }
+    }
+
+    /// The daemon moved the session to `view` (our switch, or another
+    /// client's): the chat starts or stops syncing, the terminal attaches
+    /// to the restarted agent.
+    fn view_moved(&mut self, view: ViewMode, cx: &mut Context<Self>) {
+        let chat = view == ViewMode::Chat;
+        self.chat.update(cx, |c, cx| c.set_active(chat, cx));
+        if !chat {
+            self.terminal.update(cx, |t, cx| t.reattach(cx));
+        }
+        self.focus_pending = true;
+    }
+
+    /// Console | Chat as shown (optimistic while a switch is in flight).
+    pub fn view_switch(&self) -> ViewSwitch {
+        self.switch
+    }
+
+    /// Switch to the other view.
+    pub fn toggle_view(&mut self, cx: &mut Context<Self>) {
+        let to = self.switch.toggled();
+        self.request_view(to, cx);
+    }
+
+    /// Ask the daemon to move the session to `to` (`SwitchView`).
+    pub fn request_view(&mut self, to: ViewMode, cx: &mut Context<Self>) {
+        let Some(b) = self.router.backend() else {
+            cx.emit(SessionViewEvent::Error("Not connected to vibed.".into()));
+            return;
+        };
+        if !self.switch.begin(to) {
+            return;
+        }
+        self.switch_token += 1;
+        let token = self.switch_token;
+        let generation = self.router.generation();
+        self.focus_pending = true;
+        let fut = b.request(ClientMsg::SwitchView {
+            session_id: self.info.id.clone(),
+            view: to,
+        });
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.router.generation() != generation {
+                    this.switch.fail();
+                    cx.notify();
+                    return;
+                }
+                match reply {
+                    // The new info is also pushed to every connection;
+                    // the workspace applies that one.
+                    Ok(_) => {
+                        if this.switch_token == token {
+                            this.switch.done(to);
+                        }
+                    }
+                    Err(e) => {
+                        if this.switch_token == token {
+                            this.switch.fail();
+                        }
+                        let what = match to {
+                            ViewMode::Chat => "Switch to chat",
+                            ViewMode::Console => "Switch to console",
+                        };
+                        cx.emit(SessionViewEvent::Error(format!(
+                            "{what}: {}",
+                            error_text(&e)
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A pushed chat event for this session.
+    pub fn on_chat_event(&mut self, seq: u64, event: ChatEvent, cx: &mut Context<Self>) {
+        self.chat.update(cx, |c, cx| c.on_event(seq, event, cx));
+    }
+
+    /// New connection (or none) for the chat (the terminal goes through
+    /// the router).
+    pub fn set_backend(&mut self, cx: &mut Context<Self>) {
+        let b = self.router.backend();
+        self.switch.fail();
+        self.chat.update(cx, |c, cx| c.set_backend(b, cx));
+    }
+
+    pub fn chat(&self) -> &Entity<ChatView> {
+        &self.chat
     }
 
     /// Give the terminal keyboard focus the next time it is shown.
@@ -115,10 +243,15 @@ pub fn status_dot(tone: StatusTone, cx: &App) -> AnyElement {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chat = self.switch.shown() == ViewMode::Chat;
         // Also when nothing has focus (e.g. a popup that held it closed).
         if std::mem::take(&mut self.focus_pending) || window.focused(cx).is_none() {
-            let fh = self.terminal.read(cx).focus_handle().clone();
-            window.focus(&fh, cx);
+            if chat {
+                self.chat.update(cx, |c, cx| c.request_focus(cx));
+            } else {
+                let fh = self.terminal.read(cx).focus_handle().clone();
+                window.focus(&fh, cx);
+            }
         }
         let exited = match &self.info.status {
             SessionStatus::Exited { code } => Some(*code),
@@ -160,9 +293,35 @@ impl Render for SessionView {
         });
         // The bar takes its own row: the terminal shrinks rather than hide
         // the last lines of output under it.
+        let switching = self.switch.is_switching().then(|| {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_3()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .bg(theme.secondary.opacity(0.5))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(gpui_component::spinner::Spinner::new().xsmall())
+                .child(if chat {
+                    "Moving the conversation to the chat…"
+                } else {
+                    "Restarting the agent in the terminal…"
+                })
+        });
+        // Exited only matters to the terminal (the chat restarts Claude on
+        // the next message).
+        let bar = bar.filter(|_| !chat);
         v_flex()
             .size_full()
-            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
+            .children(switching)
+            .child(div().flex_1().min_h_0().child(if chat {
+                self.chat.clone().into_any_element()
+            } else {
+                self.terminal.clone().into_any_element()
+            }))
             .children(bar)
     }
 }

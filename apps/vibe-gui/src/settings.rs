@@ -44,7 +44,7 @@ impl HostChoice {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Split or unified diffs.
@@ -53,6 +53,8 @@ pub struct Settings {
     pub last_host: Option<HostChoice>,
     /// Remote hosts connected to, most recent first.
     pub recent_hosts: Vec<String>,
+    /// Push-to-talk in the chat composer: where speech becomes text.
+    pub voice: vibe_voice::VoiceConfig,
     /// Keys this build doesn't know (written by a newer GUI): kept as they
     /// are, so saving never drops another version's settings.
     #[serde(flatten)]
@@ -94,7 +96,14 @@ impl Settings {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
         let write = || -> io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
+            // Owner-only on Unix: the file may hold a speech-to-text API
+            // key. On Windows the per-user AppData folder's default ACL
+            // already keeps other users out.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts.open(&tmp)?;
             f.write_all(&json)?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)?;
@@ -204,6 +213,42 @@ mod tests {
         assert_eq!(v["last_host"]["kind"], "local", "{v}");
         std::fs::write(&p, b"{}").unwrap();
         assert_eq!(Settings::load_from(&p), Settings::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        Settings::default().save_to(&p).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn voice_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        std::fs::write(
+            &p,
+            br#"{"voice": {"provider": {"kind": "api", "base_url": "https://api.groq.com/openai/v1",
+                "model": "whisper-large-v3-turbo", "api_key_env": "GROQ_API_KEY"}, "language": "en"}}"#,
+        )
+        .unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.voice.language.as_deref(), Some("en"));
+        assert_eq!(
+            crate::chat::voice::kind_of(&s.voice),
+            crate::chat::voice::ProviderKind::Groq
+        );
+        s.save_to(&p).unwrap();
+        assert_eq!(Settings::load_from(&p), s);
+        // Missing: the default (OpenAI).
+        assert_eq!(
+            Settings::default().voice,
+            vibe_voice::VoiceConfig::default()
+        );
     }
 
     #[test]

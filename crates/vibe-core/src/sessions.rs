@@ -22,12 +22,18 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 use vibe_agent::Touched;
 use vibe_config::HookFlavor;
 use vibe_config::agents::AgentSpec;
 use vibe_git::GitBackend;
-use vibe_proto::{ArchivedSession, ChangedFile, SessionInfo, SessionStatus, ViewMode};
+use vibe_proto::{
+    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionStatus,
+    ViewMode,
+};
+
+use crate::chat::{ChatLaunch, ChatNotice, ChatRuntime, ImportState};
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
@@ -54,6 +60,27 @@ pub const ENV_SESSION_ID: &str = "VIBE_SESSION_ID";
 pub const BASH_SNAPSHOT_LIMIT: usize = 5000;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
+/// Flags that run Claude Code headless for the conversation view, before
+/// the agent's own (resume) arguments. `--permission-prompts none`: a
+/// prompt nobody can answer is denied rather than hanging the turn.
+pub const CHAT_ARGS: [&str; 11] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--replay-user-messages",
+    "--forward-subagent-text",
+    "--permission-prompts",
+    "none",
+];
+/// How long a console agent gets to quit by itself (see [`quit_console`])
+/// before it is hung up when the session switches to the chat view.
+const CONSOLE_QUIT_GRACE: Duration = Duration::from_secs(3);
+/// Pause between the Ctrl-C presses of [`quit_console`].
+const CONSOLE_QUIT_PRESS: Duration = Duration::from_millis(250);
 /// Total time [`SessionManager::shutdown`] waits for agents after SIGHUP.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -122,6 +149,9 @@ struct SessionRecord {
     /// Which agents touched which (worktree-relative) files, from hooks.
     #[serde(default)]
     touched: BTreeMap<String, Touched>,
+    /// The session is in the conversation view (see [`crate::chat`]).
+    #[serde(default)]
+    chat_view: bool,
 }
 
 /// Count of changed files and lines.
@@ -213,6 +243,8 @@ struct Session {
     /// values are in `meta`.
     record: SessionRecord,
     rt: Arc<Runtime>,
+    /// The conversation view's process and log.
+    chat: Arc<ChatRuntime>,
     /// Shared with the `Session` that replaces this one in
     /// `update_record`, so no concurrent title/touched update is lost.
     meta: Arc<Mutex<Meta>>,
@@ -225,17 +257,20 @@ struct Session {
 struct Meta {
     title: Option<String>,
     touched: BTreeMap<String, Touched>,
+    chat_view: bool,
 }
 
 impl Session {
-    fn new(record: SessionRecord, rt: Arc<Runtime>) -> Self {
+    fn new(record: SessionRecord, rt: Arc<Runtime>, chat: Arc<ChatRuntime>) -> Self {
         let meta = Meta {
             title: record.title.clone(),
             touched: record.touched.clone(),
+            chat_view: record.chat_view,
         };
         Self {
             record,
             rt,
+            chat,
             meta: Arc::new(Mutex::new(meta)),
             hook_token: Arc::new(Mutex::new(None)),
         }
@@ -251,8 +286,13 @@ impl Session {
         SessionRecord {
             title: meta.title,
             touched: meta.touched,
+            chat_view: meta.chat_view,
             ..self.record.clone()
         }
+    }
+
+    fn chat_view(&self) -> bool {
+        self.meta().chat_view
     }
 }
 
@@ -282,6 +322,11 @@ pub struct SessionManager {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     /// Serializes read-modify-write of `archive.json`.
     archive: Mutex<()>,
+    /// Chat events and status changes of every session.
+    chat_notices: broadcast::Sender<ChatNotice>,
+    /// Claude Code's transcript dir (`~/.claude/projects`), for importing
+    /// console turns into the chat log; `None`: never read.
+    transcript_root: RwLock<Option<PathBuf>>,
 }
 
 impl SessionManager {
@@ -295,13 +340,19 @@ impl SessionManager {
         fs::create_dir_all(&config.state_dir)?;
         let file = load_file(&config.state_dir.join(SESSIONS_FILE))?;
         let total = file.sessions.len();
+        let (chat_notices, _) = broadcast::channel(crate::chat::CHAT_BROADCAST_CAPACITY);
         let mut sessions = BTreeMap::new();
         for record in file.sessions {
             if !record.worktree_path.is_dir() {
                 continue;
             }
             let rt = idle_runtime(&record.id, DEFAULT_RING_CAPACITY)?;
-            sessions.insert(record.id.clone(), Arc::new(Session::new(record, rt)));
+            let chat = ChatRuntime::new(
+                &record.id,
+                config.state_dir.join(SESSION_DIRS).join(&record.id),
+                chat_notices.clone(),
+            );
+            sessions.insert(record.id.clone(), Arc::new(Session::new(record, rt, chat)));
         }
         let manager = Self {
             config,
@@ -313,6 +364,8 @@ impl SessionManager {
             claude_config: RwLock::new(None),
             sessions: Mutex::new(sessions),
             archive: Mutex::new(()),
+            chat_notices,
+            transcript_root: RwLock::new(None),
         };
         if manager.lock().len() != total {
             manager.persist(&manager.lock())?;
@@ -329,7 +382,7 @@ impl SessionManager {
             for s in map.values_mut() {
                 if !s.rt.is_running() {
                     let rt = idle_runtime(&s.record.id, capacity).expect("default size is valid");
-                    *s = Arc::new(Session::new(s.current_record(), rt));
+                    *s = Arc::new(Session::new(s.current_record(), rt, Arc::clone(&s.chat)));
                 }
             }
         }
@@ -498,11 +551,13 @@ impl SessionManager {
             merged_files: None,
             merge_title: None,
             touched: BTreeMap::new(),
+            chat_view: false,
         };
         if spec.hooks == HookFlavor::Claude {
             self.trust_worktree(&repo, &worktree);
         }
-        let session = Arc::new(Session::new(record, rt));
+        let chat = ChatRuntime::new(&id, self.session_dir(&id), self.chat_notices.clone());
+        let session = Arc::new(Session::new(record, rt, chat));
         if let Err(e) = self.launch(&session, &spec, &command, false, opts.prompt) {
             rollback();
             let _ = fs::remove_dir_all(self.session_dir(&id));
@@ -573,7 +628,9 @@ impl SessionManager {
     pub fn active_count(&self, project_id: &str) -> u32 {
         self.lock()
             .values()
-            .filter(|s| s.record.project_id == project_id && s.rt.is_running())
+            .filter(|s| {
+                s.record.project_id == project_id && (s.rt.is_running() || s.chat.is_running())
+            })
             .count() as u32
     }
 
@@ -686,6 +743,7 @@ impl SessionManager {
             Arc::new(Session {
                 record,
                 rt: Arc::clone(&old.rt),
+                chat: Arc::clone(&old.chat),
                 meta: Arc::clone(&old.meta),
                 hook_token: Arc::clone(&old.hook_token),
             }),
@@ -718,9 +776,21 @@ impl SessionManager {
 
     /// Start the agent again with its `resume_args`. Errors with
     /// [`CoreError::AlreadyRunning`] if its process is alive.
+    ///
+    /// In the chat view this starts the chat process instead (it otherwise
+    /// starts with the first message).
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
-        if s.rt.is_running() {
+        let _op = lock_op(&s.chat);
+        if s.chat_view() {
+            if s.chat.is_running() {
+                return Err(CoreError::AlreadyRunning(session_id.to_string()));
+            }
+            let launch = self.chat_launch(&s)?;
+            s.chat.start(&launch)?;
+            return Ok(info(&s));
+        }
+        if s.rt.is_running() || s.chat.is_running() {
             return Err(CoreError::AlreadyRunning(session_id.to_string()));
         }
         let r = &s.record;
@@ -740,8 +810,12 @@ impl SessionManager {
     /// Kill the agent's whole process group(s): SIGHUP, then SIGKILL after
     /// a grace period. This includes background jobs (e.g. dev servers) left
     /// behind by an agent that already exited, even ones ignoring SIGHUP.
+    /// In the chat view this stops the chat process (the next message
+    /// starts it again).
     pub fn stop(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        s.chat.stop()?;
         s.rt.stop()?;
         Ok(info(&s))
     }
@@ -769,6 +843,8 @@ impl SessionManager {
         cleanup: bool,
     ) -> Result<(SessionInfo, Vec<String>)> {
         let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        s.chat.stop()?;
         s.rt.stop()?;
         // Re-read: a merge may have updated the record meanwhile.
         let s = self.session(session_id)?;
@@ -871,7 +947,12 @@ impl SessionManager {
     /// Status reported by the agent's hooks; ignored unless its process
     /// is running. True if the status changed.
     pub fn set_agent_status(&self, session_id: &str, status: SessionStatus) -> Result<bool> {
-        Ok(self.session(session_id)?.rt.set_agent_status(status))
+        let s = self.session(session_id)?;
+        Ok(if s.chat_view() {
+            s.chat.set_agent_status(status)
+        } else {
+            s.rt.set_agent_status(status)
+        })
     }
 
     /// Set (and persist) the session's title. True if it changed.
@@ -960,6 +1041,29 @@ impl SessionManager {
     ) -> Result<()> {
         let r = &s.record;
         let mut args = spec.render_args(&r.id, resume, &r.extra_args);
+        let (hook_args, env) = self.hook_args(s, spec)?;
+        args.extend(hook_args);
+        if let Some(prompt) = prompt {
+            args.push("--".to_string());
+            args.push(prompt);
+        }
+        s.rt.spawn(SpawnSpec {
+            command: command.as_os_str(),
+            args: &args,
+            cwd: &r.worktree_path,
+            path_env: self.agent_path.as_deref(),
+            env: &env,
+        })
+    }
+
+    /// Arguments and environment every start of the agent gets (console,
+    /// resume and chat): `--settings` and the environment for its hooks,
+    /// with a new token that replaces the session's (set now: the agent's
+    /// first hook can arrive as soon as it starts), and the session prompt
+    /// (`--append-system-prompt`) when the agent wants it.
+    fn hook_args(&self, s: &Session, spec: &AgentSpec) -> Result<HookLaunch> {
+        let r = &s.record;
+        let mut args = Vec::new();
         let mut env = Vec::new();
         let mut token = None;
         if let (HookFlavor::Claude, Some(hooks)) = (spec.hooks, self.hooks()) {
@@ -975,26 +1079,14 @@ impl SessionManager {
             env.push((ENV_HOOK_TOKEN.to_string(), t.clone()));
             token = Some(t);
         }
-        // On resume too: the agent must keep to the session's branch.
-        // TODO(phase-5 chat): pass the same flag to the chat agent process
-        // when it lands (see `vibe_config::agents::session_prompt`).
+        // On resume and in the chat process too: the agent must keep to
+        // the session's branch.
         if spec.session_prompt {
             args.push("--append-system-prompt".into());
             args.push(vibe_config::agents::session_prompt(&r.branch, &r.base));
         }
-        if let Some(prompt) = prompt {
-            args.push("--".to_string());
-            args.push(prompt);
-        }
-        // Set before the spawn: the agent's first hook can arrive at once.
         *s.hook_token.lock().unwrap_or_else(|e| e.into_inner()) = token;
-        s.rt.spawn(SpawnSpec {
-            command: command.as_os_str(),
-            args: &args,
-            cwd: &r.worktree_path,
-            path_env: self.agent_path.as_deref(),
-            env: &env,
-        })
+        Ok((args, env))
     }
 
     /// Write `sessions/<id>/settings.json` (owner-only) and return its path.
@@ -1009,18 +1101,285 @@ impl SessionManager {
         Ok(path)
     }
 
+    /// Claude Code's transcript dir (normally `~/.claude/projects`), read
+    /// to import console turns into the chat log; `None` (the default)
+    /// never reads it.
+    pub fn set_transcript_root(&self, root: Option<PathBuf>) {
+        *self
+            .transcript_root
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = root;
+    }
+
+    /// Chat events and chat status changes of every session, from now on.
+    pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatNotice> {
+        self.chat_notices.subscribe()
+    }
+
+    /// The session's transcript: `<root>/<any project dir>/<id>.jsonl`.
+    /// `None` if not found or no root is set.
+    fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
+        let root = self
+            .transcript_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let name = format!("{session_id}.jsonl");
+        fs::read_dir(&root)
+            .ok()?
+            .flatten()
+            .map(|d| d.path().join(&name))
+            .find(|p| p.is_file())
+    }
+
+    /// Whether the conversation can be resumed: its transcript exists (or
+    /// can't be checked).
+    fn conversation_exists(&self, session_id: &str) -> bool {
+        let known = self
+            .transcript_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        !known || self.find_transcript(session_id).is_some()
+    }
+
+    /// Move the session between the console (PTY) and the conversation
+    /// view. See `ClientMsg::SwitchView`.
+    pub fn switch_view(&self, session_id: &str, view: ViewMode) -> Result<SessionInfo> {
+        let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        if s.rt.status() == SessionStatus::Ended {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        match view {
+            ViewMode::Chat if !s.chat_view() => {
+                let spec = self.agent_spec(&s)?;
+                if spec.hooks != HookFlavor::Claude {
+                    return Err(CoreError::Invalid(format!(
+                        "agent {} has no conversation view",
+                        spec.name
+                    )));
+                }
+                // The view first, so the console agent's exit never shows
+                // as the session's status.
+                self.set_chat_view(&s, true)?;
+                quit_console(&s.rt);
+                if let Err(e) = s.rt.stop() {
+                    let _ = self.set_chat_view(&s, false);
+                    return Err(e);
+                }
+                if let Err(e) = self.import_transcript(&s) {
+                    eprintln!("vibe-core: importing the transcript of {session_id}: {e}");
+                }
+                s.chat.notify_status();
+            }
+            ViewMode::Console if s.chat_view() => {
+                s.chat.stop()?;
+                self.mark_transcript_imported(&s);
+                // Start the console before flipping the view, so the old
+                // console's exit status never shows. (`op` keeps a chat
+                // process from starting meanwhile.)
+                let launched = if s.rt.is_running() {
+                    Ok(())
+                } else {
+                    self.agent_spec(&s).and_then(|spec| {
+                        let command = self.resolve_command(&spec.command)?;
+                        let resume = self.conversation_exists(session_id);
+                        self.launch(&s, &spec, &command, resume, None)
+                    })
+                };
+                self.set_chat_view(&s, false)?;
+                s.chat.notify_status();
+                launched?;
+            }
+            _ => {}
+        }
+        Ok(info(&s))
+    }
+
+    /// Send a user message to a chat-view session (starting Claude if
+    /// needed). The `UserMessage` is logged before Claude sees it.
+    pub fn chat_send(&self, session_id: &str, blocks: Vec<ContentBlock>) -> Result<()> {
+        let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        if !s.chat_view() {
+            return Err(CoreError::WrongView(format!(
+                "session {session_id} is in the console view"
+            )));
+        }
+        let worktree = s.record.worktree_path.clone();
+        let line = vibe_agent::chat::user_message_line(&blocks, |p| attachment_path(&worktree, p))
+            .map_err(CoreError::Invalid)?;
+        if !s.chat.is_running() {
+            if s.rt.is_running() {
+                // Never two writers on one conversation.
+                return Err(CoreError::AlreadyRunning(session_id.to_string()));
+            }
+            let launch = self.chat_launch(&s)?;
+            s.chat.start(&launch)?;
+        }
+        s.chat.record(vec![ChatEvent::UserMessage {
+            id: Uuid::new_v4().to_string(),
+            blocks,
+        }])?;
+        if let Err(e) = s.chat.send(&line) {
+            let _ = s.chat.record(vec![ChatEvent::Error {
+                message: e.to_string(),
+            }]);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Stop the current turn: Claude's interrupt in the chat view, Escape
+    /// in the console. Fine when nothing runs.
+    pub fn interrupt(&self, session_id: &str) -> Result<()> {
+        let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        if s.chat_view() {
+            s.chat.interrupt();
+        } else if s.rt.is_running() {
+            s.rt.write_input(b"\x1b")?;
+        }
+        Ok(())
+    }
+
+    /// A page of the session's chat log (see `ClientMsg::ChatHistory`).
+    pub fn chat_history(
+        &self,
+        session_id: &str,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<(Vec<ChatEntry>, bool)> {
+        self.session(session_id)?.chat.history(before, limit)
+    }
+
+    /// Keep `.vibe/` (chat attachments) out of git for the session's
+    /// repository, through its `.git/info/exclude`.
+    pub fn exclude_vibe_dir(&self, session_id: &str) -> Result<()> {
+        let s = self.session(session_id)?;
+        let root = vibe_git::main_repo_root(&s.record.worktree_path)?;
+        let info = root.join(".git").join("info");
+        let file = info.join("exclude");
+        let current = match fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        if current
+            .lines()
+            .any(|l| matches!(l.trim(), ".vibe" | ".vibe/" | "/.vibe" | "/.vibe/"))
+        {
+            return Ok(());
+        }
+        fs::create_dir_all(&info)?;
+        let mut text = current;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("# Vibe IDE chat attachments\n/.vibe/\n");
+        write_atomic(&file, text.as_bytes())?;
+        Ok(())
+    }
+
+    fn agent_spec(&self, s: &Session) -> Result<AgentSpec> {
+        self.config
+            .agents
+            .get(&s.record.agent)
+            .cloned()
+            .ok_or_else(|| CoreError::UnknownAgent(s.record.agent.clone()))
+    }
+
+    fn set_chat_view(&self, s: &Session, on: bool) -> Result<()> {
+        s.meta().chat_view = on;
+        if let Err(e) = self.persist(&self.lock()) {
+            s.meta().chat_view = !on;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// How to run the session's agent headless (`claude -p` stream-json),
+    /// with the hook settings and a fresh hook token.
+    fn chat_launch(&self, s: &Session) -> Result<ChatLaunch> {
+        let spec = self.agent_spec(s)?;
+        let command = self.resolve_command(&spec.command)?;
+        let r = &s.record;
+        let (hook_args, env) = self.hook_args(s, &spec)?;
+        let chat_args = |resume: bool| {
+            let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
+            args.extend(spec.render_args(&r.id, resume, &r.extra_args));
+            args.extend(hook_args.iter().cloned());
+            args
+        };
+        Ok(ChatLaunch {
+            command,
+            resume_args: chat_args(true),
+            fresh_args: chat_args(false),
+            cwd: r.worktree_path.clone(),
+            path_env: self.agent_path.clone(),
+            env,
+        })
+    }
+
+    /// Bring console turns typed since the last import into the chat log
+    /// (the whole conversation the first time, capped).
+    fn import_transcript(&self, s: &Session) -> Result<()> {
+        let id = &s.record.id;
+        let Some(path) = self.find_transcript(id) else {
+            return Ok(());
+        };
+        let dir = self.session_dir(id);
+        let mut state = ImportState::load(&dir);
+        if state.path.as_ref() != Some(&path) {
+            state = ImportState {
+                path: Some(path.clone()),
+                offset: 0,
+            };
+        }
+        let (text, offset) =
+            crate::chat::read_new_lines(&path, state.offset, crate::chat::IMPORT_TAIL_BYTES)?;
+        let events = vibe_agent::chat::import_transcript(text.lines());
+        s.chat.record_quietly(events)?;
+        state.offset = offset;
+        state.save(&dir)
+    }
+
+    /// The chat log already has everything in the transcript (the chat
+    /// process wrote it): later imports start after it.
+    fn mark_transcript_imported(&self, s: &Session) {
+        let id = &s.record.id;
+        let Some(path) = self.find_transcript(id) else {
+            return;
+        };
+        let dir = self.session_dir(id);
+        let mut state = ImportState::load(&dir);
+        if state.path.as_ref() != Some(&path) {
+            state.path = Some(path.clone());
+            state.offset = 0;
+        }
+        if let Ok((_, offset)) = crate::chat::read_new_lines(&path, state.offset, 1 << 20) {
+            state.offset = offset;
+            if let Err(e) = state.save(&dir) {
+                eprintln!("vibe-core: chat import state of {id}: {e}");
+            }
+        }
+    }
+
     /// Hang up every running agent and wait briefly; SIGKILL stragglers.
     /// Also run on drop.
     pub fn shutdown(&self) {
-        let runtimes: Vec<_> = self.lock().values().map(|s| Arc::clone(&s.rt)).collect();
-        for rt in &runtimes {
-            rt.hangup();
+        let sessions: Vec<_> = self.lock().values().cloned().collect();
+        for s in &sessions {
+            s.rt.hangup();
+            s.chat.hangup();
         }
         let deadline = Instant::now() + SHUTDOWN_GRACE;
-        for rt in &runtimes {
-            if !rt.wait_stopped(deadline) {
-                let _ = rt.stop();
+        for s in &sessions {
+            if !s.rt.wait_stopped(deadline) {
+                let _ = s.rt.stop();
             }
+            s.chat.reap(deadline);
         }
     }
 
@@ -1059,6 +1418,55 @@ impl Drop for SessionManager {
     }
 }
 
+/// Extra agent arguments and environment for hook telemetry.
+type HookLaunch = (Vec<String>, Vec<(String, String)>);
+
+/// Ask a console Claude to quit the way a user would: Ctrl-C presses
+/// (the first stops a running turn, the next ones exit), so it saves its
+/// transcript before going. Then waits up to [`CONSOLE_QUIT_GRACE`]; the
+/// caller stops whatever is left.
+fn quit_console(rt: &Runtime) {
+    for _ in 0..3 {
+        if !rt.is_running() || rt.write_input(b"\x03").is_err() {
+            return;
+        }
+        if rt.wait_stopped(Instant::now() + CONSOLE_QUIT_PRESS) {
+            return;
+        }
+    }
+    rt.wait_stopped(Instant::now() + CONSOLE_QUIT_GRACE);
+}
+
+/// Hold the session's view/process lock (see [`ChatRuntime::op`]).
+fn lock_op(chat: &ChatRuntime) -> MutexGuard<'_, ()> {
+    chat.op.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `rel` (a chat `File` block's worktree-relative path) as an absolute
+/// path of an existing file inside `worktree`.
+fn attachment_path(worktree: &Path, rel: &str) -> std::result::Result<String, String> {
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "attachment path must be inside the worktree: {rel}"
+        ));
+    }
+    let root = worktree
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", worktree.display()))?;
+    let full = root
+        .join(p)
+        .canonicalize()
+        .map_err(|e| format!("attachment {rel}: {e}"))?;
+    if !full.starts_with(&root) || !full.is_file() {
+        return Err(format!("attachment {rel} is not a file in the worktree"));
+    }
+    Ok(full.to_string_lossy().into_owned())
+}
+
 fn idle_runtime(id: &str, ring_capacity: usize) -> Result<Arc<Runtime>> {
     Runtime::new(
         id,
@@ -1076,6 +1484,12 @@ fn kept_note(branch: &str) -> String {
 
 fn info(s: &Session) -> SessionInfo {
     let r = &s.record;
+    let chat_view = s.chat_view();
+    let status = match s.rt.status() {
+        SessionStatus::Ended => SessionStatus::Ended,
+        _ if chat_view => s.chat.status(),
+        other => other,
+    };
     SessionInfo {
         id: r.id.clone(),
         project_id: r.project_id.clone(),
@@ -1083,8 +1497,12 @@ fn info(s: &Session) -> SessionInfo {
         branch: r.branch.clone(),
         worktree_path: r.worktree_path.to_string_lossy().into_owned(),
         agent: r.agent.clone(),
-        status: s.rt.status(),
-        view: ViewMode::Console,
+        status,
+        view: if chat_view {
+            ViewMode::Chat
+        } else {
+            ViewMode::Console
+        },
         files: Vec::new(),
         created_at: r.created_at,
         editing: Vec::new(),
@@ -1112,7 +1530,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// `mkdir -p` with new directories (and the leaf) owner-only.
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new()
         .recursive(true)

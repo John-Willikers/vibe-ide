@@ -62,6 +62,8 @@ use sessions::SessionAction;
 
 /// Delay before the second `ListSessions` after a reconnect.
 const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
+/// After a Console ⇄ Chat switch, no attention toasts for this long.
+const SWITCH_QUIET: Duration = Duration::from_secs(6);
 pub(crate) const MONO: &str = "DejaVu Sans Mono";
 
 /// Emitted to the app shell.
@@ -114,6 +116,9 @@ pub struct Workspace {
     /// The agent's latest notification text per session (e.g. "Claude
     /// needs your permission to use Bash"), for the attention toast.
     notices: HashMap<String, String>,
+    /// When the user last switched a session's view (Console ⇄ Chat): the
+    /// status changes that follow (the old agent stopping) are no news.
+    view_switched: HashMap<String, std::time::Instant>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -175,6 +180,7 @@ impl Workspace {
             archived: Vec::new(),
             archived_open: false,
             notices: HashMap::new(),
+            view_switched: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -203,8 +209,11 @@ impl Workspace {
         self.merge_panel = None;
         let reconnected = backend.is_some();
         self.backend = backend;
-        // Terminals re-attach from their last offsets.
+        // Terminals re-attach from their last offsets; chats re-sync.
         self.terminals.set_backend(self.backend.clone(), cx);
+        for v in self.session_views.values() {
+            v.update(cx, |v, cx| v.set_backend(cx));
+        }
         self.center_set_backend(cx);
         self.resync_task = None;
         if reconnected {
@@ -285,6 +294,15 @@ impl Workspace {
                     event: AgentEvent::Notification { message, .. },
                 } => {
                     self.notices.insert(session_id.clone(), message.clone());
+                }
+                ServerMsg::ChatEvent {
+                    session_id,
+                    seq,
+                    event,
+                } => {
+                    if let Some(v) = self.session_views.get(session_id) {
+                        v.update(cx, |v, cx| v.on_chat_event(*seq, event.clone(), cx));
+                    }
                 }
                 _ => {}
             }
@@ -397,6 +415,14 @@ impl Workspace {
         let Some(why) = agents::attention(before, &s.status) else {
             return;
         };
+        if self
+            .view_switched
+            .get(id)
+            .is_some_and(|t| t.elapsed() < SWITCH_QUIET)
+        {
+            // The agent of the view we left stopped: not a finished turn.
+            return;
+        }
         let label = self.numbers.label(s);
         let text = agents::attention_text(&label, why, self.notices.get(id).map(String::as_str));
         let visible = self.selected.as_deref() == Some(id);
@@ -446,6 +472,7 @@ impl Workspace {
             self.merge_panel = None;
         }
         self.notices.remove(id);
+        self.view_switched.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
         };
@@ -514,10 +541,45 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            SessionViewEvent::OpenDiff(id, path) => {
+                if this.selected.as_deref() == Some(id.as_str()) {
+                    this.open_diff(crate::diff_view::DiffTarget::File(path.clone()), cx);
+                }
+            }
+            SessionViewEvent::Error(msg) => this.toast_later(msg.clone(), cx),
         })
         .detach();
         self.session_views.insert(s.id.clone(), view.clone());
         view
+    }
+
+    /// Console ⇄ Chat for the selected session (Ctrl+Shift+J, the header
+    /// toggle). The center goes back to the session.
+    pub(super) fn toggle_selected_view(
+        &mut self,
+        to: Option<vibe_proto::ViewMode>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = &self.selected {
+            self.view_switched
+                .insert(id.clone(), std::time::Instant::now());
+        }
+        let Some(v) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.session_views.get(id))
+            .cloned()
+        else {
+            return;
+        };
+        if !matches!(self.center, Center::Session) {
+            self.center = Center::Session;
+        }
+        v.update(cx, |v, cx| match to {
+            Some(to) => v.request_view(to, cx),
+            None => v.toggle_view(cx),
+        });
+        cx.notify();
     }
 
     /// Show an error toast. Works from any context (deferred to the window).
@@ -546,6 +608,9 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .relative()
+            .on_action(cx.listener(|this, _: &crate::chat::ToggleChatView, _, cx| {
+                this.toggle_selected_view(None, cx)
+            }))
             .child(header)
             .child(
                 div().flex_1().min_h_0().child(

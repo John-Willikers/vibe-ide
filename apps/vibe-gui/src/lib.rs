@@ -5,6 +5,7 @@
 //! dedicated tokio runtime). Modules:
 //! - [`cli`]: command line, connection target, how to find `vibed`;
 //! - [`backend`]: the tokio ↔ gpui bridge;
+//! - [`chat`]: the conversation view (chat instead of the terminal);
 //! - [`app`]: window, top bar, screens;
 //! - [`events`]: batching daemon events into one UI update;
 //! - [`project_list`]: the Project list screen;
@@ -16,6 +17,7 @@ pub mod app;
 pub mod backend;
 pub mod badges;
 pub mod bootstrap;
+pub mod chat;
 pub mod cli;
 pub mod diff_view;
 pub mod events;

@@ -15,6 +15,24 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Variables a running Claude Code sets for the processes it starts. A
+/// daemon launched from a Claude Code terminal inherits them, and an agent
+/// that sees them believes it is a child session: among other things it
+/// then doesn't save its transcript, so it can't be resumed. Agents never
+/// get them.
+pub const PARENT_SESSION_ENV: [&str; 10] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_PID",
+];
+
 /// How long the login shell gets to print its `PATH`.
 pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 

@@ -228,7 +228,7 @@ struct Proc {
 
 /// Send `sig` to each process group; forget groups that no longer exist.
 /// `sig == 0` just probes.
-fn signal_groups(groups: &mut Vec<u32>, sig: libc::c_int) {
+pub(crate) fn signal_groups(groups: &mut Vec<u32>, sig: libc::c_int) {
     groups.retain(|&pgid| {
         // SAFETY: plain syscall without memory arguments; see `Proc::groups`
         // for why the pgid cannot belong to an unrelated group.
@@ -521,6 +521,9 @@ impl Runtime {
         let mut cmd = CommandBuilder::new(spec.command);
         cmd.args(spec.args);
         cmd.cwd(spec.cwd);
+        for k in crate::agent_env::PARENT_SESSION_ENV {
+            cmd.env_remove(k);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("VIBE_SESSION_ID", &self.session_id);
