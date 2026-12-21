@@ -36,7 +36,7 @@ Decisions you made:
 
 | # | Phase | Status |
 |---|---|---|
-| 0 | 🧱 Repo bootstrap and workspace skeleton | ⬜ Not started |
+| 0 | 🧱 Repo bootstrap and workspace skeleton | 🟡 Nearly done: GitHub repo pending your OK (2026-12-20 18:20 CST) |
 | 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ⬜ |
 | 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ⬜ |
 | 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ⬜ |
@@ -47,7 +47,7 @@ Decisions you made:
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** — (updated live while we execute, with Chicago timestamps)
+**Currently working on:** Phase 0 wrap-up. Waiting on your call about creating the GitHub repo and upgrading git. (2026-12-20 18:20 CST)
 
 ---
 
@@ -113,6 +113,12 @@ vibe-ide/
    - **(a)** A hook payload check. Run `claude -p --settings '{hooks: PostToolUse -> echo stdin >> file}'` in a scratch repo and confirm that `agent_id`, `agent_type` and `tool_input.file_path` are present when a sub-agent edits a file.
    - **(b)** Confirm that hook arrays passed with `--settings` merge with your global hooks.
    - Record the findings in the plan.
+
+   **🔬 Spike results (2026-12-20 18:20 CST, Claude Code 2.1.280):**
+   - ✅ Main-agent `PostToolUse` has **no** `agent_id`. A sub-agent's `PostToolUse` carries `agent_id` (e.g. `a51a98a3dfe5dcabe`) and `agent_type` (`general-purpose`), and `tool_input.file_path` is present on Write. `SubagentStart`/`SubagentStop` carry the same `agent_id`. Payload keys: `cwd, duration_ms, hook_event_name, permission_mode, prompt_id, session_id, tool_input, tool_name, tool_response, tool_use_id, transcript_path`.
+   - ✅ Hooks passed with `--settings` **merge** with project-level hooks. Both fired, so we never clobber your own hooks.
+   - ⚠️ This server runs **git 2.25.1** (Ubuntu 20.04). It lacks `git init -b` (2.28) and `git merge-tree --write-tree` (2.38), which Phase 6 needs for the conflict pre-check. Either upgrade git (via the git-core PPA) or do the pre-check with gix in-memory merge. Either way the daemon must detect the git version.
+   - ℹ️ This server is headless, so `vibe-gui` (GPUI) is built and run on your desktop or laptop. Only `vibed` runs here. The gpui dependency is added in Phase 2 so the server build doesn't need X11/Wayland dev libraries.
 9. Commit `chore: workspace skeleton + hook spike`.
 
 ## 🔌 Phase 1: Protocol and daemon core (TDD)

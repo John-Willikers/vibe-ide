@@ -1,0 +1,6 @@
+[package]
+name = "vibe-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -1,0 +1,6 @@
+[package]
+name = "vibe-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
