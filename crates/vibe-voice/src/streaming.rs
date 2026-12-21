@@ -182,7 +182,12 @@ fn lib_dirs() -> Vec<PathBuf> {
         .into_iter()
         .collect();
     if let Ok(exe) = std::env::current_exe() {
+        let exe_dir = exe.parent().map(Path::to_path_buf);
         dirs.extend(exe.ancestors().skip(1).take(5).map(Path::to_path_buf));
+        // A macOS bundle may keep them in Contents/Frameworks.
+        if let Some(d) = exe_dir {
+            dirs.push(d.join("../Frameworks"));
+        }
     }
     dirs
 }
