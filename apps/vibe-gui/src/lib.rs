@@ -15,4 +15,7 @@ pub mod backend;
 pub mod cli;
 pub mod events;
 pub mod logic;
+pub mod modal;
 pub mod project_list;
+pub mod session_view;
+pub mod workspace;

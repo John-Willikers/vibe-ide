@@ -4,8 +4,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, EventEmitter, FontWeight, KeyDownEvent, Render, SharedString,
-    Subscription, Task, Window, div, px,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Render, SharedString, Subscription,
+    Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
@@ -23,6 +23,7 @@ use vibe_proto::{ClientMsg, ProjectInfo};
 
 use crate::backend::Backend;
 use crate::logic;
+use crate::modal;
 
 /// Width of a project card.
 const CARD_W: f32 = 300.;
@@ -528,104 +529,43 @@ impl ProjectList {
             .into_any_element()
     }
 
-    fn render_dialog(&self, dialog: &Dialog, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
+    fn render_dialog(&self, dialog: &Dialog, cx: &mut Context<Self>) -> AnyElement {
         let kind = dialog.kind;
         let description = match kind {
             DialogKind::NewProject => "Creates a folder in your projects root and runs git init.",
             DialogKind::AddExisting => "Registers a folder on the daemon's host as a project.",
         };
-        // Full-window scrim with the dialog card centered on it.
-        div()
-            .id("dialog-scrim")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().opacity(0.55))
-            // Escape anywhere in the dialog cancels it (capture phase, so the
-            // text input can't swallow it first).
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
-                    this.close_dialog(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let card = modal::card(460., kind.title(), Some(description.into()), cx)
+            .id("dialog")
             .child(
                 v_flex()
-                    .id("dialog")
-                    .w(px(460.))
-                    .p_6()
-                    .gap_4()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.popover)
-                    .shadow_lg()
+                    .gap_2()
+                    .child(Input::new(&dialog.input).disabled(dialog.busy))
+                    .when_some(dialog.error.clone(), |el, err| {
+                        el.child(modal::error_line(err, cx))
+                    }),
+            )
+            .child(
+                modal::footer()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(kind.title()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(description),
+                        Button::new("dialog-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                             ),
                     )
                     .child(
-                        v_flex()
-                            .gap_2()
-                            .child(Input::new(&dialog.input).disabled(dialog.busy))
-                            .when_some(dialog.error.clone(), |el, err| {
-                                el.child(
-                                    h_flex()
-                                        .items_start()
-                                        .gap_1p5()
-                                        .text_sm()
-                                        .text_color(theme.danger)
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .pt(px(3.))
-                                                .child(Icon::new(IconName::CircleX).small()),
-                                        )
-                                        // min_w_0 lets long daemon messages wrap
-                                        // inside the card instead of overflowing.
-                                        .child(div().flex_1().min_w_0().child(err)),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("dialog-cancel")
-                                    .ghost()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_dialog(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("dialog-submit")
-                                    .primary()
-                                    .label(kind.submit_label())
-                                    .loading(dialog.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_dialog(window, cx)
-                                    })),
+                        Button::new("dialog-submit")
+                            .primary()
+                            .label(kind.submit_label())
+                            .loading(dialog.busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_dialog(window, cx)),
                             ),
                     ),
-            )
+            );
+        modal::modal("dialog-scrim", card, Self::close_dialog, cx)
     }
 }
 

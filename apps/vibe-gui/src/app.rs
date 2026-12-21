@@ -22,8 +22,8 @@ use vibe_proto::{ProjectInfo, ServerMsg};
 use crate::backend::{Backend, Connection, Welcome};
 use crate::cli::Target;
 use crate::events::{self, EventBatch, PtyChunk};
-use crate::logic;
 use crate::project_list::{ProjectList, ProjectListEvent};
+use crate::workspace::{Workspace, WorkspaceEvent};
 
 /// What fills the window below the top bar.
 #[derive(Debug, Clone)]
@@ -31,8 +31,8 @@ pub enum Screen {
     Connecting,
     ConnectFailed(SharedString),
     ProjectList,
-    /// Placeholder until the workspace lands (Task 2.3).
-    Workspace(ProjectInfo),
+    /// An open project.
+    Workspace(Entity<Workspace>),
 }
 
 /// Connection state shown in the top bar.
@@ -60,6 +60,7 @@ pub struct VibeApp {
     connect_task: Option<Task<()>>,
     events_task: Option<Task<()>>,
     _sub: gpui::Subscription,
+    _ws_sub: Option<gpui::Subscription>,
 }
 
 impl VibeApp {
@@ -71,12 +72,13 @@ impl VibeApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let projects = cx.new(|cx| ProjectList::new(window, cx));
-        let sub = cx.subscribe(&projects, |this, _, ev: &ProjectListEvent, cx| match ev {
-            ProjectListEvent::Open(p) => {
-                this.screen = Screen::Workspace(p.clone());
-                cx.notify();
-            }
-        });
+        let sub = cx.subscribe_in(
+            &projects,
+            window,
+            |this, _, ev: &ProjectListEvent, window, cx| match ev {
+                ProjectListEvent::Open(p) => this.open_workspace(p.clone(), window, cx),
+            },
+        );
         let mut app = Self {
             rt,
             target,
@@ -91,6 +93,7 @@ impl VibeApp {
             connect_task: None,
             events_task: None,
             _sub: sub,
+            _ws_sub: None,
         };
         app.connect(cx);
         app
@@ -139,7 +142,10 @@ impl VibeApp {
                     self.screen = Screen::ProjectList;
                 }
                 self.projects
-                    .update(cx, |list, cx| list.set_backend(Some(backend), cx));
+                    .update(cx, |list, cx| list.set_backend(Some(backend.clone()), cx));
+                if let Screen::Workspace(ws) = &self.screen {
+                    ws.update(cx, |ws, cx| ws.set_backend(Some(backend), cx));
+                }
                 self.events_task = Some(cx.spawn(async move |this, cx| {
                     // One UI update per batch: wait for an event, then take
                     // whatever else is already queued (bounded by count and
@@ -193,18 +199,21 @@ impl VibeApp {
         for (channel, chunks) in batch.pty {
             self.dispatch_pty(channel, chunks, cx);
         }
-        let mut refresh_projects = false;
-        for msg in batch.server {
-            match msg {
-                // Branches, session counts and "last opened" may have changed.
-                ServerMsg::ProjectOpened(_) | ServerMsg::SessionUpdated(_) => {
-                    refresh_projects = true
-                }
-                _ => {}
+        // Branches, session counts and "last opened" may have changed.
+        let refresh_projects = batch.server.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::ProjectOpened(_) | ServerMsg::SessionUpdated(_) | ServerMsg::Sessions(_)
+            )
+        });
+        match &self.screen {
+            Screen::ProjectList if refresh_projects => {
+                self.projects.update(cx, |list, cx| list.refresh_soon(cx));
             }
-        }
-        if refresh_projects && matches!(self.screen, Screen::ProjectList) {
-            self.projects.update(cx, |list, cx| list.refresh_soon(cx));
+            Screen::Workspace(ws) if !batch.server.is_empty() => {
+                ws.update(cx, |ws, cx| ws.on_server_msgs(&batch.server, cx));
+            }
+            _ => {}
         }
         if batch.disconnected {
             log::warn!("disconnected from vibed");
@@ -212,6 +221,9 @@ impl VibeApp {
             self.backend = None;
             self.projects
                 .update(cx, |list, cx| list.set_backend(None, cx));
+            if let Screen::Workspace(ws) = &self.screen {
+                ws.update(cx, |ws, cx| ws.set_backend(None, cx));
+            }
             cx.notify();
         }
     }
@@ -227,7 +239,27 @@ impl VibeApp {
         );
     }
 
+    fn open_workspace(
+        &mut self,
+        project: ProjectInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let ws = cx.new(|cx| Workspace::new(backend, project, window, cx));
+        self._ws_sub = Some(
+            cx.subscribe(&ws, |this, _, ev: &WorkspaceEvent, cx| match ev {
+                WorkspaceEvent::Back => this.go_back(cx),
+            }),
+        );
+        self.screen = Screen::Workspace(ws);
+        cx.notify();
+    }
+
     fn go_back(&mut self, cx: &mut Context<Self>) {
+        self._ws_sub = None;
         self.screen = Screen::ProjectList;
         self.projects.update(cx, |list, cx| list.refresh(cx));
         cx.notify();
@@ -387,85 +419,6 @@ impl VibeApp {
                     .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
             )
     }
-
-    fn render_workspace(
-        &self,
-        p: &ProjectInfo,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .h(px(48.))
-                    .px_4()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.host_label()),
-                            )
-                            .child(div().text_color(theme.muted_foreground).child("›"))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(p.name.clone()),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::FolderOpen)
-                            .size(px(48.))
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(p.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_family("DejaVu Sans Mono")
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{}  ·  {}",
-                                logic::tilde_path(&p.path, logic::home()),
-                                logic::branch_label(p.branch.as_deref())
-                            )),
-                    )
-                    .child(
-                        div()
-                            .pt_4()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("The workspace (explorer, sessions, terminal) is coming next."),
-                    ),
-            )
-    }
 }
 
 impl Render for VibeApp {
@@ -474,7 +427,7 @@ impl Render for VibeApp {
             Screen::Connecting => self.render_connecting(cx).into_any_element(),
             Screen::ConnectFailed(e) => self.render_connect_failed(&e, cx).into_any_element(),
             Screen::ProjectList => self.projects.clone().into_any_element(),
-            Screen::Workspace(p) => self.render_workspace(&p, cx).into_any_element(),
+            Screen::Workspace(ws) => ws.into_any_element(),
         };
         let show_banner = self.link != Link::Up && self.welcome.is_some();
         let top_bar = self.render_top_bar(cx);
