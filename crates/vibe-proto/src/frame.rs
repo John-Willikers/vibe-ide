@@ -61,7 +61,11 @@ pub enum Frame {
     /// Raw PTY output for the session bound to `channel` (see
     /// [`crate::ServerMsg::Attached`]). `offset` is the session-stream byte
     /// offset of `bytes[0]`, used to resume after reconnect.
-    PtyData { channel: u32, offset: u64, bytes: Bytes },
+    PtyData {
+        channel: u32,
+        offset: u64,
+        bytes: Bytes,
+    },
 }
 
 /// Stateless `tokio_util` codec for [`Frame`]s.
@@ -104,17 +108,27 @@ impl Decoder for FrameCodec {
                 let (envelope, rest): ((Option<u64>, Message), &[u8]) =
                     postcard::take_from_bytes(&frame).map_err(ProtoError::Decode)?;
                 if !rest.is_empty() {
-                    return Err(ProtoError::Malformed("trailing bytes after control message"));
+                    return Err(ProtoError::Malformed(
+                        "trailing bytes after control message",
+                    ));
                 }
                 let (req_id, msg) = envelope;
-                Frame::Control(Envelope { channel, req_id, msg })
+                Frame::Control(Envelope {
+                    channel,
+                    req_id,
+                    msg,
+                })
             }
             FrameKind::PtyData => {
                 if frame.len() < OFFSET_BYTES {
                     return Err(ProtoError::Malformed("pty frame shorter than its offset"));
                 }
                 let offset = frame.get_u64();
-                Frame::PtyData { channel, offset, bytes: frame }
+                Frame::PtyData {
+                    channel,
+                    offset,
+                    bytes: frame,
+                }
             }
         };
         Ok(Some(out))
@@ -126,13 +140,21 @@ impl Encoder<Frame> for FrameCodec {
 
     fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<(), ProtoError> {
         match item {
-            Frame::Control(Envelope { channel, req_id, msg }) => {
+            Frame::Control(Envelope {
+                channel,
+                req_id,
+                msg,
+            }) => {
                 let body = postcard::to_allocvec(&(req_id, &msg)).map_err(ProtoError::Encode)?;
                 let len = checked_len(body.len())?;
                 write_header(dst, len, FrameKind::Control, channel);
                 dst.put_slice(&body);
             }
-            Frame::PtyData { channel, offset, bytes } => {
+            Frame::PtyData {
+                channel,
+                offset,
+                bytes,
+            } => {
                 let len = checked_len(OFFSET_BYTES + bytes.len())?;
                 write_header(dst, len, FrameKind::PtyData, channel);
                 dst.put_u64(offset);

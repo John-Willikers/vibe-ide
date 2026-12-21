@@ -36,8 +36,8 @@ Decisions you made:
 
 | # | Phase | Status |
 |---|---|---|
-| 0 | 🧱 Repo bootstrap and workspace skeleton | ✅ Done, PR open (2026-12-20 18:23 CST) |
-| 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | ⬜ |
+| 0 | 🧱 Repo bootstrap and workspace skeleton | ✅ Merged (PR #1) |
+| 1 | 🔌 Protocol and daemon core (sessions, PTY, worktrees) | 🟡 In progress (2026-12-20 18:26 CST) |
 | 2 | 🖥️ GUI shell: session tabs, file explorer, terminal view | ⬜ |
 | 3 | 🌿 Git: file tab row, GitHub-style diff viewer, file and image viewers | ⬜ |
 | 4 | 🕵️ Agent telemetry: hooks, live edit indicator, agent badges, titles | ⬜ |
@@ -47,7 +47,7 @@ Decisions you made:
 | 8 | 🤖 Model-agnostic adapters (ACP: Gemini, Codex, OpenCode, …) | ⬜ |
 | 9 | ✨ Polish: settings, themes, keybindings, packaging | ⬜ |
 
-**Currently working on:** Phase 0 PR is up for your review. Phase 1 (protocol and daemon core) is next. (2026-12-20 18:23 CST)
+**Currently working on:** Phase 1 Task 1.1, `vibe-proto` (messages and frame codec). A GPUI rendering spike is running in parallel. (2026-12-20 18:26 CST)
 
 ---
 

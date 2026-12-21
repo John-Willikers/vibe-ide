@@ -11,13 +11,19 @@ fn encode(frame: Frame) -> BytesMut {
 }
 
 fn decode_one(buf: &mut BytesMut) -> Frame {
-    let frame = FrameCodec.decode(buf).expect("decode").expect("complete frame");
+    let frame = FrameCodec
+        .decode(buf)
+        .expect("decode")
+        .expect("complete frame");
     assert!(buf.is_empty(), "codec left {} trailing bytes", buf.len());
     frame
 }
 
 fn agent(id: &str) -> AgentRef {
-    AgentRef { id: id.into(), kind: "claude".into() }
+    AgentRef {
+        id: id.into(),
+        kind: "claude".into(),
+    }
 }
 
 fn project() -> ProjectInfo {
@@ -45,7 +51,9 @@ fn session() -> SessionInfo {
         files: vec![
             ChangedFile {
                 path: "src/a.rs".into(),
-                status: FileStatus::Renamed { from: "src/old.rs".into() },
+                status: FileStatus::Renamed {
+                    from: "src/old.rs".into(),
+                },
                 additions: 10,
                 deletions: 3,
                 agents: vec![agent("main"), agent("sub-1")],
@@ -67,52 +75,120 @@ fn session() -> SessionInfo {
 fn client_samples() -> Vec<ClientMsg> {
     let sid = || "sess-1".to_string();
     vec![
-        ClientMsg::Hello { version: PROTOCOL_VERSION, token: Some("t0k".into()) },
-        ClientMsg::Hello { version: 7, token: None },
+        ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            token: Some("t0k".into()),
+        },
+        ClientMsg::Hello {
+            version: 7,
+            token: None,
+        },
         ClientMsg::ListProjects,
         ClientMsg::CreateProject { name: "new".into() },
-        ClientMsg::AddExistingProject { path: "/src/thing".into() },
-        ClientMsg::OpenProject { project_id: "my-app".into() },
+        ClientMsg::AddExistingProject {
+            path: "/src/thing".into(),
+        },
+        ClientMsg::OpenProject {
+            project_id: "my-app".into(),
+        },
         ClientMsg::CreateSession {
             project_id: "my-app".into(),
             base: Some("main".into()),
             agent: Some("claude".into()),
             prompt: Some("do the thing".into()),
         },
-        ClientMsg::CreateSession { project_id: "p".into(), base: None, agent: None, prompt: None },
-        ClientMsg::ListSessions { project_id: Some("my-app".into()) },
+        ClientMsg::CreateSession {
+            project_id: "p".into(),
+            base: None,
+            agent: None,
+            prompt: None,
+        },
+        ClientMsg::ListSessions {
+            project_id: Some("my-app".into()),
+        },
         ClientMsg::ListSessions { project_id: None },
-        ClientMsg::Attach { session_id: sid(), since_offset: Some(u64::MAX) },
-        ClientMsg::Attach { session_id: sid(), since_offset: None },
+        ClientMsg::Attach {
+            session_id: sid(),
+            since_offset: Some(u64::MAX),
+        },
+        ClientMsg::Attach {
+            session_id: sid(),
+            since_offset: None,
+        },
         ClientMsg::Detach { session_id: sid() },
-        ClientMsg::PtyInput { session_id: sid(), bytes: vec![0x1b, b'[', b'A', 0xff, 0x00] },
-        ClientMsg::PtyResize { session_id: sid(), cols: 120, rows: 40 },
+        ClientMsg::PtyInput {
+            session_id: sid(),
+            bytes: vec![0x1b, b'[', b'A', 0xff, 0x00],
+        },
+        ClientMsg::PtyResize {
+            session_id: sid(),
+            cols: 120,
+            rows: 40,
+        },
         ClientMsg::ChatSend {
             session_id: sid(),
             blocks: vec![
                 ContentBlock::Text("héllo 🦀".into()),
-                ContentBlock::Image { media_type: "image/png".into(), data: vec![0x89, b'P', b'N', b'G'] },
-                ContentBlock::File { name: "a.rs".into(), path: "src/a.rs".into() },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: vec![0x89, b'P', b'N', b'G'],
+                },
+                ContentBlock::File {
+                    name: "a.rs".into(),
+                    path: "src/a.rs".into(),
+                },
             ],
         },
         ClientMsg::Interrupt { session_id: sid() },
-        ClientMsg::SwitchView { session_id: sid(), view: ViewMode::Console },
-        ClientMsg::PermissionReply { session_id: sid(), request_id: "r1".into(), allow: true },
-        ClientMsg::GetDiff { session_id: sid(), path: Some("src/a.rs".into()), mode: DiffMode::SideBySide },
-        ClientMsg::GetDiff { session_id: sid(), path: None, mode: DiffMode::Unified },
-        ClientMsg::ReadFile { scope: FileScope::Project { project_id: "p".into() }, path: "README.md".into() },
+        ClientMsg::SwitchView {
+            session_id: sid(),
+            view: ViewMode::Console,
+        },
+        ClientMsg::PermissionReply {
+            session_id: sid(),
+            request_id: "r1".into(),
+            allow: true,
+        },
+        ClientMsg::GetDiff {
+            session_id: sid(),
+            path: Some("src/a.rs".into()),
+            mode: DiffMode::SideBySide,
+        },
+        ClientMsg::GetDiff {
+            session_id: sid(),
+            path: None,
+            mode: DiffMode::Unified,
+        },
+        ClientMsg::ReadFile {
+            scope: FileScope::Project {
+                project_id: "p".into(),
+            },
+            path: "README.md".into(),
+        },
         ClientMsg::UploadFile {
             scope: FileScope::Session { session_id: sid() },
             path: "img.png".into(),
             bytes: (0..=255).collect(),
         },
-        ClientMsg::ListDir { scope: FileScope::Session { session_id: sid() }, path: ".".into() },
-        ClientMsg::Merge { session_id: sid(), strategy: MergeStrategy::Local },
+        ClientMsg::ListDir {
+            scope: FileScope::Session { session_id: sid() },
+            path: ".".into(),
+        },
         ClientMsg::Merge {
             session_id: sid(),
-            strategy: MergeStrategy::PullRequest { title: "T".into(), body: "B".into() },
+            strategy: MergeStrategy::Local,
         },
-        ClientMsg::EndSession { session_id: sid(), cleanup: true },
+        ClientMsg::Merge {
+            session_id: sid(),
+            strategy: MergeStrategy::PullRequest {
+                title: "T".into(),
+                body: "B".into(),
+            },
+        },
+        ClientMsg::EndSession {
+            session_id: sid(),
+            cleanup: true,
+        },
         ClientMsg::Ping,
     ]
 }
@@ -128,13 +204,31 @@ fn server_samples() -> Vec<ServerMsg> {
             agent: a.clone(),
             paths: vec!["src/a.rs".into()],
         },
-        AgentEvent::ToolEnd { tool_use_id: "tu1".into(), agent: a.clone(), paths: vec![], ok: false },
-        AgentEvent::SubagentStart { agent: agent("sub-1") },
-        AgentEvent::SubagentStop { agent: agent("sub-1") },
-        AgentEvent::TitleChanged { title: "New title".into() },
+        AgentEvent::ToolEnd {
+            tool_use_id: "tu1".into(),
+            agent: a.clone(),
+            paths: vec![],
+            ok: false,
+        },
+        AgentEvent::SubagentStart {
+            agent: agent("sub-1"),
+        },
+        AgentEvent::SubagentStop {
+            agent: agent("sub-1"),
+        },
+        AgentEvent::TitleChanged {
+            title: "New title".into(),
+        },
         AgentEvent::TurnDone,
-        AgentEvent::PermissionAsk { request_id: "r1".into(), tool_name: "Bash".into(), summary: "rm -rf".into() },
-        AgentEvent::Notification { kind: "idle".into(), message: "waiting".into() },
+        AgentEvent::PermissionAsk {
+            request_id: "r1".into(),
+            tool_name: "Bash".into(),
+            summary: "rm -rf".into(),
+        },
+        AgentEvent::Notification {
+            kind: "idle".into(),
+            message: "waiting".into(),
+        },
     ];
     let mut v = vec![
         ServerMsg::Welcome {
@@ -143,14 +237,36 @@ fn server_samples() -> Vec<ServerMsg> {
             host: "box".into(),
             projects_root: "/home/u/vibed".into(),
         },
-        ServerMsg::Projects(vec![project(), ProjectInfo { external: true, branch: None, last_opened: None, ..project() }]),
+        ServerMsg::Projects(vec![
+            project(),
+            ProjectInfo {
+                external: true,
+                branch: None,
+                last_opened: None,
+                ..project()
+            },
+        ]),
         ServerMsg::Projects(vec![]),
         ServerMsg::ProjectOpened(project()),
         ServerMsg::Sessions(vec![session()]),
         ServerMsg::SessionCreated(session()),
-        ServerMsg::Attached { session_id: sid(), channel: 42, replay_from: 1 << 40, snapshot: Some(vec![0, 1, 0xfe]) },
-        ServerMsg::Attached { session_id: sid(), channel: 1, replay_from: 0, snapshot: None },
-        ServerMsg::SessionUpdated(SessionInfo { status: SessionStatus::NeedsInput, title: None, ..session() }),
+        ServerMsg::Attached {
+            session_id: sid(),
+            channel: 42,
+            replay_from: 1 << 40,
+            snapshot: Some(vec![0, 1, 0xfe]),
+        },
+        ServerMsg::Attached {
+            session_id: sid(),
+            channel: 1,
+            replay_from: 0,
+            snapshot: None,
+        },
+        ServerMsg::SessionUpdated(SessionInfo {
+            status: SessionStatus::NeedsInput,
+            title: None,
+            ..session()
+        }),
         ServerMsg::DiffResult(DiffResult {
             session_id: sid(),
             files: vec![FileDiff {
@@ -158,23 +274,51 @@ fn server_samples() -> Vec<ServerMsg> {
                 old_path: Some("src/old.rs".into()),
                 status: FileStatus::Modified,
                 rows: vec![
-                    DiffRow { kind: RowKind::HunkHeader, old_line: None, new_line: None, text: "@@ -1 +1 @@".into(), highlights: vec![] },
-                    DiffRow { kind: RowKind::Context, old_line: Some(1), new_line: Some(1), text: "fn a() {}".into(), highlights: vec![] },
+                    DiffRow {
+                        kind: RowKind::HunkHeader,
+                        old_line: None,
+                        new_line: None,
+                        text: "@@ -1 +1 @@".into(),
+                        highlights: vec![],
+                    },
+                    DiffRow {
+                        kind: RowKind::Context,
+                        old_line: Some(1),
+                        new_line: Some(1),
+                        text: "fn a() {}".into(),
+                        highlights: vec![],
+                    },
                     DiffRow {
                         kind: RowKind::Removed,
                         old_line: Some(2),
                         new_line: None,
                         text: "let x = 1;".into(),
-                        highlights: vec![Span { start: 0, end: 3, style: 7, emphasis: false }],
+                        highlights: vec![Span {
+                            start: 0,
+                            end: 3,
+                            style: 7,
+                            emphasis: false,
+                        }],
                     },
                     DiffRow {
                         kind: RowKind::Added,
                         old_line: None,
                         new_line: Some(2),
                         text: "let x = 2;".into(),
-                        highlights: vec![Span { start: 8, end: 9, style: 0, emphasis: true }],
+                        highlights: vec![Span {
+                            start: 8,
+                            end: 9,
+                            style: 0,
+                            emphasis: true,
+                        }],
                     },
-                    DiffRow { kind: RowKind::Collapsed { count: 30 }, old_line: None, new_line: None, text: String::new(), highlights: vec![] },
+                    DiffRow {
+                        kind: RowKind::Collapsed { count: 30 },
+                        old_line: None,
+                        new_line: None,
+                        text: String::new(),
+                        highlights: vec![],
+                    },
                 ],
                 binary: false,
             }],
@@ -182,11 +326,23 @@ fn server_samples() -> Vec<ServerMsg> {
         ServerMsg::DirListing {
             path: ".".into(),
             entries: vec![
-                DirEntry { name: "src".into(), is_dir: true, size: 0 },
-                DirEntry { name: "Cargo.toml".into(), is_dir: false, size: 512 },
+                DirEntry {
+                    name: "src".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+                DirEntry {
+                    name: "Cargo.toml".into(),
+                    is_dir: false,
+                    size: 512,
+                },
             ],
         },
-        ServerMsg::FileContent { path: "logo.png".into(), bytes: vec![0x89, 0x50, 0xff], is_binary: true },
+        ServerMsg::FileContent {
+            path: "logo.png".into(),
+            bytes: vec![0x89, 0x50, 0xff],
+            is_binary: true,
+        },
         ServerMsg::MergeResult(MergeResult {
             session_id: sid(),
             ok: false,
@@ -196,10 +352,19 @@ fn server_samples() -> Vec<ServerMsg> {
         }),
         ServerMsg::Ok,
         ServerMsg::Pong,
-        ServerMsg::Error { code: ErrorCode::VersionMismatch, message: "upgrade".into() },
-        ServerMsg::Error { code: ErrorCode::NotFound, message: "nope".into() },
+        ServerMsg::Error {
+            code: ErrorCode::VersionMismatch,
+            message: "upgrade".into(),
+        },
+        ServerMsg::Error {
+            code: ErrorCode::NotFound,
+            message: "nope".into(),
+        },
     ];
-    v.extend(events.into_iter().map(|event| ServerMsg::AgentEvent { session_id: sid(), event }));
+    v.extend(events.into_iter().map(|event| ServerMsg::AgentEvent {
+        session_id: sid(),
+        event,
+    }));
     v
 }
 
@@ -239,8 +404,14 @@ fn control_frame_header_layout() {
 
 #[test]
 fn pty_data_round_trips_raw_bytes() {
-    let raw: Vec<u8> = vec![0xff, 0xfe, 0x00, 0x1b, b'[', b'3', b'1', b'm', 0xc3, 0x28, 0x80];
-    let frame = Frame::PtyData { channel: 9, offset: 0xdead_beef_1234, bytes: Bytes::from(raw.clone()) };
+    let raw: Vec<u8> = vec![
+        0xff, 0xfe, 0x00, 0x1b, b'[', b'3', b'1', b'm', 0xc3, 0x28, 0x80,
+    ];
+    let frame = Frame::PtyData {
+        channel: 9,
+        offset: 0xdead_beef_1234,
+        bytes: Bytes::from(raw.clone()),
+    };
     let mut buf = encode(frame.clone());
 
     // Wire layout: header, then u64 BE offset, then the bytes verbatim.
@@ -250,7 +421,11 @@ fn pty_data_round_trips_raw_bytes() {
     assert_eq!(&buf[17..], &raw[..]);
 
     match decode_one(&mut buf) {
-        Frame::PtyData { channel, offset, bytes } => {
+        Frame::PtyData {
+            channel,
+            offset,
+            bytes,
+        } => {
             assert_eq!(channel, 9);
             assert_eq!(offset, 0xdead_beef_1234);
             assert_eq!(&bytes[..], &raw[..]);
@@ -261,7 +436,11 @@ fn pty_data_round_trips_raw_bytes() {
 
 #[test]
 fn empty_pty_data_round_trips() {
-    let frame = Frame::PtyData { channel: 3, offset: 5, bytes: Bytes::new() };
+    let frame = Frame::PtyData {
+        channel: 3,
+        offset: 5,
+        bytes: Bytes::new(),
+    };
     let mut buf = encode(frame.clone());
     assert_eq!(decode_one(&mut buf), frame);
 }
@@ -296,8 +475,16 @@ fn partial_reads_yield_frame_only_when_complete() {
 
 #[test]
 fn concatenated_frames_decode_separately() {
-    let a = Frame::Control(Envelope { channel: 0, req_id: Some(1), msg: ClientMsg::ListProjects.into() });
-    let b = Frame::PtyData { channel: 5, offset: 100, bytes: Bytes::from_static(b"\xffhello") };
+    let a = Frame::Control(Envelope {
+        channel: 0,
+        req_id: Some(1),
+        msg: ClientMsg::ListProjects.into(),
+    });
+    let b = Frame::PtyData {
+        channel: 5,
+        offset: 100,
+        bytes: Bytes::from_static(b"\xffhello"),
+    };
     let mut buf = encode(a.clone());
     buf.extend_from_slice(&encode(b.clone()));
 
@@ -314,12 +501,19 @@ fn oversize_frame_header_is_rejected() {
     buf.put_u32(MAX_FRAME_LEN as u32 + 1);
     buf.put_u8(1);
     let err = FrameCodec.decode(&mut buf).unwrap_err();
-    assert!(matches!(err, ProtoError::FrameTooLarge { len } if len == MAX_FRAME_LEN + 1), "{err:?}");
+    assert!(
+        matches!(err, ProtoError::FrameTooLarge { len } if len == MAX_FRAME_LEN + 1),
+        "{err:?}"
+    );
 }
 
 #[test]
 fn oversize_frame_is_rejected_on_encode() {
-    let frame = Frame::PtyData { channel: 1, offset: 0, bytes: Bytes::from(vec![0u8; MAX_FRAME_LEN]) };
+    let frame = Frame::PtyData {
+        channel: 1,
+        offset: 0,
+        bytes: Bytes::from(vec![0u8; MAX_FRAME_LEN]),
+    };
     let mut buf = BytesMut::new();
     let err = FrameCodec.encode(frame, &mut buf).unwrap_err();
     assert!(matches!(err, ProtoError::FrameTooLarge { .. }), "{err:?}");
@@ -343,7 +537,10 @@ fn truncated_frames_are_malformed() {
     buf.put_u32(2);
     buf.put_u8(0);
     buf.put_u8(0);
-    assert!(matches!(FrameCodec.decode(&mut buf).unwrap_err(), ProtoError::Malformed(_)));
+    assert!(matches!(
+        FrameCodec.decode(&mut buf).unwrap_err(),
+        ProtoError::Malformed(_)
+    ));
 
     // PtyData too short to hold its offset.
     let mut buf = BytesMut::new();
@@ -351,7 +548,10 @@ fn truncated_frames_are_malformed() {
     buf.put_u8(1);
     buf.put_u32(1);
     buf.put_slice(&[1, 2, 3]);
-    assert!(matches!(FrameCodec.decode(&mut buf).unwrap_err(), ProtoError::Malformed(_)));
+    assert!(matches!(
+        FrameCodec.decode(&mut buf).unwrap_err(),
+        ProtoError::Malformed(_)
+    ));
 }
 
 #[test]
@@ -361,7 +561,10 @@ fn garbage_control_payload_is_decode_error() {
     buf.put_u8(0);
     buf.put_u32(0);
     buf.put_slice(&[0xff, 0xff]);
-    assert!(matches!(FrameCodec.decode(&mut buf).unwrap_err(), ProtoError::Decode(_)));
+    assert!(matches!(
+        FrameCodec.decode(&mut buf).unwrap_err(),
+        ProtoError::Decode(_)
+    ));
 }
 
 #[test]

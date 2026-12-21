@@ -31,6 +31,9 @@ pub fn check_version(client: u32) -> Result<(), ProtoError> {
     if client == PROTOCOL_VERSION {
         Ok(())
     } else {
-        Err(ProtoError::VersionMismatch { client, server: PROTOCOL_VERSION })
+        Err(ProtoError::VersionMismatch {
+            client,
+            server: PROTOCOL_VERSION,
+        })
     }
 }

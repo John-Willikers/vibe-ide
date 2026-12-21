@@ -29,11 +29,20 @@ impl From<ServerMsg> for Message {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// First message on every connection.
-    Hello { version: u32, token: Option<String> },
+    Hello {
+        version: u32,
+        token: Option<String>,
+    },
     ListProjects,
-    CreateProject { name: String },
-    AddExistingProject { path: String },
-    OpenProject { project_id: String },
+    CreateProject {
+        name: String,
+    },
+    AddExistingProject {
+        path: String,
+    },
+    OpenProject {
+        project_id: String,
+    },
     CreateSession {
         project_id: String,
         /// Base branch/ref for the new worktree; daemon default when `None`.
@@ -43,31 +52,70 @@ pub enum ClientMsg {
         /// Optional initial prompt.
         prompt: Option<String>,
     },
-    ListSessions { project_id: Option<String> },
+    ListSessions {
+        project_id: Option<String>,
+    },
     /// Subscribe to a session's PTY stream, replaying from `since_offset` if possible.
-    Attach { session_id: String, since_offset: Option<u64> },
-    Detach { session_id: String },
+    Attach {
+        session_id: String,
+        since_offset: Option<u64>,
+    },
+    Detach {
+        session_id: String,
+    },
     PtyInput {
         session_id: String,
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
-    PtyResize { session_id: String, cols: u16, rows: u16 },
-    ChatSend { session_id: String, blocks: Vec<ContentBlock> },
-    Interrupt { session_id: String },
-    SwitchView { session_id: String, view: ViewMode },
-    PermissionReply { session_id: String, request_id: String, allow: bool },
-    GetDiff { session_id: String, path: Option<String>, mode: DiffMode },
-    ReadFile { scope: FileScope, path: String },
+    PtyResize {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    ChatSend {
+        session_id: String,
+        blocks: Vec<ContentBlock>,
+    },
+    Interrupt {
+        session_id: String,
+    },
+    SwitchView {
+        session_id: String,
+        view: ViewMode,
+    },
+    PermissionReply {
+        session_id: String,
+        request_id: String,
+        allow: bool,
+    },
+    GetDiff {
+        session_id: String,
+        path: Option<String>,
+        mode: DiffMode,
+    },
+    ReadFile {
+        scope: FileScope,
+        path: String,
+    },
     UploadFile {
         scope: FileScope,
         path: String,
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
-    ListDir { scope: FileScope, path: String },
-    Merge { session_id: String, strategy: MergeStrategy },
-    EndSession { session_id: String, cleanup: bool },
+    ListDir {
+        scope: FileScope,
+        path: String,
+    },
+    Merge {
+        session_id: String,
+        strategy: MergeStrategy,
+    },
+    EndSession {
+        session_id: String,
+        cleanup: bool,
+    },
     Ping,
 }
 
@@ -95,9 +143,15 @@ pub enum ServerMsg {
         snapshot: Option<Vec<u8>>,
     },
     SessionUpdated(SessionInfo),
-    AgentEvent { session_id: String, event: AgentEvent },
+    AgentEvent {
+        session_id: String,
+        event: AgentEvent,
+    },
     DiffResult(DiffResult),
-    DirListing { path: String, entries: Vec<DirEntry> },
+    DirListing {
+        path: String,
+        entries: Vec<DirEntry>,
+    },
     FileContent {
         path: String,
         #[serde(with = "serde_bytes")]
@@ -107,7 +161,10 @@ pub enum ServerMsg {
     MergeResult(MergeResult),
     Ok,
     Pong,
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 /// Machine-readable error categories for [`ServerMsg::Error`].
@@ -214,7 +271,10 @@ pub enum ContentBlock {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    File { name: String, path: String },
+    File {
+        name: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +294,9 @@ pub enum MergeStrategy {
 /// Structured events parsed from the agent (hooks / chat stream).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentEvent {
-    MessageDelta { text: String },
+    MessageDelta {
+        text: String,
+    },
     ToolStart {
         tool_use_id: String,
         tool_name: String,
@@ -247,12 +309,25 @@ pub enum AgentEvent {
         paths: Vec<String>,
         ok: bool,
     },
-    SubagentStart { agent: AgentRef },
-    SubagentStop { agent: AgentRef },
-    TitleChanged { title: String },
+    SubagentStart {
+        agent: AgentRef,
+    },
+    SubagentStop {
+        agent: AgentRef,
+    },
+    TitleChanged {
+        title: String,
+    },
     TurnDone,
-    PermissionAsk { request_id: String, tool_name: String, summary: String },
-    Notification { kind: String, message: String },
+    PermissionAsk {
+        request_id: String,
+        tool_name: String,
+        summary: String,
+    },
+    Notification {
+        kind: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,7 +368,9 @@ pub enum RowKind {
     Removed,
     HunkHeader,
     /// Folded run of `count` unchanged lines.
-    Collapsed { count: u32 },
+    Collapsed {
+        count: u32,
+    },
 }
 
 /// Highlight span over a [`DiffRow::text`], in byte offsets.
