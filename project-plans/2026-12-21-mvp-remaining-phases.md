@@ -25,6 +25,14 @@ Protocol rule: each track appends new enum variants at the end and bumps `PROTOC
 
 > 🔎 **Progress check (2026-12-20 23:00 CST):** Phase 7 is built on `feat/phase-7-remote-bootstrap`. `vibed --version` now reports the protocol, and there is a new `vibed stop` subcommand. `apps/vibe-gui/src/bootstrap.rs` has the probe, upload, swap and restart steps, and its tests run against a fake server. Reconnects back off from 1 s to 30 s, and the Connect screen lists hosts. The CI `vibed-linux` job uses zigbuild (glibc 2.31) to build x86_64 and aarch64 binaries. To check it visually, run `scripts/remote-shot.sh`, which uses a fake ssh.
 
+> 🔎 **Progress check (2026-12-20 23:15 CST):** Phase 7 review fixes are done, rebased onto master (protocol v6).
+> - There is now one `crate::settings` module, shared by the diff layout and the hosts.
+> - Uploads go to a unique temp name and are verified by size, sha256 and version before the swap.
+> - A failed restart shows a warning; a newer vibed on the server is never downgraded.
+> - Buttons are disabled while a connect is running, and `vibed stop` re-checks the lock holder.
+>
+> Screenshots come from `scripts/remote-shot.sh`.
+
 ## 🕵️ Phase 4: Agent telemetry (Track A)
 | # | Task | Status |
 |---|---|---|
