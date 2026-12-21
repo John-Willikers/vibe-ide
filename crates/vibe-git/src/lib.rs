@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -255,7 +255,8 @@ fn untracked_line_count(path: &Path) -> u32 {
     let Ok(file) = fs::File::open(path) else {
         return 0;
     };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    // Cap reads in case the file grows after the size check.
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_UNTRACKED_COUNT_LEN));
     let mut seen = 0usize;
     let mut newlines = 0usize;
     let mut last = None;
@@ -294,8 +295,9 @@ fn changed(path: String, status: FileStatus, additions: u32, deletions: u32) -> 
 }
 
 /// True if the working-tree file at `path` hashes to blob `oid`.
-fn same_blob(worktree: &Path, path: &str, oid: &str) -> Result<bool> {
-    Ok(run_string(worktree, &["hash-object", "--", path])? == oid)
+/// Any failure (e.g. the file vanished mid-poll) counts as "not the same".
+fn same_blob(worktree: &Path, path: &str, oid: &str) -> bool {
+    run_string(worktree, &["hash-object", "--", path]).is_ok_and(|h| h == oid)
 }
 
 /// path -> (additions, deletions).
@@ -452,7 +454,9 @@ impl GitBackend for CliGit {
         // Check `-d` would succeed before destroying anything, so a refused
         // safe delete leaves both the worktree and the branch intact.
         if let (Some(branch), false) = (delete_branch, force) {
-            let args = ["merge-base", "--is-ancestor", branch, "HEAD"];
+            // Full ref so a same-named tag can't shadow the branch.
+            let branch_ref = format!("refs/heads/{branch}");
+            let args = ["merge-base", "--is-ancestor", &branch_ref, "HEAD"];
             let out = run_raw(repo, &args)?;
             match out.status.code() {
                 Some(0) => {}
@@ -517,7 +521,7 @@ impl GitBackend for CliGit {
             // tree, so report it once, as Modified, against the disk copy.
             if status == FileStatus::Deleted && untracked.remove(&path) {
                 status = FileStatus::Modified;
-                if same_blob(worktree, &path, &src_oid)? {
+                if same_blob(worktree, &path, &src_oid) {
                     (additions, deletions) = (0, 0);
                 } else {
                     additions = untracked_line_count(&worktree.join(&path));

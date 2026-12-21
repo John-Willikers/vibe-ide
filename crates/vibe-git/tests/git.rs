@@ -301,11 +301,31 @@ fn changed_files_handles_odd_paths() {
     write(&wt, "ünï.txt", "y\n");
     commit_all(&wt, "odd");
     write(&wt, "new line\nname.txt", "z\n");
+    // Staged rename into a path containing a tab, with an edit.
+    git(&wt, &["mv", "rename_me.txt", "ta\tb moved.txt"]);
+    write(&wt, "ta\tb moved.txt", "one\ntwo\nthree\nfour\nfive\nsix\n");
+    git(&wt, &["add", "ta\tb moved.txt"]);
     let files = CliGit.changed_files(&wt, "master").unwrap();
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(
         paths,
-        ["new line\nname.txt", "sp ace/tab\there.txt", "ünï.txt"]
+        [
+            "new line\nname.txt",
+            "sp ace/tab\there.txt",
+            "ta\tb moved.txt",
+            "ünï.txt"
+        ]
+    );
+    let f = find(&files, "ta\tb moved.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (
+            &FileStatus::Renamed {
+                from: "rename_me.txt".into()
+            },
+            1,
+            0
+        )
     );
 }
 
@@ -561,4 +581,18 @@ fn remove_worktree_safe_delete_of_unmerged_branch_errors_untouched() {
     // Nothing destroyed: worktree and branch still there.
     assert!(wt.join("new.txt").exists());
     git(&repo, &["show-ref", "--verify", "refs/heads/s1"]);
+}
+
+#[test]
+fn remove_worktree_merge_precheck_uses_branch_not_same_named_tag() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    // A tag named like the branch, pointing at (merged) master.
+    git(&repo, &["tag", "s1"]);
+    write(&wt, "new.txt", "hi\n");
+    commit_all(&wt, "unmerged work");
+    let err = CliGit
+        .remove_worktree(&repo, &wt, Some("s1"), false)
+        .unwrap_err();
+    assert!(matches!(err, GitError::BranchNotMerged(_)), "{err:?}");
+    assert!(wt.join("new.txt").exists());
 }
