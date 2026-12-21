@@ -1,0 +1,3 @@
+start
+let total = 1;
+end

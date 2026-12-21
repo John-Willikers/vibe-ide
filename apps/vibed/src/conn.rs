@@ -7,9 +7,10 @@
 //!   without tearing frames;
 //! - one pump task per attached session forwards its output as `PtyData`;
 //! - one input writer thread per session written to (`PtyInput`/
-//!   `PtyResize`), fed by a bounded queue, so an agent that stops reading
-//!   its stdin can't stall the connection: when the queue is full the
-//!   request fails with `Conflict` ("input backlog") instead of blocking.
+//!   `PtyResize`), fed by a queue bounded in bytes
+//!   ([`INPUT_BACKLOG_BYTES`]), so an agent that stops reading its stdin
+//!   can't stall the connection: when the backlog is full the request
+//!   fails with `Conflict` ("input backlog") instead of blocking.
 //!   Input needs no `Attach`; the writer lives until `EndSession` or
 //!   disconnect (not `Detach`), so there is one writer per (connection,
 //!   session) and input order is preserved;
@@ -35,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -51,6 +53,7 @@ use vibe_proto::{
     MAX_FRAME_LEN, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
 };
 
+use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
 use crate::server::{State, error_code};
 
@@ -62,8 +65,16 @@ const OUT_CAPACITY: usize = 256;
 const PTY_CHUNK: usize = 64 * 1024;
 /// How long a pump whose stream closed waits for the exit status.
 const EXIT_STATUS_GRACE: Duration = Duration::from_secs(1);
-/// `PtyInput`/`PtyResize` requests queued per session before `Conflict`.
-pub const INPUT_QUEUE: usize = 64;
+/// Input bytes queued per (connection, session) and not yet written to the
+/// PTY before further `PtyInput`/`PtyResize` gets `Conflict`. Bounded by
+/// bytes, not requests: a burst of keystrokes is many tiny requests, and
+/// a count limit tripped whenever the writer thread was briefly
+/// descheduled, reporting an agent that reads fine as stuck. A single
+/// request larger than this is still accepted into an empty queue.
+pub const INPUT_BACKLOG_BYTES: usize = 1024 * 1024;
+/// Backlog cost of one queued request at least (resizes, tiny inputs), so
+/// the number of queued requests stays bounded too.
+const INPUT_MIN_COST: usize = 64;
 /// How long a closing connection waits to flush its last frames.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// After closing, how long / how much unread peer input is discarded.
@@ -94,6 +105,12 @@ impl From<CoreError> for Fail {
 
 impl From<FileError> for Fail {
     fn from(e: FileError) -> Self {
+        Self::new(e.code, e.message)
+    }
+}
+
+impl From<DiffError> for Fail {
+    fn from(e: DiffError) -> Self {
         Self::new(e.code, e.message)
     }
 }
@@ -445,33 +462,49 @@ impl Conn {
             let st = Arc::clone(&self.state);
             let sid = session_id.clone();
             blocking(move || Ok(st.sessions.get(&sid).map(|_| ())?)).await?;
-            let (tx, rx) = mpsc::channel(INPUT_QUEUE);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let backlog = Arc::new(AtomicUsize::new(0));
             let (st, out, sid) = (
                 Arc::clone(&self.state),
                 self.out.clone(),
                 session_id.clone(),
             );
             let previous = self.retired.remove(&session_id);
+            let writer_backlog = Arc::clone(&backlog);
             let thread = std::thread::Builder::new()
                 .name("vibed-input".into())
                 .spawn(move || {
                     if let Some(p) = previous {
                         let _ = p.join(); // keep order behind its leftovers
                     }
-                    input_loop(st, out, sid, rx)
+                    input_loop(st, out, sid, rx, writer_backlog)
                 })
                 .map_err(|e| Fail::new(ErrorCode::Internal, format!("input thread: {e}")))?;
             self.state.stats.input_writer_started();
-            self.inputs
-                .insert(session_id.clone(), InputQueue { tx, thread });
+            self.inputs.insert(
+                session_id.clone(),
+                InputQueue {
+                    tx,
+                    backlog,
+                    thread,
+                },
+            );
         }
-        match self.inputs[&session_id].tx.try_send(input) {
-            Ok(()) => Ok(ServerMsg::Ok),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Fail::new(
+        let q = &self.inputs[&session_id];
+        let cost = input.cost();
+        // Only this task adds to the backlog, so check-then-add can't race
+        // past the limit; the writer only ever lowers it.
+        let pending = q.backlog.load(Ordering::Acquire);
+        if pending > 0 && pending + cost > INPUT_BACKLOG_BYTES {
+            return Err(Fail::new(
                 ErrorCode::Conflict,
                 format!("input backlog: session {session_id} is not reading its input"),
-            )),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            ));
+        }
+        q.backlog.fetch_add(cost, Ordering::AcqRel);
+        match q.tx.send(input) {
+            Ok(()) => Ok(ServerMsg::Ok),
+            Err(_) => {
                 // The writer thread is gone (it panicked); start over next time.
                 self.retire_input(&session_id);
                 Err(Fail::new(
@@ -596,6 +629,35 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 is_binary,
             }
         }
+        ClientMsg::GetDiff {
+            session_id,
+            path,
+            mode,
+        } => diff::get_diff(state, &session_id, path.as_deref(), mode)?,
+        ClientMsg::ExpandDiff {
+            session_id,
+            path,
+            old_start,
+            new_start,
+            count,
+            mode,
+        } => diff::expand_diff(
+            state,
+            &session_id,
+            &path,
+            (old_start, new_start, count),
+            mode,
+        )?,
+        ClientMsg::ReadFileAt {
+            session_id,
+            path,
+            side,
+        } => diff::read_file_at(state, &session_id, &path, side)?,
+        ClientMsg::GetDiffFiles {
+            session_id,
+            paths,
+            mode,
+        } => diff::get_diff_files(state, &session_id, &paths, mode)?,
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -618,7 +680,6 @@ fn request_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::Interrupt { .. } => "Interrupt",
         ClientMsg::SwitchView { .. } => "SwitchView",
         ClientMsg::PermissionReply { .. } => "PermissionReply",
-        ClientMsg::GetDiff { .. } => "GetDiff",
         ClientMsg::Merge { .. } => "Merge",
         ClientMsg::UploadFile { .. } => "UploadFile",
         _ => "request",
@@ -754,8 +815,20 @@ enum Input {
     Resize { cols: u16, rows: u16 },
 }
 
+impl Input {
+    /// What this request counts against [`INPUT_BACKLOG_BYTES`].
+    fn cost(&self) -> usize {
+        match self {
+            Input::Bytes(b) => b.len().max(INPUT_MIN_COST),
+            Input::Resize { .. } => INPUT_MIN_COST,
+        }
+    }
+}
+
 struct InputQueue {
-    tx: mpsc::Sender<Input>,
+    tx: mpsc::UnboundedSender<Input>,
+    /// Cost of the requests queued and not yet written.
+    backlog: Arc<AtomicUsize>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -765,12 +838,20 @@ struct InputQueue {
 /// blocking pool because such a write can block indefinitely (see the
 /// module docs), and a stuck pool thread would keep the runtime from
 /// shutting down.
-fn input_loop(state: Arc<State>, out: Out, session_id: String, mut rx: mpsc::Receiver<Input>) {
+fn input_loop(
+    state: Arc<State>,
+    out: Out,
+    session_id: String,
+    mut rx: mpsc::UnboundedReceiver<Input>,
+    backlog: Arc<AtomicUsize>,
+) {
     while let Some(input) = rx.blocking_recv() {
+        let cost = input.cost();
         let result = match input {
             Input::Bytes(b) => state.sessions.write_input(&session_id, &b),
             Input::Resize { cols, rows } => state.sessions.resize(&session_id, cols, rows),
         };
+        backlog.fetch_sub(cost, Ordering::AcqRel);
         if let Err(e) = result {
             let frame = Frame::Control(Envelope {
                 channel: GLOBAL_CHANNEL,

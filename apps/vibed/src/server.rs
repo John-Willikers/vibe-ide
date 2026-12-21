@@ -1,6 +1,6 @@
 //! The daemon: lock, socket, accept loop, session-update poller, shutdown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::{fs, io};
 
 use anyhow::Context;
 use tokio::net::UnixListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use vibe_core::{Config, CoreError, ProjectManager, SessionManager, prepare_socket_path};
 use vibe_git::{CliGit, GitError};
@@ -26,6 +26,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// re-read this often, so changes made without terminal output (e.g. a
 /// commit from another shell) show up.
 pub const FILES_REFRESH: Duration = Duration::from_secs(10);
+/// Quiet time after a worktree change before its files are re-read.
+pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
 /// `SessionUpdated` events buffered per connection before it lags.
 const UPDATES_CAPACITY: usize = 256;
 
@@ -57,20 +59,114 @@ pub(crate) struct State {
     pub uid: u32,
     /// `SessionUpdated` fan-out to every authenticated connection.
     pub updates: broadcast::Sender<SessionInfo>,
-    /// Changed files per session from the last poll (fills `ListSessions`).
-    pub files: Mutex<HashMap<String, Vec<ChangedFile>>>,
+    /// Latest changed files per session (fills `ListSessions`).
+    pub files: Mutex<FilesCache>,
+    /// What was last broadcast per session, so the poller and the watcher
+    /// never announce the same state twice. See [`State::publish`].
+    pub published: Mutex<HashMap<String, SessionInfo>>,
+    /// Worktree watcher; `None` if it couldn't start (polling only).
+    pub watcher: Option<vibe_watch::Watcher>,
     pub stats: Arc<Stats>,
+    /// Recently diffed file text, for `ExpandDiff`.
+    pub diff_cache: crate::diff::DiffCache,
 }
 
 impl State {
-    pub fn files(&self) -> MutexGuard<'_, HashMap<String, Vec<ChangedFile>>> {
+    pub fn files(&self) -> MutexGuard<'_, FilesCache> {
         self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn published(&self) -> MutexGuard<'_, HashMap<String, SessionInfo>> {
+        self.published.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Broadcast the session's current state as `SessionUpdated` unless
+    /// it equals what was last broadcast for it (blocking, briefly).
+    ///
+    /// Status, title and files are all read here, under the publish lock,
+    /// rather than passed in: the poller and the watcher both publish, and
+    /// a caller holding an older snapshot must never send it after a newer
+    /// one went out. `false` if the session no longer exists.
+    fn publish(&self, id: &str) -> bool {
+        let mut published = self.published();
+        let Ok(info) = self.sessions.get(id) else {
+            return false;
+        };
+        if let Some(sent) = announce(&mut published, &self.files(), info) {
+            let _ = self.updates.send(sent);
+        }
+        true
+    }
+
+    /// Re-read one session's changed files (blocking). `true` if they
+    /// were stored (no newer read had landed meanwhile).
+    fn refresh_files(&self, id: &str) -> bool {
+        let seq = self.files().begin();
+        match self.sessions.changed_files(id) {
+            Ok(files) => self.files().store(id, seq, files),
+            // E.g. git busy or the worktree briefly gone: keep the old view.
+            Err(_) => false,
+        }
+    }
+}
+
+/// `info` with the latest cached files, if that differs from what was last
+/// announced (and record it as announced).
+fn announce(
+    published: &mut HashMap<String, SessionInfo>,
+    files: &FilesCache,
+    mut info: SessionInfo,
+) -> Option<SessionInfo> {
+    info.files = files.get(&info.id).cloned().unwrap_or_default();
+    let changed = published.get(&info.id).is_none_or(|old| {
+        old.status != info.status || old.title != info.title || old.files != info.files
+    });
+    changed.then(|| {
+        published.insert(info.id.clone(), info.clone());
+        info
+    })
+}
+
+/// Changed files per session. Reads can race (poller vs watcher), so each
+/// read takes a sequence number before it starts and only replaces an
+/// entry from an older read.
+#[derive(Debug, Default)]
+pub(crate) struct FilesCache {
+    entries: HashMap<String, (u64, Vec<ChangedFile>)>,
+    next_seq: u64,
+}
+
+impl FilesCache {
+    pub fn get(&self, id: &str) -> Option<&Vec<ChangedFile>> {
+        self.entries.get(id).map(|(_, f)| f)
+    }
+
+    /// Sequence number for a read about to start.
+    fn begin(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Store a read started at `seq`; false if a newer one already landed.
+    fn store(&mut self, id: &str, seq: u64, files: Vec<ChangedFile>) -> bool {
+        match self.entries.get(id) {
+            Some((at, _)) if *at > seq => false,
+            _ => {
+                self.entries.insert(id.to_owned(), (seq, files));
+                true
+            }
+        }
+    }
+
+    fn retain(&mut self, keep: &HashSet<String>) {
+        self.entries.retain(|id, _| keep.contains(id));
     }
 }
 
 /// A bound, not-yet-running daemon. See [`Server::bind`] and [`Server::run`].
 pub struct Server {
     state: Arc<State>,
+    watch_events: Option<std::sync::mpsc::Receiver<vibe_watch::WatchEvent>>,
     poll_interval: Duration,
     files_refresh: Duration,
     listener: UnixListener,
@@ -140,6 +236,13 @@ impl Server {
         .await??;
 
         let (updates, _) = broadcast::channel(UPDATES_CAPACITY);
+        let (watcher, watch_events) = match vibe_watch::Watcher::new(WATCH_DEBOUNCE) {
+            Ok((w, rx)) => (Some(w), Some(rx)),
+            Err(e) => {
+                eprintln!("vibed: file watcher unavailable, polling only: {e}");
+                (None, None)
+            }
+        };
         let state = Arc::new(State {
             config,
             projects,
@@ -148,11 +251,15 @@ impl Server {
             // SAFETY: geteuid has no preconditions and cannot fail.
             uid: unsafe { libc::geteuid() },
             updates,
-            files: Mutex::new(HashMap::new()),
+            files: Mutex::new(FilesCache::default()),
+            published: Mutex::new(HashMap::new()),
+            watcher,
             stats: Arc::new(Stats::default()),
+            diff_cache: Default::default(),
         });
         Ok(Self {
             state,
+            watch_events,
             poll_interval: POLL_INTERVAL,
             files_refresh: FILES_REFRESH,
             listener,
@@ -175,6 +282,16 @@ impl Server {
         self
     }
 
+    /// Turn the worktree watcher off: changed files then only come from
+    /// polling (see [`with_files_refresh`](Self::with_files_refresh)).
+    pub fn without_watcher(mut self) -> Self {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            state.watcher = None;
+        }
+        self.watch_events = None;
+        self
+    }
+
     /// Counters that stay readable after [`run`](Self::run) consumes `self`.
     pub fn stats(&self) -> Arc<Stats> {
         Arc::clone(&self.state.stats)
@@ -193,6 +310,7 @@ impl Server {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let Server {
             state,
+            watch_events,
             poll_interval,
             files_refresh,
             listener,
@@ -204,6 +322,22 @@ impl Server {
             poll_interval,
             files_refresh,
         ));
+        let syncer = tokio::spawn(sync_watches(Arc::clone(&state), poll_interval));
+        let watch_task = watch_events.map(|rx| {
+            // Bridge the watcher's std channel into tokio. The thread ends
+            // when the watcher (owned by `state`) is dropped.
+            let (tx, events) = mpsc::unbounded_channel();
+            let _ = std::thread::Builder::new()
+                .name("vibed-watch".into())
+                .spawn(move || {
+                    while let Ok(ev) = rx.recv() {
+                        if tx.send(ev.root_id).is_err() {
+                            break;
+                        }
+                    }
+                });
+            tokio::spawn(on_watch_events(Arc::clone(&state), events))
+        });
         let mut conns = JoinSet::new();
         tokio::pin!(shutdown);
 
@@ -225,6 +359,10 @@ impl Server {
 
         drop(listener);
         poller.abort();
+        syncer.abort();
+        if let Some(t) = watch_task {
+            t.abort();
+        }
         conns.shutdown().await;
         let sessions = Arc::clone(&state.sessions);
         let _ = tokio::task::spawn_blocking(move || sessions.shutdown()).await;
@@ -234,19 +372,19 @@ impl Server {
     }
 }
 
-/// Every [`POLL_INTERVAL`], compare each session's status, title and changed
-/// files with the previous poll and broadcast `SessionUpdated` on change.
+/// Every [`POLL_INTERVAL`], publish each session's status, title and
+/// changed files ([`State::publish`] broadcasts `SessionUpdated` on change).
 /// Sessions that disappeared are announced once with status `Ended`.
 ///
-/// `changed_files` costs a few git calls, so a live session is only re-read
-/// when its PTY output offset moved since its last read (agents print while
-/// they work), when it just stopped running (a final read), or at least
-/// every `files_refresh` (changes made without output, e.g. from another
-/// shell). Sessions that aren't running keep their last view.
-///
-/// Phase 1 stopgap: Phase 3/4 replace polling with file watchers and hooks.
+/// Changed files normally come from the worktree watcher
+/// ([`on_watch_events`]) within [`WATCH_DEBOUNCE`] of a change. The poller
+/// is the safety net: a live session is re-read when its PTY output offset
+/// moved since its last read (agents print while they work), when it just
+/// stopped running (a final read), and at least every `files_refresh`
+/// (changes the watcher can't see, e.g. past its watch budget, or with the
+/// watcher off). Sessions that aren't running keep their last view unless
+/// the watcher reports a change.
 async fn poll_sessions(state: Arc<State>, interval: Duration, files_refresh: Duration) {
-    let mut last: HashMap<String, SessionInfo> = HashMap::new();
     // Session id -> (output offset, when) at its last `changed_files`.
     let mut read_at: HashMap<String, (u64, Instant)> = HashMap::new();
     let mut tick = tokio::time::interval(interval);
@@ -254,80 +392,157 @@ async fn poll_sessions(state: Arc<State>, interval: Duration, files_refresh: Dur
     loop {
         tick.tick().await;
         let st = Arc::clone(&state);
-        let prev: HashMap<String, (bool, Vec<ChangedFile>)> = last
-            .iter()
-            .map(|(id, s)| (id.clone(), (is_live(&s.status), s.files.clone())))
-            .collect();
-        let mut marks = std::mem::take(&mut read_at);
-        let Ok((current, marks)) = tokio::task::spawn_blocking(move || {
-            let mut out = st.sessions.list(None);
-            let mut next_marks = HashMap::with_capacity(out.len());
-            for s in &mut out {
-                let (was_live, old_files) = match prev.get(&s.id) {
-                    Some((live, files)) => (Some(*live), Some(files)),
-                    None => (None, None),
-                };
-                let live = is_live(&s.status);
-                let offset = st.sessions.output_offset(&s.id).unwrap_or(0);
-                let mark = marks.remove(&s.id);
-                let due = match (mark, old_files) {
-                    (Some((at, when)), Some(_)) => {
-                        (live && (at != offset || when.elapsed() >= files_refresh))
-                            || (was_live == Some(true) && !live)
-                    }
-                    // First sight of the session: read once whatever its state.
-                    _ => true,
-                };
-                let fresh = if due {
-                    // On error (e.g. git busy or the worktree briefly gone)
-                    // keep the old view and don't record the read, so the
-                    // next tick tries again.
-                    st.sessions.changed_files(&s.id).ok()
-                } else {
-                    None
-                };
-                match fresh {
-                    Some(files) => {
-                        s.files = files;
-                        next_marks.insert(s.id.clone(), (offset, Instant::now()));
-                    }
-                    None => {
-                        s.files = old_files.cloned().unwrap_or_default();
-                        if let Some(m) = mark {
-                            next_marks.insert(s.id.clone(), m);
-                        }
-                    }
-                }
-            }
-            (out, next_marks)
-        })
-        .await
+        let marks = std::mem::take(&mut read_at);
+        let Ok(marks) =
+            tokio::task::spawn_blocking(move || poll_once(&st, marks, files_refresh)).await
         else {
             continue;
         };
         read_at = marks;
+    }
+}
 
-        let mut seen = HashMap::with_capacity(current.len());
-        for info in current {
-            let changed = last.get(&info.id).is_none_or(|old| {
-                old.status != info.status || old.title != info.title || old.files != info.files
-            });
-            if changed {
-                let _ = state.updates.send(info.clone());
+/// One poller tick (blocking). Returns the read marks for the next one.
+fn poll_once(
+    st: &State,
+    mut marks: HashMap<String, (u64, Instant)>,
+    files_refresh: Duration,
+) -> HashMap<String, (u64, Instant)> {
+    let was_live: HashMap<String, bool> = st
+        .published()
+        .iter()
+        .map(|(id, s)| (id.clone(), is_live(&s.status)))
+        .collect();
+    let sessions = st.sessions.list(None);
+    let mut next_marks = HashMap::with_capacity(sessions.len());
+    for s in &sessions {
+        let live = is_live(&s.status);
+        let offset = st.sessions.output_offset(&s.id).unwrap_or(0);
+        let mark = marks.remove(&s.id);
+        let due = match (mark, was_live.get(&s.id)) {
+            (Some((at, when)), Some(&was)) => {
+                (live && (at != offset || when.elapsed() >= files_refresh)) || (was && !live)
             }
-            seen.insert(info.id.clone(), info);
+            // First sight of the session: read once whatever its state.
+            _ => true,
+        };
+        if due && st.refresh_files(&s.id) {
+            next_marks.insert(s.id.clone(), (offset, Instant::now()));
+        } else if let Some(m) = mark {
+            // Not read (or the read failed): the next tick tries again.
+            next_marks.insert(s.id.clone(), m);
         }
-        for (id, mut gone) in last.drain() {
-            if !seen.contains_key(&id) {
-                gone.status = SessionStatus::Ended;
-                let _ = state.updates.send(gone);
-            }
-        }
-        *state.files() = seen
-            .iter()
-            .map(|(id, s)| (id.clone(), s.files.clone()))
+        st.publish(&s.id);
+    }
+
+    let ids: HashSet<String> = sessions.into_iter().map(|s| s.id).collect();
+    let gone: Vec<SessionInfo> = {
+        let mut published = st.published();
+        let gone_ids: Vec<String> = published
+            .keys()
+            .filter(|id| !ids.contains(*id))
+            .cloned()
             .collect();
-        last = seen;
+        gone_ids
+            .iter()
+            .filter_map(|id| published.remove(id))
+            .collect()
+    };
+    for mut s in gone {
+        s.status = SessionStatus::Ended;
+        let _ = st.updates.send(s);
+    }
+    st.files().retain(&ids);
+    next_marks
+}
+
+/// Keep the watcher's roots in step with the session list, every
+/// `interval`, on its own task so tree walks never delay status polling.
+/// Every known session's worktree is watched (running or not: a stopped
+/// session's worktree can still be edited), ended ones are unwatched. A
+/// failed watch is retried on the next pass; a root cut short by the watch
+/// budget is logged once and left to the poller's periodic refresh.
+async fn sync_watches(state: Arc<State>, interval: Duration) {
+    if state.watcher.is_none() {
+        return;
+    }
+    let mut logged: HashSet<String> = HashSet::new();
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let st = Arc::clone(&state);
+        let seen = std::mem::take(&mut logged);
+        let Ok(seen) = tokio::task::spawn_blocking(move || sync_once(&st, seen)).await else {
+            continue;
+        };
+        logged = seen;
+    }
+}
+
+/// One watch sync pass (blocking). `logged`: ids already logged about.
+fn sync_once(state: &State, mut logged: HashSet<String>) -> HashSet<String> {
+    let Some(w) = &state.watcher else {
+        return logged;
+    };
+    let sessions = state.sessions.list(None);
+    let watched: HashSet<String> = w.roots().into_iter().collect();
+    for s in &sessions {
+        if watched.contains(&s.id) {
+            continue;
+        }
+        match w.watch(&s.id, Path::new(&s.worktree_path)) {
+            Ok(vibe_watch::Watched { truncated: true }) => {
+                if logged.insert(s.id.clone()) {
+                    eprintln!(
+                        "vibed: session {}: inotify watch budget reached, part of its \
+                         worktree is only re-read every {}s",
+                        s.id,
+                        FILES_REFRESH.as_secs()
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if logged.insert(s.id.clone()) {
+                    eprintln!("vibed: not watching session {} yet (will retry): {e}", s.id);
+                }
+            }
+        }
+    }
+    let ids: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    for id in watched {
+        if !ids.contains(id.as_str()) {
+            w.unwatch(&id);
+        }
+    }
+    logged.retain(|id| ids.contains(id.as_str()));
+    logged
+}
+
+/// Re-read changed files for sessions the watcher reports and publish the
+/// result right away. Reports that arrive while a batch is being read are
+/// coalesced into the next one.
+async fn on_watch_events(state: Arc<State>, mut events: mpsc::UnboundedReceiver<String>) {
+    while let Some(first) = events.recv().await {
+        let mut ids = HashSet::from([first]);
+        while let Ok(more) = events.try_recv() {
+            ids.insert(more);
+        }
+        let st = Arc::clone(&state);
+        let _ = tokio::task::spawn_blocking(move || {
+            for id in ids {
+                // Only sessions the poller has announced: an unknown id is
+                // being created or was just ended.
+                // Bind it first: the lock must not be held across the
+                // git calls in `refresh_files`.
+                let announced = st.published().contains_key(&id);
+                if announced && st.refresh_files(&id) {
+                    st.publish(&id);
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -380,4 +595,82 @@ fn hostname() -> String {
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibe_proto::{FileStatus, ViewMode};
+
+    fn file(path: &str) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 0,
+            agents: vec![],
+            uncertain: false,
+            stamp: 1,
+        }
+    }
+
+    fn info(files: Vec<ChangedFile>) -> SessionInfo {
+        SessionInfo {
+            id: "s".into(),
+            project_id: "p".into(),
+            title: None,
+            branch: "b".into(),
+            worktree_path: "/w".into(),
+            agent: "a".into(),
+            status: SessionStatus::Working,
+            view: ViewMode::Console,
+            files,
+            created_at: 0,
+        }
+    }
+
+    /// A caller holding an older files snapshot (the poller, after the
+    /// watcher stored and published newer files) must not re-announce it.
+    #[test]
+    fn stale_files_are_never_announced() {
+        let mut cache = FilesCache::default();
+        let mut published = HashMap::new();
+        let old_seq = cache.begin();
+        let new_seq = cache.begin();
+        assert!(cache.store("s", new_seq, vec![file("new.rs")]));
+        // The older read lands late and is refused.
+        assert!(!cache.store("s", old_seq, vec![file("old.rs")]));
+
+        // Watcher publishes: the cache's files go out.
+        let sent = announce(&mut published, &cache, info(vec![])).expect("first publish");
+        assert_eq!(sent.files, vec![file("new.rs")]);
+        // Poller publishes its stale snapshot: the cache wins, nothing new.
+        assert_eq!(
+            announce(&mut published, &cache, info(vec![file("old.rs")])),
+            None
+        );
+        // A status change goes out, still with the latest files.
+        let mut idle = info(vec![file("old.rs")]);
+        idle.status = SessionStatus::Idle;
+        let sent = announce(&mut published, &cache, idle).expect("status change");
+        assert_eq!(sent.files, vec![file("new.rs")]);
+    }
+
+    /// An edit that keeps the line counts (or any binary edit) only moves
+    /// the stamp: that alone must be announced.
+    #[test]
+    fn stamp_only_changes_are_announced() {
+        let mut cache = FilesCache::default();
+        let mut published = HashMap::new();
+        let seq = cache.begin();
+        cache.store("s", seq, vec![file("a.png")]);
+        assert!(announce(&mut published, &cache, info(vec![])).is_some());
+        assert_eq!(announce(&mut published, &cache, info(vec![])), None);
+        let mut edited = file("a.png");
+        edited.stamp = 2;
+        let seq = cache.begin();
+        cache.store("s", seq, vec![edited.clone()]);
+        let sent = announce(&mut published, &cache, info(vec![])).expect("stamp change");
+        assert_eq!(sent.files, vec![edited]);
+    }
 }

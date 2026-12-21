@@ -1,0 +1,4 @@
+start
+// a brand new comment line
+let total = 2;
+end

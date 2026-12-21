@@ -422,6 +422,7 @@ pub(crate) mod tests {
             deletions: 0,
             agents: vec![],
             uncertain: false,
+            stamp: 0,
         });
         assert!(files_changed(Some(&a), &a2));
     }

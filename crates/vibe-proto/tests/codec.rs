@@ -60,6 +60,7 @@ fn session() -> SessionInfo {
                 deletions: 3,
                 agents: vec![agent("main"), agent("sub-1")],
                 uncertain: true,
+                stamp: 0x1234_5678_9abc_def0,
             },
             ChangedFile {
                 path: "b.txt".into(),
@@ -68,6 +69,7 @@ fn session() -> SessionInfo {
                 deletions: 0,
                 agents: vec![],
                 uncertain: false,
+                stamp: 0,
             },
         ],
         created_at: 1_766_300_123,
@@ -194,6 +196,29 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::Ping,
         ClientMsg::RestartSession { session_id: sid() },
         ClientMsg::StopSession { session_id: sid() },
+        ClientMsg::ExpandDiff {
+            session_id: sid(),
+            path: "src/a.rs".into(),
+            old_start: 3,
+            new_start: 5,
+            count: 30,
+            mode: DiffMode::SideBySide,
+        },
+        ClientMsg::ReadFileAt {
+            session_id: sid(),
+            path: "logo.png".into(),
+            side: DiffSide::Base,
+        },
+        ClientMsg::ReadFileAt {
+            session_id: sid(),
+            path: "logo.png".into(),
+            side: DiffSide::Working,
+        },
+        ClientMsg::GetDiffFiles {
+            session_id: sid(),
+            paths: vec!["src/a.rs".into(), "logo.png".into()],
+            mode: DiffMode::Unified,
+        },
     ]
 }
 
@@ -329,14 +354,68 @@ fn server_samples() -> Vec<ServerMsg> {
                     },
                     DiffRow {
                         kind: RowKind::Collapsed { count: 30 },
-                        old_line: None,
-                        new_line: None,
+                        old_line: Some(3),
+                        new_line: Some(3),
                         text: String::new(),
                         highlights: vec![],
                     },
                 ],
                 binary: false,
+                split: vec![],
+                too_large: false,
+                old_no_newline_at_eof: false,
+                new_no_newline_at_eof: true,
             }],
+        }),
+        ServerMsg::DiffResult(DiffResult {
+            session_id: sid(),
+            files: vec![
+                FileDiff {
+                    path: "src/b.rs".into(),
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    rows: vec![],
+                    binary: false,
+                    split: vec![
+                        SplitRow::Full(DiffRow {
+                            kind: RowKind::HunkHeader,
+                            old_line: None,
+                            new_line: None,
+                            text: "@@ -1,2 +1,2 @@".into(),
+                            highlights: vec![],
+                        }),
+                        SplitRow::Pair {
+                            left: Some(DiffRow {
+                                kind: RowKind::Removed,
+                                old_line: Some(1),
+                                new_line: None,
+                                text: "a".into(),
+                                highlights: vec![Span {
+                                    start: 0,
+                                    end: 1,
+                                    style: 0,
+                                    emphasis: true,
+                                }],
+                            }),
+                            right: None,
+                        },
+                    ],
+                    too_large: false,
+                    old_no_newline_at_eof: true,
+                    new_no_newline_at_eof: false,
+                },
+                FileDiff {
+                    path: "huge.bin".into(),
+                    old_path: None,
+                    status: FileStatus::Added,
+                    rows: vec![],
+                    binary: true,
+                    split: vec![],
+                    too_large: true,
+                    old_no_newline_at_eof: false,
+                    new_no_newline_at_eof: false,
+                },
+            ],
         }),
         ServerMsg::DirListing {
             path: ".".into(),
@@ -374,6 +453,44 @@ fn server_samples() -> Vec<ServerMsg> {
         ServerMsg::Error {
             code: ErrorCode::NotFound,
             message: "nope".into(),
+        },
+        ServerMsg::DiffRows {
+            session_id: sid(),
+            path: "src/a.rs".into(),
+            rows: vec![DiffRow {
+                kind: RowKind::Context,
+                old_line: Some(3),
+                new_line: Some(5),
+                text: "let y = 3;".into(),
+                highlights: vec![Span {
+                    start: 0,
+                    end: 3,
+                    style: 7,
+                    emphasis: false,
+                }],
+            }],
+            split: vec![],
+        },
+        ServerMsg::DiffRows {
+            session_id: sid(),
+            path: "src/a.rs".into(),
+            rows: vec![],
+            split: vec![SplitRow::Pair {
+                left: Some(DiffRow {
+                    kind: RowKind::Context,
+                    old_line: Some(3),
+                    new_line: Some(5),
+                    text: "x".into(),
+                    highlights: vec![],
+                }),
+                right: Some(DiffRow {
+                    kind: RowKind::Context,
+                    old_line: Some(3),
+                    new_line: Some(5),
+                    text: "x".into(),
+                    highlights: vec![],
+                }),
+            }],
         },
     ];
     // Every ErrorCode.
@@ -815,8 +932,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_2() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+fn protocol_version_is_6() {
+    assert_eq!(PROTOCOL_VERSION, 6);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

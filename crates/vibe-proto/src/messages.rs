@@ -138,6 +138,37 @@ pub enum ClientMsg {
     StopSession {
         session_id: String,
     },
+    /// The rows hidden behind a [`RowKind::Collapsed`] row of `path`'s diff:
+    /// `count` lines starting at 1-based `old_start` / `new_start` (copy
+    /// them from the collapsed row's `old_line` / `new_line` / `count`).
+    /// Replies [`ServerMsg::DiffRows`] laid out for `mode`.
+    ExpandDiff {
+        session_id: String,
+        path: String,
+        old_start: u32,
+        new_start: u32,
+        count: u32,
+        mode: DiffMode,
+    },
+    /// Raw bytes of `path` on one side of the session's diff (e.g. image
+    /// before/after). Replies [`ServerMsg::FileContent`] (8 MiB cap, like
+    /// `ReadFile`); `NotFound` if the file doesn't exist on that side.
+    ReadFileAt {
+        session_id: String,
+        path: String,
+        side: DiffSide,
+    },
+    /// `GetDiff` for a few `paths` at once (e.g. the files that just
+    /// changed under an "All changes" view). Replies [`ServerMsg::DiffResult`]
+    /// with the paths that still have changes (a reverted one is simply
+    /// absent). Unlike a single-path `GetDiff` this never warms the
+    /// daemon's expand cache. At most 20 paths (else `InvalidRequest`):
+    /// for more, ask for everything with `GetDiff { path: None }`.
+    GetDiffFiles {
+        session_id: String,
+        paths: Vec<String>,
+        mode: DiffMode,
+    },
 }
 
 /// Responses and events sent from the daemon to the client.
@@ -189,6 +220,15 @@ pub enum ServerMsg {
     Error {
         code: ErrorCode,
         message: String,
+    },
+    /// Reply to [`ClientMsg::ExpandDiff`]: `rows` for
+    /// [`DiffMode::Unified`], `split` for [`DiffMode::SideBySide`] (the
+    /// other is empty). No hunk headers or collapsed rows, just the lines.
+    DiffRows {
+        session_id: String,
+        path: String,
+        rows: Vec<DiffRow>,
+        split: Vec<SplitRow>,
     },
 }
 
@@ -281,6 +321,10 @@ pub struct ChangedFile {
     pub agents: Vec<AgentRef>,
     /// True when attribution is a guess.
     pub uncertain: bool,
+    /// Changes whenever the working-tree file does (a hash of its mtime
+    /// and size; 0 when it doesn't exist, e.g. deleted). Lets clients see
+    /// edits that keep the line counts (and binary files, always 0/0).
+    pub stamp: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +361,15 @@ pub enum ContentBlock {
 pub enum DiffMode {
     Unified,
     SideBySide,
+}
+
+/// Which version of a file [`ClientMsg::ReadFileAt`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffSide {
+    /// The session's diff base: the merge-base of its base branch and HEAD.
+    Base,
+    /// The worktree as it is on disk now (uncommitted changes included).
+    Working,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,15 +432,47 @@ pub struct DiffResult {
     pub files: Vec<FileDiff>,
 }
 
+/// One file's diff, laid out for the requested [`DiffMode`].
+///
+/// Exactly one of `rows` (unified) / `split` (side-by-side) is filled; the
+/// other is empty. Both are empty when `binary` or `too_large` is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
     pub status: FileStatus,
+    /// Unified layout ([`DiffMode::Unified`]).
     pub rows: Vec<DiffRow>,
     pub binary: bool,
+    /// Side-by-side layout ([`DiffMode::SideBySide`]).
+    pub split: Vec<SplitRow>,
+    /// Too large to diff at all; no rows are sent.
+    pub too_large: bool,
+    /// The old side's last line has no trailing newline.
+    pub old_no_newline_at_eof: bool,
+    /// The new side's last line has no trailing newline.
+    pub new_no_newline_at_eof: bool,
 }
 
+/// One visual row of a side-by-side diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitRow {
+    /// Spans both columns: a [`RowKind::HunkHeader`] or [`RowKind::Collapsed`] row.
+    Full(DiffRow),
+    /// Left = old side, right = new side. A `None` cell is blank filler
+    /// (e.g. the left of a pure addition). Context rows fill both cells.
+    Pair {
+        left: Option<DiffRow>,
+        right: Option<DiffRow>,
+    },
+}
+
+/// A line (or marker row) of a diff.
+///
+/// `old_line` / `new_line` are 1-based. For a [`RowKind::Collapsed`] row
+/// they are the first hidden line on each side, so the hidden ranges are
+/// `old_line..old_line + count` and `new_line..new_line + count`; a
+/// client expands it by asking for those lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffRow {
     pub kind: RowKind,
@@ -410,6 +495,11 @@ pub enum RowKind {
 }
 
 /// Highlight span over a [`DiffRow::text`], in byte offsets.
+///
+/// Syntax spans (`emphasis == false`) carry a `style` id from the table in
+/// `vibe_diff::style` (0 = plain). Word-diff spans (`emphasis == true`) have
+/// `style == 0` and may overlap syntax spans: paint the syntax color as the
+/// foreground and emphasis as a stronger background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub start: u32,

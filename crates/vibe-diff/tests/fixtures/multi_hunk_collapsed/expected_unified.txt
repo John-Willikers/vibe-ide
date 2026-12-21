@@ -1,0 +1,21 @@
+⋯ 1 unchanged line (old 1, new 1)
+@@ -2,7 +2,7 @@
+    2    2 │ line 2
+    3    3 │ line 3
+    4    4 │ line 4
+-   5      │ line [5]
++        5 │ line [five]
+    6    6 │ line 6
+    7    7 │ line 7
+    8    8 │ line 8
+⋯ 18 unchanged lines (old 9, new 9)
+@@ -27,7 +27,7 @@
+   27   27 │ line 27
+   28   28 │ line 28
+   29   29 │ line 29
+-  30      │ line [30]
++       30 │ line [thirty]
+   31   31 │ line 31
+   32   32 │ line 32
+   33   33 │ line 33
+⋯ 7 unchanged lines (old 34, new 34)

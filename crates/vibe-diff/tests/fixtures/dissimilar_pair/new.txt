@@ -1,0 +1,3 @@
+keep
+    return totally_different;
+keep too

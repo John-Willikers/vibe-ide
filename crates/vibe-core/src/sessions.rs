@@ -334,6 +334,37 @@ impl SessionManager {
             .changed_files(&s.record.worktree_path, &s.record.base)?)
     }
 
+    /// The base branch/ref the session was created from.
+    pub fn base(&self, session_id: &str) -> Result<String> {
+        Ok(self.session(session_id)?.record.base.clone())
+    }
+
+    /// The commit the session's diff is taken against: merge-base of its
+    /// base ref and the worktree's `HEAD` (as in
+    /// [`changed_files`](Self::changed_files)).
+    pub fn diff_base(&self, session_id: &str) -> Result<String> {
+        let s = self.session(session_id)?;
+        Ok(self
+            .git
+            .merge_base(&s.record.worktree_path, &s.record.base, "HEAD")?)
+    }
+
+    /// Contents of `path` (worktree-root relative) at commit `rev` in the
+    /// session's repository, unless bigger than `limit` (then not read);
+    /// `None` if the path isn't a file there.
+    pub fn file_at(
+        &self,
+        session_id: &str,
+        rev: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<vibe_git::Blob>> {
+        let s = self.session(session_id)?;
+        Ok(self
+            .git
+            .file_at_limited(&s.record.worktree_path, rev, path, limit)?)
+    }
+
     /// Start the agent again with its `resume_args`. Errors with
     /// [`CoreError::AlreadyRunning`] if its process is alive.
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {

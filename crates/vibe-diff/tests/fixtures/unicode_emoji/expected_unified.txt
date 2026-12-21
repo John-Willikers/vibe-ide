@@ -1,0 +1,5 @@
+@@ -1,2 +1,2 @@
+-   1      │ café ☕ [open]
+-   2      │ party [🎉] time
++        1 │ café ☕ [closed]
++        2 │ party [🎊] time[ 🎉]

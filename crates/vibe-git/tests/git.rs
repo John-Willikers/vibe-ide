@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 
 use tempfile::TempDir;
-use vibe_git::{CliGit, GitBackend, GitError, MergeCheck};
+use vibe_git::{Blob, CliGit, GitBackend, GitError, MergeCheck};
 use vibe_proto::{ChangedFile, FileStatus};
 
 static ENV: Once = Once::new();
@@ -351,6 +351,53 @@ fn file_at_and_merge_base() {
     assert!(CliGit.file_at(&wt, "no-such-rev", "keep.txt").is_err());
 }
 
+#[test]
+fn file_at_limited_checks_the_size_before_reading() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    write(&wt, "big.txt", "x".repeat(1000));
+    commit_all(&wt, "big");
+    let base = git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(
+        CliGit.file_at_limited(&wt, &base, "big.txt", 1000).unwrap(),
+        Some(Blob {
+            bytes: "x".repeat(1000).into_bytes(),
+            too_large: false
+        })
+    );
+    assert_eq!(
+        CliGit.file_at_limited(&wt, &base, "big.txt", 999).unwrap(),
+        Some(Blob {
+            bytes: vec![],
+            too_large: true
+        })
+    );
+    assert_eq!(
+        CliGit.file_at_limited(&wt, &base, "nope.txt", 10).unwrap(),
+        None
+    );
+    assert!(
+        CliGit
+            .file_at_limited(&wt, "no-such-rev", "big.txt", 10)
+            .is_err()
+    );
+    assert!(
+        CliGit
+            .file_at_limited(&wt, "no-such-rev", "a b c", 10)
+            .is_err()
+    );
+    assert_eq!(
+        CliGit.file_at_limited(&wt, "HEAD", "a b c", 10).unwrap(),
+        None
+    );
+    // A directory is not a blob.
+    write(&wt, "dir/f.txt", "f\n");
+    commit_all(&wt, "dir");
+    assert_eq!(
+        CliGit.file_at_limited(&wt, "HEAD", "dir", 10).unwrap(),
+        None
+    );
+}
+
 /// Branch `s1` changes keep.txt line 1; optionally master does too.
 fn diverge(repo: &Path, wt: &Path, conflict: bool) {
     write(wt, "keep.txt", "BRANCH\nb\nc\n");
@@ -656,4 +703,45 @@ fn rev_arguments_starting_with_dash_are_rejected() {
         .remove_worktree(&repo, &wt, Some("-D"), false)
         .unwrap_err()));
     assert!(wt.exists(), "rejected remove must not touch the worktree");
+}
+
+/// Re-editing a line (same +/- counts) or re-saving a binary moves the
+/// stamp; a deleted file's stamp is 0.
+#[test]
+fn changed_files_stamp_tracks_content_edits() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    write(&wt, "modify.txt", "1\nTWO\n3\n");
+    write(&wt, "img.bin", [0u8, 1, 2, 3]);
+    fs::remove_file(wt.join("delete.txt")).unwrap();
+    let g = CliGit;
+    let before = g.changed_files(&wt, "master").unwrap();
+    assert_eq!(find(&before, "delete.txt").stamp, 0);
+    assert_ne!(find(&before, "modify.txt").stamp, 0);
+
+    // Same counts (+1 -1), different content and size; an mtime in the
+    // future so coarse filesystem timestamps can't hide the edit.
+    write(&wt, "modify.txt", "1\ntwo!\n3\n");
+    write(&wt, "img.bin", [0u8, 9, 9, 9]);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    for f in ["modify.txt", "img.bin"] {
+        fs::File::options()
+            .write(true)
+            .open(wt.join(f))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    }
+    let after = g.changed_files(&wt, "master").unwrap();
+    for f in ["modify.txt", "img.bin"] {
+        let (a, b) = (find(&before, f), find(&after, f));
+        assert_eq!(
+            (a.additions, a.deletions),
+            (b.additions, b.deletions),
+            "{f}"
+        );
+        assert_ne!(a.stamp, b.stamp, "{f}");
+    }
+    // Nothing touched: stable.
+    let again = g.changed_files(&wt, "master").unwrap();
+    assert_eq!(after, again);
 }

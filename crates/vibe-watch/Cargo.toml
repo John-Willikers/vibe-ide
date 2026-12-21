@@ -4,5 +4,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Debounced worktree watcher for vibed (notify-debouncer-full)"
 
 [dependencies]
+notify-debouncer-full.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
