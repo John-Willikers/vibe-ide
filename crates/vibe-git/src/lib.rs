@@ -6,10 +6,10 @@
 //! calls in `spawn_blocking`. A gix-backed reader can be swapped in later
 //! behind the same trait if profiling ever shows the need.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -19,8 +19,11 @@ use vibe_proto::{ChangedFile, FileStatus};
 const FALLBACK_NAME: &str = "Vibe IDE";
 const FALLBACK_EMAIL: &str = "vibe@localhost";
 
-/// Same heuristic as git: a NUL in the first 8000 bytes means binary.
-const BINARY_SNIFF_LEN: usize = 8000;
+/// Like git's heuristic: a NUL in the first 8 KiB means binary.
+const BINARY_SNIFF_LEN: usize = 8 * 1024;
+
+/// Untracked files larger than this report 0 additions instead of being read.
+const MAX_UNTRACKED_COUNT_LEN: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -47,6 +50,12 @@ pub enum GitError {
     },
     #[error("could not determine default branch (detached HEAD, no master/main)")]
     NoDefaultBranch,
+    #[error("{a} and {b} have no common ancestor (unrelated histories)")]
+    NoMergeBase { a: String, b: String },
+    #[error("path must be absolute: {}", .0.display())]
+    RelativePath(PathBuf),
+    #[error("branch {0} is not fully merged; use force to delete it anyway")]
+    BranchNotMerged(String),
     #[error("unexpected git output: {0}")]
     Parse(String),
 }
@@ -71,7 +80,8 @@ pub trait GitBackend: Send + Sync {
     fn current_branch(&self, path: &Path) -> Result<Option<String>>;
     /// `master` if it exists, else `main`, else the current branch.
     fn default_branch(&self, repo: &Path) -> Result<String>;
-    /// New worktree at `worktree_path` on new branch `branch` from `base`.
+    /// New worktree at absolute `worktree_path` on new branch `branch` from
+    /// `base`. Parent directories are created.
     fn create_worktree(
         &self,
         repo: &Path,
@@ -79,8 +89,10 @@ pub trait GitBackend: Send + Sync {
         branch: &str,
         base: &str,
     ) -> Result<()>;
-    /// Remove a worktree, optionally deleting its branch (`-D` if `force`,
-    /// else `-d`), then prune stale worktree metadata.
+    /// Remove a worktree, prune stale worktree metadata, then optionally
+    /// delete its branch (`-D` if `force`, else `-d`). Without `force`, an
+    /// unmerged branch is refused up front ([`GitError::BranchNotMerged`])
+    /// before anything is removed.
     fn remove_worktree(
         &self,
         repo: &Path,
@@ -90,11 +102,15 @@ pub trait GitBackend: Send + Sync {
     ) -> Result<()>;
     /// Everything that differs between merge-base(`base`, HEAD) and the
     /// working tree, including uncommitted and untracked (non-ignored) files.
-    /// Sorted by path.
+    /// Sorted by path. A path deleted from the index but still on disk
+    /// (`git rm --cached`) is reported once, as `Modified` (0/0 if the disk
+    /// copy equals the merge-base blob). Untracked files over 8 MiB or
+    /// binary report 0 additions.
     fn changed_files(&self, worktree: &Path, base: &str) -> Result<Vec<ChangedFile>>;
     /// Contents of `path` (repo-root relative) at `rev`; `None` if the path
     /// does not exist there. Errors if `rev` itself is invalid.
     fn file_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>>;
+    /// Errors with [`GitError::NoMergeBase`] for unrelated histories.
     fn merge_base(&self, dir: &Path, a: &str, b: &str) -> Result<String>;
     /// Dry-run merge of `branch` into `target` without touching any checkout.
     fn merge_check(&self, repo: &Path, target: &str, branch: &str) -> Result<MergeCheck>;
@@ -119,6 +135,9 @@ where
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
+        // Read-only commands (status/diff polling) must never take
+        // index.lock and collide with an agent committing in the worktree.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         // If vibed is ever launched from inside a git hook these would
         // redirect every command to the wrong repository.
         .env_remove("GIT_DIR")
@@ -219,8 +238,9 @@ fn unmerged_paths(dir: &Path) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-/// (additions, deletions) for an untracked file, as `git diff --numstat`
-/// would report it against /dev/null. Binary or unreadable -> (0, 0).
+/// Line count of an untracked file, as `git diff --numstat` would report its
+/// additions against /dev/null. Binary (NUL in the first 8 KiB), larger than
+/// [`MAX_UNTRACKED_COUNT_LEN`], or unreadable -> 0.
 fn untracked_line_count(path: &Path) -> u32 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
@@ -229,79 +249,122 @@ fn untracked_line_count(path: &Path) -> u32 {
         // git stores the link target as a one-line blob.
         return 1;
     }
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() > MAX_UNTRACKED_COUNT_LEN {
         return 0;
     }
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return 0;
     };
-    let mut data = Vec::new();
-    if file.read_to_end(&mut data).is_err() {
-        return 0;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut seen = 0usize;
+    let mut newlines = 0usize;
+    let mut last = None;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return 0,
+        };
+        if seen < BINARY_SNIFF_LEN {
+            let sniff = &chunk[..chunk.len().min(BINARY_SNIFF_LEN - seen)];
+            if sniff.contains(&0) {
+                return 0;
+            }
+        }
+        newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        last = chunk.last().copied();
+        let n = chunk.len();
+        seen += n;
+        reader.consume(n);
     }
-    if data[..data.len().min(BINARY_SNIFF_LEN)].contains(&0) {
-        return 0;
-    }
-    let newlines = data.iter().filter(|&&b| b == b'\n').count();
-    let trailing = usize::from(data.last().is_some_and(|&b| b != b'\n'));
+    let trailing = usize::from(last.is_some_and(|b| b != b'\n'));
     u32::try_from(newlines + trailing).unwrap_or(u32::MAX)
 }
 
-/// Parse `git diff --numstat -z` into path -> (additions, deletions).
-/// Binary files (`-`) count as 0/0. Renames are keyed by the new path.
-fn parse_numstat(bytes: &[u8]) -> Result<HashMap<String, (u32, u32)>> {
-    let mut map = HashMap::new();
-    let mut fields = bytes.split(|&b| b == 0);
-    while let Some(head) = fields.next() {
-        if head.is_empty() {
-            continue;
-        }
-        let head = String::from_utf8_lossy(head);
-        let mut parts = head.splitn(3, '\t');
-        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(GitError::Parse(format!("numstat record {head:?}")));
-        };
-        let path = if path.is_empty() {
-            // Rename: "<add>\t<del>\t\0<from>\0<to>\0".
-            let _from = fields.next();
-            let to = fields
-                .next()
-                .ok_or_else(|| GitError::Parse("numstat rename missing path".into()))?;
-            String::from_utf8_lossy(to).into_owned()
-        } else {
-            path.to_string()
-        };
-        let num = |s: &str| s.parse::<u32>().unwrap_or(0);
-        map.insert(path, (num(add), num(del)));
+fn changed(path: String, status: FileStatus, additions: u32, deletions: u32) -> ChangedFile {
+    ChangedFile {
+        path,
+        status,
+        additions,
+        deletions,
+        agents: Vec::new(),
+        uncertain: false,
     }
-    Ok(map)
 }
 
-/// Parse `git diff --name-status -z` into (path, status).
-fn parse_name_status(bytes: &[u8]) -> Result<Vec<(String, FileStatus)>> {
+/// True if the working-tree file at `path` hashes to blob `oid`.
+fn same_blob(worktree: &Path, path: &str, oid: &str) -> Result<bool> {
+    Ok(run_string(worktree, &["hash-object", "--", path])? == oid)
+}
+
+/// path -> (additions, deletions).
+type LineStats = HashMap<String, (u32, u32)>;
+
+/// One file from `git diff --raw`.
+struct RawEntry {
+    path: String,
+    status: FileStatus,
+    /// Blob id on the merge-base side (all zeros for additions).
+    src_oid: String,
+}
+
+/// Parse `git diff --raw --numstat -z` output: first the raw records
+/// (`:<modes> <oids> <status>\0<path>\0[<path>\0]`), then the numstat records
+/// (`<add>\t<del>\t<path>\0` or, for renames, `<add>\t<del>\t\0<from>\0<to>\0`).
+/// Returns the raw entries plus path -> (additions, deletions); binary files
+/// (`-`) count as 0/0 and renames are keyed by the new path.
+fn parse_raw_numstat(bytes: &[u8]) -> Result<(Vec<RawEntry>, LineStats)> {
     let fields = split_z(bytes);
     let mut it = fields.into_iter();
-    let mut out = Vec::new();
-    let missing = || GitError::Parse("name-status record missing path".into());
-    while let Some(code) = it.next() {
-        let status = match code.chars().next() {
-            Some('A') => FileStatus::Added,
-            Some('D') => FileStatus::Deleted,
-            Some('M') | Some('T') | Some('U') => FileStatus::Modified,
-            Some('R') => FileStatus::Renamed {
-                from: it.next().ok_or_else(missing)?,
-            },
-            // Copies (only with -C) list the source first; report as added.
-            Some('C') => {
+    let missing = || GitError::Parse("diff record missing path".into());
+    let mut entries = Vec::new();
+    let mut stats = HashMap::new();
+    while let Some(head) = it.next() {
+        if let Some(meta) = head.strip_prefix(':') {
+            // "<src mode> <dst mode> <src oid> <dst oid> <status>"
+            let parts: Vec<&str> = meta.split(' ').collect();
+            let [_, _, src_oid, _, code] = parts[..] else {
+                return Err(GitError::Parse(format!("raw record {head:?}")));
+            };
+            let status = match code.chars().next() {
+                Some('A') => FileStatus::Added,
+                Some('D') => FileStatus::Deleted,
+                Some('M') | Some('T') | Some('U') => FileStatus::Modified,
+                Some('R') => FileStatus::Renamed {
+                    from: it.next().ok_or_else(missing)?,
+                },
+                // Copies (only with -C) list the source first; report as added.
+                Some('C') => {
+                    it.next().ok_or_else(missing)?;
+                    FileStatus::Added
+                }
+                _ => return Err(GitError::Parse(format!("raw status {code:?}"))),
+            };
+            let path = it.next().ok_or_else(missing)?;
+            entries.push(RawEntry {
+                path,
+                status,
+                src_oid: src_oid.to_string(),
+            });
+        } else {
+            let mut parts = head.splitn(3, '\t');
+            let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(GitError::Parse(format!("numstat record {head:?}")));
+            };
+            let path = if path.is_empty() {
+                // Rename: the from/to paths follow as separate fields.
                 it.next().ok_or_else(missing)?;
-                FileStatus::Added
-            }
-            _ => return Err(GitError::Parse(format!("name-status code {code:?}"))),
-        };
-        let path = it.next().ok_or_else(missing)?;
-        out.push((path, status));
+                it.next().ok_or_else(missing)?
+            } else {
+                path.to_string()
+            };
+            let num = |s: &str| s.parse::<u32>().unwrap_or(0);
+            stats.insert(path, (num(add), num(del)));
+        }
     }
-    Ok(out)
+    Ok((entries, stats))
 }
 
 impl GitBackend for CliGit {
@@ -357,6 +420,9 @@ impl GitBackend for CliGit {
         branch: &str,
         base: &str,
     ) -> Result<()> {
+        if !worktree_path.is_absolute() {
+            return Err(GitError::RelativePath(worktree_path.to_path_buf()));
+        }
         if branch_exists(repo, branch)? {
             return Err(GitError::BranchExists(branch.to_string()));
         }
@@ -383,6 +449,17 @@ impl GitBackend for CliGit {
         delete_branch: Option<&str>,
         force: bool,
     ) -> Result<()> {
+        // Check `-d` would succeed before destroying anything, so a refused
+        // safe delete leaves both the worktree and the branch intact.
+        if let (Some(branch), false) = (delete_branch, force) {
+            let args = ["merge-base", "--is-ancestor", branch, "HEAD"];
+            let out = run_raw(repo, &args)?;
+            match out.status.code() {
+                Some(0) => {}
+                Some(1) => return Err(GitError::BranchNotMerged(branch.to_string())),
+                _ => return Err(command_error(repo, &args, &out)),
+            }
+        }
         if worktree_path.exists() {
             let mut args: Vec<&OsStr> = vec!["worktree".as_ref(), "remove".as_ref()];
             if force {
@@ -403,60 +480,54 @@ impl GitBackend for CliGit {
 
     fn changed_files(&self, worktree: &Path, base: &str) -> Result<Vec<ChangedFile>> {
         let mb = self.merge_base(worktree, base, "HEAD")?;
-        let names = run(
+        // One invocation for statuses and counts so they describe the same
+        // instant even while an agent is editing.
+        let diff = run(
             worktree,
             &[
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
-                "--name-status",
-                "-z",
-                "-M",
-                &mb,
-            ],
-        )?;
-        let stats = parse_numstat(&run(
-            worktree,
-            &[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
+                "--no-abbrev",
+                "--raw",
                 "--numstat",
                 "-z",
                 "-M",
                 &mb,
             ],
-        )?)?;
-
-        let mut files: Vec<ChangedFile> = parse_name_status(&names)?
-            .into_iter()
-            .map(|(path, status)| {
-                let (additions, deletions) = stats.get(&path).copied().unwrap_or((0, 0));
-                ChangedFile {
-                    path,
-                    status,
-                    additions,
-                    deletions,
-                    agents: Vec::new(),
-                    uncertain: false,
-                }
-            })
-            .collect();
+        )?;
+        let (entries, stats) = parse_raw_numstat(&diff)?;
 
         let untracked = run(
             worktree,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
-        for path in split_z(&untracked) {
+        let mut untracked: HashSet<String> = split_z(&untracked).into_iter().collect();
+
+        let mut files = Vec::with_capacity(entries.len() + untracked.len());
+        for RawEntry {
+            path,
+            mut status,
+            src_oid,
+        } in entries
+        {
+            let (mut additions, mut deletions) = stats.get(&path).copied().unwrap_or((0, 0));
+            // Removed from the index but still on disk (`git rm --cached`):
+            // the file existed at the merge-base and exists in the working
+            // tree, so report it once, as Modified, against the disk copy.
+            if status == FileStatus::Deleted && untracked.remove(&path) {
+                status = FileStatus::Modified;
+                if same_blob(worktree, &path, &src_oid)? {
+                    (additions, deletions) = (0, 0);
+                } else {
+                    additions = untracked_line_count(&worktree.join(&path));
+                }
+            }
+            files.push(changed(path, status, additions, deletions));
+        }
+        for path in untracked {
             let additions = untracked_line_count(&worktree.join(&path));
-            files.push(ChangedFile {
-                path,
-                status: FileStatus::Untracked,
-                additions,
-                deletions: 0,
-                agents: Vec::new(),
-                uncertain: false,
-            });
+            files.push(changed(path, FileStatus::Untracked, additions, 0));
         }
 
         files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -482,7 +553,19 @@ impl GitBackend for CliGit {
     }
 
     fn merge_base(&self, dir: &Path, a: &str, b: &str) -> Result<String> {
-        run_string(dir, &["merge-base", a, b])
+        let args = ["merge-base", a, b];
+        let out = run_raw(dir, &args)?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        // Exit 1 with no output: both revs are valid but share no history.
+        if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+            return Err(GitError::NoMergeBase {
+                a: a.to_string(),
+                b: b.to_string(),
+            });
+        }
+        Err(command_error(dir, &args, &out))
     }
 
     fn merge_check(&self, repo: &Path, target: &str, branch: &str) -> Result<MergeCheck> {
@@ -542,8 +625,9 @@ impl GitBackend for CliGit {
         let merging = run_raw(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])?
             .status
             .success();
-        if merging {
-            run(repo, &["merge", "--abort"])?;
+        if merging && let Err(e) = run(repo, &["merge", "--abort"]) {
+            // Still report the real problem (conflicts) to the caller.
+            eprintln!("vibe-git: merge --abort failed in {}: {e}", repo.display());
         }
         if conflicts.is_empty() {
             Err(command_error(repo, &args, &out))

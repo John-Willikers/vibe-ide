@@ -452,3 +452,113 @@ fn changed_files_ignores_user_color_config() {
         ("modify.txt", &FileStatus::Modified, 1, 0)
     );
 }
+
+#[test]
+fn changed_files_unknown_base_errors() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    let err = CliGit.changed_files(&wt, "no-such-branch").unwrap_err();
+    assert!(matches!(err, GitError::Command { .. }), "{err:?}");
+}
+
+#[test]
+fn changed_files_unrelated_histories_is_no_merge_base() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    git(&repo, &["checkout", "-q", "--orphan", "lonely"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "unrelated"]);
+    let err = CliGit.changed_files(&wt, "lonely").unwrap_err();
+    assert!(
+        matches!(err, GitError::NoMergeBase { ref a, ref b } if a == "lonely" && b == "HEAD"),
+        "{err:?}"
+    );
+    let err = CliGit.merge_base(&repo, "master", "lonely").unwrap_err();
+    assert!(matches!(err, GitError::NoMergeBase { .. }), "{err:?}");
+}
+
+#[test]
+fn changed_files_staged_rename_with_edits_has_counts() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    git(&wt, &["mv", "rename_me.txt", "moved.txt"]);
+    write(&wt, "moved.txt", "one\ntwo\nTHREE\nfour\nfive\nsix\n");
+    git(&wt, &["add", "moved.txt"]);
+    let files = CliGit.changed_files(&wt, "master").unwrap();
+    assert_eq!(files.len(), 1, "{files:#?}");
+    let f = &files[0];
+    assert_eq!(
+        (f.path.as_str(), &f.status, f.additions, f.deletions),
+        (
+            "moved.txt",
+            &FileStatus::Renamed {
+                from: "rename_me.txt".into()
+            },
+            2,
+            1
+        )
+    );
+}
+
+#[test]
+fn changed_files_big_untracked_file_counts_zero() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    write(&wt, "big.txt", "a\n".repeat(9 * 1024 * 1024 / 2 + 1));
+    // A NUL after the first 8 KiB doesn't make a file binary.
+    let mut late_nul = "x\n".repeat(5000).into_bytes();
+    late_nul.extend_from_slice(b"\0\n");
+    write(&wt, "late_nul.txt", late_nul);
+    let files = CliGit.changed_files(&wt, "master").unwrap();
+    let f = find(&files, "big.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Untracked, 0, 0)
+    );
+    assert_eq!(find(&files, "late_nul.txt").additions, 5001);
+}
+
+#[test]
+fn changed_files_rm_cached_reported_once_as_modified() {
+    let (_tmp, _repo, wt) = repo_with_worktree();
+    // Untracked but byte-identical to base.
+    git(&wt, &["rm", "-q", "--cached", "keep.txt"]);
+    // Untracked and rewritten.
+    git(&wt, &["rm", "-q", "--cached", "modify.txt"]);
+    write(&wt, "modify.txt", "new1\nnew2\n");
+    let files = CliGit.changed_files(&wt, "master").unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["keep.txt", "modify.txt"]);
+    let f = find(&files, "keep.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Modified, 0, 0)
+    );
+    let f = find(&files, "modify.txt");
+    assert_eq!(
+        (&f.status, f.additions, f.deletions),
+        (&FileStatus::Modified, 2, 3)
+    );
+}
+
+#[test]
+fn create_worktree_rejects_relative_path() {
+    let (_tmp, repo) = new_repo();
+    let err = CliGit
+        .create_worktree(&repo, Path::new("rel/wt"), "s1", "master")
+        .unwrap_err();
+    assert!(matches!(err, GitError::RelativePath(_)), "{err:?}");
+    assert!(git(&repo, &["branch", "--list", "s1"]).trim().is_empty());
+}
+
+#[test]
+fn remove_worktree_safe_delete_of_unmerged_branch_errors_untouched() {
+    let (_tmp, repo, wt) = repo_with_worktree();
+    write(&wt, "new.txt", "hi\n");
+    commit_all(&wt, "unmerged work");
+    let err = CliGit
+        .remove_worktree(&repo, &wt, Some("s1"), false)
+        .unwrap_err();
+    assert!(
+        matches!(err, GitError::BranchNotMerged(ref b) if b == "s1"),
+        "{err:?}"
+    );
+    // Nothing destroyed: worktree and branch still there.
+    assert!(wt.join("new.txt").exists());
+    git(&repo, &["show-ref", "--verify", "refs/heads/s1"]);
+}
