@@ -542,6 +542,18 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The agent moved back into the terminal (chat → console switch):
+    /// like a restart, the new process's stream is attached afresh.
+    pub fn reattach(&mut self, cx: &mut Context<Self>) {
+        self.model.feed(stream::RESTART_MODE_RESET);
+        self.mouse = MouseState::default();
+        self.session_gone = false;
+        self.sent_size = None;
+        let since = self.stream.next();
+        self.attach(since, cx);
+        cx.notify();
+    }
+
     /// The session's run state changed (exited, or restarted).
     pub fn set_exited(&mut self, exited: bool, cx: &mut Context<Self>) {
         if self.exited == exited {

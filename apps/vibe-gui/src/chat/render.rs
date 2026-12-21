@@ -1,0 +1,770 @@
+//! Drawing the conversation: one list row per [`Row`] (row 0 is the
+//! "earlier messages" header), assistant messages as markdown with tool
+//! cards, and sub-agent threads nested under their Task card.
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FontWeight, Hsla, SharedString, Window, div, img, px, relative};
+use gpui_component::{
+    ActiveTheme, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    clipboard::Clipboard,
+    h_flex,
+    shimmer::ShimmerText,
+    spinner::Spinner,
+    text::TextView,
+    v_flex,
+};
+use gpui_kit_assets::IconName as Lucide;
+
+use super::ChatView;
+use super::ChatViewEvent;
+use super::logic;
+use super::model::{AssistantMsg, Part, Row, ToolCall, Transcript, TurnFooter, UserMsg};
+use super::tools::{self, ToolKind};
+use crate::workspace::MONO;
+
+/// Width of the conversation column.
+pub const COLUMN: f32 = 780.;
+/// Result lines shown before "Show more".
+const RESULT_LINES: usize = 12;
+/// Nesting depth past which sub-agent threads stop indenting.
+const MAX_DEPTH: usize = 4;
+
+pub(super) fn tool_icon(kind: ToolKind) -> Icon {
+    let name = match kind {
+        ToolKind::Shell => Lucide::SquareTerminal,
+        ToolKind::Edit => Lucide::FilePen,
+        ToolKind::Read => Lucide::FileText,
+        ToolKind::Search => Lucide::Search,
+        ToolKind::Agent => Lucide::Bot,
+        ToolKind::Web => Lucide::Globe,
+        ToolKind::Todo => Lucide::ListTodo,
+        ToolKind::Mcp => Lucide::Plug,
+        ToolKind::Other => Lucide::Wrench,
+    };
+    Icon::new(name)
+}
+
+/// The centered conversation column.
+pub(super) fn column(child: impl IntoElement) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(div().w_full().max_w(px(COLUMN)).min_w_0().child(child))
+}
+
+impl ChatView {
+    /// List row `ix`: 0 is the header, then the transcript's rows.
+    pub(super) fn render_list_row(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if ix == 0 {
+            return self.render_header_row(cx);
+        }
+        let row_ix = ix - 1;
+        let Some(row) = self.log.transcript().rows().get(row_ix).cloned() else {
+            return div().into_any_element();
+        };
+        let body = match row {
+            Row::User(u) => self.render_user(&u, cx),
+            Row::Assistant { id, continued } => self.render_assistant(&id, continued, window, cx),
+            Row::Turn(f) => self.render_footer(&f, cx),
+            Row::Error(e) => self.render_error(&e, cx),
+            Row::Status(s) => {
+                let theme = cx.theme();
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .italic()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(IconName::Info).xsmall())
+                    .child(s)
+                    .into_any_element()
+            }
+        };
+        column(body).into_any_element()
+    }
+
+    fn render_header_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        if self.history.loading_older {
+            return column(
+                h_flex()
+                    .justify_center()
+                    .gap_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("Loading earlier messages…"),
+            )
+            .into_any_element();
+        }
+        if self.log.has_more() {
+            // Scrolled to the top: fetch the page before.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| this.fetch_older(cx));
+            })
+            .detach();
+            return column(
+                h_flex().justify_center().py_1().child(
+                    Button::new("chat-older")
+                        .ghost()
+                        .xsmall()
+                        .label("Load earlier messages")
+                        .on_click(cx.listener(|this, _, _, cx| this.fetch_older(cx))),
+                ),
+            )
+            .into_any_element();
+        }
+        div().h(px(8.)).into_any_element()
+    }
+
+    fn render_user(&mut self, u: &UserMsg, cx: &mut Context<Self>) -> AnyElement {
+        let thumbs: Vec<_> = u
+            .images
+            .iter()
+            .enumerate()
+            .map(|(i, im)| self.thumb(&u.id, i, &im.media_type, &im.data))
+            .collect();
+        let theme = cx.theme();
+        let mut col = v_flex().w_full().items_end().gap_1p5();
+        if !thumbs.is_empty() {
+            col = col.child(h_flex().gap_2().flex_wrap().justify_end().children(
+                thumbs.into_iter().map(|t| {
+                    div()
+                        .size(px(112.))
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(img(t).size_full().object_fit(gpui::ObjectFit::Cover))
+                }),
+            ));
+        }
+        if !u.files.is_empty() {
+            col = col.child(
+                h_flex().gap_1p5().flex_wrap().justify_end().children(
+                    u.files
+                        .iter()
+                        .map(|(name, _)| file_chip(name, theme.secondary, theme.border, cx)),
+                ),
+            );
+        }
+        if !u.text.is_empty() {
+            col = col.child(
+                div()
+                    .max_w(relative(0.85))
+                    .px_4()
+                    .py_2p5()
+                    .rounded(px(18.))
+                    .bg(theme.secondary)
+                    .text_color(theme.foreground)
+                    .line_height(relative(1.5))
+                    .child(u.text.clone()),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn render_assistant(
+        &mut self,
+        id: &str,
+        continued: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.log.transcript();
+        let Some(m) = t.message(id) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let header = (!continued).then(|| {
+            h_flex()
+                .gap_2()
+                .mb_1()
+                .child(
+                    div()
+                        .size(px(22.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(claude_tint().opacity(0.18))
+                        .child(
+                            Icon::new(Lucide::Sparkles)
+                                .size(px(13.))
+                                .text_color(claude_tint()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Claude"),
+                )
+                .when(!m.model.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(m.model.clone()),
+                    )
+                })
+        });
+        let body = self.render_message_body(t, m, 0, window, cx);
+        v_flex()
+            .w_full()
+            .gap_2()
+            .when(continued, |el| el.mt(px(-16.)))
+            .children(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// A message's parts (text, thinking, tools), plus the streaming dot.
+    fn render_message_body(
+        &self,
+        t: &Transcript,
+        m: &AssistantMsg,
+        depth: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let last = m.parts.len().saturating_sub(1);
+        let mut col = v_flex().w_full().min_w_0().gap_2p5();
+        for (i, part) in m.parts.iter().enumerate() {
+            let live = m.streaming && i == last;
+            col = col.child(match part {
+                Part::Text(text) => self.render_markdown(&m.id, i, text, live, cx),
+                Part::Thinking(text) => self.render_thinking(m, i, text, live, cx),
+                Part::Tool(tid) => match t.tool(tid) {
+                    Some(call) => self.render_tool(t, call, depth, window, cx),
+                    None => div().into_any_element(),
+                },
+            });
+        }
+        let waiting = m.streaming
+            && !matches!(m.parts.last(), Some(Part::Thinking(_)))
+            && !matches!(m.parts.last(), Some(Part::Tool(id)) if t.tool(id).is_some_and(ToolCall::is_running));
+        if waiting {
+            col = col.child(crate::badges::pulsing(
+                SharedString::from(format!("caret-{}", m.id)),
+                div().size(px(9.)).rounded_full().bg(claude_tint()),
+            ));
+        }
+        if m.parts.is_empty() && !m.streaming {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .italic()
+                    .text_color(muted)
+                    .child("(no output)"),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn render_markdown(
+        &self,
+        msg: &str,
+        part: usize,
+        text: &str,
+        live: bool,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("md-{msg}-{part}"));
+        div()
+            .w_full()
+            .min_w_0()
+            .line_height(relative(1.6))
+            .child(
+                TextView::markdown(id, text.to_string())
+                    .selectable(true)
+                    .stream_fade(live)
+                    .code_block_actions(|code, _, _| {
+                        Clipboard::new("copy-code")
+                            .value(code.code())
+                            .tooltip("Copy")
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_thinking(
+        &self,
+        m: &AssistantMsg,
+        part: usize,
+        text: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        if live {
+            return h_flex()
+                .gap_2()
+                .text_sm()
+                .child(
+                    Icon::new(Lucide::Brain)
+                        .small()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    ShimmerText::new("Thinking…")
+                        .id(SharedString::from(format!("think-{}-{part}", m.id))),
+                )
+                .into_any_element();
+        }
+        let key: SharedString = format!("think:{}:{part}", m.id).into();
+        let open = self.expanded.contains(&key);
+        let has_text = !text.trim().is_empty();
+        let row = m.row;
+        let toggle_key = key.clone();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id(key.clone())
+                    .gap_1p5()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .when(has_text, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_expanded(toggle_key.clone(), row, cx)
+                            }))
+                    })
+                    .child(Icon::new(Lucide::Brain).small())
+                    .child("Thought")
+                    .when(has_text, |el| {
+                        el.child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall(),
+                        )
+                    }),
+            )
+            .when(open && has_text, |el| {
+                el.child(
+                    div()
+                        .pl_3()
+                        .ml_1p5()
+                        .border_l_2()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .italic()
+                        .text_color(theme.muted_foreground)
+                        .child(text.to_string()),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_tool(
+        &self,
+        t: &Transcript,
+        call: &ToolCall,
+        depth: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let s = tools::summarize(&call.name, &call.input_json, &self.worktree);
+        let key: SharedString = format!("tool:{}", call.id).into();
+        let open = self.expanded.contains(&key);
+        let row = call.row;
+        let (status, status_tip): (AnyElement, &str) = match (&call.result, call.abandoned) {
+            (Some(r), _) if r.is_error => (
+                Icon::new(IconName::CircleX)
+                    .small()
+                    .text_color(theme.danger)
+                    .into_any_element(),
+                "Failed",
+            ),
+            (Some(_), _) => (
+                Icon::new(IconName::Check)
+                    .small()
+                    .text_color(theme.success)
+                    .into_any_element(),
+                "Done",
+            ),
+            (None, true) => (
+                Icon::new(IconName::Ban)
+                    .small()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element(),
+                "Stopped",
+            ),
+            (None, false) => (Spinner::new().small().into_any_element(), "Running"),
+        };
+        let toggle_key = key.clone();
+        let detail: AnyElement = match s.file.clone() {
+            Some(path) => div()
+                .id(SharedString::from(format!("tool-file-{}", call.id)))
+                .min_w_0()
+                .truncate()
+                .font_family(MONO)
+                .text_xs()
+                .text_color(theme.link)
+                .cursor_pointer()
+                .hover(|st| st.underline())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ChatViewEvent::OpenDiff(path.clone()))
+                }))
+                .child(s.detail.clone())
+                .into_any_element(),
+            None => div()
+                .min_w_0()
+                .truncate()
+                .font_family(MONO)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(s.detail.clone())
+                .into_any_element(),
+        };
+        let header =
+            h_flex()
+                .id(key.clone())
+                .w_full()
+                .h(px(32.))
+                .px_2p5()
+                .gap_2()
+                .cursor_pointer()
+                .rounded_lg()
+                .hover(|st| st.bg(theme.secondary_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_expanded(toggle_key.clone(), row, cx)
+                }))
+                .child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+                )
+                .child(tool_icon(s.kind).small().text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(s.title.clone()),
+                )
+                .child(div().flex_1().min_w_0().child(detail))
+                .when_some(s.agent.clone(), |el, agent| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .bg(theme.info.opacity(0.15))
+                            .text_color(theme.info)
+                            .child(agent),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tool-status-{}", call.id)))
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(status_tip).build(window, cx)
+                        })
+                        .child(status),
+                );
+        let mut card = v_flex()
+            .w_full()
+            .min_w_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.35))
+            .child(header);
+        if open {
+            card = card.child(self.render_tool_details(call, cx));
+        }
+        if !call.children.is_empty() {
+            card = card.child(self.render_sub_thread(t, call, depth, window, cx));
+        }
+        card.into_any_element()
+    }
+
+    fn render_tool_details(&self, call: &ToolCall, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let input = tools::pretty_input(&call.name, &call.input_json);
+        let is_bash = call.name == "Bash";
+        let more_key: SharedString = format!("more:{}", call.id).into();
+        let show_all = self.expanded.contains(&more_key);
+        let row = call.row;
+        let section = |label: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(label)
+        };
+        let code_box = |text: String, color: Hsla| {
+            div()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_2()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .font_family(MONO)
+                .text_xs()
+                .text_color(color)
+                .line_height(relative(1.45))
+                .child(text)
+        };
+        let mut body = v_flex()
+            .w_full()
+            .px_3()
+            .pb_3()
+            .pt_1()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.6))
+            .child(section(if is_bash { "Command" } else { "Input" }))
+            .child(code_box(
+                if is_bash { format!("$ {input}") } else { input },
+                theme.foreground,
+            ));
+        match &call.result {
+            Some(r) => {
+                let (shown, cut) = if show_all {
+                    (r.text.as_str(), false)
+                } else {
+                    tools::truncate_lines(&r.text, RESULT_LINES)
+                };
+                let total = r.text.lines().count();
+                let shown = if shown.is_empty() { "(empty)" } else { shown };
+                body = body
+                    .child(section(if r.is_error { "Error" } else { "Result" }))
+                    .child(code_box(
+                        shown.to_string(),
+                        if r.is_error {
+                            theme.danger
+                        } else {
+                            theme.foreground.opacity(0.85)
+                        },
+                    ));
+                if cut || show_all {
+                    let k = more_key.clone();
+                    body = body.child(
+                        Button::new(SharedString::from(format!("more-{}", call.id)))
+                            .ghost()
+                            .xsmall()
+                            .label(if show_all {
+                                "Show less".to_string()
+                            } else {
+                                format!("Show all {total} lines")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_expanded(k.clone(), row, cx)
+                            })),
+                    );
+                }
+            }
+            None if call.abandoned => {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .italic()
+                        .text_color(theme.muted_foreground)
+                        .child("Stopped before it finished."),
+                );
+            }
+            None => {
+                body = body.child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().xsmall())
+                        .child("Running…"),
+                );
+            }
+        }
+        body.into_any_element()
+    }
+
+    /// A Task/Agent call's sub-agent messages: collapsed to a count by
+    /// default, indented when open.
+    fn render_sub_thread(
+        &self,
+        t: &Transcript,
+        call: &ToolCall,
+        depth: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let key: SharedString = format!("sub:{}", call.id).into();
+        let open = self.expanded.contains(&key);
+        let steps = t.sub_steps(&call.id);
+        let row = call.row;
+        let running = call.is_running();
+        let k = key.clone();
+        let toggle = h_flex()
+            .id(key.clone())
+            .px_3()
+            .py_1p5()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.6))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme.foreground))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(k.clone(), row, cx)))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .child(format!(
+                "{steps} step{}{}",
+                if steps == 1 { "" } else { "s" },
+                if running { " so far" } else { "" }
+            ));
+        let mut col = v_flex().w_full().child(toggle);
+        if open {
+            let mut thread = v_flex()
+                .gap_3()
+                .py_2()
+                .pr_3()
+                .pl_3()
+                .ml_3()
+                .mb_2()
+                .border_l_2()
+                .border_color(theme.info.opacity(0.4));
+            for mid in &call.children {
+                if let Some(m) = t.message(mid) {
+                    thread = thread.child(self.render_message_body(
+                        t,
+                        m,
+                        (depth + 1).min(MAX_DEPTH),
+                        window,
+                        cx,
+                    ));
+                }
+            }
+            col = col.child(thread);
+        }
+        col.into_any_element()
+    }
+
+    fn render_footer(&self, f: &TurnFooter, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let r = &f.result;
+        // The session's first turn (the whole log is loaded): its total is
+        // its cost.
+        let delta = f.cost_delta_micros.or(r
+            .cost_usd_micros
+            .filter(|_| f.first && !self.log.has_more()));
+        let parts = logic::footer_parts(r, delta);
+        let (icon, color) = if r.interrupted {
+            (IconName::Ban, theme.warning)
+        } else if r.is_error {
+            (IconName::CircleX, theme.danger)
+        } else {
+            (IconName::CircleCheck, theme.muted_foreground)
+        };
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(Icon::new(icon).xsmall().text_color(color))
+            .child(parts.join("  ·  "))
+            .when(r.interrupted, |el| {
+                el.child(badge("Interrupted", theme.warning))
+            })
+            .when(r.is_error && !r.interrupted, |el| {
+                el.child(badge(r.subtype.replace('_', " "), theme.danger))
+            })
+            .into_any_element()
+    }
+
+    fn render_error(&self, e: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(theme.danger.opacity(0.12))
+            .border_1()
+            .border_color(theme.danger.opacity(0.45))
+            .text_sm()
+            .child(
+                div().pt_0p5().child(
+                    Icon::new(IconName::CircleX)
+                        .small()
+                        .text_color(theme.danger),
+                ),
+            )
+            .child(div().flex_1().min_w_0().child(e.to_string()))
+            .into_any_element()
+    }
+}
+
+/// Claude's accent (the orange of its mark).
+pub(super) fn claude_tint() -> Hsla {
+    gpui::hsla(15. / 360., 0.63, 0.6, 1.)
+}
+
+fn badge(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .bg(color.opacity(0.15))
+        .text_color(color)
+        .child(text.into())
+}
+
+pub(super) fn file_chip(
+    name: &str,
+    bg: Hsla,
+    border: Hsla,
+    cx: &Context<ChatView>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    h_flex()
+        .h(px(28.))
+        .px_2p5()
+        .gap_1p5()
+        .rounded_lg()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .child(
+            Icon::new(IconName::File)
+                .xsmall()
+                .text_color(theme.muted_foreground),
+        )
+        .child(div().max_w(px(220.)).truncate().child(name.to_string()))
+}

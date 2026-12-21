@@ -814,13 +814,15 @@ impl Render for VibeApp {
 /// Start the gpui app and open the main window. Blocks until the app quits.
 pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        // Every Lucide icon: the chat uses some beyond the default set.
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx: &mut App| {
             // Before any window or notification (Windows AppUserModelID,
             // the name OS notifications show).
             cx.set_app_identity("vibe-ide", "Vibe IDE");
             gpui_component::init(cx);
             crate::terminal::init(cx);
+            crate::chat::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
             cx.open_window(

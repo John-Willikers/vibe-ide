@@ -203,8 +203,11 @@ impl Workspace {
         self.merge_panel = None;
         let reconnected = backend.is_some();
         self.backend = backend;
-        // Terminals re-attach from their last offsets.
+        // Terminals re-attach from their last offsets; chats re-sync.
         self.terminals.set_backend(self.backend.clone(), cx);
+        for v in self.session_views.values() {
+            v.update(cx, |v, cx| v.set_backend(cx));
+        }
         self.center_set_backend(cx);
         self.resync_task = None;
         if reconnected {
@@ -285,6 +288,15 @@ impl Workspace {
                     event: AgentEvent::Notification { message, .. },
                 } => {
                     self.notices.insert(session_id.clone(), message.clone());
+                }
+                ServerMsg::ChatEvent {
+                    session_id,
+                    seq,
+                    event,
+                } => {
+                    if let Some(v) = self.session_views.get(session_id) {
+                        v.update(cx, |v, cx| v.on_chat_event(*seq, event.clone(), cx));
+                    }
                 }
                 _ => {}
             }
@@ -514,10 +526,41 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            SessionViewEvent::OpenDiff(id, path) => {
+                if this.selected.as_deref() == Some(id.as_str()) {
+                    this.open_diff(crate::diff_view::DiffTarget::File(path.clone()), cx);
+                }
+            }
+            SessionViewEvent::Error(msg) => this.toast_later(msg.clone(), cx),
         })
         .detach();
         self.session_views.insert(s.id.clone(), view.clone());
         view
+    }
+
+    /// Console ⇄ Chat for the selected session (Ctrl+Shift+J, the header
+    /// toggle). The center goes back to the session.
+    pub(super) fn toggle_selected_view(
+        &mut self,
+        to: Option<vibe_proto::ViewMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.session_views.get(id))
+            .cloned()
+        else {
+            return;
+        };
+        if !matches!(self.center, Center::Session) {
+            self.center = Center::Session;
+        }
+        v.update(cx, |v, cx| match to {
+            Some(to) => v.request_view(to, cx),
+            None => v.toggle_view(cx),
+        });
+        cx.notify();
     }
 
     /// Show an error toast. Works from any context (deferred to the window).
@@ -546,6 +589,9 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .relative()
+            .on_action(cx.listener(|this, _: &crate::chat::ToggleChatView, _, cx| {
+                this.toggle_selected_view(None, cx)
+            }))
             .child(header)
             .child(
                 div().flex_1().min_h_0().child(
