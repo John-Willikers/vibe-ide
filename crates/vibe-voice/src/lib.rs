@@ -1,14 +1,43 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Push-to-talk voice input for Vibe IDE: microphone capture and
+//! speech-to-text. GUI-independent; everything here is blocking or runs on
+//! its own threads, so drive it from a background task.
+//!
+//! ```no_run
+//! use vibe_voice::{Recorder, VoiceConfig, transcriber};
+//!
+//! let rec = Recorder::start(None)?;          // mic button pressed
+//! let meter = rec.meter();                   // poll meter.level() for the UI
+//! # std::thread::sleep(std::time::Duration::from_secs(2));
+//! let audio = rec.stop()?;                   // mic button released
+//! let stt = transcriber(&VoiceConfig::default())?;
+//! let text = stt.transcribe(&audio)?;        // background thread: blocks
+//! # let _ = (meter, text);
+//! # Ok::<(), vibe_voice::VoiceError>(())
+//! ```
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod capture;
+mod config;
+mod cpal_source;
+pub mod dsp;
+mod error;
+mod recording;
+mod transcribe;
+#[cfg(feature = "local-whisper")]
+mod whisper;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use capture::{
+    AudioSink, AudioSource, DEFAULT_MAX_DURATION, LevelMeter, Recorder, RecorderOptions,
+    SourceHandle, ToneSource,
+};
+pub use config::{
+    OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider, resolve_api_key, transcriber,
+};
+pub use cpal_source::{CpalSource, InputDevice, list_input_devices};
+pub use error::{Result, VoiceError};
+pub use recording::{Recording, SAMPLE_RATE, encode_wav_i16};
+pub use transcribe::{
+    DEFAULT_TIMEOUT, GROQ_BASE_URL, GROQ_MODEL, OPENAI_BASE_URL, OPENAI_MODEL,
+    OpenAiCompatTranscriber, Transcriber,
+};
+#[cfg(feature = "local-whisper")]
+pub use whisper::WhisperTranscriber;
