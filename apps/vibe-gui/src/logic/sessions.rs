@@ -103,31 +103,104 @@ pub fn apply_update(list: &mut Vec<SessionInfo>, info: SessionInfo, project_id: 
 
 /// Which tab to select after the list changed: keep `selected` if still
 /// there; else the tab that took its place (or the one before it when it
-/// was last); else the first tab.
+/// was last); else the first tab. `previous` is the tab order (ids) before
+/// the change.
 pub fn reselect(
     selected: Option<&str>,
-    previous: &[SessionInfo],
+    previous: &[String],
     current: &[SessionInfo],
 ) -> Option<String> {
     if let Some(sel) = selected {
         if current.iter().any(|s| s.id == sel) {
             return Some(sel.to_string());
         }
-        if let Some(old_ix) = previous.iter().position(|s| s.id == sel) {
+        if let Some(old_ix) = previous.iter().position(|id| id == sel) {
+            let alive = |id: &&String| current.iter().any(|c| &c.id == *id);
             // Nearest surviving neighbour: later ones first, then earlier.
-            let after = previous[old_ix + 1..]
-                .iter()
-                .find(|p| current.iter().any(|c| c.id == p.id));
-            let before = previous[..old_ix]
-                .iter()
-                .rev()
-                .find(|p| current.iter().any(|c| c.id == p.id));
-            if let Some(s) = after.or(before) {
-                return Some(s.id.clone());
+            let after = previous[old_ix + 1..].iter().find(alive);
+            let before = previous[..old_ix].iter().rev().find(alive);
+            if let Some(id) = after.or(before) {
+                return Some(id.clone());
             }
         }
     }
     current.first().map(|s| s.id.clone())
+}
+
+/// The tab order as ids (cheap snapshot for [`reselect`]).
+pub fn tab_ids(sessions: &[SessionInfo]) -> Vec<String> {
+    sessions.iter().map(|s| s.id.clone()).collect()
+}
+
+/// Orders request replies against pushes. `SessionInfo` has no version,
+/// so a reply (to `RestartSession`, `ListSessions`, ...) may carry an
+/// older view of a session than a `SessionUpdated` push that arrived
+/// while the request was in flight. Take a [`stamp`](Self::stamp) when
+/// sending; [`mark`](Self::mark) every session whose state was updated;
+/// a reply's info for a session marked after its stamp is stale.
+#[derive(Debug, Default, Clone)]
+pub struct UpdateClock {
+    now: u64,
+    last: HashMap<String, u64>,
+}
+
+impl UpdateClock {
+    /// Stamp for a request about to be sent.
+    pub fn stamp(&self) -> u64 {
+        self.now
+    }
+
+    /// `id`'s state was just updated (from a push or an accepted reply).
+    pub fn mark(&mut self, id: &str) {
+        self.now += 1;
+        self.last.insert(id.to_string(), self.now);
+    }
+
+    /// True if `id` was updated after `stamp` was taken.
+    pub fn is_stale(&self, id: &str, stamp: u64) -> bool {
+        self.last.get(id).is_some_and(|&t| t > stamp)
+    }
+
+    pub fn forget(&mut self, id: &str) {
+        self.last.remove(id);
+    }
+}
+
+/// Merge a `ListSessions` reply (requested at `stamp`) into the current
+/// tabs: sessions updated since the request keep their current state
+/// (including ones created meanwhile, which the reply may not know yet,
+/// and ones that ended meanwhile, which stay gone); everything else comes
+/// from the reply.
+pub fn merge_reply_list(
+    current: &[SessionInfo],
+    reply: Vec<SessionInfo>,
+    project_id: &str,
+    clock: &UpdateClock,
+    stamp: u64,
+) -> Vec<SessionInfo> {
+    let mut out: Vec<SessionInfo> = tab_sessions(reply, project_id)
+        .into_iter()
+        .filter_map(|s| {
+            if clock.is_stale(&s.id, stamp) {
+                current.iter().find(|c| c.id == s.id).cloned()
+            } else {
+                Some(s)
+            }
+        })
+        .collect();
+    for c in current {
+        if clock.is_stale(&c.id, stamp) && !out.iter().any(|o| o.id == c.id) {
+            out.push(c.clone());
+        }
+    }
+    sort_sessions(&mut out);
+    out
+}
+
+/// True when an update changes the session's changed-files list (the
+/// explorer then needs a refresh).
+pub fn files_changed(old: Option<&SessionInfo>, new: &SessionInfo) -> bool {
+    old.is_none_or(|o| o.files != new.files)
 }
 
 /// "Session N" numbers that never change or get reused while the
@@ -241,11 +314,11 @@ pub(crate) mod tests {
 
     #[test]
     fn reselect_keeps_or_moves_to_a_neighbour() {
-        let prev = vec![
+        let prev = tab_ids(&[
             session("a", "p", 1),
             session("b", "p", 2),
             session("c", "p", 3),
-        ];
+        ]);
         let cur = vec![session("a", "p", 1), session("c", "p", 3)];
         assert_eq!(reselect(Some("a"), &prev, &cur).as_deref(), Some("a"));
         // b closed: the next tab takes over
@@ -256,6 +329,78 @@ pub(crate) mod tests {
         // nothing selected yet: first tab
         assert_eq!(reselect(None, &[], &cur).as_deref(), Some("a"));
         assert_eq!(reselect(Some("a"), &prev, &[]), None);
+    }
+
+    #[test]
+    fn clock_flags_replies_older_than_a_push() {
+        let mut c = UpdateClock::default();
+        c.mark("a");
+        let stamp = c.stamp(); // request sent
+        assert!(!c.is_stale("a", stamp));
+        assert!(!c.is_stale("never", stamp));
+        c.mark("a"); // push arrives while the request is in flight
+        assert!(c.is_stale("a", stamp));
+        assert!(!c.is_stale("b", stamp));
+        assert!(!c.is_stale("a", c.stamp()), "a later request is fresh");
+        c.forget("a");
+        assert!(!c.is_stale("a", stamp));
+    }
+
+    #[test]
+    fn list_reply_keeps_newer_local_state() {
+        let mut clock = UpdateClock::default();
+        let mut a_old = session("a", "p", 1);
+        a_old.status = SessionStatus::Working;
+        let b = session("b", "p", 2);
+        let stamp = clock.stamp(); // ListSessions sent
+        // meanwhile: a went idle (push), c was created (reply to create)
+        let mut a_new = session("a", "p", 1);
+        a_new.status = SessionStatus::Idle;
+        clock.mark("a");
+        let c = session("c", "p", 3);
+        clock.mark("c");
+        let current = vec![a_new.clone(), b.clone(), c.clone()];
+        // the reply predates both
+        let reply = vec![a_old, b.clone(), session("z", "other", 0)];
+        let merged = merge_reply_list(&current, reply, "p", &clock, stamp);
+        assert_eq!(ids(&merged), ["a", "b", "c"]);
+        assert_eq!(merged[0].status, SessionStatus::Idle);
+
+        // a session that ended after the request stays gone
+        // (d's Ended push was applied: marked, and absent from `current`)
+        let stamp = clock.stamp();
+        clock.mark("d");
+        let merged = merge_reply_list(
+            std::slice::from_ref(&b),
+            vec![b.clone(), session("d", "p", 4)],
+            "p",
+            &clock,
+            stamp,
+        );
+        assert_eq!(ids(&merged), ["b"]);
+        // a fresh reply wins over what we had
+        let mut b2 = b.clone();
+        b2.title = Some("t".into());
+        let merged = merge_reply_list(&[b], vec![b2], "p", &clock, clock.stamp());
+        assert_eq!(merged[0].title.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn files_change_detection() {
+        let a = session("a", "p", 1);
+        assert!(files_changed(None, &a));
+        let mut a2 = a.clone();
+        a2.status = SessionStatus::Idle;
+        assert!(!files_changed(Some(&a), &a2), "status only");
+        a2.files.push(vibe_proto::ChangedFile {
+            path: "x".into(),
+            status: vibe_proto::FileStatus::Untracked,
+            additions: 1,
+            deletions: 0,
+            agents: vec![],
+            uncertain: false,
+        });
+        assert!(files_changed(Some(&a), &a2));
     }
 
     #[test]

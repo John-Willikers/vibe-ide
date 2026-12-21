@@ -5,7 +5,9 @@
 //!
 //! Paths are relative to the scope root, `/`-separated; `""` is the root.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use vibe_proto::DirEntry;
 
@@ -44,6 +46,8 @@ pub struct ExplorerTree {
     /// Folders with a listing in flight.
     loading: HashSet<String>,
     errors: HashMap<String, String>,
+    /// [`ExplorerTree::rows`], until the next change.
+    rows_cache: RefCell<Option<Rc<Vec<Row>>>>,
 }
 
 /// `parent/name`, or `name` in the root.
@@ -68,14 +72,38 @@ impl ExplorerTree {
         dir.is_empty() || self.expanded.contains(dir)
     }
 
+    fn invalidate(&mut self) {
+        self.rows_cache.get_mut().take();
+    }
+
+    /// Whether `dir` still belongs in the tree: the root, or a folder
+    /// listed in its (loaded) parent. A listing that arrives for a folder
+    /// that has since disappeared is ignored.
+    fn is_known_dir(&self, dir: &str) -> bool {
+        if dir.is_empty() {
+            return true;
+        }
+        let (parent, name) = dir.rsplit_once('/').unwrap_or(("", dir));
+        self.children
+            .get(parent)
+            .is_some_and(|es| es.iter().any(|e| e.is_dir && e.name == name))
+    }
+
     /// Record that a listing of `dir` was requested.
     pub fn start_load(&mut self, dir: &str) {
         self.loading.insert(dir.to_string());
+        self.invalidate();
     }
 
     /// Store a listing. Folders that vanished from it are forgotten
-    /// (with everything below them).
-    pub fn set_children(&mut self, dir: &str, entries: Vec<DirEntry>) {
+    /// (with everything below them). Returns false (and changes nothing)
+    /// when `dir` itself is no longer in the tree.
+    pub fn set_children(&mut self, dir: &str, entries: Vec<DirEntry>) -> bool {
+        if !self.is_known_dir(dir) {
+            self.loading.remove(dir);
+            return false;
+        }
+        self.invalidate();
         self.loading.remove(dir);
         self.errors.remove(dir);
         if let Some(old) = self.children.get(dir) {
@@ -89,12 +117,16 @@ impl ExplorerTree {
             }
         }
         self.children.insert(dir.to_string(), entries);
+        true
     }
 
     /// A listing of `dir` failed.
     pub fn set_error(&mut self, dir: &str, error: String) {
+        self.invalidate();
         self.loading.remove(dir);
-        self.errors.insert(dir.to_string(), error);
+        if self.is_known_dir(dir) {
+            self.errors.insert(dir.to_string(), error);
+        }
     }
 
     fn forget_below(&mut self, dir: &str) {
@@ -111,6 +143,7 @@ impl ExplorerTree {
         if dir.is_empty() {
             return Toggle::Expanded;
         }
+        self.invalidate();
         if self.expanded.remove(dir) {
             return Toggle::Collapsed;
         }
@@ -143,11 +176,17 @@ impl ExplorerTree {
         out
     }
 
-    /// The rows to render, depth-first in listing order.
-    pub fn rows(&self) -> Vec<Row> {
-        let mut out = Vec::new();
-        self.push_rows("", 0, &mut out);
-        out
+    /// The rows to render, depth-first in listing order. Cached until the
+    /// tree changes, so rendering doesn't rebuild them every frame.
+    pub fn rows(&self) -> Rc<Vec<Row>> {
+        self.rows_cache
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let mut out = Vec::new();
+                self.push_rows("", 0, &mut out);
+                Rc::new(out)
+            })
+            .clone()
     }
 
     fn push_rows(&self, dir: &str, depth: usize, out: &mut Vec<Row>) {
@@ -203,7 +242,42 @@ mod tests {
     }
 
     fn paths(t: &ExplorerTree) -> Vec<(String, usize)> {
-        t.rows().into_iter().map(|r| (r.path, r.depth)).collect()
+        t.rows().iter().map(|r| (r.path.clone(), r.depth)).collect()
+    }
+
+    #[test]
+    fn listing_for_a_vanished_folder_is_ignored() {
+        let mut t = ExplorerTree::default();
+        t.set_children("", vec![d("a")]);
+        t.toggle("a");
+        t.start_load("a");
+        // "a" disappears before its listing arrives
+        assert!(t.set_children("", vec![f("x")]));
+        assert!(!t.set_children("a", vec![f("ghost")]));
+        assert!(!t.is_loaded("a") && !t.is_loading("a"));
+        assert_eq!(paths(&t), [("x".to_string(), 0)]);
+        // nor for a folder whose parent was never listed
+        assert!(!t.set_children("p/q", vec![]));
+        t.set_error("p/q", "nope".into());
+        assert_eq!(t.rows().len(), 1);
+    }
+
+    #[test]
+    fn rows_are_cached_until_a_change() {
+        let mut t = ExplorerTree::default();
+        t.set_children("", vec![d("a"), f("b")]);
+        let r1 = t.rows();
+        assert!(Rc::ptr_eq(&r1, &t.rows()), "unchanged tree: same rows");
+        t.toggle("a");
+        let r2 = t.rows();
+        assert!(!Rc::ptr_eq(&r1, &r2));
+        assert!(r2[0].expanded);
+        t.start_load("a");
+        assert!(t.rows()[0].loading);
+        t.set_children("a", vec![f("c")]);
+        assert_eq!(t.rows().len(), 3);
+        t.set_error("a", "x".into());
+        assert_eq!(t.rows()[0].error.as_deref(), Some("x"));
     }
 
     #[test]

@@ -40,14 +40,16 @@ use vibe_proto::{ClientMsg, FileScope, ProjectInfo, ServerMsg, SessionInfo, Sess
 
 use crate::backend::{Backend, error_text};
 use crate::logic::explorer::{ExplorerTree, Row, Toggle};
-use crate::logic::files::{self, FileTone};
-use crate::logic::sessions::{self, SessionNumbers};
+use crate::logic::files::{self, FileTone, Preview};
+use crate::logic::sessions::{self, SessionNumbers, UpdateClock};
 use crate::logic::{Debounce, Generation};
 use crate::modal;
 use crate::session_view::{SessionView, SessionViewEvent, status_dot};
 
 /// Coalesces explorer refreshes triggered by `SessionUpdated`.
 const EXPLORER_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Delay before the second `ListSessions` after a reconnect.
+const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
 /// Height of one explorer row.
 const ROW_H: f32 = 24.;
 const MONO: &str = "DejaVu Sans Mono";
@@ -84,6 +86,7 @@ enum FileBody {
     Loading,
     Text(Entity<EditorState>),
     Binary(u64),
+    TooLarge(u64),
     Error(SharedString),
 }
 
@@ -157,6 +160,21 @@ pub struct Workspace {
     dirty_scopes: HashSet<String>,
     refresh_debounce: Debounce,
     refresh_task: Option<Task<()>>,
+    /// Orders request replies against pushes (see `UpdateClock`).
+    clock: UpdateClock,
+    /// Second `ListSessions` once a reconnect has settled.
+    resync_task: Option<Task<()>>,
+}
+
+/// Where a `SessionInfo` came from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// A daemon push (`SessionUpdated` / `Sessions`) or a local fact:
+    /// always the newest view.
+    Push,
+    /// The reply to a request sent at this clock stamp; ignored for
+    /// sessions updated since.
+    Reply(u64),
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -195,6 +213,8 @@ impl Workspace {
             dirty_scopes: HashSet::new(),
             refresh_debounce: Debounce::default(),
             refresh_task: None,
+            clock: UpdateClock::default(),
+            resync_task: None,
         };
         ws.load_sessions(cx);
         ws.ensure_explorer(cx);
@@ -220,8 +240,20 @@ impl Workspace {
         }
         let reconnected = backend.is_some();
         self.backend = backend;
+        self.resync_task = None;
         if reconnected {
             self.load_sessions(cx);
+            // Pushes that raced the reconnect (e.g. a session created just
+            // before it) are picked up by a second listing once it settles.
+            let token = self.generation.current();
+            self.resync_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RESYNC_AFTER_RECONNECT).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation.is_current(token) {
+                        this.load_sessions(cx);
+                    }
+                });
+            }));
             let keys: Vec<String> = self.trees.keys().cloned().collect();
             self.dirty_scopes.extend(keys);
             self.refresh_dirty(cx);
@@ -238,6 +270,7 @@ impl Workspace {
             project_id: Some(self.project.id.clone()),
         });
         let token = self.generation.current();
+        let stamp = self.clock.stamp();
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
             let _ = this.update(cx, |this, cx| {
@@ -248,7 +281,7 @@ impl Workspace {
                 match reply {
                     Ok(ServerMsg::Sessions(list)) => {
                         this.sessions_error = None;
-                        this.replace_sessions(list, cx);
+                        this.replace_sessions(list, Source::Reply(stamp), cx);
                     }
                     Ok(other) => {
                         this.sessions_error = Some(format!("unexpected reply: {other:?}").into())
@@ -265,15 +298,31 @@ impl Workspace {
     pub fn on_server_msgs(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
         for msg in msgs {
             match msg {
-                ServerMsg::SessionUpdated(info) => self.apply_session(info.clone(), cx),
-                ServerMsg::Sessions(list) => self.replace_sessions(list.clone(), cx),
+                ServerMsg::SessionUpdated(info) => {
+                    self.apply_session(info.clone(), Source::Push, cx)
+                }
+                ServerMsg::Sessions(list) => self.replace_sessions(list.clone(), Source::Push, cx),
                 _ => {}
             }
         }
     }
 
-    fn replace_sessions(&mut self, all: Vec<SessionInfo>, cx: &mut Context<Self>) {
-        let next = sessions::tab_sessions(all, &self.project.id);
+    fn replace_sessions(&mut self, all: Vec<SessionInfo>, source: Source, cx: &mut Context<Self>) {
+        let next = match source {
+            Source::Push => {
+                for s in all.iter().filter(|s| s.project_id == self.project.id) {
+                    self.clock.mark(&s.id);
+                }
+                sessions::tab_sessions(all, &self.project.id)
+            }
+            Source::Reply(stamp) => sessions::merge_reply_list(
+                &self.sessions,
+                all,
+                &self.project.id,
+                &self.clock,
+                stamp,
+            ),
+        };
         let gone: Vec<String> = self
             .sessions
             .iter()
@@ -284,36 +333,55 @@ impl Workspace {
         for id in gone {
             self.forget_session(&id);
         }
-        // Every live session's worktree may have changed meanwhile.
-        for s in &self.sessions {
-            let key = scope_key(&FileScope::Session {
-                session_id: s.id.clone(),
-            });
-            if self.trees.contains_key(&key) {
-                self.dirty_scopes.insert(key);
-            }
+        // Refresh the explorer of sessions whose changed files moved.
+        let moved: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| sessions::files_changed(prev.iter().find(|p| p.id == s.id), s))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in moved {
+            self.mark_dirty(&id);
         }
-        self.after_sessions_changed(&prev, cx);
+        let prev_ids = sessions::tab_ids(&prev);
+        self.after_sessions_changed(&prev_ids, cx);
     }
 
-    fn apply_session(&mut self, info: SessionInfo, cx: &mut Context<Self>) {
+    fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
+        if info.project_id != self.project.id {
+            return;
+        }
+        if let Source::Reply(stamp) = source
+            && self.clock.is_stale(&info.id, stamp)
+        {
+            // A push newer than this reply already arrived.
+            return;
+        }
+        self.clock.mark(&info.id);
         let id = info.id.clone();
         let ended = info.status == SessionStatus::Ended;
-        let prev = self.sessions.clone();
+        let files_moved = sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
+        let prev_ids = sessions::tab_ids(&self.sessions);
         if !sessions::apply_update(&mut self.sessions, info, &self.project.id) {
             return;
         }
         if ended {
+            self.clock.forget(&id);
             self.forget_session(&id);
-        } else {
-            let key = scope_key(&FileScope::Session {
-                session_id: id.clone(),
-            });
-            if self.trees.contains_key(&key) {
-                self.dirty_scopes.insert(key);
-            }
+        } else if files_moved {
+            self.mark_dirty(&id);
         }
-        self.after_sessions_changed(&prev, cx);
+        self.after_sessions_changed(&prev_ids, cx);
+    }
+
+    /// Queue an explorer refresh for a session's worktree (if it is shown).
+    fn mark_dirty(&mut self, session_id: &str) {
+        let key = scope_key(&FileScope::Session {
+            session_id: session_id.to_string(),
+        });
+        if self.trees.contains_key(&key) {
+            self.dirty_scopes.insert(key);
+        }
     }
 
     fn forget_session(&mut self, id: &str) {
@@ -330,7 +398,7 @@ impl Workspace {
         }
     }
 
-    fn after_sessions_changed(&mut self, prev: &[SessionInfo], cx: &mut Context<Self>) {
+    fn after_sessions_changed(&mut self, prev: &[String], cx: &mut Context<Self>) {
         self.numbers.assign(&self.sessions);
         for s in &self.sessions {
             if let Some(view) = self.session_views.get(&s.id) {
@@ -403,6 +471,7 @@ impl Workspace {
             return;
         }
         self.creating = true;
+        let stamp = self.clock.stamp();
         let fut = b.request(ClientMsg::CreateSession {
             project_id: self.project.id.clone(),
             base,
@@ -426,7 +495,7 @@ impl Workspace {
                             this.dialog = None;
                         }
                         let id = info.id.clone();
-                        this.apply_session(info, cx);
+                        this.apply_session(info, Source::Reply(stamp), cx);
                         this.select_session(id, cx);
                     }
                     Ok(other) => {
@@ -458,6 +527,7 @@ impl Workspace {
             SessionAction::Restart => ClientMsg::RestartSession { session_id: id },
             SessionAction::Stop => ClientMsg::StopSession { session_id: id },
         };
+        let stamp = self.clock.stamp();
         let fut = b.request(msg);
         let token = self.generation.current();
         cx.spawn(async move |this, cx| {
@@ -467,7 +537,9 @@ impl Workspace {
                     return;
                 }
                 match reply {
-                    Ok(ServerMsg::SessionUpdated(info)) => this.apply_session(info, cx),
+                    Ok(ServerMsg::SessionUpdated(info)) => {
+                        this.apply_session(info, Source::Reply(stamp), cx)
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         this.toast_later(format!("{}: {}", action.verb(), error_text(&e)), cx)
@@ -519,7 +591,8 @@ impl Workspace {
                             this.sessions.iter().find(|s| s.id == session_id).cloned()
                         {
                             info.status = SessionStatus::Ended;
-                            this.apply_session(info, cx);
+                            // Ended is final: no reply can be newer.
+                            this.apply_session(info, Source::Push, cx);
                         }
                     }
                     Err(e) => {
@@ -601,7 +674,10 @@ impl Workspace {
                     return;
                 };
                 match reply {
-                    Ok(ServerMsg::DirListing { entries, .. }) => tree.set_children(&dir, entries),
+                    Ok(ServerMsg::DirListing { entries, .. }) => {
+                        // False: the folder vanished meanwhile; nothing to show.
+                        tree.set_children(&dir, entries);
+                    }
                     Ok(other) => tree.set_error(&dir, format!("unexpected reply: {other:?}")),
                     Err(e) => tree.set_error(&dir, error_text(&e)),
                 }
@@ -703,19 +779,23 @@ impl Workspace {
                     Ok(ServerMsg::FileContent {
                         bytes, is_binary, ..
                     }) => {
-                        if is_binary {
-                            FileBody::Binary(bytes.len() as u64)
-                        } else {
-                            let text = String::from_utf8_lossy(&bytes).into_owned();
-                            let lang = files::language_for_path(&path);
-                            let editor = cx.new(|cx| {
-                                let mut state = EditorState::new(window, cx).line_number(true);
-                                if let Some(lang) = lang {
-                                    state = state.language(lang);
-                                }
-                                state.default_value(text)
-                            });
-                            FileBody::Text(editor)
+                        let len = bytes.len() as u64;
+                        match files::preview_mode(&path, len) {
+                            _ if is_binary => FileBody::Binary(len),
+                            Preview::TooLarge => FileBody::TooLarge(len),
+                            mode => {
+                                let text = String::from_utf8_lossy(&bytes).into_owned();
+                                let editor = cx.new(|cx| {
+                                    let mut state = EditorState::new(window, cx).line_number(true);
+                                    // Large files stay plain: highlighting
+                                    // them would stall the UI thread.
+                                    if let Preview::Highlighted(lang) = mode {
+                                        state = state.language(lang);
+                                    }
+                                    state.default_value(text)
+                                });
+                                FileBody::Text(editor)
+                            }
                         }
                     }
                     Ok(other) => FileBody::Error(format!("unexpected reply: {other:?}").into()),
@@ -918,7 +998,7 @@ impl Workspace {
             Some(s) => format!("{} worktree", self.numbers.label(s)),
             None => "project root".to_string(),
         };
-        let rows: Rc<Vec<Row>> = Rc::new(tree.map(ExplorerTree::rows).unwrap_or_default());
+        let rows: Rc<Vec<Row>> = tree.map(ExplorerTree::rows).unwrap_or_default();
         let root_loading = tree.is_none_or(|t| !t.is_loaded("") && t.is_loading(""));
         let root_error = tree.and_then(|t| t.root_error()).map(str::to_string);
         let open_path = match &self.center {
@@ -1358,6 +1438,18 @@ impl Workspace {
                 .text_color(theme.muted_foreground)
                 .child(Icon::new(IconName::File).size(px(36.)))
                 .child(format!("Binary file, {}", files::size_label(*n)))
+                .into_any_element(),
+            FileBody::TooLarge(n) => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(IconName::File).size(px(36.)))
+                .child(format!(
+                    "File too large to preview ({})",
+                    files::size_label(*n)
+                ))
                 .into_any_element(),
             FileBody::Error(e) => v_flex()
                 .size_full()

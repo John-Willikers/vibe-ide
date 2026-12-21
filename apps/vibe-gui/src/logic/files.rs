@@ -88,6 +88,33 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Above this, text is shown without syntax highlighting.
+pub const HIGHLIGHT_MAX: u64 = 1024 * 1024;
+/// Above this, no preview at all.
+pub const PREVIEW_MAX: u64 = 4 * 1024 * 1024;
+
+/// How the file view shows a text file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preview {
+    /// Editor with this tree-sitter language.
+    Highlighted(&'static str),
+    /// Editor without highlighting (unknown language, or too big for it).
+    Plain,
+    /// "File too large to preview".
+    TooLarge,
+}
+
+/// Preview mode for a text file of `len` bytes at `path`.
+pub fn preview_mode(path: &str, len: u64) -> Preview {
+    if len > PREVIEW_MAX {
+        Preview::TooLarge
+    } else if len > HIGHLIGHT_MAX {
+        Preview::Plain
+    } else {
+        language_for_path(path).map_or(Preview::Plain, Preview::Highlighted)
+    }
+}
+
 /// "binary file, 1.5 KB" style size text.
 pub fn size_label(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -175,6 +202,19 @@ mod tests {
         assert_eq!(language_for_path("notes.txt"), None);
         assert_eq!(language_for_path("LICENSE"), None);
         assert_eq!(language_for_path(".bashrc"), None);
+    }
+
+    #[test]
+    fn preview_modes_by_size() {
+        assert_eq!(preview_mode("a.rs", 10), Preview::Highlighted("rust"));
+        assert_eq!(preview_mode("a.txt", 10), Preview::Plain);
+        assert_eq!(
+            preview_mode("a.rs", HIGHLIGHT_MAX),
+            Preview::Highlighted("rust")
+        );
+        assert_eq!(preview_mode("a.rs", HIGHLIGHT_MAX + 1), Preview::Plain);
+        assert_eq!(preview_mode("a.rs", PREVIEW_MAX), Preview::Plain);
+        assert_eq!(preview_mode("a.rs", PREVIEW_MAX + 1), Preview::TooLarge);
     }
 
     #[test]

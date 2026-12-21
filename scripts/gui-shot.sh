@@ -43,6 +43,7 @@ echo "fake agent in $(pwd)"
 mkdir -p src
 printf 'fn main() {\n    let greeting = "hello";\n    println!("{greeting}, vibe");\n}\n' > src/main.rs
 printf 'x\n' > newfile.txt
+head -c 5000000 /dev/zero | tr '\0' 'a' > big.txt   # > 4 MB: no preview
 echo change >> README.md
 exec sleep 600
 EOF
@@ -150,9 +151,12 @@ sleep 1
 click 90 160                # src/main.rs
 sleep 2
 shot 09-ws-explorer-file.png
-click 316 142               # file tab: newfile.txt
+click 316 142               # file tab: big.txt (too large to preview)
 sleep 2
-shot 10-ws-file-tab.png
+shot 10-ws-file-too-large.png
+click 420 142               # file tab: newfile.txt
+sleep 2
+shot 10b-ws-file-tab.png
 xdotool keydown shift
 click 512 107               # shift+＋: options dialog
 xdotool keyup shift
