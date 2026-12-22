@@ -278,6 +278,7 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let head = Head::of(&git, &c.worktree)?;
     let files = git.changed_files(&c.worktree, &c.base)?;
     let ahead_commits = git.count_commits(&c.worktree, &c.base, &head.commit)?;
+    let unpushed_commits = unpushed_commits(&git, &c, &head, ahead_commits)?;
     let uncommitted = git.uncommitted_paths(&c.worktree)?;
     let uncommitted_files = u32::try_from(uncommitted.len()).unwrap_or(u32::MAX);
     let snapshot = git.snapshot_commit(&c.worktree)?;
@@ -304,6 +305,7 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         base: c.base.clone(),
         branch: c.info.branch.clone(),
         ahead_commits,
+        unpushed_commits,
         uncommitted_files,
         clean: check.clean,
         conflicts: check.conflicts,
@@ -321,6 +323,18 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         nothing_to_merge: ahead_commits == 0 && uncommitted.is_empty(),
         head_branch: head.branch,
     })
+}
+
+/// Commits on HEAD that aren't on `origin/<branch>` (the branch the
+/// worktree has checked out, else the session's). All of `ahead_commits`
+/// when that remote-tracking branch doesn't exist (never pushed).
+fn unpushed_commits(git: &CliGit, c: &Ctx, head: &Head, ahead_commits: u32) -> Result<u32> {
+    let branch = head.branch.as_deref().unwrap_or(&c.info.branch);
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    if git.rev_parse(&c.worktree, &tracking).is_err() {
+        return Ok(ahead_commits);
+    }
+    Ok(git.count_commits(&c.worktree, &tracking, &head.commit)?)
 }
 
 /// `ClientMsg::Merge`.

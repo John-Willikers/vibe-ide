@@ -219,6 +219,23 @@ pub fn commits_summary(p: &MergePreview) -> String {
     }
 }
 
+/// Default commit message for work pushed to an open PR.
+pub const FOLLOW_UP_MESSAGE: &str = "Follow-up changes";
+
+/// "2 commits and 3 changed files not on the PR", or `None` when the open
+/// PR already has everything (nothing to push).
+pub fn not_on_pr_label(unpushed_commits: u32, uncommitted_files: u32) -> Option<String> {
+    let commits = plural(unpushed_commits, "commit", "commits");
+    let files = plural(uncommitted_files, "changed file", "changed files");
+    let what = match (unpushed_commits, uncommitted_files) {
+        (0, 0) => return None,
+        (_, 0) => commits,
+        (0, _) => files,
+        _ => format!("{commits} and {files}"),
+    };
+    Some(format!("{what} not on the PR"))
+}
+
 /// The text the PR or the local commit gets: title, blank line, body.
 pub fn trimmed_message(title: &str, body: &str) -> (String, String) {
     (title.trim().to_string(), body.trim_end().to_string())
@@ -476,6 +493,7 @@ mod tests {
             base: "master".into(),
             branch: "vibe/0123abcd".into(),
             ahead_commits: 0,
+            unpushed_commits: 0,
             uncommitted_files: 2,
             files: vec![file("a.rs", 10, 2), file("b.rs", 3, 0)],
             clean: true,
@@ -739,6 +757,27 @@ mod tests {
         assert_eq!(
             commits_summary(&p),
             "1 commit ahead · no uncommitted changes"
+        );
+    }
+
+    #[test]
+    fn not_on_pr_labels() {
+        assert_eq!(not_on_pr_label(0, 0), None);
+        assert_eq!(
+            not_on_pr_label(0, 1).as_deref(),
+            Some("1 changed file not on the PR")
+        );
+        assert_eq!(
+            not_on_pr_label(1, 0).as_deref(),
+            Some("1 commit not on the PR")
+        );
+        assert_eq!(
+            not_on_pr_label(2, 3).as_deref(),
+            Some("2 commits and 3 changed files not on the PR")
+        );
+        assert_eq!(
+            not_on_pr_label(1, 1).as_deref(),
+            Some("1 commit and 1 changed file not on the PR")
         );
     }
 
