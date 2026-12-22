@@ -493,11 +493,14 @@ impl Render for ChatView {
                 cx.listener(|this, _: &ToggleVoice, window, cx| this.toggle_voice(window, cx)),
             )
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                // An Esc used here stops there (the Plan tab's focus view
+                // leaves on an Esc the chat doesn't use).
                 if ev.keystroke.key == "escape" {
                     if matches!(this.voice.state, VoiceState::Recording { .. })
                         || this.voice.state.busy()
                     {
                         this.cancel_voice(cx);
+                        cx.stop_propagation();
                     } else if logic::escape_action(
                         this.is_running(),
                         !this.has_content(cx),
@@ -505,6 +508,7 @@ impl Render for ChatView {
                     ) == logic::EscapeAction::Interrupt
                     {
                         this.stop("Escape", cx);
+                        cx.stop_propagation();
                     }
                 }
             }))

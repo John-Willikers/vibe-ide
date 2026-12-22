@@ -14,20 +14,23 @@
 //! [`PlanView`] (this module) holds the inbox, the thread list and the
 //! chats of Plan threads and spikes; [`drafts`] draws the right-hand draft
 //! panel (drafts as a tree, the draft editor, publishing, spikes);
+//! [`focus`] is the focus view (⤢), which swaps the chat and the draft
+//! panel for a wide two-pane reader with the chat as a strip below;
 //! [`issues`] is the Issues view ([`IssuesView`]). The workspace owns
 //! both, feeds them the project's planner sessions (which never get a
 //! session tab, see [`crate::logic::plan`]) and routes daemon pushes here.
 //! Rules live in [`crate::logic::plan`].
 
 mod drafts;
+mod focus;
 mod issues;
 
 use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, Render, SharedString, Subscription,
-    Window, div, px,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, FontWeight, Render, SharedString,
+    Subscription, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -119,6 +122,16 @@ pub struct PlanView {
     /// The draft shown in read mode (its id), expanded under its row. Its
     /// editor, when open, takes the reader's place until Save or Cancel.
     reading: Option<String>,
+    /// The focus view (⤢) is on: the chat and the draft panel give way
+    /// to a draft tree, a wide reader and the chat as a strip below. Per
+    /// view, not persisted; switching thread keeps it.
+    focus: bool,
+    /// The focus view shows the thread's spikes instead of a draft.
+    focus_spikes: bool,
+    /// Drafts collapsed in the focus view's tree (the selected thread's).
+    collapsed: HashSet<String>,
+    /// The focus view's keyboard focus (Esc leaves it).
+    focus_handle: FocusHandle,
     /// "End thread?" being asked.
     ending: Option<EndThreadDialog>,
     /// Requests in flight, by key ("spike:<id>", "draft:<id>",
@@ -170,6 +183,10 @@ impl PlanView {
             needs_repo: None,
             editor: None,
             reading: None,
+            focus: false,
+            focus_spikes: false,
+            collapsed: HashSet::new(),
+            focus_handle: cx.focus_handle(),
             ending: None,
             busy: HashSet::new(),
             _subs: vec![sub],
@@ -460,6 +477,8 @@ impl PlanView {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.editor = None;
             self.reading = None;
+            self.focus_spikes = false;
+            self.collapsed.clear();
         }
         self.selected = Some(id.clone());
         self.show_chat(id.clone(), cx);
@@ -472,6 +491,11 @@ impl PlanView {
         let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else {
             return;
         };
+        // A spike's chat is shown in the middle column, not the strip.
+        if matches!(s.kind, SessionKind::Spike { .. }) {
+            self.focus = false;
+            self.focus_spikes = false;
+        }
         let chat = self
             .chats
             .entry(id.clone())
@@ -1161,9 +1185,12 @@ impl Render for PlanView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inbox = self.render_inbox(cx);
         let threads = self.render_threads(cx);
-        let center = self.render_center(cx);
-        let drafts = self.render_drafts(cx);
         let dialog = self.render_end_dialog(cx);
+        let (center, drafts) = if self.focus {
+            (self.render_focus(cx), None)
+        } else {
+            (self.render_center(cx), Some(self.render_drafts(cx)))
+        };
         let theme = cx.theme();
         h_flex()
             .size_full()
@@ -1185,16 +1212,18 @@ impl Render for PlanView {
                     .child(threads),
             )
             .child(div().flex_1().min_w_0().h_full().child(center))
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .w(px(DRAFTS_WIDTH))
-                    .h_full()
-                    .bg(theme.sidebar)
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .child(drafts),
-            )
+            .when_some(drafts, |el, drafts| {
+                el.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .w(px(DRAFTS_WIDTH))
+                        .h_full()
+                        .bg(theme.sidebar)
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .child(drafts),
+                )
+            })
             .children(dialog)
     }
 }

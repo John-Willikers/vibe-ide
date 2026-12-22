@@ -33,7 +33,7 @@ pub struct DraftEditor {
     /// Empty: a new draft.
     pub(super) draft_id: String,
     title: Entity<InputState>,
-    body: Entity<TextareaState>,
+    pub(super) body: Entity<TextareaState>,
     labels: Entity<InputState>,
     size: DraftSize,
     pub(super) saving: bool,
@@ -41,7 +41,7 @@ pub struct DraftEditor {
 
 impl PlanView {
     /// The selected thread's plan, if loaded.
-    fn plan(&self) -> Option<&PlanState> {
+    pub(super) fn plan(&self) -> Option<&PlanState> {
         self.plans.get(self.selected.as_ref()?)
     }
 
@@ -75,7 +75,12 @@ impl PlanView {
 
     /// Expand draft `draft_id` for editing (empty: a new draft); clicking
     /// the open one again closes it.
-    fn toggle_editor(&mut self, draft_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_editor(
+        &mut self,
+        draft_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor.as_ref().is_some_and(|e| e.draft_id == draft_id) {
             self.editor = None;
             cx.notify();
@@ -98,9 +103,10 @@ impl PlanView {
             ),
         };
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let rows = editor_rows(self.focus);
         let body = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx).placeholder("Body (markdown)");
-            s.set_rows(10, cx);
+            s.set_rows(rows, cx);
             s
         });
         let labels =
@@ -357,50 +363,27 @@ impl PlanView {
                 .into_any_element();
         };
         let connected = self.backend.is_some();
-        let publishing = plan.publishing || self.busy.contains("publish");
         let blocked = self.publish_blocked(plan);
         let buttons = rules::publish_buttons(&plan.drafts);
-        let top =
-            header("Drafts")
-                .id("drafts-header")
-                .justify_between()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .when(publishing, |el| el.child(Spinner::new().xsmall()))
-                        .when(!buttons.push_changes.is_empty(), |el| {
-                            el.child(
-                                Button::new("push-changes")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::ArrowUp)
-                                    .label("Push changes")
-                                    .disabled(blocked.is_some())
-                                    .tooltip(blocked.clone().unwrap_or_else(|| {
-                                        "Edit the changed issues on GitHub".into()
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.publish(PublishTarget::PushChanges, cx)
-                                    })),
-                            )
-                        })
-                        .when(buttons.publish_all, |el| {
-                            el.child(
-                                Button::new("publish-all")
-                                    .xsmall()
-                                    .primary()
-                                    .icon(Lucide::Github)
-                                    .label("Publish all")
-                                    .disabled(blocked.is_some())
-                                    .tooltip(blocked.clone().unwrap_or_else(|| {
-                                        "Create every unpublished draft as a GitHub issue".into()
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.publish(PublishTarget::All, cx)
-                                    })),
-                            )
-                        }),
-                );
+        let top = header("Drafts")
+            .id("drafts-header")
+            .justify_between()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(self.render_publish_buttons(plan, false, cx))
+                    .child(
+                        Button::new("focus-enter")
+                            .xsmall()
+                            .ghost()
+                            .icon(Lucide::Maximize2)
+                            .label("Focus")
+                            .tooltip("Read the drafts wide, with the chat below (Esc leaves)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.enter_focus(window, cx)),
+                            ),
+                    ),
+            );
         let mut col = v_flex()
             .id("drafts-body")
             .flex_1()
@@ -477,9 +460,59 @@ impl PlanView {
             .into_any_element()
     }
 
+    /// The Push changes / Publish all buttons of `plan` (with a spinner
+    /// while publishing). `compact`: shorter labels (the focus view's
+    /// narrow tree header), the full ones in the tooltips.
+    pub(super) fn render_publish_buttons(
+        &self,
+        plan: &PlanState,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let publishing = plan.publishing || self.busy.contains("publish");
+        let blocked = self.publish_blocked(plan);
+        let buttons = rules::publish_buttons(&plan.drafts);
+        h_flex()
+            .gap_1()
+            .when(publishing, |el| el.child(Spinner::new().xsmall()))
+            .when(!buttons.push_changes.is_empty(), |el| {
+                el.child(
+                    Button::new("push-changes")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::ArrowUp)
+                        .label(if compact { "Push" } else { "Push changes" })
+                        .disabled(blocked.is_some())
+                        .tooltip(blocked.clone().unwrap_or_else(|| {
+                            "Push changes: edit the changed issues on GitHub".into()
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.publish(PublishTarget::PushChanges, cx)
+                        })),
+                )
+            })
+            .when(buttons.publish_all, |el| {
+                el.child(
+                    Button::new("publish-all")
+                        .xsmall()
+                        .primary()
+                        .icon(Lucide::Github)
+                        .label(if compact { "Publish" } else { "Publish all" })
+                        .disabled(blocked.is_some())
+                        .tooltip(blocked.clone().unwrap_or_else(|| {
+                            "Publish all: create every unpublished draft as a GitHub issue".into()
+                        }))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.publish(PublishTarget::All, cx)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     /// "GitHub isn't available" with the reason and a way out: Create
     /// repo (no GitHub remote yet) or Connect GitHub.
-    fn render_unavailable(&self, why: &str, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_unavailable(&self, why: &str, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let buttons = rules::banner_buttons(Some(why), self.needs_repo.unwrap_or(false));
         let hint = if buttons.create_repo {
@@ -644,7 +677,7 @@ impl PlanView {
 
     /// Why publishing can't be clicked right now for `plan` (its tooltip),
     /// or `None`.
-    fn publish_blocked(&self, plan: &PlanState) -> Option<String> {
+    pub(super) fn publish_blocked(&self, plan: &PlanState) -> Option<String> {
         let publishing = plan.publishing || self.busy.contains("publish");
         rules::publish_blocked(
             self.backend.is_some(),
@@ -820,7 +853,7 @@ impl PlanView {
     }
 
     /// The editor of `e` (`depth`: its row's, for the indent).
-    fn render_editor(
+    pub(super) fn render_editor(
         &self,
         e: &DraftEditor,
         depth: Option<usize>,
@@ -914,7 +947,7 @@ impl PlanView {
             .into_any_element()
     }
 
-    fn render_spikes(&self, plan: &PlanState, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_spikes(&self, plan: &PlanState, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let cleaning = self.busy.contains("cleanup");
         let mut col = v_flex().gap_2().pt_3().child(
@@ -1102,12 +1135,17 @@ impl PlanView {
 }
 
 /// The left margin of a draft row at `depth` in the tree.
-fn indent(depth: usize) -> f32 {
+pub(super) fn indent(depth: usize) -> f32 {
     depth as f32 * 18.
 }
 
+/// Rows of the draft editor's body: taller in the focus view's wide pane.
+pub(super) fn editor_rows(focus: bool) -> usize {
+    if focus { 24 } else { 10 }
+}
+
 /// "NOTE" / "FEATURE" / "EPIC" as a colored badge.
-fn size_badge(size: DraftSize, cx: &Context<PlanView>) -> AnyElement {
+pub(super) fn size_badge(size: DraftSize, cx: &Context<PlanView>) -> AnyElement {
     let theme = cx.theme();
     let color = match size {
         DraftSize::Note => theme.muted_foreground,
