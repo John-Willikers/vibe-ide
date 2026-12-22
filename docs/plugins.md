@@ -106,7 +106,9 @@ errors.
 
 **Settings → Plugins → Projects** has a switch per installed plugin for
 every project; it writes `.vibe/plugins.toml` in the project's main
-checkout, which then shows up as an ordinary change to commit. When an
+checkout, which then shows up as an ordinary change to commit. Session
+worktrees without a `.vibe/plugins.toml` of their own use the main
+checkout's until then (see "How sessions get it" below). When an
 installed plugin's `[detect]` matches a project that doesn't enable it yet,
 the page asks: *"This looks like a Unity project: enable the Unity
 plugin?"*.
@@ -241,9 +243,15 @@ How sessions get it:
   `--plugin-dir <state_dir>/plugins/<name>/<claude_plugin>` for each enabled
   plugin that has one. Sessions in other projects, and non-Claude agents,
   get nothing. It sits next to the user's own MCP servers (no
-  `--strict-mcp-config`). Since the list is read from the worktree, enabling
-  a plugin applies to sessions created after `.vibe/plugins.toml` is
-  committed on their base branch.
+  `--strict-mcp-config`). When the worktree has no `.vibe/plugins.toml`
+  of its own (an open session, or one branched before the file was
+  committed), the project's main checkout's file is used instead, which
+  is where Settings → Plugins writes it. So enabling a plugin applies to a
+  Claude session at its next start (resumed or new) without committing
+  anything, and to the Run view right away (the profile is read on every
+  request; its notes name the plugins taken from the main checkout). A
+  worktree that has its own file always wins, so committing it makes the
+  set part of the branch.
 - Plan threads and spikes run with `--strict-mcp-config`, under which
   Claude skips a plugin's MCP servers. For them, the plugin's servers (from
   `.mcp.json`, or `mcpServers` in `.claude-plugin/plugin.json`) are passed

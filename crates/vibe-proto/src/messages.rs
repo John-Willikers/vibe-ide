@@ -1936,6 +1936,10 @@ pub struct RunProfileInfo {
     pub error: Option<String>,
     /// Runs are turned off on this server (no Docker, or `[run]` off).
     pub disabled: Option<String>,
+    /// The plugins enabled by the project's main checkout's
+    /// `.vibe/plugins.toml` (Settings → Plugins writes it there), used
+    /// because the worktree has no such file of its own yet.
+    pub plugins_from_main: Vec<String>,
 }
 
 /// Where a run is.

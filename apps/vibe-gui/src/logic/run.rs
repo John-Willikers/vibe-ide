@@ -145,6 +145,26 @@ pub fn pick_target(profile: &RunProfileInfo, last: Option<&str>) -> Option<Strin
         .map(|t| t.name.clone())
 }
 
+/// The line saying which plugins the session got from the project's main
+/// checkout (enabled in Settings → Plugins, not committed yet), if any.
+pub fn plugins_from_main_note(profile: &RunProfileInfo) -> Option<String> {
+    let names = &profile.plugins_from_main;
+    if names.is_empty() {
+        return None;
+    }
+    let list = names.join(", ");
+    let (noun, verb) = if names.len() == 1 {
+        ("Plugin", "is")
+    } else {
+        ("Plugins", "are")
+    };
+    Some(format!(
+        "{noun} {list} {verb} enabled for this project (Settings → Plugins) but \
+         .vibe/plugins.toml isn't committed on this branch yet, so this session \
+         uses the project's copy."
+    ))
+}
+
 /// Where a client run's artifacts are saved: `<base>/runs/<run id>/`.
 pub fn artifact_dir(base: &Path, run_id: &str) -> PathBuf {
     let safe: String = run_id
@@ -324,6 +344,7 @@ mod tests {
             detected: false,
             error: None,
             disabled: None,
+            plugins_from_main: Vec::new(),
         };
         assert_eq!(pick_target(&p, None).as_deref(), Some("a"));
         assert_eq!(pick_target(&p, Some("b")).as_deref(), Some("b"));
@@ -346,6 +367,7 @@ mod tests {
             detected: true,
             error: None,
             disabled: None,
+            plugins_from_main: Vec::new(),
         };
         let mut local = profile.clone();
         gate_host_targets(&mut local, true);
@@ -363,6 +385,28 @@ mod tests {
         assert_eq!(
             status(Some(&r), &ClientPhase::Idle),
             ("play is running on this computer".into(), Tone::Good)
+        );
+    }
+
+    #[test]
+    fn names_the_plugins_taken_from_the_main_checkout() {
+        let mut p = RunProfileInfo {
+            session_id: "s".into(),
+            targets: Vec::new(),
+            detected: true,
+            error: None,
+            disabled: None,
+            plugins_from_main: Vec::new(),
+        };
+        assert_eq!(plugins_from_main_note(&p), None);
+        p.plugins_from_main = vec!["unity".into()];
+        let note = plugins_from_main_note(&p).unwrap();
+        assert!(note.starts_with("Plugin unity is enabled"), "{note}");
+        p.plugins_from_main.push("hello".into());
+        let note = plugins_from_main_note(&p).unwrap();
+        assert!(
+            note.starts_with("Plugins unity, hello are enabled"),
+            "{note}"
         );
     }
 
