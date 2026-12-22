@@ -160,6 +160,7 @@ pub struct SettingsView {
     updates: Entity<crate::updates::UpdateCenter>,
     /// Plan limits and token history (Usage).
     usage: Entity<crate::usage::UsageCenter>,
+    usage_pane: usage::UsagePane,
     /// Server readiness and accounts (Server setup, Accounts).
     setup: Entity<crate::setup::SetupCenter>,
     setup_form: setup::SetupForm,
@@ -301,6 +302,8 @@ impl SettingsView {
         ];
         let voice = VoiceForm::new(&s.voice, window, cx);
         let setup_form = setup::SetupForm::new(window, cx);
+        let usage_pane = usage::UsagePane::new(window, cx);
+        subs.extend(usage_pane.subscribe(cx));
         // Settings → Usage keeps the history fresh only while it shows.
         subs.push(cx.on_release(|this: &mut Self, cx| {
             this.usage
@@ -326,6 +329,7 @@ impl SettingsView {
             agents: agents::AgentsPane::new(backend),
             updates,
             usage,
+            usage_pane,
             setup,
             setup_form,
             welcome,

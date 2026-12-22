@@ -578,6 +578,44 @@ pub fn model_slot(model: &str) -> usize {
     }
 }
 
+/// "claude-opus-5-5" → "Opus 5.5", "claude-sonnet-4-20250514" →
+/// "Sonnet 4"; anything not named `claude-…` as is.
+pub fn model_label(model: &str) -> String {
+    let Some(rest) = model.strip_prefix("claude-") else {
+        return model.to_string();
+    };
+    let mut parts = rest.split('-');
+    let family = agent_label(parts.next().unwrap_or_default());
+    // Version numbers; a date suffix (8 digits) is dropped.
+    let version: Vec<&str> = parts
+        .filter(|p| !p.is_empty() && p.len() < 8 && p.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if version.is_empty() {
+        family
+    } else {
+        format!("{family} {}", version.join("."))
+    }
+}
+
+/// The top of a chart's y-axis for a largest value of `v`: the next
+/// 1, 2, 2.5 or 5 × 10ⁿ at or above it (0 stays 0).
+pub fn nice_max(v: u64) -> u64 {
+    if v == 0 {
+        return 0;
+    }
+    let mut pow = 1u64;
+    while pow.saturating_mul(10) <= v {
+        pow *= 10;
+    }
+    for m in [10u64, 20, 25, 50, 100] {
+        let step = pow.saturating_mul(m) / 10;
+        if step >= v && step > 0 {
+            return step;
+        }
+    }
+    pow.saturating_mul(10)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{FixedOffset, Utc};
@@ -1108,5 +1146,27 @@ mod tests {
         let other = model_slot("gpt-9");
         assert!((3..MODEL_SLOTS).contains(&other));
         assert_eq!(model_slot("gpt-9"), other);
+    }
+
+    #[test]
+    fn model_labels() {
+        assert_eq!(model_label("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_label("claude-sonnet-5"), "Sonnet 5");
+        assert_eq!(model_label("claude-haiku-4-5"), "Haiku 4.5");
+        assert_eq!(model_label("claude-sonnet-4-20250514"), "Sonnet 4");
+        assert_eq!(model_label("gpt-9"), "gpt-9");
+    }
+
+    #[test]
+    fn nice_axis_maxima() {
+        assert_eq!(nice_max(0), 0);
+        assert_eq!(nice_max(1), 1);
+        assert_eq!(nice_max(7), 10);
+        assert_eq!(nice_max(10), 10);
+        assert_eq!(nice_max(11), 20);
+        assert_eq!(nice_max(21), 25);
+        assert_eq!(nice_max(26), 50);
+        assert_eq!(nice_max(51), 100);
+        assert_eq!(nice_max(43_210_000), 50_000_000);
     }
 }
