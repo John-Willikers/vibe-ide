@@ -5,6 +5,17 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+/// `path` canonicalized, without Windows' `\\?\` prefix on a drive path
+/// (`\\?\C:\x` -> `C:\x`; UNC paths keep it): such paths compare with
+/// ordinary ones (mount points, a source shown in Settings).
+pub fn canonical(path: &Path) -> io::Result<std::path::PathBuf> {
+    let c = path.canonicalize()?;
+    Ok(match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if !s.starts_with("UNC\\") => s.into(),
+        _ => c,
+    })
+}
+
 /// The user's home dir: `$HOME` (`%USERPROFILE%` on Windows), if set.
 pub fn home_dir() -> Option<std::path::PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };

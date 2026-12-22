@@ -683,13 +683,7 @@ pub(crate) fn seed_bundled_in(git: &Git, plugins_dir: &Path, bundled: &Path) -> 
     for dir in dirs {
         // No `..` (macOS: `Contents/MacOS/../Resources`), and no `\\?\`
         // (Windows canonical paths) in the source Settings shows.
-        let dir = match dir.canonicalize() {
-            Ok(c) => match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-                Some(s) if !s.starts_with("UNC\\") => PathBuf::from(s),
-                _ => c,
-            },
-            Err(_) => dir,
-        };
+        let dir = crate::platform::canonical(&dir).unwrap_or(dir);
         let plugin = match Plugin::load(&dir) {
             Ok(p) => p,
             Err(e) => {
@@ -1044,8 +1038,9 @@ mod tests {
             Source::Folder(tmp.path().to_path_buf())
         );
         assert!(parse_source(&tmp.path().join("nope").to_string_lossy()).is_err());
-        // An existing folder wins over the '#' and '@' syntax.
-        let odd = tmp.path().join("me@host:x#main");
+        // An existing folder wins over the '#' and '@' syntax (no ':' in
+        // it: Windows forbids that in names).
+        let odd = tmp.path().join("me@host#main");
         std::fs::create_dir_all(&odd).unwrap();
         assert_eq!(
             parse_source(&odd.to_string_lossy()).unwrap(),
@@ -1344,7 +1339,10 @@ mod tests {
             set.broken.is_empty(),
             "the record file isn't a plugin: {set:?}"
         );
-        let source = src.canonicalize().unwrap().to_string_lossy().into_owned();
+        let source = crate::platform::canonical(&src)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(read_source(&plugins.join("hello")).unwrap().source, source);
 
         // Same version: nothing to do.

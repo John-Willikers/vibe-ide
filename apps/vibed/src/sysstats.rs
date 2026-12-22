@@ -321,9 +321,10 @@ fn cpu_bp(percent_of_core: f32, cores: u32) -> u32 {
 }
 
 /// The filesystem holding `path`: the disk with the longest mount point
-/// above it.
+/// above it. (Windows: without the `\\?\` of a canonical path, or no
+/// `C:\` mount point would be above it.)
 fn disk_of(disks: &Disks, path: &Path) -> Option<DiskStats> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::platform::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     disks
         .list()
         .iter()
