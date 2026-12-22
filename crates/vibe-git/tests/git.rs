@@ -298,6 +298,8 @@ fn changed_files_empty_for_fresh_worktree() {
     assert!(CliGit.changed_files(&wt, "master").unwrap().is_empty());
 }
 
+// Tabs and newlines in file names: impossible on Windows.
+#[cfg(unix)]
 #[test]
 fn changed_files_handles_odd_paths() {
     let (_tmp, _repo, wt) = repo_with_worktree();

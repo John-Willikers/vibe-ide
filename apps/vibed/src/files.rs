@@ -141,13 +141,18 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>, FileError> {
 /// Contents of the file `rel` and whether it looks binary.
 pub fn read_file(root: &Path, rel: &str) -> Result<(Vec<u8>, bool), FileError> {
     let path = resolve(root, rel)?;
-    let file = fs::File::open(&path).map_err(|e| FileError::io(rel, e))?;
+    let is_dir = || FileError::new(ErrorCode::InvalidRequest, format!("{rel} is a directory"));
+    // Windows can't open a directory as a file at all.
+    let file = fs::File::open(&path).map_err(|e| {
+        if path.is_dir() {
+            is_dir()
+        } else {
+            FileError::io(rel, e)
+        }
+    })?;
     let meta = file.metadata().map_err(|e| FileError::io(rel, e))?;
     if meta.is_dir() {
-        return Err(FileError::new(
-            ErrorCode::InvalidRequest,
-            format!("{rel} is a directory"),
-        ));
+        return Err(is_dir());
     }
     let too_large = || {
         FileError::new(
