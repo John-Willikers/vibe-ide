@@ -422,6 +422,58 @@ pub fn circled(n: usize) -> String {
     }
 }
 
+// ---- focus view -------------------------------------------------------------
+
+/// The draft the focus view shows: `reading` while it still exists, else
+/// the first epic of the tree, else the tree's first draft (`None`: no
+/// drafts).
+pub fn focus_selection(drafts: &[IssueDraft], reading: Option<&str>) -> Option<String> {
+    if let Some(id) = reading.filter(|id| drafts.iter().any(|d| d.id == *id)) {
+        return Some(id.to_string());
+    }
+    let tree = draft_tree(drafts);
+    tree.iter()
+        .find(|r| r.draft.size == DraftSize::Epic)
+        .or_else(|| tree.first())
+        .map(|r| r.draft.id.clone())
+}
+
+/// The focus view's tree rows: [`draft_tree`] without the drafts under a
+/// collapsed one (the collapsed draft itself stays).
+pub fn visible_tree<'a>(
+    drafts: &'a [IssueDraft],
+    collapsed: &HashSet<String>,
+) -> Vec<DraftRow<'a>> {
+    let mut out = Vec::new();
+    // Depth of the collapsed row being skipped under, if any.
+    let mut hiding: Option<usize> = None;
+    for row in draft_tree(drafts) {
+        if let Some(depth) = hiding {
+            if row.depth > depth {
+                continue;
+            }
+            hiding = None;
+        }
+        if collapsed.contains(&row.draft.id) {
+            hiding = Some(row.depth);
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// Whether draft `id` has children (its tree row gets a collapse toggle).
+pub fn has_children(drafts: &[IssueDraft], id: &str) -> bool {
+    drafts
+        .iter()
+        .any(|d| d.parent.as_deref() == Some(id) && d.id != id)
+}
+
+/// The focus view's reader header: `d3 · FEATURE`.
+pub fn focus_heading(d: &IssueDraft) -> String {
+    format!("{} · {}", d.id, size_label(d.size).to_uppercase())
+}
+
 // ---- spikes -----------------------------------------------------------------
 
 /// A spike's status as a short label.
@@ -1116,6 +1168,84 @@ mod tests {
         assert_eq!(circled(20), "⑳");
         assert_eq!(circled(21), "(21)");
         assert_eq!(circled(0), "(0)");
+    }
+
+    fn sized(mut d: IssueDraft, size: DraftSize) -> IssueDraft {
+        d.size = size;
+        d
+    }
+
+    #[test]
+    fn focus_selection_keeps_the_reader_else_first_epic_else_first() {
+        let drafts = vec![
+            sized(draft("n", None, 0), DraftSize::Note),
+            draft("f", None, 1),
+            sized(draft("e2", None, 3), DraftSize::Epic),
+            sized(draft("e1", None, 2), DraftSize::Epic),
+            draft("c", Some("e1"), 0),
+        ];
+        // The open reader wins, even a child.
+        assert_eq!(focus_selection(&drafts, Some("c")).as_deref(), Some("c"));
+        // None open, or a deleted one: the first epic in tree order.
+        assert_eq!(focus_selection(&drafts, None).as_deref(), Some("e1"));
+        assert_eq!(
+            focus_selection(&drafts, Some("gone")).as_deref(),
+            Some("e1")
+        );
+        // No epic: the tree's first draft.
+        let flat = vec![
+            draft("b", None, 1),
+            sized(draft("a", None, 0), DraftSize::Note),
+        ];
+        assert_eq!(focus_selection(&flat, None).as_deref(), Some("a"));
+        assert_eq!(focus_selection(&[], None), None);
+        assert_eq!(focus_selection(&[], Some("a")), None);
+    }
+
+    #[test]
+    fn visible_tree_hides_what_is_under_a_collapsed_draft() {
+        let drafts = vec![
+            draft("e", None, 0),
+            draft("c1", Some("e"), 0),
+            draft("g", Some("c1"), 0),
+            draft("c2", Some("e"), 1),
+            draft("x", None, 1),
+            draft("y", Some("x"), 0),
+        ];
+        let ids = |collapsed: &[&str]| -> Vec<String> {
+            let set: HashSet<String> = collapsed.iter().map(|s| s.to_string()).collect();
+            visible_tree(&drafts, &set)
+                .into_iter()
+                .map(|r| r.draft.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&[]), ["e", "c1", "g", "c2", "x", "y"]);
+        assert_eq!(ids(&["e"]), ["e", "x", "y"]);
+        assert_eq!(ids(&["c1"]), ["e", "c1", "c2", "x", "y"]);
+        assert_eq!(ids(&["e", "x"]), ["e", "x"]);
+        // A leaf or an unknown id hides nothing.
+        assert_eq!(ids(&["g", "nope"]), ["e", "c1", "g", "c2", "x", "y"]);
+        // Depths are kept.
+        let set = HashSet::from(["c1".to_string()]);
+        let depths: Vec<usize> = visible_tree(&drafts, &set)
+            .iter()
+            .map(|r| r.depth)
+            .collect();
+        assert_eq!(depths, [0, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn has_children_and_heading() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("c", Some("e"), 0),
+            draft("self", Some("self"), 0),
+        ];
+        assert!(has_children(&drafts, "e"));
+        assert!(!has_children(&drafts, "c"));
+        assert!(!has_children(&drafts, "self"));
+        assert_eq!(focus_heading(&drafts[0]), "e · EPIC");
+        assert_eq!(focus_heading(&drafts[1]), "c · FEATURE");
     }
 
     fn spike(id: &str, status: SpikeStatus, at: i64) -> Spike {
