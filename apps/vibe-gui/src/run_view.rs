@@ -723,6 +723,11 @@ impl RunView {
                     .into_any_element(),
                 );
             }
+            // Plugins enabled in Settings but not committed on this branch:
+            // the session uses the project's main checkout's list.
+            if let Some(text) = logic::plugins_from_main_note(p) {
+                rows.push(note(Lucide::Puzzle, text, theme.muted_foreground).into_any_element());
+            }
         }
         if let Some(run) = &self.run {
             let live = run.phase == RunPhase::Running;

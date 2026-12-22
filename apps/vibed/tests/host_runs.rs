@@ -336,3 +336,60 @@ async fn an_enabled_plugin_suggests_its_run_module() {
     read_log_until(&c, &mut ev, &run.id, "plugin-says-there").await;
     d.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_enabled_in_the_main_checkout_reaches_open_sessions() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    for (name, word) in [("hello", "main"), ("other", "own")] {
+        let plugin = d.plugins().join(name);
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                "schema = 1\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+                 [[run_module]]\nname = \"{name}-host\"\ndescribe = \"Say a word\"\n\
+                 run_on = \"host\"\nrun = \"echo {name}-says-{word}\"\n\
+                 suggest = \"{name}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    assert!(profile(&c, &sid).await.targets.is_empty());
+
+    // Settings → Plugins writes the main checkout's file, uncommitted: the
+    // session already open sees it, without a restart.
+    let main = d.tmp.path().join("projects").join("p");
+    assert!(main.join(".git").exists(), "main checkout at {main:?}");
+    assert!(!wt.join(".vibe").exists());
+    std::fs::create_dir_all(main.join(".vibe")).unwrap();
+    std::fs::write(main.join(".vibe/plugins.toml"), "enabled = [\"hello\"]\n").unwrap();
+    let p = profile(&c, &sid).await;
+    assert!(p.detected);
+    let names: Vec<&str> = p.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["hello"], "{p:?}");
+    assert_eq!(p.plugins_from_main, ["hello"]);
+    let run = start(&c, &sid, "hello").await;
+    read_log_until(&c, &mut ev, &run.id, "hello-says-main").await;
+    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(done.phase, RunPhase::Succeeded);
+
+    // The worktree's own file wins.
+    std::fs::create_dir_all(wt.join(".vibe")).unwrap();
+    std::fs::write(wt.join(".vibe/plugins.toml"), "enabled = [\"other\"]\n").unwrap();
+    let p = profile(&c, &sid).await;
+    let names: Vec<&str> = p.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["other"], "{p:?}");
+    assert!(p.plugins_from_main.is_empty());
+    let refused = c
+        .request(ClientMsg::StartRun {
+            session_id: sid.clone(),
+            target: "hello".into(),
+        })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let run = start(&c, &sid, "other").await;
+    read_log_until(&c, &mut ev, &run.id, "other-says-own").await;
+    d.shutdown().await;
+}

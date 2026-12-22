@@ -1206,6 +1206,7 @@ fn server_samples() -> Vec<ServerMsg> {
         detected: true,
         error: None,
         disabled: Some("docker not found".into()),
+        plugins_from_main: vec!["unity".into()],
     })));
     let run = RunInfo {
         id: "run-abc".into(),
@@ -1851,8 +1852,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_29() {
-    assert_eq!(PROTOCOL_VERSION, 29);
+fn protocol_version_is_30() {
+    assert_eq!(PROTOCOL_VERSION, 30);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

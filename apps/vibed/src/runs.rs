@@ -28,7 +28,9 @@
 //! Targets can use the Run modules of the plugins their project enables
 //! (`.vibe/plugins.toml`, plugins installed under `<state_dir>/plugins`),
 //! and projects without a run profile get those plugins' suggested
-//! targets.
+//! targets. A worktree without its own `.vibe/plugins.toml` uses the
+//! project's main checkout's (Settings → Plugins writes it there), so
+//! enabling a plugin applies to open sessions before it is committed.
 //!
 //! Containers and networks carry an owner label (a hash of the state
 //! dir), so a daemon only ever removes its own. They are removed when a run
@@ -251,10 +253,12 @@ impl Runs {
 
     /// The Run modules the project at `worktree` can use: the built-in
     /// ones and those of the plugins it enables (blocking: reads the
-    /// plugins folder and the worktree's `.vibe/plugins.toml`).
-    fn modules(&self, worktree: &Path) -> Result<Modules, String> {
+    /// plugins folder and the worktree's `.vibe/plugins.toml`, else the
+    /// one in `main`, the project's main checkout).
+    fn modules(&self, worktree: &Path, main: Option<&Path>) -> Result<Modules, String> {
         let set = vibe_plugin::PluginSet::scan(&self.opts.plugins);
-        let modules = Modules::for_worktree(&set, worktree).map_err(|e| e.to_string())?;
+        let root = vibe_plugin::plugins_root(worktree, main);
+        let modules = Modules::for_worktree(&set, root).map_err(|e| e.to_string())?;
         for note in &modules.shadowed {
             eprintln!("vibed: run modules: {note}");
         }
@@ -271,18 +275,30 @@ impl Runs {
         }
     }
 
-    /// The session's targets (blocking: reads the worktree).
-    pub fn profile(&self, session_id: &str, worktree: &Path) -> RunProfileInfo {
+    /// The session's targets (blocking: reads the worktree). `main` is the
+    /// project's main checkout, whose `.vibe/plugins.toml` applies when the
+    /// worktree has none.
+    pub fn profile(
+        &self,
+        session_id: &str,
+        worktree: &Path,
+        main: Option<&Path>,
+    ) -> RunProfileInfo {
         let mut out = RunProfileInfo {
             session_id: session_id.to_string(),
             targets: Vec::new(),
             detected: false,
             error: None,
             disabled: self.opts.disabled.clone(),
+            plugins_from_main: Vec::new(),
         };
+        let root = vibe_plugin::plugins_root(worktree, main);
+        if root != worktree {
+            out.plugins_from_main = vibe_plugin::enabled_for(root).unwrap_or_default();
+        }
         let docker = self.docker();
         let found = self
-            .modules(worktree)
+            .modules(worktree, main)
             .and_then(|m| Self::targets(worktree, &m).map(|t| (m, t)));
         let (modules, (targets, detected)) = match found {
             Ok(f) => f,
@@ -338,6 +354,7 @@ impl Runs {
         session_id: &str,
         project_id: &str,
         worktree: &Path,
+        main: Option<&Path>,
         target: &str,
     ) -> Result<RunInfo, Fail> {
         if let Some(why) = &self.opts.disabled {
@@ -350,7 +367,7 @@ impl Runs {
             )
         })?;
         let modules = self
-            .modules(worktree)
+            .modules(worktree, main)
             .map_err(|m| fail(ErrorCode::InvalidRequest, m))?;
         let (targets, _) =
             Self::targets(worktree, &modules).map_err(|m| fail(ErrorCode::InvalidRequest, m))?;

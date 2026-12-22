@@ -1708,6 +1708,51 @@ fn enabled_plugins_become_plugin_dirs_for_claude_sessions_of_that_project_only()
 }
 
 #[test]
+fn plugins_enabled_uncommitted_in_the_main_checkout_reach_resumed_sessions() {
+    let fx = Fixture::new();
+    let claude_dir = install_hello_plugin(&fx);
+    let bin = TempDir::new().unwrap();
+    let exe = fake_claude(bin.path(), "claude", "--plugin-dir <path>");
+    let sm = manager_with(&fx, vec![claude_agent("cc", &exe, AgentProtocol::Claude)]);
+    let plugin_arg = format!("--plugin-dir {}", claude_dir.display());
+    let info = sm.create("proj", opts("cc")).unwrap();
+    assert!(!first_args(&sm, &info.id).contains("--plugin-dir"));
+
+    let nth_args = |n: usize| {
+        wait_until("next start", || {
+            String::from_utf8_lossy(&full_output(&sm, &info.id))
+                .matches("ARGS:")
+                .count()
+                == n
+        });
+        let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+        out.lines()
+            .rfind(|l| l.contains("ARGS:"))
+            .unwrap()
+            .to_string()
+    };
+
+    // Settings → Plugins writes the main checkout's file, not committed:
+    // the session's worktree has none, so the next start uses it.
+    let main = fx.project_path();
+    fs::create_dir_all(main.join(".vibe")).unwrap();
+    fs::write(main.join(".vibe/plugins.toml"), "enabled = [\"hello\"]\n").unwrap();
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    let args = nth_args(2);
+    assert!(args.contains(&plugin_arg), "{args}");
+
+    // The worktree's own file wins.
+    let wt = PathBuf::from(&info.worktree_path);
+    fs::create_dir_all(wt.join(".vibe")).unwrap();
+    fs::write(wt.join(".vibe/plugins.toml"), "enabled = []\n").unwrap();
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    let args = nth_args(3);
+    assert!(!args.contains("--plugin-dir"), "{args}");
+}
+
+#[test]
 fn an_old_claude_without_plugin_dir_starts_without_plugins_and_warns() {
     let fx = Fixture::new();
     install_hello_plugin(&fx);

@@ -1000,14 +1000,17 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::GetRunProfile { session_id } => {
             let info = sessions.get(&session_id)?;
-            ServerMsg::RunProfile(Box::new(
-                state
-                    .runs
-                    .profile(&session_id, std::path::Path::new(&info.worktree_path)),
-            ))
+            // Its `.vibe/plugins.toml` applies when the worktree has none.
+            let main = sessions.project_path(&session_id).ok();
+            ServerMsg::RunProfile(Box::new(state.runs.profile(
+                &session_id,
+                std::path::Path::new(&info.worktree_path),
+                main.as_deref(),
+            )))
         }
         ClientMsg::StartRun { session_id, target } => {
             let info = sessions.get(&session_id)?;
+            let main = sessions.project_path(&session_id).ok();
             ServerMsg::RunUpdated(
                 state
                     .runs
@@ -1015,6 +1018,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                         &session_id,
                         &info.project_id,
                         std::path::Path::new(&info.worktree_path),
+                        main.as_deref(),
                         &target,
                     )
                     .map_err(|(code, m)| Fail::new(code, m))?,
