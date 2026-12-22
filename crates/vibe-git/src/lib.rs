@@ -103,13 +103,18 @@ pub trait GitBackend: Send + Sync {
     /// delete its branch (`-D` if `force`, else `-d`). Without `force`, an
     /// unmerged branch is refused up front ([`GitError::BranchNotMerged`])
     /// before anything is removed.
+    ///
+    /// With `force`, a folder git no longer knows as a worktree (left by a
+    /// removal that stopped on a locked file, on Windows) is deleted
+    /// directly. Returns the paths that still couldn't be deleted (locked
+    /// files); the branch is deleted anyway.
     fn remove_worktree(
         &self,
         repo: &Path,
         worktree_path: &Path,
         delete_branch: Option<&str>,
         force: bool,
-    ) -> Result<()>;
+    ) -> Result<Vec<PathBuf>>;
     /// Everything that differs between merge-base(`base`, HEAD) and the
     /// working tree, including uncommitted and untracked (non-ignored) files.
     /// Sorted by path. A path deleted from the index but still on disk
@@ -248,6 +253,96 @@ fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>> {
     } else {
         Err(command_error(dir, args, &out))
     }
+}
+
+/// Whether `path` is one of `repo`'s registered worktrees (the main
+/// checkout included). Compared canonicalized: git prints `C:/...` paths on
+/// Windows.
+fn is_registered_worktree(repo: &Path, path: &Path) -> Result<bool> {
+    let Ok(target) = fs::canonicalize(path) else {
+        return Ok(false);
+    };
+    let list = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    Ok(split_z(&list)
+        .iter()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .any(|p| fs::canonicalize(p).is_ok_and(|p| p == target)))
+}
+
+/// Passes [`remove_dir_retrying`] makes over a tree: on Windows a file
+/// another process holds open (an indexer, an editor) often frees up within
+/// a second or two.
+#[cfg(windows)]
+const REMOVE_PASSES: u32 = 4;
+#[cfg(not(windows))]
+const REMOVE_PASSES: u32 = 1;
+
+/// Delete `path` and everything under it as far as possible, retrying what
+/// is left a few times on Windows. Returns the paths that couldn't be
+/// deleted.
+fn remove_dir_retrying(path: &Path) -> Vec<PathBuf> {
+    let mut left = Vec::new();
+    for pass in 0..REMOVE_PASSES {
+        if pass > 0 {
+            std::thread::sleep(Duration::from_millis(250 << pass));
+        }
+        left.clear();
+        remove_tree(path, &mut left);
+        if left.is_empty() {
+            break;
+        }
+    }
+    left
+}
+
+/// One pass of [`remove_dir_retrying`]: carries on past what can't be
+/// deleted, collecting those paths in `left`. A directory that only stays
+/// because of its leftover contents isn't listed itself.
+fn remove_tree(path: &Path, left: &mut Vec<PathBuf>) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => return left.push(path.to_path_buf()),
+    };
+    let before = left.len();
+    // Links are removed themselves, never followed.
+    let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+    if is_dir {
+        match fs::read_dir(path) {
+            Ok(entries) => entries.flatten().for_each(|e| remove_tree(&e.path(), left)),
+            Err(_) => return left.push(path.to_path_buf()),
+        }
+    }
+    let remove = || match is_dir {
+        true => fs::remove_dir(path),
+        // A Windows directory symlink or junction needs remove_dir.
+        false => fs::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e)),
+    };
+    let removed = remove().is_ok() || (clear_readonly(path) && remove().is_ok());
+    if !removed && left.len() == before && path.exists() {
+        left.push(path.to_path_buf());
+    }
+}
+
+/// Windows refuses to delete read-only files (git marks its objects so).
+/// True if the attribute was cleared, so another attempt is worth it.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)] // Windows-only: no mode bits
+fn clear_readonly(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return false;
+    }
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms).is_ok()
+}
+
+#[cfg(not(windows))]
+fn clear_readonly(_: &Path) -> bool {
+    false
 }
 
 fn run_string<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String> {
@@ -688,7 +783,7 @@ impl GitBackend for CliGit {
         worktree_path: &Path,
         delete_branch: Option<&str>,
         force: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         if let Some(branch) = delete_branch {
             check_ref(branch)?;
         }
@@ -705,13 +800,27 @@ impl GitBackend for CliGit {
                 _ => return Err(command_error(repo, &args, &out)),
             }
         }
-        if worktree_path.exists() {
+        let mut left = Vec::new();
+        // With `force`, a folder git doesn't know (any more) is deleted by
+        // hand: `git worktree remove` would only say it "is not a working
+        // tree". That's what a removal stopped by a locked file leaves:
+        // git drops the worktree's `.git` file and admin entry regardless.
+        let by_hand = |repo: &Path| -> Result<bool> {
+            Ok(force && !is_registered_worktree(repo, worktree_path)?)
+        };
+        if worktree_path.exists() && !by_hand(repo)? {
             let mut args: Vec<&OsStr> = vec!["worktree".as_ref(), "remove".as_ref()];
             if force {
                 args.push("--force".as_ref());
             }
             args.push(worktree_path.as_os_str());
-            run(repo, &args)?;
+            let out = run_raw(repo, &args)?;
+            if !out.status.success() && !by_hand(repo)? {
+                return Err(command_error(repo, &args, &out));
+            }
+        }
+        if force && worktree_path.exists() {
+            left = remove_dir_retrying(worktree_path);
         }
         // Prune before deleting the branch: git refuses to delete a branch
         // that a (stale) registered worktree still has checked out.
@@ -720,7 +829,7 @@ impl GitBackend for CliGit {
             let flag = if force { "-D" } else { "-d" };
             run(repo, &["branch", "-q", flag, branch])?;
         }
-        Ok(())
+        Ok(left)
     }
 
     fn changed_files(&self, worktree: &Path, base: &str) -> Result<Vec<ChangedFile>> {

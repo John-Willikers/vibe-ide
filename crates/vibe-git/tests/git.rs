@@ -213,6 +213,64 @@ fn remove_worktree_tolerates_missing_dir() {
     assert!(git(&repo, &["branch", "--list", "s1"]).trim().is_empty());
 }
 
+/// What a `git worktree remove` that stopped on a locked file (Windows)
+/// leaves: the worktree's `.git` file and admin entry are gone, the rest of
+/// its files are still there.
+fn half_removed_worktree() -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, repo, wt) = repo_with_worktree();
+    write(&wt, "new.txt", "hi\n");
+    commit_all(&wt, "unmerged work");
+    write(&wt, "Library/cache/a.bin", [0u8, 1, 2]);
+    fs::remove_file(wt.join(".git")).unwrap();
+    fs::remove_dir_all(repo.join(".git/worktrees/s1")).unwrap();
+    (tmp, repo, wt)
+}
+
+#[test]
+fn remove_worktree_finishes_a_half_removed_worktree() {
+    let (_tmp, repo, wt) = half_removed_worktree();
+    let left = CliGit
+        .remove_worktree(&repo, &wt, Some("s1"), true)
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!wt.exists());
+    assert!(git(&repo, &["branch", "--list", "s1"]).trim().is_empty());
+}
+
+#[test]
+fn remove_worktree_unforced_leaves_an_unregistered_folder() {
+    let (_tmp, repo, wt) = half_removed_worktree();
+    git(&repo, &["worktree", "prune"]);
+    git(&repo, &["branch", "-q", "-f", "s1", "master"]);
+    assert!(
+        CliGit
+            .remove_worktree(&repo, &wt, Some("s1"), false)
+            .is_err()
+    );
+    assert!(wt.join("new.txt").exists());
+}
+
+/// Files that can't be deleted (locked, on Windows) don't fail the removal:
+/// they're returned, and the branch still goes.
+#[cfg(unix)]
+#[test]
+fn remove_worktree_reports_what_it_could_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, repo, wt) = half_removed_worktree();
+    let locked = wt.join("Library/cache");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::remove_file(locked.join("a.bin")).is_ok() {
+        return; // running as root: nothing can be locked this way
+    }
+    let left = CliGit
+        .remove_worktree(&repo, &wt, Some("s1"), true)
+        .unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(left, [locked.join("a.bin")]);
+    assert!(!wt.join("new.txt").exists());
+    assert!(git(&repo, &["branch", "--list", "s1"]).trim().is_empty());
+}
+
 #[test]
 fn changed_files_reports_everything_since_merge_base() {
     let (_tmp, repo, wt) = repo_with_worktree();

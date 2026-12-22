@@ -1256,7 +1256,6 @@ impl SessionManager {
     fn finish_end(&self, s: &Session, cleanup: bool) -> Result<Vec<String>> {
         // With the live title (hook/transcript-derived) for the archive.
         let r = &s.current_record();
-        let _ = fs::remove_dir_all(self.session_dir(&r.id));
         // Summarize before the worktree goes away.
         let files = match r.merged_files {
             Some(f) => f,
@@ -1279,15 +1278,20 @@ impl SessionManager {
                     .filter(|b| *b != r.branch),
                 false => None,
             };
-            if r.merged_at.is_none() {
+            let left = if r.merged_at.is_none() {
                 self.git
-                    .remove_worktree(&repo, &r.worktree_path, Some(&r.branch), true)?;
+                    .remove_worktree(&repo, &r.worktree_path, Some(&r.branch), true)?
             } else {
-                self.git
+                let left = self
+                    .git
                     .remove_worktree(&repo, &r.worktree_path, None, true)?;
                 if !self.git.delete_branch_if_merged(&repo, &r.branch)? {
                     notes.push(kept_note(&r.branch));
                 }
+                left
+            };
+            if !left.is_empty() {
+                notes.push(left_files_note(&left));
             }
             if let Some(b) = head_branch
                 && !self.git.delete_branch_if_merged(&repo, &b)?
@@ -1298,6 +1302,8 @@ impl SessionManager {
                 let _ = fs::remove_dir(parent); // only if now empty
             }
         }
+        // Only now: a failed worktree removal leaves the session whole.
+        let _ = fs::remove_dir_all(self.session_dir(&r.id));
         let mut map = self.lock();
         let removed = map.remove(&r.id);
         if let Err(e) = self.persist(&map) {
@@ -2193,6 +2199,24 @@ fn idle_runtime(id: &str, ring_capacity: usize) -> Result<Arc<Runtime>> {
 /// What `end` says about a branch cleanup kept.
 fn kept_note(branch: &str) -> String {
     format!("Kept branch {branch}: it has commits that aren't merged.")
+}
+
+/// Files of a removed worktree that stayed on disk, locked by another
+/// process (Windows); the first few are named.
+fn left_files_note(left: &[PathBuf]) -> String {
+    const SHOWN: usize = 5;
+    let mut names: Vec<String> = left
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.display().to_string())
+        .collect();
+    if left.len() > SHOWN {
+        names.push(format!("and {} more", left.len() - SHOWN));
+    }
+    format!(
+        "Couldn't delete some of the worktree's files (another program has them open); delete them by hand: {}",
+        names.join(", ")
+    )
 }
 
 fn info(s: &Session) -> SessionInfo {
