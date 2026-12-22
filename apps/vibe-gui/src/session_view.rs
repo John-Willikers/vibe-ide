@@ -438,6 +438,7 @@ pub fn tone_color(tone: StatusTone, cx: &App) -> Hsla {
         StatusTone::Busy => t.warning,
         StatusTone::Input => t.info,
         StatusTone::Idle => t.success,
+        StatusTone::Standby => t.cyan,
         StatusTone::Exited | StatusTone::Hidden => t.muted_foreground,
         StatusTone::Failed => t.danger,
     }
