@@ -30,7 +30,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use vibe_agent::title::{TranscriptTail, clean_title, title_prompt};
-use vibe_agent::{Hook, HookKind, SnapshotNeed, Tracker, next_status};
+use vibe_agent::{Hook, HookKind, SnapshotNeed, Tracker};
 use vibe_proto::AgentEvent;
 
 use crate::server::State;
@@ -304,6 +304,7 @@ fn process(state: &State, sid: &str, mut job: Job) -> Option<String> {
         .snapshot_taken
         .take()
         .is_some_and(|tx| tx.send(()).is_err());
+    let current = state.sessions.get(sid).ok().map(|info| info.status);
     let mut t = lock(&tel);
     let out = t.tracker.apply(&hook, snapshot);
     if late && let Some(id) = &hook.tool_use_id {
@@ -318,18 +319,15 @@ fn process(state: &State, sid: &str, mut job: Job) -> Option<String> {
     if hook.kind == HookKind::UserPromptSubmit && t.first_prompt.is_none() {
         t.first_prompt = hook.prompt.clone().filter(|p| !p.trim().is_empty());
     }
+    let next = current.and_then(|c| t.tracker.next_status(&c, &hook));
     drop(t);
     // Events first: a client reacting to the status change (e.g. a
     // NeedsInput toast) can then quote the Notification's message.
     for event in out.events {
         state.push_event(sid, event);
     }
-    let status_changed = state
-        .sessions
-        .get(sid)
-        .ok()
-        .and_then(|info| next_status(&info.status, &hook))
-        .is_some_and(|s| state.sessions.set_agent_status(sid, s).unwrap_or(false));
+    let status_changed =
+        next.is_some_and(|s| state.sessions.set_agent_status(sid, s).unwrap_or(false));
     if out.touched_changed || out.editing_changed || status_changed {
         state.publish(sid);
     }
