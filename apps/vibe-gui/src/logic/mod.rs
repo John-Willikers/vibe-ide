@@ -5,8 +5,10 @@
 //! files and the file view), [`explorer`] (the lazy directory tree),
 //! [`keymap`] (commands and key bindings), [`fuzzy`] (palette matching),
 //! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets),
-//! [`plan`] (the issue planner: Plan tab and Issues view).
+//! [`plan`] (the issue planner: Plan tab and Issues view), [`actions`]
+//! (the Actions view).
 
+pub mod actions;
 pub mod agents;
 pub mod crawl;
 pub mod editor;

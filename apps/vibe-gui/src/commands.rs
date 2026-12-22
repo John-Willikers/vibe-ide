@@ -72,6 +72,8 @@ actions!(
         ShowPlan,
         /// The project's open GitHub issues.
         ShowIssues,
+        /// The project's GitHub Actions runs.
+        ShowActions,
         /// A GitHub repository for a project without one.
         CreateGitHubRepo
     ]
@@ -118,6 +120,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::SwitchTheme => Box::new(SwitchTheme),
         Command::ShowPlan => Box::new(ShowPlan),
         Command::ShowIssues => Box::new(ShowIssues),
+        Command::ShowActions => Box::new(ShowActions),
         Command::CreateGitHubRepo => Box::new(CreateGitHubRepo),
     }
 }

@@ -205,7 +205,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
 
 /// GitHub is unavailable because the project has no GitHub remote: a repo
 /// can be created for it.
-fn needs_repo(unavailable: Option<&str>) -> bool {
+pub(crate) fn needs_repo(unavailable: Option<&str>) -> bool {
     unavailable == Some(vibe_connect::issues::NO_REMOTE)
 }
 
@@ -482,7 +482,7 @@ fn with_sessions(state: &State, mut list: IssueList) -> IssueList {
 }
 
 /// The project's GitHub repository, through the server's gh.
-fn client(state: &State, project_id: &str) -> Result<GhIssues, ConnectorError> {
+pub(crate) fn client(state: &State, project_id: &str) -> Result<GhIssues, ConnectorError> {
     let dir = state
         .projects
         .path_of(project_id)
