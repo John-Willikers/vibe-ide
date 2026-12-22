@@ -417,6 +417,20 @@ impl Server {
             Arc::clone(sessions.tools()),
             updates.clone(),
         );
+        {
+            let projects = Arc::clone(&projects);
+            setup.set_plugins(crate::setup::PluginSource {
+                dir: config.state_dir.join(crate::plugins::PLUGINS_DIR),
+                worktrees: Box::new(move || {
+                    projects
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| PathBuf::from(p.path))
+                        .collect()
+                }),
+            });
+        }
         let limits = Arc::new(crate::limits::Limits::open(&config.state_dir));
         let usage = Arc::new(crate::usage::store::UsageStore::open(
             hooks::default_transcript_root(),

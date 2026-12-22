@@ -6,6 +6,11 @@
 //! `winget install ...`), and the connectors (accounts on GitHub & co., see
 //! [`vibe_connect`]).
 //!
+//! The `[[requires]]` of every installed plugin that some project enables
+//! are checked too ([`plugin_items`]), grouped under the plugin's name, and
+//! their `install.<os>` runs as a setup terminal
+//! ([`Setup::install_requirement`]).
+//!
 //! Nothing runs until a client asks. After a setup terminal exits or a
 //! connector login finishes, the daemon re-checks and pushes the new
 //! `Readiness` (and `Connectors`) to every client.
@@ -22,6 +27,7 @@ use vibe_connect::Hub;
 use vibe_connect::github::GitHub;
 use vibe_core::agent_env;
 use vibe_core::tools::{ToolSpec, ToolTerminals};
+use vibe_plugin::{Check, Plugin, PluginSet, Requirement};
 use vibe_proto::{
     ConnectorState, ConnectorStatus, ErrorCode, Readiness, ReadinessItem, ReadinessState,
     SetupAction, ToolTerminal,
@@ -101,6 +107,17 @@ pub(crate) struct Setup {
     last: Mutex<Option<Readiness>>,
     /// One probe at a time.
     probing: Mutex<()>,
+    /// Where the plugins are, and the projects that may enable them.
+    plugins: Mutex<Option<Arc<PluginSource>>>,
+}
+
+/// What [`Setup`] needs to find the plugins whose requirements it checks.
+pub(crate) struct PluginSource {
+    /// `<state_dir>/plugins`.
+    pub dir: PathBuf,
+    /// The projects' main checkouts (their `.vibe/plugins.toml` says which
+    /// plugins they enable).
+    pub worktrees: Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
 }
 
 impl Setup {
@@ -128,6 +145,7 @@ impl Setup {
             push,
             last: Mutex::new(None),
             probing: Mutex::new(()),
+            plugins: Mutex::new(None),
         });
         let weak = Arc::downgrade(&setup);
         setup.tools.set_on_exit(move |info| {
@@ -146,6 +164,22 @@ impl Setup {
             }
         });
         setup
+    }
+
+    /// Check the requirements of the plugins `source` finds.
+    pub fn set_plugins(&self, source: PluginSource) {
+        *lock(&self.plugins) = Some(Arc::new(source));
+    }
+
+    /// The plugins changed (installed, updated, removed, enabled): re-check
+    /// in the background, so their requirements show up (or go) in Setup.
+    pub fn plugins_changed(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("setup-reprobe".into())
+            .spawn(move || {
+                me.refresh();
+            });
     }
 
     pub fn hub(&self) -> &Arc<Hub> {
@@ -256,6 +290,12 @@ impl Setup {
                     "send SetGitIdentity with the name and email".into(),
                 ));
             }
+            SetupAction::InstallPluginRequirement => {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    "send InstallPluginRequirement with the plugin and requirement".into(),
+                ));
+            }
         };
         let find_link = matches!(
             action,
@@ -284,6 +324,75 @@ impl Setup {
             })
             .map_err(|e| (ErrorCode::Internal, e.to_string()))?;
         Ok(ActionResult::Tool(info))
+    }
+
+    /// `ClientMsg::InstallPluginRequirement`: the requirement's install
+    /// command for this OS, as a setup terminal in the plugin's folder
+    /// (`sh -c`; PowerShell on Windows), with `VIBE_PLUGIN_DIR` set.
+    /// Readiness is re-checked when it exits, like every setup terminal.
+    pub fn install_requirement(
+        &self,
+        plugin: &str,
+        requirement: &str,
+    ) -> Result<ToolTerminal, Fail> {
+        let source = lock(&self.plugins)
+            .clone()
+            .ok_or_else(|| (ErrorCode::NotFound, "no plugins on this server".to_string()))?;
+        let set = PluginSet::scan(&source.dir);
+        let p = set.get(plugin).ok_or_else(|| {
+            (
+                ErrorCode::NotFound,
+                format!("plugin {plugin:?} is not installed"),
+            )
+        })?;
+        let r = p
+            .manifest
+            .requires
+            .iter()
+            .find(|r| r.id == requirement)
+            .ok_or_else(|| {
+                (
+                    ErrorCode::NotFound,
+                    format!("plugin {plugin:?} has no requirement {requirement:?}"),
+                )
+            })?;
+        let command = r.install.for_this_os().ok_or_else(|| {
+            (
+                ErrorCode::Conflict,
+                no_installer_text(p, std::env::consts::OS),
+            )
+        })?;
+        let (program, args) = if cfg!(windows) {
+            (
+                self.find("powershell")
+                    .unwrap_or_else(|| "powershell.exe".into()),
+                vec![
+                    "-NoProfile".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-Command".into(),
+                    command.to_string(),
+                ],
+            )
+        } else {
+            (
+                self.find("sh").unwrap_or_else(|| "/bin/sh".into()),
+                vec!["-c".into(), command.to_string()],
+            )
+        };
+        let title = format!("Install {} ({} plugin)", r.label, p.name());
+        let env = vec![("VIBE_PLUGIN_DIR".to_string(), p.dir.display().to_string())];
+        self.tools
+            .start(ToolSpec {
+                title: &title,
+                program: &program,
+                args: &args,
+                cwd: &p.dir,
+                path_env: Some(&self.path),
+                env: &env,
+                find_link: false,
+            })
+            .map_err(|e| (ErrorCode::Internal, e.to_string()))
     }
 
     /// Start `program args` as a setup terminal in the home folder, with
@@ -566,6 +675,20 @@ impl Setup {
             });
         }
 
+        let source = lock(&self.plugins).clone();
+        if let Some(source) = source {
+            let set = PluginSet::scan(&source.dir);
+            let enabled = enabled_anywhere(&set, &(source.worktrees)());
+            let find = |cmd: &str| self.find(cmd);
+            items.extend(plugin_items(
+                &enabled,
+                &find,
+                &self.path,
+                &self.home,
+                std::env::consts::OS,
+            ));
+        }
+
         Readiness {
             items,
             checked_at: SystemTime::now()
@@ -580,6 +703,207 @@ pub(crate) enum ActionResult {
     Tool(ToolTerminal),
     Readiness(Readiness),
     Connectors(Vec<ConnectorStatus>),
+}
+
+/// The installed plugins enabled by at least one of the projects at
+/// `worktrees`, by name. A project whose `.vibe/plugins.toml` doesn't read
+/// is skipped (Settings → Plugins shows why).
+pub(crate) fn enabled_anywhere<'a>(set: &'a PluginSet, worktrees: &[PathBuf]) -> Vec<&'a Plugin> {
+    let mut out: Vec<&Plugin> = Vec::new();
+    for wt in worktrees {
+        let Ok(enabled) = set.enabled_for(wt) else {
+            continue;
+        };
+        for p in enabled.plugins {
+            if !out.iter().any(|q| q.name() == p.name()) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name().cmp(b.name()));
+    out
+}
+
+/// One readiness item per `[[requires]]` of `plugins`, grouped by plugin.
+/// `find` looks a program up on the setup `PATH` (with `PATHEXT` on
+/// Windows); `os` picks the install command (as in
+/// [`std::env::consts::OS`]).
+pub(crate) fn plugin_items(
+    plugins: &[&Plugin],
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    path: &OsStr,
+    home: &Path,
+    os: &str,
+) -> Vec<ReadinessItem> {
+    plugins
+        .iter()
+        .flat_map(|p| {
+            p.manifest
+                .requires
+                .iter()
+                .map(move |r| requirement_item(p, r, find, path, home, os))
+        })
+        .collect()
+}
+
+/// Check one requirement: met when any of its checks passes.
+fn requirement_item(
+    p: &Plugin,
+    r: &Requirement,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    path: &OsStr,
+    home: &Path,
+    os: &str,
+) -> ReadinessItem {
+    let mut why = Vec::new();
+    let mut found = None;
+    for c in r.checks() {
+        match run_check(&c, &p.dir, find, path, home) {
+            Ok(detail) => {
+                found = Some(detail);
+                break;
+            }
+            Err(e) => why.push(e),
+        }
+    }
+    let installer = r.install.for_os(os).is_some();
+    let (state, detail, actions, link) = match found {
+        Some(detail) => (ReadinessState::Ok, detail, vec![], None),
+        None if installer => (
+            ReadinessState::Missing,
+            format!("Not found: {}.", why.join("; ")),
+            vec![SetupAction::InstallPluginRequirement],
+            None,
+        ),
+        None => (
+            ReadinessState::Missing,
+            format!(
+                "Not found: {}. {}",
+                why.join("; "),
+                no_installer_text(p, os)
+            ),
+            vec![],
+            p.manifest.homepage.clone(),
+        ),
+    };
+    ReadinessItem {
+        id: format!("{}/{}", p.name(), r.id),
+        title: r.label.clone(),
+        state,
+        detail,
+        actions,
+        group: Some(p.name().to_string()),
+        link,
+    }
+}
+
+/// Why a requirement can't be installed from here.
+fn no_installer_text(p: &Plugin, os: &str) -> String {
+    let os = match os {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    match &p.manifest.homepage {
+        Some(h) => format!(
+            "The {} plugin has no installer for {os}: see {h}.",
+            p.name()
+        ),
+        None => format!(
+            "The {} plugin has no installer for {os}: install it by hand.",
+            p.name()
+        ),
+    }
+}
+
+/// Longest version line shown.
+const MAX_DETAIL: usize = 160;
+
+/// Run one check. `Ok`: what to show (the first line the command printed,
+/// usually its version, or the path found); `Err`: why it failed, short.
+fn run_check(
+    c: &Check,
+    plugin_dir: &Path,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    path: &OsStr,
+    home: &Path,
+) -> Result<String, String> {
+    match c {
+        Check::Path(p) => {
+            let full = check_path(p, plugin_dir, home);
+            if full.exists() {
+                Ok(full.display().to_string())
+            } else {
+                Err(format!("no {p}"))
+            }
+        }
+        Check::Command(argv) => {
+            let Some((program, args)) = argv.split_first() else {
+                return Err("an empty check".into());
+            };
+            let is_path = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+            let resolved = if is_path {
+                Some(check_path(program, plugin_dir, home)).filter(|p| p.is_file())
+            } else {
+                find(program)
+            };
+            let Some(resolved) = resolved else {
+                return Err(if is_path {
+                    format!("no {program}")
+                } else {
+                    format!("`{program}` is not on the PATH")
+                });
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let Some(out) = run_in(
+                &resolved,
+                &args,
+                Some(path),
+                Some(plugin_dir),
+                PROBE_TIMEOUT,
+            ) else {
+                return Err(format!("`{}` did not answer in time", argv.join(" ")));
+            };
+            if !out.ok {
+                return Err(format!("`{}` failed", argv.join(" ")));
+            }
+            // Some tools print their version on stderr (`java -version`).
+            Ok([&out.out, &out.err]
+                .into_iter()
+                .flat_map(|s| s.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| truncate(l, MAX_DETAIL))
+                .unwrap_or_else(|| resolved.display().to_string()))
+        }
+    }
+}
+
+/// A check's path: `~` is the home folder, a relative path is in the
+/// plugin's folder.
+fn check_path(p: &str, plugin_dir: &Path, home: &Path) -> PathBuf {
+    if p == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    let path = Path::new(p);
+    if path.is_absolute() || p.starts_with('/') || p.starts_with('\\') {
+        path.to_path_buf()
+    } else {
+        plugin_dir.join(path)
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max).collect();
+    t.push('…');
+    t
 }
 
 /// The GitHub account and whether git uses it.
@@ -728,6 +1052,8 @@ fn item(
         state,
         detail: detail.into(),
         actions,
+        group: None,
+        link: None,
     }
 }
 
@@ -891,6 +1217,212 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A plugin `demo` in `root/demo` with these `[[requires]]`.
+    fn demo_plugin(root: &Path, requires: &str) -> Plugin {
+        let dir = root.join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            format!(
+                "schema = 1\nname = \"demo\"\nversion = \"1.0.0\"\n\
+                 homepage = \"https://example.com/demo\"\n{requires}"
+            ),
+        )
+        .unwrap();
+        Plugin::load(&dir).unwrap()
+    }
+
+    fn items_for(p: &Plugin, home: &Path, os: &str) -> Vec<ReadinessItem> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let find = |cmd: &str| agent_env::find_in_path(cmd, &path);
+        plugin_items(&[p], &find, &path, home, os)
+    }
+
+    #[test]
+    fn plugin_requirement_paths_pass_and_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("tools")).unwrap();
+        let p = demo_plugin(
+            tmp.path(),
+            r#"
+[[requires]]
+id = "in-home"
+label = "In home"
+path = "~/tools"
+install.linux = "true"
+
+[[requires]]
+id = "missing"
+label = "Missing"
+any_of = ["~/nope", "nope-either"]
+install.linux = "mkdir -p ~/nope"
+install.windows = "mkdir nope"
+"#,
+        );
+        let items = items_for(&p, &home, "linux");
+        assert_eq!(items.len(), 2);
+
+        let ok = &items[0];
+        assert_eq!(ok.id, "demo/in-home");
+        assert_eq!(ok.title, "In home");
+        assert_eq!(ok.group.as_deref(), Some("demo"));
+        assert_eq!(ok.state, ReadinessState::Ok);
+        assert_eq!(ok.detail, home.join("tools").display().to_string());
+        assert!(ok.actions.is_empty());
+        assert_eq!(ok.link, None);
+
+        let missing = &items[1];
+        assert_eq!(missing.id, "demo/missing");
+        assert_eq!(missing.state, ReadinessState::Missing);
+        assert_eq!(missing.actions, [SetupAction::InstallPluginRequirement]);
+        assert_eq!(missing.link, None);
+        assert!(missing.detail.contains("no ~/nope"), "{}", missing.detail);
+        assert!(
+            missing.detail.contains("no nope-either"),
+            "{}",
+            missing.detail
+        );
+
+        // A relative path is in the plugin's folder.
+        std::fs::create_dir_all(p.dir.join("nope-either")).unwrap();
+        assert_eq!(items_for(&p, &home, "linux")[1].state, ReadinessState::Ok);
+    }
+
+    #[test]
+    fn plugin_requirement_without_an_installer_for_this_os_links_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = demo_plugin(
+            tmp.path(),
+            r#"
+[[requires]]
+id = "hub"
+label = "Hub"
+path = "not-installed"
+install.windows = "winget install -e --id Some.Hub"
+"#,
+        );
+        let on_windows = &items_for(&p, tmp.path(), "windows")[0];
+        assert_eq!(on_windows.actions, [SetupAction::InstallPluginRequirement]);
+        assert_eq!(on_windows.link, None);
+
+        let on_mac = &items_for(&p, tmp.path(), "macos")[0];
+        assert_eq!(on_mac.state, ReadinessState::Missing);
+        assert!(on_mac.actions.is_empty());
+        assert_eq!(on_mac.link.as_deref(), Some("https://example.com/demo"));
+        assert!(
+            on_mac
+                .detail
+                .contains("no installer for macOS: see https://example.com/demo"),
+            "{}",
+            on_mac.detail
+        );
+    }
+
+    // Runs `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn plugin_requirement_commands_show_the_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = demo_plugin(
+            tmp.path(),
+            r#"
+[[requires]]
+id = "tool"
+label = "Tool"
+check = ["sh", "-c", "echo; echo 'tool 1.2.3'; echo more"]
+
+[[requires]]
+id = "stderr"
+label = "Prints on stderr"
+check = ["sh", "-c", "echo 'v 9' >&2"]
+
+[[requires]]
+id = "fails"
+label = "Fails"
+check = ["sh", "-c", "exit 3"]
+install.linux = "true"
+install.macos = "true"
+
+[[requires]]
+id = "absent"
+label = "Absent"
+check = ["vibe-no-such-tool", "--version"]
+
+[[requires]]
+id = "script"
+label = "Plugin script"
+check = ["./check.sh"]
+"#,
+        );
+        let script = p.dir.join("check.sh");
+        std::fs::write(&script, "#!/bin/sh\necho \"in $(basename \"$PWD\")\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let items = items_for(&p, tmp.path(), std::env::consts::OS);
+        let by = |id: &str| items.iter().find(|i| i.id == format!("demo/{id}")).unwrap();
+        assert_eq!(by("tool").state, ReadinessState::Ok);
+        assert_eq!(by("tool").detail, "tool 1.2.3");
+        assert_eq!(by("stderr").detail, "v 9");
+        assert_eq!(by("fails").state, ReadinessState::Missing);
+        assert!(
+            by("fails").detail.contains("failed"),
+            "{}",
+            by("fails").detail
+        );
+        assert_eq!(by("fails").actions, [SetupAction::InstallPluginRequirement]);
+        assert_eq!(by("absent").state, ReadinessState::Missing);
+        assert!(
+            by("absent")
+                .detail
+                .contains("`vibe-no-such-tool` is not on the PATH"),
+            "{}",
+            by("absent").detail
+        );
+        // No installer at all: the homepage instead.
+        assert!(by("absent").actions.is_empty());
+        assert_eq!(
+            by("absent").link.as_deref(),
+            Some("https://example.com/demo")
+        );
+        // A relative program is the plugin's, and runs in its folder.
+        assert_eq!(by("script").state, ReadinessState::Ok);
+        assert_eq!(by("script").detail, "in demo");
+    }
+
+    #[test]
+    fn requirements_come_from_plugins_some_project_enables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("plugins");
+        for name in ["alpha", "beta", "gamma"] {
+            let dir = plugins.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("plugin.toml"),
+                format!("schema = 1\nname = \"{name}\"\nversion = \"1\"\n"),
+            )
+            .unwrap();
+        }
+        let set = PluginSet::scan(&plugins);
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let none = tmp.path().join("none");
+        for (wt, enabled) in [(&a, "\"gamma\", \"alpha\""), (&b, "\"alpha\", \"gone\"")] {
+            std::fs::create_dir_all(wt.join(".vibe")).unwrap();
+            std::fs::write(
+                wt.join(".vibe/plugins.toml"),
+                format!("enabled = [{enabled}]\n"),
+            )
+            .unwrap();
+        }
+        let names: Vec<&str> = enabled_anywhere(&set, &[a, b, none])
+            .into_iter()
+            .map(|p| p.name())
+            .collect();
+        assert_eq!(names, ["alpha", "gamma"]);
     }
 
     #[test]
