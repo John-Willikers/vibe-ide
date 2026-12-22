@@ -168,10 +168,9 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
         let d = b.get(r)?;
-        d.iter().all(u8::is_ascii_digit).then(|| {
-            d.iter()
-                .fold(0i64, |n, c| n * 10 + i64::from(c - b'0'))
-        })
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| d.iter().fold(0i64, |n, c| n * 10 + i64::from(c - b'0')))
     };
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
         return None;
@@ -286,7 +285,10 @@ mod tests {
     fn messages_without_an_id_dedup_by_line() {
         let a = br#"{"type":"assistant","timestamp":"2026-12-21T20:00:00Z","message":{"model":"x","usage":{"input_tokens":1}}}"#;
         let b = br#"{"type":"assistant","timestamp":"2026-12-21T20:00:01Z","message":{"model":"x","usage":{"input_tokens":1}}}"#;
-        let (a, b) = (parse_line(a).unwrap().unwrap(), parse_line(b).unwrap().unwrap());
+        let (a, b) = (
+            parse_line(a).unwrap().unwrap(),
+            parse_line(b).unwrap().unwrap(),
+        );
         assert_ne!(a.key, b.key);
         assert_eq!(a.project, "unknown");
     }
@@ -311,9 +313,18 @@ mod tests {
     #[test]
     fn rfc3339_timestamps() {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_rfc3339("2026-12-21T20:47:11.051Z"), Some(1_797_886_031));
-        assert_eq!(parse_rfc3339("2026-12-21T14:47:11-06:00"), Some(1_797_886_031));
-        assert_eq!(parse_rfc3339("2000-02-29T23:59:59+00:00"), Some(951_868_799));
+        assert_eq!(
+            parse_rfc3339("2026-12-21T20:47:11.051Z"),
+            Some(1_797_886_031)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-21T14:47:11-06:00"),
+            Some(1_797_886_031)
+        );
+        assert_eq!(
+            parse_rfc3339("2000-02-29T23:59:59+00:00"),
+            Some(951_868_799)
+        );
         assert_eq!(parse_rfc3339("1969-12-31T23:59:59Z"), None);
         assert_eq!(parse_rfc3339("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_rfc3339("2026-12-21T20:47:11"), None);
