@@ -9,7 +9,10 @@
 //! The `[[requires]]` of every installed plugin that some project enables
 //! are checked too ([`plugin_items`]), grouped under the plugin's name, and
 //! their `install.<os>` runs as a setup terminal
-//! ([`Setup::install_requirement`]).
+//! ([`Setup::install_requirement`]). Both get `VIBE_PLUGIN_DIR` (the
+//! plugin's folder) and `VIBE_PROJECTS` (the main checkouts of the projects
+//! that enable it, joined like `PATH`), so a check can look at what the
+//! projects need, e.g. the Unity Editor version each one names.
 //!
 //! Nothing runs until a client asks. After a setup terminal exits or a
 //! connector login finishes, the daemon re-checks and pushes the new
@@ -347,9 +350,9 @@ impl Setup {
         }
         // Like the check: only plugins some project uses.
         let enabled = enabled_anywhere(&set, &(source.worktrees)());
-        let p = enabled
+        let (p, projects) = enabled
             .into_iter()
-            .find(|p| p.name() == plugin)
+            .find(|(p, _)| p.name() == plugin)
             .ok_or_else(|| {
                 (
                     ErrorCode::Conflict,
@@ -392,7 +395,13 @@ impl Setup {
             )
         };
         let title = format!("Install {} ({} plugin)", r.label, p.name());
-        let env = vec![("VIBE_PLUGIN_DIR".to_string(), p.dir.display().to_string())];
+        let env = vec![
+            ("VIBE_PLUGIN_DIR".to_string(), p.dir.display().to_string()),
+            (
+                PROJECTS_ENV.to_string(),
+                projects_env(&projects).to_string_lossy().into_owned(),
+            ),
+        ];
         self.tools
             .start(ToolSpec {
                 title: &title,
@@ -716,22 +725,46 @@ pub(crate) enum ActionResult {
     Connectors(Vec<ConnectorStatus>),
 }
 
+/// The environment variable that tells a plugin's checks and installs the
+/// projects enabling it (see [`projects_env`]).
+pub(crate) const PROJECTS_ENV: &str = "VIBE_PROJECTS";
+
+/// [`PROJECTS_ENV`]'s value: the projects' folders joined like `PATH`
+/// (`:` on Linux and macOS, `;` on Windows). A folder whose path holds the
+/// separator is left out.
+pub(crate) fn projects_env(projects: &[PathBuf]) -> OsString {
+    std::env::join_paths(
+        projects
+            .iter()
+            .filter(|p| std::env::join_paths([p]).is_ok()),
+    )
+    .unwrap_or_default()
+}
+
+/// A plugin with the projects that enable it.
+pub(crate) type EnabledPlugin<'a> = (&'a Plugin, Vec<PathBuf>);
+
 /// The installed plugins enabled by at least one of the projects at
-/// `worktrees`, by name. A project whose `.vibe/plugins.toml` doesn't read
-/// is skipped (Settings → Plugins shows why).
-pub(crate) fn enabled_anywhere<'a>(set: &'a PluginSet, worktrees: &[PathBuf]) -> Vec<&'a Plugin> {
-    let mut out: Vec<&Plugin> = Vec::new();
+/// `worktrees`, by name, each with those projects. A project whose
+/// `.vibe/plugins.toml` doesn't read is skipped (Settings → Plugins shows
+/// why).
+pub(crate) fn enabled_anywhere<'a>(
+    set: &'a PluginSet,
+    worktrees: &[PathBuf],
+) -> Vec<EnabledPlugin<'a>> {
+    let mut out: Vec<EnabledPlugin<'a>> = Vec::new();
     for wt in worktrees {
         let Ok(enabled) = set.enabled_for(wt) else {
             continue;
         };
         for p in enabled.plugins {
-            if !out.iter().any(|q| q.name() == p.name()) {
-                out.push(p);
+            match out.iter_mut().find(|(q, _)| q.name() == p.name()) {
+                Some((_, projects)) => projects.push(wt.clone()),
+                None => out.push((p, vec![wt.clone()])),
             }
         }
     }
-    out.sort_by(|a, b| a.name().cmp(b.name()));
+    out.sort_by(|a, b| a.0.name().cmp(b.0.name()));
     out
 }
 
@@ -740,26 +773,34 @@ pub(crate) fn enabled_anywhere<'a>(set: &'a PluginSet, worktrees: &[PathBuf]) ->
 /// Windows); `os` picks the install command (as in
 /// [`std::env::consts::OS`]).
 pub(crate) fn plugin_items(
-    plugins: &[&Plugin],
+    plugins: &[EnabledPlugin<'_>],
     find: &Find<'_>,
     path: &OsStr,
     home: &Path,
     os: &str,
 ) -> Vec<ReadinessItem> {
-    let all: Vec<(&Plugin, &Requirement)> = plugins
+    let all: Vec<(&Plugin, OsString, &Requirement)> = plugins
         .iter()
-        .flat_map(|p| p.manifest.requires.iter().map(move |r| (*p, r)))
+        .flat_map(|(p, projects)| {
+            let env = projects_env(projects);
+            p.manifest
+                .requires
+                .iter()
+                .map(move |r| (*p, env.clone(), r))
+        })
         .collect();
     // In parallel, so a few slow checks cost one timeout, not one each.
     std::thread::scope(|s| {
         let handles: Vec<_> = all
             .iter()
-            .map(|(p, r)| s.spawn(move || requirement_item(p, r, find, path, home, os)))
+            .map(|(p, projects, r)| {
+                s.spawn(move || requirement_item(p, projects, r, find, path, home, os))
+            })
             .collect();
         handles
             .into_iter()
             .zip(&all)
-            .map(|(h, (p, r))| {
+            .map(|(h, (p, _, r))| {
                 h.join().unwrap_or_else(|_| ReadinessItem {
                     id: format!("{}/{}", p.name(), r.id),
                     title: r.label.clone(),
@@ -783,6 +824,7 @@ const PLUGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Check one requirement: met when any of its checks passes.
 fn requirement_item(
     p: &Plugin,
+    projects: &OsStr,
     r: &Requirement,
     find: &Find<'_>,
     path: &OsStr,
@@ -792,7 +834,7 @@ fn requirement_item(
     let mut why = Vec::new();
     let mut found = None;
     for c in r.checks() {
-        match run_check(&c, &p.dir, find, path, home) {
+        match run_check(&c, &p.dir, projects, find, path, home) {
             Ok(detail) => {
                 found = Some(detail);
                 break;
@@ -859,6 +901,7 @@ const MAX_DETAIL: usize = 160;
 fn run_check(
     c: &Check,
     plugin_dir: &Path,
+    projects: &OsStr,
     find: &Find<'_>,
     path: &OsStr,
     home: &Path,
@@ -895,7 +938,10 @@ fn run_check(
                 &args,
                 Some(path),
                 Some(plugin_dir),
-                &[("VIBE_PLUGIN_DIR", plugin_dir.as_os_str())],
+                &[
+                    ("VIBE_PLUGIN_DIR", plugin_dir.as_os_str()),
+                    (PROJECTS_ENV, projects),
+                ],
                 PLUGIN_CHECK_TIMEOUT,
             ) {
                 Ok(out) => out,
@@ -1349,7 +1395,7 @@ mod tests {
     fn items_for(p: &Plugin, home: &Path, os: &str) -> Vec<ReadinessItem> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let find = |cmd: &str| agent_env::find_in_path(cmd, &path);
-        plugin_items(&[p], &find, &path, home, os)
+        plugin_items(&[(p, vec![])], &find, &path, home, os)
     }
 
     #[test]
@@ -1505,6 +1551,28 @@ check = ["./check.sh"]
         assert_eq!(by("script").detail, "in demo");
     }
 
+    // Checks know the projects that enable the plugin.
+    #[cfg(unix)]
+    #[test]
+    fn plugin_checks_get_the_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = demo_plugin(
+            tmp.path(),
+            r#"
+[[requires]]
+id = "projects"
+label = "Projects"
+check = ["sh", "-c", "echo \"$VIBE_PROJECTS\""]
+"#,
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let find = |cmd: &str| agent_env::find_in_path(cmd, &path);
+        let projects = vec![PathBuf::from("/p/one"), PathBuf::from("/p/two")];
+        let items = plugin_items(&[(&p, projects)], &find, &path, tmp.path(), "linux");
+        assert_eq!(items[0].state, ReadinessState::Ok);
+        assert_eq!(items[0].detail, "/p/one:/p/two");
+    }
+
     // A check that leaves a process holding its stdout must not hang the
     // probe (and with it every later re-check).
     #[cfg(unix)]
@@ -1585,11 +1653,14 @@ check = ["sh", "-c", "basename \"$VIBE_PLUGIN_DIR\""]
             )
             .unwrap();
         }
-        let names: Vec<&str> = enabled_anywhere(&set, &[a, b, none])
-            .into_iter()
-            .map(|p| p.name())
-            .collect();
+        let enabled = enabled_anywhere(&set, &[a.clone(), b.clone(), none]);
+        let names: Vec<&str> = enabled.iter().map(|(p, _)| p.name()).collect();
         assert_eq!(names, ["alpha", "gamma"]);
+        // Each with the projects enabling it.
+        assert_eq!(enabled[0].1, [a.clone(), b.clone()]);
+        assert_eq!(enabled[1].1, [a.clone()]);
+        let joined = projects_env(&enabled[0].1);
+        assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), [a, b]);
     }
 
     #[test]
