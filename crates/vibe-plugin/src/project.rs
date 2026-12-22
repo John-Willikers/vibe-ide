@@ -53,6 +53,19 @@ pub struct Pin {
     pub enabled_at: Option<String>,
 }
 
+impl Pin {
+    /// The warning when `name` is installed at `installed` but pinned at
+    /// another version: "godot: project pins 0.1.0, installed 0.2.0".
+    pub fn drift(&self, name: &str, installed: &str) -> Option<String> {
+        (self.version != installed).then(|| {
+            format!(
+                "{name}: project pins {}, installed {installed}",
+                self.version
+            )
+        })
+    }
+}
+
 /// A project's `.vibe/plugins.toml`, parsed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectFile {
@@ -174,6 +187,19 @@ mod tests {
         );
         assert_eq!(p.pins["unity"].version, "1.2.0");
         assert_eq!(p.pins["unity"].commit, None);
+    }
+
+    #[test]
+    fn drift_is_a_version_change() {
+        let pin = Pin {
+            version: "0.1.0".into(),
+            ..Pin::default()
+        };
+        assert_eq!(pin.drift("godot", "0.1.0"), None);
+        assert_eq!(
+            pin.drift("godot", "0.2.0").as_deref(),
+            Some("godot: project pins 0.1.0, installed 0.2.0")
+        );
     }
 
     #[test]

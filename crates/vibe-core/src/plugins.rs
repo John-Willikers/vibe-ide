@@ -41,14 +41,14 @@ impl ClaudePlugins {
     /// no project here uses doesn't warn.
     pub fn for_worktree(plugins_dir: &Path, worktree: &Path) -> ClaudePlugins {
         let mut out = ClaudePlugins::default();
-        let names = match vibe_plugin::enabled_for(worktree) {
-            Ok(n) => n,
+        let project = match vibe_plugin::project_for(worktree) {
+            Ok(p) => p,
             Err(e) => {
                 out.warnings.push(format!("Plugins not loaded: {e}"));
                 return out;
             }
         };
-        for name in names {
+        for name in project.enabled {
             let dir = plugins_dir.join(&name);
             if !dir.is_dir() {
                 out.warnings.push(format!(
@@ -62,6 +62,17 @@ impl ClaudePlugins {
                     p.name()
                 )),
                 Ok(p) => {
+                    // Warn only: the installed version is still loaded.
+                    if let Some(drift) = project
+                        .pins
+                        .get(&name)
+                        .and_then(|pin| pin.drift(&name, &p.manifest.version))
+                    {
+                        out.warnings.push(format!(
+                            "Plugin version differs from the project's pin ({drift}). \
+                             Turn it off and on in Settings -> Plugins to re-pin it."
+                        ));
+                    }
                     if let Some(claude) = p.claude_plugin_dir() {
                         out.dirs.push(claude);
                     }
@@ -271,6 +282,27 @@ mod tests {
         // No file: nothing, quietly.
         let got = ClaudePlugins::for_worktree(&plugins, tmp.path());
         assert_eq!(got, ClaudePlugins::default());
+    }
+
+    #[test]
+    fn a_version_other_than_the_pin_warns_but_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("plugins");
+        let wt = tmp.path().join("wt");
+        let a = plugin(&plugins, "a", Some("claude"));
+        plugin(&plugins, "b", None);
+        write(
+            &wt.join(".vibe/plugins.toml"),
+            "enabled = [\"a\", \"b\"]\n[plugin.a]\nversion = \"0.1.0\"\n\
+             [plugin.b]\nversion = \"1\"\n",
+        );
+        let got = ClaudePlugins::for_worktree(&plugins, &wt);
+        assert_eq!(got.dirs, vec![a.join("claude")]);
+        assert_eq!(got.warnings.len(), 1, "{got:?}");
+        assert!(
+            got.warnings[0].contains("a: project pins 0.1.0, installed 1"),
+            "{got:?}"
+        );
     }
 
     #[test]
