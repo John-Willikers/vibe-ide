@@ -196,7 +196,7 @@ fn updates_section_defaults_and_overrides() {
     assert_eq!(c.updates.repo, "John-Willikers/vibe-ide");
     assert_eq!(c.updates.branch, "master");
     assert_eq!(c.updates.workflow, "ci.yml");
-    assert_eq!(c.updates.interval_mins, 10);
+    assert_eq!(c.updates.interval_mins, 2);
     assert_eq!(c.updates.gh, None);
 
     let c = Config::parse(

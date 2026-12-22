@@ -6,11 +6,14 @@
 //! (`[updates]` in `config.toml`, [`UpdaterOptions`]):
 //!
 //! 1. Every `interval_mins` (and when a client asks with
-//!    `CheckUpdate { force: true }`), `gh run list` finds the latest
-//!    successful runs of the workflow on the branch. The newest one with a
+//!    `CheckUpdate { force: true }`), `gh run list` finds the latest runs
+//!    of the workflow on the branch, finished or not. The newest one with a
 //!    Windows installer artifact (`VibeIDE-Setup-<version>-x86_64.exe`,
 //!    uploaded unzipped) is the latest build; its number is the CI run
-//!    number the GUI was stamped with (`VIBE_BUILD`).
+//!    number the GUI was stamped with (`VIBE_BUILD`). The run's other jobs
+//!    don't count: the installer job builds and smoke-tests the installer
+//!    on its own, and the merged PR already passed every check, so a macOS
+//!    check waiting on a runner (or a flaky test) doesn't hold it back.
 //! 2. If that build is newer than the one on disk, the installer is
 //!    streamed from `gh api repos/<repo>/actions/artifacts/<id>/zip` (an
 //!    unzipped artifact comes back as the file itself) into
@@ -257,7 +260,7 @@ impl Updater {
         let runs = self.list_runs(&gh)?;
         if runs.is_empty() {
             return Err(format!(
-                "No successful {} runs on {} yet.",
+                "No {} runs on {} yet.",
                 self.opts.workflow, self.opts.branch
             ));
         }
@@ -271,7 +274,7 @@ impl Updater {
         }
         let Some((run, artifact)) = found else {
             return Err(format!(
-                "None of the last {RUN_LIMIT} successful {} runs on {} has a Windows installer.",
+                "None of the last {RUN_LIMIT} {} runs on {} has a Windows installer.",
                 self.opts.workflow, self.opts.branch
             ));
         };
@@ -350,8 +353,6 @@ impl Updater {
                 &o.workflow,
                 "--branch",
                 &o.branch,
-                "--status",
-                "success",
                 "--limit",
                 &limit,
                 "--json",
@@ -724,7 +725,7 @@ pub fn gh_error(what: &str, stderr: &str) -> String {
     format!("{what} failed: {line}")
 }
 
-/// One successful CI run.
+/// One CI run (finished or not).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: u64,

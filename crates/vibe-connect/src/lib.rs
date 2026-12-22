@@ -407,6 +407,42 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Write an executable `#!/bin/sh` script for the tests to run in place of
+/// a real program, and return once it can be exec'd. Another test's fork
+/// may still hold the script open for writing for a moment, and exec fails
+/// with `ETXTBSY` until it lets go; once our write handle is closed no new
+/// writer can appear, so one successful exec settles it. The probe run
+/// exits before the script's own lines (`VIBE_PROBE`), so its logs stay
+/// clean.
+#[cfg(test)]
+pub(crate) fn write_script(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let body = script
+        .strip_prefix("#!/bin/sh\n")
+        .expect("a #!/bin/sh script");
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\n[ -n \"$VIBE_PROBE\" ] && exit 0\n{body}"),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..200 {
+        match std::process::Command::new(path)
+            .env("VIBE_PROBE", "1")
+            .status()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => {
+                r.unwrap();
+                return;
+            }
+        }
+    }
+    panic!("{} stayed busy", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
