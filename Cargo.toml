@@ -21,6 +21,8 @@ gpui-kit-assets = "=1.0.0"
 async-channel = "=2.5.0"
 chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
 env_logger = "=0.11.13"
+# Time zones (already in the tree via env_logger and gpui-component).
+jiff = "=1.1.1"
 log = "=0.4.35"
 alacritty_terminal = "=0.26.0"
 portable-pty = "=0.9.0"

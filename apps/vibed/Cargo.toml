@@ -18,6 +18,8 @@ anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+# A plugin pin's `enabled_at`, in America/Chicago.
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Update downloads are checked against GitHub's sha256 (same as vibe-gui's).
