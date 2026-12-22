@@ -53,6 +53,14 @@ impl Workspace {
         self.selected.is_some()
     }
 
+    /// Sessions whose agent is working on a turn right now.
+    pub fn working_sessions(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.status == vibe_proto::SessionStatus::Working)
+            .count()
+    }
+
     /// An editor tab is in front (Save, Send selection).
     pub fn has_open_file(&self) -> bool {
         self.active_file().is_some()

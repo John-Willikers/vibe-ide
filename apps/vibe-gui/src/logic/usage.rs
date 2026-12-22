@@ -461,6 +461,123 @@ fn scaled(n: u64, div: f64, unit: &str, last: bool) -> Option<String> {
     (whole < 1000.0 || last).then(|| format!("{whole:.0}{unit}"))
 }
 
+/// A reset or start time, short: "3:40 PM" today, "Thu 9:00 AM" within
+/// the week, else "Jan 4, 9:00 AM" (local to `tz`).
+pub fn clock_label<Tz: TimeZone>(unix: u64, now: u64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let at = local_now(unix, tz);
+    let today = local_now(now, tz).date_naive();
+    let days = (at.date_naive() - today).num_days();
+    let fmt = if days == 0 {
+        "%-I:%M %p"
+    } else if (-6..=6).contains(&days) {
+        "%a %-I:%M %p"
+    } else {
+        "%b %-d, %-I:%M %p"
+    };
+    at.format(fmt).to_string()
+}
+
+/// The range's title: "Dec 15 – 21", "Dec 29 – Jan 4", "December 2026".
+pub fn range_label<Tz: TimeZone>(r: Range, now: u64, tz: &Tz) -> String {
+    let (start, end) = range_dates(r, local_now(now, tz).date_naive());
+    match r {
+        Range::Week { .. } => {
+            let last = end - Duration::days(1);
+            if last.month() == start.month() {
+                format!("{} \u{2013} {}", start.format("%b %-d"), last.day())
+            } else {
+                format!(
+                    "{} \u{2013} {}",
+                    start.format("%b %-d"),
+                    last.format("%b %-d")
+                )
+            }
+        }
+        Range::Month { .. } => start.format("%B %Y").to_string(),
+    }
+}
+
+/// `r` moved `by` ranges (negative: back), never past the current one.
+pub fn range_step(r: Range, by: i32) -> Range {
+    match r {
+        Range::Week { offset } => Range::Week {
+            offset: offset.saturating_add(by).min(0),
+        },
+        Range::Month { offset } => Range::Month {
+            offset: offset.saturating_add(by).min(0),
+        },
+    }
+}
+
+/// An in-app notice to raise once per `key`: a window at [`HOT_BP`] or
+/// more (once per window and `resets_at`), or overage turning on (once
+/// per `overage_since`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub key: (String, u64),
+    pub text: String,
+}
+
+/// The alerts `a` calls for now (the caller drops the ones it raised
+/// already). Windows that have already reset don't count.
+pub fn alerts<Tz: TimeZone>(a: &AccountLimits, now: u64, tz: &Tz) -> Vec<Alert>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let name = agent_label(&a.agent);
+    let mut out = Vec::new();
+    if a.using_overage {
+        out.push(Alert {
+            key: (format!("{}:overage", a.agent), a.overage_since.unwrap_or(0)),
+            text: format!("{name} is in overage: extra usage is being billed."),
+        });
+    }
+    for w in ordered_windows(&a.windows) {
+        if w.used_bp < HOT_BP || w.resets_at.is_some_and(|r| r <= now) {
+            continue;
+        }
+        let resets = w
+            .resets_at
+            .map(|r| format!(" \u{2014} resets {}", clock_label(r, now, tz)))
+            .unwrap_or_default();
+        out.push(Alert {
+            key: (format!("{}:{}", a.agent, w.kind), w.resets_at.unwrap_or(0)),
+            text: format!(
+                "{name} {} limit at {}{resets}.",
+                window_label(&w.kind),
+                percent_label(w.used_bp)
+            ),
+        });
+    }
+    out
+}
+
+/// How many model colors the chart has ([`model_slot`]'s range).
+pub const MODEL_SLOTS: usize = 6;
+
+/// A model's color slot, stable across ranges and filters (color follows
+/// the model, never its rank): Opus 0, Sonnet 1, Haiku 2, anything else
+/// one of 3–5 by a hash of its name.
+pub fn model_slot(model: &str) -> usize {
+    let m = model.to_ascii_lowercase();
+    if m.contains("opus") {
+        0
+    } else if m.contains("sonnet") {
+        1
+    } else if m.contains("haiku") {
+        2
+    } else {
+        // FNV-1a: stable across runs and platforms.
+        let h = m.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        3 + (h % 3) as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{FixedOffset, Utc};
@@ -920,5 +1037,76 @@ mod tests {
         assert_eq!(percent_label(12_000), "120%");
         assert_eq!(agent_label("claude"), "Claude");
         assert_eq!(agent_label(""), "");
+    }
+
+    #[test]
+    fn clock_labels() {
+        let now = cst_at(2026, 12, 22, 10, 0); // a Tuesday
+        assert_eq!(
+            clock_label(cst_at(2026, 12, 22, 15, 40), now, &cst()),
+            "3:40 PM"
+        );
+        assert_eq!(
+            clock_label(cst_at(2026, 12, 24, 9, 0), now, &cst()),
+            "Thu 9:00 AM"
+        );
+        assert_eq!(
+            clock_label(cst_at(2027, 1, 4, 9, 0), now, &cst()),
+            "Jan 4, 9:00 AM"
+        );
+    }
+
+    #[test]
+    fn range_labels_and_steps() {
+        let now = cst_at(2026, 12, 22, 10, 0);
+        let week = Range::Week { offset: 0 };
+        assert_eq!(range_label(week, now, &cst()), "Dec 21 \u{2013} 27");
+        let next = cst_at(2026, 12, 30, 10, 0);
+        assert_eq!(range_label(week, next, &cst()), "Dec 28 \u{2013} Jan 3");
+        assert_eq!(
+            range_label(Range::Month { offset: -1 }, now, &cst()),
+            "November 2026"
+        );
+        assert_eq!(range_step(week, -1), Range::Week { offset: -1 });
+        assert_eq!(range_step(week, 1), week);
+        assert_eq!(
+            range_step(Range::Month { offset: -2 }, 1),
+            Range::Month { offset: -1 }
+        );
+    }
+
+    #[test]
+    fn alerts_for_hot_windows_and_overage() {
+        let now = cst_at(2026, 12, 22, 10, 0);
+        let mut a = account(vec![window("five_hour", 9100), window("seven_day", 8000)]);
+        a.windows[0].resets_at = Some(cst_at(2026, 12, 22, 15, 40));
+        let got = alerts(&a, now, &cst());
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].key,
+            ("claude:five_hour".to_string(), cst_at(2026, 12, 22, 15, 40))
+        );
+        assert_eq!(
+            got[0].text,
+            "Claude 5h limit at 91% \u{2014} resets 3:40 PM."
+        );
+        // A window that already reset doesn't alert.
+        a.windows[0].resets_at = Some(now - 1);
+        assert!(alerts(&a, now, &cst()).is_empty());
+        a.using_overage = true;
+        a.overage_since = Some(now - 60);
+        let got = alerts(&a, now, &cst());
+        assert_eq!(got[0].key, ("claude:overage".to_string(), now - 60));
+        assert!(got[0].text.contains("overage"), "{}", got[0].text);
+    }
+
+    #[test]
+    fn model_slots_are_stable() {
+        assert_eq!(model_slot("claude-opus-5-5"), 0);
+        assert_eq!(model_slot("claude-sonnet-5"), 1);
+        assert_eq!(model_slot("claude-haiku-4-5"), 2);
+        let other = model_slot("gpt-9");
+        assert!((3..MODEL_SLOTS).contains(&other));
+        assert_eq!(model_slot("gpt-9"), other);
     }
 }
