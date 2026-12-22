@@ -101,6 +101,11 @@ pub struct PlanView {
     viewing_image: Option<new_idea::ImageKey>,
     /// The picture viewer's (it takes Escape).
     viewer_focus: FocusHandle,
+    /// The view's own, focused when a dialog closes with no chat to take
+    /// the focus (a removed element's focus would leave the app's key
+    /// bindings without a context).
+    focus: FocusHandle,
+    focus_pending: bool,
     /// `StartPlanThread` in flight (with the idea it picks up, if any).
     starting: Option<Option<String>>,
     /// The selected Plan thread (its session id).
@@ -151,6 +156,8 @@ impl PlanView {
             idea_images: HashMap::new(),
             viewing_image: None,
             viewer_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
+            focus_pending: false,
             starting: None,
             selected: None,
             shown_chat: None,
@@ -1123,7 +1130,10 @@ fn section_title(icon: Lucide, title: &'static str, cx: &Context<PlanView>) -> A
 }
 
 impl Render for PlanView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.focus, cx);
+        }
         let new_idea = self.render_new_idea_dialog(cx);
         let viewer = self.render_image_viewer(cx);
         let inbox = self.render_inbox(cx);
@@ -1133,6 +1143,7 @@ impl Render for PlanView {
         let dialog = self.render_end_dialog(cx);
         let theme = cx.theme();
         h_flex()
+            .track_focus(&self.focus)
             .size_full()
             .relative()
             .bg(theme.background)

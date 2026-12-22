@@ -5,9 +5,13 @@
 #
 # usage: scripts/plan-shot.sh [OUT_DIR]        (default: ./shots/plan)
 #
-# Steps: open the demo project, switch the header to Plan, drop two ideas
-# in the inbox, "Plan it" on one (a Plan thread starts; the fake answers
-# in its chat). The fake can't call the planner tools, so the thread's
+# Steps: open the demo project, switch the header to Plan, add an idea
+# with + Idea (the New idea dialog), ask-before-discard on Escape, then a
+# second idea from "Plan: new idea" (Ctrl+Alt+I) with a picture pasted
+# (Ctrl+V; scripts/x11-clip-png.py serves it): the dialog and the inbox
+# row with its thumbnail are shot, and the thumbnail opens larger. "Plan
+# it" on that one (a Plan thread starts with the picture in its first
+# message; the fake answers in its chat). The fake can't call the planner tools, so the thread's
 # drafts and spikes are seeded by writing its plan.json (an epic with two
 # children, a published note changed since, a proposed spike and a done
 # one), then the thread is re-selected (GetPlan). Then a draft is opened
@@ -38,7 +42,7 @@ WAIT=${PLAN_SHOT_WAIT:-2}
 W=1600
 H=1000
 
-for tool in Xvfb xdotool import git python3; do
+for tool in Xvfb xdotool import convert git python3; do
   command -v "$tool" >/dev/null || { echo "plan-shot: $tool is required" >&2; exit 1; }
 done
 
@@ -55,8 +59,10 @@ mkdir -p "$STATE" "$PROJECTS" "$OUT" "$TMP/bin"
 XVFB_PID=""
 DAEMON_PID=""
 GUI_PID=""
+CLIP_PID=""
 cleanup() {
   set +e
+  [ -n "$CLIP_PID" ] && kill "$CLIP_PID" 2>/dev/null && wait "$CLIP_PID" 2>/dev/null
   [ -n "$GUI_PID" ] && kill "$GUI_PID" 2>/dev/null && wait "$GUI_PID" 2>/dev/null
   [ -n "$DAEMON_PID" ] && kill -TERM "$DAEMON_PID" 2>/dev/null && wait "$DAEMON_PID" 2>/dev/null
   [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null && wait "$XVFB_PID" 2>/dev/null
@@ -155,8 +161,20 @@ click() { # x y (window coordinates)
 HEADER_Y=66
 PLAN_X=${PLAN_X:-410}
 ISSUES_X=${ISSUES_X:-480}
-INBOX_X=${INBOX_X:-140}     # the inbox's idea box
-INBOX_Y=${INBOX_Y:-150}
+NEW_IDEA_X=${NEW_IDEA_X:-238}  # the inbox's + Idea
+NEW_IDEA_Y=${NEW_IDEA_Y:-110}
+
+# Wait until the daemon stored an idea with this text (its writes fsync:
+# slow on a busy disk).
+wait_idea() {
+  for _ in $(seq 100); do
+    grep -qsF -- "$1" "$STATE"/plans/*/inbox.json && { sleep 1; return 0; }
+    sleep 0.2
+  done
+  echo "plan-shot: idea \"$1\" was not added" >&2
+  tail -20 "$TMP/vibed.log" >&2
+  exit 1
+}
 
 # The throwaway HOME has no Claude login: Server setup opens once the
 # readiness check is back; close it (again after opening the project: the
@@ -179,21 +197,59 @@ if [ -n "${PLAN_SHOT_HOLD:-}" ]; then
   exit 0
 fi
 
-# Two ideas into the inbox.
-click "$INBOX_X" "$INBOX_Y"
+# An idea from + Idea (the New idea dialog; Enter adds it).
+click "$NEW_IDEA_X" "$NEW_IDEA_Y"
+sleep 1
 xdotool type --delay 15 "Export runs as CSV"
 xdotool key Return
-sleep 1
-xdotool type --delay 15 "Dark mode for the settings screen"
-xdotool key Return
-sleep "$WAIT"
-shot 01-inbox.png
+wait_idea "Export runs as CSV"
 
-# "Plan it" on the newest idea (the first row): a Plan thread starts.
+# Escape on a dialog with something in it asks first; Escape again goes
+# back to it; emptied, Escape closes it.
+click "$NEW_IDEA_X" "$NEW_IDEA_Y"
+sleep 1
+xdotool type --delay 15 "scratch"
+xdotool key Escape
+sleep 1
+shot 01a-discard.png
+xdotool key Escape ctrl+a BackSpace Escape
+sleep 1
+
+# One with a picture, from "Plan: new idea" (Ctrl+Alt+I): a "screenshot"
+# pasted with Ctrl+V shows as a chip.
+convert -size 960x600 gradient:'#f4f4f5-#d4d4d8' \
+  -fill '#18181b' -draw 'rectangle 0,0 960,56' \
+  -fill white -pointsize 26 -annotate +24+38 'Settings' \
+  -fill '#ef4444' -draw 'roundrectangle 300,220 660,380 16,16' \
+  -fill white -pointsize 30 -annotate +352+310 'Blinding white' \
+  "$TMP/screenshot.png"
+python3 "$ROOT/scripts/x11-clip-png.py" "$TMP/screenshot.png" >"$TMP/clip.log" 2>&1 &
+CLIP_PID=$!
+sleep 1
+xdotool key ctrl+alt+i
+sleep 1
+xdotool type --delay 15 "Dark mode for Settings"
+xdotool key ctrl+v
+sleep "$WAIT"
+shot 01b-new-idea-dialog.png
+xdotool key Return
+wait_idea "Dark mode for Settings"
+sleep "$WAIT"               # the thumbnail is fetched
+shot 01c-inbox.png
+
+# The thumbnail, larger.
+click "${THUMB_X:-34}" "${THUMB_Y:-182}"
+sleep 1
+shot 01d-picture.png
+xdotool key Escape
+sleep 1
+
+# "Plan it" on the newest idea (the first row, with the picture): a Plan
+# thread starts, its first message carries the picture.
 threads() { { find "$STATE/plans" -path '*/threads/*' -name plan.json 2>/dev/null || true; } | wc -l; }
-click "${PLAN_IT_X:-196}" "${PLAN_IT_Y:-188}"
-for _ in $(seq 50); do [ "$(threads)" -gt 0 ] && break; sleep 0.2; done
-[ "$(threads)" -gt 0 ] || { echo "plan-shot: no Plan thread" >&2; tail -20 "$TMP/vibed.log" >&2; exit 1; }
+click "${PLAN_IT_X:-210}" "${PLAN_IT_Y:-143}"
+for _ in $(seq 150); do [ "$(threads)" -gt 0 ] && break; sleep 0.2; done
+[ "$(threads)" -gt 0 ] || { shot no-thread.png; echo "plan-shot: no Plan thread" >&2; tail -20 "$TMP/vibed.log" >&2; exit 1; }
 sleep 4                     # the fake answers in the chat
 PLAN_JSON=$(find "$STATE/plans" -path '*/threads/*' -name plan.json | head -1)
 PROJECT_DIR=$(dirname "$(dirname "$(dirname "$PLAN_JSON")")")
@@ -262,7 +318,7 @@ json.dump({"project_id": project, "issues": issues, "fetched_at": now - 3 * 3600
 PY
 
 # Re-select the thread (GetPlan picks the seeded drafts up).
-click "${THREAD_X:-120}" "${THREAD_Y:-260}"
+click "${THREAD_X:-120}" "${THREAD_Y:-229}"
 sleep "$WAIT"
 shot 02-plan.png
 
@@ -297,7 +353,7 @@ fi
 click "${EPIC_START_X:-1553}" "${EPIC_START_Y:-161}"
 sleep 1
 shot 05-epic-choice.png
-click "${ONE_X:-800}" "${ONE_Y:-536}"   # One session for the whole epic
+click "${ONE_X:-800}" "${ONE_Y:-516}"   # One session for the whole epic
 sleep 5
 shot 06-issue-session.png
 

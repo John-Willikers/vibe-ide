@@ -143,10 +143,7 @@ impl PlanView {
         if let Some(d) = self.new_idea.take() {
             d.composer.update(cx, |c, cx| c.cancel_voice(cx));
         }
-        if let Some(c) = self.shown_chat.as_ref().and_then(|id| self.chats.get(id)) {
-            c.update(cx, |c, cx| c.request_focus(cx));
-        }
-        cx.notify();
+        self.refocus(cx);
     }
 
     /// The tab is hidden: a recording in the dialog stops (the dialog and
@@ -506,10 +503,19 @@ impl PlanView {
 
     fn close_image(&mut self, cx: &mut Context<Self>) {
         self.viewing_image = None;
-        if let Some(d) = &self.new_idea {
-            d.composer.update(cx, |c, cx| c.request_focus(cx));
-        } else if let Some(c) = self.shown_chat.as_ref().and_then(|id| self.chats.get(id)) {
-            c.update(cx, |c, cx| c.request_focus(cx));
+        match &self.new_idea {
+            Some(d) => d.composer.update(cx, |c, cx| c.request_focus(cx)),
+            None => self.refocus(cx),
+        }
+        cx.notify();
+    }
+
+    /// A dialog closed: the focus goes to the shown chat, else to the
+    /// view itself.
+    fn refocus(&mut self, cx: &mut Context<Self>) {
+        match self.shown_chat.as_ref().and_then(|id| self.chats.get(id)) {
+            Some(c) => c.update(cx, |c, cx| c.request_focus(cx)),
+            None => self.focus_pending = true,
         }
         cx.notify();
     }
