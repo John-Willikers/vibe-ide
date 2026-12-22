@@ -13,8 +13,13 @@
 //! Every async result checks the workspace generation and the panel's
 //! own id, so a reply for a closed (or reopened) panel is dropped.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Task, Window, div, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Entity, FontWeight, SharedString, Task,
+    Transformation, Window, div, percentage, px,
+};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
@@ -1096,17 +1101,35 @@ impl Workspace {
                                             .child(rules::checks_summary(&s.checks)),
                                     ),
                             )
-                            .children(s.checks.iter().map(|c| {
-                                let (icon, color) = match rules::check_tone(c) {
+                            .children(s.checks.iter().enumerate().map(|(i, c)| {
+                                let tone = rules::check_tone(c);
+                                let (icon, color) = match tone {
                                     CheckTone::Pass => (IconName::CircleCheck, theme.success),
                                     CheckTone::Fail => (IconName::CircleX, theme.danger),
                                     CheckTone::Pending => (IconName::LoaderCircle, theme.warning),
                                     CheckTone::Skipped => (IconName::Minus, theme.muted_foreground),
                                 };
+                                let icon = Icon::new(icon).small().text_color(color);
+                                // Queued / running checks spin; finished ones
+                                // stay still (the next poll swaps the tone).
+                                let icon: AnyElement = if tone == CheckTone::Pending {
+                                    icon.with_animation(
+                                        ("merge-check-spin", i),
+                                        Animation::new(Duration::from_millis(900)).repeat(),
+                                        |icon, delta| {
+                                            icon.transform(Transformation::rotate(percentage(
+                                                delta,
+                                            )))
+                                        },
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    icon.into_any_element()
+                                };
                                 h_flex()
                                     .gap_2()
                                     .text_sm()
-                                    .child(Icon::new(icon).small().text_color(color))
+                                    .child(icon)
                                     .child(
                                         div().flex_1().min_w_0().truncate().child(c.name.clone()),
                                     )
