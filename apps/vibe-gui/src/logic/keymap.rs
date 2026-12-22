@@ -149,6 +149,8 @@ commands! {
     SwitchTheme = "Theme: Switch…", "General", App, "", "", true;
     /// The project's Plan tab (issue planner); again: back to the sessions.
     ShowPlan = "Plan: open the Plan tab", "View", App, "", "", true;
+    /// The Plan tab's New idea dialog (text, pictures, files, dictation).
+    NewIdea = "Plan: new idea", "View", App, "ctrl-alt-i", "cmd-alt-i", true;
     /// The project's open GitHub issues.
     ShowIssues = "Issues: open the issue list", "View", App, "", "", true;
     /// The project's GitHub Actions runs.

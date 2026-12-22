@@ -32,6 +32,7 @@ mod voice_ui;
 use gpui::{App, actions};
 
 pub use composer::{Attachment, Composer, ComposerEvent, ComposerOptions, ComposerStatus};
+pub(crate) use render::file_chip;
 pub use view::{ChatView, ChatViewEvent};
 
 actions!(

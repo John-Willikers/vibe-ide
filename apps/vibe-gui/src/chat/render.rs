@@ -815,7 +815,7 @@ fn badge(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .child(text.into())
 }
 
-pub(super) fn file_chip(name: &str, bg: Hsla, border: Hsla, cx: &gpui::App) -> impl IntoElement {
+pub(crate) fn file_chip(name: &str, bg: Hsla, border: Hsla, cx: &gpui::App) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
         .h(px(28.))

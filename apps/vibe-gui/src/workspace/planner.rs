@@ -46,6 +46,10 @@ pub enum MainMode {
 impl Workspace {
     /// Show the sessions, the Plan tab or the Issues view.
     pub fn show_mode(&mut self, mode: MainMode, cx: &mut Context<Self>) {
+        if self.mode == MainMode::Plan && mode != MainMode::Plan {
+            // A dictation in its New idea dialog stops.
+            self.plan.update(cx, |p, cx| p.hidden(cx));
+        }
         self.mode = mode;
         let actions = mode == MainMode::Actions;
         self.actions.update(cx, |a, cx| a.set_shown(actions, cx));
@@ -56,6 +60,14 @@ impl Workspace {
             MainMode::Actions => {}
         }
         cx.notify();
+    }
+
+    /// "Plan: new idea": the Plan tab with its New idea dialog open.
+    pub fn new_idea(&mut self, cx: &mut Context<Self>) {
+        if self.mode != MainMode::Plan {
+            self.show_mode(MainMode::Plan, cx);
+        }
+        self.plan.update(cx, |p, cx| p.open_new_idea(cx));
     }
 
     /// The main area's mode.
