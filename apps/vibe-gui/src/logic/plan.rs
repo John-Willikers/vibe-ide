@@ -350,14 +350,76 @@ pub fn blocked_by_labels(draft: &IssueDraft, drafts: &[IssueDraft]) -> Vec<Strin
     draft
         .blocked_by
         .iter()
-        .map(|r| match drafts.iter().find(|d| &d.id == r) {
-            Some(d) => match d.issue_number {
-                Some(n) => format!("#{n}"),
-                None => d.title.clone(),
-            },
-            None => r.clone(),
+        .map(|r| blocker_label(r, drafts))
+        .collect()
+}
+
+/// One "blocked by" ref as shown (see [`blocked_by_labels`]).
+fn blocker_label(r: &str, drafts: &[IssueDraft]) -> String {
+    match drafts.iter().find(|d| d.id == r) {
+        Some(d) => match d.issue_number {
+            Some(n) => format!("#{n}"),
+            None => d.title.clone(),
+        },
+        None => r.to_string(),
+    }
+}
+
+/// A blocker of an epic's child, as its reader shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildBlocker {
+    /// Another child of the same epic: its build-order number (1-based).
+    Sibling(usize),
+    /// Anything else (a `#N` ref, a draft outside the epic, an unknown
+    /// id), as [`blocked_by_labels`] shows it.
+    Text(String),
+}
+
+/// One child in an epic's reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRow<'a> {
+    /// Build-order number, 1-based (shown as ①②③).
+    pub number: usize,
+    pub draft: &'a IssueDraft,
+    pub blockers: Vec<ChildBlocker>,
+}
+
+/// The direct children of epic `epic_id` in build order (by `order`,
+/// then id), numbered from 1, with their blockers: sibling ids become
+/// sibling numbers, the rest stays text. A draft that is its own parent
+/// isn't its own child.
+pub fn epic_children<'a>(drafts: &'a [IssueDraft], epic_id: &str) -> Vec<ChildRow<'a>> {
+    let mut kids: Vec<&IssueDraft> = drafts
+        .iter()
+        .filter(|d| d.parent.as_deref() == Some(epic_id) && d.id != epic_id)
+        .collect();
+    kids.sort_by(|a, b| sibling_order(a, b));
+    let number_of = |id: &str| kids.iter().position(|k| k.id == id).map(|i| i + 1);
+    kids.iter()
+        .enumerate()
+        .map(|(i, d)| ChildRow {
+            number: i + 1,
+            draft: d,
+            blockers: d
+                .blocked_by
+                .iter()
+                .map(|r| match number_of(r) {
+                    Some(n) => ChildBlocker::Sibling(n),
+                    None => ChildBlocker::Text(blocker_label(r, drafts)),
+                })
+                .collect(),
         })
         .collect()
+}
+
+/// `n` as a circled number (①..⑳), or `(n)` outside 1..=20.
+pub fn circled(n: usize) -> String {
+    match n {
+        1..=20 => char::from_u32(0x2460 + n as u32 - 1)
+            .map(String::from)
+            .unwrap_or_else(|| format!("({n})")),
+        _ => format!("({n})"),
+    }
 }
 
 // ---- spikes -----------------------------------------------------------------
@@ -970,6 +1032,90 @@ mod tests {
         let c = draft("c", None, 2);
         let all = vec![a, b.clone(), c];
         assert_eq!(blocked_by_labels(&b, &all), ["#4", "title c", "#9", "zz"]);
+    }
+
+    fn blocked(mut d: IssueDraft, by: &[&str]) -> IssueDraft {
+        d.blocked_by = by.iter().map(|s| s.to_string()).collect();
+        d
+    }
+
+    fn child_ids<'a>(rows: &[ChildRow<'a>]) -> Vec<(usize, &'a str)> {
+        rows.iter()
+            .map(|r| (r.number, r.draft.id.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn epic_children_in_build_order() {
+        let drafts = vec![
+            draft("c3", Some("e"), 2),
+            draft("e", None, 0),
+            draft("c1", Some("e"), 0),
+            draft("other", None, 1),
+            draft("c2b", Some("e"), 1),
+            draft("c2a", Some("e"), 1),
+            draft("grand", Some("c1"), 0),
+        ];
+        let rows = epic_children(&drafts, "e");
+        // By order, then id; grandchildren and other drafts aren't listed.
+        assert_eq!(
+            child_ids(&rows),
+            [(1, "c1"), (2, "c2a"), (3, "c2b"), (4, "c3")]
+        );
+        assert!(epic_children(&drafts, "other").is_empty());
+        assert!(epic_children(&drafts, "missing").is_empty());
+    }
+
+    #[test]
+    fn epic_children_blockers() {
+        let mut outside = draft("o", None, 5);
+        outside.issue_number = Some(7);
+        let drafts = vec![
+            draft("e", None, 0),
+            draft("a", Some("e"), 0),
+            blocked(draft("b", Some("e"), 1), &["a"]),
+            blocked(draft("c", Some("e"), 2), &["b", "a", "#12", "o", "n", "zz"]),
+            outside,
+            draft("n", None, 6),
+        ];
+        let rows = epic_children(&drafts, "e");
+        assert_eq!(child_ids(&rows), [(1, "a"), (2, "b"), (3, "c")]);
+        assert!(rows[0].blockers.is_empty());
+        assert_eq!(rows[1].blockers, [ChildBlocker::Sibling(1)]);
+        assert_eq!(
+            rows[2].blockers,
+            [
+                ChildBlocker::Sibling(2),
+                ChildBlocker::Sibling(1),
+                ChildBlocker::Text("#12".into()),
+                // Outside the epic: its issue number, or its title.
+                ChildBlocker::Text("#7".into()),
+                ChildBlocker::Text("title n".into()),
+                ChildBlocker::Text("zz".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn epic_children_survive_parent_cycles() {
+        let drafts = vec![
+            draft("a", Some("b"), 0),
+            draft("b", Some("a"), 1),
+            draft("s", Some("s"), 0),
+        ];
+        assert_eq!(child_ids(&epic_children(&drafts, "a")), [(1, "b")]);
+        assert_eq!(child_ids(&epic_children(&drafts, "b")), [(1, "a")]);
+        // Its own parent: not its own child.
+        assert!(epic_children(&drafts, "s").is_empty());
+    }
+
+    #[test]
+    fn circled_numbers() {
+        assert_eq!(circled(1), "①");
+        assert_eq!(circled(3), "③");
+        assert_eq!(circled(20), "⑳");
+        assert_eq!(circled(21), "(21)");
+        assert_eq!(circled(0), "(0)");
     }
 
     fn spike(id: &str, status: SpikeStatus, at: i64) -> Spike {
