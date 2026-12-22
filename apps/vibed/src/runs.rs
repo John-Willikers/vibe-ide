@@ -331,6 +331,42 @@ impl Runs {
         out
     }
 
+    /// `SaveRunProfile`: write the suggested targets as the worktree's
+    /// `.vibe/run.toml` and return the fresh profile (blocking). Never
+    /// replaces an existing file (`Conflict`).
+    pub fn save_profile(&self, session_id: &str, worktree: &Path) -> Result<RunProfileInfo, Fail> {
+        let exists = || {
+            fail(
+                ErrorCode::Conflict,
+                format!("{} already exists", vibe_run::PROFILE_PATH),
+            )
+        };
+        if worktree.join(vibe_run::PROFILE_PATH).exists() {
+            return Err(exists());
+        }
+        let modules = self
+            .modules(worktree)
+            .map_err(|m| fail(ErrorCode::Conflict, m))?;
+        let targets = vibe_run::detect::detect_with(worktree, &modules);
+        if targets.is_empty() {
+            return Err(fail(
+                ErrorCode::Conflict,
+                "nothing to save: no targets are suggested for this repo",
+            ));
+        }
+        vibe_run::profile::create(worktree, &targets).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                exists()
+            } else {
+                fail(
+                    ErrorCode::Io,
+                    format!("{}: {e}", worktree.join(vibe_run::PROFILE_PATH).display()),
+                )
+            }
+        })?;
+        Ok(self.profile(session_id, worktree))
+    }
+
     /// Start `target` for the session, replacing its current run
     /// (blocking: stops the old container, writes files, spawns the PTY).
     pub fn start(

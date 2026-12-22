@@ -1006,6 +1006,15 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                     .profile(&session_id, std::path::Path::new(&info.worktree_path)),
             ))
         }
+        ClientMsg::SaveRunProfile { session_id } => {
+            let info = sessions.get(&session_id)?;
+            ServerMsg::RunProfile(Box::new(
+                state
+                    .runs
+                    .save_profile(&session_id, std::path::Path::new(&info.worktree_path))
+                    .map_err(|(code, m)| Fail::new(code, m))?,
+            ))
+        }
         ClientMsg::StartRun { session_id, target } => {
             let info = sessions.get(&session_id)?;
             ServerMsg::RunUpdated(

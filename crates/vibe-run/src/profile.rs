@@ -350,6 +350,22 @@ pub fn render(targets: &[Target]) -> String {
     out
 }
 
+/// Write `worktree/.vibe/run.toml` with [`render`]`(targets)`, only when
+/// there is none: an existing file is never touched (the error is then
+/// `AlreadyExists`).
+pub fn create(worktree: &Path, targets: &[Target]) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = worktree.join(PROFILE_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    f.write_all(render(targets).as_bytes())
+}
+
 /// A bare key when it can be one, else a quoted one.
 fn render_key(key: &str) -> String {
     let bare = !key.is_empty()
@@ -468,6 +484,25 @@ mod tests {
         ] {
             assert!(parse(text).is_err(), "{why}");
         }
+    }
+
+    #[test]
+    fn create_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = vec![Target {
+            name: "x".into(),
+            run: Some("true".into()),
+            ..Target::default()
+        }];
+        create(dir.path(), &t).unwrap();
+        assert_eq!(load(dir.path()).unwrap().unwrap().targets, t);
+        std::fs::write(dir.path().join(PROFILE_PATH), "# mine\n").unwrap();
+        let e = create(dir.path(), &t).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(PROFILE_PATH)).unwrap(),
+            "# mine\n"
+        );
     }
 
     #[test]

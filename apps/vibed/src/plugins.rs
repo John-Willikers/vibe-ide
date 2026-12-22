@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vibe_plugin::{Plugin, PluginError, PluginSet};
-use vibe_proto::{ErrorCode, PluginInfo, PluginList, ProjectPlugins};
+use vibe_proto::{ErrorCode, PluginInfo, PluginList, ProjectPlugins, WroteRunProfile};
 
 use crate::server::{Push, State};
 
@@ -890,6 +890,7 @@ pub(crate) fn list(state: &State) -> PluginList {
         plugins: list_plugins(&set),
         projects,
         plugins_dir: dir.display().to_string(),
+        wrote_run_profile: None,
     }
 }
 
@@ -930,8 +931,58 @@ pub(crate) fn set_project(
         .projects
         .path_of(project_id)
         .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let before = vibe_plugin::enabled_for(&path).unwrap_or_default();
     write_project(&path, enabled)?;
-    Ok(changed(state))
+    let set = PluginSet::scan(&plugins_dir(state));
+    let wrote =
+        write_run_scaffold(&set, &path, &before).map(|(plugins, targets)| WroteRunProfile {
+            project_id: project_id.to_string(),
+            plugins,
+            targets,
+        });
+    let mut list = changed(state);
+    list.wrote_run_profile = wrote;
+    Ok(list)
+}
+
+/// After `.vibe/plugins.toml` changed in `worktree` (it enabled `before`):
+/// when a newly enabled plugin suggests Run targets and there is no
+/// `.vibe/run.toml`, write one with every suggestion
+/// ([`vibe_run::detect::detect_with`]), so the project has a starting
+/// point to commit. An existing `run.toml` is never touched. Returns the
+/// plugins that suggested targets and the targets written.
+pub(crate) fn write_run_scaffold(
+    set: &PluginSet,
+    worktree: &Path,
+    before: &[String],
+) -> Option<(Vec<String>, Vec<String>)> {
+    if worktree.join(vibe_run::PROFILE_PATH).exists() {
+        return None;
+    }
+    let after = vibe_plugin::enabled_for(worktree).ok()?;
+    let suggesting: Vec<String> = after
+        .iter()
+        .filter(|n| !before.contains(n))
+        .filter_map(|n| set.get(n))
+        .filter(|p| !vibe_run::Modules::with_plugins([*p]).suggested().is_empty())
+        .map(|p| p.name().to_string())
+        .collect();
+    if suggesting.is_empty() {
+        return None;
+    }
+    let modules = vibe_run::Modules::for_worktree(set, worktree).ok()?;
+    let targets = vibe_run::detect::detect_with(worktree, &modules);
+    match vibe_run::profile::create(worktree, &targets) {
+        Ok(()) => Some((suggesting, targets.into_iter().map(|t| t.name).collect())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+        Err(e) => {
+            eprintln!(
+                "vibed: {}: {e}",
+                worktree.join(vibe_run::PROFILE_PATH).display()
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1403,5 +1454,23 @@ mod tests {
                 .join(".mcp.json")
                 .is_file()
         );
+
+        // Enabling it on a fresh Unity project scaffolds its targets.
+        let game = tmp.path().join("game");
+        std::fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+        std::fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "x").unwrap();
+        write_project(&game, &["unity".into()]).unwrap();
+        let (by, targets) = write_run_scaffold(&set, &game, &[]).unwrap();
+        assert_eq!(by, ["unity"]);
+        assert_eq!(targets, ["editor", "play", "build", "tests", "git-setup"]);
+        let p = vibe_run::load(&game).unwrap().unwrap();
+        let modules = vibe_run::Modules::for_worktree(&set, &game).unwrap();
+        for t in &p.targets {
+            assert_eq!(modules.run_on(t), vibe_run::RunOn::Host, "{}", t.name);
+        }
+        // Already enabled before: nothing more.
+        std::fs::remove_file(game.join(vibe_run::PROFILE_PATH)).unwrap();
+        assert_eq!(write_run_scaffold(&set, &game, &["unity".into()]), None);
+        assert!(!game.join(vibe_run::PROFILE_PATH).exists());
     }
 }
