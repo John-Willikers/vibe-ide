@@ -1207,6 +1207,25 @@ fn server_samples() -> Vec<ServerMsg> {
         error: None,
         disabled: Some("docker not found".into()),
         plugins_from_main: vec!["unity".into()],
+        modules: vec![
+            RunModuleInfo {
+                name: "cargo".into(),
+                describe: "Build a Rust package with cargo".into(),
+                run_on: RunPlace::Server,
+                plugin: None,
+                params: vec![],
+            },
+            RunModuleInfo {
+                name: "unity-play".into(),
+                describe: "Enter Play mode".into(),
+                run_on: RunPlace::Host,
+                plugin: Some("unity".into()),
+                params: vec![
+                    ("scene".into(), Some(String::new())),
+                    ("speed".into(), None),
+                ],
+            },
+        ],
     })));
     let run = RunInfo {
         id: "run-abc".into(),

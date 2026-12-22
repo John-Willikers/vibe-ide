@@ -264,10 +264,183 @@ pub fn crlf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The Run view's button that asks the agent about the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskAgent {
+    /// No targets at all: **Ask the agent to set it up** (the chat gets
+    /// [`setup_prompt`]).
+    SetUp,
+    /// **Ask the agent to add a target** (the chat gets
+    /// [`add_target_prompt`], for the user to finish).
+    AddTarget,
+}
+
+/// Which "ask the agent" button the Run view shows for `profile`: one
+/// whenever there's a profile, unless runs are off on the server.
+pub fn ask_agent(profile: Option<&RunProfileInfo>) -> Option<AskAgent> {
+    let p = profile?;
+    if p.disabled.is_some() {
+        return None;
+    }
+    Some(if p.detected && p.targets.is_empty() && p.error.is_none() {
+        AskAgent::SetUp
+    } else {
+        AskAgent::AddTarget
+    })
+}
+
+/// What a target of the built-in `name` module sets (its describe line
+/// is the daemon's).
+fn builtin_keys(name: &str) -> Option<&'static str> {
+    match name {
+        "command" => Some(
+            "sets `build` and/or `run` (shell commands run in /work, the worktree), \
+             optional `image` (Docker image), `setup` (commands baked into the image as root), \
+             `ports`, `env`, `artifacts`, `args`",
+        ),
+        "cargo" => Some(
+            "sets `package`, `bin`, `triple`, `profile`, `features` instead of `build`/`run`, \
+             plus optional `image`, `ports`, `env`, `args`",
+        ),
+        _ => None,
+    }
+}
+
+fn place_name(p: RunPlace) -> &'static str {
+    match p {
+        RunPlace::Server => "server",
+        RunPlace::Client => "client",
+        RunPlace::Host => "host",
+    }
+}
+
+/// The prompt **Ask the agent** puts in the chat: the `.vibe/run.toml`
+/// format, the modules this project can use (the plugins' with their
+/// parameters and an example each), the rules targets of a plugin module
+/// follow, and where to see whether they're right.
+pub fn setup_prompt(profile: &RunProfileInfo) -> String {
+    let names = |p: &RunProfileInfo| {
+        p.targets
+            .iter()
+            .map(|t| format!("`{}`", t.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut s = if profile.detected && profile.targets.is_empty() {
+        "Please add a `.vibe/run.toml` to this repo so Vibe IDE's Run button can build and run it."
+            .to_string()
+    } else if profile.detected {
+        format!(
+            "This repo has no `.vibe/run.toml` yet, so Vibe IDE's Run view suggests targets ({}). \
+             Please write that file: once it exists only its targets show, so keep the suggested \
+             ones that are still useful.",
+            names(profile)
+        )
+    } else if profile.targets.is_empty() {
+        "Vibe IDE's Run targets are in this repo's `.vibe/run.toml`, which can't be read right now \
+         (the Run view shows why). Please fix it, keeping its targets."
+            .to_string()
+    } else {
+        format!(
+            "Vibe IDE's Run targets are in this repo's `.vibe/run.toml` (now: {}). Please edit \
+             that file, keeping the targets that are there.",
+            names(profile)
+        )
+    };
+    s.push_str(
+        "\n\nFormat: one or more `[[target]]` tables with `name` (only letters, digits, `-`, `_` \
+         and `.`; no spaces; unique), optional `module` (one of the modules below; `command` when \
+         left out), `run_on` (\"server\": runs in a Docker container on the server, or \
+         \"client\": built on the server and the `artifacts` are shipped to my machine and the \
+         first one is launched, or \"host\": runs straight on the daemon's machine in the \
+         worktree, without a container, for GUI tools; no `image`, `setup` or `ports` then), \
+         `image` (Docker image), `setup` (commands baked into the image as root), `build` and \
+         `run` (shell commands run in /work, the worktree), `ports` (`[{ port = 3000, path = \
+         \"/\", label = \"App\" }]`; servers must listen on 0.0.0.0), `env`, `artifacts`, `args`.",
+    );
+
+    s.push_str("\n\nModules this project can use:");
+    for m in &profile.modules {
+        let from = match &m.plugin {
+            Some(p) => format!("plugin `{p}`"),
+            None => "built in".to_string(),
+        };
+        s.push_str(&format!(
+            "\n- `{}` ({from}, runs on the {}): {}.",
+            m.name,
+            place_name(m.run_on),
+            m.describe.trim_end_matches('.')
+        ));
+        if m.plugin.is_none() {
+            if let Some(keys) = builtin_keys(&m.name) {
+                s.push_str(&format!(" A target {keys}."));
+            }
+            continue;
+        }
+        if m.params.is_empty() {
+            s.push_str(" No parameters.");
+        } else {
+            let params: Vec<String> = m
+                .params
+                .iter()
+                .map(|(k, d)| match d {
+                    Some(d) => format!("`{k}` (default {d:?})"),
+                    None => format!("`{k}` (required)"),
+                })
+                .collect();
+            s.push_str(&format!(" Parameters: {}.", params.join(", ")));
+        }
+        let example: String = m
+            .params
+            .iter()
+            .map(|(k, d)| match d.as_deref() {
+                Some(d) if !d.is_empty() => format!(", `{k} = {d:?}`"),
+                _ => format!(", `{k} = \"<{k}>\"`"),
+            })
+            .collect();
+        s.push_str(&format!(
+            " Example (one key per line under `[[target]]`): `name = \"{0}\"`, \
+             `module = \"{0}\"`{example}.",
+            m.name
+        ));
+    }
+    if profile.modules.is_empty() {
+        s.push_str(
+            "\n- `command` (built in): shell commands. A target sets `build` and/or `run`.\n\
+             - `cargo` (built in): a Rust package. A target sets `package`, `bin`, `triple`, \
+             `profile`, `features` instead of `build`/`run`.",
+        );
+    }
+    if profile.modules.iter().any(|m| m.plugin.is_some()) {
+        s.push_str(
+            "\n\nRules for a target that uses a plugin module: it sets `name`, `module` and only \
+             that module's parameters (plus `env` if needed). It never sets `build`, `run`, \
+             `image`, `dockerfile`, `setup`, `ports` or `artifacts` (the module brings its own \
+             command), and leaves `run_on` out. Unknown keys are refused, typos included. \
+             Parameter values are strings; paths are relative to the repo, with `/`.",
+        );
+    }
+    s.push_str(
+        "\n\nOnce the file is saved, the Run view (after a refresh) shows the reason next to each \
+         target that can't run, and refuses the whole file if it doesn't parse: when you're \
+         done, ask me what it shows and fix what it reports.",
+    );
+    if profile.detected && profile.targets.is_empty() {
+        s.push_str(" Pick what fits this project, then tell me what you chose.");
+    }
+    s
+}
+
+/// [`setup_prompt`] asking for one more target, for the user to describe
+/// at the end.
+pub fn add_target_prompt(profile: &RunProfileInfo) -> String {
+    format!("{}\n\nAdd a target for: ", setup_prompt(profile))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{RunArtifact, RunPort, RunTargetInfo};
+    use vibe_proto::{RunArtifact, RunModuleInfo, RunPort, RunTargetInfo};
 
     fn run(phase: RunPhase, on: RunPlace) -> RunInfo {
         RunInfo {
@@ -345,6 +518,7 @@ mod tests {
             error: None,
             disabled: None,
             plugins_from_main: Vec::new(),
+            modules: Vec::new(),
         };
         assert_eq!(pick_target(&p, None).as_deref(), Some("a"));
         assert_eq!(pick_target(&p, Some("b")).as_deref(), Some("b"));
@@ -368,6 +542,7 @@ mod tests {
             error: None,
             disabled: None,
             plugins_from_main: Vec::new(),
+            modules: Vec::new(),
         };
         let mut local = profile.clone();
         gate_host_targets(&mut local, true);
@@ -397,6 +572,7 @@ mod tests {
             error: None,
             disabled: None,
             plugins_from_main: Vec::new(),
+            modules: Vec::new(),
         };
         assert_eq!(plugins_from_main_note(&p), None);
         p.plugins_from_main = vec!["unity".into()];
@@ -452,5 +628,124 @@ mod tests {
     #[test]
     fn crlf_translates_bare_newlines_only() {
         assert_eq!(crlf(b"a\nb\r\nc"), b"a\r\nb\r\nc");
+    }
+
+    fn module(name: &str, plugin: Option<&str>, params: &[(&str, Option<&str>)]) -> RunModuleInfo {
+        RunModuleInfo {
+            name: name.into(),
+            describe: format!("Does {name}"),
+            run_on: if plugin.is_some() {
+                RunPlace::Host
+            } else {
+                RunPlace::Server
+            },
+            plugin: plugin.map(Into::into),
+            params: params
+                .iter()
+                .map(|(k, d)| (k.to_string(), d.map(Into::into)))
+                .collect(),
+        }
+    }
+
+    fn builtin() -> Vec<RunModuleInfo> {
+        vec![module("command", None, &[]), module("cargo", None, &[])]
+    }
+
+    fn profile(targets: &[&str], detected: bool, modules: Vec<RunModuleInfo>) -> RunProfileInfo {
+        RunProfileInfo {
+            session_id: "s".into(),
+            targets: targets
+                .iter()
+                .map(|n| RunTargetInfo {
+                    name: n.to_string(),
+                    module: "command".into(),
+                    run_on: RunPlace::Server,
+                    summary: String::new(),
+                    error: None,
+                })
+                .collect(),
+            detected,
+            error: None,
+            disabled: None,
+            plugins_from_main: Vec::new(),
+            modules,
+        }
+    }
+
+    #[test]
+    fn setup_prompt_without_plugins_lists_the_builtin_modules() {
+        let p = profile(&[], true, builtin());
+        let s = setup_prompt(&p);
+        assert!(s.starts_with("Please add a `.vibe/run.toml`"), "{s}");
+        assert!(s.contains("- `command` (built in, runs on the server): Does command."));
+        assert!(s.contains("`build` and/or `run`"));
+        assert!(s.contains("- `cargo` (built in"));
+        assert!(s.contains("`package`, `bin`, `triple`, `profile`, `features`"));
+        assert!(!s.contains("plugin"), "{s}");
+        assert!(s.contains("Run view"));
+        assert!(s.ends_with("Pick what fits this project, then tell me what you chose."));
+    }
+
+    #[test]
+    fn setup_prompt_lists_unity_modules_and_their_parameters() {
+        let mut modules = builtin();
+        modules.push(module("unity-play", Some("unity"), &[("scene", Some(""))]));
+        modules.push(module(
+            "unity-build",
+            Some("unity"),
+            &[("build_target", Some("auto")), ("output", Some("auto"))],
+        ));
+        modules.push(module("unity-pipeline", Some("unity"), &[]));
+        modules.push(module("needy", Some("other"), &[("what", None)]));
+        let p = profile(&["editor", "play"], false, modules);
+        let s = add_target_prompt(&p);
+        assert!(s.contains("(now: `editor`, `play`)"), "{s}");
+        assert!(
+            s.contains("- `unity-play` (plugin `unity`, runs on the host): Does unity-play."),
+            "{s}"
+        );
+        assert!(s.contains("Parameters: `scene` (default \"\")."), "{s}");
+        assert!(
+            s.contains("`module = \"unity-play\"`, `scene = \"<scene>\"`."),
+            "{s}"
+        );
+        assert!(s.contains("`build_target` (default \"auto\"), `output` (default \"auto\")"));
+        assert!(s.contains("`build_target = \"auto\"`"));
+        assert!(s.contains("- `unity-pipeline` (plugin `unity`, runs on the host): Does unity-pipeline. No parameters."));
+        assert!(s.contains("`what` (required)"));
+        // The module rules.
+        assert!(s.contains("only that module's parameters"));
+        assert!(s.contains("never sets `build`, `run`, `image`"));
+        assert!(s.contains("`ports`"));
+        assert!(s.contains("Unknown keys are refused"));
+        assert!(!s.contains("Pick what fits"));
+        assert!(s.ends_with("\n\nAdd a target for: "));
+    }
+
+    #[test]
+    fn setup_prompt_names_suggested_targets_to_keep() {
+        let mut modules = builtin();
+        modules.push(module("unity-play", Some("unity"), &[("scene", Some(""))]));
+        let s = setup_prompt(&profile(&["editor", "play"], true, modules));
+        assert!(s.contains("no `.vibe/run.toml` yet"), "{s}");
+        assert!(s.contains("(`editor`, `play`)"), "{s}");
+        assert!(s.contains("keep the suggested"));
+    }
+
+    #[test]
+    fn the_ask_agent_button_shows_whenever_there_is_a_profile() {
+        assert_eq!(ask_agent(None), None);
+        let empty = profile(&[], true, builtin());
+        assert_eq!(ask_agent(Some(&empty)), Some(AskAgent::SetUp));
+        let suggested = profile(&["play"], true, builtin());
+        assert_eq!(ask_agent(Some(&suggested)), Some(AskAgent::AddTarget));
+        let mine = profile(&["web"], false, builtin());
+        assert_eq!(ask_agent(Some(&mine)), Some(AskAgent::AddTarget));
+        let mut broken = profile(&[], false, builtin());
+        broken.error = Some("bad".into());
+        assert_eq!(ask_agent(Some(&broken)), Some(AskAgent::AddTarget));
+        let mut off = mine.clone();
+        off.disabled = Some("no docker".into());
+        assert_eq!(ask_agent(Some(&off)), None);
     }
 }
