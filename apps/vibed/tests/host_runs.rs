@@ -183,6 +183,26 @@ async fn wait_run(ev: &mut Events, run_id: &str, pred: impl Fn(&RunInfo) -> bool
     .expect("run update in time")
 }
 
+/// The run once it has finished, asked with `ListRuns`: after
+/// [`read_log_until`] its final `RunUpdated` may already have gone by.
+async fn finished(c: &Client, run_id: &str) -> RunInfo {
+    tokio::time::timeout(T, async {
+        loop {
+            let ServerMsg::Runs(runs) = c.request(ClientMsg::ListRuns).await.unwrap() else {
+                panic!("not Runs")
+            };
+            if let Some(r) = runs.into_iter().find(|r| r.id == run_id)
+                && r.phase != RunPhase::Running
+            {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("run finished in time")
+}
+
 /// Attach to the run's log and read until it contains `needle`.
 async fn read_log_until(c: &Client, ev: &mut Events, run_id: &str, needle: &str) -> String {
     let channel = match c
@@ -324,7 +344,7 @@ async fn an_enabled_plugin_suggests_its_run_module() {
 
     let run = start(&c, &sid, "hello").await;
     read_log_until(&c, &mut ev, &run.id, "plugin-says-hi").await;
-    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    let done = finished(&c, &run.id).await;
     assert_eq!(done.phase, RunPhase::Succeeded);
 
     // A profile target with a parameter.
@@ -372,7 +392,7 @@ async fn a_plugin_enabled_in_the_main_checkout_reaches_open_sessions() {
     assert_eq!(p.plugins_from_main, ["hello"]);
     let run = start(&c, &sid, "hello").await;
     read_log_until(&c, &mut ev, &run.id, "hello-says-main").await;
-    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    let done = finished(&c, &run.id).await;
     assert_eq!(done.phase, RunPhase::Succeeded);
 
     // The worktree's own file wins.

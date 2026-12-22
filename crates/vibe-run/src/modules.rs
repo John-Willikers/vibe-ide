@@ -1288,8 +1288,10 @@ suggest = "Build"
 
         // The `unity-project` skill's run.toml example is valid: Claude
         // copies it.
-        let skill =
-            std::fs::read_to_string(dir.join("claude/skills/unity-project/SKILL.md")).unwrap();
+        // (A Windows checkout may have CRLF line endings.)
+        let skill = std::fs::read_to_string(dir.join("claude/skills/unity-project/SKILL.md"))
+            .unwrap()
+            .replace("\r\n", "\n");
         let section = &skill[skill.find("## Run targets").unwrap()..];
         let start = section.find("```toml\n").unwrap() + "```toml\n".len();
         let example = &section[start..start + section[start..].find("```").unwrap()];
