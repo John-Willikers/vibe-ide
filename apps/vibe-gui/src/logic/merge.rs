@@ -219,6 +219,17 @@ pub fn commits_summary(p: &MergePreview) -> String {
     }
 }
 
+/// The End session dialog's warning about the commits ending deletes:
+/// "4 commits not merged into master will be deleted.", `None` for none.
+pub fn end_unmerged_warning(base: &str, count: u32) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{} not merged into {base} will be deleted.",
+            plural(count, "commit", "commits")
+        )
+    })
+}
+
 /// Default commit message for work pushed to an open PR.
 pub const FOLLOW_UP_MESSAGE: &str = "Follow-up changes";
 
@@ -1234,5 +1245,18 @@ mod tests {
         assert!(m.contains("It said:\n```\nhook failed: tests\n```"), "{m}");
         assert!(m.contains("tell me exactly what"));
         assert!(!m.contains("git merge"));
+    }
+
+    #[test]
+    fn end_unmerged_warning_counts_commits() {
+        assert_eq!(end_unmerged_warning("master", 0), None);
+        assert_eq!(
+            end_unmerged_warning("master", 1).as_deref(),
+            Some("1 commit not merged into master will be deleted.")
+        );
+        assert_eq!(
+            end_unmerged_warning("main", 4).as_deref(),
+            Some("4 commits not merged into main will be deleted.")
+        );
     }
 }

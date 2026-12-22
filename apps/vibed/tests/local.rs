@@ -187,6 +187,7 @@ async fn project_session_merge_and_end_over_the_local_endpoint() {
         .request(ClientMsg::EndSession {
             session_id: info.id.clone(),
             cleanup: true,
+            keep_branch: false,
         })
         .await
         .unwrap();

@@ -772,6 +772,50 @@ fn end_with_cleanup_removes_worktree_and_branch() {
 }
 
 #[test]
+fn end_keeping_branch_removes_worktree_but_keeps_unmerged_commits() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    let wt = Path::new(&info.worktree_path);
+    assert_eq!(sm.unmerged_commits(&info.id).unwrap(), 0);
+    for (i, name) in ["a.txt", "b.txt"].iter().enumerate() {
+        std::fs::write(wt.join(name), "x").unwrap();
+        git(wt, &["add", "."]);
+        git(
+            wt,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                &format!("work {i}"),
+            ],
+        );
+    }
+    // A clean worktree, but two commits only the branch has.
+    assert_eq!(git(wt, &["status", "--porcelain"]), "");
+    assert_eq!(sm.unmerged_commits(&info.id).unwrap(), 2);
+    let tip = git(wt, &["rev-parse", "HEAD"]);
+
+    let (ended, notes) = sm.end_with_notes(&info.id, true, true).unwrap();
+    assert_eq!(ended.status, SessionStatus::Ended);
+    assert!(!wt.exists());
+    assert_eq!(notes, vec![format!("Kept branch {}.", info.branch)]);
+    let repo = fx.project_path();
+    assert_eq!(git(&repo, &["rev-parse", &info.branch]), tip);
+    assert_eq!(
+        git(
+            &repo,
+            &["rev-list", "--count", &format!("HEAD..{}", info.branch)]
+        ),
+        "2"
+    );
+    assert!(sm.list(None).is_empty());
+}
+
+#[test]
 fn end_without_cleanup_keeps_worktree_and_branch() {
     let fx = Fixture::new();
     let sm = fx.manager();

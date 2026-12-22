@@ -232,6 +232,7 @@ async fn run(sock: &str, project: &str, agent: &str, timeout: Duration) -> anyho
     c.request(ClientMsg::EndSession {
         session_id: sid,
         cleanup: true,
+        keep_branch: false,
     })
     .await?;
     Ok(())

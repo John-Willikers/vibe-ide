@@ -1218,22 +1218,36 @@ impl SessionManager {
     /// remove the worktree and delete branches, see
     /// [`end_with_notes`](Self::end_with_notes).
     pub fn end(&self, session_id: &str, cleanup: bool) -> Result<SessionInfo> {
-        self.end_with_notes(session_id, cleanup)
+        self.end_with_notes(session_id, cleanup, false)
             .map(|(info, _)| info)
+    }
+
+    /// Commits on the session's branch that ending it with cleanup would
+    /// delete: those not on its base, or 0 once the session was merged
+    /// (cleanup then deletes the branch only if it's merged).
+    pub fn unmerged_commits(&self, session_id: &str) -> Result<u32> {
+        let r = self.session(session_id)?.current_record();
+        if r.merged_at.is_some() {
+            return Ok(0);
+        }
+        let repo = self.projects.path_of(&r.project_id)?;
+        Ok(self.git.count_commits(&repo, &r.base, &r.branch)?)
     }
 
     /// [`end`](Self::end), plus a note for each branch `cleanup` kept.
     ///
     /// Cleanup removes the worktree. The session's branch is force-deleted
-    /// when the session was never merged (ending it discards its work);
-    /// once merged it's deleted only with `git branch -d` (merged into the
-    /// main checkout's HEAD or its upstream), else kept. If the agent had
-    /// switched the worktree to another branch, that branch is deleted with
-    /// `git branch -d` only, never forced: unmerged work there survives.
+    /// when the session was never merged (ending it discards its work),
+    /// unless `keep_branch`; once merged it's deleted only with
+    /// `git branch -d` (merged into the main checkout's HEAD or its
+    /// upstream), else kept. If the agent had switched the worktree to
+    /// another branch, that branch is deleted with `git branch -d` only,
+    /// never forced: unmerged work there survives.
     pub fn end_with_notes(
         &self,
         session_id: &str,
         cleanup: bool,
+        keep_branch: bool,
     ) -> Result<(SessionInfo, Vec<String>)> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
@@ -1245,7 +1259,7 @@ impl SessionManager {
         let s = self.session(session_id)?;
         // Marking it ended first blocks a concurrent `restart`.
         let previous = s.rt.mark_ended()?;
-        let result = self.finish_end(&s, cleanup);
+        let result = self.finish_end(&s, cleanup, keep_branch);
         if result.is_err() {
             s.rt.unmark_ended(previous);
         }
@@ -1253,7 +1267,7 @@ impl SessionManager {
         Ok((info(&s), notes))
     }
 
-    fn finish_end(&self, s: &Session, cleanup: bool) -> Result<Vec<String>> {
+    fn finish_end(&self, s: &Session, cleanup: bool, keep_branch: bool) -> Result<Vec<String>> {
         // With the live title (hook/transcript-derived) for the archive.
         let r = &s.current_record();
         let _ = fs::remove_dir_all(self.session_dir(&r.id));
@@ -1279,7 +1293,11 @@ impl SessionManager {
                     .filter(|b| *b != r.branch),
                 false => None,
             };
-            if r.merged_at.is_none() {
+            if keep_branch {
+                self.git
+                    .remove_worktree(&repo, &r.worktree_path, None, true)?;
+                notes.push(format!("Kept branch {}.", r.branch));
+            } else if r.merged_at.is_none() {
                 self.git
                     .remove_worktree(&repo, &r.worktree_path, Some(&r.branch), true)?;
             } else {

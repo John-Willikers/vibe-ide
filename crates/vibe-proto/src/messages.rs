@@ -164,10 +164,14 @@ pub enum ClientMsg {
         strategy: MergeStrategy,
     },
     /// Replies `Ok`, or `MergeResult { ok: true, message }` when `cleanup`
-    /// kept a branch it could not delete without losing commits.
+    /// kept a branch it could not delete without losing commits. With
+    /// `keep_branch` (protocol 30), `cleanup` removes the worktree but
+    /// never deletes the session's branch: its unmerged commits survive.
+    /// Ask [`ClientMsg::UnmergedCommits`] first to know what's at stake.
     EndSession {
         session_id: String,
         cleanup: bool,
+        keep_branch: bool,
     },
     Ping,
     /// Start the session's agent again with its resume arguments after it
@@ -751,6 +755,12 @@ pub enum ClientMsg {
         plugin: String,
         requirement: String,
     },
+    /// How many commits ending the session with cleanup (and without
+    /// `keep_branch`) would delete: those on its branch not on its base, 0
+    /// once merged (protocol 30). Replies [`ServerMsg::UnmergedCommits`].
+    UnmergedCommits {
+        session_id: String,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1003,6 +1013,13 @@ pub enum ServerMsg {
     /// The installed plugins or a project's enabled ones changed (any
     /// client's plugin request). Pushed to every connection.
     PluginsChanged(Box<PluginList>),
+    /// Reply to [`ClientMsg::UnmergedCommits`] (protocol 30).
+    UnmergedCommits {
+        session_id: String,
+        /// The branch the session merges into.
+        base: String,
+        count: u32,
+    },
 }
 
 /// The plugins on the daemon host and what each project enables. See

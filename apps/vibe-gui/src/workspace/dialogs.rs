@@ -3,7 +3,7 @@
 //! [`super::planner`]).
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, Window, div};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window, div};
 use gpui_component::{
     ActiveTheme, Disableable, IndexPath,
     button::{Button, ButtonVariants},
@@ -15,8 +15,10 @@ use gpui_component::{
 };
 use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, FileScope, ServerMsg};
 
+use crate::backend::error_text;
 use crate::logic::agents;
 use crate::logic::editor as edit;
+use crate::logic::merge as merge_rules;
 use crate::logic::plan as plan_rules;
 use crate::modal;
 
@@ -106,6 +108,12 @@ pub(super) struct EndSessionDialog {
     pub(super) id: u64,
     pub(super) session_id: String,
     pub(super) label: String,
+    /// Asking the daemon how many commits ending would delete; ending
+    /// waits for the answer.
+    pub(super) checking: bool,
+    /// The base and the count of commits on the branch not on it; `None`
+    /// before the answer, or when the check failed.
+    pub(super) unmerged: Option<(String, u32)>,
     pub(super) busy: bool,
     pub(super) error: Option<SharedString>,
 }
@@ -285,14 +293,55 @@ impl Workspace {
             return;
         };
         self.next_dialog_id += 1;
+        let dialog_id = self.next_dialog_id;
+        let check = self.backend.as_ref().map(|b| {
+            b.request(ClientMsg::UnmergedCommits {
+                session_id: session_id.clone(),
+            })
+        });
         self.dialog = Some(Dialog::EndSession(EndSessionDialog {
-            id: self.next_dialog_id,
+            id: dialog_id,
             label: self.numbers.label(s),
             session_id,
+            checking: check.is_some(),
+            unmerged: None,
             busy: false,
             error: None,
         }));
         cx.notify();
+        let Some(fut) = check else {
+            return;
+        };
+        let token = self.generation.current();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let Some(Dialog::EndSession(d)) = &mut this.dialog else {
+                    return;
+                };
+                if d.id != dialog_id {
+                    return;
+                }
+                d.checking = false;
+                match reply {
+                    Ok(ServerMsg::UnmergedCommits { base, count, .. }) => {
+                        d.unmerged = Some((base, count))
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        d.error = Some(
+                            format!("Couldn't count its unmerged commits: {}", error_text(&e))
+                                .into(),
+                        )
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -357,32 +406,69 @@ impl Workspace {
                         ),
                 )
             }
-            Dialog::EndSession(d) => modal::card(
-                460.,
-                format!("End {}?", d.label),
-                Some(
-                    "End session and delete its worktree/branch? Uncommitted work in it is lost."
-                        .into(),
-                ),
-                cx,
-            )
-            .id("end-session-dialog")
-            .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
-            .child(
-                modal::footer()
-                    .child(
-                        Button::new("end-cancel").ghost().label("Cancel").on_click(
-                            cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
-                        ),
-                    )
-                    .child(
-                        Button::new("end-confirm")
-                            .danger()
-                            .label("End session")
-                            .loading(d.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.end_session(cx))),
+            Dialog::EndSession(d) => {
+                let warning = d
+                    .unmerged
+                    .as_ref()
+                    .and_then(|(base, n)| merge_rules::end_unmerged_warning(base, *n));
+                let has_unmerged = warning.is_some();
+                modal::card(
+                    460.,
+                    format!("End {}?", d.label),
+                    Some(
+                        "End session and delete its worktree/branch? Uncommitted work in it is lost."
+                            .into(),
                     ),
-            ),
+                    cx,
+                )
+                .id("end-session-dialog")
+                .when_some(warning, |el, w| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().danger)
+                            .child(w),
+                    )
+                })
+                .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
+                .child(
+                    modal::footer()
+                        .child(
+                            Button::new("end-cancel").ghost().label("Cancel").on_click(
+                                cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                            ),
+                        )
+                        .when(has_unmerged, |el| {
+                            el.child(
+                                Button::new("end-keep-branch")
+                                    .outline()
+                                    .label("Keep branch")
+                                    .tooltip("End the session and remove its worktree, but keep its branch and commits")
+                                    .disabled(d.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.end_session(true, cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("end-confirm")
+                                .danger()
+                                .label(if has_unmerged { "Delete commits" } else { "End session" })
+                                .loading(d.busy || d.checking)
+                                .on_click(cx.listener(|this, _, _, cx| this.end_session(false, cx))),
+                        )
+                        .when(has_unmerged, |el| {
+                            el.child(
+                                Button::new("end-merge")
+                                    .primary()
+                                    .label("Merge…")
+                                    .disabled(d.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.merge_instead_of_ending(window, cx)
+                                    })),
+                            )
+                        }),
+                )
+            }
             Dialog::Unsaved(d) => modal::card(
                 460.,
                 format!("Save changes to {}?", edit::file_name(&d.key.path)),

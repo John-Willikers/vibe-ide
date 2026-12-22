@@ -670,6 +670,7 @@ async fn plan_thread_drafts_and_live_tool_push() {
     c.request(ClientMsg::EndSession {
         session_id: tid.clone(),
         cleanup: true,
+        keep_branch: false,
     })
     .await
     .unwrap();

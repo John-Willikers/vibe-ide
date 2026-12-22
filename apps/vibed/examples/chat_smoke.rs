@@ -366,6 +366,7 @@ async fn run(sock: &str, project: &str, timeout: Duration) -> anyhow::Result<()>
     c.request(ClientMsg::EndSession {
         session_id: sid,
         cleanup: true,
+        keep_branch: false,
     })
     .await?;
     Ok(())

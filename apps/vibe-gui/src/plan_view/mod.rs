@@ -1091,6 +1091,7 @@ async fn end_thread_requests(
             .request(ClientMsg::EndSession {
                 session_id: id.clone(),
                 cleanup: true,
+                keep_branch: false,
             })
             .await
         {
@@ -1109,6 +1110,7 @@ async fn end_thread_requests(
         .request(ClientMsg::EndSession {
             session_id: thread_id.to_string(),
             cleanup: true,
+            keep_branch: false,
         })
         .await
         .map_err(|e| error_text(&e))?;
