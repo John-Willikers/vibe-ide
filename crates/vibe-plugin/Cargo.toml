@@ -1,0 +1,16 @@
+[package]
+name = "vibe-plugin"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Vibe IDE plugins: the declarative plugin.toml manifest, its loader and checks, and a project's .vibe/plugins.toml"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+vibe-config.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
