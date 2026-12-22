@@ -16,14 +16,21 @@ plugin_dir=$(cd "$(dirname "$0")/.." && pwd)
 say() { printf '%s\n' "$*"; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-# "<version> <changeset>" from a project's ProjectVersion.txt; fails when
-# the project has none (not a Unity project, or not one yet).
+# "<version> <changeset>" from a project's ProjectVersion.txt (the
+# changeset may be empty). Returns 1 when the project has none (not a Unity
+# project, or not one yet), 2 when what it says isn't a Unity version: the
+# file comes from the repository, so only a well-formed version (and
+# changeset) ever reaches a `unity` command line.
 version_of() {
   f="$1/ProjectSettings/ProjectVersion.txt"
   [ -f "$f" ] || return 1
-  v=$(sed -n 's/^m_EditorVersion:[[:space:]]*//p' "$f" | tr -d '\r' | head -n 1)
-  c=$(sed -n 's/^m_EditorVersionWithRevision:.*(\([0-9a-fA-F]*\)).*/\1/p' "$f" | tr -d '\r' | head -n 1)
+  v=$(sed -n 's/^m_EditorVersion:[[:space:]]*//p' "$f" | tr -d '\r' | head -n 1 | sed 's/[[:space:]]*$//')
+  c=$(sed -n 's/^m_EditorVersionWithRevision:[^(]*(\(.*\)).*/\1/p' "$f" | tr -d '\r' | head -n 1)
   [ -n "$v" ] || return 1
+  printf '%s\n' "$v" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+[abfpx][0-9]+' || return 2
+  if [ -n "$c" ]; then
+    printf '%s\n' "$c" | grep -Eqx '[0-9a-f]{12}' || return 2
+  fi
   printf '%s %s\n' "$v" "$c"
 }
 
@@ -39,11 +46,16 @@ projects() {
   printf '%s\n' "$VIBE_PROJECTS" | tr ':' '\n'
 }
 
-# The versions (with changesets) the projects need, one per line, sorted.
+# What the projects need, one line each, sorted: "ok <version> <changeset>"
+# or "bad <project>" (an unrecognised ProjectVersion.txt).
 needed() {
   projects | while IFS= read -r p; do
     [ -n "$p" ] || continue
-    version_of "$p" || true
+    vc=$(version_of "$p")
+    case $? in
+      0) printf 'ok %s\n' "$vc" ;;
+      2) printf 'bad %s\n' "$p" ;;
+    esac
   done | sort -u
 }
 
@@ -60,27 +72,44 @@ cmd_check() {
   not_on_windows
   need_cli
   export UNITY_NON_INTERACTIVE=1
-  have="" missing=""
-  for v in $(needed | cut -d ' ' -f 1 | sort -u); do
-    if installed "$v"; then have="$have $v"; else missing="$missing $v"; fi
-  done
-  if [ -n "$missing" ]; then
-    say "Missing Unity Editor:$missing"
-    exit 1
-  fi
-  if [ -n "$have" ]; then
-    say "Unity Editor$have installed"
-  else
-    say "No Unity project names an Editor version yet"
-  fi
+  # (The block runs in the pipeline's subshell; its exit is the script's.)
+  needed | {
+    have="" missing="" bad=""
+    while IFS= read -r line; do
+      case $line in
+        "bad "*) bad="${bad:+$bad, }${line#bad }"; continue ;;
+      esac
+      set -- $line # "ok <version> [<changeset>]": checked, no wildcards
+      v=$2
+      case " $have $missing " in *" $v "*) continue ;; esac
+      if installed "$v"; then have="$have $v"; else missing="$missing $v"; fi
+    done
+    if [ -n "$bad" ]; then
+      say "Unrecognised Editor version in $bad"
+      exit 1
+    fi
+    if [ -n "$missing" ]; then
+      say "Missing Unity Editor:$missing"
+      exit 1
+    fi
+    if [ -n "$have" ]; then
+      say "Unity Editor$have installed"
+    else
+      say "No Unity project names an Editor version yet"
+    fi
+  }
 }
 
 cmd_install() {
   not_on_windows
   need_cli
   # (The loop runs in a subshell: a failed install ends it with 1.)
-  needed | while read -r v c; do
-    [ -n "$v" ] || continue
+  needed | while IFS= read -r line; do
+    case $line in
+      "bad "*) say "Unrecognised Editor version in ${line#bad }: skipped"; continue ;;
+    esac
+    set -- $line # "ok <version> [<changeset>]": checked, no wildcards
+    v=$2 c=${3:-}
     if installed "$v"; then
       say "Unity $v is installed."
       continue
@@ -115,7 +144,11 @@ has_pipeline() {
 cmd_open() {
   p=${1:?usage: unity.sh open <project>}
   need_cli
-  vc=$(version_of "$p") || die "$p is not a Unity project (no ProjectSettings/ProjectVersion.txt)."
+  vc=$(version_of "$p")
+  case $? in
+    1) die "$p is not a Unity project (no ProjectSettings/ProjectVersion.txt)." ;;
+    2) die "Unrecognised Editor version in $p/ProjectSettings/ProjectVersion.txt." ;;
+  esac
   v=${vc%% *}
   installed "$v" || die "Unity $v isn't installed. Install it in Settings > Server setup (Unity plugin), or run: unity install $v"
   dir=$(editor_dir "$v") || dir=""

@@ -414,7 +414,12 @@ The Editor check is why checks get `VIBE_PROJECTS`: it reads
 `m_EditorVersion` from each enabled project's `ProjectVersion.txt`, asks
 `unity editors path <version>` whether it's installed (exit 11 when not),
 and prints the versions it found ("Unity Editor 6000.3.7f1 installed"), or
-fails listing the missing ones. **Install** runs `unity install <version> -c
+fails listing the missing ones. `ProjectVersion.txt` comes from the
+repository (maybe a clone you don't trust), and Setup runs the check
+unasked, so a version is only used when it looks like one
+(`6000.3.7f1`: `^[0-9]+\.[0-9]+\.[0-9]+[abfpx][0-9]+$`, changeset
+`^[0-9a-f]{12}$`); anything else fails the check with "Unrecognised Editor
+version in <project>" without running `unity`. **Install** runs `unity install <version> -c
 <changeset>` for each missing one (the changeset from
 `m_EditorVersionWithRevision`), in a setup terminal, so the Editor's terms
 prompt (if any) can be answered. Both scripts are in `any_of`: on Windows

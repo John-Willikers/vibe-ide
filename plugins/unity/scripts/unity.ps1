@@ -26,17 +26,24 @@ function Fail([string]$Message) {
     exit 1
 }
 
-# @{ Version; Changeset } from a project's ProjectVersion.txt, or $null.
+# @{ Version; Changeset; Valid } from a project's ProjectVersion.txt, or
+# $null when it has none. The file comes from the repository, so only a
+# well-formed version (and changeset) is Valid, and only a Valid one ever
+# reaches a `unity` command line or a path.
 function Get-ProjectVersion([string]$Path) {
     $file = Join-Path $Path 'ProjectSettings\ProjectVersion.txt'
     if (-not (Test-Path -LiteralPath $file)) { return $null }
     $text = Get-Content -LiteralPath $file
-    $v = $text | Select-String -Pattern '^m_EditorVersion:\s*(\S+)' | Select-Object -First 1
+    $v = $text | Select-String -Pattern '^m_EditorVersion:(.*)$' | Select-Object -First 1
     if (-not $v) { return $null }
-    $c = $text | Select-String -Pattern '^m_EditorVersionWithRevision:.*\(([0-9a-fA-F]+)\)' | Select-Object -First 1
+    $version = $v.Matches[0].Groups[1].Value.Trim()
+    if (-not $version) { return $null }
+    $c = $text | Select-String -Pattern '^m_EditorVersionWithRevision:[^(]*\((.*)\)' | Select-Object -First 1
     $changeset = $null
     if ($c) { $changeset = $c.Matches[0].Groups[1].Value }
-    [pscustomobject]@{ Version = $v.Matches[0].Groups[1].Value; Changeset = $changeset }
+    $valid = ($version -cmatch '^[0-9]+\.[0-9]+\.[0-9]+[abfpx][0-9]+$') -and
+        (-not $changeset -or ($changeset -cmatch '^[0-9a-f]{12}$'))
+    [pscustomobject]@{ Version = $version; Changeset = $changeset; Valid = $valid }
 }
 
 function Assert-Cli {
@@ -51,16 +58,25 @@ function Test-Editor([string]$Version) {
     return $LASTEXITCODE -eq 0
 }
 
+# The projects whose ProjectVersion.txt isn't a Unity version (filled by
+# Get-Needed).
+$script:Unrecognised = @()
+
 # The versions the projects enabling the plugin need ($env:VIBE_PROJECTS is
-# joined like PATH), each once.
+# joined like PATH), each once; unrecognised ones go to $script:Unrecognised.
 function Get-Needed {
     $seen = @{}
     $list = @()
     $projects = @()
+    $script:Unrecognised = @()
     if ($env:VIBE_PROJECTS) { $projects = $env:VIBE_PROJECTS -split ';' }
     foreach ($p in $projects) {
         if (-not $p) { continue }
         $pv = Get-ProjectVersion $p
+        if ($pv -and -not $pv.Valid) {
+            $script:Unrecognised += $p
+            continue
+        }
         if ($pv -and -not $seen.ContainsKey($pv.Version)) {
             $seen[$pv.Version] = $true
             $list += $pv
@@ -74,7 +90,12 @@ function Invoke-Check {
     $env:UNITY_NON_INTERACTIVE = '1'
     $have = @()
     $missing = @()
-    foreach ($pv in Get-Needed) {
+    $needed = Get-Needed
+    if ($script:Unrecognised.Count -gt 0) {
+        Write-Output ('Unrecognised Editor version in ' + ($script:Unrecognised -join ', '))
+        exit 1
+    }
+    foreach ($pv in $needed) {
         if (Test-Editor $pv.Version) { $have += $pv.Version } else { $missing += $pv.Version }
     }
     if ($missing.Count -gt 0) {
@@ -91,7 +112,11 @@ function Invoke-Check {
 
 function Invoke-Install {
     Assert-Cli
-    foreach ($pv in Get-Needed) {
+    $needed = Get-Needed
+    foreach ($p in $script:Unrecognised) {
+        Write-Output "Unrecognised Editor version in ${p}: skipped"
+    }
+    foreach ($pv in $needed) {
         if (Test-Editor $pv.Version) {
             Write-Output "Unity $($pv.Version) is installed."
             continue
@@ -136,6 +161,7 @@ function Invoke-Open {
     Assert-Cli
     $pv = Get-ProjectVersion $Project
     if (-not $pv) { Fail "$Project is not a Unity project (no ProjectSettings\ProjectVersion.txt)." }
+    if (-not $pv.Valid) { Fail "Unrecognised Editor version in $Project\ProjectSettings\ProjectVersion.txt." }
     $v = $pv.Version
     if (-not (Test-Editor $v)) {
         Fail "Unity $v isn't installed. Install it in Settings > Server setup (Unity plugin), or run: unity install $v"

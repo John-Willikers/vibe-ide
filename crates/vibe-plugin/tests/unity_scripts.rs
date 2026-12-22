@@ -138,6 +138,58 @@ fn check_fails_and_install_installs_the_missing_editor() {
     );
 }
 
+/// ProjectVersion.txt comes from the repository (maybe an untrusted clone),
+/// and Setup checks it unasked: anything but a well-formed version and
+/// changeset is reported and never reaches `unity`.
+#[test]
+fn unrecognised_versions_never_reach_the_cli() {
+    let f = Fixture::new();
+    let bad_rev = f.project("bad-rev", "6000.3.7f1", "--evil");
+    let wild_rev = f.project("wild-rev", "6000.3.7f1", "*");
+    for (name, version) in [
+        ("flag", "--evil"),
+        ("glob", "*"),
+        ("words", "6000.3.7f1 --project-path /etc"),
+        ("upper", "6000.3.7F1"),
+        ("subst", "$(touch pwned)"),
+    ] {
+        let p = f.project(name, version, "9b001d489a54");
+        let o = f.run(&["check"], &[&p]);
+        assert!(!o.status.success(), "{version}: {o:?}");
+        assert_eq!(
+            stdout(&o).trim(),
+            format!("Unrecognised Editor version in {}", p.display()),
+            "{version}"
+        );
+        let o = f.run(&["install"], &[&p]);
+        assert!(stdout(&o).contains("Unrecognised Editor version"), "{o:?}");
+        let o = f.run(&["open", p.to_str().unwrap()], &[]);
+        assert!(!o.status.success(), "{version}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("Unrecognised Editor version"),
+            "{o:?}"
+        );
+    }
+    for p in [&bad_rev, &wild_rev] {
+        let o = f.run(&["check"], &[p]);
+        assert!(!o.status.success(), "{o:?}");
+        f.run(&["install"], &[p]);
+    }
+    assert_eq!(f.calls(), Vec::<String>::new(), "unity was run");
+    assert!(!f.root.join("pwned").exists());
+
+    // Next to a good project: the good one is still checked, the bad one
+    // still reported.
+    let good = f.project("good", "6000.3.7f1", "9b001d489a54");
+    let o = f.run(&["check"], &[&good, &bad_rev]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        stdout(&o).contains("Unrecognised Editor version in"),
+        "{o:?}"
+    );
+    assert_eq!(f.calls(), ["editors path 6000.3.7f1"]);
+}
+
 #[test]
 fn open_refuses_an_editor_that_isnt_installed() {
     let f = Fixture::new();
