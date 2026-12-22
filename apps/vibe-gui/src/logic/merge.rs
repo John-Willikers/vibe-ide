@@ -219,6 +219,23 @@ pub fn commits_summary(p: &MergePreview) -> String {
     }
 }
 
+/// Default commit message for work pushed to an open PR.
+pub const FOLLOW_UP_MESSAGE: &str = "Follow-up changes";
+
+/// "2 commits and 3 changed files not on the PR", or `None` when the open
+/// PR already has everything (nothing to push).
+pub fn not_on_pr_label(unpushed_commits: u32, uncommitted_files: u32) -> Option<String> {
+    let commits = plural(unpushed_commits, "commit", "commits");
+    let files = plural(uncommitted_files, "changed file", "changed files");
+    let what = match (unpushed_commits, uncommitted_files) {
+        (0, 0) => return None,
+        (_, 0) => commits,
+        (0, _) => files,
+        _ => format!("{commits} and {files}"),
+    };
+    Some(format!("{what} not on the PR"))
+}
+
 /// The text the PR or the local commit gets: title, blank line, body.
 pub fn trimmed_message(title: &str, body: &str) -> (String, String) {
     (title.trim().to_string(), body.trim_end().to_string())
@@ -253,6 +270,183 @@ pub fn check_tone(c: &PrCheck) -> CheckTone {
         "" => CheckTone::Pending,
         _ => CheckTone::Fail,
     }
+}
+
+/// The distinct GitHub Actions run ids behind failed checks, in first-seen
+/// order: one `RerunFailed` request each re-queues every failed job of that
+/// run. Checks without a run id (commit statuses, other CI) are left out.
+pub fn failed_runs(checks: &[PrCheck]) -> Vec<u64> {
+    let mut runs = Vec::new();
+    for c in checks {
+        if check_tone(c) != CheckTone::Fail {
+            continue;
+        }
+        if let Some(id) = c.run_id
+            && !runs.contains(&id)
+        {
+            runs.push(id);
+        }
+    }
+    runs
+}
+
+/// The toast after `n` workflow runs were re-queued.
+pub fn rerun_toast(n: usize) -> String {
+    match n {
+        1 => "Re-running the failed checks".into(),
+        n => format!("Re-running the failed checks of {n} workflow runs"),
+    }
+}
+
+/// At most this many failed checks get their log read for **Fix with AI**.
+pub const FIX_LOG_JOBS: usize = 3;
+/// Lines kept from the end of each log in the fix prompt.
+pub const FIX_LOG_LINES: usize = 150;
+/// Bytes kept from the end of each log in the fix prompt.
+pub const FIX_LOG_BYTES: usize = 12 * 1024;
+
+/// Does any check show as failed?
+pub fn any_failed(checks: &[PrCheck]) -> bool {
+    checks.iter().any(|c| check_tone(c) == CheckTone::Fail)
+}
+
+/// The failed GitHub Actions checks whose logs **Fix with AI** reads:
+/// `(check name, job id)`, the first [`FIX_LOG_JOBS`] distinct jobs.
+pub fn fix_log_jobs(checks: &[PrCheck]) -> Vec<(String, u64)> {
+    let mut jobs: Vec<(String, u64)> = Vec::new();
+    for c in checks {
+        if jobs.len() == FIX_LOG_JOBS {
+            break;
+        }
+        if check_tone(c) != CheckTone::Fail {
+            continue;
+        }
+        if let Some(id) = c.job_id
+            && !jobs.iter().any(|(_, j)| *j == id)
+        {
+            jobs.push((c.name.clone(), id));
+        }
+    }
+    jobs
+}
+
+/// The end of a log: its last [`FIX_LOG_LINES`] lines, at most
+/// [`FIX_LOG_BYTES`] (cut on a line, or a char boundary for one huge
+/// line), without trailing blank lines.
+pub fn log_tail(log: &str) -> String {
+    let log = log.trim_end();
+    let mut start = 0;
+    // Index just past the newline that starts the last FIX_LOG_LINES lines.
+    for (seen, (i, _)) in log.rmatch_indices('\n').enumerate() {
+        if seen + 1 == FIX_LOG_LINES {
+            start = i + 1;
+            break;
+        }
+    }
+    let mut tail = &log[start..];
+    if tail.len() > FIX_LOG_BYTES {
+        let mut cut = tail.len() - FIX_LOG_BYTES;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let rest = &tail[cut..];
+        // Start on a whole line when there is one.
+        tail = match rest.find('\n') {
+            Some(nl) if nl + 1 < rest.len() => &rest[nl + 1..],
+            _ => rest,
+        };
+    }
+    tail.trim_start_matches('\n').to_string()
+}
+
+/// A code fence longer than any run of backticks in `text`.
+fn fence_for(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((longest + 1).max(3))
+}
+
+/// What **Fix with AI** sends to the session's agent: the failed checks of
+/// the PR and the ends of their logs. `logs` holds `(check name, log)` for
+/// the [`fix_log_jobs`] that could be read; a job in there without a log
+/// is noted as unreadable, and other failed checks are named only.
+pub fn fix_checks_prompt(pr: &PrStatus, logs: &[(String, String)]) -> String {
+    let failed: Vec<&PrCheck> = pr
+        .checks
+        .iter()
+        .filter(|c| check_tone(c) == CheckTone::Fail)
+        .collect();
+    let fetched = fix_log_jobs(&pr.checks);
+    let names: Vec<String> = failed.iter().map(|c| format!("`{}`", c.name)).collect();
+    let mut m = format!(
+        "CI checks failed on PR #{} ({}): {}.",
+        pr.number,
+        pr.url,
+        names.join(", ")
+    );
+    let mut sections = Vec::new();
+    let mut notes = Vec::new();
+    for c in &failed {
+        let read = c
+            .job_id
+            .is_some_and(|id| fetched.iter().any(|(_, j)| *j == id));
+        match logs.iter().find(|(n, _)| *n == c.name) {
+            Some((_, log)) if read => {
+                let tail = log_tail(log);
+                if tail.is_empty() {
+                    notes.push(format!("- `{}`: its log is empty.", c.name));
+                } else {
+                    let fence = fence_for(&tail);
+                    sections.push(format!("`{}`:\n{fence}\n{tail}\n{fence}", c.name));
+                }
+            }
+            _ if read => notes.push(format!("- `{}`: its log couldn't be read.", c.name)),
+            _ if c.job_id.is_some() => notes.push(format!(
+                "- `{}`: log not included (too many failures).",
+                c.name
+            )),
+            _ => notes.push(format!(
+                "- `{}`: not a GitHub Actions job, no log available.",
+                c.name
+            )),
+        }
+    }
+    if !sections.is_empty() {
+        m.push_str("\n\nHere are the ends of their logs:\n\n");
+        m.push_str(&sections.join("\n\n"));
+    }
+    if !notes.is_empty() {
+        m.push_str("\n\n");
+        m.push_str(&notes.join("\n"));
+    }
+    m.push_str(
+        "\n\nFind the cause, fix it in this worktree, and run the relevant check locally if you can. \
+         Don't push: I'll push the fix from Vibe IDE. Then tell me what you changed.",
+    );
+    m
+}
+
+/// The toast once `n` failed checks went to the agent, `unread` of their
+/// logs missing.
+pub fn fix_checks_toast(n: usize, unread: usize) -> String {
+    let mut m = format!(
+        "Sent {} to the agent",
+        plural(n as u32, "failed check", "failed checks")
+    );
+    match unread {
+        0 => {}
+        1 => m.push_str(" (1 log couldn't be read)"),
+        u => m.push_str(&format!(" ({u} logs couldn't be read)")),
+    }
+    m
 }
 
 /// "2 passed · 1 failed · 1 pending", or "No checks".
@@ -450,6 +644,7 @@ mod tests {
             base: "master".into(),
             branch: "vibe/0123abcd".into(),
             ahead_commits: 0,
+            unpushed_commits: 0,
             uncommitted_files: 2,
             files: vec![file("a.rs", 10, 2), file("b.rs", 3, 0)],
             clean: true,
@@ -516,7 +711,159 @@ mod tests {
             name: "ci".into(),
             status: status.into(),
             conclusion: conclusion.into(),
+            run_id: None,
+            job_id: None,
         }
+    }
+
+    fn run_check(conclusion: &str, run_id: Option<u64>) -> PrCheck {
+        PrCheck {
+            run_id,
+            job_id: run_id.map(|r| r * 10),
+            ..check("COMPLETED", conclusion)
+        }
+    }
+
+    #[test]
+    fn failed_runs_are_distinct_actions_runs() {
+        assert!(failed_runs(&[]).is_empty());
+        let checks = [
+            run_check("FAILURE", Some(5)),
+            run_check("SUCCESS", Some(6)),
+            run_check("CANCELLED", Some(7)),
+            run_check("FAILURE", Some(5)),
+            run_check("FAILURE", None),
+            run_check("TIMED_OUT", Some(3)),
+            PrCheck {
+                run_id: Some(8),
+                ..check("IN_PROGRESS", "")
+            },
+            run_check("SKIPPED", Some(9)),
+        ];
+        assert_eq!(failed_runs(&checks), [5, 7, 3]);
+        assert!(failed_runs(&[run_check("FAILURE", None)]).is_empty());
+    }
+
+    #[test]
+    fn rerun_toasts() {
+        assert_eq!(rerun_toast(1), "Re-running the failed checks");
+        assert_eq!(
+            rerun_toast(3),
+            "Re-running the failed checks of 3 workflow runs"
+        );
+    }
+
+    fn named(name: &str, conclusion: &str, job_id: Option<u64>) -> PrCheck {
+        PrCheck {
+            name: name.into(),
+            run_id: job_id.map(|j| j / 10),
+            job_id,
+            ..check("COMPLETED", conclusion)
+        }
+    }
+
+    #[test]
+    fn fix_log_jobs_caps_distinct_failed_actions_jobs() {
+        let checks = [
+            named("ok", "SUCCESS", Some(10)),
+            named("a", "FAILURE", Some(20)),
+            named("ext", "FAILURE", None),
+            named("a-again", "FAILURE", Some(20)),
+            named("b", "TIMED_OUT", Some(30)),
+            named("c", "FAILURE", Some(40)),
+            named("d", "FAILURE", Some(50)),
+        ];
+        assert!(any_failed(&checks));
+        assert!(!any_failed(&checks[..1]));
+        assert_eq!(
+            fix_log_jobs(&checks),
+            [
+                ("a".to_string(), 20),
+                ("b".to_string(), 30),
+                ("c".to_string(), 40)
+            ]
+        );
+    }
+
+    #[test]
+    fn log_tails_keep_the_last_lines_and_bytes() {
+        assert_eq!(log_tail("one\ntwo\n\n\n"), "one\ntwo");
+        assert_eq!(log_tail(""), "");
+        let long: String = (1..=400).map(|i| format!("line {i}\n")).collect();
+        let tail = log_tail(&long);
+        assert_eq!(tail.lines().count(), FIX_LOG_LINES);
+        assert!(tail.starts_with("line 251\n"));
+        assert!(tail.ends_with("line 400"));
+        // Few but huge lines: the byte cap wins, on a line start.
+        let wide: String = (1..=20)
+            .map(|i| format!("{i:>2}{}\n", "x".repeat(2000)))
+            .collect();
+        let tail = log_tail(&wide);
+        assert!(tail.len() <= FIX_LOG_BYTES);
+        assert!(tail.ends_with(&"x".repeat(10)));
+        let first = tail.lines().next().unwrap();
+        assert_eq!(first.len(), 2002);
+        // One giant line of multi-byte chars: cut on a char boundary.
+        let giant = "é".repeat(FIX_LOG_BYTES);
+        let tail = log_tail(&giant);
+        assert!(tail.len() <= FIX_LOG_BYTES && !tail.is_empty());
+        assert!(tail.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn fix_checks_prompt_names_checks_and_includes_log_tails() {
+        let mut pr = status(PrState::Open, PrMergeable::Mergeable);
+        pr.checks = vec![
+            named("build", "FAILURE", Some(20)),
+            named("lint", "SUCCESS", Some(30)),
+            named("test", "FAILURE", Some(40)),
+            named("netlify", "FAILURE", None),
+        ];
+        let logs = [(
+            "build".to_string(),
+            "compiling\nerror[E0308]: mismatched types\n".to_string(),
+        )];
+        let m = fix_checks_prompt(&pr, &logs);
+        assert!(m.starts_with(
+            "CI checks failed on PR #7 (https://github.com/u/r/pull/7): `build`, `test`, `netlify`."
+        ));
+        assert!(!m.contains("`lint`"));
+        assert!(m.contains(
+            "Here are the ends of their logs:\n\n`build`:\n```\ncompiling\nerror[E0308]: mismatched types\n```"
+        ));
+        assert!(m.contains("- `test`: its log couldn't be read."));
+        assert!(m.contains("- `netlify`: not a GitHub Actions job, no log available."));
+        assert!(m.contains("run the relevant check locally"));
+    }
+
+    #[test]
+    fn fix_checks_prompt_without_logs_and_over_the_cap() {
+        let mut pr = status(PrState::Open, PrMergeable::Mergeable);
+        pr.checks = (1..=4)
+            .map(|i| named(&format!("job{i}"), "FAILURE", Some(i * 10)))
+            .collect();
+        let m = fix_checks_prompt(&pr, &[]);
+        assert!(!m.contains("Here are the ends"));
+        assert!(m.contains("- `job1`: its log couldn't be read."));
+        assert!(m.contains("- `job4`: log not included (too many failures)."));
+        // A log with a fence in it gets a longer fence.
+        let logs = [("job1".to_string(), "```\nboom".to_string())];
+        let m = fix_checks_prompt(&pr, &logs);
+        assert!(m.contains("`job1`:\n````\n```\nboom\n````"));
+    }
+
+    #[test]
+    fn fix_checks_toasts() {
+        assert_eq!(fix_checks_toast(1, 0), "Sent 1 failed check to the agent");
+        assert_eq!(fix_checks_toast(2, 0), "Sent 2 failed checks to the agent");
+        assert_eq!(
+            fix_checks_toast(3, 1),
+            "Sent 3 failed checks to the agent (1 log couldn't be read)"
+        );
+        assert_eq!(
+            fix_checks_toast(3, 2),
+            "Sent 3 failed checks to the agent (2 logs couldn't be read)"
+        );
     }
 
     fn status(state: PrState, mergeable: PrMergeable) -> PrStatus {
@@ -674,6 +1021,27 @@ mod tests {
         assert_eq!(
             commits_summary(&p),
             "1 commit ahead · no uncommitted changes"
+        );
+    }
+
+    #[test]
+    fn not_on_pr_labels() {
+        assert_eq!(not_on_pr_label(0, 0), None);
+        assert_eq!(
+            not_on_pr_label(0, 1).as_deref(),
+            Some("1 changed file not on the PR")
+        );
+        assert_eq!(
+            not_on_pr_label(1, 0).as_deref(),
+            Some("1 commit not on the PR")
+        );
+        assert_eq!(
+            not_on_pr_label(2, 3).as_deref(),
+            Some("2 commits and 3 changed files not on the PR")
+        );
+        assert_eq!(
+            not_on_pr_label(1, 1).as_deref(),
+            Some("1 commit and 1 changed file not on the PR")
         );
     }
 

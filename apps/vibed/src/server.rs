@@ -106,6 +106,9 @@ pub(crate) struct State {
     /// Claude chat-view permission prompts waiting for an answer (see
     /// `crate::permissions`).
     pub permissions: crate::permissions::Permissions,
+    /// Server load for the system pill, sampled while watched (see
+    /// `crate::sysstats`).
+    pub sysstats: crate::sysstats::SysStats,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -436,6 +439,11 @@ impl Server {
             }),
             updates.clone(),
         );
+        let sysstats = crate::sysstats::SysStats::new(Box::new(crate::sysstats::ServerSource {
+            sessions: Arc::clone(&sessions),
+            runs: Arc::clone(&runs),
+            projects_root: config.projects_root.clone(),
+        }));
         let state = Arc::new(State {
             config,
             projects,
@@ -459,6 +467,7 @@ impl Server {
             plans: vibe_plan::PlanStore::new(config_plans_root),
             session_plans,
             permissions: Default::default(),
+            sysstats,
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),

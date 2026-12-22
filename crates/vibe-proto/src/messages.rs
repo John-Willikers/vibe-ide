@@ -465,11 +465,25 @@ pub enum ClientMsg {
     ListInbox {
         project_id: String,
     },
-    /// Add a one-line idea to the inbox. Replies [`ServerMsg::Inbox`]
-    /// (also pushed to every connection).
+    /// Add an idea to the inbox, with files and pictures (protocol 27; at
+    /// most [`attach::MAX_ATTACHMENTS`](crate::attach::MAX_ATTACHMENTS) of
+    /// up to [`attach::MAX_ATTACHMENT`](crate::attach::MAX_ATTACHMENT)
+    /// bytes, and the whole message must fit in one frame). The text may
+    /// be empty when there is at least one attachment. Replies
+    /// [`ServerMsg::Inbox`] (also pushed to every connection).
     AddIdea {
         project_id: String,
         text: String,
+        #[serde(default)]
+        attachments: Vec<IdeaUpload>,
+    },
+    /// One attachment of an inbox idea (e.g. to draw a thumbnail). Replies
+    /// [`ServerMsg::FileContent`] with `path` = `name`; `NotFound` if the
+    /// idea or the file is gone.
+    GetIdeaAttachment {
+        project_id: String,
+        idea_id: String,
+        name: String,
     },
     /// Remove an idea from the inbox. Replies [`ServerMsg::Inbox`] (also
     /// pushed).
@@ -683,6 +697,12 @@ pub enum ClientMsg {
     /// [`ServerMsg::ToolUpdated`] (then list the servers again).
     InstallMcpFromGitHub {
         url: String,
+    },
+    /// Start (`on`) or stop receiving [`ServerMsg::SystemStats`] every few
+    /// seconds (the top-bar system pill). The daemon samples only while
+    /// some connection watches; disconnecting stops it too. Replies `Ok`.
+    WatchSystem {
+        on: bool,
     },
 }
 
@@ -927,6 +947,106 @@ pub enum ServerMsg {
     },
     /// Reply to the MCP server requests.
     McpServers(Box<McpList>),
+    /// Server load and Vibe's share of it, pushed every few seconds while
+    /// the connection watches ([`ClientMsg::WatchSystem`]).
+    SystemStats(Box<SystemStats>),
+}
+
+/// A sample of the server's load ([`ServerMsg::SystemStats`]).
+///
+/// CPU figures are basis points of the whole machine (10000 = every core
+/// busy), so a process's, a group's and the host's share add up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemStats {
+    /// When it was sampled (unix milliseconds).
+    pub sampled_at: u64,
+    pub host: HostStats,
+    /// The daemon's process tree (itself and every descendant: sessions'
+    /// agents, terminals, plan agents...), grouped: the daemon itself
+    /// first, then one group per session, then everything else.
+    pub groups: Vec<ProcGroup>,
+    /// The largest processes of that tree by resident memory (a few).
+    pub top: Vec<ProcStat>,
+    /// This daemon's Run containers (outside its process tree, inside the
+    /// host's memory total). Empty when no run is active or there's no
+    /// Docker; sampled on a slower cadence, so possibly a few seconds old.
+    pub containers: Vec<ContainerStat>,
+}
+
+/// Whole-machine totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStats {
+    pub cpu_bp: u32,
+    /// Logical CPUs.
+    pub cores: u32,
+    /// 1, 5 and 15 minute load averages in hundredths (`None` where the
+    /// OS has none, e.g. Windows).
+    pub load_avg: Option<[u32; 3]>,
+    /// Bytes.
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    /// The filesystem holding the projects root.
+    pub disk: Option<DiskStats>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskStats {
+    /// Where it's mounted (`/`, `C:\`).
+    pub mount: String,
+    /// Bytes.
+    pub total: u64,
+    pub used: u64,
+}
+
+/// What a [`ProcGroup`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcGroupKind {
+    /// The daemon process itself.
+    Daemon,
+    /// A session's processes (agent, its tools, the session's terminals).
+    Session { session_id: String },
+    /// Every other descendant (setup terminals, Run launchers...).
+    Other,
+}
+
+/// Some processes of the daemon's tree, summed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcGroup {
+    pub kind: ProcGroupKind,
+    /// For display: "vibed", the session's title or branch, "Other".
+    pub label: String,
+    pub cpu_bp: u32,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    pub procs: u32,
+}
+
+/// One process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcStat {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_bp: u32,
+    /// Resident memory, bytes.
+    pub rss: u64,
+}
+
+/// One Run container (`docker stats`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerStat {
+    pub name: String,
+    /// The session it runs for (its `vibe.run.session` label).
+    pub session_id: Option<String>,
+    /// For display: the session's title or branch, else the container's
+    /// name.
+    pub label: String,
+    pub cpu_bp: u32,
+    /// The container's memory use (its cgroup's), bytes.
+    pub mem: u64,
+    /// Its memory limit (the host's memory when it has none), bytes.
+    pub mem_limit: u64,
 }
 
 /// The plan of a session started from GitHub issues, built from them: the
@@ -1251,7 +1371,7 @@ pub struct PlanState {
     pub rev: u64,
 }
 
-/// A one-line idea waiting in a project's inbox.
+/// An idea waiting in a project's inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxIdea {
     pub id: String,
@@ -1260,6 +1380,30 @@ pub struct InboxIdea {
     pub created_at: i64,
     /// The Plan thread it was picked up in.
     pub thread_id: Option<String>,
+    /// Its files, in the order they were added (protocol 27).
+    #[serde(default)]
+    pub attachments: Vec<IdeaAttachment>,
+}
+
+/// A file stored with an inbox idea (fetch it with
+/// [`ClientMsg::GetIdeaAttachment`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaAttachment {
+    /// The stored (sanitized, unique within the idea) file name.
+    pub name: String,
+    /// Bytes.
+    pub size: u64,
+    /// Set for images Claude accepts (PNG, JPEG, GIF, WebP).
+    pub media_type: Option<String>,
+}
+
+/// A file sent with [`ClientMsg::AddIdea`]. The daemon sanitizes and
+/// de-duplicates `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaUpload {
+    pub name: String,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 /// How [`ClientMsg::StartIssueSession`] splits an epic.
@@ -2135,6 +2279,10 @@ pub struct MergePreview {
     pub branch: String,
     /// Commits on the session branch not on `base`.
     pub ahead_commits: u32,
+    /// Commits on HEAD that aren't on `origin/<branch>` (all of
+    /// `ahead_commits` when the branch was never pushed): what a push to
+    /// an open PR would add, besides the uncommitted files.
+    pub unpushed_commits: u32,
     /// Uncommitted paths in the worktree (untracked included); a merge
     /// commits them first.
     pub uncommitted_files: u32,
@@ -2225,6 +2373,12 @@ pub struct PrCheck {
     /// GitHub's conclusion once completed, upper case: `SUCCESS`,
     /// `FAILURE`, `NEUTRAL`, `SKIPPED`, `CANCELLED`, ...; empty before.
     pub conclusion: String,
+    /// The GitHub Actions workflow run behind this check, parsed from its
+    /// `detailsUrl` (`.../actions/runs/<run_id>/job/<job_id>`). `None` for
+    /// commit statuses and checks from other CI.
+    pub run_id: Option<u64>,
+    /// The Actions job behind this check; `None` like [`Self::run_id`].
+    pub job_id: Option<u64>,
 }
 
 /// Reply to [`ClientMsg::PrStatus`].

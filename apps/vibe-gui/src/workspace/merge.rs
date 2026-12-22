@@ -8,13 +8,22 @@
 //! the panel offers to end the session (remove its worktree); after a PR
 //! is opened it shows the link (and **Actions**: the Actions view on the
 //! session's branch) and polls `PrStatus` every
-//! [`PR_POLL_INTERVAL`] while open, with "Merge PR (squash)".
+//! [`PR_POLL_INTERVAL`] while open, with "Merge PR (squash)". Failed
+//! GitHub Actions checks can be re-run from there (`ActionControl` with
+//! `RerunFailed`, once per workflow run), or handed to the session's agent
+//! with **Fix with AI** (the failed jobs' log tails via `ActionLog`, sent
+//! as a message right away).
 //!
 //! Every async result checks the workspace generation and the panel's
 //! own id, so a reply for a closed (or reopened) panel is dropped.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Task, Window, div, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Entity, FontWeight, SharedString, Task,
+    Transformation, Window, div, percentage, px,
+};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
@@ -27,8 +36,8 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    ArchivedSession, ClientMsg, MergePreview, MergeResult, MergeStrategy, PrMergeMethod, PrState,
-    PrStatus, ServerMsg, SessionStatus,
+    ActionOp, ArchivedSession, ClientMsg, MergePreview, MergeResult, MergeStrategy, PrMergeMethod,
+    PrState, PrStatus, ServerMsg, SessionStatus,
 };
 
 use crate::backend::error_text;
@@ -39,6 +48,9 @@ use super::{Source, Workspace, mono};
 
 /// Width of the merge panel.
 const PANEL_WIDTH: f32 = 440.;
+
+/// Wait after a check re-run request before re-reading the PR status.
+const RERUN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Where the panel is in the flow.
 pub(super) enum Stage {
@@ -67,7 +79,9 @@ pub(super) struct MergePanel {
     pub(super) strategy: Strategy,
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
-    /// `Merge` in flight.
+    /// Commit message for uncommitted work pushed to an open PR.
+    pub(super) push_message: Entity<InputState>,
+    /// `Merge` in flight (opening a PR or pushing to it too).
     pub(super) busy: bool,
     pub(super) stage: Stage,
     /// "End session (remove worktree)" once merged.
@@ -75,6 +89,10 @@ pub(super) struct MergePanel {
     /// `EndSession` in flight.
     pub(super) ending: bool,
     pub(super) poll: Option<Task<()>>,
+    /// Actions run ids with a re-run request in flight.
+    pub(super) rerunning: Vec<u64>,
+    /// **Fix with AI** in flight (reading logs, then sending).
+    pub(super) fixing: bool,
 }
 
 impl MergePanel {
@@ -115,6 +133,11 @@ impl Workspace {
             s.set_rows(9, cx);
             s
         });
+        let push_message = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Commit message")
+                .default_value(rules::FOLLOW_UP_MESSAGE)
+        });
         self.next_dialog_id += 1;
         self.merge_panel = Some(MergePanel {
             id: self.next_dialog_id,
@@ -126,25 +149,31 @@ impl Workspace {
             strategy: Strategy::Local,
             title,
             body,
+            push_message,
             busy: false,
             stage: Stage::Form,
             end_after: true,
             ending: false,
             poll: None,
+            rerunning: Vec::new(),
+            fixing: false,
         });
         self.load_merge_preview(cx);
         cx.notify();
     }
 
     /// The session's files changed: if the panel shows it as merged, look
-    /// again; new work makes it mergeable again.
+    /// again (new work makes it mergeable again); with a PR, look again so
+    /// the "not on the PR" line shows the new work.
     pub(super) fn merge_panel_session_changed(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let stale = self
-            .merge_panel
-            .as_ref()
-            .is_some_and(|p| p.session_id == session_id && p.merged() && !p.busy && !p.ending);
+        let stale = self.merge_panel.as_ref().is_some_and(|p| {
+            p.session_id == session_id
+                && (p.merged() || matches!(p.stage, Stage::Pr { .. }))
+                && !p.busy
+                && !p.ending
+        });
         if stale {
-            log::info!("merge panel: session {session_id} changed after its merge; re-checking");
+            log::info!("merge panel: session {session_id} changed; re-checking");
             self.load_merge_preview(cx);
         }
     }
@@ -441,6 +470,168 @@ impl Workspace {
         }
     }
 
+    /// Re-run the failed jobs of these GitHub Actions runs (one
+    /// `ActionControl { RerunFailed }` each), toast the result, then re-read
+    /// the PR status so the checks show as pending again.
+    pub(super) fn rerun_checks(&mut self, runs: Vec<u64>, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let project_id = self.project.id.clone();
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        let runs: Vec<u64> = runs
+            .into_iter()
+            .filter(|r| !p.rerunning.contains(r))
+            .collect();
+        if runs.is_empty() {
+            return;
+        }
+        p.rerunning.extend(&runs);
+        let id = p.id;
+        // `request` sends right away: the re-runs go out together.
+        let requests: Vec<_> = runs
+            .iter()
+            .map(|&run_id| {
+                b.request(ClientMsg::ActionControl {
+                    project_id: project_id.clone(),
+                    run_id,
+                    op: ActionOp::RerunFailed,
+                })
+            })
+            .collect();
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut errors = Vec::new();
+            for fut in requests {
+                match fut.await {
+                    Ok(ServerMsg::Ok) => {}
+                    Ok(other) => errors.push(format!("unexpected reply: {other:?}")),
+                    Err(e) => errors.push(error_text(&e)),
+                }
+            }
+            let ok = runs.len() - errors.len();
+            if ok > 0 {
+                // GitHub takes a moment to queue the new attempts.
+                cx.background_executor().timer(RERUN_SETTLE).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let Some(p) = this.panel_mut(id) else { return };
+                p.rerunning.retain(|r| !runs.contains(r));
+                if ok > 0 {
+                    this.toast_success_later(rules::rerun_toast(ok), cx);
+                    this.refresh_pr_status(cx);
+                }
+                if !errors.is_empty() {
+                    this.toast_later(format!("Re-run failed: {}", errors.join("; ")), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// **Fix with AI**: read the log tails of the failed Actions jobs (a
+    /// few), build one prompt and send it to the session's agent right
+    /// away, then bring the session's view to the front. A log that can't
+    /// be read is noted in the prompt; the send still happens.
+    pub(super) fn fix_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let project_id = self.project.id.clone();
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        let Stage::Pr {
+            status: Some(pr), ..
+        } = &p.stage
+        else {
+            return;
+        };
+        if p.fixing || !rules::any_failed(&pr.checks) {
+            return;
+        }
+        let pr = pr.clone();
+        p.fixing = true;
+        let (id, session_id) = (p.id, p.session_id.clone());
+        // `request` sends right away: the log reads go out together.
+        let reads: Vec<_> = rules::fix_log_jobs(&pr.checks)
+            .into_iter()
+            .map(|(name, job_id)| {
+                let fut = b.request(ClientMsg::ActionLog {
+                    project_id: project_id.clone(),
+                    job_id,
+                });
+                (name, fut)
+            })
+            .collect();
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut logs = Vec::new();
+            let mut unread = 0;
+            for (name, fut) in reads {
+                match fut.await {
+                    Ok(ServerMsg::ActionLog { text, .. }) => logs.push((name, text)),
+                    Ok(other) => {
+                        log::warn!("ActionLog for {name}: unexpected reply {other:?}");
+                        unread += 1;
+                    }
+                    Err(e) => {
+                        log::warn!("ActionLog for {name}: {}", error_text(&e));
+                        unread += 1;
+                    }
+                }
+            }
+            let prompt = rules::fix_checks_prompt(&pr, &logs);
+            let failed = pr
+                .checks
+                .iter()
+                .filter(|c| rules::check_tone(c) == CheckTone::Fail)
+                .count();
+            let sent = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) || this.panel_mut(id).is_none() {
+                    return None;
+                }
+                let Some(view) = this.session_views.get(&session_id).cloned() else {
+                    if let Some(p) = this.panel_mut(id) {
+                        p.fixing = false;
+                    }
+                    this.toast_later("The session's view isn't open.", cx);
+                    cx.notify();
+                    return None;
+                };
+                // The session comes to the front so the user watches it work.
+                this.select_session(session_id.clone(), cx);
+                Some(view.update(cx, |v, cx| v.submit_to_agent(prompt, cx)))
+            });
+            let Ok(Some(sent)) = sent else { return };
+            let result = sent.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                if let Some(p) = this.panel_mut(id) {
+                    p.fixing = false;
+                }
+                match result {
+                    Ok(()) => this.toast_success_later(rules::fix_checks_toast(failed, unread), cx),
+                    Err(e) => this.toast_later(format!("Fix with AI: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn merge_pr(&mut self, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else {
             self.toast_later("Not connected to vibed.", cx);
@@ -496,6 +687,78 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// "Push changes": commit any uncommitted work and push the branch to
+    /// the open PR (`Merge { PullRequest }` again; the daemon pushes to the
+    /// existing PR instead of opening one).
+    pub(super) fn push_pr_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        if p.busy || !matches!(p.stage, Stage::Pr { merging: false, .. }) {
+            return;
+        }
+        let Some(preview) = &p.preview else { return };
+        if rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files).is_none() {
+            return;
+        }
+        let typed = p.push_message.read(cx).value().trim().to_string();
+        let title = if typed.is_empty() {
+            rules::FOLLOW_UP_MESSAGE.to_string()
+        } else {
+            typed
+        };
+        p.busy = true;
+        p.error = None;
+        let id = p.id;
+        let fut = b.request(ClientMsg::Merge {
+            session_id: p.session_id.clone(),
+            strategy: MergeStrategy::PullRequest {
+                title,
+                body: String::new(),
+            },
+        });
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                match reply {
+                    Ok(ServerMsg::MergeResult(r)) if r.ok => this.on_pushed(id, r.message, cx),
+                    Ok(ServerMsg::MergeResult(r)) => this.merge_failed(id, r.message),
+                    Ok(other) => this.merge_failed(id, format!("unexpected reply: {other:?}")),
+                    Err(e) => this.merge_failed(id, error_text(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_pushed(&mut self, id: u64, message: String, cx: &mut Context<Self>) {
+        let Some(p) = self.panel_mut(id) else { return };
+        p.busy = false;
+        let input = p.push_message.clone();
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                input.update(cx, |s, cx| {
+                    s.set_value(rules::FOLLOW_UP_MESSAGE, window, cx)
+                });
+            });
+        });
+        self.toast_success_later(message, cx);
+        // The line goes away, and the push started new checks.
+        self.load_merge_preview(cx);
+        self.refresh_pr_status(cx);
     }
 
     pub(super) fn set_end_after(&mut self, end: bool, cx: &mut Context<Self>) {
@@ -736,6 +999,12 @@ impl Workspace {
                         *merging,
                         cx,
                     ));
+                    let open = status.as_ref().is_none_or(|s| s.state == PrState::Open);
+                    let col = if open && !preview.merged {
+                        col.children(self.render_push_row(p, preview, *merging, cx))
+                    } else {
+                        col
+                    };
                     if p.merged() {
                         col.child(self.render_finish(p, cx))
                     } else {
@@ -993,6 +1262,12 @@ impl Workspace {
         merging: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let rerunning: Vec<u64> = self
+            .merge_panel
+            .as_ref()
+            .map(|p| p.rerunning.clone())
+            .unwrap_or_default();
+        let fixing = self.merge_panel.as_ref().is_some_and(|p| p.fixing);
         let theme = cx.theme();
         let link = url.to_string();
         let label = match rules::pr_number(url) {
@@ -1055,6 +1330,13 @@ impl Workspace {
                 )
             }
             Some(s) => {
+                // Re-running only makes sense while the PR is open.
+                let open = s.state == PrState::Open;
+                let failed = if open {
+                    rules::failed_runs(&s.checks)
+                } else {
+                    vec![]
+                };
                 let state_color = match s.state {
                     PrState::Open => theme.success,
                     PrState::Merged => theme.primary,
@@ -1087,26 +1369,80 @@ impl Workspace {
                             .gap_1()
                             .child(
                                 h_flex()
-                                    .justify_between()
+                                    .gap_2()
                                     .child(field_label("Checks", cx))
+                                    .child(div().flex_1())
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(rules::checks_summary(&s.checks)),
-                                    ),
+                                    )
+                                    .when(open && rules::any_failed(&s.checks), |el| {
+                                        el.child(
+                                            Button::new("merge-pr-fix-checks")
+                                                .xsmall()
+                                                .primary()
+                                                .icon(Lucide::Sparkles)
+                                                .label("Fix with AI")
+                                                .tooltip(
+                                                    "Send the failed checks and their logs to the session's agent",
+                                                )
+                                                .loading(fixing)
+                                                .disabled(fixing)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.fix_checks(cx)
+                                                })),
+                                        )
+                                    })
+                                    .when(!failed.is_empty(), |el| {
+                                        let runs = failed.clone();
+                                        el.child(
+                                            Button::new("merge-pr-rerun-failed")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::RefreshCw)
+                                                .label("Re-run failed")
+                                                .tooltip("Re-run the failed GitHub Actions jobs")
+                                                .loading(
+                                                    failed.iter().all(|r| rerunning.contains(r)),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rerun_checks(runs.clone(), cx)
+                                                })),
+                                        )
+                                    }),
                             )
-                            .children(s.checks.iter().map(|c| {
-                                let (icon, color) = match rules::check_tone(c) {
+                            .children(s.checks.iter().enumerate().map(|(ix, c)| {
+                                let tone = rules::check_tone(c);
+                                let rerun = c.run_id.filter(|_| open && tone == CheckTone::Fail);
+                                let (icon, color) = match tone {
                                     CheckTone::Pass => (IconName::CircleCheck, theme.success),
                                     CheckTone::Fail => (IconName::CircleX, theme.danger),
                                     CheckTone::Pending => (IconName::LoaderCircle, theme.warning),
                                     CheckTone::Skipped => (IconName::Minus, theme.muted_foreground),
                                 };
+                                let icon = Icon::new(icon).small().text_color(color);
+                                // Queued / running checks spin; finished ones
+                                // stay still (the next poll swaps the tone).
+                                let icon: AnyElement = if tone == CheckTone::Pending {
+                                    icon.with_animation(
+                                        ("merge-check-spin", ix),
+                                        Animation::new(Duration::from_millis(900)).repeat(),
+                                        |icon, delta| {
+                                            icon.transform(Transformation::rotate(percentage(
+                                                delta,
+                                            )))
+                                        },
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    icon.into_any_element()
+                                };
                                 h_flex()
                                     .gap_2()
                                     .text_sm()
-                                    .child(Icon::new(icon).small().text_color(color))
+                                    .child(icon)
                                     .child(
                                         div().flex_1().min_w_0().truncate().child(c.name.clone()),
                                     )
@@ -1119,6 +1455,19 @@ impl Workspace {
                                             },
                                         ),
                                     )
+                                    .when_some(rerun, |el, run_id| {
+                                        el.child(
+                                            Button::new(("merge-pr-rerun", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip("Re-run this workflow's failed jobs")
+                                                .loading(rerunning.contains(&run_id))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rerun_checks(vec![run_id], cx)
+                                                })),
+                                        )
+                                    })
                             })),
                     );
             }
@@ -1152,6 +1501,66 @@ impl Workspace {
             );
         }
         col.into_any_element()
+    }
+
+    /// "2 commits and 3 changed files not on the PR" with **Push changes**
+    /// (and a commit message when there is uncommitted work); `None` when
+    /// the PR has everything.
+    fn render_push_row(
+        &self,
+        p: &MergePanel,
+        preview: &MergePreview,
+        merging: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let label = rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files)?;
+        let theme = cx.theme();
+        let needs_message = preview.uncommitted_files > 0;
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(IconName::ArrowUp)
+                                .small()
+                                .text_color(theme.warning),
+                        )
+                        .child(div().flex_1().min_w_0().child(label)),
+                )
+                .when(needs_message, |el| {
+                    el.child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(field_label("Commit message", cx))
+                            .child(Input::new(&p.push_message).small().disabled(p.busy)),
+                    )
+                })
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("merge-pr-push")
+                            .primary()
+                            .small()
+                            .icon(IconName::ArrowUp)
+                            .label("Push changes")
+                            .tooltip(if needs_message {
+                                "Commit the changes and push them to the pull request"
+                            } else {
+                                "Push the new commits to the pull request"
+                            })
+                            .loading(p.busy)
+                            .disabled(p.busy || merging)
+                            .on_click(cx.listener(|this, _, _, cx| this.push_pr_changes(cx))),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_finish(&self, p: &MergePanel, cx: &mut Context<Self>) -> AnyElement {

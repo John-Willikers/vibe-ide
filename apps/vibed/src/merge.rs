@@ -278,6 +278,7 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let head = Head::of(&git, &c.worktree)?;
     let files = git.changed_files(&c.worktree, &c.base)?;
     let ahead_commits = git.count_commits(&c.worktree, &c.base, &head.commit)?;
+    let unpushed_commits = unpushed_commits(&git, &c, &head, ahead_commits)?;
     let uncommitted = git.uncommitted_paths(&c.worktree)?;
     let uncommitted_files = u32::try_from(uncommitted.len()).unwrap_or(u32::MAX);
     let snapshot = git.snapshot_commit(&c.worktree)?;
@@ -304,6 +305,7 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         base: c.base.clone(),
         branch: c.info.branch.clone(),
         ahead_commits,
+        unpushed_commits,
         uncommitted_files,
         clean: check.clean,
         conflicts: check.conflicts,
@@ -321,6 +323,18 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         nothing_to_merge: ahead_commits == 0 && uncommitted.is_empty(),
         head_branch: head.branch,
     })
+}
+
+/// Commits on HEAD that aren't on `origin/<branch>` (the branch the
+/// worktree has checked out, else the session's). All of `ahead_commits`
+/// when that remote-tracking branch doesn't exist (never pushed).
+fn unpushed_commits(git: &CliGit, c: &Ctx, head: &Head, ahead_commits: u32) -> Result<u32> {
+    let branch = head.branch.as_deref().unwrap_or(&c.info.branch);
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    if git.rev_parse(&c.worktree, &tracking).is_err() {
+        return Ok(ahead_commits);
+    }
+    Ok(git.count_commits(&c.worktree, &tracking, &head.commit)?)
 }
 
 /// `ClientMsg::Merge`.
@@ -804,9 +818,16 @@ pub fn parse_pr_view(session_id: &str, json: &[u8]) -> std::result::Result<PrSta
                             name: c["context"].as_str().unwrap_or_default().to_string(),
                             status: if pending { "IN_PROGRESS" } else { "COMPLETED" }.into(),
                             conclusion: if pending { String::new() } else { st },
+                            run_id: None,
+                            job_id: None,
                         }
                     } else {
-                        // CheckRun: { name, status, conclusion }.
+                        // CheckRun: { name, status, conclusion, detailsUrl }.
+                        let (run_id, job_id) = c
+                            .get("detailsUrl")
+                            .and_then(|u| u.as_str())
+                            .and_then(actions_job_ids)
+                            .unzip();
                         PrCheck {
                             name: c
                                 .get("name")
@@ -815,6 +836,8 @@ pub fn parse_pr_view(session_id: &str, json: &[u8]) -> std::result::Result<PrSta
                                 .to_string(),
                             status: text(c, "status"),
                             conclusion: text(c, "conclusion"),
+                            run_id,
+                            job_id,
                         }
                     }
                 })
@@ -829,6 +852,21 @@ pub fn parse_pr_view(session_id: &str, json: &[u8]) -> std::result::Result<PrSta
         mergeable,
         checks,
     })
+}
+
+/// `(run_id, job_id)` from a GitHub Actions job URL,
+/// `https://github.com/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>`
+/// (query or fragment allowed). `None` for any other URL.
+pub fn actions_job_ids(url: &str) -> Option<(u64, u64)> {
+    let path = url.split(['?', '#']).next()?;
+    let (_, rest) = path.split_once("/actions/runs/")?;
+    let mut parts = rest.split('/');
+    let run_id = parts.next()?.parse().ok()?;
+    if parts.next()? != "job" {
+        return None;
+    }
+    let job_id = parts.next()?.parse().ok()?;
+    Some((run_id, job_id))
 }
 
 // ---- preview warnings ----------------------------------------------------
@@ -1268,14 +1306,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_actions_job_urls() {
+        assert_eq!(
+            actions_job_ids("https://github.com/o/r/actions/runs/12/job/34"),
+            Some((12, 34))
+        );
+        assert_eq!(
+            actions_job_ids("https://github.com/o/r/actions/runs/12/job/34?pr=7#step:3:1"),
+            Some((12, 34))
+        );
+        assert_eq!(
+            actions_job_ids("https://github.com/o/r/actions/runs/12"),
+            None
+        );
+        assert_eq!(
+            actions_job_ids("https://github.com/o/r/actions/runs/x/job/34"),
+            None
+        );
+        assert_eq!(actions_job_ids("https://ci.example.com/build/9"), None);
+        assert_eq!(actions_job_ids(""), None);
+    }
+
+    #[test]
     fn parses_pr_view_json() {
         let json = br#"{
             "state": "OPEN",
             "mergeable": "MERGEABLE",
             "url": "https://github.com/o/r/pull/7",
             "statusCheckRollup": [
-                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
-                {"__typename": "CheckRun", "name": "test", "status": "IN_PROGRESS", "conclusion": ""},
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "detailsUrl": "https://github.com/o/r/actions/runs/111/job/222"},
+                {"__typename": "CheckRun", "name": "test", "status": "IN_PROGRESS", "conclusion": "",
+                 "detailsUrl": "https://ci.example.com/build/9"},
                 {"__typename": "StatusContext", "context": "ci/lint", "state": "FAILURE"},
                 {"__typename": "StatusContext", "context": "ci/deploy", "state": "PENDING"}
             ]
@@ -1296,6 +1358,16 @@ mod tests {
                 ("test", "IN_PROGRESS", ""),
                 ("ci/lint", "COMPLETED", "FAILURE"),
                 ("ci/deploy", "IN_PROGRESS", ""),
+            ]
+        );
+        let ids: Vec<_> = s.checks.iter().map(|c| (c.run_id, c.job_id)).collect();
+        assert_eq!(
+            ids,
+            [
+                (Some(111), Some(222)),
+                (None, None),
+                (None, None),
+                (None, None)
             ]
         );
         let merged = br#"{"state":"MERGED","mergeable":"UNKNOWN","url":"u/pull/1","statusCheckRollup":null}"#;

@@ -1,18 +1,17 @@
 //! Composer attachments: what may be sent and how.
 //!
-//! Images Claude can see (PNG, JPEG, GIF, WebP) up to [`MAX_INLINE_IMAGE`]
-//! go inline as `Image` blocks. Everything else up to [`MAX_UPLOAD`] is
-//! uploaded into the session worktree under [`ATTACH_DIR`] and sent as a
-//! `File` block (the agent reads it from there).
+//! The rules shared with the daemon (limits, which images go inline, file
+//! names) live in [`vibe_proto::attach`] and are re-exported here, so GUI
+//! and daemon can't drift: images Claude can see up to
+//! [`MAX_INLINE_IMAGE`] go inline as `Image` blocks, everything else up to
+//! [`MAX_ATTACHMENT`] is uploaded under [`ATTACHMENTS_DIR`] and sent as a
+//! `File` block. This module adds the GUI-only parts (planning, thumbnails,
+//! PNG conversion, upload paths).
 
-/// Largest image sent inline (the daemon's limit).
-pub const MAX_INLINE_IMAGE: usize = 5 << 20;
-/// Largest file uploaded (the daemon's `UploadFile` limit).
-pub const MAX_UPLOAD: usize = 8 << 20;
-/// Most attachments on one message.
-pub const MAX_ATTACHMENTS: usize = 10;
-/// Worktree folder for uploads (the daemon keeps `.vibe/` out of git).
-pub const ATTACH_DIR: &str = ".vibe/attachments";
+pub use vibe_proto::attach::{
+    ATTACHMENTS_DIR, MAX_ATTACHMENT, MAX_ATTACHMENT_NAME, MAX_ATTACHMENTS, MAX_INLINE_IMAGE,
+    sanitize_attachment_name, sends_inline, sniff_image,
+};
 
 /// How an attachment is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,26 +27,10 @@ pub enum Plan {
 pub enum AttachError {
     #[error("{name} is empty")]
     Empty { name: String },
-    #[error("{name} is too large ({size}; the limit is 8 MB)")]
+    #[error("{name} is too large ({size}; the limit is {} MB)", MAX_ATTACHMENT >> 20)]
     TooLarge { name: String, size: String },
     #[error("at most {MAX_ATTACHMENTS} attachments per message")]
     TooMany,
-}
-
-/// The image media type of `bytes`, from its signature (only the formats
-/// Claude accepts).
-pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 /// An image in a format Claude doesn't take (BMP from the Windows
@@ -83,8 +66,10 @@ pub fn plan(name: &str, bytes: &[u8]) -> Result<Plan, AttachError> {
     }
     let image = sniff_image(bytes);
     match image {
-        Some(media_type) if bytes.len() <= MAX_INLINE_IMAGE => Ok(Plan::Inline { media_type }),
-        _ if bytes.len() > MAX_UPLOAD => Err(AttachError::TooLarge {
+        Some(media_type) if sends_inline(image, bytes.len() as u64) => {
+            Ok(Plan::Inline { media_type })
+        }
+        _ if bytes.len() > MAX_ATTACHMENT => Err(AttachError::TooLarge {
             name: name.into(),
             size: crate::logic::files::size_label(bytes.len() as u64),
         }),
@@ -103,53 +88,19 @@ pub fn check_count(current: usize) -> Result<(), AttachError> {
     }
 }
 
-/// Longest attachment file name the daemon keeps, in bytes.
-pub const MAX_NAME_BYTES: usize = 200;
-
 /// The base name of `name` (a dropped or picked path may carry folders).
 pub fn base_name(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
-/// The daemon's attachment name rule (`vibed::files::sanitize_attachment_name`),
-/// so the `File` block names the file the daemon really wrote: control
-/// characters dropped, `/` and `\` made `_`, surrounding whitespace and
-/// leading dots dropped, at most [`MAX_NAME_BYTES`] bytes (cut on a
-/// character boundary) with an extension of up to 32 bytes kept.
-pub fn sanitize_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
-        .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim();
-    let cleaned = if cleaned.is_empty() {
-        "attachment"
-    } else {
-        cleaned
-    };
-    if cleaned.len() <= MAX_NAME_BYTES {
-        return cleaned.to_string();
-    }
-    let (stem, ext) = match cleaned.rfind('.') {
-        Some(i) if i > 0 && cleaned.len() - i <= 32 => (&cleaned[..i], &cleaned[i..]),
-        _ => (cleaned, ""),
-    };
-    let mut end = MAX_NAME_BYTES - ext.len();
-    while !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{ext}", &stem[..end])
-}
-
-/// The upload path for `name`: under [`ATTACH_DIR`], prefixed with `stamp`
+/// The upload path for `name`: under [`ATTACHMENTS_DIR`], prefixed with `stamp`
 /// (e.g. a time-based id) so attachments of different messages never
 /// overwrite each other. The whole file name goes through
-/// [`sanitize_name`], so the daemon keeps it as is.
+/// [`sanitize_attachment_name`], so the daemon keeps it as is.
 pub fn upload_path(stamp: &str, name: &str) -> String {
     format!(
-        "{ATTACH_DIR}/{}",
-        sanitize_name(&format!("{stamp}-{}", base_name(name)))
+        "{ATTACHMENTS_DIR}/{}",
+        sanitize_attachment_name(&format!("{stamp}-{}", base_name(name)))
     )
 }
 
@@ -217,7 +168,7 @@ mod tests {
         big.resize(MAX_INLINE_IMAGE + 1, 0);
         assert_eq!(plan("big.png", &big), Ok(Plan::Upload { image: true }));
         assert_eq!(plan("notes.md", b"# hi"), Ok(Plan::Upload { image: false }));
-        let huge = vec![1u8; MAX_UPLOAD + 1];
+        let huge = vec![1u8; MAX_ATTACHMENT + 1];
         assert!(matches!(
             plan("huge.bin", &huge),
             Err(AttachError::TooLarge { .. })
@@ -229,7 +180,7 @@ mod tests {
             })
         );
         // Exactly at the limits is fine.
-        assert!(plan("ok.bin", &vec![1u8; MAX_UPLOAD]).is_ok());
+        assert!(plan("ok.bin", &vec![1u8; MAX_ATTACHMENT]).is_ok());
     }
 
     #[test]
@@ -242,14 +193,14 @@ mod tests {
     fn names_are_sanitized_like_the_daemon() {
         assert_eq!(base_name("C:\\Users\\me\\shot 1.png"), "shot 1.png");
         assert_eq!(base_name("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_name(".env"), "env");
-        assert_eq!(sanitize_name("a/b\\c.txt"), "a_b_c.txt");
-        assert_eq!(sanitize_name("line\nbreak.txt"), "linebreak.txt");
-        assert_eq!(sanitize_name(" ..."), "attachment");
-        assert_eq!(sanitize_name("a<b>:c?.txt"), "a<b>:c?.txt");
+        assert_eq!(sanitize_attachment_name(".env"), "env");
+        assert_eq!(sanitize_attachment_name("a/b\\c.txt"), "a_b_c.txt");
+        assert_eq!(sanitize_attachment_name("line\nbreak.txt"), "linebreak.txt");
+        assert_eq!(sanitize_attachment_name(" ..."), "attachment");
+        assert_eq!(sanitize_attachment_name("a<b>:c?.txt"), "a<b>:c?.txt");
         let long = format!("{}.tar.gz", "n".repeat(300));
-        let s = sanitize_name(&long);
-        assert_eq!(s.len(), MAX_NAME_BYTES);
+        let s = sanitize_attachment_name(&long);
+        assert_eq!(s.len(), MAX_ATTACHMENT_NAME);
         assert!(s.ends_with(".gz"));
     }
 
@@ -257,17 +208,17 @@ mod tests {
     fn long_non_ascii_names_are_cut_on_a_char_boundary() {
         // 3-byte characters: the 196 bytes left for the stem are no boundary.
         let long = format!("{}.png", "日本語".repeat(40));
-        let s = sanitize_name(&long);
-        assert!(s.len() <= MAX_NAME_BYTES, "{}", s.len());
+        let s = sanitize_attachment_name(&long);
+        assert!(s.len() <= MAX_ATTACHMENT_NAME, "{}", s.len());
         assert!(s.ends_with(".png"));
         // 196 bytes of stem room, cut back to 195 (65 characters).
         assert_eq!(s.len(), 199);
         // Idempotent: the daemon keeps what we send.
-        assert_eq!(sanitize_name(&s), s);
+        assert_eq!(sanitize_attachment_name(&s), s);
         let path = upload_path("k3", &long);
         let name = path.strip_prefix(".vibe/attachments/").unwrap();
-        assert_eq!(sanitize_name(name), name);
-        assert!(name.len() <= MAX_NAME_BYTES && name.starts_with("k3-"));
+        assert_eq!(sanitize_attachment_name(name), name);
+        assert!(name.len() <= MAX_ATTACHMENT_NAME && name.starts_with("k3-"));
     }
 
     #[test]

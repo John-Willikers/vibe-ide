@@ -510,6 +510,38 @@ impl Runs {
         }
     }
 
+    /// This daemon's Run containers' `docker ps` and `docker stats
+    /// --no-stream` output (`{{json .}}` lines), for the system pill; `None`
+    /// when no run is running (Docker isn't called then) or Docker is
+    /// missing or fails. Blocking: `docker stats` takes a second or two.
+    pub fn container_stats(&self) -> Option<(String, String)> {
+        let active = self
+            .table()
+            .values()
+            .any(|e| e.info.phase == RunPhase::Running);
+        if !active {
+            return None;
+        }
+        let docker = self.docker().ok()?;
+        let filter = format!("label={OWNER_LABEL}={}", self.opts.owner);
+        let ps = docker_output(
+            &docker,
+            &["ps", "--filter", &filter, "--format", "{{json .}}"],
+        )?;
+        let ids: Vec<String> = ps
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| Some(v.get("ID")?.as_str()?.to_string()))
+            .collect();
+        if ids.is_empty() {
+            return Some((ps, String::new()));
+        }
+        let mut args = vec!["stats", "--no-stream", "--format", "{{json .}}"];
+        args.extend(ids.iter().map(String::as_str));
+        let stats = docker_output(&docker, &args)?;
+        Some((ps, stats))
+    }
+
     /// Every session's run.
     pub fn list(&self) -> Vec<RunInfo> {
         self.table().values().map(|e| e.info.clone()).collect()
