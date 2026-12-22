@@ -397,7 +397,9 @@ impl ChatView {
         let hint: SharedString = if !connected {
             "Not connected to vibed: messages can't be sent until it's back.".into()
         } else {
-            match crate::commands::chord_label(crate::logic::keymap::Command::ToggleChatView, cx) {
+            match crate::commands::chord_label(crate::logic::keymap::Command::ToggleChatView, cx)
+                .filter(|_| self.has_console)
+            {
                 Some(k) => {
                     format!("Enter to send · Shift+Enter for a new line · {k} for the console")
                         .into()

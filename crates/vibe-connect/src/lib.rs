@@ -22,6 +22,7 @@ use std::thread;
 use vibe_proto::{ConnectorAccount, ConnectorState, ConnectorStatus};
 
 pub mod github;
+pub mod issues;
 
 /// A device-flow login waiting for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]

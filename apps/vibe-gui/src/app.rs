@@ -47,7 +47,7 @@ use crate::settings_view::{Section, SettingsEvent, SettingsView};
 use crate::setup::{SetupCenter, SetupEvent};
 use crate::terminal::TerminalRouter;
 use crate::updates::{UpdateCenter, UpdateEvent};
-use crate::workspace::{SelectedAction, Workspace, WorkspaceEvent};
+use crate::workspace::{MainMode, SelectedAction, Workspace, WorkspaceEvent};
 
 /// The file finder refreshes its list at most this often while indexing.
 const INDEX_REFRESH: Duration = Duration::from_millis(150);
@@ -602,11 +602,14 @@ impl VibeApp {
         };
         let terminals = self.terminals.clone();
         let ws = cx.new(|cx| Workspace::new(backend, project, terminals, window, cx));
-        self._ws_sub = Some(
-            cx.subscribe(&ws, |this, _, ev: &WorkspaceEvent, cx| match ev {
+        self._ws_sub = Some(cx.subscribe_in(
+            &ws,
+            window,
+            |this, _, ev: &WorkspaceEvent, window, cx| match ev {
                 WorkspaceEvent::Back => this.go_back(cx),
-            }),
-        );
+                WorkspaceEvent::OpenSettings(section) => this.open_settings(*section, window, cx),
+            },
+        ));
         self.screen = Screen::Workspace(ws);
         cx.notify();
     }
@@ -1063,7 +1066,10 @@ impl VibeApp {
             | Command::NewFile
             | Command::NewFolder
             | Command::ExplorerShowMaster
-            | Command::ExplorerFollowSession => ws.is_some(),
+            | Command::ExplorerFollowSession
+            | Command::ShowPlan
+            | Command::ShowIssues
+            | Command::CreateGitHubRepo => ws.is_some(),
             Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
                 ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
             }
@@ -1155,6 +1161,29 @@ impl VibeApp {
             Command::ToggleExplorer => {
                 if let Some(ws) = need_ws(self, window, cx) {
                     ws.update(cx, |ws, cx| ws.toggle_explorer(cx));
+                }
+            }
+            Command::ShowPlan | Command::ShowIssues => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let want = if cmd == Command::ShowPlan {
+                        MainMode::Plan
+                    } else {
+                        MainMode::Issues
+                    };
+                    ws.update(cx, |ws, cx| {
+                        // Again: back to the sessions.
+                        let to = if ws.mode() == want {
+                            MainMode::Sessions
+                        } else {
+                            want
+                        };
+                        ws.show_mode(to, cx)
+                    });
+                }
+            }
+            Command::CreateGitHubRepo => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| ws.create_repo_command(window, cx));
                 }
             }
             Command::NewSession | Command::NewSessionWithOptions => {
@@ -1645,6 +1674,9 @@ fn command_icon(c: Command) -> Lucide {
         Command::ExplorerShowMaster => Lucide::House,
         Command::ExplorerFollowSession => Lucide::GitBranch,
         Command::SwitchTheme => Lucide::Palette,
+        Command::ShowPlan => Lucide::Map,
+        Command::ShowIssues => Lucide::CircleDot,
+        Command::CreateGitHubRepo => Lucide::Github,
     }
 }
 
@@ -1783,6 +1815,9 @@ macro_rules! with_command_actions {
             cmds::ExplorerShowMaster => ExplorerShowMaster,
             cmds::ExplorerFollowSession => ExplorerFollowSession,
             cmds::SwitchTheme => SwitchTheme,
+            cmds::ShowPlan => ShowPlan,
+            cmds::ShowIssues => ShowIssues,
+            cmds::CreateGitHubRepo => CreateGitHubRepo,
         )
     };
 }

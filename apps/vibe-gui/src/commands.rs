@@ -67,7 +67,13 @@ actions!(
         ExplorerShowMaster,
         ExplorerFollowSession,
         /// Pick a theme, previewed while moving through the list.
-        SwitchTheme
+        SwitchTheme,
+        /// The project's Plan tab (issue planner).
+        ShowPlan,
+        /// The project's open GitHub issues.
+        ShowIssues,
+        /// A GitHub repository for a project without one.
+        CreateGitHubRepo
     ]
 );
 
@@ -110,6 +116,9 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::ExplorerFollowSession => Box::new(ExplorerFollowSession),
         Command::ToggleVoice => Box::new(crate::chat::ToggleVoice),
         Command::SwitchTheme => Box::new(SwitchTheme),
+        Command::ShowPlan => Box::new(ShowPlan),
+        Command::ShowIssues => Box::new(ShowIssues),
+        Command::CreateGitHubRepo => Box::new(CreateGitHubRepo),
     }
 }
 

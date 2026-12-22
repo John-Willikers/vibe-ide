@@ -10,6 +10,10 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("hook")) {
         vibe_hook::run_and_exit();
     }
+    // The planner tool server (an MCP server on stdio) for Plan threads.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("plan-mcp")) {
+        vibed::plan_mcp::run_and_exit();
+    }
     cli::main()
 }
 

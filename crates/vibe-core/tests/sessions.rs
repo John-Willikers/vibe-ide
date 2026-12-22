@@ -61,6 +61,10 @@ fn test_agents() -> Vec<AgentSpec> {
         sh_agent("exit3", "printf 'bye\\n'; exit 3"),
         sh_agent("stty", "while read x; do stty size; done"),
         sh_agent(
+            "ownenv",
+            "printf 'OWN:%s:%s|\\n' \"${VIBE_TEST_OWN-unset}\" \"${HOME-removed}\"; exec cat",
+        ),
+        sh_agent(
             "env",
             "printf 'ENV:%s:%s:%s|\\n' \"$TERM\" \"$COLORTERM\" \"$VIBE_SESSION_ID\"; pwd; exec cat",
         ),
@@ -245,6 +249,46 @@ fn create_makes_worktree_on_its_branch_and_runs_agent() {
     assert_eq!(sm.get(&info.id).unwrap(), info);
 }
 
+#[test]
+fn create_with_a_chosen_id_branch_and_title() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let id = "8F1D2C3B-0000-4000-8000-000000000001";
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                id: Some(id.into()),
+                branch: Some("plan/8f1d2c3b".into()),
+                title: Some("Dark mode".into()),
+                ..opts("echo")
+            },
+        )
+        .unwrap();
+    // Canonical lowercase: the id names folders.
+    assert_eq!(info.id, id.to_lowercase());
+    assert_eq!(info.branch, "plan/8f1d2c3b");
+    assert_eq!(info.title.as_deref(), Some("Dark mode"));
+    let wt = fx.config().worktrees_root().join("proj").join(&info.id);
+    assert_eq!(PathBuf::from(&info.worktree_path), wt);
+
+    let again = CreateOpts {
+        id: Some(info.id.clone()),
+        branch: Some("plan/other".into()),
+        ..opts("echo")
+    };
+    assert!(matches!(
+        sm.create("proj", again),
+        Err(CoreError::AlreadyExists(_))
+    ));
+    let bad = CreateOpts {
+        id: Some("../escape".into()),
+        ..opts("echo")
+    };
+    assert!(matches!(sm.create("proj", bad), Err(CoreError::Invalid(_))));
+    assert_eq!(sm.list(Some("proj")).len(), 1);
+}
+
 fn uuid_like(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
@@ -261,6 +305,36 @@ fn agent_runs_in_worktree_with_terminal_env() {
     );
     let canon = std::fs::canonicalize(&info.worktree_path).unwrap();
     wait_output(&sm, &info.id, canon.to_str().unwrap());
+}
+
+#[test]
+fn a_sessions_own_env_is_set_removed_and_kept_across_restarts() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                env: vec![
+                    ("VIBE_TEST_OWN".into(), Some("yes".into())),
+                    ("HOME".into(), None),
+                ],
+                ..opts("ownenv")
+            },
+        )
+        .unwrap();
+    wait_output(&sm, &info.id, "OWN:yes:removed|");
+    sm.shutdown();
+    drop(sm);
+    // Persisted: a new manager starts it the same way.
+    let sm = fx.manager();
+    sm.restart(&info.id).unwrap();
+    wait_until("second start", || {
+        String::from_utf8_lossy(&full_output(&sm, &info.id))
+            .matches("OWN:yes:removed|")
+            .count()
+            >= 1
+    });
 }
 
 #[test]

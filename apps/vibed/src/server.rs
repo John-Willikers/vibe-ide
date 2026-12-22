@@ -93,6 +93,8 @@ pub(crate) struct State {
     pub limits: Arc<crate::limits::Limits>,
     /// Sessions' runs (the Run button; see `crate::runs`).
     pub runs: Arc<crate::runs::Runs>,
+    /// The issue planner's inbox, drafts and spikes (`<state>/plans`).
+    pub plans: vibe_plan::PlanStore,
 }
 
 /// Something every client should hear about.
@@ -117,6 +119,15 @@ pub(crate) enum Push {
     Tool(vibe_proto::ToolTerminal),
     /// `ServerMsg::RunUpdated`.
     Run(vibe_proto::RunInfo),
+    /// `ServerMsg::Inbox`.
+    Inbox {
+        project_id: String,
+        ideas: Vec<vibe_proto::InboxIdea>,
+    },
+    /// `ServerMsg::PlanUpdated`.
+    Plan(Box<vibe_proto::PlanState>),
+    /// `ServerMsg::Issues`.
+    Issues(Box<vibe_proto::IssueList>),
 }
 
 impl State {
@@ -388,6 +399,7 @@ impl Server {
             Arc::clone(sessions.runs()),
             updates.clone(),
         );
+        let config_plans_root = config.state_dir.join("plans");
         let state = Arc::new(State {
             config,
             projects,
@@ -408,6 +420,7 @@ impl Server {
             setup,
             limits,
             runs,
+            plans: vibe_plan::PlanStore::new(config_plans_root),
         });
         Ok(Self {
             state,
@@ -561,6 +574,12 @@ impl Server {
             // Leftovers of an earlier daemon (only if runs were ever used).
             let runs = Arc::clone(&state.runs);
             tokio::task::spawn_blocking(move || runs.startup());
+        }
+        {
+            // Spikes an earlier daemon left marked running (their agents
+            // died with it), and publishes it left unfinished.
+            let plans = state.plans.clone();
+            tokio::task::spawn_blocking(move || crate::plans::startup(&plans));
         }
         let watch_task = watch_events.map(|rx| {
             // Bridge the watcher's std channel into tokio. The thread ends
@@ -985,7 +1004,7 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{FileStatus, ViewMode};
+    use vibe_proto::{FileStatus, SessionKind, ViewMode};
 
     #[test]
     fn hook_exe_is_vibed_even_after_an_upgrade() {
@@ -1026,6 +1045,8 @@ mod tests {
             created_at: 0,
             editing: vec![],
             pending_view: None,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
         }
     }
 

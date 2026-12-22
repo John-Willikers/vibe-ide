@@ -286,10 +286,13 @@ fn parse_record(state: &State, record: &[u8]) -> Option<(String, Value)> {
     Some((sid, payload))
 }
 
-/// Apply one hook (blocking, on the session's worker): attribution,
-/// status, events, title. Returns the first prompt when the `claude -p`
+/// Apply one hook (blocking, on the session's worker): the issue
+/// planner's (see `crate::plans::on_hook`), attribution, status, events,
+/// title. Returns the first prompt when the `claude -p`
 /// title fallback should run now.
 fn process(state: &State, sid: &str, mut job: Job) -> Option<String> {
+    // Plan threads and spikes: planner tool calls push the thread's state.
+    crate::plans::on_hook(state, sid, &job.payload);
     let hook = Hook::parse(&job.payload)?;
     let tel = state.telemetry.session(state, sid)?;
     let need = lock(&tel).tracker.snapshot_need(&hook);

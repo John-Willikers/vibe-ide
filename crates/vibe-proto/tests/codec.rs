@@ -101,6 +101,11 @@ fn session() -> SessionInfo {
         created_at: 1_766_300_123,
         editing: vec!["a.txt".into()],
         pending_view: Some(ViewMode::Console),
+        kind: SessionKind::Spike {
+            thread_id: "t".into(),
+            spike_id: "s1".into(),
+        },
+        issues: vec![12, 14],
     }
 }
 
@@ -1539,8 +1544,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_19() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+fn protocol_version_is_20() {
+    assert_eq!(PROTOCOL_VERSION, 20);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

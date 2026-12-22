@@ -1,11 +1,13 @@
 //! The workspace's dialogs: New session, End session, unsaved changes,
-//! "master is read-only" and delete confirmation.
+//! "master is read-only", delete confirmation and Create repo (see
+//! [`super::planner`]).
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, Window, div};
 use gpui_component::{
-    ActiveTheme, IndexPath,
+    ActiveTheme, Disableable, IndexPath,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     select::{Select, SelectItem, SelectState},
@@ -15,6 +17,7 @@ use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, FileScope, ServerMsg};
 
 use crate::logic::agents;
 use crate::logic::editor as edit;
+use crate::logic::plan as plan_rules;
 use crate::modal;
 
 use super::Workspace;
@@ -130,12 +133,25 @@ pub(super) struct DeleteDialog {
     pub(super) error: Option<SharedString>,
 }
 
+/// "Create a GitHub repository" for a project without a GitHub remote.
+pub(super) struct CreateRepoDialog {
+    pub(super) id: u64,
+    /// `name` or `owner/name`.
+    pub(super) name: Entity<InputState>,
+    pub(super) description: Entity<InputState>,
+    pub(super) private: bool,
+    pub(super) busy: bool,
+    pub(super) error: Option<SharedString>,
+    pub(super) _subs: Vec<Subscription>,
+}
+
 pub(super) enum Dialog {
     NewSession(NewSessionDialog),
     EndSession(EndSessionDialog),
     Unsaved(UnsavedDialog),
     Master(MasterDialog),
     Delete(DeleteDialog),
+    CreateRepo(CreateRepoDialog),
 }
 
 impl Dialog {
@@ -146,6 +162,7 @@ impl Dialog {
             Dialog::Unsaved(d) => d.id,
             Dialog::Master(d) => d.id,
             Dialog::Delete(d) => d.id,
+            Dialog::CreateRepo(d) => d.id,
         }
     }
 }
@@ -461,6 +478,76 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_delete(cx))),
                     ),
             ),
+            Dialog::CreateRepo(d) => {
+                let checked = plan_rules::validate_repo_name(&d.name.read(cx).value());
+                let hint = checked.as_ref().err().cloned();
+                modal::card(
+                    500.,
+                    "Create a GitHub repository",
+                    Some(
+                        "Creates the repository with gh, adds it as this project's origin \
+                         and pushes the current branch (if it has commits)."
+                            .into(),
+                    ),
+                    cx,
+                )
+                .id("create-repo-dialog")
+                .child(
+                    modal::field("Repository name", Input::new(&d.name).disabled(d.busy), cx)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(match &hint {
+                                    Some(_) => cx.theme().danger,
+                                    None => cx.theme().muted_foreground,
+                                })
+                                .child(hint.unwrap_or_else(|| {
+                                    "name, or owner/name for an organization".into()
+                                })),
+                        ),
+                )
+                .child(modal::field(
+                    "Description",
+                    Input::new(&d.description).disabled(d.busy),
+                    cx,
+                ))
+                .child(
+                    Checkbox::new("create-repo-private")
+                        .label("Private")
+                        .tooltip("Only you (and people you invite) can see it")
+                        .checked(d.private)
+                        .disabled(d.busy)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(Dialog::CreateRepo(d)) = &mut this.dialog {
+                                d.private = *checked;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
+                .child(
+                    modal::footer()
+                        .child(
+                            Button::new("create-repo-cancel")
+                                .ghost()
+                                .label("Cancel")
+                                .disabled(d.busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_dialog(window, cx)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Button::new("create-repo-confirm")
+                                .primary()
+                                .label("Create")
+                                .loading(d.busy)
+                                .disabled(checked.is_err())
+                                .on_click(cx.listener(|this, _, _, cx| this.submit_create_repo(cx))),
+                        ),
+                )
+            }
         };
         Some(modal::modal(
             "ws-dialog-scrim",

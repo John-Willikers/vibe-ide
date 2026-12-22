@@ -29,8 +29,8 @@ use vibe_config::agents::{AgentProtocol, AgentSpec};
 use vibe_config::{Config as FullConfig, HookFlavor};
 use vibe_git::GitBackend;
 use vibe_proto::{
-    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionStatus,
-    ViewMode,
+    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionKind,
+    SessionStatus, ViewMode,
 };
 
 use crate::acp::{AcpLaunch, AcpRuntime, Prompt};
@@ -103,6 +103,23 @@ pub struct CreateOpts {
     pub prompt: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// What the session is for. `Plan` and `Spike` sessions start in the
+    /// chat view.
+    pub kind: SessionKind,
+    /// GitHub issues the session works on (persisted).
+    pub issues: Vec<u64>,
+    /// The worktree's branch; `vibe/<id8>` when `None`.
+    pub branch: Option<String>,
+    /// The session's id, chosen by the caller (a UUID not in use), for
+    /// callers that must know it before the agent first starts (e.g. to
+    /// put it in `extra_args`); a fresh one when `None`.
+    pub id: Option<String>,
+    /// The session's title from the start (persisted).
+    pub title: Option<String>,
+    /// Environment of every start of the agent (persisted): `Some` sets a
+    /// variable, `None` removes it from the inherited environment. Set
+    /// after the hook variables, so it can't replace those.
+    pub env: Vec<(String, Option<String>)>,
 }
 
 impl Default for CreateOpts {
@@ -114,8 +131,19 @@ impl Default for CreateOpts {
             prompt: None,
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
+            branch: None,
+            id: None,
+            title: None,
+            env: Vec::new(),
         }
     }
+}
+
+/// A fresh session id (a v4 UUID), for [`CreateOpts::id`].
+pub fn new_session_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 /// One entry in `sessions.json`.
@@ -161,6 +189,20 @@ struct SessionRecord {
     /// Run by an ACP agent ([`crate::acp`]): chat view only.
     #[serde(default)]
     acp: bool,
+    /// What the session is for (Plan threads and spikes, see
+    /// [`CreateOpts::kind`]).
+    #[serde(default = "code_kind")]
+    kind: SessionKind,
+    /// GitHub issues the session works on (its merge closes them).
+    #[serde(default)]
+    issues: Vec<u64>,
+    /// The agent's own environment ([`CreateOpts::env`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    env: Vec<(String, Option<String>)>,
+}
+
+fn code_kind() -> SessionKind {
+    SessionKind::Code
 }
 
 /// Count of changed files and lines.
@@ -634,8 +676,8 @@ impl SessionManager {
             .ok_or_else(|| CoreError::UnknownAgent(name.to_string()))
     }
 
-    /// New worktree on branch `vibe/<first 8 hex of id>` from `opts.base`,
-    /// with the agent started in it.
+    /// New worktree on branch `vibe/<first 8 hex of id>` (or
+    /// `opts.branch`) from `opts.base`, with the agent started in it.
     pub fn create(&self, project_id: &str, opts: CreateOpts) -> Result<SessionInfo> {
         let table = self.agent_table();
         // The session's own, else the project's (if it still exists), else
@@ -656,11 +698,25 @@ impl SessionManager {
             .ok_or_else(|| CoreError::UnknownAgent(agent.clone()))?;
         let command = self.resolve_command(&spec.command)?;
         let acp = spec.protocol == AgentProtocol::Acp;
+        // Plan threads and spikes run headless from the start.
+        let chat_only = opts.kind != SessionKind::Code;
         let repo = self.projects.path_of(project_id)?;
 
-        let id = Uuid::new_v4().to_string();
-        let rt = if acp {
-            // No PTY process: the agent talks ACP.
+        let id = match opts.id.clone() {
+            Some(id) => {
+                let parsed = Uuid::parse_str(&id)
+                    .map_err(|_| CoreError::Invalid(format!("not a session id: {id:?}")))?;
+                // Canonical (lowercase, hyphenated): it names folders.
+                let id = parsed.hyphenated().to_string();
+                if self.lock().contains_key(&id) {
+                    return Err(CoreError::AlreadyExists(format!("session {id}")));
+                }
+                id
+            }
+            None => Uuid::new_v4().to_string(),
+        };
+        let rt = if acp || chat_only {
+            // No PTY process: the agent talks ACP, or runs headless.
             idle_runtime(&id, self.ring_capacity)?
         } else {
             Runtime::new(
@@ -671,7 +727,10 @@ impl SessionManager {
                 SessionStatus::Starting,
             )?
         };
-        let branch = format!("vibe/{}", &id[..8]);
+        let branch = opts
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("vibe/{}", &id[..8]));
         let base = match opts.base {
             Some(b) => b,
             None => self.git.default_branch(&repo)?,
@@ -697,7 +756,7 @@ impl SessionManager {
             agent,
             extra_args: opts.extra_args,
             created_at: now(),
-            title: None,
+            title: opts.title.clone().filter(|t| !t.trim().is_empty()),
             pr_url: None,
             pr_number: None,
             merged_at: None,
@@ -705,8 +764,12 @@ impl SessionManager {
             merged_head: None,
             merge_title: None,
             touched: BTreeMap::new(),
-            chat_view: acp,
+            // Plan threads and spikes are chat-only.
+            chat_view: acp || opts.kind != SessionKind::Code,
             acp,
+            kind: opts.kind.clone(),
+            issues: opts.issues.clone(),
+            env: opts.env.clone(),
         };
         if spec.hooks == HookFlavor::Claude {
             self.trust_worktree(&repo, &worktree);
@@ -721,13 +784,16 @@ impl SessionManager {
         let session = Arc::new(Session::new(record, rt, chat, acp_rt));
         let launched = if acp {
             self.start_acp(&session, &spec, &command).and_then(|()| {
-                match opts.prompt.filter(|p| !p.trim().is_empty()) {
+                match opts.prompt.clone().filter(|p| !p.trim().is_empty()) {
                     Some(p) => self.acp_send(&session, vec![ContentBlock::Text(p)]),
                     None => Ok(()),
                 }
             })
+        } else if chat_only {
+            // Started by the first message (below, once it is listed).
+            Ok(())
         } else {
-            self.launch(&session, &spec, &command, false, opts.prompt)
+            self.launch(&session, &spec, &command, false, opts.prompt.clone())
         };
         if let Err(e) = launched {
             let _ = session.acp.stop();
@@ -748,6 +814,15 @@ impl SessionManager {
             return Err(e);
         }
         drop(map);
+        if chat_only
+            && !acp
+            && let Some(p) = opts.prompt.filter(|p| !p.trim().is_empty())
+        {
+            // A failure is in the chat log already; the session stays.
+            if let Err(e) = self.chat_send(&id, vec![ContentBlock::Text(p)]) {
+                eprintln!("vibe-core: first message of {id}: {e}");
+            }
+        }
         Ok(info(&session))
     }
 
@@ -1284,7 +1359,7 @@ impl SessionManager {
     ) -> Result<()> {
         let r = &s.record;
         let mut args = spec.render_args(&r.id, resume, &r.extra_args);
-        let (hook_args, env) = self.hook_args(s, spec)?;
+        let (hook_args, env, env_remove) = self.hook_args(s, spec)?;
         args.extend(hook_args);
         if let Some(prompt) = prompt {
             args.push("--".to_string());
@@ -1296,6 +1371,7 @@ impl SessionManager {
             cwd: &r.worktree_path,
             path_env: self.agent_path.as_deref(),
             env: &env,
+            env_remove: &env_remove,
         })
     }
 
@@ -1303,7 +1379,8 @@ impl SessionManager {
     /// resume and chat): `--settings` and the environment for its hooks,
     /// with a new token that replaces the session's (set now: the agent's
     /// first hook can arrive as soon as it starts), and the session prompt
-    /// (`--append-system-prompt`) when the agent wants it.
+    /// (`--append-system-prompt`) when the agent wants it. The session's
+    /// own environment ([`CreateOpts::env`]) comes last.
     fn hook_args(&self, s: &Session, spec: &AgentSpec) -> Result<HookLaunch> {
         let r = &s.record;
         let mut args = Vec::new();
@@ -1324,12 +1401,15 @@ impl SessionManager {
         }
         // On resume and in the chat process too: the agent must keep to
         // the session's branch.
-        if spec.session_prompt {
+        // Plan threads and spikes bring their own prompt (in `extra_args`).
+        if spec.session_prompt && r.kind == SessionKind::Code {
             args.push("--append-system-prompt".into());
             args.push(vibe_config::agents::session_prompt(&r.branch, &r.base));
         }
         *s.hook_token.lock().unwrap_or_else(|e| e.into_inner()) = token;
-        Ok((args, env))
+        let (set, remove) = own_env(&r.env);
+        env.extend(set);
+        Ok((args, env, remove))
     }
 
     /// Write `sessions/<id>/settings.json` (owner-only) and return its path.
@@ -1635,12 +1715,14 @@ impl SessionManager {
     /// The caller holds `op`.
     fn start_acp(&self, s: &Session, spec: &AgentSpec, command: &Path) -> Result<()> {
         let r = &s.record;
+        let (env, env_remove) = own_env(&r.env);
         let launch = AcpLaunch {
             command: command.to_path_buf(),
             args: spec.render_acp_args(&r.id, &r.extra_args),
             cwd: r.worktree_path.clone(),
             path_env: self.agent_path.clone(),
-            env: Vec::new(),
+            env,
+            env_remove,
             agent: r.agent.clone(),
             auto_approve: self.agent_table().acp_auto_approve,
             setup_timeout: crate::acp::SETUP_TIMEOUT,
@@ -1714,7 +1796,7 @@ impl SessionManager {
         let spec = self.agent_spec(s)?;
         let command = self.resolve_command(&spec.command)?;
         let r = &s.record;
-        let (hook_args, env) = self.hook_args(s, &spec)?;
+        let (hook_args, env, env_remove) = self.hook_args(s, &spec)?;
         let chat_args = |resume: bool| {
             let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
             args.extend(spec.render_args(&r.id, resume, &r.extra_args));
@@ -1728,6 +1810,7 @@ impl SessionManager {
             cwd: r.worktree_path.clone(),
             path_env: self.agent_path.clone(),
             env,
+            env_remove,
         })
     }
 
@@ -1831,8 +1914,21 @@ impl Drop for SessionManager {
     }
 }
 
-/// Extra agent arguments and environment for hook telemetry.
-type HookLaunch = (Vec<String>, Vec<(String, String)>);
+/// Extra agent arguments, environment, and variables to remove from it.
+type HookLaunch = (Vec<String>, Vec<(String, String)>, Vec<String>);
+
+/// [`CreateOpts::env`] as variables to set and variables to remove.
+fn own_env(env: &[(String, Option<String>)]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut set = Vec::new();
+    let mut remove = Vec::new();
+    for (k, v) in env {
+        match v {
+            Some(v) => set.push((k.clone(), v.clone())),
+            None => remove.push(k.clone()),
+        }
+    }
+    (set, remove)
+}
 
 /// Ask a console Claude to quit the way a user would: Ctrl-C presses
 /// (the first stops a running turn, the next ones exit), so it saves its
@@ -1936,6 +2032,8 @@ fn info(s: &Session) -> SessionInfo {
         created_at: r.created_at,
         editing: Vec::new(),
         pending_view: s.chat.pending_console().then_some(ViewMode::Console),
+        kind: r.kind.clone(),
+        issues: r.issues.clone(),
     }
 }
 

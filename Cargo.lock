@@ -7962,6 +7962,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-plan"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+ "vibe-proto",
+]
+
+[[package]]
 name = "vibe-proto"
 version = "0.1.0"
 dependencies = [
@@ -8058,6 +8071,7 @@ dependencies = [
  "vibe-diff",
  "vibe-git",
  "vibe-hook",
+ "vibe-plan",
  "vibe-proto",
  "vibe-run",
  "vibe-transport",

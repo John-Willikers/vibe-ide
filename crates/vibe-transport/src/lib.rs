@@ -85,6 +85,9 @@ pub const EVENT_CAPACITY: usize = 1024;
 const OUTBOUND_CAPACITY: usize = 256;
 
 /// Something the daemon sent that is not the response to a request.
+// `ServerMsg` is large (a `SessionInfo`); events are moved, not stored in
+// bulk, so boxing it would only add an allocation per message.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientEvent {
     /// PTY output for the session attached on `channel`. `offset` is the

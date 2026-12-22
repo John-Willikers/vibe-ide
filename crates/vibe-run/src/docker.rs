@@ -8,7 +8,9 @@
 //!    isn't cached yet ([`derived_image`]: tagged by a hash of its
 //!    Dockerfile, so it's built once per distinct setup);
 //! 3. removes a leftover container of the same name;
-//! 4. `exec`s `docker run --rm` with the worktree on [`WORK_DIR`], the
+//! 4. `exec`s `docker run --rm` with the worktree on [`WORK_DIR`] (and on
+//!    its session's own path, where commands run: see
+//!    [`crate::session_work_dir`]), the
 //!    project's cache on [`CACHE_DIR`], the host user's uid (files written
 //!    to the worktree stay the user's), resource limits, labels for
 //!    clean-up, and the ports published on the host's loopback only.
@@ -22,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::modules::RunPlan;
 use crate::quote;
-use crate::{CACHE_DIR, WORK_DIR};
+use crate::{CACHE_DIR, WORK_DIR, session_work_dir};
 
 /// Label on everything a daemon creates; value: its owner id.
 pub const OWNER_LABEL: &str = "vibe.run.owner";
@@ -154,6 +156,7 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
         ))
     );
 
+    let work = session_work_dir(sb.session_id);
     let mut args: Vec<String> = vec![
         "run".into(),
         "--rm".into(),
@@ -170,9 +173,11 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
         "-v".into(),
         format!("{}:{WORK_DIR}", sb.worktree.display()),
         "-v".into(),
+        format!("{}:{work}", sb.worktree.display()),
+        "-v".into(),
         format!("{}:{CACHE_DIR}", sb.cache.display()),
         "-w".into(),
-        WORK_DIR.into(),
+        work.clone(),
         "-e".into(),
         format!("HOME={CACHE_DIR}/home"),
         "-e".into(),
@@ -180,6 +185,12 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
     ];
     for (host, container) in sb.readonly {
         args.extend(["-v".into(), format!("{}:{container}:ro", host.display())]);
+        // The same over the session's own path of the worktree.
+        if let Some(rest) = container.strip_prefix(WORK_DIR)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            args.extend(["-v".into(), format!("{}:{work}{rest}:ro", host.display())]);
+        }
     }
     if let Some((uid, gid)) = sb.user {
         args.extend(["--user".into(), format!("{uid}:{gid}")]);
@@ -266,6 +277,11 @@ mod tests {
             "{run}"
         );
         assert!(run.contains("-v '/home/u/wt one:/work'"), "{run}");
+        // Commands run from the session's own path (cargo keeps each
+        // session's local crates apart in the shared target dir).
+        let own = format!("/s/{}", sandbox(&paths, &[]).session_id);
+        assert!(run.contains(&format!("-v '/home/u/wt one:{own}'")), "{run}");
+        assert!(run.contains(&format!(" -w {own} ")), "{run}");
         assert!(
             run.contains("--user 1000:1000 --cpus 4 --memory 8g"),
             "{run}"
@@ -275,6 +291,26 @@ mod tests {
             "{run}"
         );
         assert!(run.contains("--label vibe.run.owner=own1"), "{run}");
+    }
+
+    #[test]
+    fn readonly_mounts_cover_both_worktree_paths() {
+        let p = plan(
+            &parse("[[target]]\nname = \"x\"\nimage = \"alpine\"\nrun = \"t\"\n")
+                .unwrap()
+                .targets[0],
+        )
+        .unwrap();
+        let paths = paths();
+        let git = PathBuf::from("/home/u/wt one/.git");
+        let ro = [(git.as_path(), "/work/.git")];
+        let sb = Sandbox {
+            readonly: &ro,
+            ..sandbox(&paths, &[])
+        };
+        let s = script(&p, &sb).unwrap();
+        assert!(s.contains("-v '/home/u/wt one/.git:/work/.git:ro'"), "{s}");
+        assert!(s.contains("-v '/home/u/wt one/.git:/s/abc/.git:ro'"), "{s}");
     }
 
     #[test]

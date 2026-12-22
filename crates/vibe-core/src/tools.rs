@@ -147,6 +147,7 @@ impl ToolTerminals {
             cwd: spec.cwd,
             path_env: spec.path_env,
             env: spec.env,
+            env_remove: &[],
         })?;
         // From offset 0: what it printed so far comes as the replay.
         let mut att = rt.attach(Some(0));

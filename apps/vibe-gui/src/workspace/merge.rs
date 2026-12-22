@@ -668,8 +668,22 @@ impl Workspace {
             );
         }
         if let Some(preview) = &p.preview {
+            let info = theme.info;
+            let closes = self
+                .sessions
+                .iter()
+                .find(|s| s.id == p.session_id)
+                .and_then(|s| crate::logic::plan::closes_line(&s.issues));
             col = col
                 .child(self.render_merge_summary(preview, cx))
+                .children(closes.map(|line| {
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(info)
+                        .child(Icon::new(Lucide::CircleDot).small())
+                        .child(line)
+                }))
                 .children(rules::remerge_note(preview).map(|note| {
                     bulk_box(
                         rules::BulkWarning {

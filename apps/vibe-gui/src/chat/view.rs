@@ -122,6 +122,8 @@ pub struct ChatView {
     pub(super) sends: u64,
     /// The session moves to the console when this turn ends (banner).
     pub(super) switch_after_turn: bool,
+    /// The session has a console to switch to (not Plan threads, spikes).
+    pub(super) has_console: bool,
     pub(super) voice: VoiceUi,
     pub(super) focus: FocusHandle,
     pub(super) focus_pending: bool,
@@ -134,6 +136,13 @@ pub struct ChatView {
 impl EventEmitter<ChatViewEvent> for ChatView {}
 
 impl ChatView {
+    /// No console to switch to (Plan threads and spikes): the composer
+    /// doesn't offer the Console shortcut.
+    pub fn without_console(mut self) -> Self {
+        self.has_console = false;
+        self
+    }
+
     pub fn new(
         session_id: String,
         worktree: String,
@@ -173,6 +182,7 @@ impl ChatView {
             stop_guard: logic::StopGuard::default(),
             sends: 0,
             switch_after_turn: false,
+            has_console: true,
             voice: VoiceUi::default(),
             focus: cx.focus_handle(),
             focus_pending: true,
