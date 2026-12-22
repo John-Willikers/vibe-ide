@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 pub use manifest::{
     AgentPreset, Check, CheckSpec, Detect, Install, Manifest, Plugin, Requirement, RunModule,
-    RunOn, is_valid_name,
+    RunOn, is_valid_name, is_valid_param, is_valid_target_name,
 };
 pub use project::{enabled_for, parse_enabled};
 pub use set::{BrokenPlugin, Enabled, PluginSet};

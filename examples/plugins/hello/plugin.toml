@@ -22,10 +22,24 @@ install.windows = "winget install -e --id Git.Git"
 install.macos = "xcode-select --install"
 install.linux = "sudo apt-get install -y git"
 
-# A Run module that prints the project's hello.txt.
+# A Run module that prints the project's hello.txt, in a container.
+# Projects that enable the plugin (and have no .vibe/run.toml) get a
+# "hello" target using it.
 [[run_module]]
 name = "hello-print"
 describe = "Print the project's hello.txt"
 run_on = "server"
 image = "alpine:3"
 run = "cat {worktree}/hello.txt"
+suggest = "hello"
+
+# A Run module that runs straight on the daemon's machine, no Docker
+# (offered when Vibe IDE is connected to a daemon on the same computer).
+# `{target.greeting}` is a parameter: a target can set `greeting = "..."`.
+[[run_module]]
+name = "hello-host"
+describe = "Say hello on this machine, without a container"
+run_on = "host"
+run = "echo {target.greeting} from {target.name} in {worktree}"
+defaults = { greeting = "Hello" }
+suggest = "hello-host"

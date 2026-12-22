@@ -45,7 +45,8 @@ pub enum RunViewEvent {
 const SETUP_PROMPT: &str = "Please add a `.vibe/run.toml` to this repo so Vibe IDE's Run button can build and run it. \
 Format: one or more `[[target]]` tables with `name` (only letters, digits, `-`, `_` and `.`; no spaces), optional `module` (\"command\" or \"cargo\"), `run_on` \
 (\"server\": runs in a Docker container on the server, or \"client\": built on the server and the `artifacts` \
-are shipped to my machine and the first one is launched), `image` (Docker image), `setup` (commands baked into \
+are shipped to my machine and the first one is launched, or \"host\": `build` and `run` run straight on the daemon's machine \
+in the worktree, without a container, for GUI tools; no `image`, `setup` or `ports` then), `image` (Docker image), `setup` (commands baked into \
 the image as root), `build` and `run` (shell commands run in /work, the worktree), `ports` \
 (`[{ port = 3000, path = \"/\", label = \"App\" }]`; servers must listen on 0.0.0.0), `env`, `artifacts`, `args`. \
 The cargo module takes `package`, `bin`, `triple`, `profile`, `features` instead of build/run. Pick what fits \
@@ -130,12 +131,16 @@ impl RunView {
             session_id: self.session_id.clone(),
         });
         let runs = b.request(ClientMsg::ListRuns);
+        // Host targets start on the daemon's machine: only offered when
+        // that is this computer (a local or WSL daemon, not ssh).
+        let local = b.ssh_host().is_none();
         cx.spawn(async move |this, cx| {
             let (profile, runs) = (profile.await, runs.await);
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match profile {
-                    Ok(ServerMsg::RunProfile(p)) => {
+                    Ok(ServerMsg::RunProfile(mut p)) => {
+                        logic::gate_host_targets(&mut p, local);
                         this.selected = logic::pick_target(&p, this.selected.as_deref());
                         this.profile = Some(*p);
                     }

@@ -174,7 +174,7 @@ async fn install_enable_update_and_remove_a_plugin() {
     assert_eq!(hello.source.as_deref(), Some(source.as_str()));
     assert!(hello.commit.is_some());
     assert!(hello.has_claude_plugin);
-    assert_eq!((hello.requires, hello.run_modules), (1, 1));
+    assert_eq!((hello.requires, hello.run_modules), (1, 2));
     assert!(
         state
             .join("plugins/hello/claude/skills/hello/SKILL.md")

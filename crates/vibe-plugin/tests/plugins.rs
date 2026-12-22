@@ -349,6 +349,30 @@ fn refuses_bad_run_modules() {
         "invalid",
         "two run modules",
     );
+    expect_err(
+        &module("name = \"play\"\ndescribe = \"d\"\nrun = \"r\"\nsuggest = \"a b\""),
+        "invalid",
+        "suggested target name",
+    );
+    expect_err(
+        &module("name = \"play\"\ndescribe = \"d\"\nrun = \"r\"\ndefaults = { \"a.b\" = \"x\" }"),
+        "invalid",
+        "default \"a.b\"",
+    );
+}
+
+#[test]
+fn run_modules_take_defaults_and_a_suggested_target() {
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"play\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+         run = \"unity -scene {{target.scene}}\"\nsuggest = \"Play\"\n\
+         defaults = {{ scene = \"Main\" }}\n",
+        minimal("p")
+    ))
+    .unwrap();
+    let rm = &p.manifest.run_modules[0];
+    assert_eq!(rm.suggest.as_deref(), Some("Play"));
+    assert_eq!(rm.defaults["scene"], "Main");
 }
 
 #[test]

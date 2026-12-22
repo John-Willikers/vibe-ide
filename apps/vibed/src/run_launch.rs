@@ -6,15 +6,101 @@
 //!
 //! A failing step ends the launch with that step's exit code, like the
 //! `set -e` script it replaces.
+//!
+//! `vibed run-launch --host <file>` carries out a [`HostLaunch`] instead
+//! (`run_on = "host"` targets): each command through the host's shell,
+//! in the run terminal's directory (the worktree), the last one `exec`ed
+//! (unix) or waited for (Windows).
 
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
+use vibe_run::Shell;
 use vibe_run::docker::{Launch, Step};
+use vibe_run::host::{HostLaunch, shell_argv};
 
 /// The `vibed` subcommand run terminals run.
 pub const SUBCOMMAND: &str = "run-launch";
+/// `run-launch --host <file>`: the file is a [`HostLaunch`].
+pub const HOST_FLAG: &str = "--host";
+
+/// Run the host launch in `file` (see the module docs).
+pub fn run_host(file: &Path) -> ExitCode {
+    let launch: HostLaunch = match std::fs::read(file)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+    {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("vibed run-launch: can't read {}: {e}", file.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some((last, first)) = launch.steps.split_last() else {
+        eprintln!("vibed run-launch: nothing to run");
+        return ExitCode::FAILURE;
+    };
+    for step in first {
+        say(&step.say);
+        let mut cmd = shell_command(launch.shell, &step.command);
+        match cmd.status() {
+            Ok(s) if s.success() => {}
+            Ok(s) => return exit_code(s.code()),
+            Err(e) => {
+                eprintln!("vibed run-launch: can't start the shell: {e}");
+                return ExitCode::from(127);
+            }
+        }
+    }
+    say(&last.say);
+    let mut cmd = shell_command(launch.shell, &last.command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        eprintln!("vibed run-launch: can't start the shell: {e}");
+        ExitCode::from(127)
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(s) => exit_code(s.code()),
+        Err(e) => {
+            eprintln!("vibed run-launch: can't start the shell: {e}");
+            ExitCode::from(127)
+        }
+    }
+}
+
+/// `command` run by `shell` (see [`shell_argv`]).
+fn shell_command(shell: Shell, command: &str) -> Command {
+    let (program, args) = shell_argv(shell, command);
+    let mut cmd = Command::new(program);
+    match shell {
+        Shell::Posix => {
+            cmd.args(args);
+        }
+        // `cmd.exe` reads its command line raw (see `shell_argv`).
+        #[cfg(windows)]
+        Shell::Cmd => {
+            use std::os::windows::process::CommandExt as _;
+            for a in args {
+                cmd.raw_arg(a);
+            }
+        }
+        #[cfg(not(windows))]
+        Shell::Cmd => {
+            cmd.args(args);
+        }
+    }
+    cmd
+}
+
+fn say(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "\x1b[1m▶ {text}\x1b[0m\r\n");
+    let _ = out.flush();
+}
 
 /// Run the launch in `file` (see the module docs).
 pub fn run(file: &Path) -> ExitCode {
@@ -60,9 +146,7 @@ pub fn run(file: &Path) -> ExitCode {
 fn step_run(step: &Step) -> Result<(), ExitCode> {
     match step {
         Step::Say(text) => {
-            let mut out = std::io::stdout().lock();
-            let _ = write!(out, "\x1b[1m▶ {text}\x1b[0m\r\n");
-            let _ = out.flush();
+            say(text);
             Ok(())
         }
         Step::Run {

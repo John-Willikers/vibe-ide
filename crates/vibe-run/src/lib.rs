@@ -8,25 +8,34 @@
 //! turns a plan into the shell script the daemon runs in a PTY: build a
 //! cached image when the plan has setup steps, and `docker run` the
 //! commands in a throwaway container with the session's worktree mounted.
+//! Host targets (`run_on = "host"`) skip the container: [`host`] runs their
+//! commands straight on the daemon's machine.
+//!
+//! Plugins enabled for a worktree add modules ([`modules::Modules`],
+//! [`modules::DeclarativeModule`]): `build`/`run` command [`template`]s.
 //!
 //! When a repo has no profile, [`detect`] suggests targets from the files
-//! it has.
+//! it has (and from its plugins' modules).
 //!
 //! This crate is pure (no processes, no daemon state), so plans and
 //! launches are unit-tested here and the daemon only executes them.
 
 pub mod detect;
 pub mod docker;
+pub mod host;
 pub mod modules;
 pub mod profile;
 mod shell;
+pub mod template;
 
-pub use modules::{PlanError, RunPlan, plan};
+pub use modules::{Modules, PlanContext, PlanError, RunPlan, plan};
 pub use profile::{PortSpec, Profile, ProfileError, RunOn, Target, load, parse};
-pub use shell::quote;
+pub use shell::{Shell, quote};
 
 /// Where a repo keeps its run profile, relative to the worktree root.
 pub const PROFILE_PATH: &str = ".vibe/run.toml";
+/// Where a plugin module's folder is mounted (read-only) in the container.
+pub const PLUGIN_DIR: &str = "/plugin";
 
 /// Where the session's worktree is mounted in the container.
 pub const WORK_DIR: &str = "/work";
