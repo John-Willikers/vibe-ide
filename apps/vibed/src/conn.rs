@@ -1110,6 +1110,40 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 &state.pricing,
             )))
         }
+        ClientMsg::ListActions { project_id, branch } => {
+            state.projects.path_of(&project_id)?;
+            ServerMsg::Actions(Box::new(crate::actions::list(state, &project_id, branch)))
+        }
+        ClientMsg::ActionJobs { project_id, run_id } => {
+            state.projects.path_of(&project_id)?;
+            let jobs = crate::actions::jobs(state, &project_id, run_id)
+                .map_err(|e| Fail::new(ErrorCode::Io, e))?;
+            ServerMsg::ActionJobs {
+                project_id,
+                run_id,
+                jobs,
+            }
+        }
+        ClientMsg::ActionLog { project_id, job_id } => {
+            state.projects.path_of(&project_id)?;
+            let text = crate::actions::log(state, &project_id, job_id)
+                .map_err(|e| Fail::new(ErrorCode::Io, e))?;
+            ServerMsg::ActionLog {
+                project_id,
+                job_id,
+                text,
+            }
+        }
+        ClientMsg::ActionControl {
+            project_id,
+            run_id,
+            op,
+        } => {
+            state.projects.path_of(&project_id)?;
+            crate::actions::control(state, &project_id, run_id, op)
+                .map_err(|e| Fail::new(ErrorCode::Io, e))?;
+            ServerMsg::Ok
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

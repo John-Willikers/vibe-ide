@@ -151,6 +151,8 @@ commands! {
     ShowPlan = "Plan: open the Plan tab", "View", App, "", "", true;
     /// The project's open GitHub issues.
     ShowIssues = "Issues: open the issue list", "View", App, "", "", true;
+    /// The project's GitHub Actions runs.
+    ShowActions = "Actions: open the GitHub Actions runs", "View", App, "", "", true;
     /// A GitHub repository for a project without a GitHub remote.
     CreateGitHubRepo = "GitHub: create a repo for this project", "General", App, "", "", true;
 }

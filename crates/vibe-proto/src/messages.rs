@@ -564,6 +564,41 @@ pub enum ClientMsg {
         private: bool,
         description: String,
     },
+    // ---- Actions (protocol 21) ----
+    /// The project's GitHub Actions workflow runs, newest first, fetched
+    /// now (the view polls). `branch`: only that branch's runs. Replies
+    /// [`ServerMsg::Actions`]; never fails (errors are fields).
+    ListActions {
+        project_id: String,
+        branch: Option<String>,
+    },
+    /// The jobs (with their steps) of a run's latest attempt. Replies
+    /// [`ServerMsg::ActionJobs`].
+    ActionJobs {
+        project_id: String,
+        run_id: u64,
+    },
+    /// The tail of a job's log. Replies [`ServerMsg::ActionLog`].
+    ActionLog {
+        project_id: String,
+        job_id: u64,
+    },
+    /// Re-run or cancel a run. Replies `Ok` once GitHub accepted it.
+    ActionControl {
+        project_id: String,
+        run_id: u64,
+        op: ActionOp,
+    },
+}
+
+/// What [`ClientMsg::ActionControl`] does to a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionOp {
+    /// Re-run every job.
+    Rerun,
+    /// Re-run the failed jobs (and what depends on them).
+    RerunFailed,
+    Cancel,
 }
 
 /// What [`ClientMsg::SyncBase`] does.
@@ -742,6 +777,96 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::ListIssues`]; pushed after a background
     /// refresh (e.g. after a publish).
     Issues(Box<IssueList>),
+    // ---- Actions (protocol 21) ----
+    /// Reply to [`ClientMsg::ListActions`].
+    Actions(Box<ActionList>),
+    /// Reply to [`ClientMsg::ActionJobs`].
+    ActionJobs {
+        project_id: String,
+        run_id: u64,
+        jobs: Vec<ActionJob>,
+    },
+    /// Reply to [`ClientMsg::ActionLog`]: the last lines, timestamps and
+    /// colour codes stripped.
+    ActionLog {
+        project_id: String,
+        job_id: u64,
+        text: String,
+    },
+}
+
+/// One GitHub Actions workflow run. Statuses and conclusions are GitHub's,
+/// lower case (`queued`, `in_progress`, `completed`...; `success`,
+/// `failure`, `cancelled`, `skipped`... or empty before completion).
+/// Times are Unix seconds, 0 when unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRun {
+    pub id: u64,
+    /// The workflow's name (`CI`).
+    pub workflow: String,
+    /// The run's title (the commit message's first line, the PR title).
+    pub title: String,
+    /// `#N` of the workflow.
+    pub number: u64,
+    pub attempt: u32,
+    pub branch: String,
+    pub sha: String,
+    /// `push`, `pull_request`, `workflow_dispatch`...
+    pub event: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+    pub actor: String,
+    pub created_at: i64,
+    pub started_at: i64,
+    pub updated_at: i64,
+    /// Pull requests the run is for (same repository).
+    pub pull_requests: Vec<u64>,
+    /// Live sessions of the project on this run's branch.
+    pub sessions: Vec<String>,
+}
+
+/// A project's workflow runs, as fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionList {
+    pub project_id: String,
+    /// The branch asked for (`None`: all).
+    pub branch: Option<String>,
+    /// `https://github.com/owner/name`, when known.
+    pub repo_url: Option<String>,
+    pub runs: Vec<ActionRun>,
+    /// Unix seconds.
+    pub fetched_at: i64,
+    /// The fetch failed.
+    pub error: Option<String>,
+    /// Why GitHub isn't available (gh not logged in, no GitHub remote).
+    pub unavailable: Option<String>,
+    /// The project has no GitHub remote yet.
+    pub needs_repo: bool,
+}
+
+/// One job of a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionJob {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+    pub started_at: i64,
+    pub completed_at: i64,
+    pub steps: Vec<ActionStep>,
+}
+
+/// One step of a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionStep {
+    pub number: u32,
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub started_at: i64,
+    pub completed_at: i64,
 }
 
 /// What a session is for.

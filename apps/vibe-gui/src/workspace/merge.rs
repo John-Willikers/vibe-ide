@@ -6,7 +6,8 @@
 //! suggested title/body). Merge sends `Merge` with
 //! `MergeStrategy::LocalWithMessage` or `PullRequest`. After a local merge
 //! the panel offers to end the session (remove its worktree); after a PR
-//! is opened it shows the link and polls `PrStatus` every
+//! is opened it shows the link (and **Actions**: the Actions view on the
+//! session's branch) and polls `PrStatus` every
 //! [`PR_POLL_INTERVAL`] while open, with "Merge PR (squash)".
 //!
 //! Every async result checks the workspace generation and the panel's
@@ -1016,6 +1017,22 @@ impl Workspace {
                     Icon::new(IconName::ExternalLink)
                         .xsmall()
                         .text_color(theme.muted_foreground),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("merge-pr-actions")
+                        .xsmall()
+                        .outline()
+                        .icon(Lucide::Workflow)
+                        .label("Actions")
+                        .tooltip("This branch's GitHub Actions runs, live")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(id) =
+                                this.merge_panel.as_ref().map(|p| p.session_id.clone())
+                            {
+                                this.show_actions_for(&id, cx);
+                            }
+                        })),
                 ),
         );
         col = col.child(

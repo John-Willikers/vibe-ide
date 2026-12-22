@@ -367,7 +367,12 @@ impl GhIssues {
     }
 
     /// `gh api` with JSON in and out.
-    fn api(&self, method: &str, endpoint: &str, input: Option<&Value>) -> CResult<Value> {
+    pub(crate) fn api(
+        &self,
+        method: &str,
+        endpoint: &str,
+        input: Option<&Value>,
+    ) -> CResult<Value> {
         let mut args = vec![
             "api",
             "--hostname",
@@ -410,7 +415,12 @@ impl GhIssues {
 
     /// Run gh (in `dir`), feeding `stdin`: stdout, or the error sorted
     /// into unavailable (logged out, no remote) and failed.
-    fn run(&self, dir: Option<&Path>, args: &[&str], stdin: Option<Vec<u8>>) -> CResult<String> {
+    pub(crate) fn run(
+        &self,
+        dir: Option<&Path>,
+        args: &[&str],
+        stdin: Option<Vec<u8>>,
+    ) -> CResult<String> {
         let mut cmd = self.command(self.gh.clone());
         cmd.args(args);
         if let Some(d) = dir {

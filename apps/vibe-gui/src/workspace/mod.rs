@@ -52,6 +52,7 @@ use vibe_proto::{
     SessionInfo, SessionStatus,
 };
 
+use crate::actions_view::ActionsView;
 use crate::backend::{Backend, error_text};
 use crate::logic::agents::{self, Attention};
 use crate::logic::explorer::ExplorerTree;
@@ -155,6 +156,8 @@ pub struct Workspace {
     planners: Vec<SessionInfo>,
     plan: Entity<PlanView>,
     issues: Entity<IssuesView>,
+    /// The Actions view (polls while shown, or while a run it saw goes).
+    actions: Entity<ActionsView>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -196,6 +199,14 @@ impl Workspace {
             this.on_issues_event(ev, window, cx)
         })
         .detach();
+        let base = project.branch.clone().unwrap_or_else(|| "main".into());
+        let actions = cx.new(|_| ActionsView::new(Some(backend.clone()), project.id.clone(), base));
+        cx.subscribe_in(&actions, window, |this, _, ev, window, cx| {
+            this.on_actions_event(ev, window, cx)
+        })
+        .detach();
+        // The header's running badge follows the view.
+        cx.observe(&actions, |_, _, cx| cx.notify()).detach();
         let mut ws = Self {
             window: window.window_handle(),
             host: welcome.host.clone(),
@@ -240,10 +251,12 @@ impl Workspace {
             planners: Vec::new(),
             plan,
             issues,
+            actions,
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
         ws.ensure_explorer(cx);
+        ws.actions.update(cx, |a, cx| a.start(cx));
         ws
     }
 
@@ -273,6 +286,8 @@ impl Workspace {
         self.plan
             .update(cx, |p, cx| p.set_backend(backend.clone(), cx));
         self.issues
+            .update(cx, |v, cx| v.set_backend(backend.clone(), cx));
+        self.actions
             .update(cx, |v, cx| v.set_backend(backend.clone(), cx));
         self.backend = backend;
         // Terminals re-attach from their last offsets (the app moves the
@@ -639,6 +654,7 @@ impl Workspace {
         self.selected = Some(id);
         self.center = Center::Session;
         self.mode = MainMode::Sessions;
+        self.actions.update(cx, |a, cx| a.set_shown(false, cx));
         self.ensure_explorer(cx);
         cx.notify();
     }

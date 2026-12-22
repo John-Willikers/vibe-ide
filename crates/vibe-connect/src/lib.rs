@@ -21,6 +21,7 @@ use std::thread;
 
 use vibe_proto::{ConnectorAccount, ConnectorState, ConnectorStatus};
 
+pub mod actions;
 pub mod github;
 pub mod issues;
 

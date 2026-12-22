@@ -1,6 +1,7 @@
 //! The workspace side of the issue planner: the main area's mode
-//! (sessions, the Plan tab or the Issues view, see [`crate::plan_view`]),
-//! the header's **Sessions | Plan | Issues** switch, the
+//! (sessions, the Plan tab, the Issues view, see [`crate::plan_view`], or
+//! the Actions view, see [`crate::actions_view`]),
+//! the header's **Sessions | Plan | Issues | Actions** switch, the
 //! project's planner sessions (Plan threads and spikes, which never get a
 //! session tab), starting sessions from issues and creating a GitHub
 //! repository for a project without one (the Create repo dialog).
@@ -8,7 +9,7 @@
 use std::collections::HashMap;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Window, px};
+use gpui::{AnyElement, Context, FontWeight, Window, div, px};
 use gpui_component::{
     ActiveTheme, Icon, Sizable, WindowExt, h_flex,
     input::{InputEvent, InputState},
@@ -18,6 +19,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, IssueSessionMode, ServerMsg, SessionInfo, SessionStatus};
 
+use crate::actions_view::{ActionsViewEvent, SessionBranch};
 use crate::backend::error_text;
 use crate::logic::keymap::Command;
 use crate::logic::plan as rules;
@@ -37,16 +39,21 @@ pub enum MainMode {
     Plan,
     /// The project's open GitHub issues.
     Issues,
+    /// The project's GitHub Actions runs.
+    Actions,
 }
 
 impl Workspace {
     /// Show the sessions, the Plan tab or the Issues view.
     pub fn show_mode(&mut self, mode: MainMode, cx: &mut Context<Self>) {
         self.mode = mode;
+        let actions = mode == MainMode::Actions;
+        self.actions.update(cx, |a, cx| a.set_shown(actions, cx));
         match mode {
             MainMode::Sessions => self.refocus_terminal(cx),
             MainMode::Plan => self.plan.update(cx, |p, cx| p.shown(cx)),
             MainMode::Issues => self.issues.update(cx, |v, cx| v.shown(cx)),
+            MainMode::Actions => {}
         }
         cx.notify();
     }
@@ -72,6 +79,56 @@ impl Workspace {
             .collect();
         self.issues
             .update(cx, |v, cx| v.set_session_labels(labels, cx));
+        let branches: Vec<SessionBranch> = self
+            .sessions
+            .iter()
+            .map(|s| SessionBranch {
+                session_id: s.id.clone(),
+                label: self.numbers.label(s),
+                branch: s.branch.clone(),
+            })
+            .collect();
+        self.actions
+            .update(cx, |a, cx| a.set_sessions(branches, cx));
+    }
+
+    /// The Actions view on `session_id`'s branch (the merge panel's link).
+    pub(super) fn show_actions_for(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let branch = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.branch.clone());
+        self.actions.update(cx, |a, cx| a.set_filter(branch, cx));
+        self.show_mode(MainMode::Actions, cx);
+    }
+
+    pub(super) fn on_actions_event(
+        &mut self,
+        ev: &ActionsViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            ActionsViewEvent::Error(msg) => self.toast_later(msg.clone(), cx),
+            ActionsViewEvent::Finished { message, ok } => {
+                let n = if *ok {
+                    Notification::success(message.clone())
+                } else {
+                    Notification::error(message.clone())
+                };
+                window.push_notification(n, cx);
+            }
+            ActionsViewEvent::OpenSession(id) => {
+                if self.sessions.iter().any(|s| &s.id == id) {
+                    self.select_session(id.clone(), cx);
+                }
+            }
+            ActionsViewEvent::OpenAccounts => {
+                cx.emit(WorkspaceEvent::OpenSettings(Section::Accounts))
+            }
+            ActionsViewEvent::CreateRepo => self.open_create_repo_dialog(window, cx),
+        }
     }
 
     pub(super) fn on_plan_event(
@@ -324,6 +381,15 @@ impl Workspace {
                     "Issues: the open GitHub issues; start a session on one{}",
                     crate::commands::hint(Command::ShowIssues, cx)
                 ),
+                MainMode::Actions => format!(
+                    "Actions: the GitHub Actions runs, for every branch or a session's{}",
+                    crate::commands::hint(Command::ShowActions, cx)
+                ),
+            };
+            let running = if mode == MainMode::Actions {
+                self.actions.read(cx).active_count()
+            } else {
+                0
             };
             h_flex()
                 .id(id)
@@ -347,6 +413,16 @@ impl Workspace {
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .child(Icon::new(icon).xsmall())
                 .child(label)
+                .when(running > 0, |el| {
+                    el.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(theme.warning.opacity(0.2))
+                            .text_color(theme.warning)
+                            .child(running.to_string()),
+                    )
+                })
         };
         h_flex()
             .flex_shrink_0()
@@ -369,6 +445,12 @@ impl Workspace {
                 Lucide::CircleDot,
                 "Issues",
             ))
+            .child(segment(
+                MainMode::Actions,
+                "mode-actions",
+                Lucide::Workflow,
+                "Actions",
+            ))
             .into_any_element()
     }
 
@@ -378,6 +460,7 @@ impl Workspace {
             MainMode::Sessions => None,
             MainMode::Plan => Some(self.plan.clone().into_any_element()),
             MainMode::Issues => Some(self.issues.clone().into_any_element()),
+            MainMode::Actions => Some(self.actions.clone().into_any_element()),
         }
     }
 }
