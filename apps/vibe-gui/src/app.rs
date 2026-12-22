@@ -530,6 +530,12 @@ impl VibeApp {
                     let limits = limits.clone();
                     self.usage.update(cx, |u, cx| u.on_limits(limits, cx));
                 }
+                ServerMsg::PluginsChanged(list) => {
+                    if let Some(v) = &self.settings {
+                        let list = (**list).clone();
+                        v.update(cx, |v, cx| v.on_plugins_changed(list, cx));
+                    }
+                }
                 _ => {}
             }
         }
