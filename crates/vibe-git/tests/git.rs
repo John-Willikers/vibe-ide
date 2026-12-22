@@ -22,7 +22,11 @@ fn setup() {
         // `Once` blocks all other callers until this closure finishes, so no
         // other thread reads the environment concurrently.
         unsafe {
-            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            // An empty global config (`NUL` is Windows' null device).
+            std::env::set_var(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            );
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }
     });
@@ -294,6 +298,8 @@ fn changed_files_empty_for_fresh_worktree() {
     assert!(CliGit.changed_files(&wt, "master").unwrap().is_empty());
 }
 
+// Tabs and newlines in file names: impossible on Windows.
+#[cfg(unix)]
 #[test]
 fn changed_files_handles_odd_paths() {
     let (_tmp, _repo, wt) = repo_with_worktree();

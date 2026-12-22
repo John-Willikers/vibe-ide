@@ -3,9 +3,7 @@
 //! All operations are synchronous and may block on the filesystem or git;
 //! async callers should go through `spawn_blocking`.
 //!
-//! Platforms: Linux and macOS (the daemon is unix-only; the crate is empty
-//! elsewhere).
-#![cfg(unix)]
+//! Platforms: Linux, macOS and Windows (ConPTY; see [`pty`]).
 
 // Config, agent specs and socket paths live in the portable `vibe-config`
 // crate (the GUI needs them too); re-exported so `vibe_core::config::...`
@@ -18,6 +16,7 @@ pub mod chat;
 pub mod claude_trust;
 pub mod error;
 pub mod fsutil;
+mod proctree;
 pub mod projects;
 pub mod pty;
 pub mod ring;

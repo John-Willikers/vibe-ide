@@ -6,12 +6,10 @@ authors.workspace = true
 license.workspace = true
 description = "Core daemon logic for vibed: config, projects, sessions"
 
-# The daemon is unix-only (Linux, macOS); the crate is empty elsewhere.
-[target.'cfg(unix)'.dependencies]
+[dependencies]
 agent-client-protocol.workspace = true
 alacritty_terminal.workspace = true
 bytes.workspace = true
-libc.workspace = true
 portable-pty.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -25,6 +23,16 @@ vibe-config.workspace = true
 vibe-git.workspace = true
 vibe-proto.workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+vibe-launch.workspace = true
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
+
+[dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true

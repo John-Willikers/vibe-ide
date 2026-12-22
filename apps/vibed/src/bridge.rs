@@ -1,9 +1,10 @@
 //! `vibed attach`: bridge this process's stdin/stdout to the daemon socket.
 //!
 //! This is how clients reach a daemon through a pipe, e.g.
-//! `ssh host ~/.vibe/bin/vibed attach`. If no daemon answers, one is started
-//! in the background (`vibed serve`, in its own session, logging to
-//! `<state_dir>/vibed.log`) and the bridge retries for a few seconds. If
+//! `ssh host ~/.vibe/bin/vibed attach`, or the Windows GUI running
+//! `vibed.exe attach` (so it never deals with named pipes itself). If no
+//! daemon answers, one is started in the background (`vibed serve`,
+//! detached, logging to `<state_dir>/vibed.log`) and the bridge retries for a few seconds. If
 //! that daemon exits before accepting connections, the bridge fails at once
 //! with the end of its log (unless it only lost a start race to another
 //! daemon, see [`EXIT_ALREADY_RUNNING`]).
@@ -13,8 +14,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -24,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 
 use vibe_core::prepare_socket_path;
+use vibe_ipc::blocking::Stream;
 
 /// How long to wait for a freshly spawned daemon to accept connections.
 pub const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,7 +46,7 @@ pub fn run(state_dir: &Path) -> anyhow::Result<()> {
     let tx = done_tx.clone();
     thread::spawn(move || {
         let _ = copy(&mut io::stdin().lock(), &mut to_sock);
-        let _ = to_sock.shutdown(std::net::Shutdown::Write);
+        let _ = to_sock.shutdown_write();
         let _ = tx.send(());
     });
     let mut from_sock = stream;
@@ -62,15 +62,15 @@ pub fn run(state_dir: &Path) -> anyhow::Result<()> {
 
 /// Connect to the socket; on failure spawn `vibed serve` and retry until
 /// [`START_TIMEOUT`], or until the spawned daemon exits.
-pub fn connect_or_start(state_dir: &Path) -> anyhow::Result<UnixStream> {
+pub fn connect_or_start(state_dir: &Path) -> anyhow::Result<Stream> {
     let sock = prepare_socket_path(state_dir)?;
-    if let Ok(s) = UnixStream::connect(&sock) {
+    if let Ok(s) = Stream::connect(&sock) {
         return Ok(s);
     }
     let mut child = Some(spawn_daemon(state_dir)?);
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
-        let attempt = UnixStream::connect(&sock);
+        let attempt = Stream::connect(&sock);
         if attempt.is_err()
             && let Some(c) = &mut child
             && let Some(status) = c.try_wait().context("waiting for vibed serve")?
@@ -117,8 +117,9 @@ fn log_tail(path: &Path, n: usize) -> String {
     }
 }
 
-/// Start `<this exe> serve --state-dir <dir>` detached: new session, stdin
-/// from /dev/null, stdout/stderr appended to the log. The returned child is
+/// Start `<this exe> serve --state-dir <dir>` detached (see
+/// `crate::platform::spawn_detached`), stdin from the null device,
+/// stdout/stderr appended to the log. The returned child is
 /// only polled with `try_wait` while starting; if the daemon outlives the
 /// bridge it is simply left running.
 fn spawn_daemon(state_dir: &Path) -> anyhow::Result<Child> {
@@ -138,16 +139,7 @@ fn spawn_daemon(state_dir: &Path) -> anyhow::Result<Child> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe and touches no memory.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    cmd.spawn().context("starting vibed serve")
+    crate::platform::spawn_detached(&mut cmd).context("starting vibed serve")
 }
 
 /// Copy until EOF, flushing after every read so interactive traffic isn't

@@ -180,7 +180,7 @@ fn try_ask(tool: &str, summary: &str) -> Result<Answer, String> {
         "payload": {"hook_event_name": EVENT, "tool_name": tool, "summary": summary},
     })
     .to_string();
-    let mut stream = std::os::unix::net::UnixStream::connect(&sock)
+    let mut stream = vibe_ipc::blocking::Stream::connect(std::path::Path::new(&sock))
         .map_err(|e| format!("connecting to the daemon: {e}"))?;
     stream
         .set_read_timeout(Some(ANSWER_TIMEOUT))

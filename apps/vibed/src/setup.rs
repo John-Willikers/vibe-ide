@@ -1,8 +1,10 @@
 //! Server setup: what this server still needs before sessions can run
 //! ([`Setup::probe`]: git, Claude Code and its login, the GitHub CLI and
-//! account, Node.js), the fixes the daemon can run ([`Setup::run_action`],
-//! most of them as setup terminals, see [`vibe_core::tools`]), and the
-//! connectors (accounts on GitHub & co., see [`vibe_connect`]).
+//! account, Node.js; on Windows also Git Bash and Docker Desktop), the
+//! fixes the daemon can run ([`Setup::run_action`], most of them as setup
+//! terminals, see [`vibe_core::tools`]; on Windows the installs are
+//! `winget install ...`), and the connectors (accounts on GitHub & co., see
+//! [`vibe_connect`]).
 //!
 //! Nothing runs until a client asks. After a setup terminal exits or a
 //! connector login finishes, the daemon re-checks and pushes the new
@@ -49,6 +51,43 @@ echo
 echo "Done. Next: log in to Claude Code."
 "#;
 
+/// The official Claude Code installer for Windows (PowerShell).
+const CLAUDE_INSTALL_PS: &str = "Write-Host 'Installing Claude Code with the official installer (https://claude.ai/install.ps1)...'; \
+irm https://claude.ai/install.ps1 | iex; \
+Write-Host ''; Write-Host 'Done. Next: log in to Claude Code.'";
+
+/// `winget install` arguments for a package, unattended.
+pub(crate) fn winget_args(id: &str) -> Vec<String> {
+    [
+        "install",
+        "--id",
+        id,
+        "--exact",
+        "--source",
+        "winget",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// Git Bash of a Git for Windows install, from its `git.exe`
+/// (`<Git>\cmd\git.exe` or `<Git>\bin\git.exe` -> `<Git>\bin\bash.exe`),
+/// unless `CLAUDE_CODE_GIT_BASH_PATH` names one (Claude Code honours it).
+pub(crate) fn git_bash(git: &Path, override_path: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(p) = override_path.filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p)).filter(|p| p.is_file());
+    }
+    let root = git.parent()?.parent()?;
+    [
+        root.join("bin").join("bash.exe"),
+        root.join("usr").join("bin").join("bash.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
 pub(crate) type Fail = (ErrorCode, String);
 
 pub(crate) struct Setup {
@@ -80,10 +119,7 @@ impl Setup {
         let resolve: vibe_connect::github::Resolve =
             Arc::new(move |cmd: &str| agent_env::find_in_path(cmd, &lookup));
         let hub = Hub::new(vec![Arc::new(GitHub::new(resolve, Some(path.clone())))]);
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home = crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let setup = Arc::new(Self {
             hub,
             tools,
@@ -144,10 +180,37 @@ impl Setup {
     /// Run a fix. Terminal ones reply with the setup terminal.
     pub fn run_action(&self, action: SetupAction) -> Result<ActionResult, Fail> {
         let (title, program, args): (&str, PathBuf, Vec<String>) = match action {
+            SetupAction::InstallClaude if cfg!(windows) => (
+                "Install Claude Code",
+                self.find("powershell")
+                    .unwrap_or_else(|| "powershell.exe".into()),
+                vec![
+                    "-NoProfile".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-Command".into(),
+                    CLAUDE_INSTALL_PS.into(),
+                ],
+            ),
             SetupAction::InstallClaude => (
                 "Install Claude Code",
                 self.find("sh").unwrap_or_else(|| "/bin/sh".into()),
                 vec!["-c".into(), CLAUDE_INSTALL.into()],
+            ),
+            SetupAction::InstallGit => (
+                "Install Git for Windows",
+                self.winget()?,
+                winget_args("Git.Git"),
+            ),
+            SetupAction::InstallGitHubCli => (
+                "Install the GitHub CLI",
+                self.winget()?,
+                winget_args("GitHub.cli"),
+            ),
+            SetupAction::InstallDocker => (
+                "Install Docker Desktop",
+                self.winget()?,
+                winget_args("Docker.DockerDesktop"),
             ),
             SetupAction::UpdateClaude => {
                 ("Update Claude Code", self.claude()?, vec!["update".into()])
@@ -200,11 +263,14 @@ impl Setup {
                 | SetupAction::LoginClaudeConsole
                 | SetupAction::ClaudeSetupToken
         );
-        let env = vec![
-            // Claude's own browser opener would fail on a headless server;
-            // the user opens the printed link on their computer.
-            ("BROWSER".to_string(), "true".to_string()),
-        ];
+        // Claude's own browser opener would fail on a headless server; the
+        // user opens the printed link on their computer. A Windows daemon
+        // runs on the user's desktop: let it open the browser.
+        let env = if cfg!(windows) {
+            vec![]
+        } else {
+            vec![("BROWSER".to_string(), "true".to_string())]
+        };
         let info = self
             .tools
             .start(ToolSpec {
@@ -281,8 +347,28 @@ impl Setup {
         Ok(self.refresh())
     }
 
+    /// `cmd` on the setup `PATH`. On Windows the registry's `Path` is read
+    /// again first, so a tool just installed (winget adds its dir there)
+    /// is found without restarting anything.
     fn find(&self, cmd: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if let Some(fresh) = agent_env::registry_path() {
+            let path = agent_env::merge_paths(Some(&self.path), Some(&fresh), &[]);
+            return agent_env::find_in_path(cmd, &path);
+        }
         agent_env::find_in_path(cmd, &self.path)
+    }
+
+    /// `winget` (Windows' package manager, part of App Installer).
+    fn winget(&self) -> Result<PathBuf, Fail> {
+        self.find("winget").ok_or_else(|| {
+            (
+                ErrorCode::Conflict,
+                "winget is not available: install App Installer from the Microsoft Store, \
+                 or install the tool by hand."
+                    .to_string(),
+            )
+        })
     }
 
     fn claude(&self) -> Result<PathBuf, Fail> {
@@ -307,6 +393,13 @@ impl Setup {
                 version_of(g, &["--version"], &self.path).unwrap_or_default(),
                 vec![],
             ),
+            None if cfg!(windows) => item(
+                "git",
+                "git",
+                ReadinessState::Missing,
+                "Not installed. Git for Windows also brings the Git Bash Claude Code needs.",
+                vec![SetupAction::InstallGit],
+            ),
             None => item(
                 "git",
                 "git",
@@ -315,6 +408,29 @@ impl Setup {
                 vec![],
             ),
         });
+        // Claude Code for Windows runs its tools in Git Bash.
+        if cfg!(windows)
+            && let Some(g) = &git
+        {
+            let override_path = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH");
+            items.push(match git_bash(g, override_path.as_deref()) {
+                Some(b) => item(
+                    "git-bash",
+                    "Git Bash",
+                    ReadinessState::Ok,
+                    b.display().to_string(),
+                    vec![],
+                ),
+                None => item(
+                    "git-bash",
+                    "Git Bash",
+                    ReadinessState::Missing,
+                    "Not found next to git. Claude Code needs Git for Windows' bash \
+                     (or CLAUDE_CODE_GIT_BASH_PATH pointing at a bash.exe).",
+                    vec![SetupAction::InstallGit],
+                ),
+            });
+        }
         if let Some(g) = &git {
             let get = |key: &str| {
                 run(
@@ -358,7 +474,11 @@ impl Setup {
                 "claude",
                 "Claude Code",
                 ReadinessState::Missing,
-                "Not installed. The official installer puts it in ~/.local/bin (no Node.js needed).",
+                if cfg!(windows) {
+                    "Not installed. The official installer puts it in ~\\.local\\bin (no Node.js needed)."
+                } else {
+                    "Not installed. The official installer puts it in ~/.local/bin (no Node.js needed)."
+                },
                 vec![SetupAction::InstallClaude],
             ),
         });
@@ -381,6 +501,13 @@ impl Setup {
                 ReadinessState::Ok,
                 version_of(g, &["--version"], &self.path).unwrap_or_default(),
                 vec![],
+            ),
+            None if cfg!(windows) => item(
+                "gh",
+                "GitHub CLI (gh)",
+                ReadinessState::Missing,
+                "Not installed. Pull requests, updates and the GitHub login need it.",
+                vec![SetupAction::InstallGitHubCli],
             ),
             None => item(
                 "gh",
@@ -418,6 +545,26 @@ impl Setup {
                 vec![],
             ),
         });
+
+        // Run targets build in containers: Docker Desktop on Windows.
+        if cfg!(windows) {
+            items.push(match self.find("docker") {
+                Some(d) => item(
+                    "docker",
+                    "Docker Desktop",
+                    ReadinessState::Ok,
+                    version_of(&d, &["--version"], &self.path).unwrap_or_default(),
+                    vec![],
+                ),
+                None => item(
+                    "docker",
+                    "Docker Desktop",
+                    ReadinessState::Optional,
+                    "Not installed. Only the Run button's container targets need it.",
+                    vec![SetupAction::InstallDocker],
+                ),
+            });
+        }
 
         Readiness {
             items,
@@ -677,6 +824,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn winget_installs_are_unattended_and_exact() {
+        let args = winget_args("GitHub.cli");
+        assert_eq!(args[..4], ["install", "--id", "GitHub.cli", "--exact"]);
+        assert!(args.contains(&"--accept-package-agreements".to_string()));
+        assert!(args.contains(&"--accept-source-agreements".to_string()));
+    }
+
+    #[test]
+    fn git_bash_is_found_next_to_git_for_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Git");
+        let git = root.join("cmd").join("git.exe");
+        assert_eq!(git_bash(&git, None), None);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("bash.exe"), "").unwrap();
+        assert_eq!(
+            git_bash(&git, None),
+            Some(root.join("bin").join("bash.exe"))
+        );
+        // CLAUDE_CODE_GIT_BASH_PATH wins, if it exists.
+        let other = tmp.path().join("bash.exe");
+        assert_eq!(git_bash(&git, Some(other.as_os_str())), None);
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(git_bash(&git, Some(other.as_os_str())), Some(other));
+    }
+
+    #[test]
     fn reads_claude_auth_status() {
         let json = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "a@b.c"}"#;
         assert_eq!(
@@ -694,6 +868,8 @@ mod tests {
         assert_eq!(parse_claude_status("error: unknown command 'auth'"), None);
     }
 
+    // Runs `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn run_times_out_and_captures() {
         let out = run(

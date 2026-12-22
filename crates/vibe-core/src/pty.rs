@@ -4,22 +4,25 @@
 //! Threads per running process:
 //! - **reader**: PTY master -> (ring, headless `Term`, broadcast), all under
 //!   the `out` lock, so [`Runtime::attach`] (which reads the ring and
-//!   subscribes under the same lock) never loses or duplicates a byte. It
-//!   `poll`s the master together with a wake pipe, so it also stops when a
-//!   background grandchild keeps the PTY open after the agent exited.
+//!   subscribes under the same lock) never loses or duplicates a byte. On
+//!   unix it `poll`s the master together with a wake pipe, so it also stops
+//!   when a background grandchild keeps the PTY open after the agent
+//!   exited; on Windows (ConPTY) it stops when the waiter closes the pseudo
+//!   console.
 //! - **waiter**: notices the exit (without reaping), forgets the pid, reaps,
 //!   lets the reader drain, wakes it, closes the broadcast and records
-//!   `Exited { code }`.
+//!   `Exited { code }`. On Windows it closes the pseudo console right after
+//!   the exit, which flushes the last output and ends the reader.
 //! - **replies**: writes the headless terminal's answers to terminal queries
 //!   (cursor position, device attributes, colors, size) back to the agent.
 //!   The daemon always answers; clients never forward their own replies.
 //!
 //! Lock order when nested: `proc` before `out` before a reply queue.
+//!
+//! Platform parts live in `pty/unix.rs` and `pty/windows.rs`; stopping goes
+//! through the agent's process tree ([`crate::proctree`]).
 
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -37,8 +40,18 @@ use tokio::sync::broadcast;
 use vibe_proto::SessionStatus;
 
 use crate::error::{CoreError, Result};
+use crate::proctree::{self, Signal, Tree};
 use crate::ring::Ring;
 use crate::snapshot::{TermDims, snapshot};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as sys;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as sys;
 
 /// A live output chunk: absolute offset of its first byte, and the bytes.
 pub type Chunk = (u64, Bytes);
@@ -48,7 +61,8 @@ pub const BROADCAST_CAPACITY: usize = 1024;
 
 /// How long the waiter lets the reader drain after the child exits.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
-/// How long `stop` waits after SIGHUP before SIGKILL, and after SIGKILL.
+/// How long `stop` waits after SIGHUP (Windows: closing the console)
+/// before SIGKILL (terminating the job), and after that.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
 const READ_BUF: usize = 64 * 1024;
@@ -218,25 +232,12 @@ struct Proc {
     status: SessionStatus,
     running: Option<Running>,
     generation: u64,
-    /// Process groups of every agent we started (each agent is a session
-    /// leader, so pgid == its pid), kept after the leader exits so
-    /// `stop` can still kill background jobs it left behind (dev servers,
-    /// jobs ignoring SIGHUP). A group is forgotten once `kill(-pgid, 0)`
-    /// reports ESRCH. Linux never reuses a pid while it is still the id of
-    /// an existing process group, so signalling a group with members is
-    /// safe even after its leader was reaped.
-    groups: Vec<u32>,
-}
-
-/// Send `sig` to each process group; forget groups that no longer exist.
-/// `sig == 0` just probes.
-pub(crate) fn signal_groups(groups: &mut Vec<u32>, sig: libc::c_int) {
-    groups.retain(|&pgid| {
-        // SAFETY: plain syscall without memory arguments; see `Proc::groups`
-        // for why the pgid cannot belong to an unrelated group.
-        let r = unsafe { libc::kill(-(pgid as libc::pid_t), sig) };
-        r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    });
+    /// Process trees of every agent we started (each agent is a session
+    /// leader on unix, so pgid == its pid; a Job Object on Windows), kept
+    /// after the agent exits so `stop` can still kill background jobs it
+    /// left behind (dev servers, jobs ignoring SIGHUP). A tree is
+    /// forgotten once it has no processes left; see [`crate::proctree`].
+    groups: Vec<Tree>,
 }
 
 struct Running {
@@ -244,99 +245,41 @@ struct Running {
     /// Cleared (under `proc`) as soon as the waiter sees the child exit,
     /// before it reaps it.
     pid: Option<u32>,
-    master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<PtyWriter>>,
+    /// `None` once the pseudo console was closed (Windows).
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Arc<Mutex<sys::PtyWriter>>,
     /// Write end of the "exited" pipe; dropping it (with `Running`, in
-    /// `on_exit`) wakes every write blocked in [`PtyWriter::write_all`].
-    _exited_tx: OwnedFd,
-}
-
-/// Interruptible writer to the PTY master: a non-blocking dup of the master
-/// that polls for writability together with the process's "exited" pipe,
-/// so a write into an agent that stopped reading returns
-/// [`CoreError::NotRunning`] once the agent is gone instead of blocking
-/// forever (it would otherwise keep its caller's thread and a dup of the
-/// master alive).
-struct PtyWriter {
-    fd: OwnedFd,
-    exited: OwnedFd,
-    session_id: String,
-}
-
-impl PtyWriter {
-    fn write_all(&self, mut buf: &[u8]) -> Result<()> {
-        let not_running = || CoreError::NotRunning(self.session_id.clone());
-        while !buf.is_empty() {
-            let mut fds = [
-                libc::pollfd {
-                    fd: self.fd.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.exited.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: `fds` is a valid array of 2 pollfds that outlives the call.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e.into());
-            }
-            // Process gone, or every holder of the slave side closed it.
-            if fds[1].revents != 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                return Err(not_running());
-            }
-            if fds[0].revents & libc::POLLOUT == 0 {
-                continue;
-            }
-            // SAFETY: writes from a valid slice into a descriptor we own.
-            let n = unsafe { libc::write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                match e.kind() {
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
-                    _ if e.raw_os_error() == Some(libc::EIO) => return Err(not_running()),
-                    _ => return Err(e.into()),
-                }
-            }
-            buf = &buf[n as usize..];
-        }
-        Ok(())
-    }
-}
-
-/// Set `O_NONBLOCK` on `fd`'s open file description (shared with its dups).
-fn set_nonblocking(fd: &OwnedFd) -> std::io::Result<()> {
-    // SAFETY: fcntl F_GETFL/F_SETFL on a descriptor we own; no pointers.
-    unsafe {
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    /// `on_exit`) wakes every write blocked in `PtyWriter::write_all`.
+    #[cfg(unix)]
+    _exited_tx: std::os::fd::OwnedFd,
+    /// Kills the agent itself (its job may not exist if assigning failed).
+    #[cfg(windows)]
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
 }
 
 impl Running {
-    /// Signal the whole process group (the child is a session leader, so
-    /// its pgid is its pid). A no-op once the child has exited.
-    fn signal(&mut self, sig: libc::c_int) {
+    /// Signal the agent (unix: its whole process group). A no-op once the
+    /// child has exited. On Windows only [`Signal::Kill`] does something
+    /// here; a hangup closes the console (see [`Running::take_console`]).
+    fn signal(&mut self, sig: Signal) {
+        #[cfg(unix)]
         if let Some(pid) = self.pid.filter(|&p| p > 0) {
-            // SAFETY: plain syscalls with no memory arguments. `pid` is
-            // `Some` only while the child has not been reaped: the waiter
-            // observes the exit with `waitid(WNOWAIT)`, clears `pid` under
-            // the `proc` lock we hold here, and only then reaps. An
-            // un-reaped child (even a zombie) keeps its pid, and with it the
-            // pgid, from being recycled.
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), sig);
-                libc::kill(pid as libc::pid_t, sig);
-            }
+            sys::signal_agent(pid, sig);
+        }
+        #[cfg(windows)]
+        if sig == Signal::Kill && self.pid.is_some() {
+            let _ = self.killer.kill();
+        }
+    }
+
+    /// The pseudo console, to be dropped (closed) outside the `proc` lock:
+    /// closing it may wait for the reader to drain the output. Always
+    /// `None` on unix, where the master lives until the process is gone.
+    fn take_console(&mut self) -> Option<Box<dyn MasterPty + Send>> {
+        if cfg!(windows) {
+            self.master.take()
+        } else {
+            None
         }
     }
 }
@@ -356,72 +299,6 @@ fn check_size(cols: u16, rows: u16) -> Result<()> {
         return Err(CoreError::Pty(format!("invalid size {cols}x{rows}")));
     }
     Ok(())
-}
-
-/// Close-on-exec duplicate of `fd`.
-fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
-    // SAFETY: fcntl(F_DUPFD_CLOEXEC) takes no pointers; on success the new
-    // fd is exclusively ours.
-    let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if new < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `new` is a freshly created, owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(new) })
-}
-
-/// Close-on-exec pipe as (read end, write end).
-#[cfg(target_os = "linux")]
-fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element array for pipe2 to fill.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: both are freshly created descriptors owned by us.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-/// Close-on-exec pipe as (read end, write end). No `pipe2` here (macOS):
-/// `pipe` then `FD_CLOEXEC`. Not atomic against a concurrent fork+exec in
-/// another thread, which could inherit the fds for that instant; harmless
-/// here (the pipe only wakes a poll loop).
-#[cfg(not(target_os = "linux"))]
-fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element array for pipe to fill.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: both are freshly created descriptors owned by us.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in [&r, &w] {
-        // SAFETY: fcntl on a valid owned fd; takes no pointers.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok((r, w))
-}
-
-/// Block until `pid` has exited, without reaping it.
-fn wait_exit_no_reap(pid: u32) {
-    loop {
-        // SAFETY: zeroed siginfo_t is a valid out-parameter for waitid.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid, writable siginfo_t.
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return; // exited, or not waitable (then `wait` reports it)
-        }
-    }
 }
 
 impl Runtime {
@@ -546,25 +423,16 @@ impl Runtime {
         drop(pair.slave);
 
         let setup = (|| {
-            let master_fd = pair
-                .master
-                .as_raw_fd()
-                .ok_or_else(|| CoreError::Pty("pty master has no fd".into()))?;
-            let reader = File::from(dup_cloexec(master_fd)?);
-            let write_fd = dup_cloexec(master_fd)?;
-            // Shared by every dup of the master: the reader copes with
-            // EAGAIN, the writer polls.
-            set_nonblocking(&write_fd)?;
-            let (exited_rx, exited_tx) = pipe_cloexec()?;
-            let writer = PtyWriter {
-                fd: write_fd,
-                exited: exited_rx,
-                session_id: self.session_id.clone(),
-            };
-            let (wake_rx, wake_tx) = pipe_cloexec()?;
-            Ok::<_, CoreError>((reader, writer, exited_tx, wake_rx, wake_tx))
+            let pipes = sys::open(&*pair.master, &self.session_id)?;
+            #[cfg(unix)]
+            let tree = child.process_id().filter(|&p| p > 0).map(Tree::group);
+            // Joined right after the start: whatever the agent starts from
+            // then on is in the job too.
+            #[cfg(windows)]
+            let tree = child.as_raw_handle().map(Tree::job).transpose()?;
+            Ok::<_, CoreError>((pipes, tree))
         })();
-        let (reader, writer, exited_tx, wake_rx, wake_tx) = match setup {
+        let (pipes, tree) = match setup {
             Ok(v) => v,
             Err(e) => {
                 let _ = child.kill();
@@ -572,6 +440,15 @@ impl Runtime {
                 return Err(e);
             }
         };
+        #[cfg(unix)]
+        let sys::Pipes {
+            reader,
+            writer,
+            exited: exited_tx,
+            waker,
+        } = pipes;
+        #[cfg(windows)]
+        let sys::Pipes { reader, writer } = pipes;
         let writer = Arc::new(Mutex::new(writer));
 
         proc.generation += 1;
@@ -583,15 +460,16 @@ impl Runtime {
             lock(&out.replies.0).clear(); // stale queries of an old process
         }
         let pid = child.process_id();
-        if let Some(pid) = pid.filter(|&p| p > 0) {
-            proc.groups.push(pid);
-        }
+        proc.groups.extend(tree);
         proc.running = Some(Running {
             generation,
             pid,
-            master: pair.master,
+            master: Some(pair.master),
             writer: Arc::clone(&writer),
+            #[cfg(unix)]
             _exited_tx: exited_tx,
+            #[cfg(windows)]
+            killer: child.clone_killer(),
         });
         proc.status = SessionStatus::Working;
         drop(proc);
@@ -620,7 +498,7 @@ impl Runtime {
             thread::Builder::new()
                 .name("vibe-pty-reader".into())
                 .spawn(move || {
-                    rt.read_loop(generation, reader, wake_rx, reply_tx);
+                    rt.read_loop(generation, reader, reply_tx);
                     drop(drained_tx);
                 })
         });
@@ -636,17 +514,27 @@ impl Runtime {
         thread::Builder::new()
             .name("vibe-pty-waiter".into())
             .spawn(move || {
+                #[cfg(unix)]
                 if let Some(pid) = pid {
-                    wait_exit_no_reap(pid);
+                    sys::wait_exit_no_reap(pid);
                 }
+                // Windows: our handle on the child keeps its pid from being
+                // recycled until `child` is dropped.
+                #[cfg(windows)]
+                let _ = pid;
                 rt.forget_pid(generation);
                 let code = match child.wait() {
                     Ok(status) if status.signal().is_none() => Some(status.exit_code() as i32),
                     _ => None,
                 };
+                // ConPTY: closing the console flushes its last output and
+                // ends the reader.
+                #[cfg(windows)]
+                rt.close_console(generation);
                 let _ = drained_rx.recv_timeout(DRAIN_GRACE);
                 // Wake the reader in case a grandchild still holds the PTY.
-                drop(wake_tx);
+                #[cfg(unix)]
+                drop(waker);
                 rt.on_exit(generation, code);
             })
             // Without a waiter nobody would ever reap the child or report
@@ -658,54 +546,11 @@ impl Runtime {
     fn read_loop(
         &self,
         generation: u64,
-        mut reader: File,
-        wake: OwnedFd,
+        mut reader: sys::Reader,
         replies: mpsc::SyncSender<Vec<u8>>,
     ) {
         let mut buf = vec![0u8; READ_BUF];
-        loop {
-            let mut fds = [
-                libc::pollfd {
-                    fd: reader.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: `fds` is a valid array of 2 pollfds that outlives the call.
-            let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-            if r < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if fds[1].revents != 0 {
-                // The waiter gave up on draining: the agent is gone and a
-                // grandchild keeps the PTY open. Anything it prints from now
-                // on is intentionally dropped (no live stream to send it to).
-                break;
-            }
-            if fds[0].revents == 0 {
-                continue;
-            }
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => break, // EIO once the slave side is closed
-            };
+        while let Some(n) = reader.read(&mut buf) {
             let chunk = Bytes::copy_from_slice(&buf[..n]);
             let mut out = lock(&self.out);
             if out.generation != generation {
@@ -728,6 +573,16 @@ impl Runtime {
                 let _ = replies.try_send(answer); // full: drop it
             }
         }
+    }
+
+    /// Close the pseudo console of `generation`'s process (Windows).
+    #[cfg(windows)]
+    fn close_console(&self, generation: u64) {
+        let console = match &mut lock(&self.proc).running {
+            Some(r) if r.generation == generation => r.take_console(),
+            _ => None,
+        };
+        drop(console); // outside the lock: closing may wait for the reader
     }
 
     /// The child of `generation` has exited but is not reaped yet: stop
@@ -813,15 +668,15 @@ impl Runtime {
         };
         // Not under `proc`: a write can block while the child isn't reading
         // (until it exits, which interrupts the write).
-        let w = lock(&writer);
+        let mut w = lock(&writer);
         w.write_all(bytes)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         check_size(cols, rows)?;
         let proc = lock(&self.proc);
-        if let Some(r) = &proc.running {
-            r.master
+        if let Some(master) = proc.running.as_ref().and_then(|r| r.master.as_ref()) {
+            master
                 .resize(PtySize {
                     rows,
                     cols,
@@ -840,11 +695,14 @@ impl Runtime {
         Ok(())
     }
 
-    /// Send SIGHUP to the running process (if any) without waiting.
+    /// Send SIGHUP to the running process (if any) without waiting
+    /// (Windows: close its console).
     pub fn hangup(&self) {
-        if let Some(r) = &mut lock(&self.proc).running {
-            r.signal(libc::SIGHUP);
-        }
+        let console = lock(&self.proc).running.as_mut().and_then(|r| {
+            r.signal(Signal::Hangup);
+            r.take_console()
+        });
+        drop(console);
     }
 
     /// Wait until no process is running, up to `deadline`. True if none is.
@@ -868,7 +726,7 @@ impl Runtime {
     fn wait_groups_gone(&self, deadline: Instant) -> bool {
         loop {
             let mut proc = lock(&self.proc);
-            signal_groups(&mut proc.groups, 0);
+            proctree::signal(&mut proc.groups, Signal::Probe);
             if proc.groups.is_empty() {
                 return true;
             }
@@ -882,20 +740,24 @@ impl Runtime {
 
     /// Kill the agent and its whole process group(s), including background
     /// jobs that outlived an already-exited agent: SIGHUP, then SIGKILL
-    /// after [`STOP_GRACE`]. Returns once the agent has exited; errors only
-    /// if the agent itself survives SIGKILL.
+    /// after [`STOP_GRACE`] (Windows: close the console, then terminate the
+    /// job). Returns once the agent has exited; errors only if the agent
+    /// itself survives SIGKILL.
     pub fn stop(&self) -> Result<()> {
-        for sig in [libc::SIGHUP, libc::SIGKILL] {
-            {
+        for sig in [Signal::Hangup, Signal::Kill] {
+            let console = {
                 let mut proc = lock(&self.proc);
-                if let Some(r) = &mut proc.running {
+                let console = proc.running.as_mut().and_then(|r| {
                     r.signal(sig);
-                }
-                signal_groups(&mut proc.groups, sig);
+                    r.take_console()
+                });
+                proctree::signal(&mut proc.groups, sig);
                 if proc.running.is_none() && proc.groups.is_empty() {
                     return Ok(());
                 }
-            }
+                console
+            };
+            drop(console);
             let deadline = Instant::now() + STOP_GRACE;
             if self.wait_stopped(deadline) && self.wait_groups_gone(deadline) {
                 return Ok(());
@@ -933,6 +795,88 @@ impl Runtime {
 mod tests {
     use super::*;
 
+    fn spawn(rt: &Arc<Runtime>, dir: &Path, command: &str, args: &[String]) {
+        rt.spawn(SpawnSpec {
+            command: OsStr::new(command),
+            args,
+            cwd: dir,
+            path_env: None,
+            env: &[],
+            env_remove: &[],
+        })
+        .unwrap();
+    }
+
+    fn output(rt: &Runtime) -> String {
+        let a = rt.attach(Some(0));
+        String::from_utf8_lossy(&a.replay).into_owned()
+    }
+
+    /// A short-lived agent: its output arrives, then its exit code, and the
+    /// runtime can start it again.
+    #[test]
+    fn output_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::new("t", 1 << 16, 80, 24, SessionStatus::Starting).unwrap();
+        let (cmd, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                vec!["/c".into(), "echo hello-pty& exit 3".into()],
+            )
+        } else {
+            ("sh", vec!["-c".into(), "printf hello-pty; exit 3".into()])
+        };
+        spawn(&rt, dir.path(), cmd, &args);
+        wait_for("exit", Duration::from_secs(10), || {
+            matches!(rt.status(), SessionStatus::Exited { .. })
+        });
+        assert_eq!(rt.status(), SessionStatus::Exited { code: Some(3) });
+        assert!(output(&rt).contains("hello-pty"), "{:?}", output(&rt));
+        spawn(&rt, dir.path(), cmd, &args);
+        wait_for("second exit", Duration::from_secs(10), || {
+            !rt.is_running() && output(&rt).matches("hello-pty").count() == 2
+        });
+    }
+
+    /// Input reaches the agent, resizing works, and `stop` ends an agent
+    /// that would otherwise run for a minute.
+    #[test]
+    fn input_resize_and_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::new("t", 1 << 16, 80, 24, SessionStatus::Starting).unwrap();
+        let (cmd, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "$l = [Console]::In.ReadLine(); Write-Host \"got:$l\"; Start-Sleep 60".into(),
+                ],
+            )
+        } else {
+            (
+                "sh",
+                vec!["-c".into(), "read l; echo \"got:$l\"; sleep 60".into()],
+            )
+        };
+        spawn(&rt, dir.path(), cmd, &args);
+        rt.write_input(b"ping\r").unwrap();
+        wait_for("echo", Duration::from_secs(20), || {
+            output(&rt).contains("got:ping")
+        });
+        rt.resize(100, 30).unwrap();
+        assert_eq!(rt.size(), (100, 30));
+        let started = Instant::now();
+        rt.stop().unwrap();
+        assert!(!rt.is_running());
+        assert!(started.elapsed() < STOP_GRACE * 2 + Duration::from_secs(2));
+        assert!(matches!(rt.status(), SessionStatus::Exited { .. }));
+        assert!(matches!(
+            rt.write_input(b"x"),
+            Err(CoreError::NotRunning(_))
+        ));
+    }
+
     fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
         let deadline = Instant::now() + timeout;
         while !f() {
@@ -941,6 +885,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn runtime_is_released_when_a_grandchild_keeps_the_pty_open() {
         let dir = tempfile::tempdir().unwrap();

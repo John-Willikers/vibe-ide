@@ -1,11 +1,12 @@
-//! Where the daemon's unix socket lives for a given state dir.
+//! Where the daemon's sockets (IPC endpoints, see `vibe-ipc`) live for a
+//! given state dir.
 //!
-//! Unix only in practice: on other platforms [`socket_path`] still returns
-//! the nominal `<state_dir>/vibed.sock` for display, but
-//! [`prepare_socket_path`] fails (there is no local daemon there yet; use a
-//! remote one over ssh).
+//! On Windows they are named pipes: `\\.\pipe\vibed-<user>-<hash>` and
+//! `\\.\pipe\vibed-<user>-<hash>-hooks`, `<hash>` being the hash below
+//! of the state dir (lowercased, as Windows paths are case-insensitive).
+//! The pipes' DACL keeps other users out, so no directory is involved.
 //!
-//! Normally `<state_dir>/vibed.sock`. A unix socket path must fit in
+//! On unix, normally `<state_dir>/vibed.sock`. A unix socket path must fit in
 //! `sockaddr_un.sun_path` (108 bytes on Linux, 104 on macOS, including the
 //! NUL), so when
 //! that path is too long the socket moves to a short, per-state-dir path:
@@ -25,6 +26,9 @@
 //! client in an ssh session without it would look in different places.
 //! `vibed attach` sidesteps this for remote clients, since it resolves the
 //! path itself on the daemon's host.
+
+// The unix path resolution is unused on Windows (kept portable for tests).
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -82,6 +86,15 @@ const TMP_BASE: &str = "/tmp";
 /// The socket path for `state_dir` (see the module docs), for display and
 /// diagnostics only. It checks nothing, so never bind or connect with it:
 /// use [`prepare_socket_path`].
+#[cfg(windows)]
+pub fn socket_path(state_dir: &Path) -> PathBuf {
+    pipe_name(Kind::Main, state_dir, &user_name())
+}
+
+/// The socket path for `state_dir` (see the module docs), for display and
+/// diagnostics only. It checks nothing, so never bind or connect with it:
+/// use [`prepare_socket_path`].
+#[cfg(not(windows))]
 pub fn socket_path(state_dir: &Path) -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     resolve_kind(
@@ -119,17 +132,60 @@ pub fn prepare_hook_socket_path(state_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-/// Non-unix: there is no local daemon, so there is no socket to prepare.
-#[cfg(not(unix))]
-pub fn prepare_hook_socket_path(_state_dir: &Path) -> Result<PathBuf> {
-    prepare_socket_path(_state_dir)
+/// Windows: the daemon's pipe name (nothing to prepare).
+#[cfg(windows)]
+pub fn prepare_socket_path(state_dir: &Path) -> Result<PathBuf> {
+    Ok(pipe_name(Kind::Main, state_dir, &user_name()))
 }
 
-/// Non-unix: there is no local daemon, so there is no socket to prepare.
-#[cfg(not(unix))]
+/// Windows: the hook pipe's name (nothing to prepare).
+#[cfg(windows)]
+pub fn prepare_hook_socket_path(state_dir: &Path) -> Result<PathBuf> {
+    Ok(pipe_name(Kind::Hooks, state_dir, &user_name()))
+}
+
+/// Neither unix nor Windows: there is no local daemon.
+#[cfg(not(any(unix, windows)))]
 pub fn prepare_socket_path(_state_dir: &Path) -> Result<PathBuf> {
     Err(crate::error::ConfigError::Unsupported(
-        "local daemon not supported on this platform yet; use --remote HOST".into(),
+        "local daemon not supported on this platform; use --remote HOST".into(),
+    ))
+}
+
+/// Neither unix nor Windows: there is no local daemon.
+#[cfg(not(any(unix, windows)))]
+pub fn prepare_hook_socket_path(state_dir: &Path) -> Result<PathBuf> {
+    prepare_socket_path(state_dir)
+}
+
+/// The current user's name (`%USERNAME%`), for pipe names.
+#[cfg(windows)]
+fn user_name() -> String {
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// `\\.\pipe\vibed-<user>-<hash>[-hooks]` for `state_dir`. The user name
+/// keeps different accounts' daemons apart (the DACL does the securing);
+/// it is reduced to characters that are safe in a pipe name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pipe_name(kind: Kind, state_dir: &Path, user: &str) -> PathBuf {
+    let abs = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let lower = abs.to_string_lossy().to_lowercase();
+    let hash = fnv1a(OsStr::new(&lower));
+    let user: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let user = if user.is_empty() { "user".into() } else { user };
+    PathBuf::from(format!(
+        r"\\.\pipe\vibed-{user}-{hash:016x}{}",
+        kind.suffix()
     ))
 }
 
@@ -217,7 +273,7 @@ fn euid() -> u32 {
 }
 
 /// Non-unix: only names the (never used) `/tmp` fallback dir.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn euid() -> u32 {
     0
 }
@@ -243,6 +299,39 @@ fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn pipe_names_are_per_user_state_dir_and_kind() {
+        let dir = Path::new("/home/u/.vibe");
+        let main = pipe_name(Kind::Main, dir, "Ann Lee");
+        let hooks = pipe_name(Kind::Hooks, dir, "Ann Lee");
+        let s = main.to_str().unwrap();
+        assert!(s.starts_with(r"\\.\pipe\vibed-Ann_Lee-"), "{s}");
+        assert_eq!(s.len(), r"\\.\pipe\vibed-Ann_Lee-".len() + 16);
+        assert_eq!(hooks.to_str().unwrap(), format!("{s}-hooks"));
+        // Stable, and case-insensitive like Windows paths.
+        assert_eq!(pipe_name(Kind::Main, dir, "Ann Lee"), main);
+        assert_eq!(
+            pipe_name(Kind::Main, Path::new("/HOME/U/.vibe"), "Ann Lee"),
+            main
+        );
+        assert_ne!(
+            pipe_name(Kind::Main, Path::new("/home/u/.vibe-dev"), "Ann Lee"),
+            main
+        );
+        assert_ne!(pipe_name(Kind::Main, dir, "bob"), main);
+        assert!(
+            pipe_name(Kind::Main, dir, "")
+                .to_str()
+                .unwrap()
+                .contains("vibed-user-")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

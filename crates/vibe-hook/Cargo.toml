@@ -7,4 +7,6 @@ license.workspace = true
 description = "The `vibed hook` command hook: stdin to the daemon's hook socket, std only"
 
 [dependencies]
+# Blocking client only (no tokio): the hook must start fast.
+vibe-ipc = { workspace = true, default-features = false }
 

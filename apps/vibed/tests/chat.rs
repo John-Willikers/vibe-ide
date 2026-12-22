@@ -26,6 +26,11 @@ const T: Duration = Duration::from_secs(20);
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 D=$(dirname "$0")
+# The daemon asks which (newer) chat flags this Claude knows.
+if [ "$1" = "--help" ]; then
+  echo "  --forward-subagent-text  Forward subagent text and thinking"
+  exit 0
+fi
 echo "$*" >> "$D/argv.log"
 case " $* " in
   *" -p "*) ;;

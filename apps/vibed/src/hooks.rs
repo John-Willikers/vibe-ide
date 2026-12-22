@@ -3,7 +3,8 @@
 //!
 //! Record format (see `vibe-hook`): `[u32 BE len][JSON]` with
 //! `{"session_id", "token", "payload"}`. A record is accepted only from a
-//! peer with the daemon's uid and with the token the session's running
+//! peer with the daemon's uid (Windows: the pipe only lets the daemon's
+//! user in) and with the token the session's running
 //! agent was given ([`vibe_core::SessionManager::verify_hook_token`]);
 //! anything else is dropped silently (no ack).
 //!
@@ -26,11 +27,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use vibe_agent::title::{TranscriptTail, clean_title, title_prompt};
 use vibe_agent::{Hook, HookKind, SnapshotNeed, Tracker};
+use vibe_ipc::{Listener, Stream};
 use vibe_proto::AgentEvent;
 
 use crate::server::State;
@@ -88,7 +89,7 @@ pub fn default_transcript_root() -> Option<PathBuf> {
     let nonempty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     match nonempty("CLAUDE_CONFIG_DIR") {
         Some(dir) => Some(PathBuf::from(dir).join("projects")),
-        None => nonempty("HOME").map(|h| PathBuf::from(h).join(".claude/projects")),
+        None => crate::platform::home_dir().map(|h| h.join(".claude").join("projects")),
     }
 }
 
@@ -203,14 +204,13 @@ pub(crate) async fn submit(
 }
 
 /// Accept hook connections until the task is aborted.
-pub(crate) async fn serve(state: Arc<State>, listener: UnixListener) {
+pub(crate) async fn serve(state: Arc<State>, mut listener: Listener) {
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    let ours = stream.peer_cred().is_ok_and(|c| c.uid() == state.uid);
-                    if ours {
+                Ok(stream) => {
+                    if stream.peer_is_same_user() {
                         conns.spawn(handle_conn(Arc::clone(&state), stream));
                     }
                 }
@@ -224,7 +224,7 @@ pub(crate) async fn serve(state: Arc<State>, listener: UnixListener) {
     }
 }
 
-async fn handle_conn(state: Arc<State>, mut stream: UnixStream) {
+async fn handle_conn(state: Arc<State>, mut stream: Stream) {
     let Ok(Some(record)) = tokio::time::timeout(READ_TIMEOUT, read_record(&mut stream)).await
     else {
         return;
@@ -267,7 +267,7 @@ fn is_bash_pre(payload: &Value) -> bool {
         && payload.get("tool_name").and_then(Value::as_str) == Some("Bash")
 }
 
-async fn read_record(stream: &mut UnixStream) -> Option<Vec<u8>> {
+async fn read_record(stream: &mut Stream) -> Option<Vec<u8>> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len).await.ok()?;
     let len = u32::from_be_bytes(len) as usize;

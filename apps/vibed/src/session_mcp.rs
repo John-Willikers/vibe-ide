@@ -14,9 +14,9 @@
 //! server's (see [`crate::plan_mcp`]).
 
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
+use vibe_ipc::blocking::Stream;
 
 use bytes::BytesMut;
 use serde_json::{Value, json};
@@ -129,7 +129,7 @@ impl PlanApi for Daemon {
 /// reply (an `Error` reply as `Err`).
 pub fn request(socket: &std::path::Path, msg: ClientMsg) -> Result<ServerMsg, String> {
     let fail = |e: io::Error| format!("couldn't reach vibed at {}: {e}", socket.display());
-    let stream = UnixStream::connect(socket).map_err(fail)?;
+    let mut stream = Stream::connect(socket).map_err(fail)?;
     stream
         .set_read_timeout(Some(REQUEST_TIMEOUT))
         .map_err(fail)?;
@@ -154,7 +154,7 @@ pub fn request(socket: &std::path::Path, msg: ClientMsg) -> Result<ServerMsg, St
 
 /// A blocking client connection.
 struct Conn {
-    stream: UnixStream,
+    stream: Stream,
     codec: FrameCodec,
     buf: BytesMut,
 }

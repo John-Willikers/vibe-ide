@@ -21,7 +21,7 @@ use vibe_proto::{
     ConnectorState, ConnectorStatus, ReadinessItem, ReadinessState, SessionStatus, SetupAction,
 };
 
-use super::SettingsView;
+use super::{Section, SettingsView};
 use crate::logic::setup as logic;
 
 /// The git name/email form and the log-out confirmation.
@@ -155,6 +155,11 @@ impl SettingsView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if action == SetupAction::SetGitIdentity {
                                 this.open_identity(ok.then_some(detail.as_str()), window, cx);
+                            } else if action == SetupAction::ConnectGitHub {
+                                // The login (its code, link and progress)
+                                // lives on the Accounts page: go there.
+                                this.show(Section::Accounts, cx);
+                                center.update(cx, |c, cx| c.run(action, cx));
                             } else {
                                 center.update(cx, |c, cx| c.run(action, cx));
                             }

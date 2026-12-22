@@ -248,12 +248,15 @@ pub struct SessionNumbers {
 
 /// A terminal title as a tab label: leading status glyphs (Claude Code
 /// prefixes a spinner like "✳ ") and surrounding whitespace removed;
-/// `None` when nothing readable is left.
+/// `None` when nothing readable is left, or when it is just a Windows
+/// program path (ConPTY titles every new console with the program it
+/// runs, e.g. `C:\Users\me\.local\bin\claude.exe`).
 pub fn clean_terminal_title(title: &str) -> Option<String> {
     let t = title
         .trim_start_matches(|c: char| !c.is_alphanumeric())
         .trim();
-    (!t.is_empty()).then(|| t.chars().take(80).collect())
+    let windows_path = t.as_bytes().get(1..3) == Some(b":\\") || t.starts_with("\\\\");
+    (!t.is_empty() && !windows_path).then(|| t.chars().take(80).collect())
 }
 
 impl SessionNumbers {
@@ -526,6 +529,11 @@ pub(crate) mod tests {
         );
         assert_eq!(clean_terminal_title("  * x  ").as_deref(), Some("x"));
         assert_eq!(clean_terminal_title("⠐ ").as_deref(), None);
+        assert_eq!(
+            clean_terminal_title(r"C:\Users\me\.local\bin\claude.exe"),
+            None
+        );
+        assert_eq!(clean_terminal_title(r"\\?\C:\x\cmd.exe"), None);
         assert_eq!(clean_terminal_title(&"y".repeat(200)).unwrap().len(), 80);
     }
 }

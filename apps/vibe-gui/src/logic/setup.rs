@@ -46,6 +46,9 @@ pub fn action_label(action: SetupAction, item: &ReadinessItem) -> &'static str {
         SetupAction::ShareGitHubWithGit => "Use it for git",
         SetupAction::SetGitIdentity if ok => "Change",
         SetupAction::SetGitIdentity => "Set name & email",
+        SetupAction::InstallGit => "Install Git for Windows",
+        SetupAction::InstallGitHubCli => "Install GitHub CLI",
+        SetupAction::InstallDocker => "Install Docker Desktop",
     }
 }
 
@@ -58,7 +61,7 @@ pub fn is_primary(index: usize, item: &ReadinessItem) -> bool {
 pub fn action_hint(action: SetupAction) -> &'static str {
     match action {
         SetupAction::InstallClaude => {
-            "Runs the official installer (curl -fsSL https://claude.ai/install.sh | bash) in a terminal on the server."
+            "Runs the official installer (curl -fsSL https://claude.ai/install.sh | bash; install.ps1 on Windows) in a terminal on the server."
         }
         SetupAction::UpdateClaude => "Runs `claude update` on the server.",
         SetupAction::LoginClaude => {
@@ -77,6 +80,13 @@ pub fn action_hint(action: SetupAction) -> &'static str {
             "Runs `gh auth setup-git`, so git push and clone over HTTPS sign in as your GitHub account."
         }
         SetupAction::SetGitIdentity => "git config --global user.name / user.email on the server.",
+        SetupAction::InstallGit => {
+            "Runs `winget install Git.Git` in a terminal: git, plus the Git Bash Claude Code needs on Windows."
+        }
+        SetupAction::InstallGitHubCli => "Runs `winget install GitHub.cli` in a terminal.",
+        SetupAction::InstallDocker => {
+            "Runs `winget install Docker.DockerDesktop` in a terminal (it may ask to sign out or restart)."
+        }
     }
 }
 

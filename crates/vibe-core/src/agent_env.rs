@@ -7,6 +7,11 @@
 //! user's login shell for its `PATH` once at startup ([`resolve_agent_path`])
 //! and gives that to every agent, both to find the agent binary
 //! ([`find_in_path`]) and in the agent's environment.
+//!
+//! Windows has no login shell: the daemon's own `PATH` is merged with the
+//! user's and the system's `Path` from the registry, so tools installed
+//! after the GUI started (`winget install GitHub.cli`) are found anyway.
+//! Executables are looked up with `PATHEXT` (`claude.exe`, `npx.cmd`).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -42,20 +47,89 @@ pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// installed after the daemon started is found). Falls back to the
 /// daemon's `PATH` alone if the login shell fails.
 pub fn resolve_agent_path() -> OsString {
+    #[cfg(unix)]
     let login = login_shell_path(LOGIN_SHELL_TIMEOUT);
+    #[cfg(windows)]
+    let login = registry_path();
     let own = std::env::var_os("PATH");
     let local_bin = local_bin_dir();
     let extras: Vec<PathBuf> = common_bin_dirs()
         .into_iter()
-        .filter(|d| d.is_dir() || Some(d) == local_bin.as_ref())
+        // Windows: all of them, so a tool installed later (winget, the
+        // Claude installer) is found without restarting the daemon.
+        .filter(|d| cfg!(windows) || d.is_dir() || Some(d) == local_bin.as_ref())
         .collect();
     merge_paths(login.as_deref(), own.as_deref(), &extras)
+}
+
+/// The system's then the user's `Path` from the registry (environment
+/// variables in them expanded), as Windows builds a new process's `PATH`.
+#[cfg(windows)]
+pub fn registry_path() -> Option<OsString> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let system = registry_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "Path",
+    );
+    let user = registry_string(HKEY_CURRENT_USER, "Environment", "Path");
+    let parts: Vec<OsString> = [system, user].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(OsStr::new(";")))
+}
+
+/// A `REG_SZ` / `REG_EXPAND_SZ` value (the latter expanded).
+#[cfg(windows)]
+fn registry_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() };
+    let (key, value) = (wide(key), wide(value));
+    let mut len = 0u32;
+    // SAFETY: NUL-terminated names; first call only asks for the size.
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: `buf` holds `len` bytes.
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(OsString::from_wide(&buf[..end]))
 }
 
 /// `$SHELL -l -c 'printf "%s" "$PATH"'` (`/bin/bash`, then `/bin/sh`, when
 /// `$SHELL` is unset), stderr ignored, killed after `timeout`. Only the last
 /// non-empty line of the output counts (a chatty `~/.profile` may print
 /// before it), and it must look like a `PATH`: absolute entries only.
+#[cfg(unix)]
 pub fn login_shell_path(timeout: Duration) -> Option<OsString> {
     let shell = std::env::var_os("SHELL")
         .filter(|s| !s.is_empty())
@@ -70,6 +144,51 @@ pub fn login_shell_path(timeout: Duration) -> Option<OsString> {
         timeout,
     )?;
     parse_shell_output(&output)
+}
+
+/// How long `<program> --help` may take (see [`supports_flag`]).
+pub const HELP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether `program --help` lists `flag`. Asked once per binary (path,
+/// size and mtime: an update asks again). When the help can't be read the
+/// answer is yes, so a working agent never loses a flag over a hiccup, and
+/// it is asked again next time.
+pub fn supports_flag(program: &Path, flag: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+    static HELP: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+    let meta = std::fs::metadata(program).ok();
+    let key = (
+        program.to_path_buf(),
+        meta.as_ref().map_or(0, |m| m.len()),
+        meta.and_then(|m| m.modified().ok()),
+    );
+    let cache = HELP.get_or_init(Default::default);
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let help = cached.or_else(|| {
+        let help = run_with_timeout(Command::new(program).arg("--help"), HELP_TIMEOUT)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())?;
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, help.clone());
+        Some(help)
+    });
+    help.is_none_or(|h| help_lists(&h, flag))
+}
+
+/// Whether help text `help` lists `flag` as an option (not as part of a
+/// longer one).
+fn help_lists(help: &str, flag: &str) -> bool {
+    help.match_indices(flag).any(|(i, _)| {
+        let after = help[i + flag.len()..].chars().next();
+        !matches!(after, Some(c) if c.is_alphanumeric() || c == '-')
+    })
 }
 
 /// Runs `cmd` with stdin closed and stderr discarded; its stdout if it
@@ -119,6 +238,7 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
 
 /// The last non-empty line, whitespace-trimmed, if every `:`-separated
 /// entry is an absolute path.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_shell_output(output: &[u8]) -> Option<OsString> {
     let text = std::str::from_utf8(output).ok()?;
     let line = text.lines().map(str::trim).rfind(|l| !l.is_empty())?;
@@ -145,21 +265,59 @@ pub fn merge_paths(login: Option<&OsStr>, own: Option<&OsStr>, extras: &[PathBuf
     std::env::join_paths(out).unwrap_or_default()
 }
 
-/// `~/.local/bin`, Claude Code's install dir.
-pub fn local_bin_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+/// The home dir: `$HOME` (`%USERPROFILE%` on Windows).
+fn home_dir() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
         .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".local/bin"))
+        .map(PathBuf::from)
+}
+
+/// `~/.local/bin`, Claude Code's install dir (on Windows too).
+pub fn local_bin_dir() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".local").join("bin"))
+}
+
+/// Common per-user bin dirs (existing or not): `~/.local/bin`,
+/// `~/.cargo/bin`, `~/bin`, `/usr/local/bin`, `/opt/homebrew/bin` and nvm's
+/// default node. On Windows: `~\.local\bin`, `~\.cargo\bin`, npm's global
+/// dir and the default install dirs of Git, GitHub CLI and Docker Desktop.
+#[cfg(windows)]
+pub fn common_bin_dirs() -> Vec<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut dirs = Vec::new();
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    if let Some(appdata) = var("APPDATA") {
+        dirs.push(appdata.join("npm"));
+    }
+    if let Some(pf) = var("ProgramFiles") {
+        dirs.push(pf.join("Git").join("cmd"));
+        dirs.push(pf.join("GitHub CLI"));
+        dirs.push(pf.join("nodejs"));
+        dirs.push(
+            pf.join("Docker")
+                .join("Docker")
+                .join("resources")
+                .join("bin"),
+        );
+    }
+    dirs
 }
 
 /// Common per-user bin dirs (existing or not): `~/.local/bin`,
 /// `~/.cargo/bin`, `~/bin`, `/usr/local/bin`, `/opt/homebrew/bin` and nvm's
 /// default node.
+#[cfg(not(windows))]
 pub fn common_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = home_dir();
     if let Some(home) = &home {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join(".cargo/bin"));
@@ -176,6 +334,7 @@ pub fn common_bin_dirs() -> Vec<PathBuf> {
 /// `~/.nvm/versions/node/<v>/bin` for the version `~/.nvm/alias/default`
 /// names: an exact version (`v22.1.0`) or a prefix (`22`, `22.1`), the
 /// newest match winning. Aliases like `lts/*` or `node` aren't followed.
+#[cfg_attr(windows, allow(dead_code))]
 fn nvm_default_bin(home: &Path) -> Option<PathBuf> {
     let nvm = home.join(".nvm");
     let alias = std::fs::read_to_string(nvm.join("alias/default")).ok()?;
@@ -200,34 +359,94 @@ fn nvm_default_bin(home: &Path) -> Option<PathBuf> {
     Some(versions.join(best).join("bin"))
 }
 
-/// The first executable `command` in `path`. A command containing `/` is
-/// returned as is (relative ones resolve against the agent's cwd).
+/// The first executable `command` in `path`. A command containing `/`
+/// (or `\\` on Windows) is returned as is (relative ones resolve against
+/// the agent's cwd). On Windows a command without one of `PATHEXT`'s
+/// extensions is looked up with each of them (`npx` -> `npx.cmd`).
 pub fn find_in_path(command: &str, path: &OsStr) -> Option<PathBuf> {
-    if command.contains('/') {
+    let pathext = cfg!(windows).then(|| {
+        std::env::var("PATHEXT")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_PATHEXT.into())
+    });
+    find_in_path_with(command, path, pathext.as_deref())
+}
+
+/// Windows' default `PATHEXT`.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// [`find_in_path`] with an explicit `PATHEXT` (`None`: unix rules).
+fn find_in_path_with(command: &str, path: &OsStr, pathext: Option<&str>) -> Option<PathBuf> {
+    let is_path = command.contains('/') || (pathext.is_some() && command.contains('\\'));
+    if is_path {
         return Some(PathBuf::from(command));
     }
     if command.is_empty() {
         return None;
     }
+    let names = candidates(command, pathext);
     std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(command))
-        .find(|p| is_executable(p))
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|p| is_executable(p, pathext.is_some()))
 }
 
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+/// File names `command` may have: itself on unix; on Windows itself if it
+/// already ends in a `PATHEXT` extension, else itself with each extension
+/// (a bare `claude` next to `claude.cmd` is npm's shell script, which
+/// Windows can't run).
+fn candidates(command: &str, pathext: Option<&str>) -> Vec<String> {
+    let Some(pathext) = pathext else {
+        return vec![command.to_string()];
+    };
+    let exts: Vec<&str> = pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.') && e.len() > 1)
+        .collect();
+    let lower = command.to_ascii_lowercase();
+    if exts
+        .iter()
+        .any(|e| lower.ends_with(&e.to_ascii_lowercase()))
+    {
+        return vec![command.to_string()];
+    }
+    exts.iter()
+        .map(|e| format!("{command}{}", e.to_ascii_lowercase()))
+        .collect()
+}
+
+/// A regular file we may execute (Windows: any file; the extension decides).
+pub fn is_executable(p: &Path, windows: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if windows {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn os(s: &str) -> Option<&OsStr> {
         Some(OsStr::new(s))
     }
 
+    #[cfg(unix)]
     #[test]
     fn merge_puts_login_first_and_dedups() {
         let merged = merge_paths(
@@ -241,6 +460,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn merge_without_login_uses_own_and_drops_empty_entries() {
         let merged = merge_paths(None, os("/usr/bin::/bin:"), &[]);
@@ -261,12 +481,92 @@ mod tests {
     }
 
     #[test]
+    fn help_lists_whole_flags_only() {
+        let help = "  --verbose   more\n  --forward-subagent-text   Forward subagent text\n";
+        assert!(help_lists(help, "--forward-subagent-text"));
+        assert!(help_lists(help, "--verbose"));
+        assert!(!help_lists(help, "--forward-subagent"));
+        assert!(!help_lists(help, "--replay-user-messages"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supports_flag_asks_the_program_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent");
+        let count = dir.path().join("count");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho x >> {}\necho '  --new-flag  yes'\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A script just written can fail to exec while another test's fork
+        // still holds it open (ETXTBSY); that is not cached, so retry.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supports_flag(&exe, "--other-flag") {
+            assert!(Instant::now() < deadline, "--help never answered");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let asked = std::fs::read_to_string(&count).unwrap().lines().count();
+        // Cached from now on.
+        assert!(supports_flag(&exe, "--new-flag"));
+        assert!(!supports_flag(&exe, "--other-flag"));
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().lines().count(),
+            asked
+        );
+        // Help that can't be read: keep the flag.
+        assert!(supports_flag(&dir.path().join("missing"), "--other-flag"));
+    }
+
+    #[test]
+    fn pathext_candidates() {
+        assert_eq!(candidates("claude", None), ["claude"]);
+        assert_eq!(
+            candidates("npx", Some(".COM;.EXE;;.BAT;.CMD;bogus")),
+            ["npx.com", "npx.exe", "npx.bat", "npx.cmd"]
+        );
+        assert_eq!(candidates("gh.EXE", Some(".COM;.EXE")), ["gh.EXE"]);
+        assert_eq!(candidates("x.tar", Some(".EXE")), ["x.tar.exe"]);
+    }
+
+    #[test]
+    fn find_in_path_with_pathext() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("npx.cmd"), "").unwrap();
+        std::fs::write(dir.path().join("npx"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("gh.exe"), "").unwrap();
+        let path = std::env::join_paths(["/nonexistent", dir.path().to_str().unwrap()]).unwrap();
+        let ext = Some(DEFAULT_PATHEXT);
+        assert_eq!(
+            find_in_path_with("npx", &path, ext),
+            Some(dir.path().join("npx.cmd"))
+        );
+        assert_eq!(
+            find_in_path_with("gh", &path, ext),
+            Some(dir.path().join("gh.exe"))
+        );
+        assert_eq!(find_in_path_with("missing", &path, ext), None);
+        assert_eq!(
+            find_in_path_with(r"C:\tools\x.exe", &path, ext),
+            Some(PathBuf::from(r"C:\tools\x.exe"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn login_shell_reports_a_path() {
         // Whatever the machine's shell is, it must answer with a PATH.
         let path = login_shell_path(LOGIN_SHELL_TIMEOUT).expect("login shell PATH");
         assert!(std::env::split_paths(&path).count() > 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_a_hanging_command() {
         let start = Instant::now();
@@ -278,6 +578,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
+    #[cfg(unix)]
     #[test]
     fn find_in_path_finds_executables_only() {
         use std::os::unix::fs::PermissionsExt;

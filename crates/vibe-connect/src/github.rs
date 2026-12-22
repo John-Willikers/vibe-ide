@@ -336,13 +336,20 @@ impl LoginFlow for GhLogin {
     }
 }
 
-/// `! First copy your one-time code: 8767-1309` -> `8767-1309`.
+/// The one-time code in a line of `gh auth login --web`, in either form:
+/// `! First copy your one-time code: 8767-1309`, or, from a gh that could
+/// put it on the clipboard (a desktop, e.g. Windows local mode),
+/// `! One-time code (8767-1309) copied to clipboard`.
 pub fn parse_code(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    let at = lower.find("one-time code:")? + "one-time code:".len();
-    let code = line[at..].split_whitespace().next()?;
+    let at = lower.find("one-time code")? + "one-time code".len();
+    let code = line[at..]
+        .trim_start_matches(|c: char| c == ':' || c == '(' || c.is_whitespace())
+        .split(|c: char| c.is_whitespace() || c == ')')
+        .next()?;
     let code = code.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-    (!code.is_empty()).then(|| code.to_string())
+    // A code is letters/digits around a dash (`8767-1309`), never a word.
+    (code.contains('-') && code.len() >= 5).then(|| code.to_string())
 }
 
 /// The `https://…/login/device` URL in a line.
@@ -432,7 +439,11 @@ fn error_text(stderr: &str, stdout: &str) -> String {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.contains("one-time code") && !l.contains("login/device"))
+        .filter(|l| {
+            !l.is_empty()
+                && !l.to_ascii_lowercase().contains("one-time code")
+                && !l.contains("login/device")
+        })
         .collect();
     if lines.is_empty() {
         return "gh exited with an error".into();
@@ -456,7 +467,19 @@ mod tests {
             parse_code("! First copy your one-time code: 9AAC-4209").as_deref(),
             Some("9AAC-4209")
         );
+        assert_eq!(
+            parse_code("! One-time code (B1C2-D3E4) copied to clipboard").as_deref(),
+            Some("B1C2-D3E4")
+        );
+        assert_eq!(
+            parse_code("! First copy your one-time code: 9AAC-4209\r").as_deref(),
+            Some("9AAC-4209")
+        );
         assert_eq!(parse_code("nothing here"), None);
+        assert_eq!(
+            parse_code("Waiting for the one-time code to be entered..."),
+            None
+        );
         assert_eq!(
             parse_uri(
                 "Open this URL to continue in your web browser: https://github.com/login/device"

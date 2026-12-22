@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Client side of the vibed wire protocol: unix socket or child-process stdio"
+description = "Client side of the vibed wire protocol: local socket/pipe or child-process stdio"
 
 [dependencies]
 bytes.workspace = true
@@ -14,4 +14,5 @@ sha2 = "=0.11.3"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+vibe-ipc.workspace = true
 vibe-proto.workspace = true

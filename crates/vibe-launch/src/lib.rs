@@ -5,7 +5,9 @@
 //!   when the job closes, so [`Process::kill`] (and dropping the
 //!   [`Process`], e.g. when the IDE exits) ends the whole tree. Console
 //!   programs get no console window (their output comes here); GUI
-//!   programs open their windows as usual.
+//!   programs open their windows as usual. A batch file (`.bat`, `.cmd`)
+//!   is interactive by nature (`pause`, prompts): it gets a console window
+//!   of its own, which closes when it ends ([`console_command_line`]).
 //! - Unix: the process leads its own process group, which is killed.
 
 use std::io::{self, Read};
@@ -19,6 +21,11 @@ use std::thread;
 /// logs to it instead of its log file).
 pub const RUN_ENV: &str = "VIBE_RUN";
 
+/// A Job Object that kills its processes when closed (Windows); `vibed`
+/// uses it to stop agents with everything they started.
+#[cfg(windows)]
+pub use windows::Job;
+
 /// Receives output chunks (stdout and stderr interleaved), on reader
 /// threads.
 pub type OnOutput = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -30,17 +37,67 @@ pub struct Process {
     job: windows::Job,
 }
 
+/// Whether `program` is a batch file (`.bat` / `.cmd`), which Windows
+/// runs in a console window of its own (see the module docs).
+pub fn is_batch_file(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
+/// The `cmd.exe` arguments that run batch file `program` with `args` in a
+/// new, visible console window in `cwd` and wait for it:
+/// `/d /c start "<title>" /D "<cwd>" /wait cmd.exe /d /s /c ""<program>" <args>"`.
+/// `start` gives it a console of its own (the IDE has none, or a pipe);
+/// `/wait` keeps this process (and so the run) alive until it ends, and
+/// passes its exit code on. Arguments with spaces or cmd metacharacters
+/// are quoted (`"` doubled).
+pub fn console_command_line(title: &str, program: &Path, args: &[String], cwd: &Path) -> String {
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut inner = quoted(&program.to_string_lossy());
+    for a in args {
+        inner.push(' ');
+        if a.is_empty() || a.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
+            inner.push_str(&quoted(a));
+        } else {
+            inner.push_str(a);
+        }
+    }
+    format!(
+        "/d /c start {} /D {} /wait cmd.exe /d /s /c \"{inner}\"",
+        quoted(title),
+        quoted(&cwd.to_string_lossy()),
+    )
+}
+
 impl Process {
-    /// Start `program` with `args` in `cwd`; output goes to `on_output`.
+    /// Start `program` with `args` in `cwd`; output goes to `on_output`
+    /// (a batch file on Windows opens its own console window instead; see
+    /// the module docs).
     pub fn spawn(
         program: &Path,
         args: &[String],
         cwd: &Path,
         on_output: OnOutput,
     ) -> io::Result<Self> {
+        #[cfg(windows)]
+        let mut cmd = if is_batch_file(program) {
+            use std::os::windows::process::CommandExt as _;
+            let mut c = Command::new("cmd.exe");
+            c.raw_arg(console_command_line("Vibe IDE", program, args, cwd));
+            on_output(b"(opened in its own console window)\r\n");
+            c
+        } else {
+            let mut c = Command::new(program);
+            c.args(args);
+            c
+        };
+        #[cfg(not(windows))]
         let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(cwd)
+        #[cfg(not(windows))]
+        cmd.args(args);
+        cmd.current_dir(cwd)
             .env(RUN_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -146,8 +203,9 @@ mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
 
     /// A Job Object that kills its processes when closed.
@@ -182,8 +240,14 @@ mod windows {
         }
 
         pub fn assign(&self, child: &Child) -> io::Result<()> {
+            self.assign_handle(child.as_raw_handle())
+        }
+
+        /// Put the process with this (valid, open) handle in the job. Its
+        /// children started from then on join the job too.
+        pub fn assign_handle(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> {
             // SAFETY: both handles are valid for the call.
-            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+            let ok = unsafe { AssignProcessToJobObject(self.0, process as HANDLE) };
             if ok == 0 {
                 Err(io::Error::last_os_error())
             } else {
@@ -191,10 +255,30 @@ mod windows {
             }
         }
 
+        /// Kill every process in the job.
         pub fn terminate(&self) {
             // SAFETY: valid job handle.
             unsafe {
                 TerminateJobObject(self.0, 1);
+            }
+        }
+
+        /// How many processes in the job are still running.
+        pub fn active_processes(&self) -> io::Result<u32> {
+            // SAFETY: `info` is a writable struct of the queried class.
+            unsafe {
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                let ok = QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(info.ActiveProcesses)
             }
         }
     }
@@ -206,6 +290,30 @@ mod windows {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::*;
+
+    #[test]
+    fn batch_files_get_a_console_of_their_own() {
+        assert!(is_batch_file(Path::new(r"C:\x\taylor.bat")));
+        assert!(is_batch_file(Path::new("RUN.CMD")));
+        assert!(!is_batch_file(Path::new("app.exe")));
+        let line = console_command_line(
+            "Vibe IDE",
+            Path::new(r"C:\Users\me\AppData\Local\Vibe IDE\runs\run-1\taylor.bat"),
+            &["--name".into(), "Taylor Swift".into(), "say \"hi\"".into()],
+            Path::new(r"C:\Users\me\AppData\Local\Vibe IDE\runs\run-1"),
+        );
+        let want = concat!(
+            r#"/d /c start "Vibe IDE" /D "C:\Users\me\AppData\Local\Vibe IDE\runs\run-1" "#,
+            r#"/wait cmd.exe /d /s /c ""C:\Users\me\AppData\Local\Vibe IDE\runs\run-1\taylor.bat" "#,
+            r#"--name "Taylor Swift" "say ""hi"""""#,
+        );
+        assert_eq!(line, want);
     }
 }
 

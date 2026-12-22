@@ -2,7 +2,7 @@
 //! running small `sh` scripts as fake agents.
 //!
 //! Like `tests/projects.rs`, git is pointed at an empty global config.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

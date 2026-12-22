@@ -1,7 +1,7 @@
 //! The Run button end to end, against a fake `docker` on the agent `PATH`
 //! (it runs the container's command right in the worktree), so these tests
 //! never need or touch a real Docker.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
@@ -85,7 +85,8 @@ args = ["-c", "exec cat"]
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let server = vibed::Server::bind_with_agent_path(&state, move || Some(path))
             .await
-            .unwrap();
+            .unwrap()
+            .with_run_launcher(Some(PathBuf::from(env!("CARGO_BIN_EXE_vibed"))));
         let sock = server.socket_path().to_path_buf();
         let (stop, rx) = oneshot::channel();
         let join = tokio::spawn(server.run(async {
@@ -549,4 +550,44 @@ async fn real_docker_serves_a_port() {
         String::from_utf8_lossy(&left.stdout).trim().is_empty(),
         "containers removed"
     );
+}
+
+/// Against the real `docker`: a Python client target builds in a
+/// container and ships all three artifacts (the `.bat` first).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and pulls python:3.12-slim"]
+async fn real_docker_builds_a_client_target() {
+    let d = Daemon::start().await;
+    std::fs::remove_file(d.tmp.path().join("bin/docker")).unwrap();
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    std::fs::write(
+        wt.join("taylor.py"),
+        "import random\nprint(random.choice(open('sweet_things.txt').read().split('\\n')))\ninput()\n",
+    )
+    .unwrap();
+    std::fs::write(wt.join("sweet_things.txt"), "You are wonderful\n").unwrap();
+    std::fs::write(wt.join("taylor.bat"), "@python \"%~dp0taylor.py\"\r\n").unwrap();
+    write_profile(
+        &wt,
+        r#"[[target]]
+name = "sweet-things"
+module = "command"
+run_on = "client"
+image = "python:3.12-slim"
+build = "python -c \"import ast; ast.parse(open('taylor.py').read())\" && test -s sweet_things.txt"
+artifacts = ["taylor.bat", "taylor.py", "sweet_things.txt"]
+"#,
+    );
+    let run = start(&c, &sid, "sweet-things").await;
+    let done = tokio::time::timeout(
+        Duration::from_secs(300),
+        wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.phase, RunPhase::Ready, "{done:?}");
+    let names: Vec<&str> = done.artifacts.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["taylor.bat", "taylor.py", "sweet_things.txt"]);
+    d.shutdown().await;
 }

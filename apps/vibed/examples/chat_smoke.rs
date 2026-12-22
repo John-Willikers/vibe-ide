@@ -13,7 +13,6 @@
 //!    ("mango") must still work in the same conversation.
 //! 5. Switches back to the console and checks the agent runs again
 //!    (`--resume`), then ends the session.
-#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -194,7 +193,7 @@ async fn switch(c: &Client, sid: &str, view: ViewMode) -> anyhow::Result<Session
 }
 
 async fn run(sock: &str, project: &str, timeout: Duration) -> anyhow::Result<()> {
-    let c = Client::connect_unix(sock).await?;
+    let c = Client::connect_local(sock).await?;
     let ev = c.events().expect("events");
     c.handshake().await?;
     if let Err(e) = c

@@ -26,8 +26,13 @@
 //!
 //! The ssh invocation is abstracted as a [`RemoteShell`] so the flow can be
 //! tested against a local `sh` with `HOME` pointed at a temp dir
-//! ([`LocalShell`]). Everything here is blocking; the backend runs it on a
-//! blocking thread.
+//! ([`LocalShell`]). A WSL distro on Windows is "a server" the same way
+//! ([`WslShell`]: `wsl.exe -d <distro> --exec sh -c …`). Everything here is
+//! blocking; the backend runs it on a blocking thread.
+//!
+//! "This computer" on Windows runs the `vibed.exe` next to the GUI; its
+//! upgrade is decided from the running daemon's `Welcome` instead
+//! ([`local_plan`], see `backend`).
 
 use std::ffi::OsString;
 use std::fmt;
@@ -512,6 +517,191 @@ impl RemoteShell for SshShell {
     fn describe(&self) -> String {
         format!("ssh {}", self.host)
     }
+}
+
+/// The WSL launcher (on PATH: `C:\\Windows\\System32\\wsl.exe`).
+pub const WSL_PROGRAM: &str = "wsl.exe";
+
+/// A WSL distro on this (Windows) computer:
+/// `wsl.exe -d DISTRO --exec sh -c '<script>'`. `--exec` hands the
+/// arguments to `sh` as Windows split them (the inverse of how std quotes
+/// them), where `--` would pass the command line through the distro's
+/// default shell, which re-parses quotes and `$`.
+#[derive(Debug, Clone)]
+pub struct WslShell {
+    pub distro: String,
+}
+
+impl WslShell {
+    pub fn new(distro: &str) -> Self {
+        Self {
+            distro: distro.into(),
+        }
+    }
+
+    /// argv running `script` with `sh` in the distro.
+    pub fn argv(&self, script: &str) -> Vec<OsString> {
+        [
+            WSL_PROGRAM,
+            "-d",
+            &self.distro,
+            "--exec",
+            "sh",
+            "-c",
+            script,
+        ]
+        .map(OsString::from)
+        .to_vec()
+    }
+}
+
+impl RemoteShell for WslShell {
+    fn command(&self, script: &str) -> Command {
+        let argv = self.argv(script);
+        let mut cmd = Command::new(&argv[0]);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            vibe_transport::CREATE_NO_WINDOW,
+        );
+        cmd.args(&argv[1..]);
+        cmd
+    }
+
+    fn describe(&self) -> String {
+        format!("wsl -d {}", self.distro)
+    }
+}
+
+/// `wsl.exe -l -q`: the installed distros, one per line (UTF-16LE, see
+/// [`crate::logic::hosts::parse_wsl_list`]).
+pub fn wsl_list_command() -> Command {
+    let mut cmd = Command::new(WSL_PROGRAM);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        vibe_transport::CREATE_NO_WINDOW,
+    );
+    cmd.args(["-l", "-q"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// The installed WSL distros (without Docker Desktop's); empty when WSL
+/// is missing, has none, or fails. Blocking (a process spawn): call it off
+/// the UI thread.
+pub fn wsl_distros() -> Vec<String> {
+    match wsl_list_command().output() {
+        Ok(out) if out.status.success() => crate::logic::hosts::parse_wsl_list(&out.stdout),
+        Ok(out) => {
+            log::info!("`wsl -l -q` failed ({}): no WSL distros", out.status);
+            Vec::new()
+        }
+        Err(e) => {
+            log::info!("no WSL ({e})");
+            Vec::new()
+        }
+    }
+}
+
+/// What to do about the daemon running on this computer, given the
+/// `vibed.exe` bundled with the GUI (Windows "This computer").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalPlan {
+    /// It is the bundled build: keep it.
+    Keep,
+    /// Stop it, so the next attach starts the bundled one; `reason` is
+    /// for the log.
+    Restart { reason: String },
+    /// It is newer than the bundled one (another, newer install started
+    /// it): keep it, with a warning, never downgrade.
+    KeepNewer(VibedVersion),
+}
+
+/// The running daemon's version from its `Welcome`: `daemon_version` (a
+/// plain `0.1.0`, or with `+build.<n>.<commit>` metadata) and the protocol.
+pub fn welcome_version(daemon_version: &str, protocol: u32) -> VibedVersion {
+    parse_version(&format!("vibed {daemon_version} (protocol {protocol})")).unwrap_or_else(|| {
+        VibedVersion {
+            version: daemon_version.into(),
+            protocol: Some(protocol),
+            build: None,
+            commit: None,
+        }
+    })
+}
+
+/// Compare the running daemon with the bundled `vibed.exe` (as
+/// [`plan`] does for a server). CI build numbers only count when both
+/// sides report one: a `Welcome` without build metadata can't tell builds
+/// of one version apart, and restarting on every connect would end the
+/// user's sessions each time.
+pub fn local_plan(bundled: &VibedVersion, running: &VibedVersion) -> LocalPlan {
+    let same = running.version == bundled.version
+        && running.protocol == bundled.protocol
+        && (running.build.is_none() || bundled.build.is_none() || running.build == bundled.build);
+    if same {
+        LocalPlan::Keep
+    } else if is_newer(running, bundled) {
+        LocalPlan::KeepNewer(running.clone())
+    } else {
+        LocalPlan::Restart {
+            reason: format!("the daemon runs vibed {running}, vibe-gui ships {bundled}"),
+        }
+    }
+}
+
+/// Warning for [`LocalPlan::KeepNewer`].
+pub fn local_newer_text(running: &VibedVersion, bundled: &VibedVersion) -> String {
+    format!(
+        "This computer runs a newer vibed ({}) than the one that ships with this app ({}); \
+         update this app.",
+        running.short(),
+        bundled.short()
+    )
+}
+
+/// Why the bundled `vibed` at `path` can't serve this GUI, if it can't:
+/// `--version` printed `stdout` (unparseable, or another protocol).
+pub fn check_bundled(path: &Path, stdout: &str) -> anyhow::Result<VibedVersion> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let Some(v) = parse_version(line) else {
+        anyhow::bail!(
+            "{} --version printed {:?}, not a vibed version. Reinstall Vibe IDE.",
+            path.display(),
+            line.trim()
+        );
+    };
+    if v.protocol != Some(vibe_proto::PROTOCOL_VERSION) {
+        anyhow::bail!(
+            "{} is vibed {v}, but this vibe-gui speaks protocol {}: they come from different \
+             builds. Reinstall Vibe IDE (or build vibed and vibe-gui from one checkout).",
+            path.display(),
+            vibe_proto::PROTOCOL_VERSION
+        );
+    }
+    Ok(v)
+}
+
+/// The error when the local `vibed` (`vibed.exe` on Windows) can't be run:
+/// it ships next to `vibe-gui`, so it is missing from this install (or this
+/// is a development build without it).
+pub fn missing_vibed_text(vibed: &Path, exe_dir: Option<&Path>) -> String {
+    let next_to = exe_dir.map_or_else(
+        || "next to vibe-gui".to_string(),
+        |d| format!("next to vibe-gui in {}", d.display()),
+    );
+    let where_ = if vibed.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        format!("at {}", vibed.display())
+    } else {
+        format!("{next_to} or on PATH")
+    };
+    format!(
+        "vibed.exe (the Vibe IDE daemon) was not found {where_}. It ships with Vibe IDE: \
+         reinstall it. For a development build, run `cargo build -p vibed` and copy \
+         vibed.exe {next_to}, or pass --vibed PATH."
+    )
 }
 
 /// Runs scripts locally with `HOME` set to `home`: a fake server for tests.
@@ -1130,6 +1320,112 @@ mod tests {
             ]
         );
         assert_eq!(cmd.get_program(), "ssh");
+    }
+
+    #[test]
+    fn wsl_commands_exec_sh_in_the_distro() {
+        let shell = WslShell::new("Ubuntu-24.04");
+        let cmd = shell.command("echo 'hi'; uname");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd.get_program(), "wsl.exe");
+        assert_eq!(
+            args,
+            [
+                "-d",
+                "Ubuntu-24.04",
+                "--exec",
+                "sh",
+                "-c",
+                "echo 'hi'; uname"
+            ]
+        );
+        assert_eq!(shell.describe(), "wsl -d Ubuntu-24.04");
+        let list = wsl_list_command();
+        assert_eq!(list.get_program(), "wsl.exe");
+        assert_eq!(list.get_args().collect::<Vec<_>>(), ["-l", "-q"]);
+    }
+
+    #[test]
+    fn local_daemon_is_restarted_unless_it_is_the_bundled_build() {
+        let bundled = vb("0.1.0", 13, 57);
+        // Today's Welcome: no build metadata. Same version and protocol: keep.
+        let plain = welcome_version("0.1.0", 13);
+        assert_eq!(plain, v("0.1.0", Some(13)));
+        assert_eq!(local_plan(&bundled, &plain), LocalPlan::Keep);
+        // With build metadata, the build number decides.
+        let running = welcome_version("0.1.0+build.57.c000057", 13);
+        assert_eq!(running, bundled);
+        assert_eq!(local_plan(&bundled, &running), LocalPlan::Keep);
+        let older = welcome_version("0.1.0+build.50.abc", 13);
+        assert!(matches!(
+            local_plan(&bundled, &older),
+            LocalPlan::Restart { .. }
+        ));
+        // An older version or protocol: restart.
+        for older in [v("0.0.9", Some(13)), v("0.1.0", Some(12))] {
+            assert!(
+                matches!(local_plan(&bundled, &older), LocalPlan::Restart { .. }),
+                "{older:?}"
+            );
+        }
+        // A newer one (another install started it): never downgraded.
+        for newer in [
+            welcome_version("0.2.0", 13),
+            welcome_version("0.1.0+build.58.x", 13),
+            welcome_version("0.1.0", 14),
+        ] {
+            assert_eq!(
+                local_plan(&bundled, &newer),
+                LocalPlan::KeepNewer(newer.clone())
+            );
+        }
+        let text = local_newer_text(&welcome_version("0.2.0", 13), &bundled);
+        assert!(text.contains("0.2.0, protocol 13"), "{text}");
+        // Garbage in the Welcome: not ours, restart.
+        let odd = welcome_version("weird", 13);
+        assert_eq!(odd.version, "weird");
+        assert!(matches!(
+            local_plan(&bundled, &odd),
+            LocalPlan::Restart { .. }
+        ));
+    }
+
+    #[test]
+    fn bundled_vibed_must_speak_our_protocol() {
+        let p = Path::new("C:/Vibe/vibed.exe");
+        let ours = format!("vibed 0.1.0 (protocol {})\n", vibe_proto::PROTOCOL_VERSION);
+        assert_eq!(
+            check_bundled(p, &ours).unwrap().protocol,
+            Some(vibe_proto::PROTOCOL_VERSION)
+        );
+        let other = format!(
+            "vibed 0.1.0 (protocol {})",
+            vibe_proto::PROTOCOL_VERSION + 1
+        );
+        let err = format!("{:#}", check_bundled(p, &other).unwrap_err());
+        assert!(err.contains("different builds"), "{err}");
+        let err = format!("{:#}", check_bundled(p, "oops").unwrap_err());
+        assert!(err.contains("not a vibed version"), "{err}");
+    }
+
+    #[test]
+    fn missing_vibed_says_where_and_what_to_do() {
+        let dir = Path::new("C:/Program Files/Vibe IDE");
+        let t = missing_vibed_text(&dir.join("vibed.exe"), Some(dir));
+        assert!(
+            t.contains("not found at C:/Program Files/Vibe IDE/vibed.exe"),
+            "{t}"
+        );
+        assert!(t.contains("reinstall"), "{t}");
+        assert!(t.contains("cargo build -p vibed"), "{t}");
+        let t = missing_vibed_text(Path::new("vibed"), Some(dir));
+        assert!(
+            t.contains("not found next to vibe-gui in C:/Program Files/Vibe IDE or on PATH"),
+            "{t}"
+        );
     }
 
     #[test]

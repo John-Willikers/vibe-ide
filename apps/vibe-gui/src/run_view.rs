@@ -43,7 +43,7 @@ pub enum RunViewEvent {
 
 /// The prompt **Set up Run** sends when the repo has no profile.
 const SETUP_PROMPT: &str = "Please add a `.vibe/run.toml` to this repo so Vibe IDE's Run button can build and run it. \
-Format: one or more `[[target]]` tables with `name`, optional `module` (\"command\" or \"cargo\"), `run_on` \
+Format: one or more `[[target]]` tables with `name` (only letters, digits, `-`, `_` and `.`; no spaces), optional `module` (\"command\" or \"cargo\"), `run_on` \
 (\"server\": runs in a Docker container on the server, or \"client\": built on the server and the `artifacts` \
 are shipped to my machine and the first one is launched), `image` (Docker image), `setup` (commands baked into \
 the image as root), `build` and `run` (shell commands run in /work, the worktree), `ports` \

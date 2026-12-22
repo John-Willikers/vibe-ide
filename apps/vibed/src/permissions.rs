@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::sync::oneshot;
+use vibe_ipc::Stream;
 use vibe_proto::{AgentEvent, SessionStatus};
 
 use crate::server::State;
@@ -81,7 +81,7 @@ pub(crate) fn is_request(payload: &Value) -> bool {
 
 /// Ask the clients about `payload` and answer on `stream` (see the module
 /// docs).
-pub(crate) async fn ask(state: Arc<State>, sid: String, payload: Value, mut stream: UnixStream) {
+pub(crate) async fn ask(state: Arc<State>, sid: String, payload: Value, stream: Stream) {
     let text = |k: &str| {
         payload
             .get(k)
@@ -111,7 +111,7 @@ pub(crate) async fn ask(state: Arc<State>, sid: String, payload: Value, mut stre
     );
     set_status(&state, &sid, SessionStatus::NeedsInput).await;
 
-    let (mut reader, mut writer) = stream.split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     // The MCP server only closes its side when Claude went away.
     let gone = async {
         let mut b = [0u8; 1];

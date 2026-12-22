@@ -613,7 +613,8 @@ impl PlanGh for ServerGh {
     }
 }
 
-#[cfg(test)]
+// The tests drive fake `gh` shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

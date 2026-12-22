@@ -2,7 +2,8 @@ name: CI
 
 # Every PR and master push gets:
 #   - checks: fmt, clippy, tests (Linux), type-check + portable tests
-#     (macOS, Windows), the Whisper speech test on all three;
+#     (macOS), the daemon's tests on Windows, the Whisper speech test on
+#     all three;
 #   - a Windows installer, built in parallel with the checks, uploaded as
 #     artifacts and linked from a sticky PR comment.
 # macOS/Linux GUI builds run only by hand (Actions → CI → Run workflow) and
@@ -118,8 +119,9 @@ jobs:
           VIBE_MODELS_DIR: ${{ runner.temp }}/whisper-models
         run: cargo test -p vibe-voice --test whisper_speech -- --ignored --nocapture
 
-  # Type-check the GUI on Windows (no local daemon there; it connects with
-  # --remote); test the portable crates.
+  # Type-check the GUI on Windows; test the native daemon (named pipes,
+  # ConPTY, Job Objects; its sh-based tests are unix-only) and the portable
+  # crates.
   windows:
     concurrency:
       group: ci-${{ github.ref }}-windows
@@ -142,7 +144,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check -p vibe-gui
-      - run: cargo test -p vibe-config -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
+      - run: cargo clippy -p vibed -p vibe-core -p vibe-ipc --all-targets -- -D warnings
+      # --no-fail-fast: one failing crate doesn't hide the others' results.
+      - run: cargo test --no-fail-fast -p vibed -p vibe-core -p vibe-config -p vibe-git -p vibe-plan -p vibe-hook -p vibe-ipc -p vibe-launch
+      - run: cargo test -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/whisper-models
@@ -241,11 +246,13 @@ jobs:
           shared-key: windows-ci-release
           cache-on-failure: true
       - name: Build
-        run: cargo build --locked --profile ci-release -p vibe-gui
-      # Starts (all DLLs resolve) and prints its version, no window.
+        run: cargo build --locked --profile ci-release -p vibe-gui -p vibed
+      # Both start (all DLLs resolve) and print their version, no window.
       - name: Smoke test
         shell: bash
-        run: target/ci-release/vibe-gui.exe --version
+        run: |
+          target/ci-release/vibe-gui.exe --version
+          target/ci-release/vibed.exe --version
       - name: Wait for vibed-linux
         shell: bash
         env:

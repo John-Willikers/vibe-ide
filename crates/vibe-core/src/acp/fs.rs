@@ -6,13 +6,13 @@
 //! canonicalized), not inside its `.git`, and resolving symlinks keeps it
 //! there. Writes walk the parent directories one component at a time,
 //! creating missing ones and never following a symlink, then open the file
-//! with `O_NOFOLLOW` (existing files keep their permissions). Same rules as
+//! with `O_NOFOLLOW` (existing files keep their permissions; on Windows a
+//! symlink in the file's place is refused before opening). Same rules as
 //! the daemon's `ReadFile` / `UploadFile`; the same check-then-use caveat
 //! applies (the agent runs as the user anyway).
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use vibe_agent::hook::absolutize;
@@ -131,12 +131,18 @@ pub fn write_text(worktree: &Path, path: &Path, content: &str) -> Result<(), Str
         }
     }
     let target = parent.join(name);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o644)
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+    }
+    #[cfg(windows)]
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{}: is a symlink", path.display()));
+    }
+    let mut f = opts
         .open(&target)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(content.as_bytes())
@@ -179,19 +185,24 @@ mod tests {
             assert!(read_text(&wt, &bad, None, None).is_err());
         }
         assert!(!dir.path().join("x.txt").exists());
-        // Symlinks out are refused.
-        let outside = dir.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("secret"), "s").unwrap();
-        std::os::unix::fs::symlink(&outside, wt.join("link")).unwrap();
-        assert!(read_text(&wt, &wt.join("link/secret"), None, None).is_err());
-        assert!(write_text(&wt, &wt.join("link/new"), "x").is_err());
-        assert!(!outside.join("new").exists());
-        std::os::unix::fs::symlink(outside.join("secret"), wt.join("filelink")).unwrap();
-        assert!(write_text(&wt, &wt.join("filelink"), "x").is_err());
-        assert_eq!(fs::read_to_string(outside.join("secret")).unwrap(), "s");
+        // Symlinks out are refused (unix: creating them on Windows needs
+        // a privilege).
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("secret"), "s").unwrap();
+            std::os::unix::fs::symlink(&outside, wt.join("link")).unwrap();
+            assert!(read_text(&wt, &wt.join("link/secret"), None, None).is_err());
+            assert!(write_text(&wt, &wt.join("link/new"), "x").is_err());
+            assert!(!outside.join("new").exists());
+            std::os::unix::fs::symlink(outside.join("secret"), wt.join("filelink")).unwrap();
+            assert!(write_text(&wt, &wt.join("filelink"), "x").is_err());
+            assert_eq!(fs::read_to_string(outside.join("secret")).unwrap(), "s");
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn existing_file_keeps_its_mode() {
         use std::os::unix::fs::PermissionsExt;

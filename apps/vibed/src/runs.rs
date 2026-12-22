@@ -2,7 +2,9 @@
 //! container (see `vibe_run`).
 //!
 //! A run is a PTY ("run terminal", id `run-…`, attached like a session)
-//! running the shell script `vibe_run::docker::script` writes, so clients
+//! running `vibed run-launch` on the launch `vibe_run::docker::launch`
+//! plans (plain `docker` calls, no host shell, so Windows works too; see
+//! `crate::run_launch`), so clients
 //! watch the image build, the compile and the program's output live, and
 //! can type into it (Ctrl-C). One run per session: starting another
 //! replaces it.
@@ -52,6 +54,9 @@ pub const OFF_ENV: &str = "VIBED_RUN";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a `docker rm`/`ps` may take.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `docker info` may take before a run (Docker Desktop answers
+/// slowly while it starts).
+const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest artifact snapshotted for the client.
 const MAX_ARTIFACT: u64 = 4 << 30;
 /// Finished run terminals kept (for their logs), daemon-wide.
@@ -116,6 +121,8 @@ pub struct Runs {
     reaped: AtomicBool,
     /// Sessions with a `start` in progress (one at a time per session).
     starting: Mutex<BTreeSet<String>>,
+    /// The `vibed` executable run terminals run as `<it> run-launch`.
+    launcher: Mutex<Option<PathBuf>>,
 }
 
 /// Removes the session from [`Runs::starting`] when the start is over.
@@ -164,6 +171,7 @@ impl Runs {
             table: Mutex::new(BTreeMap::new()),
             reaped: AtomicBool::new(false),
             starting: Mutex::new(BTreeSet::new()),
+            launcher: Mutex::new(None),
         });
         let weak = Arc::downgrade(&runs);
         runs.terms.set_keep_finished(KEEP_FINISHED_RUNS);
@@ -173,6 +181,12 @@ impl Runs {
             }
         });
         runs
+    }
+
+    /// The `vibed` executable that carries out launches (`None`: runs
+    /// can't start; e.g. a test binary hosting the daemon).
+    pub fn set_launcher(&self, vibed: Option<PathBuf>) {
+        *lock(&self.launcher) = vibed;
     }
 
     fn table(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -257,6 +271,12 @@ impl Runs {
         target: &str,
     ) -> Result<RunInfo, Fail> {
         let docker = self.docker().map_err(|m| fail(ErrorCode::Conflict, m))?;
+        let launcher = lock(&self.launcher).clone().ok_or_else(|| {
+            fail(
+                ErrorCode::Internal,
+                "runs need the vibed executable, which this daemon doesn't know",
+            )
+        })?;
         let targets = match vibe_run::load(worktree) {
             Ok(Some(p)) => p.targets,
             Ok(None) => vibe_run::detect::detect(worktree),
@@ -296,6 +316,7 @@ impl Runs {
         }
         let _starting = Starting(self, session_id.to_string());
 
+        docker_ready(&docker).map_err(|m| fail(ErrorCode::Conflict, m))?;
         if !self.reaped.swap(true, Ordering::SeqCst) {
             self.reap(&docker);
         }
@@ -326,8 +347,6 @@ impl Runs {
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(io)?;
         let name = container_name(session_id);
-        // SAFETY: getuid/getgid have no preconditions and cannot fail.
-        let user = unsafe { (libc::getuid(), libc::getgid()) };
         // The worktree's `.git` link stays read-only: the container must not
         // point it at a repo config that runs commands on the host.
         let git = worktree.join(".git");
@@ -345,21 +364,28 @@ impl Runs {
             worktree,
             cache: &cache,
             images: &images,
-            user: Some(user),
+            user: crate::platform::docker_user(),
             cpus: self.opts.cpus.clone(),
             memory: self.opts.memory.clone(),
             ports: &ports,
             readonly: &readonly,
         };
-        let script = docker::script(&plan, &sandbox)
+        let launch = docker::launch(&plan, &sandbox)
             .ok_or_else(|| fail(ErrorCode::InvalidRequest, "the target has nothing to run"))?;
+        // One launch file per session, rewritten by each start.
+        let launches = self.opts.root.join("launches");
+        std::fs::create_dir_all(&launches).map_err(io)?;
+        let launch_file = launches.join(format!("{name}.json"));
+        let json =
+            serde_json::to_vec(&launch).map_err(|e| fail(ErrorCode::Internal, e.to_string()))?;
+        std::fs::write(&launch_file, json).map_err(io)?;
         let title = format!("Run {target}");
-        let args = ["-c".to_string(), script];
+        let args = run_launch_args(&launch_file);
         let term = self
             .terms
             .start(ToolSpec {
                 title: &title,
-                program: Path::new("/bin/sh"),
+                program: &launcher,
                 args: &args,
                 cwd: worktree,
                 path_env: Some(&self.path),
@@ -832,6 +858,73 @@ fn now() -> i64 {
 
 /// Run docker, ignoring its output and outcome (killed after
 /// [`DOCKER_TIMEOUT`]).
+/// `[run-launch, <file>]`: how a run terminal starts (never a shell).
+fn run_launch_args(file: &Path) -> Vec<String> {
+    vec![
+        crate::run_launch::SUBCOMMAND.to_string(),
+        file.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Ok when the Docker engine answers `docker info`; otherwise a message
+/// that says what to do (see [`docker_down_message`]).
+fn docker_ready(docker: &Path) -> Result<(), String> {
+    let child = Command::new(docker)
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Can't run {}: {e}", docker.display()))?;
+    // On a thread, so a hanging Docker can't hold the run up for long.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(DOCKER_INFO_TIMEOUT) {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => Err(docker_down_message(
+            &String::from_utf8_lossy(&out.stderr),
+            cfg!(any(windows, target_os = "macos")),
+        )),
+        Ok(Err(e)) => Err(format!("Can't run {}: {e}", docker.display())),
+        Err(_) => Err(format!(
+            "Docker didn't answer within {} s. If Docker Desktop is still starting, wait and try again.",
+            DOCKER_INFO_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// What to tell the user when `docker info` failed with `stderr`.
+/// `desktop`: Docker Desktop's platforms (Windows, macOS).
+fn docker_down_message(stderr: &str, desktop: bool) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    let down = [
+        "cannot connect to the docker daemon",
+        "is the docker daemon running",
+        "error during connect",
+        "docker desktop is not running",
+        "dockerdesktoplinuxengine",
+        "docker_engine",
+    ]
+    .iter()
+    .any(|s| lower.contains(s));
+    let first = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("docker info failed");
+    if down && desktop {
+        "Docker isn't running. Start Docker Desktop and try again.".into()
+    } else if down {
+        "Docker isn't running on the server. Start it (e.g. `sudo systemctl start docker`) and try again.".into()
+    } else if lower.contains("permission denied") {
+        format!("Docker is installed, but this user can't use it: {first}")
+    } else {
+        format!("Docker isn't working: {first}")
+    }
+}
+
 fn docker_quiet(docker: &Path, args: &[&str]) {
     let _ = docker_run(docker, args, false);
 }
@@ -884,6 +977,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn docker_down_is_explained() {
+        let win = "error during connect: Get \"http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/info\": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.";
+        assert_eq!(
+            docker_down_message(win, true),
+            "Docker isn't running. Start Docker Desktop and try again."
+        );
+        let linux = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?";
+        assert!(
+            docker_down_message(linux, false).starts_with("Docker isn't running on the server.")
+        );
+        assert!(
+            docker_down_message("permission denied while trying to connect", false)
+                .starts_with("Docker is installed, but this user can't use it")
+        );
+        assert_eq!(
+            docker_down_message("", false),
+            "Docker isn't working: docker info failed"
+        );
+    }
+
+    /// A run terminal starts `vibed run-launch`, never a host shell (there
+    /// is no `/bin/sh` on Windows).
+    #[test]
+    fn run_terminals_start_vibed_not_a_shell() {
+        let args = run_launch_args(Path::new("launches/vibe-run-abc.json"));
+        assert_eq!(args[0], "run-launch");
+        assert!(args.iter().all(|a| !a.contains("/bin/sh") && a != "-c"));
+    }
+
+    #[test]
     fn a_proxy_that_hangs_up_is_not_listening() {
         // Like docker-proxy with nothing behind it: accept, then close.
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -918,6 +1041,8 @@ mod tests {
         );
     }
 
+    // Container paths are unix paths; the worktree here is one too.
+    #[cfg(unix)]
     #[test]
     fn container_paths_map_to_the_mounts() {
         let (wt, cache) = (Path::new("/w"), Path::new("/c"));

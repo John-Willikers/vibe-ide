@@ -13,7 +13,7 @@
 //! it has.
 //!
 //! This crate is pure (no processes, no daemon state), so plans and
-//! scripts are unit-tested here and the daemon only executes them.
+//! launches are unit-tested here and the daemon only executes them.
 
 pub mod detect;
 pub mod docker;

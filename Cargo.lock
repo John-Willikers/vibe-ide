@@ -7875,7 +7875,9 @@ dependencies = [
  "vibe-agent",
  "vibe-config",
  "vibe-git",
+ "vibe-launch",
  "vibe-proto",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7951,6 +7953,19 @@ dependencies = [
 [[package]]
 name = "vibe-hook"
 version = "0.1.0"
+dependencies = [
+ "vibe-ipc",
+]
+
+[[package]]
+name = "vibe-ipc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "vibe-launch"
@@ -8015,6 +8030,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "vibe-ipc",
  "vibe-proto",
 ]
 
@@ -8072,11 +8088,14 @@ dependencies = [
  "vibe-diff",
  "vibe-git",
  "vibe-hook",
+ "vibe-ipc",
+ "vibe-launch",
  "vibe-plan",
  "vibe-proto",
  "vibe-run",
  "vibe-transport",
  "vibe-watch",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

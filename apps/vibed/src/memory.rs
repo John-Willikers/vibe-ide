@@ -42,7 +42,7 @@ pub(crate) fn default_claude_dir() -> Option<PathBuf> {
     let nonempty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     match nonempty("CLAUDE_CONFIG_DIR") {
         Some(dir) => Some(PathBuf::from(dir)),
-        None => nonempty("HOME").map(|h| PathBuf::from(h).join(".claude")),
+        None => crate::platform::home_dir().map(|h| h.join(".claude")),
     }
 }
 
@@ -456,6 +456,8 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    // Symlinks: creating them on Windows needs a privilege.
     #[cfg(unix)]
     #[test]
     fn symlinks_are_refused() {

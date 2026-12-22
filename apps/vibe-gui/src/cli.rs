@@ -30,7 +30,8 @@ pub struct Cli {
     /// The folder under the server's home holding vibed and its state.
     /// Default `.vibe`. A development build (e.g. started by Run) uses its
     /// own, like `.vibe-dev`, so it installs and talks to its own daemon and
-    /// never replaces the real one. Same as VIBE_REMOTE_DIR.
+    /// never replaces the real one. "This computer" then uses `~/<NAME>` as
+    /// its state dir too. Same as VIBE_REMOTE_DIR.
     #[arg(long, value_name = "NAME")]
     pub remote_dir: Option<String>,
 
@@ -49,6 +50,9 @@ pub enum Target {
     /// The daemon on an ssh host (anything `ssh` accepts, e.g. `user@box`
     /// or a `~/.ssh/config` alias).
     Remote { host: String },
+    /// The daemon inside a WSL distro on this (Windows) computer, installed
+    /// at `~/.vibe/bin/vibed` there like on an ssh host.
+    Wsl { distro: String },
 }
 
 impl Target {
@@ -57,6 +61,7 @@ impl Target {
         match self {
             Target::Local { .. } => "local".into(),
             Target::Remote { host } => host.clone(),
+            Target::Wsl { distro } => format!("WSL: {distro}"),
         }
     }
 }
@@ -79,8 +84,8 @@ impl Cli {
 }
 
 /// The `vibed` binary to run locally, in order: the `--vibed` flag; a
-/// `vibed` next to the current executable (`exists` decides); else plain
-/// `vibed`, looked up on PATH when spawned.
+/// `vibed` (`vibed.exe` on Windows) next to the current executable
+/// (`exists` decides); else plain `vibed`, looked up on PATH when spawned.
 pub fn resolve_vibed(
     flag: Option<&Path>,
     current_exe: Option<&Path>,
@@ -91,7 +96,7 @@ pub fn resolve_vibed(
     }
     if let Some(sibling) = current_exe
         .and_then(Path::parent)
-        .map(|dir| dir.join("vibed"))
+        .map(|dir| dir.join(format!("vibed{}", std::env::consts::EXE_SUFFIX)))
         .filter(|p| exists(p))
     {
         return sibling;
@@ -123,6 +128,21 @@ pub fn remote_dir() -> String {
         .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string())
 }
 
+/// The state dir of "This computer": `default` (`~/.vibe`) normally; for
+/// a development build ([`is_dev_remote`]) the same folder name as on
+/// servers (`~/.vibe-dev`), so it never stops or replaces the installed
+/// app's local daemon.
+pub fn local_state_dir(default: std::path::PathBuf) -> std::path::PathBuf {
+    local_state_dir_for(default, &remote_dir())
+}
+
+fn local_state_dir_for(default: std::path::PathBuf, remote_dir: &str) -> std::path::PathBuf {
+    match default.parent() {
+        Some(home) if remote_dir != DEFAULT_REMOTE_DIR => home.join(remote_dir),
+        _ => default,
+    }
+}
+
 /// A development build talking to its own daemon (not `~/.vibe`).
 pub fn is_dev_remote() -> bool {
     remote_dir() != DEFAULT_REMOTE_DIR
@@ -141,6 +161,38 @@ pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
         "--state-dir".into(),
         state_dir.into(),
     ]
+}
+
+/// argv for `vibed --version` (the local daemon's bundled build).
+pub fn local_version_argv(vibed: &Path) -> Vec<OsString> {
+    vec![vibed.into(), "--version".into()]
+}
+
+/// argv for stopping the local daemon of `state_dir` gracefully.
+pub fn local_stop_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
+    vec![
+        vibed.into(),
+        "stop".into(),
+        "--state-dir".into(),
+        state_dir.into(),
+    ]
+}
+
+/// The `sh` script that bridges to the daemon in a WSL distro (`exec`, so
+/// killing the bridge leaves no `sh` behind). `~` expands in `sh`.
+pub fn wsl_attach_script() -> String {
+    let mut script = format!("exec {}", remote_vibed());
+    if is_dev_remote() {
+        script.push_str(&format!(" --state-dir ~/{}", remote_dir()));
+    }
+    script.push_str(" attach");
+    script
+}
+
+/// argv for bridging to the daemon in WSL distro `distro`:
+/// `wsl.exe -d DISTRO --exec sh -c 'exec ~/.vibe/bin/vibed attach'`.
+pub fn wsl_attach_argv(distro: &str) -> Vec<OsString> {
+    crate::bootstrap::WslShell::new(distro).argv(&wsl_attach_script())
 }
 
 /// argv for bridging to a remote daemon over ssh, with
@@ -250,11 +302,12 @@ mod tests {
             resolve_vibed(Some(Path::new("/x/vibed")), Some(exe), |_| true),
             PathBuf::from("/x/vibed")
         );
-        // 2. sibling of the current exe when it exists
-        assert_eq!(
-            resolve_vibed(None, Some(exe), |p| p == Path::new("/opt/vibe/bin/vibed")),
-            PathBuf::from("/opt/vibe/bin/vibed")
-        );
+        // 2. sibling of the current exe when it exists (`vibed.exe` on Windows)
+        let sibling = PathBuf::from(format!(
+            "/opt/vibe/bin/vibed{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert_eq!(resolve_vibed(None, Some(exe), |p| p == sibling), sibling);
         // 3. PATH lookup otherwise
         assert_eq!(
             resolve_vibed(None, Some(exe), |_| false),
@@ -288,6 +341,56 @@ mod tests {
                 "attach"
             ]
             .map(OsString::from)
+        );
+        assert_eq!(
+            local_stop_argv(
+                Path::new("C:/Vibe/vibed.exe"),
+                Path::new("C:/Users/me/.vibe")
+            ),
+            [
+                "C:/Vibe/vibed.exe",
+                "stop",
+                "--state-dir",
+                "C:/Users/me/.vibe"
+            ]
+            .map(OsString::from)
+        );
+        assert_eq!(
+            local_version_argv(Path::new("vibed.exe")),
+            ["vibed.exe", "--version"].map(OsString::from)
+        );
+        assert_eq!(
+            wsl_attach_argv("Ubuntu"),
+            [
+                "wsl.exe",
+                "-d",
+                "Ubuntu",
+                "--exec",
+                "sh",
+                "-c",
+                "exec ~/.vibe/bin/vibed attach"
+            ]
+            .map(OsString::from)
+        );
+        assert_eq!(
+            Target::Wsl {
+                distro: "Ubuntu".into()
+            }
+            .label(),
+            "WSL: Ubuntu"
+        );
+    }
+
+    #[test]
+    fn dev_builds_keep_their_own_local_state_dir() {
+        let home = PathBuf::from("/home/u");
+        assert_eq!(
+            local_state_dir_for(home.join(".vibe"), DEFAULT_REMOTE_DIR),
+            home.join(".vibe")
+        );
+        assert_eq!(
+            local_state_dir_for(home.join(".vibe"), ".vibe-dev"),
+            home.join(".vibe-dev")
         );
     }
 }

@@ -1,14 +1,15 @@
-//! The Docker sandbox: a [`RunPlan`] as the shell script the daemon runs
-//! in a PTY (so the user watches every step live).
+//! The Docker sandbox: a [`RunPlan`] as the [`Launch`] the daemon runs in
+//! a PTY (so the user watches every step live): plain `docker` argv, no
+//! host shell, so it works the same on Linux, macOS and Windows.
 //!
-//! The script:
+//! The launch:
 //! 1. creates the session's network when missing (sessions don't see each
 //!    other, and two of them can both listen on port 3000);
 //! 2. builds the plan's derived image when it has setup steps and the image
 //!    isn't cached yet ([`derived_image`]: tagged by a hash of its
 //!    Dockerfile, so it's built once per distinct setup);
 //! 3. removes a leftover container of the same name;
-//! 4. `exec`s `docker run --rm` with the worktree on [`WORK_DIR`] (and on
+//! 4. hands the terminal to `docker run --rm` with the worktree on [`WORK_DIR`] (and on
 //!    its session's own path, where commands run: see
 //!    [`crate::session_work_dir`]), the
 //!    project's cache on [`CACHE_DIR`], the host user's uid (files written
@@ -20,10 +21,10 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::modules::RunPlan;
-use crate::quote;
 use crate::{CACHE_DIR, WORK_DIR, session_work_dir};
 
 /// Label on everything a daemon creates; value: its owner id.
@@ -109,67 +110,124 @@ pub fn image_for(plan: &RunPlan) -> String {
         .unwrap_or_else(|| plan.image.clone())
 }
 
-/// The host shell script for `plan` (`sh -c` it). Writes nothing itself:
-/// the caller writes [`derived_image`]'s Dockerfile to
+/// One step of a [`Launch`], run on the host without a shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Step {
+    /// Print `▶ text` (bold).
+    Say(String),
+    /// Run `argv`. `quiet`: its output is discarded. A failure ends the
+    /// launch with its exit code unless `may_fail`.
+    Run {
+        argv: Vec<String>,
+        quiet: bool,
+        may_fail: bool,
+    },
+    /// Run `then` only when `probe` (run quietly) fails.
+    Unless { probe: Vec<String>, then: Vec<Step> },
+}
+
+/// What the daemon runs in the run terminal: the [`Step`]s, then `run`
+/// (the `docker run`), which takes over the terminal. Plain argv
+/// throughout, so no host shell (none on Windows) and no host-side quoting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launch {
+    pub steps: Vec<Step>,
+    pub run: Vec<String>,
+}
+
+impl Step {
+    fn run(argv: Vec<String>) -> Self {
+        Step::Run {
+            argv,
+            quiet: false,
+            may_fail: false,
+        }
+    }
+}
+
+/// The host-side launch for `plan`. Writes nothing itself: the caller
+/// writes [`derived_image`]'s Dockerfile to
 /// `sandbox.images/<hash>/Dockerfile` first.
-pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
+///
+/// 1. the session's network, created when `network inspect` fails;
+/// 2. the derived image, built when `image inspect` fails;
+/// 3. a Dockerfile plan's image, built every run;
+/// 4. `rm -f` of a leftover container (failure ignored);
+/// 5. the banner, then `docker run`.
+pub fn launch(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<Launch> {
     let command = plan.command()?;
-    let d = quote(&sb.docker.to_string_lossy());
-    let net = quote(sb.network);
-    let name = quote(sb.container);
-    let owner = quote(&format!("{OWNER_LABEL}={}", sb.owner));
-    let session = quote(&format!("{SESSION_LABEL}={}", sb.session_id));
-    let mut s = String::from("set -e\n");
-    let _ = writeln!(
-        s,
-        "{d} network inspect {net} >/dev/null 2>&1 || {d} network create --label {owner} --label {session} {net} >/dev/null"
-    );
+    let d = sb.docker.to_string_lossy().into_owned();
+    let docker = |args: &[&str]| -> Vec<String> {
+        std::iter::once(d.clone())
+            .chain(args.iter().map(|a| a.to_string()))
+            .collect()
+    };
+    let owner = format!("{OWNER_LABEL}={}", sb.owner);
+    let session = format!("{SESSION_LABEL}={}", sb.session_id);
+    let mut steps = vec![Step::Unless {
+        probe: docker(&["network", "inspect", sb.network]),
+        then: vec![Step::Run {
+            argv: docker(&[
+                "network", "create", "--label", &owner, "--label", &session, sb.network,
+            ]),
+            quiet: true,
+            may_fail: false,
+        }],
+    }];
     if let Some((tag, _)) = derived_image(plan) {
         let hash = tag.rsplit(':').next().unwrap_or_default();
-        let dir = quote(&sb.images.join(hash).to_string_lossy());
-        let tag_q = quote(&tag);
-        let _ = writeln!(
-            s,
-            "if ! {d} image inspect {tag_q} >/dev/null 2>&1; then\n  printf '\\033[1m▶ Preparing image %s (once)\\033[0m\\n' {tag_q}\n  {d} build --label {owner} -t {tag_q} {dir}\nfi"
-        );
+        let dir = sb.images.join(hash).to_string_lossy().into_owned();
+        steps.push(Step::Unless {
+            probe: docker(&["image", "inspect", &tag]),
+            then: vec![
+                Step::Say(format!("Preparing image {tag} (once)")),
+                Step::run(docker(&["build", "--label", &owner, "-t", &tag, &dir])),
+            ],
+        });
     }
     if let Some(df) = &plan.dockerfile {
         let file = sb.worktree.join(df);
         let context = file.parent().unwrap_or(sb.worktree).to_path_buf();
-        let tag_q = quote(&dockerfile_tag(sb.container, &plan.target));
-        let _ = writeln!(
-            s,
-            "printf '\\033[1m▶ Building the image from %s\\033[0m\\n' {}\n{d} build --label {owner} -t {tag_q} -f {} {}",
-            quote(df),
-            quote(&file.to_string_lossy()),
-            quote(&context.to_string_lossy()),
-        );
+        let tag = dockerfile_tag(sb.container, &plan.target);
+        steps.push(Step::Say(format!("Building the image from {df}")));
+        steps.push(Step::run(docker(&[
+            "build",
+            "--label",
+            &owner,
+            "-t",
+            &tag,
+            "-f",
+            &file.to_string_lossy(),
+            &context.to_string_lossy(),
+        ])));
     }
-    let _ = writeln!(s, "{d} rm -f {name} >/dev/null 2>&1 || true");
-    let _ = writeln!(
-        s,
-        "printf '\\033[1m▶ %s\\033[0m\\n' {}",
-        quote(&format!(
-            "Running {} in {}",
-            plan.target,
-            image_in(plan, sb.container)
-        ))
-    );
+    steps.push(Step::Run {
+        argv: docker(&["rm", "-f", sb.container]),
+        quiet: true,
+        may_fail: true,
+    });
+    steps.push(Step::Say(format!(
+        "Running {} in {}",
+        plan.target,
+        image_in(plan, sb.container)
+    )));
 
     let work = session_work_dir(sb.session_id);
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--rm".into(),
-        "-it".into(),
-        "--init".into(),
-        "--name".into(),
-        sb.container.into(),
-        "--network".into(),
-        sb.network.into(),
-        "--label".into(),
-        format!("{OWNER_LABEL}={}", sb.owner),
-        "--label".into(),
-        format!("{SESSION_LABEL}={}", sb.session_id),
+    let mut run: Vec<String> = docker(&[
+        "run",
+        "--rm",
+        "-it",
+        "--init",
+        "--name",
+        sb.container,
+        "--network",
+        sb.network,
+        "--label",
+        &owner,
+        "--label",
+        &session,
+    ]);
+    run.extend([
         "-v".into(),
         format!("{}:{WORK_DIR}", sb.worktree.display()),
         "-v".into(),
@@ -182,43 +240,38 @@ pub fn script(plan: &RunPlan, sb: &Sandbox<'_>) -> Option<String> {
         format!("HOME={CACHE_DIR}/home"),
         "-e".into(),
         format!("CARGO_HOME={CACHE_DIR}/cargo"),
-    ];
+    ]);
     for (host, container) in sb.readonly {
-        args.extend(["-v".into(), format!("{}:{container}:ro", host.display())]);
+        run.extend(["-v".into(), format!("{}:{container}:ro", host.display())]);
         // The same over the session's own path of the worktree.
         if let Some(rest) = container.strip_prefix(WORK_DIR)
             && (rest.is_empty() || rest.starts_with('/'))
         {
-            args.extend(["-v".into(), format!("{}:{work}{rest}:ro", host.display())]);
+            run.extend(["-v".into(), format!("{}:{work}{rest}:ro", host.display())]);
         }
     }
     if let Some((uid, gid)) = sb.user {
-        args.extend(["--user".into(), format!("{uid}:{gid}")]);
+        run.extend(["--user".into(), format!("{uid}:{gid}")]);
     }
     if let Some(c) = &sb.cpus {
-        args.extend(["--cpus".into(), c.clone()]);
+        run.extend(["--cpus".into(), c.clone()]);
     }
     if let Some(m) = &sb.memory {
-        args.extend(["--memory".into(), m.clone()]);
+        run.extend(["--memory".into(), m.clone()]);
     }
     for (k, v) in &plan.env {
-        args.extend(["-e".into(), format!("{k}={v}")]);
+        run.extend(["-e".into(), format!("{k}={v}")]);
     }
     for (host, container) in sb.ports {
-        args.extend(["-p".into(), format!("127.0.0.1:{host}:{container}")]);
+        run.extend(["-p".into(), format!("127.0.0.1:{host}:{container}")]);
     }
-    args.push(image_in(plan, sb.container));
-    args.extend(["sh".into(), "-c".into(), command]);
-    let _ = write!(s, "exec {d}");
-    for a in &args {
-        s.push(' ');
-        s.push_str(&quote(a));
-    }
-    s.push('\n');
-    Some(s)
+    run.push(image_in(plan, sb.container));
+    // The container's own shell runs the commands.
+    run.extend(["sh".into(), "-c".into(), command]);
+    Some(Launch { steps, run })
 }
 
-/// The cache dirs [`script`]'s container expects inside `cache` (create
+/// The cache dirs [`launch`]'s container expects inside `cache` (create
 /// them, as the user, before running).
 pub const CACHE_SUBDIRS: &[&str] = &["home", "cargo", "target"];
 
@@ -258,39 +311,119 @@ mod tests {
         )
     }
 
+    /// Flattened for assertions: steps' argvs and texts joined by spaces.
+    fn text(l: &Launch) -> String {
+        fn step(s: &Step, out: &mut Vec<String>) {
+            match s {
+                Step::Say(t) => out.push(format!("say {t}")),
+                Step::Run { argv, .. } => out.push(argv.join(" ")),
+                Step::Unless { probe, then } => {
+                    out.push(format!("unless {}", probe.join(" ")));
+                    then.iter().for_each(|s| step(s, out));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        l.steps.iter().for_each(|s| step(s, &mut out));
+        out.push(format!("exec {}", l.run.join(" ")));
+        out.join("\n")
+    }
+
     #[test]
-    fn server_script_runs_the_container() {
+    fn server_launch_runs_the_container() {
         let p = plan(&parse("[[target]]\nname = \"web\"\nimage = \"node:22\"\nrun = \"npm start\"\nports = [{port = 3000}]\n").unwrap().targets[0]).unwrap();
         let paths = paths();
-        let s = script(&p, &sandbox(&paths, &[(41000, 3000)])).unwrap();
-        assert!(
-            s.starts_with("set -e\n/usr/bin/docker network inspect vibe-run-abc"),
-            "{s}"
+        let l = launch(&p, &sandbox(&paths, &[(41000, 3000)])).unwrap();
+        assert_eq!(
+            l.steps[0],
+            Step::Unless {
+                probe: ["/usr/bin/docker", "network", "inspect", "vibe-run-abc"]
+                    .map(String::from)
+                    .to_vec(),
+                then: vec![Step::Run {
+                    argv: [
+                        "/usr/bin/docker",
+                        "network",
+                        "create",
+                        "--label",
+                        "vibe.run.owner=own1",
+                        "--label",
+                        "vibe.run.session=abc",
+                        "vibe-run-abc"
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    quiet: true,
+                    may_fail: false,
+                }],
+            }
         );
+        let s = text(&l);
         assert!(
             !s.contains("image inspect"),
             "no setup, no derived image: {s}"
         );
-        let run = &s[s.find("\nexec ").unwrap() + 1..];
+        assert!(s.contains("/usr/bin/docker rm -f vibe-run-abc"), "{s}");
+        assert!(s.contains("say Running web in node:22"), "{s}");
+        let run = l.run.join(" ");
         assert!(
-            run.starts_with("exec /usr/bin/docker run --rm -it --init --name vibe-run-abc"),
+            run.starts_with("/usr/bin/docker run --rm -it --init --name vibe-run-abc"),
             "{run}"
         );
-        assert!(run.contains("-v '/home/u/wt one:/work'"), "{run}");
+        // Paths with spaces are single argv entries: nothing is quoted.
+        assert!(l.run.contains(&"/home/u/wt one:/work".to_string()), "{run}");
         // Commands run from the session's own path (cargo keeps each
         // session's local crates apart in the shared target dir).
         let own = format!("/s/{}", sandbox(&paths, &[]).session_id);
-        assert!(run.contains(&format!("-v '/home/u/wt one:{own}'")), "{run}");
+        assert!(l.run.contains(&format!("/home/u/wt one:{own}")), "{run}");
         assert!(run.contains(&format!(" -w {own} ")), "{run}");
         assert!(
             run.contains("--user 1000:1000 --cpus 4 --memory 8g"),
             "{run}"
         );
         assert!(
-            run.contains("-p 127.0.0.1:41000:3000 node:22 sh -c 'set -e\nnpm start'"),
+            run.contains("-p 127.0.0.1:41000:3000 node:22 sh -c"),
             "{run}"
         );
+        assert_eq!(l.run.last().unwrap(), "set -e\nnpm start");
         assert!(run.contains("--label vibe.run.owner=own1"), "{run}");
+    }
+
+    /// No host shell: the launch is argv only, on Windows paths too.
+    #[test]
+    fn launch_needs_no_host_shell() {
+        let p = plan(&parse("[[target]]\nname = \"x\"\nimage = \"python:3.12-slim\"\nrun = \"python t.py\"\nsetup = [\"pip install x\"]\n").unwrap().targets[0]).unwrap();
+        let paths: (PathBuf, PathBuf, PathBuf, PathBuf) = (
+            r"C:\Program Files\Docker\Docker\resources\bin\docker.exe".into(),
+            r"C:\Users\me\vibed\.worktrees\p\abc".into(),
+            r"C:\Users\me\.vibe\run-cache\projects\p".into(),
+            r"C:\Users\me\.vibe\run-cache\images".into(),
+        );
+        let l = launch(&p, &sandbox(&paths, &[])).unwrap();
+        let docker = r"C:\Program Files\Docker\Docker\resources\bin\docker.exe";
+        assert_eq!(l.run[0], docker);
+        let mut argvs = vec![l.run.clone()];
+        fn collect(s: &Step, out: &mut Vec<Vec<String>>) {
+            match s {
+                Step::Say(_) => {}
+                Step::Run { argv, .. } => out.push(argv.clone()),
+                Step::Unless { probe, then } => {
+                    out.push(probe.clone());
+                    then.iter().for_each(|s| collect(s, out));
+                }
+            }
+        }
+        l.steps.iter().for_each(|s| collect(s, &mut argvs));
+        for argv in &argvs {
+            assert_eq!(argv[0], docker, "every host program is docker: {argv:?}");
+            assert!(!argv.iter().any(|a| a == "/bin/sh"), "{argv:?}");
+        }
+        assert!(
+            l.run
+                .contains(&r"C:\Users\me\vibed\.worktrees\p\abc:/work".to_string()),
+            "{:?}",
+            l.run
+        );
     }
 
     #[test]
@@ -308,9 +441,15 @@ mod tests {
             readonly: &ro,
             ..sandbox(&paths, &[])
         };
-        let s = script(&p, &sb).unwrap();
-        assert!(s.contains("-v '/home/u/wt one/.git:/work/.git:ro'"), "{s}");
-        assert!(s.contains("-v '/home/u/wt one/.git:/s/abc/.git:ro'"), "{s}");
+        let l = launch(&p, &sb).unwrap();
+        assert!(
+            l.run
+                .contains(&"/home/u/wt one/.git:/work/.git:ro".to_string())
+        );
+        assert!(
+            l.run
+                .contains(&"/home/u/wt one/.git:/s/abc/.git:ro".to_string())
+        );
     }
 
     #[test]
@@ -330,9 +469,12 @@ mod tests {
             "{tag}"
         );
         let paths = paths();
-        let s = script(&p, &sandbox(&paths, &[])).unwrap();
+        let s = text(&launch(&p, &sandbox(&paths, &[])).unwrap());
         let hash = tag.rsplit(':').next().unwrap();
-        assert!(s.contains(&format!("image inspect {tag}")), "{s}");
+        assert!(
+            s.contains(&format!("unless /usr/bin/docker image inspect {tag}")),
+            "{s}"
+        );
         assert!(
             s.contains(&format!(
                 "build --label vibe.run.owner=own1 -t {tag} /home/u/.vibe/run-cache/images/{hash}"
@@ -358,26 +500,36 @@ mod tests {
         )
         .unwrap();
         let paths = paths();
-        let s = script(&p, &sandbox(&paths, &[])).unwrap();
-        assert!(
-            s.contains("build --label vibe.run.owner=own1 -t vibe-run-df:vibe-run-abc-win -f '/home/u/wt one/.vibe/w/Dockerfile' '/home/u/wt one/.vibe/w'"),
-            "{s}"
+        let l = launch(&p, &sandbox(&paths, &[])).unwrap();
+        let build = l
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Run { argv, .. } if argv[1] == "build" => Some(argv.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            build[2..],
+            [
+                "--label",
+                "vibe.run.owner=own1",
+                "-t",
+                "vibe-run-df:vibe-run-abc-win",
+                "-f",
+                "/home/u/wt one/.vibe/w/Dockerfile",
+                "/home/u/wt one/.vibe/w"
+            ]
         );
-        assert!(s.contains(" vibe-run-df:vibe-run-abc-win sh -c "), "{s}");
+        assert!(text(&l).contains(" vibe-run-df:vibe-run-abc-win sh -c "));
     }
 
     #[test]
-    fn hostile_values_stay_quoted() {
+    fn hostile_values_stay_single_arguments() {
         let p = plan(&parse("[[target]]\nname = \"x\"\nrun = \"echo '$HOME'; true\"\nenv = { A = \"$(id) b\" }\n").unwrap().targets[0]).unwrap();
         let paths = paths();
-        let s = script(&p, &sandbox(&paths, &[])).unwrap();
-        assert!(s.contains("-e 'A=$(id) b'"), "{s}");
-        assert!(
-            s.contains(
-                r#"sh -c 'set -e
-echo '\''$HOME'\''; true'"#
-            ),
-            "{s}"
-        );
+        let l = launch(&p, &sandbox(&paths, &[])).unwrap();
+        assert!(l.run.contains(&"A=$(id) b".to_string()));
+        assert_eq!(l.run.last().unwrap(), "set -e\necho '$HOME'; true");
     }
 }

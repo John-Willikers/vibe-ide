@@ -3,7 +3,7 @@
 //!
 //! The test process points git at an empty global config (no identity, no
 //! commit signing) so the developer's real config can't leak in.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::fs;
 use std::path::Path;

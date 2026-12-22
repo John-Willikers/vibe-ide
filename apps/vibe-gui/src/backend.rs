@@ -89,7 +89,10 @@ pub struct Backend {
 }
 
 /// When [`Backend::connect_with`] runs the remote bootstrap
-/// ([`crate::bootstrap`]). Local targets never bootstrap.
+/// ([`crate::bootstrap`]; ssh hosts and WSL distros). Local targets never
+/// bootstrap, except on Windows, where the same modes decide whether the
+/// local daemon is checked against the bundled `vibed.exe`
+/// ([`connect_local_bundled`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BootstrapMode {
     /// Never: just connect.
@@ -138,8 +141,10 @@ impl Backend {
     /// from any executor.
     ///
     /// Local: the daemon socket for the state dir; if nothing answers there,
-    /// `<vibed> attach --state-dir <dir>` over stdio, which starts the daemon.
+    /// `<vibed> attach --state-dir <dir>` over stdio, which starts the daemon
+    /// (on Windows always the latter).
     /// Remote: `ssh -T -o BatchMode=yes -- <host> ~/.vibe/bin/vibed attach`.
+    /// WSL: `wsl.exe -d <distro> --exec sh -c 'exec ~/.vibe/bin/vibed attach'`.
     pub fn connect(
         rt: Handle,
         target: Target,
@@ -165,14 +170,14 @@ impl Backend {
                         let _ = tx.try_send(step);
                     }
                 };
-                let host = match &target {
-                    Target::Remote { host } => Some(host.clone()),
-                    Target::Local { .. } => None,
-                };
-                let mut may_bootstrap = host.is_some() && opts.bootstrap != BootstrapMode::Never;
+                if let (true, Target::Local { state_dir }) = (cfg!(windows), &target) {
+                    return connect_local_bundled(&rt, &target, state_dir, &vibed, &opts).await;
+                }
+                let shell = bootstrap_shell(&target);
+                let mut may_bootstrap = shell.is_some() && opts.bootstrap != BootstrapMode::Never;
                 let mut warning = None;
-                if let (Some(host), BootstrapMode::Always) = (&host, opts.bootstrap) {
-                    warning = run_bootstrap(host, false, opts.progress.clone())
+                if let (Some(shell), BootstrapMode::Always) = (&shell, opts.bootstrap) {
+                    warning = run_bootstrap(Arc::clone(shell), false, opts.progress.clone())
                         .await?
                         .warning();
                 }
@@ -182,8 +187,8 @@ impl Backend {
                         Err(e) if may_bootstrap && is_version_mismatch(&e) => {
                             log::warn!("{e:#}: updating the server's vibed");
                             may_bootstrap = false;
-                            let host = host.as_deref().expect("remote");
-                            warning = run_bootstrap(host, true, opts.progress.clone())
+                            let shell = Arc::clone(shell.as_ref().expect("remote"));
+                            warning = run_bootstrap(shell, true, opts.progress.clone())
                                 .await?
                                 .warning();
                         }
@@ -204,7 +209,8 @@ impl Backend {
         &self.welcome
     }
 
-    /// The ssh host when connected to a remote daemon; `None` when local.
+    /// The ssh host when connected to a remote daemon; `None` when local
+    /// (WSL too: WSL 2 forwards the distro's ports to this computer).
     pub fn ssh_host(&self) -> Option<&str> {
         self.ssh_host.as_deref()
     }
@@ -358,7 +364,7 @@ async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Resul
             welcome: Arc::new(welcome),
             ssh_host: match target {
                 Target::Remote { host } => Some(host.as_str().into()),
-                Target::Local { .. } => None,
+                Target::Local { .. } | Target::Wsl { .. } => None,
             },
         },
         events,
@@ -366,21 +372,30 @@ async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Resul
     })
 }
 
+/// How the bootstrap reaches `target`'s `~/.vibe/bin/vibed`: ssh, or
+/// `wsl.exe` for a WSL distro. `None` for a local daemon.
+fn bootstrap_shell(target: &Target) -> Option<Arc<dyn bootstrap::RemoteShell>> {
+    match target {
+        Target::Remote { host } => Some(Arc::new(bootstrap::SshShell::new(host))),
+        Target::Wsl { distro } => Some(Arc::new(bootstrap::WslShell::new(distro))),
+        Target::Local { .. } => None,
+    }
+}
+
 /// Make the server's vibed match this GUI ([`bootstrap::ensure_vibed`]
-/// over ssh, on a blocking thread).
+/// over `shell`, on a blocking thread).
 async fn run_bootstrap(
-    host: &str,
+    shell: Arc<dyn bootstrap::RemoteShell>,
     restart_if_current: bool,
     progress: Option<async_channel::Sender<Step>>,
 ) -> anyhow::Result<bootstrap::Outcome> {
-    let shell = bootstrap::SshShell::new(host);
     // Dropping this future (the connect attempt was cancelled or
     // superseded) sets the flag, and the blocking bootstrap kills its ssh.
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
     let outcome = tokio::task::spawn_blocking(move || {
         bootstrap::ensure_vibed(
-            &shell,
+            &*shell,
             &VibedVersion::ours(),
             &bootstrap::bundle_dirs(),
             restart_if_current,
@@ -441,6 +456,11 @@ fn handshake_error(target: &Target, e: TransportError) -> anyhow::Error {
              and key-based ssh login working?)",
             cli::remote_vibed()
         ),
+        (Target::Wsl { distro }, TransportError::Disconnected) => anyhow::anyhow!(
+            "wsl -d {distro} closed before the daemon answered (is vibed installed at {} \
+             in that distro?)",
+            cli::remote_vibed()
+        ),
         (Target::Local { .. }, TransportError::Disconnected) => {
             anyhow::anyhow!("`vibed attach` exited before the daemon answered")
         }
@@ -451,13 +471,13 @@ fn handshake_error(target: &Target, e: TransportError) -> anyhow::Error {
 /// Open the byte stream to the daemon (no handshake yet).
 async fn open(target: &Target, vibed: &Path) -> anyhow::Result<Client> {
     match target {
+        // `vibed attach` connects to the daemon's pipe or starts one.
         #[cfg(not(unix))]
-        Target::Local { .. } => {
-            let _ = vibed;
-            anyhow::bail!(
-                "a local daemon is not supported on this platform yet; \
-                 connect to one over ssh with `--remote HOST`"
-            )
+        Target::Local { state_dir } => {
+            let argv = cli::local_attach_argv(vibed, state_dir);
+            spawn_bridge(&argv)
+                .await
+                .map_err(|e| local_spawn_error(vibed, e))
         }
         #[cfg(unix)]
         Target::Local { state_dir } => {
@@ -484,6 +504,139 @@ async fn open(target: &Target, vibed: &Path) -> anyhow::Result<Client> {
             let argv = cli::remote_attach_argv(host);
             spawn_bridge(&argv).await.context("could not run `ssh`")
         }
+        Target::Wsl { distro } => {
+            let argv = cli::wsl_attach_argv(distro);
+            spawn_bridge(&argv).await.with_context(|| {
+                format!("could not run `wsl.exe` for {distro} (is WSL installed?)")
+            })
+        }
+    }
+}
+
+/// How long `vibed --version` / `vibed stop` may take (stop waits up to
+/// 5 s for the daemon to exit).
+const LOCAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// "This computer" on Windows: the daemon is the `vibed.exe` next to the
+/// GUI, and is upgraded like a server's (see [`crate::bootstrap`]):
+///
+/// 1. `vibed.exe --version` tells the bundled build (and that it exists).
+/// 2. Connect (`vibed.exe attach`, which starts the daemon if none runs).
+/// 3. On the first connection (`BootstrapMode::Always`), compare the
+///    running daemon's `Welcome` with the bundled build
+///    ([`bootstrap::local_plan`]): if it is older, `vibed.exe stop` and
+///    connect again; the attach then starts the bundled one. A newer one
+///    is kept, with a warning.
+/// 4. A handshake refused for our protocol (any mode but `Never`) also
+///    stops the daemon and connects once more.
+async fn connect_local_bundled(
+    rt: &Handle,
+    target: &Target,
+    state_dir: &Path,
+    vibed: &Path,
+    opts: &ConnectOptions,
+) -> anyhow::Result<Connection> {
+    let report = |step: Step| {
+        if let Some(tx) = &opts.progress {
+            let _ = tx.try_send(step);
+        }
+    };
+    let out = run_local(&cli::local_version_argv(vibed))
+        .await
+        .map_err(|e| local_spawn_error(vibed, e))?;
+    let bundled = bootstrap::check_bundled(vibed, &String::from_utf8_lossy(&out.stdout))?;
+    let mut restarted = false;
+    let mut warning = None;
+    loop {
+        report(Step::Connecting);
+        let reason = match handshaken(rt, target, vibed).await {
+            Err(e)
+                if !restarted
+                    && opts.bootstrap != BootstrapMode::Never
+                    && is_version_mismatch(&e) =>
+            {
+                format!("{e:#}")
+            }
+            Err(e) => return Err(e),
+            Ok(mut conn) if !restarted && opts.bootstrap == BootstrapMode::Always => {
+                let w = conn.backend.welcome();
+                let running = bootstrap::welcome_version(&w.daemon_version, w.version);
+                match bootstrap::local_plan(&bundled, &running) {
+                    bootstrap::LocalPlan::Keep => return Ok(conn),
+                    bootstrap::LocalPlan::KeepNewer(v) => {
+                        let text = bootstrap::local_newer_text(&v, &bundled);
+                        log::warn!("{text}");
+                        conn.warning = Some(text);
+                        return Ok(conn);
+                    }
+                    // Dropping `conn` ends this attach before the stop.
+                    bootstrap::LocalPlan::Restart { reason } => reason,
+                }
+            }
+            Ok(mut conn) => {
+                conn.warning = warning;
+                return Ok(conn);
+            }
+        };
+        log::info!("restarting the local daemon with vibed {bundled}: {reason}");
+        restarted = true;
+        report(Step::Restarting);
+        let stopped = run_local(&cli::local_stop_argv(vibed, state_dir)).await;
+        warning = match stopped {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => Some(bootstrap::tail(&String::from_utf8_lossy(&out.stderr), 8)),
+            Err(e) => Some(e.to_string()),
+        }
+        .map(|why| {
+            log::warn!("stopping the local daemon failed: {why}");
+            format!(
+                "Couldn't restart the local daemon; it may still run an older vibed than \
+                 this app's ({}). {why}",
+                bundled.short()
+            )
+        });
+    }
+}
+
+/// Run the local `vibed` with `argv` to completion (no console window),
+/// within [`LOCAL_COMMAND_TIMEOUT`].
+async fn run_local(argv: &[std::ffi::OsString]) -> io::Result<std::process::Output> {
+    let (prog, args) = argv.split_first().expect("argv has a program");
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(vibe_transport::CREATE_NO_WINDOW);
+    tokio::time::timeout(LOCAL_COMMAND_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "`{}` did not finish within {}s",
+                    prog.to_string_lossy(),
+                    LOCAL_COMMAND_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+}
+
+/// The error for a local `vibed` that could not be started: a clear "not
+/// found" (see [`bootstrap::missing_vibed_text`]), else the I/O error.
+fn local_spawn_error(vibed: &Path, e: io::Error) -> anyhow::Error {
+    if e.kind() == io::ErrorKind::NotFound {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf));
+        anyhow::anyhow!(bootstrap::missing_vibed_text(vibed, exe_dir.as_deref()))
+    } else {
+        anyhow::Error::new(e).context(format!(
+            "could not run `{}` (pass --vibed PATH to point at the vibed binary)",
+            vibed.display()
+        ))
     }
 }
 

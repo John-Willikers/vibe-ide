@@ -369,10 +369,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::mpsc;
 
     use super::*;
 
+    #[cfg(unix)]
     fn sh(tools: &Arc<ToolTerminals>, script: &str) -> ToolTerminal {
         let args = vec!["-c".to_string(), script.to_string()];
         tools
@@ -394,6 +396,8 @@ mod tests {
         assert!(!is_tool_id("abc"));
     }
 
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
     #[test]
     fn runs_reports_exit_and_keeps_output() {
         let tools = Arc::new(ToolTerminals::default());
@@ -411,6 +415,8 @@ mod tests {
         assert_eq!(tools.list().len(), 1);
     }
 
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
     #[test]
     fn takes_input_and_can_be_stopped() {
         let tools = Arc::new(ToolTerminals::default());
@@ -433,6 +439,8 @@ mod tests {
         assert!(tools.stop("tool-nope").is_err());
     }
 
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
     #[test]
     fn reports_the_first_link() {
         let tools = Arc::new(ToolTerminals::default());
@@ -460,6 +468,8 @@ mod tests {
         );
     }
 
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
     #[test]
     fn old_finished_runs_are_pruned() {
         let tools = Arc::new(ToolTerminals::default());

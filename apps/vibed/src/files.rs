@@ -141,13 +141,18 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>, FileError> {
 /// Contents of the file `rel` and whether it looks binary.
 pub fn read_file(root: &Path, rel: &str) -> Result<(Vec<u8>, bool), FileError> {
     let path = resolve(root, rel)?;
-    let file = fs::File::open(&path).map_err(|e| FileError::io(rel, e))?;
+    let is_dir = || FileError::new(ErrorCode::InvalidRequest, format!("{rel} is a directory"));
+    // Windows can't open a directory as a file at all.
+    let file = fs::File::open(&path).map_err(|e| {
+        if path.is_dir() {
+            is_dir()
+        } else {
+            FileError::io(rel, e)
+        }
+    })?;
     let meta = file.metadata().map_err(|e| FileError::io(rel, e))?;
     if meta.is_dir() {
-        return Err(FileError::new(
-            ErrorCode::InvalidRequest,
-            format!("{rel} is a directory"),
-        ));
+        return Err(is_dir());
     }
     let too_large = || {
         FileError::new(
@@ -422,6 +427,8 @@ pub fn sanitize_attachment_name(name: &str) -> String {
 mod tests {
     use super::*;
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn resolve_rejects_escapes() {
         let root = tempfile::tempdir().unwrap();
@@ -481,6 +488,8 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
     }
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn write_file_creates_parents_and_stays_inside() {
         let dir = tempfile::tempdir().unwrap();
@@ -513,6 +522,8 @@ mod tests {
         assert!(write_file(root, "big", &big).is_err());
     }
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn write_file_never_creates_through_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -616,6 +627,8 @@ mod tests {
         assert_eq!(e.code, ErrorCode::NotFound);
     }
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn edits_stay_inside_the_root() {
         let root = tempfile::tempdir().unwrap();

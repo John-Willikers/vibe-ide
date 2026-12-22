@@ -4,7 +4,7 @@
 //! Every test gets its own temp dir holding the state dir and the projects
 //! root, so nothing touches the real `~/.vibe` or `~/vibed`. Git is pointed
 //! at an empty global config, as in vibe-core's tests.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -328,7 +328,8 @@ async fn handshake_returns_welcome_and_ping_pongs() {
             default_agent,
         } => {
             assert_eq!(version, PROTOCOL_VERSION);
-            assert_eq!(daemon_version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(daemon_version, vibed::vibe_build_info().semver());
+            assert!(daemon_version.starts_with(env!("CARGO_PKG_VERSION")));
             assert!(!host.is_empty());
             assert_eq!(projects_root, d.dirs.root().to_string_lossy());
             assert_eq!(default_agent, "fake");

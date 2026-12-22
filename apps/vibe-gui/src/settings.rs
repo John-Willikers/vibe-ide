@@ -27,20 +27,75 @@ pub enum DiffLayout {
 }
 
 /// Where the GUI connects.
+///
+/// Stored as `{"kind": "local"}` or `{"kind": "remote", "host": …}`; a WSL
+/// distro is a remote "host" named `wsl:<distro>` ([`WSL_PREFIX`]), in
+/// `last_host` and in `recent_hosts` alike, so older GUIs still load the
+/// file (they would try `wsl:<distro>` over ssh, and fail harmlessly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "host", rename_all = "lowercase")]
+#[serde(from = "StoredHost", into = "StoredHost")]
 pub enum HostChoice {
     /// The daemon on this computer (default state dir).
     Local,
     /// The daemon on an ssh host.
     Remote(String),
+    /// The daemon inside a WSL distro on this computer (Windows).
+    Wsl(String),
+}
+
+/// Prefix of a WSL distro in `recent_hosts` and `last_host`.
+pub const WSL_PREFIX: &str = "wsl:";
+
+/// [`HostChoice`] as gui.json has always spelled it.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "host", rename_all = "lowercase")]
+enum StoredHost {
+    Local,
+    Remote(String),
+}
+
+impl From<StoredHost> for HostChoice {
+    fn from(s: StoredHost) -> Self {
+        match s {
+            StoredHost::Local => HostChoice::Local,
+            StoredHost::Remote(h) => HostChoice::from_recent(&h),
+        }
+    }
+}
+
+impl From<HostChoice> for StoredHost {
+    fn from(c: HostChoice) -> Self {
+        match c.recent_key() {
+            Some(key) => StoredHost::Remote(key),
+            None => StoredHost::Local,
+        }
+    }
 }
 
 impl HostChoice {
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         match self {
-            HostChoice::Local => "This computer",
-            HostChoice::Remote(h) => h,
+            HostChoice::Local => "This computer".into(),
+            HostChoice::Remote(h) => h.clone(),
+            HostChoice::Wsl(d) => format!("WSL: {d}"),
+        }
+    }
+
+    /// The entry in `recent_hosts`: the ssh host, or `wsl:<distro>`.
+    /// `None` for this computer (never listed).
+    pub fn recent_key(&self) -> Option<String> {
+        match self {
+            HostChoice::Local => None,
+            HostChoice::Remote(h) => Some(h.clone()),
+            HostChoice::Wsl(d) => Some(format!("{WSL_PREFIX}{d}")),
+        }
+    }
+
+    /// The choice a `recent_hosts` entry stands for.
+    pub fn from_recent(key: &str) -> Self {
+        match key.strip_prefix(WSL_PREFIX) {
+            Some(d) if !d.is_empty() => HostChoice::Wsl(d.to_string()),
+            _ => HostChoice::Remote(key.to_string()),
         }
     }
 }
@@ -291,7 +346,8 @@ pub struct Settings {
     pub diff_layout: DiffLayout,
     /// The host chosen last; preselected in the host picker.
     pub last_host: Option<HostChoice>,
-    /// Remote hosts connected to, most recent first.
+    /// Remote hosts connected to, most recent first ([`HostChoice::recent_key`]:
+    /// ssh hosts and `wsl:<distro>`).
     pub recent_hosts: Vec<String>,
     /// Push-to-talk in the chat composer: where speech becomes text.
     pub voice: vibe_voice::VoiceConfig,
@@ -429,20 +485,21 @@ impl Settings {
     }
 
     /// Record a connection to `choice`: it becomes the last host, and a
-    /// remote host moves to the front of the recent list.
+    /// remote host or WSL distro moves to the front of the recent list.
     pub fn remember(&mut self, choice: &HostChoice) {
-        if let HostChoice::Remote(h) = choice {
-            self.recent_hosts.retain(|r| r != h);
-            self.recent_hosts.insert(0, h.clone());
+        if let Some(key) = choice.recent_key() {
+            self.recent_hosts.retain(|r| *r != key);
+            self.recent_hosts.insert(0, key);
             self.recent_hosts.truncate(MAX_RECENT);
         }
         self.last_host = Some(choice.clone());
     }
 
-    /// Drop `host` from the recent list (and as the last host).
+    /// Drop `host` (a `recent_hosts` entry) from the recent list (and as
+    /// the last host).
     pub fn forget_host(&mut self, host: &str) {
         self.recent_hosts.retain(|h| h != host);
-        if self.last_host == Some(HostChoice::Remote(host.to_string())) {
+        if self.last_host == Some(HostChoice::from_recent(host)) {
             self.last_host = None;
         }
     }
@@ -698,6 +755,52 @@ mod tests {
         assert!(s.usage.show_pill, "missing keys default");
         let back: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn wsl_distros_are_remembered_as_prefixed_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        let wsl = HostChoice::Wsl("Ubuntu-24.04".into());
+        Settings::update_at(&p, |s| {
+            s.remember(&HostChoice::Remote("box".into()));
+            s.remember(&wsl);
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        // The shape older GUIs read: a remote host named `wsl:<distro>`.
+        assert_eq!(
+            v["recent_hosts"],
+            serde_json::json!(["wsl:Ubuntu-24.04", "box"])
+        );
+        assert_eq!(
+            v["last_host"],
+            serde_json::json!({"kind": "remote", "host": "wsl:Ubuntu-24.04"})
+        );
+        let s = Settings::load_from(&p);
+        assert_eq!(s.last_host, Some(wsl.clone()));
+        assert_eq!(HostChoice::from_recent(&s.recent_hosts[0]), wsl);
+        assert_eq!(
+            HostChoice::from_recent("box"),
+            HostChoice::Remote("box".into())
+        );
+        assert_eq!(wsl.label(), "WSL: Ubuntu-24.04");
+        // Old files still load as they were.
+        std::fs::write(
+            &p,
+            br#"{"last_host": {"kind": "remote", "host": "devbox"}, "recent_hosts": ["devbox"]}"#,
+        )
+        .unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.last_host, Some(HostChoice::Remote("devbox".into())));
+        std::fs::write(&p, br#"{"last_host": {"kind": "local"}}"#).unwrap();
+        assert_eq!(Settings::load_from(&p).last_host, Some(HostChoice::Local));
+        // Forgetting the distro clears it as the last host too.
+        let mut s = Settings::default();
+        s.remember(&wsl);
+        s.forget_host("wsl:Ubuntu-24.04");
+        assert!(s.recent_hosts.is_empty());
+        assert_eq!(s.last_host, None);
     }
 
     #[test]

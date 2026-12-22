@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use tokio::signal::unix::{SignalKind, signal};
 use vibe_core::Config;
 
 #[derive(Debug, Parser)]
@@ -27,9 +26,9 @@ enum Cmd {
     Serve,
     /// Bridge stdin/stdout to the daemon socket, starting the daemon if needed.
     Attach,
-    /// Shut the running daemon down gracefully (SIGTERM; sessions are
-    /// saved and come back as Exited) and wait up to 5 s for it to exit.
-    /// Succeeds when no daemon is running.
+    /// Shut the running daemon down gracefully (SIGTERM, or its stop event
+    /// on Windows; sessions are saved and come back as Exited) and wait up
+    /// to 5 s for it to exit. Succeeds when no daemon is running.
     Stop,
     /// Agent command hook: forward a Claude Code hook's stdin to the
     /// daemon (registered by the daemon itself; not for interactive use).
@@ -101,20 +100,52 @@ fn serve(state_dir: PathBuf) -> anyhow::Result<()> {
             server.socket_path().display(),
             std::process::id()
         );
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        server
-            .run(async move {
-                tokio::select! {
-                    _ = sigint.recv() => {}
-                    _ = sigterm.recv() => {}
-                }
-            })
-            .await?;
+        let shutdown = shutdown_signal(&state_dir)?;
+        server.run(shutdown).await?;
         eprintln!("vibed: shut down");
         anyhow::Ok(())
     })?;
     // Blocking threads (e.g. PTY readers) must not keep the process alive.
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
     Ok(())
+}
+
+/// Resolves when the daemon should shut down: SIGINT or SIGTERM.
+#[cfg(unix)]
+fn shutdown_signal(
+    _state_dir: &std::path::Path,
+) -> anyhow::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+    })
+}
+
+/// Resolves when the daemon should shut down: Ctrl+C (in a console), or
+/// `vibed stop` setting the state dir's stop event.
+#[cfg(windows)]
+fn shutdown_signal(
+    state_dir: &std::path::Path,
+) -> anyhow::Result<impl std::future::Future<Output = ()>> {
+    let event = vibed::lock::StopEvent::create(state_dir)?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    // A plain thread: it blocks until the event is set and must not hold
+    // up the runtime's shutdown.
+    std::thread::Builder::new()
+        .name("vibed-stop-event".into())
+        .spawn(move || {
+            event.wait();
+            let _ = tx.send(());
+        })?;
+    Ok(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = rx => {}
+        }
+    })
 }

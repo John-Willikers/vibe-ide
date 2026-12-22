@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,6 +63,8 @@ pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 /// Flags that run Claude Code headless for the conversation view, before
 /// the agent's own (resume) arguments, then [`chat_permission_args`].
+/// Those in [`OPTIONAL_CHAT_ARGS`] are left out for a Claude Code too old
+/// to know them (it would exit with "unknown option").
 pub const CHAT_ARGS: [&str; 9] = [
     "-p",
     "--input-format",
@@ -75,6 +76,8 @@ pub const CHAT_ARGS: [&str; 9] = [
     "--replay-user-messages",
     "--forward-subagent-text",
 ];
+/// Newer [`CHAT_ARGS`]: passed only when the agent's `--help` lists them.
+pub const OPTIONAL_CHAT_ARGS: [&str; 1] = ["--forward-subagent-text"];
 /// The MCP server (`vibed permission-mcp`) answering the chat view's
 /// permission prompts; Claude names its tool `mcp__vibe-ide__approve`.
 pub const PERMISSION_SERVER: &str = "vibe-ide";
@@ -669,9 +672,7 @@ impl SessionManager {
     /// why not.
     pub fn agent_availability(&self, spec: &AgentSpec) -> (bool, Option<String>) {
         if Path::new(&spec.command).is_absolute() {
-            use std::os::unix::fs::PermissionsExt;
-            let ok = fs::metadata(&spec.command)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+            let ok = crate::agent_env::is_executable(Path::new(&spec.command), cfg!(windows));
             return if ok {
                 (true, None)
             } else {
@@ -1904,8 +1905,15 @@ impl SessionManager {
             .and_then(|h| h.command.first())
             .map(String::as_str);
         let permission_args = chat_permission_args(vibed);
+        let base: Vec<String> = CHAT_ARGS
+            .iter()
+            .filter(|a| {
+                !OPTIONAL_CHAT_ARGS.contains(a) || crate::agent_env::supports_flag(&command, a)
+            })
+            .map(|a| a.to_string())
+            .collect();
         let chat_args = |resume: bool| {
-            let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
+            let mut args = base.clone();
             args.extend(permission_args.iter().cloned());
             args.extend(spec.render_args(&r.id, resume, &r.extra_args));
             args.extend(hook_args.iter().cloned());
@@ -2154,25 +2162,34 @@ fn load_archive(path: &Path) -> Result<ArchiveFile> {
     }
 }
 
-/// 32 random bytes from the OS, hex-encoded.
+/// 244 random bits from the OS (two v4 UUIDs), hex-encoded.
 fn new_token() -> Result<String> {
-    let mut bytes = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    ))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// `mkdir -p` with new directories (and the leaf) owner-only.
+/// `mkdir -p` with new directories (and the leaf) owner-only. On Windows
+/// a plain `mkdir -p`: the dirs live in the user's profile, which other
+/// users can't read.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)?;
     Ok(())
 }
 

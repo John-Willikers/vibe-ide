@@ -1,5 +1,6 @@
-//! The host picker's data: `~/.ssh/config` hosts, the picker's entry list
-//! and which entry starts selected, and the reconnect backoff.
+//! The host picker's data: `~/.ssh/config` hosts, WSL distros, the
+//! picker's entry list and which entry starts selected, and the reconnect
+//! backoff.
 
 use std::time::Duration;
 
@@ -41,15 +42,61 @@ pub fn ssh_config_hosts(text: &str) -> Vec<String> {
     hosts
 }
 
+/// WSL distros that are Docker Desktop's internals, not a place for code.
+const HIDDEN_DISTROS: [&str; 2] = ["docker-desktop", "docker-desktop-data"];
+
+/// Distro names from `wsl.exe -l -q`: UTF-16LE (with or without a BOM; or
+/// UTF-8 when `WSL_UTF8=1` is set), one per line, CRLF, with blank lines
+/// and stray NULs. Docker Desktop's own distros are left out.
+pub fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
+    // UTF-16 if it starts with its BOM or has NULs (ASCII high bytes).
+    let utf16 = bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0);
+    let text = if utf16 {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let name = line.trim_matches(|c: char| c == '\u{feff}' || c == '\0' || c.is_whitespace());
+        if name.is_empty()
+            || HIDDEN_DISTROS.iter().any(|h| name.eq_ignore_ascii_case(h))
+            || out.iter().any(|d| d == name)
+        {
+            continue;
+        }
+        out.push(name.to_string());
+    }
+    out
+}
+
 /// The picker's entries: "This computer" first when `local` is offered,
-/// then recent hosts (most recent first), then the other ssh config hosts.
-pub fn picker_entries(local: bool, recent: &[String], config: &[String]) -> Vec<HostChoice> {
+/// then recent hosts (most recent first), then the other WSL distros, then
+/// the other ssh config hosts. A recent WSL distro is listed only while it
+/// is installed (in `wsl`).
+pub fn picker_entries(
+    local: bool,
+    recent: &[String],
+    wsl: &[String],
+    config: &[String],
+) -> Vec<HostChoice> {
     let mut out = Vec::new();
     if local {
         out.push(HostChoice::Local);
     }
-    for h in recent.iter().chain(config) {
-        let c = HostChoice::Remote(h.clone());
+    let recent = recent
+        .iter()
+        .map(|r| HostChoice::from_recent(r))
+        .filter(|c| !matches!(c, HostChoice::Wsl(d) if !wsl.contains(d)));
+    let wsl = wsl.iter().map(|d| HostChoice::Wsl(d.clone()));
+    let config = config.iter().map(|h| HostChoice::Remote(h.clone()));
+    for c in recent.chain(wsl).chain(config) {
         if !out.contains(&c) {
             out.push(c);
         }
@@ -112,13 +159,68 @@ Match host foo
     fn entries_and_preselection() {
         let recent = vec!["b".to_string(), "a".to_string()];
         let config = vec!["a".to_string(), "c".to_string()];
-        let e = picker_entries(true, &recent, &config);
+        let e = picker_entries(true, &recent, &[], &config);
         let r = |h: &str| HostChoice::Remote(h.into());
         assert_eq!(e, [HostChoice::Local, r("b"), r("a"), r("c")]);
-        assert_eq!(picker_entries(false, &recent, &[])[0], r("b"));
+        assert_eq!(picker_entries(false, &recent, &[], &[])[0], r("b"));
         assert_eq!(preselect(&e, Some(&r("a"))), 2);
         assert_eq!(preselect(&e, Some(&r("gone"))), 0);
         assert_eq!(preselect(&e, None), 0);
+    }
+
+    #[test]
+    fn wsl_entries_follow_the_recent_hosts() {
+        let w = |d: &str| HostChoice::Wsl(d.into());
+        let r = |h: &str| HostChoice::Remote(h.into());
+        let recent = ["wsl:Debian", "box", "wsl:Gone"].map(String::from);
+        let wsl = ["Ubuntu", "Debian"].map(String::from);
+        let config = ["box", "gpu"].map(String::from);
+        let e = picker_entries(true, &recent, &wsl, &config);
+        // The uninstalled `Gone` is dropped; Debian stays where recents put it.
+        assert_eq!(
+            e,
+            [
+                HostChoice::Local,
+                w("Debian"),
+                r("box"),
+                w("Ubuntu"),
+                r("gpu")
+            ]
+        );
+        assert_eq!(preselect(&e, Some(&w("Ubuntu"))), 3);
+        // No WSL (or not listed yet): no WSL entries at all.
+        assert_eq!(
+            picker_entries(true, &recent, &[], &[]),
+            [HostChoice::Local, r("box")]
+        );
+    }
+
+    fn utf16(text: &str, bom: bool) -> Vec<u8> {
+        let mut out = if bom { vec![0xff, 0xfe] } else { Vec::new() };
+        out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        out
+    }
+
+    #[test]
+    fn wsl_list_parses_utf16() {
+        let want = ["Ubuntu-24.04", "Debian"];
+        let listing = "Ubuntu-24.04\r\ndocker-desktop\r\n\r\nDebian\r\ndocker-desktop-data\r\n";
+        assert_eq!(parse_wsl_list(&utf16(listing, false)), want);
+        assert_eq!(parse_wsl_list(&utf16(listing, true)), want);
+        // `WSL_UTF8=1`, and stray NULs / a BOM inside the text.
+        assert_eq!(parse_wsl_list(listing.as_bytes()), want);
+        assert_eq!(
+            parse_wsl_list(&utf16("\u{feff}Ubuntu\0\r\n\r\n", false)),
+            ["Ubuntu"]
+        );
+        // Nothing installed / empty output / only Docker's.
+        assert!(parse_wsl_list(b"").is_empty());
+        assert!(parse_wsl_list(&utf16("\r\n", true)).is_empty());
+        assert!(parse_wsl_list(&utf16("docker-desktop\r\n", true)).is_empty());
+        // An odd trailing byte doesn't break it.
+        let mut odd = utf16("Arch\r\n", false);
+        odd.push(0);
+        assert_eq!(parse_wsl_list(&odd), ["Arch"]);
     }
 
     #[test]
