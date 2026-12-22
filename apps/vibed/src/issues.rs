@@ -386,6 +386,13 @@ fn session_prompt(
          don't close issues or push yourself.",
         closes.join(", ")
     ));
+    out.push_str(
+        "\n\nThe issues' task lists are this session's plan, shown live in the Plan tab. Call \
+         get_plan (the vibe-session tools) before you start, tick each task with complete_task \
+         as soon as it is really done, and record small side work you do along the way with \
+         add_found_task (not new issues). Don't write plan or progress Markdown files: the \
+         issues are the plan.",
+    );
     out
 }
 
@@ -667,6 +674,9 @@ mod tests {
         assert!(p.prompt.contains("part of epic #10: Epic"));
         assert!(p.prompt.contains("it works"));
         assert!(p.prompt.contains("closes #12 on GitHub"));
+        assert!(p.prompt.contains("Call get_plan"));
+        assert!(p.prompt.contains("add_found_task"));
+        assert!(p.prompt.ends_with("the issues are the plan."));
     }
 
     #[test]

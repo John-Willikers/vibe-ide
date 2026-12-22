@@ -89,6 +89,19 @@ over any general instructions about branching workflows."
     )
 }
 
+/// Name of a session's plan tool server in `--mcp-config` (its tools show
+/// up to Claude as `mcp__vibe-session__<tool>`).
+pub const SESSION_MCP_SERVER: &str = "vibe-session";
+
+/// The system prompt added for a session started from GitHub issues (with
+/// its plan tool server): the issues' task lists are the plan.
+pub const SESSION_PLAN_PROMPT: &str = "This session works on GitHub issues, and its plan is their \
+task lists, which the user watches live in the Vibe IDE's Plan tab. Use the vibe-session tools: \
+call get_plan before you start; call complete_task as soon as each task is really done (not \
+before, and not in a batch at the end); record small side work the issues don't list (a bug \
+fixed in passing, a follow-up) with add_found_task instead of opening new issues. Don't write \
+plan or progress Markdown files (such as project-plans/*.md): the issues are the plan.";
+
 /// How a session runs an agent (`protocol = "..."` in config.toml).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

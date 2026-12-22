@@ -1277,6 +1277,7 @@ fn hooked_agents_get_settings_env_and_a_token_on_every_start() {
     let sm = sm.with_hooks(HookSetup {
         command: vec!["/opt/vibe dir/vibed".into(), "hook".into()],
         socket: "/run/hooks.sock".into(),
+        session_mcp: vec!["/opt/vibe dir/vibed".into(), "session-mcp".into()],
     });
     let info = sm
         .create(
@@ -1366,11 +1367,81 @@ fn hooked_agents_get_settings_env_and_a_token_on_every_start() {
 }
 
 #[test]
+fn issue_sessions_get_the_plan_tool_server_on_every_start() {
+    let fx = Fixture::new();
+    let sm = fx.manager().with_hooks(HookSetup {
+        command: vec!["/x/vibed".into(), "hook".into()],
+        socket: "/run/h.sock".into(),
+        session_mcp: vec![
+            "/x/vibed".into(),
+            "session-mcp".into(),
+            "--socket".into(),
+            "/run/d.sock".into(),
+        ],
+    });
+    let args_of = |line: &str| {
+        line.trim_start_matches("HOOKED:")
+            .split('|')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    // Not from an issue: no plan tool.
+    let plain = sm.create("proj", opts("hooked")).unwrap();
+    wait_output(&sm, &plain.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &plain.id)).into_owned();
+    assert!(!out.contains("--mcp-config"), "{out}");
+
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                issues: vec![12, 10],
+                prompt: Some("do it".into()),
+                ..opts("hooked")
+            },
+        )
+        .unwrap();
+    wait_output(&sm, &info.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    let args = args_of(out.lines().find(|l| l.contains("HOOKED:")).unwrap());
+    let config = format!(
+        r#"--mcp-config={{"mcpServers":{{"vibe-session":{{"type":"stdio","command":"/x/vibed","args":["session-mcp","--socket","/run/d.sock","--session","{}"]}}}}}}"#,
+        info.id
+    );
+    assert!(args.contains(&config), "{args}");
+    assert!(args.contains("--allowedTools=mcp__vibe-session "), "{args}");
+    assert!(
+        args.contains("--append-system-prompt This session works on GitHub issues"),
+        "{args}"
+    );
+    assert!(
+        !args.contains("--strict-mcp-config"),
+        "the user's servers stay"
+    );
+    assert!(args.ends_with(" -- do it"), "{args}");
+
+    // Resume: registered again.
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    wait_until("second start", || {
+        String::from_utf8_lossy(&full_output(&sm, &info.id))
+            .matches("HOOKED:")
+            .count()
+            == 2
+    });
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    let args = args_of(out.lines().rfind(|l| l.contains("HOOKED:")).unwrap());
+    assert!(args.contains(&config), "{args}");
+}
+
+#[test]
 fn archive_prefers_the_hook_title_and_merge_bookkeeping_keeps_hook_state() {
     let fx = Fixture::new();
     let sm = fx.manager().with_hooks(HookSetup {
         command: vec!["/x/vibed".into(), "hook".into()],
         socket: "/run/h.sock".into(),
+        session_mcp: Vec::new(),
     });
     let s = sm.create("proj", opts("hooked")).unwrap();
     wait_output(&sm, &s.id, "HOOKED:");

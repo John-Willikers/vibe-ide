@@ -26,9 +26,9 @@ use vibe_proto::{DraftSize, IssueDraft, SpikeStatus};
 
 /// The `initialize`-handshake protocol revisions this server speaks,
 /// oldest first. A client asking for another one gets the newest.
-const SUPPORTED: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+pub(crate) const SUPPORTED: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 /// Protocol revision answered when the client asks for one we don't know.
-const LATEST: &str = SUPPORTED[SUPPORTED.len() - 1];
+pub(crate) const LATEST: &str = SUPPORTED[SUPPORTED.len() - 1];
 /// Largest file `add_spike_findings` keeps.
 pub const MAX_SPIKE_FILE: u64 = 5 * 1024 * 1024;
 /// Files per `add_spike_findings` call.
@@ -583,11 +583,11 @@ impl Server {
     }
 }
 
-fn ok(id: Value, result: Value) -> Value {
+pub(crate) fn ok(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn error(id: Value, code: i64, message: &str) -> Value {
+pub(crate) fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 

@@ -1,0 +1,359 @@
+//! End to end: a session started from GitHub issues, its live plan and the
+//! plan tool server (`vibed session-mcp`), against an in-process `vibed`
+//! and a fake `gh` on `PATH` that keeps each issue's JSON in a file (GET
+//! prints it, PATCH rewrites its body).
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use vibe_proto::{ClientMsg, ServerMsg, SessionPlan};
+use vibe_transport::{Client, ClientEvent, Events};
+
+const T: Duration = Duration::from_secs(20);
+
+const FAKE_AGENT: &str = "#!/bin/sh\nexec cat\n";
+
+/// Like the fake in `session_plan`'s unit tests.
+const FAKE_GH: &str = r#"#!/bin/sh
+D=$(dirname "$0")
+M=GET; E=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) M="$2"; shift ;;
+    -H|--hostname) shift ;;
+    --input) shift ;;
+    repos/*) E="$1" ;;
+  esac
+  shift
+done
+N=${E##*/}
+F="$D/issue-$N.json"
+[ -f "$F" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+case "$M" in
+  GET) cat "$F" ;;
+  PATCH)
+    cat > "$D/patch"
+    cat "$D/head-$N" > "$F"
+    printf ',' >> "$F"
+    tail -c +2 "$D/patch" >> "$F"
+    echo '{}' ;;
+esac
+"#;
+
+struct Dirs {
+    tmp: TempDir,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let d = Self { tmp };
+        std::fs::create_dir_all(d.state()).unwrap();
+        std::fs::create_dir_all(d.bin()).unwrap();
+        let write_exe = |path: PathBuf, text: &str| {
+            std::fs::write(&path, text).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exe(d.bin().join("gh"), FAKE_GH);
+        write_exe(d.tmp.path().join("agent"), FAKE_AGENT);
+        // SAFETY: set before any thread of ours reads the environment (one
+        // test in this file).
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            std::env::set_var("VIBED_UPDATES", "off");
+            let path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{path}", d.bin().display()));
+        }
+        let config = format!(
+            r#"projects_root = "{root}"
+default_agent = "fake"
+auto_title = false
+trust_projects = false
+
+[agents.fake]
+command = "{agent}"
+args = []
+hooks = "claude"
+"#,
+            root = d.tmp.path().join("projects").display(),
+            agent = d.tmp.path().join("agent").display(),
+        );
+        std::fs::write(d.state().join("config.toml"), config).unwrap();
+        d
+    }
+
+    fn state(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.tmp.path().join("bin")
+    }
+
+    /// Put issue `n` on the fake GitHub.
+    fn issue(&self, n: u64, title: &str, parent: Option<u64>, body: &str) {
+        let mut head = json!({
+            "number": n, "id": 9000 + n, "title": title, "state": "open",
+            "html_url": format!("https://github.com/o/r/issues/{n}"),
+        });
+        if let Some(p) = parent {
+            head["parent_issue_url"] =
+                format!("https://api.github.com/repos/o/r/issues/{p}").into();
+        }
+        let head = head.to_string();
+        std::fs::write(
+            self.bin().join(format!("head-{n}")),
+            &head[..head.len() - 1],
+        )
+        .unwrap();
+        let mut full: Value = serde_json::from_str(&head).unwrap();
+        full["body"] = body.into();
+        std::fs::write(self.bin().join(format!("issue-{n}.json")), full.to_string()).unwrap();
+    }
+
+    fn body(&self, n: u64) -> String {
+        let text = std::fs::read_to_string(self.bin().join(format!("issue-{n}.json"))).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        v["body"].as_str().unwrap().to_string()
+    }
+}
+
+struct Daemon {
+    stop: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<anyhow::Result<()>>>,
+    sock: PathBuf,
+}
+
+impl Daemon {
+    async fn start(dirs: &Dirs) -> Self {
+        let server = vibed::Server::bind(&dirs.state()).await.unwrap();
+        let server = server
+            .with_poll_interval(Duration::from_millis(200))
+            .with_hook_exe(Some(PathBuf::from(env!("CARGO_BIN_EXE_vibed"))))
+            .with_claude_config(None)
+            .with_transcript_root(None);
+        let sock = server.socket_path().to_path_buf();
+        let (stop, rx) = oneshot::channel();
+        let join = tokio::spawn(server.run(async {
+            let _ = rx.await;
+        }));
+        Self {
+            stop: Some(stop),
+            join: Some(join),
+            sock,
+        }
+    }
+
+    async fn client(&self) -> (Client, Events) {
+        let c = Client::connect_unix(&self.sock).await.unwrap();
+        let ev = c.events().unwrap();
+        c.handshake().await.unwrap();
+        (c, ev)
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(T, self.join.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The first pushed plan `want` accepts.
+async fn pushed(ev: &mut Events, want: impl Fn(&SessionPlan) -> bool) -> SessionPlan {
+    let deadline = Instant::now() + T;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::SessionPlanChanged(p)))) if want(&p) => {
+                return *p;
+            }
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => panic!("timed out waiting for a plan push"),
+        }
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Talk MCP to `vibed session-mcp` for `session`: the replies to `calls`
+/// (tool name, arguments), after the handshake.
+fn mcp(sock: &Path, session: &str, calls: &[(&str, Value)]) -> Vec<Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vibed"))
+        .args(["session-mcp", "--socket"])
+        .arg(sock)
+        .args(["--session", session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |v: Value| {
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut read = || {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    send(
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    );
+    assert_eq!(read()["result"]["serverInfo"]["name"], "vibe-session");
+    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut out = Vec::new();
+    for (i, (name, args)) in calls.iter().enumerate() {
+        send(
+            json!({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": name, "arguments": args}}),
+        );
+        out.push(read()["result"].clone());
+    }
+    drop(stdin);
+    child.wait().unwrap();
+    out
+}
+
+fn text(result: &Value) -> &str {
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issue_sessions_plan_is_read_ticked_and_written_back() {
+    let dirs = Dirs::new();
+    dirs.issue(
+        10,
+        "Epic",
+        None,
+        "## Goal\nAll of it.\n\n<!-- vibe:plan thread=t1 draft=d1 -->",
+    );
+    dirs.issue(
+        11,
+        "Parser",
+        Some(10),
+        "## Tasks\n- [ ] Parse\n  - [ ] Nested\n- [ ] Test\n\n<!-- vibe:plan thread=t1 draft=d2 -->",
+    );
+
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    let r = c
+        .request(ClientMsg::CreateProject { name: "p".into() })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::ProjectOpened(_)), "{r:?}");
+    drop(c);
+    daemon.shutdown().await;
+    let project = dirs.tmp.path().join("projects/p");
+    git(
+        &project,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+
+    // A whole-epic session, made the way StartIssueSession makes it.
+    let sid = {
+        let config = vibe_core::Config::load(&dirs.state()).unwrap();
+        let git_be = Arc::new(vibe_git::CliGit);
+        let projects =
+            Arc::new(vibe_core::ProjectManager::new(config.clone(), git_be.clone()).unwrap());
+        let sessions = vibe_core::SessionManager::new(config, projects, git_be).unwrap();
+        let info = sessions
+            .create(
+                "p",
+                vibe_core::CreateOpts {
+                    issues: vec![11, 10],
+                    title: Some("#10 Epic".into()),
+                    ..vibe_core::CreateOpts::default()
+                },
+            )
+            .unwrap();
+        sessions.shutdown();
+        info.id
+    };
+
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut ev) = daemon.client().await;
+    let plan = match c
+        .request(ClientMsg::GetSessionPlan {
+            session_id: sid.clone(),
+            refresh: true,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::SessionPlan(p) => *p,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(plan.error, None);
+    let order: Vec<u64> = plan.items.iter().map(|i| i.number).collect();
+    assert_eq!(order, [10, 11], "the epic first");
+    assert_eq!(plan.progress(), (0, 3));
+    assert_eq!(plan.items[1].tasks[1].depth, 1);
+
+    // The agent's tool server.
+    let sock = daemon.sock.clone();
+    let id = sid.clone();
+    let replies = tokio::task::spawn_blocking(move || {
+        mcp(
+            &sock,
+            &id,
+            &[
+                ("get_plan", json!({})),
+                ("complete_task", json!({"issue": 11, "task": 2})),
+                (
+                    "add_found_task",
+                    json!({"issue": 11, "text": "Fix a typo in the README", "done": true}),
+                ),
+                ("complete_task", json!({"issue": 12, "task": 1})),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    let got = text(&replies[0]);
+    assert!(got.contains("#11 Parser (open, sub-issue of #10)"), "{got}");
+    assert!(got.contains("     2. [ ] Nested"), "{got}");
+    assert_eq!(replies[1]["isError"], false, "{}", replies[1]);
+    assert!(text(&replies[1]).starts_with("Ticked #11 task 2 \"Nested\""));
+    assert_eq!(replies[2]["isError"], false, "{}", replies[2]);
+    assert_eq!(replies[3]["isError"], true);
+    assert!(text(&replies[3]).contains("isn't one of this session's issues"));
+
+    // Pushed to clients; on GitHub once synced.
+    let synced = pushed(&mut ev, |p| {
+        let i = &p.items[1];
+        i.tasks[1].done && i.found.len() == 1 && i.found.iter().chain(&i.tasks).all(|t| t.synced)
+    })
+    .await;
+    assert_eq!(synced.progress(), (2, 4));
+    assert_eq!(
+        dirs.body(11),
+        "## Tasks\n- [ ] Parse\n  - [x] Nested\n- [ ] Test\n\n## Found along the way\n\n- [x] Fix a typo in the README\n\n<!-- vibe:plan thread=t1 draft=d2 -->"
+    );
+    drop(c);
+    daemon.shutdown().await;
+}
