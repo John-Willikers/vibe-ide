@@ -75,12 +75,14 @@ run = { unix = "sh {plugin_dir}/scripts/unity.sh open {worktree}", windows = "po
 suggest = "editor"
 
 # ▶ Run: enter Play mode in the open Editor (needs the Unity Pipeline
-# package in the project, like Claude's Unity tools).
+# package in the project, like Claude's Unity tools). `scene` (a path like
+# Assets/Scenes/Main.unity) is opened first; empty plays the open scene.
 [[run_module]]
 name = "unity-play"
-describe = "Enter Play mode in the open Editor"
+describe = "Open a scene (optional) in the open Editor and enter Play mode"
 run_on = "host"
-run = "unity command --project-path {worktree} editor.playmode start"
+run = { unix = "sh {plugin_dir}/scripts/unity.sh play {worktree} {target.scene}", windows = "powershell -NoProfile -ExecutionPolicy Bypass -File {plugin_dir}\\scripts\\unity.ps1 play {worktree} {target.scene}" }
+defaults = { scene = "" }
 suggest = "play"
 
 # ▶ Run: build a player in batch mode. `build_target` and `output` default
@@ -110,6 +112,7 @@ name = "unity-pipeline"
 describe = "Add the Unity Pipeline package (Claude's Unity tools and Play need it)"
 run_on = "host"
 run = "unity pipeline install --project-path {worktree}"
+suggest = "pipeline"
 
 # ▶ Run: Git hygiene for a Unity project. Adds what's missing from Unity's
 # .gitignore and the Git LFS rules for binary assets (.gitattributes), and

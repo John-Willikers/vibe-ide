@@ -96,6 +96,84 @@ build) without holding a tool call open.
 - The ▶ Run **tests** target (`unity test`, batch mode) can't run while the
   Editor has the project open; it's for when the Editor is closed.
 
+## Run targets (`.vibe/run.toml`)
+
+The ▶ Run view's targets live in `.vibe/run.toml` at the repository root.
+Without that file the project gets the Unity plugin's suggested targets
+(`editor`, `play`, `build`, `tests`, `pipeline`, `git-setup`); once the file
+exists, **only its targets show**, so a new `run.toml` should keep the ones
+the user still wants. When asked to add or change a Unity target, write a
+`[[target]]` that uses one of these modules:
+
+| Module | Does | Parameters (default) |
+|---|---|---|
+| `unity-editor` | Opens the project in its Editor version and waits until it's ready | none |
+| `unity-play` | Opens `scene` in the open Editor (if set), then enters Play mode | `scene`: a path like `Assets/Scenes/Main.unity` (`""`: the scene already open) |
+| `unity-build` | Builds a player in batch mode (Editor closed) | `build_target`: a Unity build target such as `StandaloneWindows64` (`"auto"`: this computer's desktop player); `output`: the player's path (`"auto"`: `Builds/<target>/<productName>`) |
+| `unity-test` | Runs the Unity Test Framework tests in batch mode (Editor closed) | `mode`: `EditMode` or `PlayMode` (`"EditMode"`); `results`: the results file (`"Logs/test-results.xml"`) |
+| `unity-pipeline` | Adds the Unity Pipeline package (`com.unity.pipeline`) | none (the user must have run `unity auth login`) |
+| `unity-git-setup` | Adds Unity's `.gitignore` and the Git LFS rules | none |
+
+Rules (the Run view refuses a target that breaks one, and says why):
+
+- A target has a `name` and a `module`, plus only that module's
+  parameters from the table, and optionally `env = { KEY = "value" }`.
+  **Unknown keys are refused** (`scene` on a `unity-build` target, a typo
+  such as `scenes`...).
+- A target using a module **may not set `build`, `run`, `image`,
+  `dockerfile`, `setup`, `ports` or `artifacts`**: the module brings its
+  own command.
+- **All of these are host targets** (they run on the user's computer, where
+  Unity is): don't set `run_on`, or set it to `"host"`.
+- **Names use only letters, digits, `-`, `_` and `.`** (no spaces), and are
+  unique in the file.
+- `scene` is a path relative to the project, starting with `Assets/` and
+  ending in `.unity`, with `/` (never `\`), and the scene must exist: check
+  the project's scenes (`find Assets -name '*.unity'`) rather than guessing.
+
+One Play target per scene the user works in, next to the plain `play`:
+
+```toml
+[[target]]
+name = "editor"
+module = "unity-editor"
+
+[[target]]
+name = "play"
+module = "unity-play"
+
+[[target]]
+name = "play-main"
+module = "unity-play"
+scene = "Assets/Scenes/Main.unity"
+
+[[target]]
+name = "play-ai-sandbox"
+module = "unity-play"
+scene = "Assets/Scenes/AISandbox.unity"
+
+[[target]]
+name = "pipeline"
+module = "unity-pipeline"
+
+[[target]]
+name = "windows-build"
+module = "unity-build"
+build_target = "StandaloneWindows64"
+output = "Builds/Windows/MyGame.exe"
+
+[[target]]
+name = "playmode-tests"
+module = "unity-test"
+mode = "PlayMode"
+results = "Logs/playmode-results.xml"
+```
+
+`play` targets need the Editor open (the `editor` target) and the Pipeline
+package; when the project lacks it, `editor` warns and `play` fails, both
+pointing to the `pipeline` target. Opening a scene refuses to drop unsaved
+changes in the open one: save them first (`scene` → `save`).
+
 ## Shell alternative
 
 The same Editor commands are available from the shell, which is faster for
