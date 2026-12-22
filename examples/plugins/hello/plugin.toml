@@ -1,0 +1,45 @@
+# A minimal Vibe IDE plugin. See docs/plugins.md for the format.
+schema = 1
+name = "hello"
+version = "0.1.0"
+description = "Example plugin: says hello from Claude, a Run module and the Setup view"
+homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/examples/plugins/hello"
+# Claude Code plugin folder (a `hello` skill and a tiny `hello` MCP server
+# in .mcp.json, run with node). Top-level keys go before the
+# first [table], or TOML puts them in that table.
+claude_plugin = "claude"
+
+# Suggested for projects that have a hello.txt at their root.
+[detect]
+files = ["hello.txt"]
+
+# Needs git on the host (it's there already wherever Vibe IDE runs).
+[[requires]]
+id = "git"
+label = "Git"
+check = ["git", "--version"]
+install.windows = "winget install -e --id Git.Git"
+install.macos = "xcode-select --install"
+install.linux = "sudo apt-get install -y git"
+
+# A Run module that prints the project's hello.txt, in a container.
+# Projects that enable the plugin (and have no .vibe/run.toml) get a
+# "hello" target using it.
+[[run_module]]
+name = "hello-print"
+describe = "Print the project's hello.txt"
+run_on = "server"
+image = "alpine:3"
+run = "cat {worktree}/hello.txt"
+suggest = "hello"
+
+# A Run module that runs straight on the daemon's machine, no Docker
+# (offered when Vibe IDE is connected to a daemon on the same computer).
+# `{target.greeting}` is a parameter: a target can set `greeting = "..."`.
+[[run_module]]
+name = "hello-host"
+describe = "Say hello on this machine, without a container"
+run_on = "host"
+run = "echo {target.greeting} from {target.name} in {worktree}"
+defaults = { greeting = "Hello" }
+suggest = "hello-host"

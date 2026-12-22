@@ -50,6 +50,9 @@ pub fn status(run: Option<&RunInfo>, client: &ClientPhase) -> (String, Tone) {
         (RunPhase::Running, RunPlace::Client) => {
             (format!("Building {t} on the server…"), Tone::Busy)
         }
+        (RunPhase::Running, RunPlace::Host) => {
+            (format!("{t} is running on this computer"), Tone::Good)
+        }
         (RunPhase::Ready, _) => match client {
             ClientPhase::Idle => (format!("{t} is built"), Tone::Good),
             ClientPhase::Downloading { done, total } => (
@@ -98,6 +101,26 @@ pub fn is_live(run: Option<&RunInfo>, client: &ClientPhase) -> bool {
             ClientPhase::Downloading { .. } | ClientPhase::Running
         ),
         _ => false,
+    }
+}
+
+/// Why host targets can't run over this connection: they'd start on the
+/// daemon's machine, where nobody sees them.
+pub const HOST_TARGET_REMOTE: &str = "Runs on the daemon's machine (run_on = \"host\"), so it's only offered when Vibe IDE is connected to a daemon on this computer.";
+
+/// Mark the profile's host targets unrunnable unless the daemon runs on
+/// this computer (`local`: a local or WSL connection, not ssh).
+pub fn gate_host_targets(profile: &mut RunProfileInfo, local: bool) {
+    if local {
+        return;
+    }
+    for t in profile
+        .targets
+        .iter_mut()
+        .filter(|t| t.run_on == RunPlace::Host)
+    {
+        t.error
+            .get_or_insert_with(|| HOST_TARGET_REMOTE.to_string());
     }
 }
 
@@ -306,6 +329,41 @@ mod tests {
         assert_eq!(pick_target(&p, Some("b")).as_deref(), Some("b"));
         assert_eq!(pick_target(&p, Some("bad")).as_deref(), Some("a"));
         assert_eq!(pick_target(&p, Some("gone")).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn host_targets_only_run_locally() {
+        let t = |name: &str, run_on| RunTargetInfo {
+            name: name.into(),
+            module: "unity-play".into(),
+            run_on,
+            summary: String::new(),
+            error: None,
+        };
+        let profile = RunProfileInfo {
+            session_id: "s".into(),
+            targets: vec![t("play", RunPlace::Host), t("web", RunPlace::Server)],
+            detected: true,
+            error: None,
+            disabled: None,
+        };
+        let mut local = profile.clone();
+        gate_host_targets(&mut local, true);
+        assert_eq!(local, profile);
+        assert_eq!(pick_target(&local, None).as_deref(), Some("play"));
+
+        let mut remote = profile;
+        gate_host_targets(&mut remote, false);
+        assert_eq!(remote.targets[0].error.as_deref(), Some(HOST_TARGET_REMOTE));
+        assert_eq!(remote.targets[1].error, None);
+        assert_eq!(pick_target(&remote, None).as_deref(), Some("web"));
+
+        let mut r = run(RunPhase::Running, RunPlace::Host);
+        r.target = "play".into();
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            ("play is running on this computer".into(), Tone::Good)
+        );
     }
 
     #[test]

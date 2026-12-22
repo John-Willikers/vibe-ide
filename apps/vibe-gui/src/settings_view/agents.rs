@@ -61,6 +61,7 @@ impl SettingsView {
         }
         self.agents.backend = backend;
         self.reset_claude();
+        self.plugins.reset();
         self.agents.list = None;
         self.agents.busy = false;
         self.agents.loading = false;

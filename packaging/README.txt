@@ -4,6 +4,9 @@ vibe-gui              the desktop app
 vibed (vibed.exe)     the daemon for local mode
 vibed-linux-x86_64,   the daemon for Linux servers; vibe-gui uploads the
 vibed-linux-aarch64   right one for you (keep them next to vibe-gui)
+plugins/              first-party plugins (Unity); the local vibed installs
+                      them on first start (enable them per project in
+                      Settings > Plugins)
 
 Remote (any OS): start Vibe IDE and pick a host, or run
   vibe-gui --remote <ssh-host>

@@ -34,6 +34,7 @@ pub mod plan_mcp;
 mod plan_prompts;
 mod plans;
 mod platform;
+mod plugins;
 pub mod run_launch;
 mod runs;
 pub mod server;

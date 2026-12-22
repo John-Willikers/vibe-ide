@@ -265,7 +265,16 @@ async fn profile_lists_targets_or_suggestions() {
     else {
         panic!()
     };
-    assert!(p.error.unwrap().contains("buidl"));
+    // A key no module takes: the target says so.
+    assert_eq!(p.error, None);
+    assert!(
+        p.targets[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unknown key `buidl`"),
+        "{p:?}"
+    );
     d.shutdown().await;
 }
 

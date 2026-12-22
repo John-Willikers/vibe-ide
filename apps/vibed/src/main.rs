@@ -20,10 +20,16 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(vibed::run_launch::SUBCOMMAND))
     {
-        return match std::env::args_os().nth(2) {
-            Some(file) => vibed::run_launch::run(std::path::Path::new(&file)),
-            None => {
-                eprintln!("usage: vibed run-launch <file>");
+        let host = std::ffi::OsStr::new(vibed::run_launch::HOST_FLAG);
+        return match (std::env::args_os().nth(2), std::env::args_os().nth(3)) {
+            (Some(flag), Some(file)) if flag == host => {
+                vibed::run_launch::run_host(std::path::Path::new(&file))
+            }
+            (Some(file), None) if file != host => {
+                vibed::run_launch::run(std::path::Path::new(&file))
+            }
+            _ => {
+                eprintln!("usage: vibed run-launch [--host] <file>");
                 std::process::ExitCode::FAILURE
             }
         };

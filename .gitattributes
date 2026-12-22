@@ -1,2 +1,6 @@
 # Raw terminal recordings: never convert line endings (Windows checkouts).
 *.pty binary
+
+# Plugin shell scripts run with sh on Linux/macOS: keep LF everywhere.
+plugins/**/*.sh text eol=lf
+examples/plugins/**/*.sh text eol=lf

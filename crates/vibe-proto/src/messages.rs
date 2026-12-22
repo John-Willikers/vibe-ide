@@ -704,6 +704,53 @@ pub enum ClientMsg {
     WatchSystem {
         on: bool,
     },
+    // ---- Plugins (protocol 28) ----
+    /// The plugins installed on the daemon host (`<state_dir>/plugins/`)
+    /// and the projects' `.vibe/plugins.toml`. Replies
+    /// [`ServerMsg::Plugins`].
+    ListPlugins,
+    /// Install a plugin from `source`: a git URL, optionally followed by
+    /// `#<ref>` or `#<ref>:<subfolder>` (a branch, tag or commit; the
+    /// plugin in a folder of the repository), a GitHub
+    /// `https://github.com/<owner>/<repo>/tree/<ref>/<path>` link, or a
+    /// folder on the daemon host. Validated before it goes into place.
+    /// Replies [`ServerMsg::Plugins`] (also pushed as
+    /// [`ServerMsg::PluginsChanged`]); `InvalidRequest` for an invalid
+    /// plugin or a source that can't be fetched, `AlreadyExists` when a
+    /// plugin of that name came from somewhere else.
+    InstallPlugin {
+        source: String,
+    },
+    /// Fetch an installed plugin again from its source and re-validate it;
+    /// a failed update keeps the installed copy. Replies
+    /// [`ServerMsg::Plugins`] (also pushed).
+    UpdatePlugin {
+        name: String,
+    },
+    /// Delete an installed (or broken) plugin's folder. Projects that
+    /// enable it then report it missing. Replies [`ServerMsg::Plugins`]
+    /// (also pushed).
+    RemovePlugin {
+        name: String,
+    },
+    /// Write the project's `.vibe/plugins.toml` in its main checkout (an
+    /// ordinary change the user commits) with `enabled`, in that order.
+    /// Replies [`ServerMsg::Plugins`] (also pushed); `InvalidRequest` for
+    /// a bad plugin name.
+    SetProjectPlugins {
+        project_id: String,
+        enabled: Vec<String>,
+    },
+    /// Run the install command of a plugin's requirement for the server's
+    /// OS (`install.<os>` of a `[[requires]]`, see [`ReadinessItem::group`])
+    /// as a setup terminal in the plugin's folder. Replies
+    /// [`ServerMsg::ToolStarted`]; readiness is re-checked when it exits.
+    /// `NotFound` for an unknown plugin or requirement, `Conflict` when it
+    /// has no install command for this OS.
+    InstallPluginRequirement {
+        plugin: String,
+        requirement: String,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -950,6 +997,61 @@ pub enum ServerMsg {
     /// Server load and Vibe's share of it, pushed every few seconds while
     /// the connection watches ([`ClientMsg::WatchSystem`]).
     SystemStats(Box<SystemStats>),
+    // ---- Plugins (protocol 28) ----
+    /// Reply to the plugin requests.
+    Plugins(Box<PluginList>),
+    /// The installed plugins or a project's enabled ones changed (any
+    /// client's plugin request). Pushed to every connection.
+    PluginsChanged(Box<PluginList>),
+}
+
+/// The plugins on the daemon host and what each project enables. See
+/// [`ClientMsg::ListPlugins`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginList {
+    /// Installed plugins (broken ones included), by name.
+    pub plugins: Vec<PluginInfo>,
+    /// Every project, by name.
+    pub projects: Vec<ProjectPlugins>,
+    /// Where plugins are installed on the host.
+    pub plugins_dir: String,
+}
+
+/// One installed plugin folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    /// The plugin's name (its folder's, for a broken one).
+    pub name: String,
+    /// Empty for a broken plugin.
+    pub version: String,
+    pub description: String,
+    pub homepage: Option<String>,
+    /// Where it was installed from (`None`: copied in by hand).
+    pub source: Option<String>,
+    /// The commit it was installed at, for a git source.
+    pub commit: Option<String>,
+    /// Why it doesn't load (`None`: it does).
+    pub error: Option<String>,
+    /// Its manifest declares a Claude Code plugin folder.
+    pub has_claude_plugin: bool,
+    /// How many `[[requires]]`, `[[run_module]]` and `[agents.*]` it has.
+    pub requires: u32,
+    pub run_modules: u32,
+    pub agents: u32,
+}
+
+/// A project's `.vibe/plugins.toml`, and the plugins that suit it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPlugins {
+    pub project_id: String,
+    pub name: String,
+    /// The plugins it enables, in the file's order (installed or not).
+    pub enabled: Vec<String>,
+    /// Installed plugins whose `[detect]` matches the project but that it
+    /// doesn't enable: the "enable it?" hint.
+    pub suggested: Vec<String>,
+    /// `.vibe/plugins.toml` can't be read.
+    pub error: Option<String>,
 }
 
 /// A sample of the server's load ([`ServerMsg::SystemStats`]).
@@ -1723,7 +1825,8 @@ impl Readiness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessItem {
     /// Stable id: `git`, `git-identity`, `claude`, `claude-login`, `gh`,
-    /// `github`, `github-git`, `node`.
+    /// `github`, `github-git`, `node`; a plugin's requirement is
+    /// `<plugin>/<requirement id>`.
     pub id: String,
     pub title: String,
     pub state: ReadinessState,
@@ -1731,6 +1834,12 @@ pub struct ReadinessItem {
     pub detail: String,
     /// What fixes it, the recommended one first.
     pub actions: Vec<SetupAction>,
+    /// The plugin whose `[[requires]]` this is; `None` for the built-in
+    /// items. Shown grouped under the plugin's name, after the built-ins.
+    pub group: Option<String>,
+    /// A page explaining how to install it by hand (the plugin's
+    /// `homepage`, when it has no install command for this OS).
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1782,6 +1891,11 @@ pub enum SetupAction {
     InstallGitHubCli,
     /// Windows: `winget install Docker.DockerDesktop` (Run targets).
     InstallDocker,
+    /// A plugin requirement's install command for this OS: sent as
+    /// [`ClientMsg::InstallPluginRequirement`] with the item's
+    /// [`group`](ReadinessItem::group) and requirement id
+    /// (`RunSetupAction` refuses it).
+    InstallPluginRequirement,
 }
 
 /// Where a run target's program runs.
@@ -1793,6 +1907,10 @@ pub enum RunPlace {
     /// Built on the server; the client downloads [`RunInfo::artifacts`]
     /// and runs the first one.
     Client,
+    /// Straight on the daemon's machine, no container (GUI tools like the
+    /// Unity Editor). Only useful when the daemon runs on the user's own
+    /// machine: the GUI offers these targets only on local connections.
+    Host,
 }
 
 /// One target of a session's run profile.
@@ -2006,6 +2124,11 @@ pub struct SessionInfo {
     pub kind: SessionKind,
     /// GitHub issues this session works on; its merge closes them.
     pub issues: Vec<u64>,
+    /// Problems from the agent's last start worth showing (protocol 28),
+    /// e.g. a plugin the project enables that isn't installed or is
+    /// broken, or a Claude Code too old for `--plugin-dir`. The session
+    /// started anyway.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

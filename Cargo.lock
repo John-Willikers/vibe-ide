@@ -7876,6 +7876,7 @@ dependencies = [
  "vibe-config",
  "vibe-git",
  "vibe-launch",
+ "vibe-plugin",
  "vibe-proto",
  "windows-sys 0.61.2",
 ]
@@ -7991,6 +7992,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-plugin"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+ "vibe-config",
+]
+
+[[package]]
 name = "vibe-proto"
 version = "0.1.0"
 dependencies = [
@@ -8011,6 +8023,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
+ "vibe-plugin",
 ]
 
 [[package]]
@@ -8082,6 +8095,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
  "vibe-agent",
  "vibe-config",
@@ -8093,6 +8107,7 @@ dependencies = [
  "vibe-ipc",
  "vibe-launch",
  "vibe-plan",
+ "vibe-plugin",
  "vibe-proto",
  "vibe-run",
  "vibe-transport",

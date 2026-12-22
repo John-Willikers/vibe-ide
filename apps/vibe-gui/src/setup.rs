@@ -8,7 +8,8 @@
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter};
 use vibe_proto::{
-    ClientMsg, ConnectorStatus, Readiness, ServerMsg, SessionStatus, SetupAction, ToolTerminal,
+    ClientMsg, ConnectorStatus, Readiness, ReadinessItem, ServerMsg, SessionStatus, SetupAction,
+    ToolTerminal,
 };
 
 use crate::backend::{self, Backend};
@@ -46,6 +47,8 @@ pub struct SetupCenter {
     checking: bool,
     /// The action whose request is in flight.
     busy: Option<SetupAction>,
+    /// The readiness item it is for (a plugin requirement's install).
+    busy_item: Option<String>,
     /// A connector request is in flight (provider, host).
     connector_busy: Option<(String, String)>,
     error: Option<String>,
@@ -71,6 +74,7 @@ impl SetupCenter {
             connectors: Vec::new(),
             checking: false,
             busy: None,
+            busy_item: None,
             connector_busy: None,
             error: None,
             tool: None,
@@ -93,6 +97,7 @@ impl SetupCenter {
         self.host = host;
         self.backend = backend;
         self.busy = None;
+        self.busy_item = None;
         self.connector_busy = None;
         self.generation += 1;
         if self.backend.is_some() {
@@ -120,6 +125,14 @@ impl SetupCenter {
 
     pub fn busy(&self) -> Option<SetupAction> {
         self.busy
+    }
+
+    /// `action` on the item `item_id` is in flight (plugin installs are
+    /// per item; the other actions only exist once).
+    pub fn busy_on(&self, action: SetupAction, item_id: &str) -> bool {
+        self.busy == Some(action)
+            && (action != SetupAction::InstallPluginRequirement
+                || self.busy_item.as_deref() == Some(item_id))
     }
 
     pub fn connector_busy(&self, provider: &str, host: &str) -> bool {
@@ -197,11 +210,12 @@ impl SetupCenter {
     }
 
     /// Run a fix. `ConnectGitHub` logs in; terminal ones open the setup
-    /// terminal. (`SetGitIdentity` is [`set_git_identity`](Self::set_git_identity).)
+    /// terminal. (`SetGitIdentity` is [`set_git_identity`](Self::set_git_identity),
+    /// `InstallPluginRequirement` [`install_requirement`](Self::install_requirement).)
     pub fn run(&mut self, action: SetupAction, cx: &mut Context<Self>) {
         match action {
             SetupAction::ConnectGitHub => self.connector_login("github", None, cx),
-            SetupAction::SetGitIdentity => {}
+            SetupAction::SetGitIdentity | SetupAction::InstallPluginRequirement => {}
             _ => {
                 if self.tool.as_ref().is_some_and(ToolSlot::running) {
                     self.error =
@@ -213,6 +227,29 @@ impl SetupCenter {
                 self.request(ClientMsg::RunSetupAction { action }, cx);
             }
         }
+        cx.notify();
+    }
+
+    /// Install a plugin's requirement (`item` is its readiness item): its
+    /// install command runs in the setup terminal.
+    pub fn install_requirement(&mut self, item: &ReadinessItem, cx: &mut Context<Self>) {
+        let Some((plugin, requirement)) = logic::plugin_requirement(item) else {
+            return;
+        };
+        if self.tool.as_ref().is_some_and(ToolSlot::running) {
+            self.error = Some("Finish (or stop) the command in the setup terminal first.".into());
+            cx.notify();
+            return;
+        }
+        self.busy = Some(SetupAction::InstallPluginRequirement);
+        self.busy_item = Some(item.id.clone());
+        self.request(
+            ClientMsg::InstallPluginRequirement {
+                plugin,
+                requirement,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -308,6 +345,7 @@ impl SetupCenter {
                     return;
                 }
                 this.busy = None;
+                this.busy_item = None;
                 this.connector_busy = None;
                 match reply {
                     Ok(ServerMsg::Readiness(r)) => this.on_readiness(*r, cx),

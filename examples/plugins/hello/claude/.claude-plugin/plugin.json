@@ -1,0 +1,5 @@
+{
+  "name": "hello",
+  "description": "Example Claude Code plugin shipped by the Vibe IDE hello plugin",
+  "version": "0.1.0"
+}

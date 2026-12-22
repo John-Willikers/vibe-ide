@@ -154,6 +154,8 @@ pub(crate) enum Push {
     Issues(Box<vibe_proto::IssueList>),
     /// `ServerMsg::SessionPlanChanged`.
     SessionPlan(Box<vibe_proto::SessionPlan>),
+    /// `ServerMsg::PluginsChanged`.
+    Plugins(Box<vibe_proto::PluginList>),
 }
 
 impl State {
@@ -395,6 +397,13 @@ impl Server {
         })
         .await??;
 
+        // The plugins shipped next to this vibed (e.g. Unity), installed
+        // once; projects still enable them themselves.
+        {
+            let dir = config.state_dir.join(crate::plugins::PLUGINS_DIR);
+            let _ = tokio::task::spawn_blocking(move || crate::plugins::seed_bundled(&dir)).await;
+        }
+
         let (updates, _) = broadcast::channel(UPDATES_CAPACITY);
         let (watcher, watch_events) = match vibe_watch::Watcher::new(WATCH_DEBOUNCE) {
             Ok((w, rx)) => (Some(w), Some(rx)),
@@ -418,6 +427,20 @@ impl Server {
             Arc::clone(sessions.tools()),
             updates.clone(),
         );
+        {
+            let projects = Arc::clone(&projects);
+            setup.set_plugins(crate::setup::PluginSource {
+                dir: config.state_dir.join(crate::plugins::PLUGINS_DIR),
+                worktrees: Box::new(move || {
+                    projects
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| PathBuf::from(p.path))
+                        .collect()
+                }),
+            });
+        }
         let limits = Arc::new(crate::limits::Limits::open(&config.state_dir));
         let usage = Arc::new(crate::usage::store::UsageStore::open(
             hooks::default_transcript_root(),
@@ -1117,6 +1140,7 @@ mod tests {
             pending_view: None,
             kind: SessionKind::Code,
             issues: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

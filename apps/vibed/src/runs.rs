@@ -16,6 +16,19 @@
 //!   artifacts are copied (snapshotted: the project's target dir is shared
 //!   and another session may rebuild it) into the state dir, hashed, and
 //!   served in chunks ([`Runs::chunk`]) for the client to download and run.
+//! - **Host targets** (`run_on = "host"`) skip Docker: the run terminal
+//!   runs `vibed run-launch --host <file>`, which runs the plan's build and
+//!   program straight on this machine, in the session's worktree, through
+//!   the host's shell (`vibe_run::host`). The terminal's PTY owns the
+//!   process tree (a process group on unix, a Job Object on Windows), so
+//!   **Stop** ends the program with everything it started. Only the GUI
+//!   knows whether it shares this machine, so it offers these targets on
+//!   local connections only.
+//!
+//! Targets can use the Run modules of the plugins their project enables
+//! (`.vibe/plugins.toml`, plugins installed under `<state_dir>/plugins`),
+//! and projects without a run profile get those plugins' suggested
+//! targets.
 //!
 //! Containers and networks carry an owner label (a hash of the state
 //! dir), so a daemon only ever removes its own. They are removed when a run
@@ -44,7 +57,9 @@ use vibe_proto::{
     SessionStatus, ToolTerminal, UPDATE_CHUNK,
 };
 use vibe_run::docker::{self, CACHE_SUBDIRS, OWNER_LABEL, Sandbox};
-use vibe_run::{CACHE_DIR, RunOn, RunPlan, WORK_DIR};
+use vibe_run::{
+    CACHE_DIR, Modules, PLUGIN_DIR, PlanContext, RunOn, RunPlan, Shell, Target, WORK_DIR,
+};
 
 use crate::server::Push;
 
@@ -59,6 +74,8 @@ const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest artifact snapshotted for the client.
 const MAX_ARTIFACT: u64 = 4 << 30;
+/// Where installed plugins live, under the state dir.
+const PLUGINS_DIR: &str = "plugins";
 /// Finished run terminals kept (for their logs), daemon-wide.
 const KEEP_FINISHED_RUNS: usize = 64;
 
@@ -80,6 +97,8 @@ pub struct RunOptions {
     pub root: PathBuf,
     /// Value of the owner label.
     pub owner: String,
+    /// Installed plugins (`<state_dir>/plugins`): their Run modules.
+    pub plugins: PathBuf,
 }
 
 impl RunOptions {
@@ -105,6 +124,7 @@ impl RunOptions {
             memory: c.memory.clone(),
             root: state_dir.join("run-cache"),
             owner: digest.iter().take(6).map(|b| format!("{b:02x}")).collect(),
+            plugins: state_dir.join(PLUGINS_DIR),
         }
     }
 }
@@ -148,6 +168,13 @@ struct Entry {
     artifact_files: Vec<PathBuf>,
     /// A user stopped it (so its exit is `Stopped`, not `Failed`).
     stopping: bool,
+}
+
+impl Entry {
+    /// Its container's name (host runs have none).
+    fn container(&self) -> Option<&str> {
+        (self.plan.run_on != RunOn::Host).then_some(self.container.as_str())
+    }
 }
 
 impl Runs {
@@ -222,6 +249,28 @@ impl Runs {
         }
     }
 
+    /// The Run modules the project at `worktree` can use: the built-in
+    /// ones and those of the plugins it enables (blocking: reads the
+    /// plugins folder and the worktree's `.vibe/plugins.toml`).
+    fn modules(&self, worktree: &Path) -> Result<Modules, String> {
+        let set = vibe_plugin::PluginSet::scan(&self.opts.plugins);
+        let modules = Modules::for_worktree(&set, worktree).map_err(|e| e.to_string())?;
+        for note in &modules.shadowed {
+            eprintln!("vibed: run modules: {note}");
+        }
+        Ok(modules)
+    }
+
+    /// The worktree's targets: its profile, else the suggested ones (with
+    /// `true`).
+    fn targets(worktree: &Path, modules: &Modules) -> Result<(Vec<Target>, bool), String> {
+        match vibe_run::load(worktree) {
+            Ok(Some(p)) => Ok((p.targets, false)),
+            Ok(None) => Ok((vibe_run::detect::detect_with(worktree, modules), true)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// The session's targets (blocking: reads the worktree).
     pub fn profile(&self, session_id: &str, worktree: &Path) -> RunProfileInfo {
         let mut out = RunProfileInfo {
@@ -229,27 +278,30 @@ impl Runs {
             targets: Vec::new(),
             detected: false,
             error: None,
-            disabled: self.docker().err(),
+            disabled: self.opts.disabled.clone(),
         };
-        let targets = match vibe_run::load(worktree) {
-            Ok(Some(p)) => p.targets,
-            Ok(None) => {
-                out.detected = true;
-                vibe_run::detect::detect(worktree)
-            }
+        let docker = self.docker();
+        let found = self
+            .modules(worktree)
+            .and_then(|m| Self::targets(worktree, &m).map(|t| (m, t)));
+        let (modules, (targets, detected)) = match found {
+            Ok(f) => f,
             Err(e) => {
-                out.error = Some(e.to_string());
+                out.disabled = out.disabled.or(docker.err());
+                out.error = Some(e);
                 return out;
             }
         };
+        out.detected = detected;
+        let cx = PlanContext::new(worktree);
         out.targets = targets
             .iter()
             .map(|t| {
-                let planned = vibe_run::plan(t);
+                let planned = modules.plan(t, &cx);
                 RunTargetInfo {
                     name: t.name.clone(),
                     module: t.module_name().to_string(),
-                    run_on: place(t.run_on),
+                    run_on: place(modules.run_on(t)),
                     summary: match &planned {
                         Ok(p) => summary(p),
                         Err(_) => t.module_name().to_string(),
@@ -258,6 +310,24 @@ impl Runs {
                 }
             })
             .collect();
+        // Without Docker, only host targets can run: the whole view is
+        // off unless there are some.
+        if out.disabled.is_none()
+            && let Err(why) = docker
+        {
+            let host = |t: &RunTargetInfo| t.run_on == RunPlace::Host && t.error.is_none();
+            if out.targets.iter().any(host) {
+                for t in out
+                    .targets
+                    .iter_mut()
+                    .filter(|t| t.run_on != RunPlace::Host)
+                {
+                    t.error.get_or_insert_with(|| why.clone());
+                }
+            } else {
+                out.disabled = Some(why);
+            }
+        }
         out
     }
 
@@ -270,25 +340,33 @@ impl Runs {
         worktree: &Path,
         target: &str,
     ) -> Result<RunInfo, Fail> {
-        let docker = self.docker().map_err(|m| fail(ErrorCode::Conflict, m))?;
+        if let Some(why) = &self.opts.disabled {
+            return Err(fail(ErrorCode::Conflict, why.clone()));
+        }
         let launcher = lock(&self.launcher).clone().ok_or_else(|| {
             fail(
                 ErrorCode::Internal,
                 "runs need the vibed executable, which this daemon doesn't know",
             )
         })?;
-        let targets = match vibe_run::load(worktree) {
-            Ok(Some(p)) => p.targets,
-            Ok(None) => vibe_run::detect::detect(worktree),
-            Err(e) => return Err(fail(ErrorCode::InvalidRequest, e.to_string())),
-        };
+        let modules = self
+            .modules(worktree)
+            .map_err(|m| fail(ErrorCode::InvalidRequest, m))?;
+        let (targets, _) =
+            Self::targets(worktree, &modules).map_err(|m| fail(ErrorCode::InvalidRequest, m))?;
         let t = targets.iter().find(|t| t.name == target).ok_or_else(|| {
             fail(
                 ErrorCode::NotFound,
                 format!("no run target named {target:?}"),
             )
         })?;
-        let plan = vibe_run::plan(t).map_err(|e| fail(ErrorCode::InvalidRequest, e.to_string()))?;
+        let plan = modules
+            .plan(t, &PlanContext::new(worktree))
+            .map_err(|e| fail(ErrorCode::InvalidRequest, e.to_string()))?;
+        if plan.run_on == RunOn::Host {
+            return self.start_host(session_id, worktree, plan, &launcher);
+        }
+        let docker = self.docker().map_err(|m| fail(ErrorCode::Conflict, m))?;
         if plan.image.starts_with('-') {
             return Err(fail(
                 ErrorCode::InvalidRequest,
@@ -320,7 +398,7 @@ impl Runs {
         if !self.reaped.swap(true, Ordering::SeqCst) {
             self.reap(&docker);
         }
-        self.remove(session_id, &docker);
+        self.remove(session_id);
 
         let io = |e: std::io::Error| fail(ErrorCode::Io, e.to_string());
         let cache = self.opts.root.join("projects").join(cache_name(project_id));
@@ -350,11 +428,15 @@ impl Runs {
         // The worktree's `.git` link stays read-only: the container must not
         // point it at a repo config that runs commands on the host.
         let git = worktree.join(".git");
-        let readonly: Vec<(&Path, &str)> = if git.exists() {
+        let mut readonly: Vec<(&Path, &str)> = if git.exists() {
             vec![(git.as_path(), "/work/.git")]
         } else {
             Vec::new()
         };
+        // A plugin module's folder (`{plugin_dir}`), read-only.
+        if let Some(dir) = &plan.plugin_dir {
+            readonly.push((dir.as_path(), PLUGIN_DIR));
+        }
         let sandbox = Sandbox {
             docker: &docker,
             container: &name,
@@ -451,6 +533,88 @@ impl Runs {
         Ok(info)
     }
 
+    /// Start host plan `plan` (see the module docs): no Docker at all. The
+    /// run terminal runs `vibed run-launch --host <file>` in the worktree,
+    /// with the plan's `env`.
+    fn start_host(
+        &self,
+        session_id: &str,
+        worktree: &Path,
+        plan: RunPlan,
+        launcher: &Path,
+    ) -> Result<RunInfo, Fail> {
+        let launch = vibe_run::host::host_launch(&plan, Shell::host())
+            .ok_or_else(|| fail(ErrorCode::InvalidRequest, "the target has nothing to run"))?;
+        if !lock(&self.starting).insert(session_id.to_string()) {
+            return Err(fail(
+                ErrorCode::Conflict,
+                "this session's run is already starting",
+            ));
+        }
+        let _starting = Starting(self, session_id.to_string());
+        self.remove(session_id);
+
+        let io = |e: std::io::Error| fail(ErrorCode::Io, e.to_string());
+        let launches = self.opts.root.join("launches");
+        std::fs::create_dir_all(&launches).map_err(io)?;
+        let launch_file = launches.join(format!("{}-host.json", container_name(session_id)));
+        let json =
+            serde_json::to_vec(&launch).map_err(|e| fail(ErrorCode::Internal, e.to_string()))?;
+        std::fs::write(&launch_file, json).map_err(io)?;
+        // Like a client run's program: it can tell its output is captured.
+        let env: Vec<(String, String)> =
+            std::iter::once((vibe_launch::RUN_ENV.to_string(), "1".to_string()))
+                .chain(plan.env.iter().map(|(k, v)| (k.clone(), v.clone())))
+                .collect();
+        let title = format!("Run {}", plan.target);
+        let args = run_launch_host_args(&launch_file);
+        let term = self
+            .terms
+            .start(ToolSpec {
+                title: &title,
+                program: launcher,
+                args: &args,
+                cwd: worktree,
+                path_env: Some(&self.path),
+                env: &env,
+                find_link: false,
+            })
+            .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
+        let info = RunInfo {
+            id: term.id,
+            session_id: session_id.to_string(),
+            target: plan.target.clone(),
+            run_on: RunPlace::Host,
+            phase: RunPhase::Running,
+            ports: Vec::new(),
+            artifacts: Vec::new(),
+            args: Vec::new(),
+            started_at: now(),
+            note: None,
+        };
+        eprintln!(
+            "vibed: run {} started: session {session_id}, target {} ({} on the host), in {}",
+            info.id,
+            plan.target,
+            plan.module,
+            worktree.display(),
+        );
+        self.table().insert(
+            session_id.to_string(),
+            Entry {
+                info: info.clone(),
+                plan,
+                container: String::new(),
+                worktree: worktree.to_path_buf(),
+                cache: PathBuf::new(),
+                artifact_files: Vec::new(),
+                stopping: false,
+            },
+        );
+        self.publish(&info);
+        Ok(info)
+    }
+
     /// Stop the session's run (blocking). `NotFound` when it has none.
     pub fn stop(&self, session_id: &str) -> Result<RunInfo, Fail> {
         eprintln!("vibed: stopping the run of session {session_id}");
@@ -463,13 +627,16 @@ impl Runs {
             if live {
                 e.stopping = true;
             }
-            (e.info.id.clone(), e.container.clone(), live)
+            (e.info.id.clone(), e.container().map(str::to_string), live)
         };
         if live {
             // The script first, so it can't start the container after the
-            // `rm`.
+            // `rm`. A host run is its terminal's process tree: stopping the
+            // terminal kills all of it.
             let _ = self.terms.stop(&id);
-            if let Ok(docker) = self.docker() {
+            if let Some(container) = container
+                && let Ok(docker) = self.docker()
+            {
                 docker_quiet(&docker, &["rm", "-f", &container]);
             }
             let info = {
@@ -493,16 +660,20 @@ impl Runs {
 
     /// The session ended: stop its run and remove its network (blocking).
     pub fn end_session(&self, session_id: &str) {
-        let Ok(docker) = self.docker() else { return };
         let df_tag = self.table().get(session_id).map(|e| {
             e.plan
                 .dockerfile
                 .as_ref()
                 .map(|_| docker::dockerfile_tag(&e.container, &e.plan.target))
         });
-        if let Some(df_tag) = df_tag {
-            self.remove(session_id, &docker);
-            self.table().remove(session_id);
+        let Some(df_tag) = df_tag else { return };
+        self.remove(session_id);
+        self.table().remove(session_id);
+        // An earlier container run of the session may have left its
+        // network, even when the last run was on the host.
+        if self.reaped.load(Ordering::SeqCst)
+            && let Ok(docker) = self.docker()
+        {
             docker_quiet(&docker, &["network", "rm", &container_name(session_id)]);
             if let Some(tag) = df_tag {
                 docker_quiet(&docker, &["image", "rm", &tag]);
@@ -694,15 +865,20 @@ impl Runs {
         self.publish(&e.info);
     }
 
-    /// Stop and forget the session's container (blocking).
-    fn remove(&self, session_id: &str, docker: &Path) {
+    /// Stop and forget the session's run: its terminal (with its process
+    /// tree) and its container (blocking).
+    fn remove(&self, session_id: &str) {
         let old = self.table().get_mut(session_id).map(|e| {
             e.stopping = true;
-            (e.info.id.clone(), e.container.clone())
+            (e.info.id.clone(), e.container().map(str::to_string))
         });
         if let Some((id, container)) = old {
             let _ = self.terms.stop(&id);
-            docker_quiet(docker, &["rm", "-f", &container]);
+            if let Some(container) = container
+                && let Ok(docker) = self.docker()
+            {
+                docker_quiet(&docker, &["rm", "-f", &container]);
+            }
             let _ = std::fs::remove_dir_all(self.opts.root.join("artifacts").join(&id));
         }
     }
@@ -816,17 +992,21 @@ fn place(r: RunOn) -> RunPlace {
     match r {
         RunOn::Server => RunPlace::Server,
         RunOn::Client => RunPlace::Client,
+        RunOn::Host => RunPlace::Host,
     }
 }
 
 fn summary(p: &RunPlan) -> String {
     let what = match p.run_on {
-        RunOn::Server => p.run.as_deref().or(p.build.as_deref()),
+        RunOn::Server | RunOn::Host => p.run.as_deref().or(p.build.as_deref()),
         RunOn::Client => p.build.as_deref(),
     }
     .and_then(|c| c.lines().last())
     .unwrap_or_default();
-    let image = p.dockerfile.as_deref().unwrap_or(&p.image);
+    let image = match p.run_on {
+        RunOn::Host => "this machine",
+        _ => p.dockerfile.as_deref().unwrap_or(&p.image),
+    };
     format!("{} · {image} · {what}", p.module)
 }
 
@@ -888,12 +1068,19 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Run docker, ignoring its output and outcome (killed after
-/// [`DOCKER_TIMEOUT`]).
 /// `[run-launch, <file>]`: how a run terminal starts (never a shell).
 fn run_launch_args(file: &Path) -> Vec<String> {
     vec![
         crate::run_launch::SUBCOMMAND.to_string(),
+        file.to_string_lossy().into_owned(),
+    ]
+}
+
+/// `[run-launch, --host, <file>]`: how a host run terminal starts.
+fn run_launch_host_args(file: &Path) -> Vec<String> {
+    vec![
+        crate::run_launch::SUBCOMMAND.to_string(),
+        crate::run_launch::HOST_FLAG.to_string(),
         file.to_string_lossy().into_owned(),
     ]
 }
@@ -957,6 +1144,8 @@ fn docker_down_message(stderr: &str, desktop: bool) -> String {
     }
 }
 
+/// Run docker, ignoring its output and outcome (killed after
+/// [`DOCKER_TIMEOUT`]).
 fn docker_quiet(docker: &Path, args: &[&str]) {
     let _ = docker_run(docker, args, false);
 }

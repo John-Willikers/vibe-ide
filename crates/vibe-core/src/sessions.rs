@@ -375,6 +375,9 @@ struct Meta {
     title: Option<String>,
     touched: BTreeMap<String, Touched>,
     chat_view: bool,
+    /// Warnings from the agent's last start ([`SessionInfo::warnings`]);
+    /// not persisted.
+    warnings: Vec<String>,
 }
 
 impl Session {
@@ -388,6 +391,7 @@ impl Session {
             title: record.title.clone(),
             touched: record.touched.clone(),
             chat_view: record.chat_view,
+            warnings: Vec::new(),
         };
         Self {
             record,
@@ -1432,7 +1436,7 @@ impl SessionManager {
     ) -> Result<()> {
         let r = &s.record;
         let mut args = spec.render_args(&r.id, resume, &r.extra_args);
-        let (hook_args, env, env_remove) = self.hook_args(s, spec)?;
+        let (hook_args, env, env_remove) = self.hook_args(s, spec, command)?;
         args.extend(hook_args);
         if let Some(prompt) = prompt {
             args.push("--".to_string());
@@ -1452,9 +1456,12 @@ impl SessionManager {
     /// resume and chat): `--settings` and the environment for its hooks,
     /// with a new token that replaces the session's (set now: the agent's
     /// first hook can arrive as soon as it starts), and the session prompt
-    /// (`--append-system-prompt`) when the agent wants it. The session's
-    /// own environment ([`CreateOpts::env`]) comes last.
-    fn hook_args(&self, s: &Session, spec: &AgentSpec) -> Result<HookLaunch> {
+    /// (`--append-system-prompt`) when the agent wants it, and for Claude
+    /// the Claude Code plugins of the project's enabled Vibe plugins
+    /// ([`plugin_args`](Self::plugin_args)). The session's own environment
+    /// ([`CreateOpts::env`]) comes last. `command` is the resolved agent
+    /// binary.
+    fn hook_args(&self, s: &Session, spec: &AgentSpec, command: &Path) -> Result<HookLaunch> {
         let r = &s.record;
         let mut args = Vec::new();
         let mut env = Vec::new();
@@ -1482,6 +1489,9 @@ impl SessionManager {
             } else {
                 args.push(vibe_config::config::SKIP_PERMISSIONS_FLAG.into());
             }
+            args.extend(self.plugin_args(s, spec, command));
+        } else {
+            s.meta().warnings.clear();
         }
         // On resume and in the chat process too: the agent must keep to
         // the session's branch.
@@ -1508,6 +1518,45 @@ impl SessionManager {
         let (set, remove) = own_env(&r.env);
         env.extend(set);
         Ok((args, env, remove))
+    }
+
+    /// `--plugin-dir <dir>` for each Claude Code plugin of the Vibe plugins
+    /// the session's worktree enables (`.vibe/plugins.toml`), on every
+    /// start. Under `--strict-mcp-config` (plan threads, spikes) Claude
+    /// skips plugin MCP servers, so they are passed with `--mcp-config` as
+    /// well. Problems never stop the start: they are logged and become the
+    /// session's [`SessionInfo::warnings`] (replaced on every start).
+    fn plugin_args(&self, s: &Session, spec: &AgentSpec, command: &Path) -> Vec<String> {
+        let r = &s.record;
+        let plugins_dir = self.config.state_dir.join(crate::plugins::PLUGINS_DIR);
+        let plugins = crate::plugins::ClaudePlugins::for_worktree(&plugins_dir, &r.worktree_path);
+        let mut warnings = plugins.warnings.clone();
+        let mut args = Vec::new();
+        if !plugins.dirs.is_empty() {
+            if crate::agent_env::supports_flag(command, crate::plugins::PLUGIN_DIR_FLAG) {
+                args = plugins.args();
+                let strict = r
+                    .extra_args
+                    .iter()
+                    .chain(&spec.args)
+                    .any(|a| a == "--strict-mcp-config");
+                if strict && let Some(config) = plugins.mcp_config(&mut warnings) {
+                    args.push(format!("--mcp-config={config}"));
+                }
+            } else {
+                warnings.push(format!(
+                    "This Claude Code ({}) has no {} flag, so the project's plugins \
+                     were left out. Update Claude Code (`claude update`).",
+                    command.display(),
+                    crate::plugins::PLUGIN_DIR_FLAG
+                ));
+            }
+        }
+        for w in &warnings {
+            eprintln!("vibe-core: session {}: {w}", r.id);
+        }
+        s.meta().warnings = warnings;
+        args
     }
 
     /// The `--mcp-config` JSON registering the session's plan tool server
@@ -1901,7 +1950,7 @@ impl SessionManager {
         let spec = self.agent_spec(s)?;
         let command = self.resolve_command(&spec.command)?;
         let r = &s.record;
-        let (hook_args, env, env_remove) = self.hook_args(s, &spec)?;
+        let (hook_args, env, env_remove) = self.hook_args(s, &spec, &command)?;
         // Prompts reach the IDE only for a Claude code session that doesn't
         // skip permissions and has the hook socket (`permission-mcp` uses
         // the hook environment to reach the daemon).
@@ -2143,10 +2192,16 @@ fn info(s: &Session) -> SessionInfo {
         _ if chat_view => s.chat.status(),
         other => other,
     };
+    // One guard: a second `s.meta()` in the literal below would deadlock
+    // (temporaries live to the end of the statement).
+    let (title, warnings) = {
+        let meta = s.meta();
+        (meta.title.clone(), meta.warnings.clone())
+    };
     SessionInfo {
         id: r.id.clone(),
         project_id: r.project_id.clone(),
-        title: s.meta().title.clone(),
+        title,
         branch: r.branch.clone(),
         worktree_path: r.worktree_path.to_string_lossy().into_owned(),
         agent: r.agent.clone(),
@@ -2162,6 +2217,7 @@ fn info(s: &Session) -> SessionInfo {
         pending_view: s.chat.pending_console().then_some(ViewMode::Console),
         kind: r.kind.clone(),
         issues: r.issues.clone(),
+        warnings,
     }
 }
 

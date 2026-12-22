@@ -106,6 +106,7 @@ fn session() -> SessionInfo {
             spike_id: "s1".into(),
         },
         issues: vec![12, 14],
+        warnings: vec!["Plugin \"x\" is enabled for this project but not installed.".into()],
     }
 }
 
@@ -522,6 +523,24 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::WatchSystem { on: true },
         ClientMsg::WatchSystem { on: false },
+        ClientMsg::ListPlugins,
+        ClientMsg::InstallPlugin {
+            source: "https://github.com/o/r#main:plugins/unity".into(),
+        },
+        ClientMsg::UpdatePlugin {
+            name: "unity".into(),
+        },
+        ClientMsg::RemovePlugin {
+            name: "unity".into(),
+        },
+        ClientMsg::SetProjectPlugins {
+            project_id: "p".into(),
+            enabled: vec!["unity".into(), "hello".into()],
+        },
+        ClientMsg::InstallPluginRequirement {
+            plugin: "unity".into(),
+            requirement: "unity-hub".into(),
+        },
     ]
 }
 
@@ -1067,6 +1086,8 @@ fn server_samples() -> Vec<ServerMsg> {
                 state: ReadinessState::Missing,
                 detail: "not installed".into(),
                 actions: vec![SetupAction::InstallClaude],
+                group: None,
+                link: None,
             },
             ReadinessItem {
                 id: "git".into(),
@@ -1074,6 +1095,17 @@ fn server_samples() -> Vec<ServerMsg> {
                 state: ReadinessState::Ok,
                 detail: "2.25.1".into(),
                 actions: vec![],
+                group: None,
+                link: None,
+            },
+            ReadinessItem {
+                id: "unity/unity-hub".into(),
+                title: "Unity Hub".into(),
+                state: ReadinessState::Missing,
+                detail: "Not found.".into(),
+                actions: vec![SetupAction::InstallPluginRequirement],
+                group: Some("unity".into()),
+                link: Some("https://unity.com".into()),
             },
         ],
         checked_at: 1_766_300_000,
@@ -1368,6 +1400,38 @@ fn server_samples() -> Vec<ServerMsg> {
             mem_limit: 16 << 30,
         }],
     })));
+    let plugins = PluginList {
+        plugins: vec![
+            PluginInfo {
+                name: "hello".into(),
+                version: "0.1.0".into(),
+                description: "says hello".into(),
+                homepage: Some("https://example.com".into()),
+                source: Some("file:///r#main".into()),
+                commit: Some("abc123".into()),
+                error: None,
+                has_claude_plugin: true,
+                requires: 1,
+                run_modules: 1,
+                agents: 0,
+            },
+            PluginInfo {
+                name: "broken".into(),
+                error: Some("plugin.toml: missing".into()),
+                ..PluginInfo::default()
+            },
+        ],
+        projects: vec![ProjectPlugins {
+            project_id: "p".into(),
+            name: "game".into(),
+            enabled: vec!["gone".into()],
+            suggested: vec!["hello".into()],
+            error: None,
+        }],
+        plugins_dir: "/s/plugins".into(),
+    };
+    v.push(ServerMsg::Plugins(Box::new(plugins.clone())));
+    v.push(ServerMsg::PluginsChanged(Box::new(plugins)));
     v
 }
 
@@ -1786,8 +1850,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_27() {
-    assert_eq!(PROTOCOL_VERSION, 27);
+fn protocol_version_is_28() {
+    assert_eq!(PROTOCOL_VERSION, 28);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

@@ -8,7 +8,8 @@
 //! [`plan`] (the issue planner: Plan tab and Issues view), [`actions`]
 //! (the Actions view), [`usage`] (the usage meter: pill, limits drop-down
 //! and Settings → Usage), [`session_plan`] (a session's Plan tab), [`claude`]
-//! (Settings → Claude), [`sysstats`] (the system-resources pill).
+//! (Settings → Claude), [`plugins`] (Settings → Plugins), [`sysstats`]
+//! (the system-resources pill).
 
 pub mod actions;
 pub mod agents;
@@ -22,6 +23,7 @@ pub mod hosts;
 pub mod keymap;
 pub mod merge;
 pub mod plan;
+pub mod plugins;
 pub mod run;
 pub mod session_plan;
 pub mod sessions;

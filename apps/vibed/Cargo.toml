@@ -42,12 +42,14 @@ vibe-git.workspace = true
 vibe-proto.workspace = true
 vibe-run.workspace = true
 vibe-plan.workspace = true
+vibe-plugin.workspace = true
+toml.workspace = true
+vibe-launch.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-vibe-launch.workspace = true
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
