@@ -14,8 +14,8 @@ The manifest is parsed and checked by the `vibe-plugin` crate
 > **Status:** this page describes the format and what each part is for.
 > Installing and enabling plugins works (**Settings → Plugins**), Claude
 > sessions get enabled plugins with `--plugin-dir`, and ▶ Run uses the
-> modules of a project's enabled plugins. The Setup checks are being wired
-> in (epic #37); the format itself is what the loader accepts today.
+> modules of a project's enabled plugins, and Server setup checks their
+> `[[requires]]`. The format itself is what the loader accepts today.
 
 ## Where plugins live
 

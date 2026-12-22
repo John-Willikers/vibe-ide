@@ -1551,7 +1551,7 @@ fn fake_claude(dir: &Path, name: &str, help: &str) -> PathBuf {
         &exe,
         format!(
             "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '  {help}'; exit 0; fi\n\
-             printf 'ARGS:%s|\\n' \"$*\"; exec cat\n"
+             printf 'ARGS:%s|\\n' \"$*\"\n"
         ),
     )
     .unwrap();
