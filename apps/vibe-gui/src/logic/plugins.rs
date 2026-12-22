@@ -1,7 +1,7 @@
 //! Settings → Plugins: the pure parts (toggles, the "enable it?" hint,
 //! labels).
 
-use vibe_proto::{PluginInfo, ProjectPlugins, WroteRunProfile};
+use vibe_proto::{PluginInfo, PluginsCommit, ProjectPlugins, WroteRunProfile};
 
 /// A project's enabled list with `name` turned on or off (order kept, a
 /// newly enabled plugin goes last).
@@ -72,8 +72,7 @@ pub fn source_label(p: &PluginInfo) -> String {
 }
 
 /// The notice after enabling a plugin also wrote `.vibe/run.toml`: "Also
-/// wrote .vibe/run.toml with 6 Unity targets (editor, play, ...); commit
-/// both files."
+/// wrote .vibe/run.toml with 6 Unity targets (editor, play, ...)."
 pub fn wrote_run_profile_text(w: &WroteRunProfile) -> String {
     let by: Vec<String> = w.plugins.iter().map(|p| display_name(p)).collect();
     let n = w.targets.len();
@@ -84,9 +83,26 @@ pub fn wrote_run_profile_text(w: &WroteRunProfile) -> String {
         [rest @ .., last] => format!("{} and {last} ", rest.join(", ")),
     };
     format!(
-        "Also wrote .vibe/run.toml with {n} {by}{noun} ({}); commit both files.",
+        "Also wrote .vibe/run.toml with {n} {by}{noun} ({}).",
         w.targets.join(", ")
     )
+}
+
+/// The notice after `SetProjectPlugins` committed: "Committed to master as
+/// 3f2a9c1."
+pub fn committed_text(c: &PluginsCommit) -> String {
+    format!("Committed to {} as {}.", c.branch, c.sha)
+}
+
+/// The notice when it wrote the files but didn't commit them (`why`, from
+/// the daemon); `run_toml`: it wrote `.vibe/run.toml` too.
+pub fn not_committed_text(why: &str, run_toml: bool) -> String {
+    let files = if run_toml {
+        ".vibe/plugins.toml and .vibe/run.toml"
+    } else {
+        ".vibe/plugins.toml"
+    };
+    format!("Not committed: {why}. Commit {files} yourself when you're ready.")
 }
 
 /// A source the daemon could take: not empty. The daemon checks the rest
@@ -129,7 +145,7 @@ mod tests {
         };
         assert_eq!(
             wrote_run_profile_text(&w),
-            "Also wrote .vibe/run.toml with 6 Unity targets (editor, play, build, tests, pipeline, git-setup); commit both files."
+            "Also wrote .vibe/run.toml with 6 Unity targets (editor, play, build, tests, pipeline, git-setup)."
         );
         let w = WroteRunProfile {
             plugins: s(&["a", "b-c", "d"]),
@@ -138,8 +154,24 @@ mod tests {
         };
         assert_eq!(
             wrote_run_profile_text(&w),
-            "Also wrote .vibe/run.toml with 1 A, B C and D target (x); commit both files."
+            "Also wrote .vibe/run.toml with 1 A, B C and D target (x)."
         );
+    }
+
+    #[test]
+    fn commit_notices_read_well() {
+        let c = PluginsCommit {
+            project_id: "p".into(),
+            branch: "master".into(),
+            sha: "3f2a9c1".into(),
+        };
+        assert_eq!(committed_text(&c), "Committed to master as 3f2a9c1.");
+        assert_eq!(
+            not_committed_text("the main checkout has a detached HEAD", false),
+            "Not committed: the main checkout has a detached HEAD. \
+             Commit .vibe/plugins.toml yourself when you're ready."
+        );
+        assert!(not_committed_text("x", true).contains(".vibe/plugins.toml and .vibe/run.toml"));
     }
 
     #[test]

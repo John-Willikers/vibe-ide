@@ -43,6 +43,9 @@ pub struct PluginsPane {
     /// The last `SetProjectPlugins` also wrote the project's
     /// `.vibe/run.toml`.
     wrote_run_profile: Option<WroteRunProfile>,
+    /// What the last `SetProjectPlugins` did about committing: the project
+    /// and its notice, `true` when it committed.
+    commit_notice: Option<(String, String, bool)>,
 }
 
 impl PluginsPane {
@@ -53,6 +56,7 @@ impl PluginsPane {
         self.error = None;
         self.confirm_remove = None;
         self.wrote_run_profile = None;
+        self.commit_notice = None;
     }
 }
 
@@ -73,7 +77,10 @@ impl SettingsView {
         };
         let installing = matches!(msg, ClientMsg::InstallPlugin { .. });
         let removing = matches!(msg, ClientMsg::RemovePlugin { .. });
-        let setting = matches!(msg, ClientMsg::SetProjectPlugins { .. });
+        let setting = match &msg {
+            ClientMsg::SetProjectPlugins { project_id, .. } => Some(project_id.clone()),
+            _ => None,
+        };
         self.plugins.busy = busy;
         let fut = b.request(msg);
         cx.spawn(async move |this, cx| {
@@ -85,8 +92,17 @@ impl SettingsView {
                 match reply {
                     Ok(ServerMsg::Plugins(mut list)) => {
                         p.error = None;
-                        if setting {
+                        if let Some(project_id) = setting {
                             p.wrote_run_profile = list.wrote_run_profile.take();
+                            p.commit_notice = if let Some(c) = list.committed.take() {
+                                Some((c.project_id.clone(), logic::committed_text(&c), true))
+                            } else {
+                                list.not_committed.take().map(|why| {
+                                    let run_toml = p.wrote_run_profile.is_some();
+                                    let text = logic::not_committed_text(&why, run_toml);
+                                    (project_id, text, false)
+                                })
+                            };
                         }
                         p.list = Some(*list);
                         if removing {
@@ -403,6 +419,12 @@ impl SettingsView {
             .as_ref()
             .filter(|w| w.project_id == project.project_id)
             .map(logic::wrote_run_profile_text);
+        let commit_notice = self
+            .plugins
+            .commit_notice
+            .as_ref()
+            .filter(|(id, ..)| *id == project.project_id)
+            .map(|(_, text, ok)| (text.clone(), *ok));
         let nothing = installed.iter().all(|p| p.error.is_some())
             && logic::missing(project, installed).is_empty();
         v_flex()
@@ -454,6 +476,55 @@ impl SettingsView {
                         ),
                 )
             })
+            .when_some(commit_notice, |el, (text, ok)| {
+                let (icon, color) = if ok {
+                    (Lucide::GitBranch, theme.success)
+                } else {
+                    (Lucide::TriangleAlert, theme.warning)
+                };
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(color.opacity(0.08))
+                        .child(Icon::new(icon).xsmall().text_color(color))
+                        .child(div().flex_1().text_xs().child(text))
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "plugin-commit-{}",
+                                project.project_id
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::X)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.plugins.commit_notice = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+            })
+            .children(project.drift.iter().map(|d| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(Lucide::TriangleAlert)
+                            .xsmall()
+                            .text_color(theme.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child(format!("{d}. Turn it off and on to re-pin it.")),
+                    )
+            }))
             .when(nothing, |el| {
                 el.child(
                     div()
