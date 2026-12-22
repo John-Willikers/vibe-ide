@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! <state>/plans/<project_id>/inbox.json                    idea inbox
+//! <state>/plans/<project_id>/inbox/<idea_id>/<name>        an idea's attachments
 //! <state>/plans/<project_id>/issues.json                   Issues view cache
 //! <state>/plans/<project_id>/threads/<thread_id>/plan.json drafts + spikes
 //! <state>/plans/<project_id>/threads/<thread_id>/spikes/<spike_id>/  kept files
@@ -36,6 +37,8 @@ pub enum PlanError {
     NoSpike(String),
     #[error("no idea {0}")]
     NoIdea(String),
+    #[error("no attachment {0}")]
+    NoAttachment(String),
     #[error("{0}")]
     Invalid(String),
 }

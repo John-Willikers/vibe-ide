@@ -6,7 +6,9 @@
 //! push) brings the new state; nothing is changed locally first.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, px, relative};
+use gpui::{
+    AnyElement, Context, ElementId, Entity, FontWeight, SharedString, Window, div, px, relative,
+};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -31,7 +33,7 @@ pub struct DraftEditor {
     /// Empty: a new draft.
     pub(super) draft_id: String,
     title: Entity<InputState>,
-    body: Entity<TextareaState>,
+    pub(super) body: Entity<TextareaState>,
     labels: Entity<InputState>,
     size: DraftSize,
     pub(super) saving: bool,
@@ -39,13 +41,46 @@ pub struct DraftEditor {
 
 impl PlanView {
     /// The selected thread's plan, if loaded.
-    fn plan(&self) -> Option<&PlanState> {
+    pub(super) fn plan(&self) -> Option<&PlanState> {
         self.plans.get(self.selected.as_ref()?)
+    }
+
+    /// A row was clicked: show its draft in read mode, or close it (and
+    /// its editor) when it is the one open.
+    fn toggle_reader(&mut self, draft_id: String, cx: &mut Context<Self>) {
+        if self.reading.as_deref() == Some(draft_id.as_str()) {
+            self.reading = None;
+            if self.editor.as_ref().is_some_and(|e| e.draft_id == draft_id) {
+                self.editor = None;
+            }
+            cx.notify();
+        } else {
+            self.read_draft(draft_id, cx);
+        }
+    }
+
+    /// Show draft `draft_id` in read mode (the editor of another draft
+    /// closes; a new draft's stays).
+    pub(super) fn read_draft(&mut self, draft_id: String, cx: &mut Context<Self>) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| !e.draft_id.is_empty() && e.draft_id != draft_id)
+        {
+            self.editor = None;
+        }
+        self.reading = Some(draft_id);
+        cx.notify();
     }
 
     /// Expand draft `draft_id` for editing (empty: a new draft); clicking
     /// the open one again closes it.
-    fn toggle_editor(&mut self, draft_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_editor(
+        &mut self,
+        draft_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor.as_ref().is_some_and(|e| e.draft_id == draft_id) {
             self.editor = None;
             cx.notify();
@@ -68,9 +103,10 @@ impl PlanView {
             ),
         };
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let rows = editor_rows(self.focus);
         let body = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx).placeholder("Body (markdown)");
-            s.set_rows(10, cx);
+            s.set_rows(rows, cx);
             s
         });
         let labels =
@@ -191,6 +227,9 @@ impl PlanView {
         };
         if self.editor.as_ref().is_some_and(|e| e.draft_id == draft_id) {
             self.editor = None;
+        }
+        if self.reading.as_deref() == Some(draft_id.as_str()) {
+            self.reading = None;
         }
         let key = format!("draft:{draft_id}");
         self.plan_request(
@@ -324,50 +363,27 @@ impl PlanView {
                 .into_any_element();
         };
         let connected = self.backend.is_some();
-        let publishing = plan.publishing || self.busy.contains("publish");
-        let blocked = rules::publish_blocked(connected, publishing, self.unavailable.as_deref());
+        let blocked = self.publish_blocked(plan);
         let buttons = rules::publish_buttons(&plan.drafts);
-        let top =
-            header("Drafts")
-                .id("drafts-header")
-                .justify_between()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .when(publishing, |el| el.child(Spinner::new().xsmall()))
-                        .when(!buttons.push_changes.is_empty(), |el| {
-                            el.child(
-                                Button::new("push-changes")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::ArrowUp)
-                                    .label("Push changes")
-                                    .disabled(blocked.is_some())
-                                    .tooltip(blocked.clone().unwrap_or_else(|| {
-                                        "Edit the changed issues on GitHub".into()
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.publish(PublishTarget::PushChanges, cx)
-                                    })),
-                            )
-                        })
-                        .when(buttons.publish_all, |el| {
-                            el.child(
-                                Button::new("publish-all")
-                                    .xsmall()
-                                    .primary()
-                                    .icon(Lucide::Github)
-                                    .label("Publish all")
-                                    .disabled(blocked.is_some())
-                                    .tooltip(blocked.clone().unwrap_or_else(|| {
-                                        "Create every unpublished draft as a GitHub issue".into()
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.publish(PublishTarget::All, cx)
-                                    })),
-                            )
-                        }),
-                );
+        let top = header("Drafts")
+            .id("drafts-header")
+            .justify_between()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(self.render_publish_buttons(plan, false, cx))
+                    .child(
+                        Button::new("focus-enter")
+                            .xsmall()
+                            .ghost()
+                            .icon(Lucide::Maximize2)
+                            .label("Focus")
+                            .tooltip("Read the drafts wide, with the chat below (Esc leaves)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.enter_focus(window, cx)),
+                            ),
+                    ),
+            );
         let mut col = v_flex()
             .id("drafts-body")
             .flex_1()
@@ -417,6 +433,8 @@ impl PlanView {
             ));
             if let Some(e) = self.editor.as_ref().filter(|e| e.draft_id == row.draft.id) {
                 col = col.child(self.render_editor(e, Some(row.depth), cx));
+            } else if self.reading.as_deref() == Some(row.draft.id.as_str()) {
+                col = col.child(self.render_reader(row.draft, indent(row.depth), cx));
             }
         }
         col = col.child(
@@ -442,9 +460,59 @@ impl PlanView {
             .into_any_element()
     }
 
+    /// The Push changes / Publish all buttons of `plan` (with a spinner
+    /// while publishing). `compact`: shorter labels (the focus view's
+    /// narrow tree header), the full ones in the tooltips.
+    pub(super) fn render_publish_buttons(
+        &self,
+        plan: &PlanState,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let publishing = plan.publishing || self.busy.contains("publish");
+        let blocked = self.publish_blocked(plan);
+        let buttons = rules::publish_buttons(&plan.drafts);
+        h_flex()
+            .gap_1()
+            .when(publishing, |el| el.child(Spinner::new().xsmall()))
+            .when(!buttons.push_changes.is_empty(), |el| {
+                el.child(
+                    Button::new("push-changes")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::ArrowUp)
+                        .label(if compact { "Push" } else { "Push changes" })
+                        .disabled(blocked.is_some())
+                        .tooltip(blocked.clone().unwrap_or_else(|| {
+                            "Push changes: edit the changed issues on GitHub".into()
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.publish(PublishTarget::PushChanges, cx)
+                        })),
+                )
+            })
+            .when(buttons.publish_all, |el| {
+                el.child(
+                    Button::new("publish-all")
+                        .xsmall()
+                        .primary()
+                        .icon(Lucide::Github)
+                        .label(if compact { "Publish" } else { "Publish all" })
+                        .disabled(blocked.is_some())
+                        .tooltip(blocked.clone().unwrap_or_else(|| {
+                            "Publish all: create every unpublished draft as a GitHub issue".into()
+                        }))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.publish(PublishTarget::All, cx)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     /// "GitHub isn't available" with the reason and a way out: Create
     /// repo (no GitHub remote yet) or Connect GitHub.
-    fn render_unavailable(&self, why: &str, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_unavailable(&self, why: &str, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let buttons = rules::banner_buttons(Some(why), self.needs_repo.unwrap_or(false));
         let hint = if buttons.create_repo {
@@ -518,16 +586,11 @@ impl PlanView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let open = self.editor.as_ref().is_some_and(|e| e.draft_id == d.id);
+        let open = self.reading.as_deref() == Some(d.id.as_str())
+            || self.editor.as_ref().is_some_and(|e| e.draft_id == d.id);
         let id_toggle = d.id.clone();
-        let id_publish = d.id.clone();
         let blocked_by = rules::blocked_by_labels(d, all);
         let busy = self.busy.contains(&format!("draft:{}", d.id));
-        let size_color = match d.size {
-            DraftSize::Note => theme.muted_foreground,
-            DraftSize::Feature => theme.info,
-            DraftSize::Epic => theme.primary,
-        };
         let issue_link = d.issue_number.map(|n| {
             let url = d.issue_url.clone();
             div()
@@ -548,33 +611,11 @@ impl PlanView {
                 })
                 .child(format!("#{n}"))
         });
-        let row_button = action.map(|a| {
-            let (label, tip) = match a {
-                RowAction::Publish => (
-                    "Publish",
-                    if d.size == DraftSize::Epic {
-                        "Create this epic and its children on GitHub"
-                    } else {
-                        "Create this issue on GitHub"
-                    },
-                ),
-                RowAction::PushChanges => ("Push", "Edit this issue on GitHub with your changes"),
-            };
-            let tip: SharedString = blocked.map(str::to_string).unwrap_or(tip.into()).into();
-            Button::new(("draft-publish", ix))
-                .xsmall()
-                .outline()
-                .label(label)
-                .disabled(blocked.is_some())
-                .tooltip(tip)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.publish(PublishTarget::Row(&id_publish), cx)
-                }))
-        });
+        let row_button =
+            action.map(|a| publish_button(("draft-publish", ix).into(), d, a, blocked, cx));
         v_flex()
             .id(("draft-row", ix))
-            .ml(px(depth as f32 * 18.))
+            .ml(px(indent(depth)))
             .px_2p5()
             .py_2()
             .gap_1()
@@ -584,23 +625,11 @@ impl PlanView {
             .bg(theme.background)
             .cursor_pointer()
             .hover(|st| st.bg(theme.secondary_hover))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_editor(id_toggle.clone(), window, cx)
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_reader(id_toggle.clone(), cx)))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(size_color.opacity(0.15))
-                            .text_color(size_color)
-                            .child(rules::size_label(d.size).to_uppercase()),
-                    )
+                    .child(size_badge(d.size, cx))
                     .child(
                         div()
                             .flex_1()
@@ -646,8 +675,185 @@ impl PlanView {
             .into_any_element()
     }
 
+    /// Why publishing can't be clicked right now for `plan` (its tooltip),
+    /// or `None`.
+    pub(super) fn publish_blocked(&self, plan: &PlanState) -> Option<String> {
+        let publishing = plan.publishing || self.busy.contains("publish");
+        rules::publish_blocked(
+            self.backend.is_some(),
+            publishing,
+            self.unavailable.as_deref(),
+        )
+    }
+
+    /// Draft `d` of the selected thread in read mode: its body rendered
+    /// as markdown, an epic's children in build order (click one to read
+    /// it), and a footer with Publish / Push and ✎ Edit. `inset`: the
+    /// left margin in pixels (the row's indent in the narrow panel, 0 in
+    /// a pane of its own).
+    pub(super) fn render_reader(
+        &self,
+        d: &IssueDraft,
+        inset: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let all = self.plan().map(|p| p.drafts.as_slice()).unwrap_or_default();
+        let blocked = self.plan().and_then(|p| self.publish_blocked(p));
+        let action = rules::publish_buttons(all)
+            .rows
+            .into_iter()
+            .find(|(id, _)| *id == d.id)
+            .map(|(_, a)| a);
+        let body = if d.body.trim().is_empty() {
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("No description yet.")
+                .into_any_element()
+        } else {
+            markdown(format!("draft-body-{}", d.id), &d.body)
+        };
+        let mut col = v_flex()
+            .id("draft-reader")
+            .ml(px(inset))
+            .p_3()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.primary.opacity(0.5))
+            .bg(theme.popover)
+            .child(body);
+        if d.size == DraftSize::Epic {
+            col = col.child(self.render_epic_children(d, all, cx));
+        }
+        let id_edit = d.id.clone();
+        col.child(
+            h_flex()
+                .pt_1()
+                .gap_1()
+                .justify_end()
+                .children(
+                    action.map(|a| {
+                        publish_button("reader-publish".into(), d, a, blocked.as_deref(), cx)
+                    }),
+                )
+                .child(
+                    Button::new("draft-edit")
+                        .xsmall()
+                        .outline()
+                        .icon(Lucide::Pencil)
+                        .label("Edit")
+                        .tooltip("Edit this draft")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reading = Some(id_edit.clone());
+                            this.toggle_editor(id_edit.clone(), window, cx)
+                        })),
+                ),
+        )
+        .into_any_element()
+    }
+
+    /// An epic's children in build order (①②③), with their size, title,
+    /// `#N` once published and a `⛓ ①` chip per blocker. Clicking one
+    /// reads it.
+    fn render_epic_children(
+        &self,
+        epic: &IssueDraft,
+        all: &[IssueDraft],
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let rows = rules::epic_children(all, &epic.id);
+        let mut list = v_flex().gap_0p5().pt_1().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child("CHILDREN · BUILD ORDER"),
+        );
+        if rows.is_empty() {
+            return list
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("No children yet."),
+                )
+                .into_any_element();
+        }
+        for (ix, row) in rows.iter().enumerate() {
+            let id = row.draft.id.clone();
+            let chips = row.blockers.iter().enumerate().map(|(j, b)| {
+                let (text, tip) = match b {
+                    rules::ChildBlocker::Sibling(n) => {
+                        let title = rows
+                            .get(n - 1)
+                            .map(|r| r.draft.title.as_str())
+                            .unwrap_or_default();
+                        (
+                            format!("⛓ {}", rules::circled(*n)),
+                            format!("Blocked by {} {title}", rules::circled(*n)),
+                        )
+                    }
+                    rules::ChildBlocker::Text(t) => (format!("⛓ {t}"), format!("Blocked by {t}")),
+                };
+                let tip = SharedString::from(tip);
+                div()
+                    .id(SharedString::from(format!("reader-blocker-{ix}-{j}")))
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .bg(theme.warning.opacity(0.12))
+                    .text_color(theme.warning)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(text)
+            });
+            list = list.child(
+                h_flex()
+                    .id(("reader-child", ix))
+                    .gap_2()
+                    .px_1p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(theme.secondary_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.read_draft(id.clone(), cx)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(rules::circled(row.number)),
+                    )
+                    .child(size_badge(row.draft.size, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(row.draft.title.clone()),
+                    )
+                    .when_some(row.draft.issue_number, |el, n| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family(crate::fonts::mono())
+                                .text_color(theme.muted_foreground)
+                                .child(format!("#{n}")),
+                        )
+                    })
+                    .children(chips),
+            );
+        }
+        list.into_any_element()
+    }
+
     /// The editor of `e` (`depth`: its row's, for the indent).
-    fn render_editor(
+    pub(super) fn render_editor(
         &self,
         e: &DraftEditor,
         depth: Option<usize>,
@@ -671,7 +877,7 @@ impl PlanView {
         };
         v_flex()
             .id("draft-editor")
-            .ml(px(depth.unwrap_or(0) as f32 * 18.))
+            .ml(px(indent(depth.unwrap_or(0))))
             .p_3()
             .gap_2()
             .rounded_md()
@@ -741,7 +947,7 @@ impl PlanView {
             .into_any_element()
     }
 
-    fn render_spikes(&self, plan: &PlanState, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_spikes(&self, plan: &PlanState, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let cleaning = self.busy.contains("cleanup");
         let mut col = v_flex().gap_2().pt_3().child(
@@ -926,6 +1132,70 @@ impl PlanView {
         }
         card.child(actions).into_any_element()
     }
+}
+
+/// The left margin of a draft row at `depth` in the tree.
+pub(super) fn indent(depth: usize) -> f32 {
+    depth as f32 * 18.
+}
+
+/// Rows of the draft editor's body: taller in the focus view's wide pane.
+pub(super) fn editor_rows(focus: bool) -> usize {
+    if focus { 24 } else { 10 }
+}
+
+/// "NOTE" / "FEATURE" / "EPIC" as a colored badge.
+pub(super) fn size_badge(size: DraftSize, cx: &Context<PlanView>) -> AnyElement {
+    let theme = cx.theme();
+    let color = match size {
+        DraftSize::Note => theme.muted_foreground,
+        DraftSize::Feature => theme.info,
+        DraftSize::Epic => theme.primary,
+    };
+    div()
+        .flex_shrink_0()
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(color.opacity(0.15))
+        .text_color(color)
+        .child(rules::size_label(size).to_uppercase())
+        .into_any_element()
+}
+
+/// The Publish / Push button of draft `d` (a row's, or its reader's);
+/// `blocked`: why it can't be clicked.
+fn publish_button(
+    id: ElementId,
+    d: &IssueDraft,
+    action: RowAction,
+    blocked: Option<&str>,
+    cx: &Context<PlanView>,
+) -> Button {
+    let (label, tip) = match action {
+        RowAction::Publish => (
+            "Publish",
+            if d.size == DraftSize::Epic {
+                "Create this epic and its children on GitHub"
+            } else {
+                "Create this issue on GitHub"
+            },
+        ),
+        RowAction::PushChanges => ("Push", "Edit this issue on GitHub with your changes"),
+    };
+    let tip: SharedString = blocked.map(str::to_string).unwrap_or(tip.into()).into();
+    let draft_id = d.id.clone();
+    Button::new(id)
+        .xsmall()
+        .outline()
+        .label(label)
+        .disabled(blocked.is_some())
+        .tooltip(tip)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.publish(PublishTarget::Row(&draft_id), cx)
+        }))
 }
 
 /// A label as a small chip.

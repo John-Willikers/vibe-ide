@@ -49,6 +49,7 @@ pub mod session_view;
 pub mod settings;
 pub mod settings_view;
 pub mod setup;
+pub mod sysstats;
 pub mod terminal;
 pub mod themes;
 pub mod updates;

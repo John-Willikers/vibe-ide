@@ -8,7 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use vibe_proto::{DraftSize, InboxIdea, IssueDraft, IssueList, PlanState, Spike, SpikeStatus};
+use vibe_proto::attach::{
+    MAX_ATTACHMENT, MAX_ATTACHMENTS, sanitize_attachment_name, sniff_image, unique_name,
+};
+use vibe_proto::{
+    DraftSize, IdeaAttachment, IdeaUpload, InboxIdea, IssueDraft, IssueList, PlanState, Spike,
+    SpikeStatus,
+};
 
 use crate::{PlanError, Result};
 
@@ -18,8 +24,9 @@ const PLAN_FILE: &str = "plan.json";
 const LOCK_FILE: &str = ".lock";
 const THREADS_DIR: &str = "threads";
 const SPIKES_DIR: &str = "spikes";
-/// Longest inbox idea kept (bytes).
-pub const MAX_IDEA: usize = 2000;
+const INBOX_DIR: &str = "inbox";
+/// Longest inbox idea kept (bytes): dictated ideas run long.
+pub const MAX_IDEA: usize = 8000;
 
 /// Unix seconds now.
 pub fn now() -> i64 {
@@ -81,34 +88,137 @@ impl PlanStore {
         Ok(open_ideas(file.ideas))
     }
 
-    /// Add an idea; returns the open ideas.
-    pub fn add_idea(&self, project_id: &str, text: &str) -> Result<Vec<InboxIdea>> {
+    /// The folder of an idea's attachments (not created).
+    pub fn idea_dir(&self, project_id: &str, idea_id: &str) -> Result<PathBuf> {
+        check_name(idea_id)?;
+        Ok(self.project_dir(project_id)?.join(INBOX_DIR).join(idea_id))
+    }
+
+    /// Add an idea with its files; returns the open ideas. The text may be
+    /// empty when there are files. At most [`MAX_ATTACHMENTS`] files of up
+    /// to [`MAX_ATTACHMENT`] bytes; names are sanitized and made unique.
+    /// The files are written before the inbox entry, so a failure never
+    /// leaves an idea pointing at missing files.
+    pub fn add_idea(
+        &self,
+        project_id: &str,
+        text: &str,
+        uploads: Vec<IdeaUpload>,
+    ) -> Result<Vec<InboxIdea>> {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && uploads.is_empty() {
             return Err(PlanError::Invalid("the idea is empty".into()));
         }
+        if uploads.len() > MAX_ATTACHMENTS {
+            return Err(PlanError::Invalid(format!(
+                "at most {MAX_ATTACHMENTS} attachments per idea"
+            )));
+        }
+        for u in &uploads {
+            if u.bytes.is_empty() {
+                return Err(PlanError::Invalid(format!("{} is empty", u.name)));
+            }
+            if u.bytes.len() > MAX_ATTACHMENT {
+                return Err(PlanError::Invalid(format!(
+                    "{} is too large (the limit is {} MiB)",
+                    u.name,
+                    MAX_ATTACHMENT >> 20
+                )));
+            }
+        }
         let text = truncate(text, MAX_IDEA);
-        self.edit_inbox(project_id, |ideas| {
+        let id = new_id();
+        let attachments = if uploads.is_empty() {
+            Vec::new()
+        } else {
+            let dir = self.idea_dir(project_id, &id)?;
+            match write_uploads(&dir, uploads) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+            }
+        };
+        let had_files = !attachments.is_empty();
+        let added = self.edit_inbox(project_id, |ideas| {
             ideas.push(InboxIdea {
-                id: new_id(),
+                id: id.clone(),
                 text,
                 created_at: now(),
                 thread_id: None,
+                attachments,
             });
             Ok(())
-        })
+        });
+        if added.is_err() && had_files {
+            let _ = self.remove_idea_files(project_id, &id);
+        }
+        added
     }
 
-    /// Remove an idea; returns the open ideas.
+    /// Remove an idea and its files; returns the open ideas.
     pub fn delete_idea(&self, project_id: &str, idea_id: &str) -> Result<Vec<InboxIdea>> {
-        self.edit_inbox(project_id, |ideas| {
+        let ideas = self.edit_inbox(project_id, |ideas| {
             let before = ideas.len();
             ideas.retain(|i| i.id != idea_id);
             if ideas.len() == before {
                 return Err(PlanError::NoIdea(idea_id.to_string()));
             }
             Ok(())
-        })
+        })?;
+        // After the entry: a failure leaves stray files, never an idea
+        // without its files.
+        self.remove_idea_files(project_id, idea_id)?;
+        Ok(ideas)
+    }
+
+    /// Remove an idea's attachment folder (none: fine). A linked idea's
+    /// files go once its thread has copied them.
+    pub fn remove_idea_files(&self, project_id: &str, idea_id: &str) -> Result<()> {
+        match fs::remove_dir_all(self.idea_dir(project_id, idea_id)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The path of an idea's attachment `name` (open or linked idea).
+    pub fn idea_attachment_path(
+        &self,
+        project_id: &str,
+        idea_id: &str,
+        name: &str,
+    ) -> Result<PathBuf> {
+        let dir = self.idea_dir(project_id, idea_id)?;
+        let file: InboxFile =
+            read_json(&self.project_dir(project_id)?.join(INBOX_FILE))?.unwrap_or_default();
+        let idea = file
+            .ideas
+            .iter()
+            .find(|i| i.id == idea_id)
+            .ok_or_else(|| PlanError::NoIdea(idea_id.to_string()))?;
+        if !idea.attachments.iter().any(|a| a.name == name) {
+            return Err(PlanError::NoAttachment(name.to_string()));
+        }
+        Ok(dir.join(name))
+    }
+
+    /// The bytes of an idea's attachment `name`.
+    pub fn read_idea_attachment(
+        &self,
+        project_id: &str,
+        idea_id: &str,
+        name: &str,
+    ) -> Result<Vec<u8>> {
+        let path = self.idea_attachment_path(project_id, idea_id, name)?;
+        match fs::read(&path) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(PlanError::NoAttachment(name.to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Mark an idea as picked up by `thread_id`; returns it.
@@ -472,6 +582,26 @@ fn open_ideas(ideas: Vec<InboxIdea>) -> Vec<InboxIdea> {
         .collect()
 }
 
+/// Write `uploads` into `dir` (created) under sanitized, unique names.
+fn write_uploads(dir: &Path, uploads: Vec<IdeaUpload>) -> Result<Vec<IdeaAttachment>> {
+    fs::create_dir_all(dir)?;
+    let mut out: Vec<IdeaAttachment> = Vec::with_capacity(uploads.len());
+    for u in uploads {
+        let name = unique_name(&sanitize_attachment_name(&u.name), |n| {
+            out.iter().any(|a| a.name == n)
+        });
+        let mut f = File::create(dir.join(&name))?;
+        f.write_all(&u.bytes)?;
+        f.sync_all()?;
+        out.push(IdeaAttachment {
+            name,
+            size: u.bytes.len() as u64,
+            media_type: sniff_image(&u.bytes).map(str::to_string),
+        });
+    }
+    Ok(out)
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -578,11 +708,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = PlanStore::new(tmp.path());
         assert!(store.inbox("p").unwrap().is_empty());
-        let ideas = store.add_idea("p", "  dark mode  ").unwrap();
+        let ideas = store.add_idea("p", "  dark mode  ", vec![]).unwrap();
         assert_eq!(ideas.len(), 1);
         assert_eq!(ideas[0].text, "dark mode");
         let id = ideas[0].id.clone();
-        store.add_idea("p", "voice notes").unwrap();
+        store.add_idea("p", "voice notes", vec![]).unwrap();
         let linked = store.link_idea("p", &id, "thread-1").unwrap();
         assert_eq!(linked.thread_id.as_deref(), Some("thread-1"));
         let open = store.inbox("p").unwrap();
@@ -590,11 +720,134 @@ mod tests {
         assert_eq!(open[0].text, "voice notes");
         store.delete_idea("p", &open[0].id).unwrap();
         assert!(store.inbox("p").unwrap().is_empty());
-        assert!(store.add_idea("p", "   ").is_err());
+        assert!(store.add_idea("p", "   ", vec![]).is_err());
         assert!(matches!(
             store.delete_idea("p", "nope"),
             Err(PlanError::NoIdea(_))
         ));
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n....";
+
+    fn up(name: &str, bytes: &[u8]) -> IdeaUpload {
+        IdeaUpload {
+            name: name.into(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn ideas_keep_their_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanStore::new(tmp.path());
+        let ideas = store
+            .add_idea(
+                "p",
+                "",
+                vec![
+                    up("shot.png", PNG),
+                    up("../../etc/notes.txt", b"hi"),
+                    up("shot.png", b"again"),
+                    up(".env", b"x"),
+                ],
+            )
+            .unwrap();
+        let idea = &ideas[0];
+        assert_eq!(idea.text, "");
+        let names: Vec<&str> = idea.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["shot.png", "_.._etc_notes.txt", "shot-2.png", "env"]
+        );
+        assert_eq!(idea.attachments[0].media_type.as_deref(), Some("image/png"));
+        assert_eq!(idea.attachments[0].size, PNG.len() as u64);
+        // "shot-2.png" holds text: not an image whatever its name says.
+        assert_eq!(idea.attachments[2].media_type, None);
+        let dir = store.idea_dir("p", &idea.id).unwrap();
+        assert_eq!(dir, tmp.path().join("p/inbox").join(&idea.id));
+        assert_eq!(fs::read(dir.join("shot-2.png")).unwrap(), b"again");
+        assert_eq!(
+            store
+                .read_idea_attachment("p", &idea.id, "shot.png")
+                .unwrap(),
+            PNG
+        );
+        assert!(matches!(
+            store.read_idea_attachment("p", &idea.id, "../inbox.json"),
+            Err(PlanError::NoAttachment(_))
+        ));
+        assert!(matches!(
+            store.read_idea_attachment("p", "nope", "shot.png"),
+            Err(PlanError::NoIdea(_))
+        ));
+        // A fresh store (a daemon restart) still lists them.
+        let again = PlanStore::new(tmp.path()).inbox("p").unwrap();
+        assert_eq!(again, ideas);
+
+        // Linked: the files stay until the thread has copied them.
+        store.link_idea("p", &idea.id, "t1").unwrap();
+        assert!(dir.is_dir());
+        store.remove_idea_files("p", &idea.id).unwrap();
+        assert!(!dir.exists());
+        store.remove_idea_files("p", &idea.id).unwrap();
+
+        // Deleting removes the folder.
+        let ideas = store.add_idea("p", "x", vec![up("a.txt", b"a")]).unwrap();
+        let dir = store.idea_dir("p", &ideas[0].id).unwrap();
+        assert!(dir.join("a.txt").is_file());
+        store.delete_idea("p", &ideas[0].id).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn idea_limits() {
+        use vibe_proto::attach::{MAX_ATTACHMENT, MAX_ATTACHMENTS};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanStore::new(tmp.path());
+        let many: Vec<IdeaUpload> = (0..=MAX_ATTACHMENTS)
+            .map(|i| up(&format!("{i}.txt"), b"x"))
+            .collect();
+        assert!(matches!(
+            store.add_idea("p", "x", many.clone()),
+            Err(PlanError::Invalid(_))
+        ));
+        assert!(
+            store
+                .add_idea("p", "x", many[..MAX_ATTACHMENTS].to_vec())
+                .is_ok()
+        );
+        let big = vec![1u8; MAX_ATTACHMENT + 1];
+        assert!(store.add_idea("p", "x", vec![up("big", &big)]).is_err());
+        assert!(
+            store
+                .add_idea("p", "x", vec![up("ok", &big[..MAX_ATTACHMENT])])
+                .is_ok()
+        );
+        assert!(store.add_idea("p", "x", vec![up("e.txt", b"")]).is_err());
+        // Refused ideas leave nothing behind.
+        assert_eq!(store.inbox("p").unwrap().len(), 2);
+        let folders = fs::read_dir(tmp.path().join("p/inbox")).unwrap().count();
+        assert_eq!(folders, 2);
+        // Long (dictated) text is kept up to MAX_IDEA.
+        let long = "word ".repeat(1500);
+        let ideas = store.add_idea("p", &long, vec![]).unwrap();
+        assert_eq!(ideas[2].text.len(), long.trim().len());
+        assert!(long.len() > 2000 && long.len() < MAX_IDEA);
+    }
+
+    /// `inbox.json` written before attachments existed still loads.
+    #[test]
+    fn old_inbox_files_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("p")).unwrap();
+        fs::write(
+            tmp.path().join("p/inbox.json"),
+            r#"{"ideas":[{"id":"a1","text":"t","created_at":1,"thread_id":null}]}"#,
+        )
+        .unwrap();
+        let ideas = PlanStore::new(tmp.path()).inbox("p").unwrap();
+        assert_eq!(ideas.len(), 1);
+        assert!(ideas[0].attachments.is_empty());
     }
 
     #[test]

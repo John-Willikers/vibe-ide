@@ -70,6 +70,8 @@ actions!(
         SwitchTheme,
         /// The project's Plan tab (issue planner).
         ShowPlan,
+        /// The Plan tab's New idea dialog.
+        NewIdea,
         /// The project's open GitHub issues.
         ShowIssues,
         /// The project's GitHub Actions runs.
@@ -119,6 +121,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::ToggleVoice => Box::new(crate::chat::ToggleVoice),
         Command::SwitchTheme => Box::new(SwitchTheme),
         Command::ShowPlan => Box::new(ShowPlan),
+        Command::NewIdea => Box::new(NewIdea),
         Command::ShowIssues => Box::new(ShowIssues),
         Command::ShowActions => Box::new(ShowActions),
         Command::CreateGitHubRepo => Box::new(CreateGitHubRepo),

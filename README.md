@@ -124,6 +124,7 @@ hooks = "claude"   # telemetry through `vibed hook`; "none" turns it off
 The IDE edits this file itself when you change agents (`SaveAgent` / `DeleteAgent` / `SetDefaultAgent` in the protocol) or the Claude settings (`SaveClaudeSettings`), keeping your comments; a project can also have its own default agent. An older config whose `[agents.claude] args` still list `--dangerously-skip-permissions` keeps working (the flag is never passed twice).
 
 - **Settings → Claude** manages Claude Code on the server without touching files: the skip-permissions switch and the default model (above), Claude's memory and instructions (the global `~/.claude/CLAUDE.md`, each project's `CLAUDE.md` and its auto-memory folder, edited with a check that nothing changed them meanwhile), and Claude's user-scope MCP servers: add, remove, check their health, or paste a GitHub link and let Claude install the server in a terminal (with its normal permission prompts). Memory and MCP servers are Claude's own files, so changes there apply to Claude everywhere on that host.
+- **System pill**: the top bar shows the server's CPU and RAM (`CPU 23% · RAM 61%`), refreshed every 2 s. Click it for load average, swap and the disk holding `~/vibed`, how much of that is Vibe itself (the daemon, each session's agent and terminals, and ▶ Run containers with their session's name), and what the app uses on your own computer. The daemon samples only while a connected app shows the pill (and calls `docker stats` only while a run is going); hide it in **Settings → Usage**.
 
 ## Local mode
 

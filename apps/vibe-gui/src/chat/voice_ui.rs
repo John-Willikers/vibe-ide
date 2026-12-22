@@ -38,7 +38,7 @@ use vibe_voice::{LevelMeter, Recorder, Recording, Segment, Transcriber, VoiceErr
 
 use vibe_proto::{ClientMsg, ServerMsg};
 
-use super::ChatView;
+use super::composer::Composer;
 use super::voice_live::{self, FeedNews, StreamFeed};
 use crate::model_downloads::{self, ModelStatus};
 use vibe_voice::models::{self, StreamingModel};
@@ -46,19 +46,19 @@ use vibe_voice::{FinalPass, LiveEngine};
 
 /// Meter refresh while recording; also how often jobs are polled.
 const TICK: Duration = Duration::from_millis(60);
-/// A recording whose chat hasn't been drawn for this long (another tab,
+/// A recording whose composer hasn't been drawn for this long (another tab,
 /// the console, a file view) is dropped.
 const HIDDEN_CANCEL: Duration = Duration::from_millis(1000);
 /// After this long transcribing, suggest a faster model.
 pub const SLOW_AFTER: Duration = Duration::from_secs(15);
 
-/// The chat view recording right now: one microphone, one recording.
+/// The composer recording right now: one microphone, one recording.
 #[derive(Default)]
-struct ActiveRecording(Option<gpui::WeakEntity<ChatView>>);
+struct ActiveRecording(Option<gpui::WeakEntity<Composer>>);
 
 impl gpui::Global for ActiveRecording {}
 
-// One per chat view, moved around by value: the size difference is fine.
+// One per composer, moved around by value: the size difference is fine.
 #[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 pub enum VoiceState {
@@ -330,9 +330,14 @@ pub fn slow_hint(step: Step, step_elapsed: Duration, model: Option<&str>) -> Opt
     })
 }
 
-impl ChatView {
+impl Composer {
+    /// A recording or a voice step is running (Escape cancels it).
+    pub fn voice_active(&self) -> bool {
+        matches!(self.voice.state, VoiceState::Recording { .. }) || self.voice.state.busy()
+    }
+
     /// The mic button: start, or stop and transcribe.
-    pub(super) fn toggle_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match std::mem::take(&mut self.voice.state) {
             VoiceState::Idle => self.start_recording(window, cx),
             VoiceState::Recording { recorder, live, .. } => {
@@ -358,7 +363,7 @@ impl ChatView {
     }
 
     fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Another chat's recording stops first.
+        // Another composer's recording stops first.
         let me = cx.entity().downgrade();
         let other = cx
             .try_global::<ActiveRecording>()
@@ -527,7 +532,7 @@ impl ChatView {
             } => {
                 if self.drawn_at.elapsed() > HIDDEN_CANCEL {
                     // Not on screen any more.
-                    log::info!("voice ui: chat hidden, recording dropped");
+                    log::info!("voice ui: composer hidden, recording dropped");
                     recorder.cancel();
                     if let Some(l) = live {
                         l.cancel.store(true, Ordering::SeqCst);
@@ -974,7 +979,7 @@ impl ChatView {
         let fut = b.request(ClientMsg::TidyDictation {
             text: raw.clone(),
             vocabulary: cfg.vocabulary_words().map(str::to_string).collect(),
-            context: self.log.transcript().last_assistant_text(),
+            context: self.tidy_context(cx),
             model: cfg.tidy_model.clone().unwrap_or_default(),
         });
         let token = self.voice.token;
@@ -1053,7 +1058,7 @@ impl ChatView {
     fn after_tidy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.voice.send_after_tidy) {
             log::info!("voice ui: sending the dictation (send was pressed while tidying)");
-            self.send(window, cx);
+            self.submit(window, cx);
         }
     }
 
@@ -1126,7 +1131,7 @@ impl ChatView {
 
     fn show_error(&mut self, msg: String, cx: &mut Context<Self>) {
         self.voice.error = Some(msg.clone().into());
-        self.toast(msg, cx);
+        self.error(msg, cx);
     }
 
     /// The status / prompt line under the composer, in place of the hint
@@ -1342,12 +1347,8 @@ impl ChatView {
     }
 
     /// Screenshots: a step that never ends.
-    pub(super) fn preview_voice_step(
-        &mut self,
-        step: Step,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    #[doc(hidden)]
+    pub fn preview_voice_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         self.voice.token += 1;
         let job = Job::spawn("preview", step, job::Limits::default(), |ctx| {
             while !ctx.cancelled() {
@@ -1363,7 +1364,8 @@ impl ChatView {
     }
 
     /// Screenshots: the composer downloading `kind`.
-    pub(super) fn preview_voice_downloading(
+    #[doc(hidden)]
+    pub fn preview_voice_downloading(
         &mut self,
         kind: ModelKind,
         window: &mut Window,
@@ -1376,7 +1378,7 @@ impl ChatView {
 
     /// Drop a recording or a running step without a transcript (Escape,
     /// Cancel, view hidden).
-    pub(super) fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_voice(&mut self, cx: &mut Context<Self>) {
         if matches!(self.voice.state, VoiceState::Idle) {
             return;
         }
@@ -1418,7 +1420,7 @@ impl ChatView {
     }
 }
 
-fn spinner(cx: &Context<ChatView>) -> impl IntoElement {
+fn spinner(cx: &Context<Composer>) -> impl IntoElement {
     Icon::new(IconName::LoaderCircle)
         .xsmall()
         .text_color(cx.theme().muted_foreground)

@@ -12,6 +12,7 @@
 //! or [`FrameKind::PtyData`] (payload = `[u64 BE offset][raw PTY bytes]`).
 //! See [`FrameCodec`].
 
+pub mod attach;
 mod build;
 mod error;
 mod frame;
@@ -23,7 +24,7 @@ pub use frame::{Envelope, Frame, FrameCodec, FrameKind, MAX_FRAME_LEN};
 pub use messages::*;
 
 /// Protocol version negotiated in [`ClientMsg::Hello`].
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Channel used for control messages not tied to a session.
 pub const GLOBAL_CHANNEL: u32 = 0;

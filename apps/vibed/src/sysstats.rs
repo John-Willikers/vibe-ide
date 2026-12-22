@@ -1,0 +1,770 @@
+//! Server load and Vibe's share of it, for the GUI's system pill
+//! ([`ServerMsg::SystemStats`](vibe_proto::ServerMsg::SystemStats)).
+//!
+//! Nothing is sampled until a connection watches
+//! ([`ClientMsg::WatchSystem`](vibe_proto::ClientMsg::WatchSystem)): two
+//! threads start on the first [`SysStats::watch`] and then idle on a
+//! condvar whenever no [`Watch`] is alive, dropping what they keep.
+//!
+//! - The sampler thread refreshes one `sysinfo::System` every
+//!   [`SAMPLE_EVERY`] (CPU % needs two refreshes, so it stays alive while
+//!   watched): host totals, and the daemon's process tree grouped by
+//!   session ([`group_tree`]). A process belongs to the session named by
+//!   the `VIBE_SESSION_ID` its subtree root (a direct child of the daemon)
+//!   was started with; the environments are read once per pid.
+//! - The Docker thread asks for this daemon's Run containers every
+//!   [`DOCKER_EVERY`] (`docker stats --no-stream` takes a second or two),
+//!   only while a run is active; the sampler attaches its latest answer.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use tokio::sync::watch;
+use vibe_core::sessions::ENV_SESSION_ID;
+use vibe_proto::{
+    ContainerStat, DiskStats, HostStats, ProcGroup, ProcGroupKind, ProcStat, SystemStats,
+};
+
+/// How often a watched daemon samples.
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(2);
+/// How often the Run containers are asked for (while a run is active).
+pub const DOCKER_EVERY: Duration = Duration::from_secs(5);
+/// How long an idle thread sleeps before checking the daemon is still there.
+const IDLE_CHECK: Duration = Duration::from_secs(30);
+/// Processes listed in [`SystemStats::top`].
+pub const TOP_PROCS: usize = 5;
+
+/// Where the sampler gets what isn't in the process table.
+pub(crate) trait Source: Send + Sync {
+    /// A session's title or branch, for display.
+    fn session_label(&self, session_id: &str) -> Option<String>;
+    /// This daemon's Run containers' raw `docker ps` and `docker stats`
+    /// output (`{{json .}}` lines), or `None` when no run is active or
+    /// Docker is missing. Blocking (seconds).
+    fn docker_stats(&self) -> Option<(String, String)>;
+    /// A path on the filesystem whose usage is reported.
+    fn disk_path(&self) -> PathBuf;
+}
+
+/// The daemon's sampler (see the module docs).
+pub(crate) struct SysStats {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    watchers: Mutex<usize>,
+    wake: Condvar,
+    tx: watch::Sender<Option<Arc<SystemStats>>>,
+    containers: Mutex<Vec<ContainerStat>>,
+    /// Host memory and cores of the last sample (to read `docker stats`).
+    machine: Mutex<(u64, u32)>,
+    source: Box<dyn Source>,
+    started: Once,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A live subscription: samples flow while at least one is alive.
+pub(crate) struct Watch {
+    inner: Arc<Inner>,
+    pub rx: watch::Receiver<Option<Arc<SystemStats>>>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let mut n = lock(&self.inner.watchers);
+        *n = n.saturating_sub(1);
+        self.inner.wake.notify_all();
+    }
+}
+
+impl SysStats {
+    pub fn new(source: Box<dyn Source>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                watchers: Mutex::new(0),
+                wake: Condvar::new(),
+                tx: watch::Sender::new(None),
+                containers: Mutex::new(Vec::new()),
+                machine: Mutex::new((0, 1)),
+                source,
+                started: Once::new(),
+            }),
+        }
+    }
+
+    /// Start receiving samples (the latest one first, when sampling is
+    /// already going).
+    pub fn watch(&self) -> Watch {
+        let inner = &self.inner;
+        inner.started.call_once(|| {
+            let weak = Arc::downgrade(inner);
+            spawn("vibed-sysstats", move || sample_loop(weak));
+            let weak = Arc::downgrade(inner);
+            spawn("vibed-sysstats-docker", move || docker_loop(weak));
+        });
+        *lock(&inner.watchers) += 1;
+        inner.wake.notify_all();
+        Watch {
+            inner: Arc::clone(inner),
+            rx: inner.tx.subscribe(),
+        }
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        eprintln!("vibed: could not start {name}: {e}");
+    }
+}
+
+impl Inner {
+    /// Wait until watched (true), or for [`IDLE_CHECK`] (false).
+    fn wait_watched(&self) -> bool {
+        let n = lock(&self.watchers);
+        let (n, _) = self
+            .wake
+            .wait_timeout_while(n, IDLE_CHECK, |n| *n == 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *n > 0
+    }
+
+    fn watched(&self) -> bool {
+        *lock(&self.watchers) > 0
+    }
+}
+
+fn sample_loop(weak: Weak<Inner>) {
+    let mut sampler: Option<Sampler> = None;
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        if !inner.watched() {
+            if sampler.take().is_some() {
+                inner.tx.send_replace(None);
+            }
+            if !inner.wait_watched() {
+                continue;
+            }
+        }
+        let s = sampler.get_or_insert_with(|| {
+            let mut s = Sampler::new();
+            s.refresh();
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+            s
+        });
+        let mut stats = s.sample(std::process::id(), inner.source.as_ref());
+        *lock(&inner.machine) = (stats.host.mem_total, stats.host.cores);
+        stats.containers = lock(&inner.containers).clone();
+        inner.tx.send_replace(Some(Arc::new(stats)));
+        drop(inner);
+        std::thread::sleep(SAMPLE_EVERY);
+    }
+}
+
+fn docker_loop(weak: Weak<Inner>) {
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        if !inner.watched() {
+            lock(&inner.containers).clear();
+            if !inner.wait_watched() {
+                continue;
+            }
+        }
+        let (mem_total, cores) = *lock(&inner.machine);
+        if mem_total == 0 {
+            // No sample yet: `docker stats` can't be read without cores.
+            drop(inner);
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+            continue;
+        }
+        let found = inner.source.docker_stats().map(|(ps, stats)| {
+            containers(&ps, &stats, cores, mem_total, |id| {
+                inner.source.session_label(id)
+            })
+        });
+        if inner.watched() {
+            *lock(&inner.containers) = found.unwrap_or_default();
+        }
+        drop(inner);
+        std::thread::sleep(DOCKER_EVERY);
+    }
+}
+
+/// What the sampler keeps between samples.
+struct Sampler {
+    sys: System,
+    disks: Disks,
+    /// The session each pid was started for (`None`: not a session's).
+    sessions: HashMap<u32, Option<String>>,
+}
+
+fn process_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::new().with_cpu().with_memory()
+}
+
+impl Sampler {
+    fn new() -> Self {
+        // Don't keep a `stat` file open per process on the server.
+        sysinfo::set_open_files_limit(0);
+        Self {
+            sys: System::new(),
+            disks: Disks::new_with_refreshed_list(),
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.sys
+            .refresh_processes_specifics(ProcessesToUpdate::All, process_kind());
+    }
+
+    fn sample(&mut self, root: u32, source: &dyn Source) -> SystemStats {
+        self.refresh();
+        self.disks.refresh();
+        let sys = &self.sys;
+        let cores = sys.cpus().len().max(1) as u32;
+        let procs: Vec<Proc> = sys
+            .processes()
+            .values()
+            // Linux lists threads too.
+            .filter(|p| p.thread_kind().is_none())
+            .map(|p| Proc {
+                pid: p.pid().as_u32(),
+                parent: p.parent().map(|p| p.as_u32()),
+                name: p.name().to_string_lossy().into_owned(),
+                cpu_bp: cpu_bp(p.cpu_usage(), cores),
+                rss: p.memory(),
+            })
+            .collect();
+        self.learn_sessions(root, &procs);
+        let sys = &self.sys;
+        let sessions = &self.sessions;
+        let (groups, top) = group_tree(
+            root,
+            &procs,
+            |pid| sessions.get(&pid).cloned().flatten(),
+            |id| source.session_label(id),
+        );
+        let load = System::load_average();
+        let load_avg = (cfg!(unix)).then(|| {
+            [load.one, load.five, load.fifteen].map(|l| (l * 100.0).round().max(0.0) as u32)
+        });
+        let host = HostStats {
+            cpu_bp: (sys.global_cpu_usage() * 100.0).round().clamp(0.0, 10000.0) as u32,
+            cores,
+            load_avg,
+            mem_total: sys.total_memory(),
+            mem_used: sys.used_memory(),
+            swap_total: sys.total_swap(),
+            swap_used: sys.used_swap(),
+            disk: disk_of(&self.disks, &source.disk_path()),
+        };
+        SystemStats {
+            sampled_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            host,
+            groups,
+            top,
+            containers: Vec::new(),
+        }
+    }
+
+    /// Read `VIBE_SESSION_ID` of the daemon's children not seen yet (a
+    /// separate `System`: refreshing the main one twice would spoil CPU %),
+    /// and forget pids that are gone.
+    fn learn_sessions(&mut self, root: u32, procs: &[Proc]) {
+        let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        self.sessions.retain(|pid, _| live.contains(pid));
+        let new: Vec<Pid> = procs
+            .iter()
+            .filter(|p| p.parent == Some(root) && !self.sessions.contains_key(&p.pid))
+            .map(|p| Pid::from_u32(p.pid))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let mut envs = System::new();
+        envs.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&new),
+            ProcessRefreshKind::new().with_environ(UpdateKind::Always),
+        );
+        let prefix = format!("{ENV_SESSION_ID}=");
+        for pid in new {
+            let session = envs.process(pid).and_then(|p| {
+                p.environ().iter().find_map(|kv| {
+                    kv.to_str()
+                        .and_then(|kv| kv.strip_prefix(&prefix))
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                })
+            });
+            self.sessions.insert(pid.as_u32(), session);
+        }
+    }
+}
+
+/// `sysinfo`'s per-process CPU (% of one core) as basis points of the
+/// whole machine.
+fn cpu_bp(percent_of_core: f32, cores: u32) -> u32 {
+    (f64::from(percent_of_core) * 100.0 / f64::from(cores.max(1)))
+        .round()
+        .clamp(0.0, 10000.0) as u32
+}
+
+/// The filesystem holding `path`: the disk with the longest mount point
+/// above it.
+fn disk_of(disks: &Disks, path: &Path) -> Option<DiskStats> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    disks
+        .list()
+        .iter()
+        .filter(|d| path.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| DiskStats {
+            mount: d.mount_point().to_string_lossy().into_owned(),
+            total: d.total_space(),
+            used: d.total_space().saturating_sub(d.available_space()),
+        })
+}
+
+/// One process of the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Proc {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub name: String,
+    pub cpu_bp: u32,
+    pub rss: u64,
+}
+
+/// `root` and its descendants in `procs`, grouped: `root` itself
+/// ([`ProcGroupKind::Daemon`]), then one group per session (the subtree
+/// of each child of `root` that `session_of` names, ordered by label),
+/// then the rest ([`ProcGroupKind::Other`], left out when empty). Also
+/// the [`TOP_PROCS`] largest processes by resident memory.
+pub(crate) fn group_tree(
+    root: u32,
+    procs: &[Proc],
+    session_of: impl Fn(u32) -> Option<String>,
+    label_of: impl Fn(&str) -> Option<String>,
+) -> (Vec<ProcGroup>, Vec<ProcStat>) {
+    let mut children: HashMap<u32, Vec<&Proc>> = HashMap::new();
+    for p in procs {
+        if let Some(parent) = p.parent.filter(|&parent| parent != p.pid) {
+            children.entry(parent).or_default().push(p);
+        }
+    }
+    let Some(me) = procs.iter().find(|p| p.pid == root) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut daemon = group(ProcGroupKind::Daemon, "vibed".into());
+    add(&mut daemon, me);
+    let mut sessions: HashMap<String, ProcGroup> = HashMap::new();
+    let mut other = group(ProcGroupKind::Other, "Other".into());
+    let mut seen = HashSet::from([root]);
+    let mut tree = vec![me];
+    for child in children.get(&root).into_iter().flatten() {
+        let g = match session_of(child.pid) {
+            Some(id) => sessions.entry(id.clone()).or_insert_with(|| {
+                let label = label_of(&id).unwrap_or_else(|| short_id(&id));
+                group(ProcGroupKind::Session { session_id: id }, label)
+            }),
+            None => &mut other,
+        };
+        // Depth-first over the child's subtree; `seen` guards against a
+        // table with cycles (pids reused mid-scan).
+        let mut stack = vec![*child];
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p.pid) {
+                continue;
+            }
+            add(g, p);
+            tree.push(p);
+            stack.extend(children.get(&p.pid).into_iter().flatten());
+        }
+    }
+    let mut sessions: Vec<ProcGroup> = sessions.into_values().collect();
+    sessions.sort_by(|a, b| a.label.cmp(&b.label));
+    let mut groups = vec![daemon];
+    groups.extend(sessions);
+    if other.procs > 0 {
+        groups.push(other);
+    }
+    tree.sort_by(|a, b| b.rss.cmp(&a.rss).then(a.pid.cmp(&b.pid)));
+    let top = tree
+        .into_iter()
+        .take(TOP_PROCS)
+        .map(|p| ProcStat {
+            pid: p.pid,
+            name: p.name.clone(),
+            cpu_bp: p.cpu_bp,
+            rss: p.rss,
+        })
+        .collect();
+    (groups, top)
+}
+
+fn group(kind: ProcGroupKind, label: String) -> ProcGroup {
+    ProcGroup {
+        kind,
+        label,
+        cpu_bp: 0,
+        rss: 0,
+        procs: 0,
+    }
+}
+
+fn add(g: &mut ProcGroup, p: &Proc) {
+    g.cpu_bp = g.cpu_bp.saturating_add(p.cpu_bp);
+    g.rss = g.rss.saturating_add(p.rss);
+    g.procs += 1;
+}
+
+fn short_id(id: &str) -> String {
+    format!("session {}", id.chars().take(8).collect::<String>())
+}
+
+// ---- docker -----------------------------------------------------------------
+
+/// A line of `docker ps --format '{{json .}}'`.
+#[derive(Deserialize)]
+struct PsLine {
+    #[serde(rename = "ID", default)]
+    id: String,
+    #[serde(rename = "Names", default)]
+    names: String,
+    /// `k=v,k=v`.
+    #[serde(rename = "Labels", default)]
+    labels: String,
+}
+
+/// A line of `docker stats --no-stream --format '{{json .}}'`.
+#[derive(Deserialize)]
+struct StatsLine {
+    #[serde(rename = "ID", default)]
+    id: String,
+    #[serde(rename = "Name", default)]
+    name: String,
+    /// `12.34%` of one core.
+    #[serde(rename = "CPUPerc", default)]
+    cpu: String,
+    /// `3.5MiB / 7.668GiB`.
+    #[serde(rename = "MemUsage", default)]
+    mem: String,
+}
+
+/// The Run containers from `docker ps` and `docker stats` output (JSON
+/// lines), each tied to its session by the `vibe.run.session` label and
+/// labeled with `label_of`. CPU is turned into basis points of the
+/// machine (`cores`); a container without a memory limit reports the
+/// host's memory, else `mem_total`. Lines that don't parse are skipped.
+pub(crate) fn containers(
+    ps: &str,
+    stats: &str,
+    cores: u32,
+    mem_total: u64,
+    label_of: impl Fn(&str) -> Option<String>,
+) -> Vec<ContainerStat> {
+    let sessions: HashMap<String, Option<String>> = json_lines::<PsLine>(ps)
+        .flat_map(|l| {
+            let session = l.labels.split(',').find_map(|kv| {
+                kv.strip_prefix(vibe_run::docker::SESSION_LABEL)
+                    .and_then(|v| v.strip_prefix('='))
+                    .map(str::to_string)
+            });
+            [(l.id, session.clone()), (l.names, session)]
+        })
+        .collect();
+    let mut out: Vec<ContainerStat> = json_lines::<StatsLine>(stats)
+        .map(|l| {
+            let session_id = sessions
+                .get(&l.id)
+                .or_else(|| sessions.get(&l.name))
+                .cloned()
+                .flatten();
+            let label = session_id
+                .as_deref()
+                .and_then(&label_of)
+                .unwrap_or_else(|| l.name.clone());
+            let (mem, limit) = l
+                .mem
+                .split_once('/')
+                .map(|(used, limit)| (parse_size(used), parse_size(limit)))
+                .unwrap_or((None, None));
+            let cpu = l.cpu.trim().trim_end_matches('%').trim();
+            ContainerStat {
+                name: l.name,
+                session_id,
+                label,
+                cpu_bp: cpu.parse::<f32>().map_or(0, |c| cpu_bp(c, cores)),
+                mem: mem.unwrap_or(0),
+                mem_limit: limit.filter(|&l| l > 0).unwrap_or(mem_total),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.label.cmp(&b.label).then(a.name.cmp(&b.name)));
+    out
+}
+
+fn json_lines<'a, T: serde::de::DeserializeOwned + 'a>(s: &'a str) -> impl Iterator<Item = T> + 'a {
+    s.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+}
+
+/// `3.5MiB`, `7.668GiB`, `512kB`, `0B` in bytes (`None`: `--` and other
+/// non-sizes).
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let num: f64 = num.parse().ok()?;
+    let mult: f64 = match unit.trim() {
+        "B" | "" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    Some((num * mult).round() as u64)
+}
+
+/// The daemon's [`Source`]: sessions for labels, runs for Docker.
+pub(crate) struct ServerSource {
+    pub sessions: Arc<vibe_core::SessionManager>,
+    pub runs: Arc<crate::runs::Runs>,
+    pub projects_root: PathBuf,
+}
+
+impl Source for ServerSource {
+    fn session_label(&self, session_id: &str) -> Option<String> {
+        let s = self.sessions.get(session_id).ok()?;
+        Some(s.title.filter(|t| !t.trim().is_empty()).unwrap_or(s.branch))
+    }
+
+    fn docker_stats(&self) -> Option<(String, String)> {
+        self.runs.container_stats()
+    }
+
+    fn disk_path(&self) -> PathBuf {
+        self.projects_root.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(pid: u32, parent: Option<u32>, name: &str, cpu_bp: u32, rss: u64) -> Proc {
+        Proc {
+            pid,
+            parent,
+            name: name.into(),
+            cpu_bp,
+            rss,
+        }
+    }
+
+    #[test]
+    fn groups_the_tree_by_session() {
+        let procs = vec![
+            p(1, None, "init", 0, 1),
+            p(100, Some(1), "vibed", 10, 40),
+            // Session a: agent + a tool it runs.
+            p(200, Some(100), "claude", 500, 300),
+            p(201, Some(200), "cargo", 2000, 100),
+            // Session b: a terminal shell.
+            p(300, Some(100), "bash", 0, 5),
+            // A setup terminal: no session.
+            p(400, Some(100), "gh", 1, 20),
+            // Not ours.
+            p(500, Some(1), "postgres", 900, 1000),
+            p(501, Some(500), "postgres", 1, 900),
+        ];
+        let session_of = |pid| match pid {
+            200 => Some("a".to_string()),
+            300 => Some("b".to_string()),
+            _ => None,
+        };
+        let label_of = |id: &str| (id == "a").then(|| "fix-login".to_string());
+        let (groups, top) = group_tree(100, &procs, session_of, label_of);
+        assert_eq!(
+            groups,
+            vec![
+                ProcGroup {
+                    kind: ProcGroupKind::Daemon,
+                    label: "vibed".into(),
+                    cpu_bp: 10,
+                    rss: 40,
+                    procs: 1,
+                },
+                ProcGroup {
+                    kind: ProcGroupKind::Session {
+                        session_id: "a".into()
+                    },
+                    label: "fix-login".into(),
+                    cpu_bp: 2500,
+                    rss: 400,
+                    procs: 2,
+                },
+                ProcGroup {
+                    kind: ProcGroupKind::Session {
+                        session_id: "b".into()
+                    },
+                    label: "session b".into(),
+                    cpu_bp: 0,
+                    rss: 5,
+                    procs: 1,
+                },
+                ProcGroup {
+                    kind: ProcGroupKind::Other,
+                    label: "Other".into(),
+                    cpu_bp: 1,
+                    rss: 20,
+                    procs: 1,
+                },
+            ]
+        );
+        let top: Vec<u32> = top.iter().map(|t| t.pid).collect();
+        assert_eq!(top, vec![200, 201, 100, 400, 300]);
+    }
+
+    #[test]
+    fn survives_cycles_and_a_missing_root() {
+        let procs = vec![
+            p(100, Some(100), "vibed", 0, 1),
+            p(200, Some(300), "a", 0, 1),
+            p(300, Some(200), "b", 0, 1),
+            p(201, Some(100), "c", 0, 1),
+        ];
+        let (groups, _) = group_tree(100, &procs, |_| None, |_| None);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].procs, 1);
+        let (groups, top) = group_tree(7, &procs, |_| None, |_| None);
+        assert!(groups.is_empty() && top.is_empty());
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("0B"), Some(0));
+        assert_eq!(parse_size("3.5MiB"), Some(3_670_016));
+        assert_eq!(parse_size(" 7.668GiB"), Some(8_233_452_306));
+        assert_eq!(parse_size("512kB"), Some(512_000));
+        assert_eq!(parse_size("1.2GB"), Some(1_200_000_000));
+        assert_eq!(parse_size("--"), None);
+        assert_eq!(parse_size("12XB"), None);
+    }
+
+    #[test]
+    fn cpu_is_a_share_of_the_machine() {
+        assert_eq!(cpu_bp(100.0, 4), 2500);
+        assert_eq!(cpu_bp(400.0, 4), 10000);
+        assert_eq!(cpu_bp(12.34, 1), 1234);
+        assert_eq!(cpu_bp(-1.0, 0), 0);
+    }
+
+    #[test]
+    fn parses_docker_stats() {
+        let ps = r#"{"Command":"\"sh -c 'cargo run'\"","CreatedAt":"2026-12-22 10:00:00 -0600 CST","ID":"0123456789ab","Image":"rust:1","Labels":"vibe.run.owner=abc123,vibe.run.session=s-1","LocalVolumes":"0","Mounts":"","Names":"vibe-run-s-1","Networks":"vibe-run-s-1","Ports":"","RunningFor":"5 minutes ago","Size":"0B","State":"running","Status":"Up 5 minutes"}
+{"ID":"ba9876543210","Labels":"vibe.run.owner=abc123","Names":"vibe-run-orphan"}
+not json
+"#;
+        let stats = r#"{"BlockIO":"0B / 0B","CPUPerc":"150.00%","Container":"0123456789ab","ID":"0123456789ab","MemPerc":"1.50%","MemUsage":"120MiB / 7.668GiB","Name":"vibe-run-s-1","NetIO":"1kB / 2kB","PIDs":"12"}
+{"BlockIO":"--","CPUPerc":"--","Container":"ba9876543210","ID":"ba9876543210","MemPerc":"--","MemUsage":"-- / --","Name":"vibe-run-orphan","NetIO":"--","PIDs":"0"}
+"#;
+        let got = containers(ps, stats, 4, 999, |id| {
+            (id == "s-1").then(|| "fix-login".to_string())
+        });
+        assert_eq!(
+            got,
+            vec![
+                ContainerStat {
+                    name: "vibe-run-s-1".into(),
+                    session_id: Some("s-1".into()),
+                    label: "fix-login".into(),
+                    cpu_bp: 3750,
+                    mem: 120 << 20,
+                    mem_limit: 8_233_452_306,
+                },
+                ContainerStat {
+                    name: "vibe-run-orphan".into(),
+                    session_id: None,
+                    label: "vibe-run-orphan".into(),
+                    cpu_bp: 0,
+                    mem: 0,
+                    mem_limit: 999,
+                },
+            ]
+        );
+        assert!(containers("", "", 4, 1, |_| None).is_empty());
+    }
+
+    struct Fake;
+
+    impl Source for Fake {
+        fn session_label(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn docker_stats(&self) -> Option<(String, String)> {
+            None
+        }
+        fn disk_path(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+    }
+
+    /// The real sampler, end to end: watching yields samples of this
+    /// process; dropping the last watch stops them.
+    #[test]
+    fn samples_only_while_watched() {
+        let stats = SysStats::new(Box::new(Fake));
+        let mut w = stats.watch();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let first = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(s) = w.rx.borrow_and_update().clone() {
+                        return s;
+                    }
+                    w.rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("a sample")
+        });
+        assert!(first.host.mem_total > 0 && first.host.cores > 0);
+        assert!(first.host.mem_used <= first.host.mem_total);
+        assert!(first.host.disk.is_some(), "{:?}", first.host);
+        assert_eq!(first.groups[0].kind, ProcGroupKind::Daemon);
+        assert!(first.groups[0].rss > 0);
+        assert!(first.containers.is_empty());
+        drop(w);
+        // The sampler notices within a sample period and clears the value.
+        let rx = stats.inner.tx.subscribe();
+        let deadline = std::time::Instant::now() + SAMPLE_EVERY * 3;
+        while rx.borrow().is_some() {
+            assert!(std::time::Instant::now() < deadline, "still sampling");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}

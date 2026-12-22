@@ -2942,6 +2942,81 @@ async fn pull_request_flow_with_fake_gh() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn preview_counts_commits_not_pushed_to_the_remote() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    let wt = Path::new(&info.worktree_path);
+    let p = preview(&c, &info.id).await;
+    assert_eq!((p.ahead_commits, p.unpushed_commits), (0, 0));
+
+    // Never pushed: every commit ahead of the base is unpushed.
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(wt.join(name), "x\n").unwrap();
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-q", "-m", name]);
+    }
+    let p = preview(&c, &info.id).await;
+    assert_eq!((p.ahead_commits, p.unpushed_commits), (2, 2));
+
+    // Opening the PR pushes them (and commits the uncommitted file).
+    std::fs::write(wt.join("c.txt"), "x\n").unwrap();
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "Add files".into(),
+            body: String::new(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    let p = preview(&c, &info.id).await;
+    assert!(p.pr_url.is_some());
+    assert_eq!((p.ahead_commits, p.unpushed_commits), (3, 0));
+    assert_eq!(p.uncommitted_files, 0);
+
+    // A new commit is ahead of origin/<branch>; an edit is uncommitted.
+    std::fs::write(wt.join("d.txt"), "x\n").unwrap();
+    git(wt, &["add", "-A"]);
+    git(wt, &["commit", "-q", "-m", "d"]);
+    std::fs::write(wt.join("e.txt"), "x\n").unwrap();
+    let p = preview(&c, &info.id).await;
+    assert_eq!((p.ahead_commits, p.unpushed_commits), (4, 1));
+    assert_eq!(p.uncommitted_files, 1);
+
+    // Pushing to the open PR commits and pushes both.
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "Follow-up changes".into(),
+            body: String::new(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.message,
+        "Pushed the new commits to the existing pull request."
+    );
+    let p = preview(&c, &info.id).await;
+    assert_eq!((p.unpushed_commits, p.uncommitted_files), (0, 0));
+    assert_eq!(
+        git_out(wt, &["log", "-1", "--format=%s"]),
+        "Follow-up changes"
+    );
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn push_failure_is_reported_not_hidden() {
     let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
     let (c, _ev) = d.client().await;

@@ -255,6 +255,7 @@ pub(crate) async fn handle(state: Arc<State>, stream: Stream) {
             next_channel: 1,
             tasks: JoinSet::new(),
             update_client: Arc::clone(&update_client),
+            system: None,
         };
         let st = Arc::clone(&state);
         let _updates = AbortOnDrop(tokio::spawn(forward_updates(
@@ -381,6 +382,8 @@ struct Conn {
     /// The client's build, from its last `CheckUpdate`: `UpdateInfo` is
     /// pushed only once this is known.
     update_client: UpdateClient,
+    /// Forwards `SystemStats` while the client watches (`WatchSystem`).
+    system: Option<AbortOnDrop>,
 }
 
 type UpdateClient = Arc<std::sync::Mutex<Option<ClientBuild>>>;
@@ -502,6 +505,20 @@ impl Conn {
                     out.reply(req_id, reply).await;
                 });
                 return true;
+            }
+            ClientMsg::WatchSystem { on } => {
+                if !on {
+                    if let Some(t) = self.system.take() {
+                        t.stop().await;
+                    }
+                } else if self.system.is_none() {
+                    let watch = self.state.sysstats.watch();
+                    self.system = Some(AbortOnDrop(tokio::spawn(forward_system(
+                        watch,
+                        self.out.clone(),
+                    ))));
+                }
+                Ok(ServerMsg::Ok)
             }
             ClientMsg::TidyDictation {
                 text,
@@ -1038,9 +1055,25 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let ideas = plans::list_inbox(state, &project_id)?;
             ServerMsg::Inbox { project_id, ideas }
         }
-        ClientMsg::AddIdea { project_id, text } => {
-            let ideas = plans::add_idea(state, &project_id, &text)?;
+        ClientMsg::AddIdea {
+            project_id,
+            text,
+            attachments,
+        } => {
+            let ideas = plans::add_idea(state, &project_id, &text, attachments)?;
             ServerMsg::Inbox { project_id, ideas }
+        }
+        ClientMsg::GetIdeaAttachment {
+            project_id,
+            idea_id,
+            name,
+        } => {
+            let (bytes, is_binary) = plans::idea_attachment(state, &project_id, &idea_id, &name)?;
+            ServerMsg::FileContent {
+                path: name,
+                bytes,
+                is_binary,
+            }
         }
         ClientMsg::DeleteIdea {
             project_id,
@@ -1608,6 +1641,24 @@ async fn forward_limits(limits: Arc<crate::limits::Limits>, out: Out) {
             return;
         }
         if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Push each `SystemStats` sample while `watch` lives (dropping it, with
+/// the task, lets the sampler stop when nobody else watches).
+async fn forward_system(mut watch: crate::sysstats::Watch, out: Out) {
+    loop {
+        let sample = watch.rx.borrow_and_update().clone();
+        if let Some(s) = sample
+            && !out
+                .control(None, ServerMsg::SystemStats(Box::new((*s).clone())))
+                .await
+        {
+            return;
+        }
+        if watch.rx.changed().await.is_err() {
             return;
         }
     }

@@ -232,6 +232,18 @@ impl SettingsView {
             }),
             cx,
         ))
+        .child(Self::row(
+            "Show system resources in the top bar",
+            Some(
+                "Server CPU and RAM; click it for what Vibe itself uses on the server and on \
+                 this PC."
+                    .into(),
+            ),
+            Self::switch("system-pill", s.system.show_pill, |s, v| {
+                s.system.show_pill = v
+            }),
+            cx,
+        ))
         .into_any_element()
     }
 
