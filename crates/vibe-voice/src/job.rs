@@ -595,7 +595,14 @@ mod tests {
 
     #[test]
     fn a_panicking_transcriber_is_an_error_not_a_hang() {
-        let err = transcribe_with(audio(), quick(), true, |_| Ok(Box::new(Panics)))
+        // With RUST_BACKTRACE set (CI), the panic hook symbolizes a backtrace
+        // before unwinding, which can take seconds on Windows: don't let the
+        // step limit win that race.
+        let limits = Limits {
+            transcribe: Duration::from_secs(30),
+            ..quick()
+        };
+        let err = transcribe_with(audio(), limits, true, |_| Ok(Box::new(Panics)))
             .wait()
             .unwrap_err();
         assert!(matches!(err, VoiceError::Internal(_)), "{err}");
