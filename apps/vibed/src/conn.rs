@@ -1073,6 +1073,18 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 refresh,
             )))
         }
+        ClientMsg::CreateGitHubRepo {
+            project_id,
+            name,
+            private,
+            description,
+        } => ServerMsg::Issues(Box::new(crate::issues::create_repo(
+            state,
+            &project_id,
+            &name,
+            private,
+            &description,
+        )?)),
         ClientMsg::StartIssueSession {
             project_id,
             issue_number,

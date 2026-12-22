@@ -39,7 +39,9 @@ const KNOWN_LABELS: [(&str, &str, &str); 3] = [
 ];
 
 const NO_GH: &str = "The GitHub CLI (gh) is not installed on the server.";
-const NO_REMOTE: &str = "This project has no GitHub remote.";
+/// Why GitHub is unavailable for a checkout without a GitHub remote (see
+/// [`create_repo_for_dir`]).
+pub const NO_REMOTE: &str = "This project has no GitHub remote.";
 const LOGGED_OUT: &str = "GitHub isn't connected on the server: connect it in Settings.";
 
 /// An issue just created.
@@ -530,6 +532,93 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
     Some((host.to_lowercase(), format!("{owner}/{name}")))
 }
 
+/// A valid GitHub repository name, optionally `owner/name`: letters,
+/// digits, `.`, `-` and `_`, at most 100 characters each part.
+pub fn valid_repo_name(name: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p != "."
+            && p != ".."
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    match name.split_once('/') {
+        Some((owner, repo)) => part(owner) && part(repo),
+        None => part(name),
+    }
+}
+
+/// Create a GitHub repository for the checkout `dir` (which must have no
+/// `origin` remote): `gh repo create <name> --source <dir> --remote origin`,
+/// pushing the current branch when there are commits. Returns the new
+/// repository's URL.
+pub fn create_repo_for_dir(
+    resolve: &Resolve,
+    path_env: Option<OsString>,
+    dir: &Path,
+    name: &str,
+    private: bool,
+    description: &str,
+) -> CResult<String> {
+    let name = name.trim();
+    if !valid_repo_name(name) {
+        return Err(ConnectorError::Failed(format!(
+            "\"{name}\" isn't a valid repository name (letters, digits, . - _)"
+        )));
+    }
+    let gh = resolve("gh").ok_or_else(|| ConnectorError::Unavailable(NO_GH.into()))?;
+    let git = resolve("git")
+        .ok_or_else(|| ConnectorError::Failed("git is not installed on the server".into()))?;
+    let me = GhIssues {
+        gh,
+        path_env,
+        env: Vec::new(),
+        host: String::new(),
+        repo: String::new(),
+    };
+    let git_ok = |args: &[&str]| {
+        me.command(git.clone())
+            .current_dir(dir)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if git_ok(&["remote", "get-url", "origin"]) {
+        return Err(ConnectorError::Failed(
+            "This project already has an origin remote.".into(),
+        ));
+    }
+    let has_commits = git_ok(&["rev-parse", "--verify", "--quiet", "HEAD"]);
+    let source = dir.to_string_lossy();
+    let mut args = vec![
+        "repo",
+        "create",
+        name,
+        if private { "--private" } else { "--public" },
+        "--source",
+        &source,
+        "--remote",
+        "origin",
+    ];
+    let description = description.trim();
+    if !description.is_empty() {
+        args.extend(["--description", description]);
+    }
+    if has_commits {
+        args.push("--push");
+    }
+    let out = me.run(Some(dir), &args, None)?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("https://"))
+        .unwrap_or_default()
+        .to_string())
+}
+
 /// Run `cmd` with piped stdio, writing `stdin`, killed after `timeout`.
 fn run_with_timeout(
     mut cmd: Command,
@@ -723,6 +812,113 @@ esac
             assert!(log.contains(part), "{part} in {log}");
         }
         assert_eq!(log.matches("POST repos/o/r/labels").count(), 2);
+    }
+
+    #[test]
+    fn repo_names() {
+        for ok in ["calc", "my-app_2.0", "acme/calc"] {
+            assert!(valid_repo_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a b",
+            "..",
+            "a/b/c",
+            "/x",
+            "x/",
+            "naïve",
+            &"x".repeat(101),
+        ] {
+            assert!(!valid_repo_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn creates_a_repo_for_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("calc");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(git(&["init", "-q"]));
+        // A fake gh logging its arguments, one per line.
+        let log = dir.path().join("args");
+        let gh = dir.path().join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\necho https://github.com/me/calc\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let gh2 = gh.clone();
+        let resolve: Resolve = Arc::new(move |cmd: &str| match cmd {
+            "gh" => Some(gh2.clone()),
+            "git" => Some(PathBuf::from("git")),
+            _ => None,
+        });
+        let run = |private: bool, desc: &str| {
+            create_repo_for_dir(&resolve, None, &repo, "calc", private, desc)
+        };
+
+        // No commits yet: created, nothing to push.
+        assert_eq!(run(true, "").unwrap(), "https://github.com/me/calc");
+        let args = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "repo",
+                "create",
+                "calc",
+                "--private",
+                "--source",
+                &repo.to_string_lossy(),
+                "--remote",
+                "origin"
+            ]
+        );
+
+        // With a commit: pushed, public, with a description.
+        fs::remove_file(&log).unwrap();
+        assert!(git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x"
+        ]));
+        run(false, " A calculator ").unwrap();
+        let args = fs::read_to_string(&log).unwrap();
+        assert!(args.contains("--public\n"), "{args}");
+        assert!(args.contains("--description\nA calculator\n"), "{args}");
+        assert!(args.ends_with("--push\n"), "{args}");
+
+        // An existing origin is refused before gh runs.
+        fs::remove_file(&log).unwrap();
+        assert!(git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/me/calc"
+        ]));
+        let err = run(true, "").unwrap_err();
+        assert!(err.to_string().contains("already has"), "{err}");
+        assert!(!log.exists());
+        // Bad names never reach gh either.
+        assert!(create_repo_for_dir(&resolve, None, &repo, "a b", true, "").is_err());
     }
 
     #[test]

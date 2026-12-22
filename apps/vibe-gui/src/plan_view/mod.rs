@@ -39,7 +39,9 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, ErrorCode, InboxIdea, PlanState, ServerMsg, SessionInfo, SessionKind};
+use vibe_proto::{
+    ClientMsg, ErrorCode, InboxIdea, IssueList, PlanState, ServerMsg, SessionInfo, SessionKind,
+};
 
 use crate::backend::{Backend, error_text};
 use crate::chat::ChatView;
@@ -71,6 +73,8 @@ pub enum PlanViewEvent {
     SessionCreated(Box<SessionInfo>),
     /// "Connect GitHub": open Settings → Accounts.
     OpenAccounts,
+    /// "Create repo": the workspace's Create repo dialog.
+    CreateRepo,
 }
 
 pub struct PlanView {
@@ -80,6 +84,7 @@ pub struct PlanView {
     /// dropped.
     generation: Generation,
     /// The tab was shown once (inbox and GitHub status asked for).
+    /// GitHub's status is asked for again each time it's shown.
     loaded: bool,
     /// The project's planner sessions (Plan threads and spikes), creation
     /// order, from the workspace.
@@ -106,6 +111,9 @@ pub struct PlanView {
     plan_errors: HashMap<String, SharedString>,
     /// Why GitHub can't be used (from the issue list), if it can't.
     unavailable: Option<String>,
+    /// The project has no GitHub remote yet (from the issue list; `None`
+    /// before the first one).
+    needs_repo: Option<bool>,
     /// The draft being edited (expanded in the panel).
     editor: Option<DraftEditor>,
     /// "End thread?" being asked.
@@ -156,6 +164,7 @@ impl PlanView {
             plan_loading: HashSet::new(),
             plan_errors: HashMap::new(),
             unavailable: None,
+            needs_repo: None,
             editor: None,
             ending: None,
             busy: HashSet::new(),
@@ -163,11 +172,15 @@ impl PlanView {
         }
     }
 
-    /// The tab is being shown: load what it needs the first time.
+    /// The tab is being shown: load what it needs the first time, and
+    /// GitHub's status every time (a remote or an account may have been
+    /// added since; the daemon answers from its cache plus local checks).
     pub fn shown(&mut self, cx: &mut Context<Self>) {
         if !self.loaded {
             self.loaded = true;
             self.load(cx);
+        } else {
+            self.load_github(cx);
         }
         if self.selected.is_none()
             && let Some(first) = rules::plan_threads(&self.sessions, &self.project_id).first()
@@ -288,9 +301,10 @@ impl PlanView {
                     self.apply_plan((**state).clone(), cx);
                 }
                 ServerMsg::Issues(list) if list.project_id == self.project_id => {
-                    self.unavailable = list.unavailable.clone();
-                    cx.notify();
+                    self.apply_issue_list(list, cx);
                 }
+                // An account was connected or disconnected.
+                ServerMsg::Connectors(_) if self.loaded => self.load_github(cx),
                 ServerMsg::ChatEvent {
                     session_id,
                     seq,
@@ -671,12 +685,27 @@ impl PlanView {
                     return;
                 }
                 if let Ok(ServerMsg::Issues(list)) = reply {
-                    this.unavailable = list.unavailable;
-                    cx.notify();
+                    this.apply_issue_list(&list, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// GitHub's availability from an issue list (reply or push).
+    fn apply_issue_list(&mut self, list: &IssueList, cx: &mut Context<Self>) {
+        if list.project_id != self.project_id {
+            return;
+        }
+        self.unavailable = list.unavailable.clone();
+        self.needs_repo = Some(list.needs_repo);
+        cx.notify();
+    }
+
+    /// The project has no GitHub remote yet, per the last issue list
+    /// (`None`: none received yet).
+    pub fn needs_repo(&self) -> Option<bool> {
+        self.needs_repo
     }
 
     // ---- rendering ---------------------------------------------------------

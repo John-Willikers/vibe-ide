@@ -1,7 +1,8 @@
 //! The Issues view: the project's open GitHub issues (as the daemon last
 //! fetched them), epics as an expandable tree, and **Start session**.
 //!
-//! `ListIssues` when the view opens (the cached copy) and on Refresh
+//! `ListIssues` each time the view is shown (the cached copy, plus the
+//! daemon's local checks: a remote added since) and on Refresh
 //! (`refresh: true`); `Issues` pushes (after a publish, a background
 //! refresh) replace the list. Starting a session is the workspace's job
 //! (it owns the session tabs): this view emits
@@ -37,6 +38,8 @@ pub enum IssuesViewEvent {
     OpenSession(String),
     /// "Connect GitHub": open Settings → Accounts.
     OpenAccounts,
+    /// "Create repo": the workspace's Create repo dialog.
+    CreateRepo,
     /// Start work on an issue (`StartIssueSession`).
     StartSession { number: u64, mode: IssueSessionMode },
 }
@@ -81,12 +84,18 @@ impl IssuesView {
         }
     }
 
-    /// The view is being shown: the cached list the first time.
+    /// The view is being shown: the cached list, every time (cheap: the
+    /// daemon's cache plus local checks, so a remote or an account added
+    /// since shows up).
     pub fn shown(&mut self, cx: &mut Context<Self>) {
-        if !self.loaded {
-            self.loaded = true;
-            self.load(false, cx);
-        }
+        self.loaded = true;
+        self.load(false, cx);
+    }
+
+    /// The project has no GitHub remote yet, per the last list (`None`:
+    /// none received yet).
+    pub fn needs_repo(&self) -> Option<bool> {
+        self.list.as_ref().map(|l| l.needs_repo)
     }
 
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
@@ -112,11 +121,14 @@ impl IssuesView {
 
     pub fn on_server_msgs(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
         for msg in msgs {
-            if let ServerMsg::Issues(list) = msg
-                && list.project_id == self.project_id
-            {
-                self.list = Some((**list).clone());
-                cx.notify();
+            match msg {
+                ServerMsg::Issues(list) if list.project_id == self.project_id => {
+                    self.list = Some((**list).clone());
+                    cx.notify();
+                }
+                // An account was connected or disconnected.
+                ServerMsg::Connectors(_) if self.loaded => self.load(false, cx),
+                _ => {}
             }
         }
     }
@@ -253,7 +265,10 @@ impl IssuesView {
         let theme = cx.theme();
         let mut out = Vec::new();
         let list = self.list.as_ref();
-        if let Some(why) = list.and_then(|l| l.unavailable.clone()) {
+        if let Some(l) = list
+            && let Some(why) = l.unavailable.clone()
+        {
+            let buttons = rules::banner_buttons(Some(&why), l.needs_repo);
             out.push(
                 h_flex()
                     .gap_2()
@@ -268,16 +283,32 @@ impl IssuesView {
                             .text_color(theme.warning),
                     )
                     .child(div().flex_1().min_w_0().child(why))
-                    .child(
-                        Button::new("issues-connect")
-                            .xsmall()
-                            .outline()
-                            .icon(Lucide::Github)
-                            .label("Connect GitHub…")
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(IssuesViewEvent::OpenAccounts)),
-                            ),
-                    )
+                    .when(buttons.create_repo, |el| {
+                        el.child(
+                            Button::new("issues-create-repo")
+                                .xsmall()
+                                .primary()
+                                .icon(Lucide::Github)
+                                .label("Create repo")
+                                .disabled(self.backend.is_none())
+                                .tooltip("Create a GitHub repository for this project")
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(IssuesViewEvent::CreateRepo)),
+                                ),
+                        )
+                    })
+                    .when(buttons.connect, |el| {
+                        el.child(
+                            Button::new("issues-connect")
+                                .xsmall()
+                                .outline()
+                                .icon(Lucide::Github)
+                                .label("Connect GitHub…")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(IssuesViewEvent::OpenAccounts)
+                                })),
+                        )
+                    })
                     .into_any_element(),
             );
         }

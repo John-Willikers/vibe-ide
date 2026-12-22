@@ -187,11 +187,15 @@ impl Workspace {
         let welcome = backend.welcome().clone();
         let plan =
             cx.new(|cx| PlanView::new(Some(backend.clone()), project.id.clone(), window, cx));
-        cx.subscribe(&plan, |this, _, ev, cx| this.on_plan_event(ev, cx))
-            .detach();
+        cx.subscribe_in(&plan, window, |this, _, ev, window, cx| {
+            this.on_plan_event(ev, window, cx)
+        })
+        .detach();
         let issues = cx.new(|_| IssuesView::new(Some(backend.clone()), project.id.clone()));
-        cx.subscribe(&issues, |this, _, ev, cx| this.on_issues_event(ev, cx))
-            .detach();
+        cx.subscribe_in(&issues, window, |this, _, ev, window, cx| {
+            this.on_issues_event(ev, window, cx)
+        })
+        .detach();
         let mut ws = Self {
             window: window.window_handle(),
             host: welcome.host.clone(),
@@ -259,6 +263,7 @@ impl Workspace {
                 Dialog::NewSession(d) => d.busy = false,
                 Dialog::EndSession(d) => d.busy = false,
                 Dialog::Delete(d) => d.busy = false,
+                Dialog::CreateRepo(d) => d.busy = false,
                 Dialog::Unsaved(_) | Dialog::Master(_) => {}
             }
         }

@@ -7,7 +7,9 @@
 //! - spike labels and cleanup, and what ending a thread takes;
 //! - the issue tree (epics expandable with their children) and the
 //!   Start session choice;
-//! - small labels: sizes, `#N` lists, the issue list's age.
+//! - small labels: sizes, `#N` lists, the issue list's age;
+//! - "GitHub isn't available" banners and the Create repo dialog (which
+//!   button shows, repository name checks).
 
 use std::collections::HashSet;
 
@@ -566,6 +568,116 @@ pub fn fetched_label(fetched_at: i64) -> String {
     fetched_label_in(fetched_at, chrono::Utc::now().timestamp(), &chrono::Local)
 }
 
+// ---- GitHub repo -------------------------------------------------------------
+
+/// The buttons of a "GitHub isn't available" banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BannerButtons {
+    /// "Create repo": the project has no GitHub remote yet.
+    pub create_repo: bool,
+    /// "Connect GitHub…" (Settings → Accounts): anything else.
+    pub connect: bool,
+}
+
+/// Which buttons the banner for (`unavailable`, `needs_repo`) of an
+/// issue list shows. No banner (no buttons) while GitHub is available.
+pub fn banner_buttons(unavailable: Option<&str>, needs_repo: bool) -> BannerButtons {
+    match unavailable {
+        None => BannerButtons::default(),
+        Some(_) if needs_repo => BannerButtons {
+            create_repo: true,
+            connect: false,
+        },
+        Some(_) => BannerButtons {
+            create_repo: false,
+            connect: true,
+        },
+    }
+}
+
+/// GitHub's longest repository name.
+pub const REPO_NAME_MAX: usize = 100;
+/// GitHub's longest user / organization name.
+const OWNER_MAX: usize = 39;
+
+/// The toast of "GitHub: create a repo" on a project that has one.
+pub const REPO_EXISTS: &str = "This project already has a GitHub remote.";
+
+/// A repository name for `project_name`: characters GitHub doesn't allow
+/// become `-` (as GitHub does), cut to [`REPO_NAME_MAX`].
+pub fn default_repo_name(project_name: &str) -> String {
+    let name: String = project_name
+        .trim()
+        .chars()
+        .map(|c| if repo_char(c) { c } else { '-' })
+        .take(REPO_NAME_MAX)
+        .collect();
+    match name.as_str() {
+        "" | "." | ".." => String::new(),
+        _ => name,
+    }
+}
+
+fn repo_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+/// The name to send for the Create repo dialog's input (`name` or
+/// `owner/name`, trimmed), or why it can't be used (a hint under the
+/// field; Create stays disabled).
+pub fn validate_repo_name(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Enter a repository name.".into());
+    }
+    let (owner, name) = match input.split_once('/') {
+        Some((o, n)) => (Some(o), n),
+        None => (None, input),
+    };
+    if let Some(owner) = owner {
+        if owner.is_empty() {
+            return Err("Enter the owner before the /, or leave out the /.".into());
+        }
+        if name.contains('/') {
+            return Err("Use name or owner/name (one /).".into());
+        }
+        if owner.len() > OWNER_MAX || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(
+                "The owner is a GitHub user or organization: letters, digits and -.".into(),
+            );
+        }
+    }
+    if name.is_empty() {
+        return Err("Enter the repository name after the /.".into());
+    }
+    if name.chars().count() > REPO_NAME_MAX {
+        return Err(format!(
+            "At most {REPO_NAME_MAX} characters (this is {}).",
+            name.chars().count()
+        ));
+    }
+    if let Some(c) = name.chars().find(|c| !repo_char(*c)) {
+        let shown = if c == ' ' {
+            "spaces".to_string()
+        } else {
+            format!("\"{c}\"")
+        };
+        return Err(format!("Letters, digits, ., _ and - only (no {shown})."));
+    }
+    if name == "." || name == ".." {
+        return Err("\".\" and \"..\" aren't repository names.".into());
+    }
+    Ok(input.to_string())
+}
+
+/// "GitHub: create a repo for this project": `Some(toast)` when the last
+/// issue list says the project has a GitHub remote; else the dialog
+/// opens (unknown: the daemon's error speaks if it has one).
+pub fn create_repo_blocked(needs_repo: Option<bool>) -> Option<&'static str> {
+    (needs_repo == Some(false)).then_some(REPO_EXISTS)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -1012,5 +1124,70 @@ mod tests {
             fetched_label_in(1_762_171_200, NOW, &Utc),
             "fetched on Nov 3"
         );
+    }
+
+    #[test]
+    fn banner_buttons_per_case() {
+        assert_eq!(banner_buttons(None, false), BannerButtons::default());
+        assert_eq!(banner_buttons(None, true), BannerButtons::default());
+        assert_eq!(
+            banner_buttons(Some("no GitHub remote"), true),
+            BannerButtons {
+                create_repo: true,
+                connect: false
+            }
+        );
+        assert_eq!(
+            banner_buttons(Some("gh is not logged in"), false),
+            BannerButtons {
+                create_repo: false,
+                connect: true
+            }
+        );
+    }
+
+    #[test]
+    fn repo_names() {
+        assert_eq!(validate_repo_name("  vibe-ide ").as_deref(), Ok("vibe-ide"));
+        assert_eq!(validate_repo_name("a.b_c-9").as_deref(), Ok("a.b_c-9"));
+        assert_eq!(
+            validate_repo_name("my-org/vibe.ide").as_deref(),
+            Ok("my-org/vibe.ide")
+        );
+        assert!(validate_repo_name("").is_err());
+        assert!(validate_repo_name("   ").is_err());
+        assert!(
+            validate_repo_name("my repo")
+                .unwrap_err()
+                .contains("spaces")
+        );
+        assert!(validate_repo_name("a!b").unwrap_err().contains("\"!\""));
+        assert!(validate_repo_name("/name").is_err());
+        assert!(validate_repo_name("owner/").is_err());
+        assert!(validate_repo_name("a/b/c").is_err());
+        assert!(validate_repo_name("my_org/x").is_err());
+        assert!(validate_repo_name(".").is_err());
+        assert!(validate_repo_name("o/..").is_err());
+        let max = "a".repeat(REPO_NAME_MAX);
+        assert!(validate_repo_name(&max).is_ok());
+        assert!(validate_repo_name(&format!("{max}b")).is_err());
+        // The owner doesn't count toward the 100.
+        assert!(validate_repo_name(&format!("org/{max}")).is_ok());
+    }
+
+    #[test]
+    fn default_names() {
+        assert_eq!(default_repo_name("vibe-ide"), "vibe-ide");
+        assert_eq!(default_repo_name(" My App! "), "My-App-");
+        assert_eq!(default_repo_name(".."), "");
+        assert_eq!(default_repo_name(&"x".repeat(150)).len(), REPO_NAME_MAX);
+        assert!(validate_repo_name(&default_repo_name("Café Menu")).is_ok());
+    }
+
+    #[test]
+    fn create_repo_command() {
+        assert_eq!(create_repo_blocked(Some(false)), Some(REPO_EXISTS));
+        assert_eq!(create_repo_blocked(Some(true)), None);
+        assert_eq!(create_repo_blocked(None), None);
     }
 }

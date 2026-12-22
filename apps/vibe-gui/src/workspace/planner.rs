@@ -2,21 +2,29 @@
 //! (sessions, the Plan tab or the Issues view, see [`crate::plan_view`]),
 //! the header's **Sessions | Plan | Issues** switch, the
 //! project's planner sessions (Plan threads and spikes, which never get a
-//! session tab) and starting sessions from issues.
+//! session tab), starting sessions from issues and creating a GitHub
+//! repository for a project without one (the Create repo dialog).
 
 use std::collections::HashMap;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, px};
-use gpui_component::{ActiveTheme, Icon, Sizable, h_flex, tooltip::Tooltip};
+use gpui::{AnyElement, Context, FontWeight, Window, px};
+use gpui_component::{
+    ActiveTheme, Icon, Sizable, WindowExt, h_flex,
+    input::{InputEvent, InputState},
+    notification::Notification,
+    tooltip::Tooltip,
+};
 use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, IssueSessionMode, ServerMsg, SessionInfo, SessionStatus};
 
 use crate::backend::error_text;
 use crate::logic::keymap::Command;
+use crate::logic::plan as rules;
 use crate::plan_view::{IssuesViewEvent, PlanViewEvent};
 use crate::settings_view::Section;
 
+use super::dialogs::{CreateRepoDialog, Dialog};
 use super::{Source, Workspace, WorkspaceEvent};
 
 /// What fills the workspace below the header.
@@ -66,7 +74,12 @@ impl Workspace {
             .update(cx, |v, cx| v.set_session_labels(labels, cx));
     }
 
-    pub(super) fn on_plan_event(&mut self, ev: &PlanViewEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_plan_event(
+        &mut self,
+        ev: &PlanViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             PlanViewEvent::Error(msg) | PlanViewEvent::Notice(msg) => {
                 self.toast_later(msg.clone(), cx)
@@ -89,10 +102,16 @@ impl Workspace {
                 self.apply_session((**info).clone(), Source::Push, cx)
             }
             PlanViewEvent::OpenAccounts => cx.emit(WorkspaceEvent::OpenSettings(Section::Accounts)),
+            PlanViewEvent::CreateRepo => self.open_create_repo_dialog(window, cx),
         }
     }
 
-    pub(super) fn on_issues_event(&mut self, ev: &IssuesViewEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_issues_event(
+        &mut self,
+        ev: &IssuesViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             IssuesViewEvent::Error(msg) => self.toast_later(msg.clone(), cx),
             IssuesViewEvent::OpenSession(id) => {
@@ -106,7 +125,141 @@ impl Workspace {
             IssuesViewEvent::StartSession { number, mode } => {
                 self.start_issue_session(*number, *mode, cx)
             }
+            IssuesViewEvent::CreateRepo => self.open_create_repo_dialog(window, cx),
         }
+    }
+
+    /// "GitHub: create a repo for this project" (command palette): the
+    /// Create repo dialog, or a toast when the last issue list says the
+    /// project has a GitHub remote already (unknown: the dialog, and the
+    /// daemon's error speaks).
+    pub fn create_repo_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self
+            .plan
+            .read(cx)
+            .needs_repo()
+            .or_else(|| self.issues.read(cx).needs_repo());
+        match rules::create_repo_blocked(known) {
+            Some(msg) => window.push_notification(Notification::info(msg), cx),
+            None => self.open_create_repo_dialog(window, cx),
+        }
+    }
+
+    /// The Create repo dialog: the name prefilled with the project's,
+    /// private by default.
+    pub(super) fn open_create_repo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let default_name = rules::default_repo_name(&self.project.name);
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("name or owner/name")
+                .default_value(default_name)
+        });
+        let description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional: a short description"));
+        let mut subs = Vec::new();
+        for input in [&name, &description] {
+            subs.push(
+                cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.submit_create_repo(cx),
+                    // The name's hint and Create follow the input.
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                }),
+            );
+        }
+        name.update(cx, |s, cx| s.focus(window, cx));
+        self.next_dialog_id += 1;
+        self.dialog = Some(Dialog::CreateRepo(CreateRepoDialog {
+            id: self.next_dialog_id,
+            name,
+            description,
+            private: true,
+            busy: false,
+            error: None,
+            _subs: subs,
+        }));
+        cx.notify();
+    }
+
+    /// `CreateGitHubRepo` for the open dialog. Its `Issues` reply goes to
+    /// the Plan tab and the Issues view (the banners go: `unavailable` is
+    /// `None` now); errors stay in the dialog.
+    pub(super) fn submit_create_repo(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let Some(Dialog::CreateRepo(d)) = &mut self.dialog else {
+            return;
+        };
+        if d.busy {
+            return;
+        }
+        let name = match rules::validate_repo_name(&d.name.read(cx).value()) {
+            Ok(n) => n,
+            Err(e) => {
+                d.error = Some(e.into());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(b) = backend else {
+            d.error = Some("Not connected to vibed.".into());
+            cx.notify();
+            return;
+        };
+        d.busy = true;
+        d.error = None;
+        let dialog_id = d.id;
+        let fut = b.request(ClientMsg::CreateGitHubRepo {
+            project_id: self.project.id.clone(),
+            name: name.clone(),
+            private: d.private,
+            description: d.description.read(cx).value().trim().to_string(),
+        });
+        let token = self.generation.current();
+        let handle = self.window;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let open = this.dialog.as_ref().map(Dialog::id) == Some(dialog_id);
+                let error = match reply {
+                    Ok(ServerMsg::Issues(list)) => {
+                        let msgs = [ServerMsg::Issues(list)];
+                        this.plan.update(cx, |p, cx| p.on_server_msgs(&msgs, cx));
+                        this.issues.update(cx, |v, cx| v.on_server_msgs(&msgs, cx));
+                        if open {
+                            this.dialog = None;
+                            this.refocus_terminal(cx);
+                        }
+                        let msg = format!("Created {name} on GitHub");
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                window.push_notification(Notification::success(msg), cx)
+                            });
+                        });
+                        None
+                    }
+                    Ok(other) => Some(format!("unexpected reply {other:?}")),
+                    Err(e) => Some(error_text(&e)),
+                };
+                if let Some(e) = error {
+                    match &mut this.dialog {
+                        Some(Dialog::CreateRepo(d)) if open => {
+                            d.busy = false;
+                            d.error = Some(e.into());
+                        }
+                        _ => this.toast_later(format!("Create repo: {e}"), cx),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `StartIssueSession`: the new sessions become tabs, and the first

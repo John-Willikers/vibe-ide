@@ -163,6 +163,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
             Err(ConnectorError::Unavailable(why)) => Some(why),
             _ => None,
         };
+        c.needs_repo = needs_repo(c.unavailable.as_deref());
         return with_sessions(state, c);
     }
     let fetched = client(state, project_id).and_then(|gh| gh.list_open_issues());
@@ -175,6 +176,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
                 fetched_at: vibe_plan::now(),
                 error: None,
                 unavailable: None,
+                needs_repo: false,
             };
             if let Err(e) = state.plans.save_issues(&list) {
                 eprintln!("vibed: saving the issues of {project_id}: {e}");
@@ -186,6 +188,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
             issues,
             fetched_at,
             error: None,
+            needs_repo: needs_repo(Some(&why)),
             unavailable: Some(why),
         },
         Err(e) => IssueList {
@@ -194,9 +197,49 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
             fetched_at,
             error: Some(e.to_string()),
             unavailable: None,
+            needs_repo: false,
         },
     };
     with_sessions(state, list)
+}
+
+/// GitHub is unavailable because the project has no GitHub remote: a repo
+/// can be created for it.
+fn needs_repo(unavailable: Option<&str>) -> bool {
+    unavailable == Some(vibe_connect::issues::NO_REMOTE)
+}
+
+/// Create a GitHub repository for a project without one (see
+/// [`vibe_connect::issues::create_repo_for_dir`]), then fetch its issues
+/// again (pushed, so every client's banner updates).
+pub(crate) fn create_repo(
+    state: &State,
+    project_id: &str,
+    name: &str,
+    private: bool,
+    description: &str,
+) -> Result<IssueList, PlanFail> {
+    let dir = state.projects.path_of(project_id)?;
+    let (resolve, path) = gh_lookup(state);
+    let url = vibe_connect::issues::create_repo_for_dir(
+        &resolve,
+        Some(path),
+        &dir,
+        name,
+        private,
+        description,
+    )
+    .map_err(|e| {
+        let code = match e {
+            ConnectorError::Unavailable(_) => ErrorCode::Conflict,
+            _ => ErrorCode::InvalidRequest,
+        };
+        PlanFail::new(code, e.to_string())
+    })?;
+    eprintln!("vibed: created {url} for {project_id}");
+    let list = list_issues(state, project_id, true);
+    let _ = state.updates.send(Push::Issues(Box::new(list.clone())));
+    Ok(list)
 }
 
 /// One session to start for [`IssueSessionMode`].

@@ -442,9 +442,16 @@ impl PlanView {
             .into_any_element()
     }
 
-    /// "GitHub isn't available" with the reason and a way to connect.
+    /// "GitHub isn't available" with the reason and a way out: Create
+    /// repo (no GitHub remote yet) or Connect GitHub.
     fn render_unavailable(&self, why: &str, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let buttons = rules::banner_buttons(Some(why), self.needs_repo.unwrap_or(false));
+        let hint = if buttons.create_repo {
+            "Drafts stay local until the project has a GitHub repository."
+        } else {
+            "Drafts stay local until you connect GitHub."
+        };
         v_flex()
             .gap_1p5()
             .px_3()
@@ -469,16 +476,32 @@ impl PlanView {
                     .gap_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Drafts stay local until you connect GitHub.")
-                    .child(
-                        Button::new("connect-github")
-                            .xsmall()
-                            .link()
-                            .label("Connect GitHub…")
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(PlanViewEvent::OpenAccounts)),
-                            ),
-                    ),
+                    .child(div().flex_1().min_w_0().child(hint))
+                    .when(buttons.create_repo, |el| {
+                        el.child(
+                            Button::new("create-repo")
+                                .xsmall()
+                                .primary()
+                                .icon(Lucide::Github)
+                                .label("Create repo")
+                                .disabled(self.backend.is_none())
+                                .tooltip("Create a GitHub repository for this project")
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(PlanViewEvent::CreateRepo)),
+                                ),
+                        )
+                    })
+                    .when(buttons.connect, |el| {
+                        el.child(
+                            Button::new("connect-github")
+                                .xsmall()
+                                .link()
+                                .label("Connect GitHub…")
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(PlanViewEvent::OpenAccounts)),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     }

@@ -1068,7 +1068,8 @@ impl VibeApp {
             | Command::ExplorerShowMaster
             | Command::ExplorerFollowSession
             | Command::ShowPlan
-            | Command::ShowIssues => ws.is_some(),
+            | Command::ShowIssues
+            | Command::CreateGitHubRepo => ws.is_some(),
             Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
                 ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
             }
@@ -1178,6 +1179,11 @@ impl VibeApp {
                         };
                         ws.show_mode(to, cx)
                     });
+                }
+            }
+            Command::CreateGitHubRepo => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| ws.create_repo_command(window, cx));
                 }
             }
             Command::NewSession | Command::NewSessionWithOptions => {
@@ -1670,6 +1676,7 @@ fn command_icon(c: Command) -> Lucide {
         Command::SwitchTheme => Lucide::Palette,
         Command::ShowPlan => Lucide::Map,
         Command::ShowIssues => Lucide::CircleDot,
+        Command::CreateGitHubRepo => Lucide::Github,
     }
 }
 
@@ -1810,6 +1817,7 @@ macro_rules! with_command_actions {
             cmds::SwitchTheme => SwitchTheme,
             cmds::ShowPlan => ShowPlan,
             cmds::ShowIssues => ShowIssues,
+            cmds::CreateGitHubRepo => CreateGitHubRepo,
         )
     };
 }

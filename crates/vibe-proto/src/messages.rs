@@ -553,6 +553,17 @@ pub enum ClientMsg {
         issue_number: u64,
         mode: IssueSessionMode,
     },
+    /// Create a GitHub repository for a project that has no GitHub remote
+    /// (`gh repo create --source`): it becomes the project's `origin`, and
+    /// the current branch is pushed when there are commits. `name` is
+    /// `name` or `owner/name` (an organization). Replies
+    /// [`ServerMsg::Issues`], fetched again (also pushed).
+    CreateGitHubRepo {
+        project_id: String,
+        name: String,
+        private: bool,
+        description: String,
+    },
 }
 
 /// What [`ClientMsg::SyncBase`] does.
@@ -895,6 +906,11 @@ pub struct IssueList {
     /// Publishing / listing needs GitHub: why it isn't available (gh not
     /// logged in, no GitHub remote), if it isn't.
     pub unavailable: Option<String>,
+    /// The project has no GitHub remote yet: offer
+    /// [`ClientMsg::CreateGitHubRepo`]. (`default`: caches written before
+    /// it existed still load; postcard always encodes it.)
+    #[serde(default)]
+    pub needs_repo: bool,
 }
 
 /// The main checkout against `origin` (see [`ClientMsg::GetBaseSync`]).

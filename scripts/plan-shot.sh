@@ -16,6 +16,11 @@
 # per child, "one session" starts it (its tab shows #N), and Refresh hits
 # the fake gh (GitHub unavailable: the cached copy stays).
 #
+# PLAN_SHOT_NO_REMOTE=1: the project has no remote (GitHub unavailable,
+# needs_repo): the banners offer Create repo; after the Issues view the
+# command palette's "GitHub: create a repo" opens the dialog (shot), and
+# the run stops there.
+#
 # Env: PLAN_SHOT_WAIT (seconds per step, default 2), PLAN_SHOT_KEEP=1 keeps
 #      the temp dir (logs), PLAN_SHOT_HOLD=N idles N seconds once the Plan
 #      tab is open (prints DISPLAY and the window id, for calibrating
@@ -81,6 +86,11 @@ export FAKE_CLAUDE_STATE="$TMP"
 cat >"$TMP/bin/gh" <<EOF
 #!/bin/sh
 echo "gh \$*" >>"$TMP/gh.log"
+# Asked only when origin isn't a GitHub URL (PLAN_SHOT_NO_REMOTE).
+if [ "\$1 \$2" = "repo view" ]; then
+  echo "no git remotes found" >&2
+  exit 1
+fi
 echo "To get started with GitHub CLI, please run:  gh auth login" >&2
 exit 4
 EOF
@@ -94,7 +104,8 @@ printf '# demo\n\nA settings screen.\n' >"$REPO/README.md"
 printf 'pub fn theme() -> &'"'"'static str {\n    "light"\n}\n' >"$REPO/src/settings.rs"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -m "initial"
-git -C "$REPO" remote add origin https://github.com/example/demo.git
+[ "${PLAN_SHOT_NO_REMOTE:-0}" = 1 ] ||
+  git -C "$REPO" remote add origin https://github.com/example/demo.git
 
 cat >"$STATE/config.toml" <<EOF
 projects_root = "$PROJECTS"
@@ -264,6 +275,23 @@ shot 03-draft-editor.png
 click "$ISSUES_X" $HEADER_Y
 sleep "$WAIT"
 shot 04-issues.png
+
+if [ "${PLAN_SHOT_NO_REMOTE:-0}" = 1 ]; then
+  # The Create repo dialog, from the command palette.
+  xdotool key ctrl+shift+p
+  sleep 1
+  xdotool type --delay 15 "create a repo"
+  sleep 0.5
+  xdotool key Return
+  sleep "$WAIT"
+  shot 04b-create-repo.png
+  xdotool key Escape
+  echo "plan-shot: gh calls:"
+  cat "$TMP/gh.log" 2>/dev/null || true
+  kill -0 "$GUI_PID" 2>/dev/null || { echo "plan-shot: vibe-gui exited early" >&2; cat "$TMP/gui.log" >&2; exit 1; }
+  echo "plan-shot: done (no remote)"
+  exit 0
+fi
 
 # Start… on the epic: one session, or one per child.
 click "${EPIC_START_X:-1553}" "${EPIC_START_Y:-161}"
