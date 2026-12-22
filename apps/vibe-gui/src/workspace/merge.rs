@@ -67,7 +67,9 @@ pub(super) struct MergePanel {
     pub(super) strategy: Strategy,
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
-    /// `Merge` in flight.
+    /// Commit message for uncommitted work pushed to an open PR.
+    pub(super) push_message: Entity<InputState>,
+    /// `Merge` in flight (opening a PR or pushing to it too).
     pub(super) busy: bool,
     pub(super) stage: Stage,
     /// "End session (remove worktree)" once merged.
@@ -115,6 +117,11 @@ impl Workspace {
             s.set_rows(9, cx);
             s
         });
+        let push_message = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Commit message")
+                .default_value(rules::FOLLOW_UP_MESSAGE)
+        });
         self.next_dialog_id += 1;
         self.merge_panel = Some(MergePanel {
             id: self.next_dialog_id,
@@ -126,6 +133,7 @@ impl Workspace {
             strategy: Strategy::Local,
             title,
             body,
+            push_message,
             busy: false,
             stage: Stage::Form,
             end_after: true,
@@ -137,14 +145,17 @@ impl Workspace {
     }
 
     /// The session's files changed: if the panel shows it as merged, look
-    /// again; new work makes it mergeable again.
+    /// again (new work makes it mergeable again); with a PR, look again so
+    /// the "not on the PR" line shows the new work.
     pub(super) fn merge_panel_session_changed(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let stale = self
-            .merge_panel
-            .as_ref()
-            .is_some_and(|p| p.session_id == session_id && p.merged() && !p.busy && !p.ending);
+        let stale = self.merge_panel.as_ref().is_some_and(|p| {
+            p.session_id == session_id
+                && (p.merged() || matches!(p.stage, Stage::Pr { .. }))
+                && !p.busy
+                && !p.ending
+        });
         if stale {
-            log::info!("merge panel: session {session_id} changed after its merge; re-checking");
+            log::info!("merge panel: session {session_id} changed; re-checking");
             self.load_merge_preview(cx);
         }
     }
@@ -498,6 +509,78 @@ impl Workspace {
         .detach();
     }
 
+    /// "Push changes": commit any uncommitted work and push the branch to
+    /// the open PR (`Merge { PullRequest }` again; the daemon pushes to the
+    /// existing PR instead of opening one).
+    pub(super) fn push_pr_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        if p.busy || !matches!(p.stage, Stage::Pr { merging: false, .. }) {
+            return;
+        }
+        let Some(preview) = &p.preview else { return };
+        if rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files).is_none() {
+            return;
+        }
+        let typed = p.push_message.read(cx).value().trim().to_string();
+        let title = if typed.is_empty() {
+            rules::FOLLOW_UP_MESSAGE.to_string()
+        } else {
+            typed
+        };
+        p.busy = true;
+        p.error = None;
+        let id = p.id;
+        let fut = b.request(ClientMsg::Merge {
+            session_id: p.session_id.clone(),
+            strategy: MergeStrategy::PullRequest {
+                title,
+                body: String::new(),
+            },
+        });
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                match reply {
+                    Ok(ServerMsg::MergeResult(r)) if r.ok => this.on_pushed(id, r.message, cx),
+                    Ok(ServerMsg::MergeResult(r)) => this.merge_failed(id, r.message),
+                    Ok(other) => this.merge_failed(id, format!("unexpected reply: {other:?}")),
+                    Err(e) => this.merge_failed(id, error_text(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_pushed(&mut self, id: u64, message: String, cx: &mut Context<Self>) {
+        let Some(p) = self.panel_mut(id) else { return };
+        p.busy = false;
+        let input = p.push_message.clone();
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                input.update(cx, |s, cx| {
+                    s.set_value(rules::FOLLOW_UP_MESSAGE, window, cx)
+                });
+            });
+        });
+        self.toast_success_later(message, cx);
+        // The line goes away, and the push started new checks.
+        self.load_merge_preview(cx);
+        self.refresh_pr_status(cx);
+    }
+
     pub(super) fn set_end_after(&mut self, end: bool, cx: &mut Context<Self>) {
         if let Some(p) = &mut self.merge_panel {
             p.end_after = end;
@@ -736,6 +819,12 @@ impl Workspace {
                         *merging,
                         cx,
                     ));
+                    let open = status.as_ref().is_none_or(|s| s.state == PrState::Open);
+                    let col = if open && !preview.merged {
+                        col.children(self.render_push_row(p, preview, *merging, cx))
+                    } else {
+                        col
+                    };
                     if p.merged() {
                         col.child(self.render_finish(p, cx))
                     } else {
@@ -1152,6 +1241,66 @@ impl Workspace {
             );
         }
         col.into_any_element()
+    }
+
+    /// "2 commits and 3 changed files not on the PR" with **Push changes**
+    /// (and a commit message when there is uncommitted work); `None` when
+    /// the PR has everything.
+    fn render_push_row(
+        &self,
+        p: &MergePanel,
+        preview: &MergePreview,
+        merging: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let label = rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files)?;
+        let theme = cx.theme();
+        let needs_message = preview.uncommitted_files > 0;
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(IconName::ArrowUp)
+                                .small()
+                                .text_color(theme.warning),
+                        )
+                        .child(div().flex_1().min_w_0().child(label)),
+                )
+                .when(needs_message, |el| {
+                    el.child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(field_label("Commit message", cx))
+                            .child(Input::new(&p.push_message).small().disabled(p.busy)),
+                    )
+                })
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("merge-pr-push")
+                            .primary()
+                            .small()
+                            .icon(IconName::ArrowUp)
+                            .label("Push changes")
+                            .tooltip(if needs_message {
+                                "Commit the changes and push them to the pull request"
+                            } else {
+                                "Push the new commits to the pull request"
+                            })
+                            .loading(p.busy)
+                            .disabled(p.busy || merging)
+                            .on_click(cx.listener(|this, _, _, cx| this.push_pr_changes(cx))),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_finish(&self, p: &MergePanel, cx: &mut Context<Self>) -> AnyElement {
