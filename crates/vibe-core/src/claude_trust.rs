@@ -115,6 +115,13 @@ fn signature(path: &Path) -> Option<(u64, SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
+/// On Windows, opening or renaming over a file that another process has
+/// open (or is mid-rename) fails with "Access is denied": a lost race, not
+/// a real permission problem.
+fn in_use(e: &io::Error) -> bool {
+    cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied
+}
+
 /// Mark every dir in `dirs` trusted in `file` (see the module docs). Ok
 /// once a re-read shows all of them trusted.
 pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
@@ -137,6 +144,7 @@ pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
                 )
             })?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+            Err(e) if in_use(&e) => continue,
             Err(e) => return Err(e),
         };
         if keys.iter().all(|k| trusted_in(&v, k)) {
@@ -180,7 +188,12 @@ pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
         if signature(&target) != before {
             continue;
         }
-        tmp.persist(&target).map_err(|e| e.error)?;
+        match tmp.persist(&target) {
+            Ok(_) => {}
+            // Someone has it open (or is renaming over it) right now.
+            Err(e) if in_use(&e.error) => continue,
+            Err(e) => return Err(e.error),
+        }
         // A concurrent writer may still have renamed its own copy over ours.
         if keys.iter().all(|k| is_trusted(&target, Path::new(k))) {
             return Ok(());
@@ -328,14 +341,16 @@ mod tests {
             std::thread::spawn(move || {
                 let mut n = 0;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) && n < 3 {
-                    let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-                    let mut v = v;
+                    std::thread::sleep(Duration::from_millis(5));
+                    // Like ours, its read or rename can lose a race on Windows.
+                    let Ok(bytes) = fs::read(&file) else { continue };
+                    let mut v: Value = serde_json::from_slice(&bytes).unwrap();
                     v["n"] = json!(n);
                     let tmp = file.with_extension("w");
                     fs::write(&tmp, serde_json::to_vec(&v).unwrap()).unwrap();
-                    fs::rename(&tmp, &file).unwrap();
-                    n += 1;
-                    std::thread::sleep(Duration::from_millis(5));
+                    if fs::rename(&tmp, &file).is_ok() {
+                        n += 1;
+                    }
                 }
             })
         };
