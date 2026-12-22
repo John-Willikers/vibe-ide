@@ -265,7 +265,7 @@ impl SessionNumbers {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use vibe_proto::ViewMode;
+    use vibe_proto::{SessionKind, ViewMode};
 
     use super::*;
 
@@ -283,6 +283,8 @@ pub(crate) mod tests {
             created_at,
             editing: vec![],
             pending_view: None,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
         }
     }
 

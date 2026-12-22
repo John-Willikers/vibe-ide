@@ -29,7 +29,7 @@ use vibe_config::agents::{AgentProtocol, AgentSpec};
 use vibe_config::{Config as FullConfig, HookFlavor};
 use vibe_git::GitBackend;
 use vibe_proto::{
-    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionStatus,
+    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionKind, SessionStatus,
     ViewMode,
 };
 
@@ -103,6 +103,13 @@ pub struct CreateOpts {
     pub prompt: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// What the session is for. `Plan` and `Spike` sessions start in the
+    /// chat view.
+    pub kind: SessionKind,
+    /// GitHub issues the session works on (persisted).
+    pub issues: Vec<u64>,
+    /// The worktree's branch; `vibe/<id8>` when `None`.
+    pub branch: Option<String>,
 }
 
 impl Default for CreateOpts {
@@ -114,6 +121,9 @@ impl Default for CreateOpts {
             prompt: None,
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
+            branch: None,
         }
     }
 }
@@ -161,6 +171,17 @@ struct SessionRecord {
     /// Run by an ACP agent ([`crate::acp`]): chat view only.
     #[serde(default)]
     acp: bool,
+    /// What the session is for (Plan threads and spikes, see
+    /// [`CreateOpts::kind`]).
+    #[serde(default = "code_kind")]
+    kind: SessionKind,
+    /// GitHub issues the session works on (its merge closes them).
+    #[serde(default)]
+    issues: Vec<u64>,
+}
+
+fn code_kind() -> SessionKind {
+    SessionKind::Code
 }
 
 /// Count of changed files and lines.
@@ -656,11 +677,13 @@ impl SessionManager {
             .ok_or_else(|| CoreError::UnknownAgent(agent.clone()))?;
         let command = self.resolve_command(&spec.command)?;
         let acp = spec.protocol == AgentProtocol::Acp;
+        // Plan threads and spikes run headless from the start.
+        let chat_only = opts.kind != SessionKind::Code;
         let repo = self.projects.path_of(project_id)?;
 
         let id = Uuid::new_v4().to_string();
-        let rt = if acp {
-            // No PTY process: the agent talks ACP.
+        let rt = if acp || chat_only {
+            // No PTY process: the agent talks ACP, or runs headless.
             idle_runtime(&id, self.ring_capacity)?
         } else {
             Runtime::new(
@@ -671,7 +694,10 @@ impl SessionManager {
                 SessionStatus::Starting,
             )?
         };
-        let branch = format!("vibe/{}", &id[..8]);
+        let branch = opts
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("vibe/{}", &id[..8]));
         let base = match opts.base {
             Some(b) => b,
             None => self.git.default_branch(&repo)?,
@@ -705,8 +731,11 @@ impl SessionManager {
             merged_head: None,
             merge_title: None,
             touched: BTreeMap::new(),
-            chat_view: acp,
+            // Plan threads and spikes are chat-only.
+            chat_view: acp || opts.kind != SessionKind::Code,
             acp,
+            kind: opts.kind.clone(),
+            issues: opts.issues.clone(),
         };
         if spec.hooks == HookFlavor::Claude {
             self.trust_worktree(&repo, &worktree);
@@ -721,13 +750,16 @@ impl SessionManager {
         let session = Arc::new(Session::new(record, rt, chat, acp_rt));
         let launched = if acp {
             self.start_acp(&session, &spec, &command).and_then(|()| {
-                match opts.prompt.filter(|p| !p.trim().is_empty()) {
+                match opts.prompt.clone().filter(|p| !p.trim().is_empty()) {
                     Some(p) => self.acp_send(&session, vec![ContentBlock::Text(p)]),
                     None => Ok(()),
                 }
             })
+        } else if chat_only {
+            // Started by the first message (below, once it is listed).
+            Ok(())
         } else {
-            self.launch(&session, &spec, &command, false, opts.prompt)
+            self.launch(&session, &spec, &command, false, opts.prompt.clone())
         };
         if let Err(e) = launched {
             let _ = session.acp.stop();
@@ -748,6 +780,14 @@ impl SessionManager {
             return Err(e);
         }
         drop(map);
+        if chat_only && !acp {
+            if let Some(p) = opts.prompt.filter(|p| !p.trim().is_empty()) {
+                // A failure is in the chat log already; the session stays.
+                if let Err(e) = self.chat_send(&id, vec![ContentBlock::Text(p)]) {
+                    eprintln!("vibe-core: first message of {id}: {e}");
+                }
+            }
+        }
         Ok(info(&session))
     }
 
@@ -1324,7 +1364,8 @@ impl SessionManager {
         }
         // On resume and in the chat process too: the agent must keep to
         // the session's branch.
-        if spec.session_prompt {
+        // Plan threads and spikes bring their own prompt (in `extra_args`).
+        if spec.session_prompt && r.kind == SessionKind::Code {
             args.push("--append-system-prompt".into());
             args.push(vibe_config::agents::session_prompt(&r.branch, &r.base));
         }
@@ -1936,6 +1977,8 @@ fn info(s: &Session) -> SessionInfo {
         created_at: r.created_at,
         editing: Vec::new(),
         pending_view: s.chat.pending_console().then_some(ViewMode::Console),
+        kind: r.kind.clone(),
+        issues: r.issues.clone(),
     }
 }
 

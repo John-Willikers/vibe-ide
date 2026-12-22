@@ -1301,6 +1301,9 @@ where
             Ok(Push::Connectors(list)) => ServerMsg::Connectors(list),
             Ok(Push::Tool(info)) => ServerMsg::ToolUpdated(info),
             Ok(Push::Run(info)) => ServerMsg::RunUpdated(info),
+            Ok(Push::Inbox { project_id, ideas }) => ServerMsg::Inbox { project_id, ideas },
+            Ok(Push::Plan(plan)) => ServerMsg::PlanUpdated(plan),
+            Ok(Push::Issues(list)) => ServerMsg::Issues(list),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,
@@ -1397,7 +1400,7 @@ async fn feed(sink: &mut FramedWrite<OwnedWriteHalf, FrameCodec>, frame: Frame) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{SessionStatus, ViewMode};
+    use vibe_proto::{SessionKind, SessionStatus, ViewMode};
 
     fn info(id: &str) -> SessionInfo {
         SessionInfo {
@@ -1413,6 +1416,8 @@ mod tests {
             created_at: 0,
             editing: vec![],
             pending_view: None,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
         }
     }
 

@@ -38,6 +38,7 @@ vibe-watch.workspace = true
 vibe-git.workspace = true
 vibe-proto.workspace = true
 vibe-run.workspace = true
+vibe-plan.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 postcard.workspace = true

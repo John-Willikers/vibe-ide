@@ -1,0 +1,20 @@
+[package]
+name = "vibe-plan"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Issue planner: the idea inbox, Plan thread drafts and spikes on disk, and publishing drafts as GitHub issues"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+vibe-proto.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

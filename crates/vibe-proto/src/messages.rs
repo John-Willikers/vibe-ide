@@ -459,6 +459,100 @@ pub enum ClientMsg {
         project_id: String,
         op: SyncOp,
     },
+    // ---- Issue planner (protocol 20) ----
+    /// The project's idea inbox. Replies [`ServerMsg::Inbox`].
+    ListInbox {
+        project_id: String,
+    },
+    /// Add a one-line idea to the inbox. Replies [`ServerMsg::Inbox`]
+    /// (also pushed to every connection).
+    AddIdea {
+        project_id: String,
+        text: String,
+    },
+    /// Remove an idea from the inbox. Replies [`ServerMsg::Inbox`] (also
+    /// pushed).
+    DeleteIdea {
+        project_id: String,
+        idea_id: String,
+    },
+    /// Start a Plan thread: a chat-view session of kind
+    /// [`SessionKind::Plan`] whose agent can only read and search, and
+    /// shapes issue drafts through the planner tools. With `idea_id`, the
+    /// idea is linked to the thread (and leaves the inbox list) and is
+    /// sent as the first message; with `prompt`, that is. Replies
+    /// [`ServerMsg::SessionCreated`].
+    StartPlanThread {
+        project_id: String,
+        idea_id: Option<String>,
+        prompt: Option<String>,
+    },
+    /// A Plan thread's drafts and spikes. Replies [`ServerMsg::Plan`].
+    GetPlan {
+        thread_id: String,
+    },
+    /// Create or replace a draft (by `draft.id`; an empty id makes a new
+    /// one). Edits by the user; `issue_number`/`issue_url` are kept from
+    /// the stored draft whatever is sent. Replies [`ServerMsg::Plan`]
+    /// (also pushed as [`ServerMsg::PlanUpdated`]).
+    SaveDraft {
+        thread_id: String,
+        draft: IssueDraft,
+    },
+    /// Delete a draft (its children become top-level). Replies
+    /// [`ServerMsg::Plan`] (also pushed).
+    DeleteDraft {
+        thread_id: String,
+        draft_id: String,
+    },
+    /// Publish drafts to GitHub: new ones are created, changed published
+    /// ones are edited ("Push changes"). `draft_ids` empty = every draft of
+    /// the thread; an epic's id includes its children. Parents go before
+    /// children, then sub-issue links, then `Blocked by #N` numbers. A
+    /// retry only creates what is missing. Replies [`ServerMsg::Plan`]
+    /// once done (`PlanState::error` set if something failed); pushed
+    /// while it runs (`publishing`).
+    PublishDrafts {
+        thread_id: String,
+        draft_ids: Vec<String>,
+    },
+    /// Approve (start) or reject a proposed spike. Replies
+    /// [`ServerMsg::Plan`] (also pushed); an approved spike's session is
+    /// announced like any other session.
+    DecideSpike {
+        thread_id: String,
+        spike_id: String,
+        approve: bool,
+    },
+    /// Stop a running spike (findings so far are kept). Replies
+    /// [`ServerMsg::Plan`].
+    StopSpike {
+        thread_id: String,
+        spike_id: String,
+    },
+    /// Delete the thread's spike branches and worktrees (findings are
+    /// kept). Replies [`ServerMsg::Plan`].
+    CleanupSpikes {
+        thread_id: String,
+    },
+    /// The project's open GitHub issues (cached; `refresh` fetches
+    /// first). Replies [`ServerMsg::Issues`].
+    ListIssues {
+        project_id: String,
+        refresh: bool,
+    },
+    /// Start work on an issue. For an epic with
+    /// [`IssueSessionMode::PerChild`], one session per open child (in
+    /// dependency order); otherwise one session for the issue (an epic's
+    /// session closes the epic and all its children). Each session's
+    /// first prompt carries the issue, its parent epic and a summary of
+    /// its Plan thread. Replies [`ServerMsg::Sessions`] with the new
+    /// sessions.
+    StartIssueSession {
+        project_id: String,
+        issue_number: u64,
+        mode: IssueSessionMode,
+    },
 }
 
 /// What [`ClientMsg::SyncBase`] does.
@@ -621,6 +715,184 @@ pub enum ServerMsg {
         message: String,
         sync: BaseSync,
     },
+    // ---- Issue planner (protocol 20) ----
+    /// Reply to the inbox requests; pushed to every connection when a
+    /// project's inbox changes.
+    Inbox {
+        project_id: String,
+        ideas: Vec<InboxIdea>,
+    },
+    /// Reply to the plan requests.
+    Plan(Box<PlanState>),
+    /// A Plan thread's drafts or spikes changed (the planner used a tool,
+    /// the user edited, a publish or spike moved on). Pushed to every
+    /// connection.
+    PlanUpdated(Box<PlanState>),
+    /// Reply to [`ClientMsg::ListIssues`]; pushed after a background
+    /// refresh (e.g. after a publish).
+    Issues(Box<IssueList>),
+}
+
+/// What a session is for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionKind {
+    /// A normal coding session.
+    Code,
+    /// A Plan thread: chat only, read-and-search tools plus the planner
+    /// tools; never merged. Not shown as a session tab.
+    Plan,
+    /// A throwaway spike for a Plan thread, on a local `spike/...` branch
+    /// that is never pushed or merged.
+    Spike { thread_id: String, spike_id: String },
+}
+
+/// How big a piece of work a draft is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftSize {
+    /// A bug fix or tiny tweak: no design decisions.
+    Note,
+    /// Needs a spec; one session, one merge.
+    Feature,
+    /// Several pieces mergeable on their own: a parent issue with
+    /// children as sub-issues.
+    Epic,
+}
+
+/// An issue being shaped in a Plan thread, local until published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueDraft {
+    /// Stable within the thread (`d1`, `d2`, ...).
+    pub id: String,
+    /// The epic draft this one is a child of.
+    pub parent: Option<String>,
+    pub size: DraftSize,
+    pub title: String,
+    /// Markdown body (without the hidden `vibe:plan` marker).
+    pub body: String,
+    pub labels: Vec<String>,
+    /// Draft ids (or `#N` for existing issues) this one waits on.
+    pub blocked_by: Vec<String>,
+    /// Position among its siblings.
+    pub order: u32,
+    /// Set once published.
+    pub issue_number: Option<u64>,
+    pub issue_url: Option<String>,
+    /// Changed since it was last published ("Push changes").
+    pub dirty: bool,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+/// Where a spike stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpikeStatus {
+    /// Proposed by the planner; waiting for the user's go.
+    Proposed,
+    Rejected,
+    Running,
+    /// Reported its findings.
+    Done,
+    /// Stopped by the user or its time limit.
+    Stopped,
+    Failed { message: String },
+}
+
+/// A throwaway experiment for a Plan thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spike {
+    pub id: String,
+    /// One line: what it finds out.
+    pub goal: String,
+    /// What it will do.
+    pub plan: String,
+    /// The draft whose "Spike findings" it fills.
+    pub draft_id: Option<String>,
+    pub time_limit_minutes: u32,
+    pub status: SpikeStatus,
+    /// Its session, once approved.
+    pub session_id: Option<String>,
+    /// Its local branch, while it exists.
+    pub branch: Option<String>,
+    /// Markdown findings, once reported.
+    pub findings: Option<String>,
+    /// Kept files (dumps, notes), relative to the thread's spike folder.
+    pub files: Vec<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// A Plan thread's drafts and spikes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanState {
+    /// The Plan session's id.
+    pub thread_id: String,
+    pub project_id: String,
+    pub drafts: Vec<IssueDraft>,
+    pub spikes: Vec<Spike>,
+    /// A publish is running.
+    pub publishing: bool,
+    /// The last publish's error, if it failed (cleared by the next).
+    pub error: Option<String>,
+    /// Bumps on every change.
+    pub rev: u64,
+}
+
+/// A one-line idea waiting in a project's inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxIdea {
+    pub id: String,
+    pub text: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// The Plan thread it was picked up in.
+    pub thread_id: Option<String>,
+}
+
+/// How [`ClientMsg::StartIssueSession`] splits an epic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IssueSessionMode {
+    /// One session for the issue (an epic: the whole epic).
+    Single,
+    /// One session per open child of the epic.
+    PerChild,
+}
+
+/// A GitHub issue as the Issues view shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueInfo {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    /// `true` while open.
+    pub open: bool,
+    pub labels: Vec<String>,
+    /// The parent issue's number (sub-issues).
+    pub parent: Option<u64>,
+    /// Sub-issue numbers, in GitHub's order.
+    pub children: Vec<u64>,
+    /// `#N` issues it is blocked by (from its body).
+    pub blocked_by: Vec<u64>,
+    /// The Plan thread it came from (from its hidden marker).
+    pub plan_thread: Option<String>,
+    /// Sessions (live) working on it.
+    pub sessions: Vec<String>,
+    /// ISO 8601.
+    pub updated_at: String,
+}
+
+/// The project's issues, as last fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueList {
+    pub project_id: String,
+    pub issues: Vec<IssueInfo>,
+    /// Unix seconds of the fetch; 0 = never.
+    pub fetched_at: i64,
+    /// The last refresh failed; `issues` is the cached copy.
+    pub error: Option<String>,
+    /// Publishing / listing needs GitHub: why it isn't available (gh not
+    /// logged in, no GitHub remote), if it isn't.
+    pub unavailable: Option<String>,
 }
 
 /// The main checkout against `origin` (see [`ClientMsg::GetBaseSync`]).
@@ -1155,6 +1427,10 @@ pub struct SessionInfo {
     /// A view switch waiting for the running chat turn to end (see
     /// [`ClientMsg::SwitchView`]); `None` when nothing waits.
     pub pending_view: Option<ViewMode>,
+    /// What the session is for (protocol 20).
+    pub kind: SessionKind,
+    /// GitHub issues this session works on; its merge closes them.
+    pub issues: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1063,7 +1063,7 @@ pub fn suggested_body(branch: &str, base: &str, files: &[ChangedFile]) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{FileStatus, SessionStatus, ViewMode};
+    use vibe_proto::{FileStatus, SessionKind, SessionStatus, ViewMode};
 
     fn info(title: Option<&str>) -> SessionInfo {
         SessionInfo {
@@ -1079,6 +1079,8 @@ mod tests {
             created_at: 0,
             editing: vec![],
             pending_view: None,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
         }
     }
 

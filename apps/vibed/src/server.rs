@@ -93,6 +93,8 @@ pub(crate) struct State {
     pub limits: Arc<crate::limits::Limits>,
     /// Sessions' runs (the Run button; see `crate::runs`).
     pub runs: Arc<crate::runs::Runs>,
+    /// The issue planner's inbox, drafts and spikes (`<state>/plans`).
+    pub plans: vibe_plan::PlanStore,
 }
 
 /// Something every client should hear about.
@@ -117,6 +119,15 @@ pub(crate) enum Push {
     Tool(vibe_proto::ToolTerminal),
     /// `ServerMsg::RunUpdated`.
     Run(vibe_proto::RunInfo),
+    /// `ServerMsg::Inbox`.
+    Inbox {
+        project_id: String,
+        ideas: Vec<vibe_proto::InboxIdea>,
+    },
+    /// `ServerMsg::PlanUpdated`.
+    Plan(Box<vibe_proto::PlanState>),
+    /// `ServerMsg::Issues`.
+    Issues(Box<vibe_proto::IssueList>),
 }
 
 impl State {
@@ -388,6 +399,7 @@ impl Server {
             Arc::clone(sessions.runs()),
             updates.clone(),
         );
+        let config_plans_root = config.state_dir.join("plans");
         let state = Arc::new(State {
             config,
             projects,
@@ -408,6 +420,7 @@ impl Server {
             setup,
             limits,
             runs,
+            plans: vibe_plan::PlanStore::new(config_plans_root),
         });
         Ok(Self {
             state,
@@ -985,7 +998,7 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{FileStatus, ViewMode};
+    use vibe_proto::{FileStatus, SessionKind, ViewMode};
 
     #[test]
     fn hook_exe_is_vibed_even_after_an_upgrade() {
@@ -1026,6 +1039,8 @@ mod tests {
             created_at: 0,
             editing: vec![],
             pending_view: None,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
         }
     }
 
