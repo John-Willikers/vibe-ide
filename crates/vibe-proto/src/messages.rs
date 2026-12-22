@@ -545,10 +545,14 @@ pub enum ClientMsg {
     /// Start work on an issue. For an epic with
     /// [`IssueSessionMode::PerChild`], one session per open child (in
     /// dependency order); otherwise one session for the issue (an epic's
-    /// session closes the epic and all its children). Each session's
-    /// first prompt carries the issue, its parent epic and a summary of
-    /// its Plan thread. Replies [`ServerMsg::Sessions`] with the new
-    /// sessions.
+    /// session closes the epic and all its children). With
+    /// [`IssueSessionMode::Epic`] (protocol 25) that one session is a
+    /// coordinator: its Claude runs each child through `epic-worker`
+    /// sub-agents in waves that respect `blocked_by`, has `epic-reviewer`
+    /// review each one and merges it into the session branch (a non-epic
+    /// falls back to `Single`). Each session's first prompt carries the
+    /// issue, its parent epic and a summary of its Plan thread. Replies
+    /// [`ServerMsg::Sessions`] with the new sessions.
     StartIssueSession {
         project_id: String,
         issue_number: u64,
@@ -1265,6 +1269,10 @@ pub enum IssueSessionMode {
     Single,
     /// One session per open child of the epic.
     PerChild,
+    /// One coordinator session for the epic: sub-agents build each child,
+    /// a reviewer sub-agent checks them, and the coordinator merges them
+    /// into the session branch. A non-epic is started as `Single`.
+    Epic,
 }
 
 /// A GitHub issue as the Issues view shows it.

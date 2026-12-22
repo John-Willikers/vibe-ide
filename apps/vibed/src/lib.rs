@@ -19,6 +19,7 @@ pub mod bridge;
 mod conn;
 mod dictation;
 mod diff;
+mod epic;
 pub mod files;
 mod hooks;
 mod issues;

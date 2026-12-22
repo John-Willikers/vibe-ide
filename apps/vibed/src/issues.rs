@@ -26,7 +26,7 @@ use crate::server::{Push, State};
 /// Longest issue body put in a session's first prompt (bytes).
 const MAX_ISSUE_BODY: usize = 20_000;
 /// Longest parent epic / sibling body in it.
-const MAX_CONTEXT_BODY: usize = 3_000;
+pub(crate) const MAX_CONTEXT_BODY: usize = 3_000;
 /// Longest spike findings in it, and how many.
 const MAX_FINDINGS: usize = 2_000;
 const MAX_SPIKES: usize = 3;
@@ -252,10 +252,13 @@ pub(crate) struct IssueSessionPlan {
     pub prompt: String,
     /// Issues the session's merge closes.
     pub issues: Vec<u64>,
+    /// Appended to the agent's arguments (an Epic session's `--agents`).
+    pub extra_args: Vec<String>,
 }
 
 /// The sessions to start for issue `number` (several for an epic with
-/// `PerChild`, in dependency order).
+/// `PerChild`, in dependency order; one coordinator for an epic with
+/// `Epic`).
 pub(crate) fn issue_session_plans(
     state: &State,
     project_id: &str,
@@ -296,21 +299,31 @@ fn plans_for(
                 title: title_of(c),
                 prompt: session_prompt(c, Some(issue), &[], summary(c)),
                 issues: vec![c.number],
+                extra_args: Vec::new(),
             })
             .collect());
     }
     let ordered = dependency_order(&children);
     let mut closes: Vec<u64> = ordered.iter().map(|c| c.number).collect();
     closes.push(issue.number);
+    if mode == IssueSessionMode::Epic && !ordered.is_empty() {
+        return Ok(vec![IssueSessionPlan {
+            title: title_of(issue),
+            prompt: crate::epic::coordinator_prompt(issue, &ordered, summary(issue)),
+            issues: closes,
+            extra_args: crate::epic::agents_args(),
+        }]);
+    }
     Ok(vec![IssueSessionPlan {
         title: title_of(issue),
         prompt: session_prompt(issue, parent, &ordered, summary(issue)),
         issues: closes,
+        extra_args: Vec::new(),
     }])
 }
 
 /// `#12 Dark mode`.
-fn title_of(i: &IssueInfo) -> String {
+pub(crate) fn title_of(i: &IssueInfo) -> String {
     format!("#{} {}", i.number, i.title.trim())
 }
 
@@ -344,22 +357,7 @@ fn session_prompt(
     children: &[&IssueInfo],
     thread: Option<String>,
 ) -> String {
-    let mut out = format!(
-        "Implement GitHub issue #{n}: {title}\n{url}\n\n<issue>\n{body}\n</issue>",
-        n = issue.number,
-        title = issue.title.trim(),
-        url = issue.url,
-        body = clip(&body::strip_marker(&issue.body), MAX_ISSUE_BODY),
-    );
-    if let Some(p) = parent {
-        out.push_str(&format!(
-            "\n\nIt is part of epic #{n}: {title}. For context only (other sub-issues are \
-             separate work):\n\n<epic>\n{body}\n</epic>",
-            n = p.number,
-            title = p.title.trim(),
-            body = clip(&body::strip_marker(&p.body), MAX_CONTEXT_BODY),
-        ));
-    }
+    let mut out = issue_intro(issue, parent, MAX_ISSUE_BODY);
     if !children.is_empty() {
         out.push_str(
             "\n\nThis session builds the whole epic: implement its open sub-issues too, in this \
@@ -393,6 +391,29 @@ fn session_prompt(
          add_found_task (not new issues). Don't write plan or progress Markdown files: the \
          issues are the plan.",
     );
+    out
+}
+
+/// "Implement GitHub issue #N", the issue's body (at most `max` bytes)
+/// and its parent epic for context: the start of a session's first prompt
+/// and of an Epic session's worker briefs.
+pub(crate) fn issue_intro(issue: &IssueInfo, parent: Option<&IssueInfo>, max: usize) -> String {
+    let mut out = format!(
+        "Implement GitHub issue #{n}: {title}\n{url}\n\n<issue>\n{body}\n</issue>",
+        n = issue.number,
+        title = issue.title.trim(),
+        url = issue.url,
+        body = clip(&body::strip_marker(&issue.body), max),
+    );
+    if let Some(p) = parent {
+        out.push_str(&format!(
+            "\n\nIt is part of epic #{n}: {title}. For context only (other sub-issues are \
+             separate work):\n\n<epic>\n{body}\n</epic>",
+            n = p.number,
+            title = p.title.trim(),
+            body = clip(&body::strip_marker(&p.body), MAX_CONTEXT_BODY),
+        ));
+    }
     out
 }
 
@@ -445,7 +466,7 @@ fn thread_summary(state: &State, project_id: &str, issue: &IssueInfo) -> Option<
 }
 
 /// At most `max` bytes of `s`, marked when cut.
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.len() <= max {
         return s.to_string();
@@ -702,6 +723,57 @@ mod tests {
         let one = plans_for(&epic(), 11, IssueSessionMode::PerChild, &|_| None).unwrap();
         assert_eq!(one[0].issues, [11]);
         assert!(plans_for(&epic(), 99, IssueSessionMode::Single, &|_| None).is_err());
+    }
+
+    #[test]
+    fn an_epic_session_is_one_coordinator() {
+        let plans = plans_for(&epic(), 10, IssueSessionMode::Epic, &|_| {
+            Some("Spike findings: baseRef head".into())
+        })
+        .unwrap();
+        assert_eq!(plans.len(), 1);
+        let p = &plans[0];
+        assert_eq!(p.title, "#10 Epic");
+        assert_eq!(p.issues, [11, 13, 12, 10]);
+        assert!(
+            p.prompt
+                .starts_with("You are the coordinator of an Epic session for GitHub epic #10")
+        );
+        assert!(
+            p.prompt
+                .contains("<sub-issue number=\"12\" title=\"Two\" blocked-by=\"#13\">")
+        );
+        assert!(
+            p.prompt
+                .contains("<sub-issue number=\"11\" title=\"One\" blocked-by=\"\">")
+        );
+        assert!(
+            p.prompt.contains("About Two."),
+            "child bodies in the briefs"
+        );
+        assert!(p.prompt.contains("Implement GitHub issue #13: Three"));
+        assert!(!p.prompt.contains("vibe:plan"), "markers stripped");
+        assert!(!p.prompt.contains("#14"), "closed children left out");
+        assert!(p.prompt.contains("baseRef head"));
+        assert!(p.prompt.contains("closes #11, #13, #12, #10 on GitHub"));
+        assert!(p.prompt.contains("git branch -D"));
+        assert!(p.prompt.contains("stuck"));
+        assert_eq!(p.extra_args[0], "--agents");
+        let agents: serde_json::Value = serde_json::from_str(&p.extra_args[1]).unwrap();
+        assert_eq!(agents["epic-worker"]["isolation"], "worktree");
+        assert!(agents["epic-reviewer"].is_object());
+        // Not an epic (or an epic with no open children): a plain session.
+        let one = plans_for(&epic(), 11, IssueSessionMode::Epic, &|_| None).unwrap();
+        assert_eq!(
+            one,
+            plans_for(&epic(), 11, IssueSessionMode::Single, &|_| None).unwrap()
+        );
+        assert!(one[0].extra_args.is_empty());
+        // Other modes pass no extra arguments.
+        for mode in [IssueSessionMode::Single, IssueSessionMode::PerChild] {
+            let plans = plans_for(&epic(), 10, mode, &|_| None).unwrap();
+            assert!(plans.iter().all(|p| p.extra_args.is_empty()), "{mode:?}");
+        }
     }
 
     #[test]

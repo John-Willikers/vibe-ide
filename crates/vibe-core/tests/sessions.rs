@@ -4,6 +4,7 @@
 //! Like `tests/projects.rs`, git is pointed at an empty global config.
 #![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Once};
@@ -1493,4 +1494,48 @@ fn claude_options_become_flags_on_create_and_resume() {
         !String::from_utf8_lossy(&full_output(&sm, &info.id))
             .contains("ARGS:--dangerously-skip-permissions --model"),
     );
+}
+
+#[test]
+fn git_exclude_adds_an_entry_once_from_any_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=t@x",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    let wt = tmp.path().join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "s", wt.to_str().unwrap()],
+    );
+    let file = repo.join(".git/info/exclude");
+    fs::write(&file, "# existing\n*.log").unwrap();
+
+    vibe_core::git_exclude(&wt, "/.claude/worktrees/", "Sub-agent worktrees").unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        text,
+        "# existing\n*.log\n# Sub-agent worktrees\n/.claude/worktrees/\n"
+    );
+    // Again, from the main checkout, or spelt differently: nothing added.
+    vibe_core::git_exclude(&repo, "/.claude/worktrees/", "Sub-agent worktrees").unwrap();
+    vibe_core::git_exclude(&repo, ".claude/worktrees", "Sub-agent worktrees").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    // It hides the folder from `git status`.
+    fs::create_dir_all(repo.join(".claude/worktrees/agent-1")).unwrap();
+    fs::write(repo.join(".claude/worktrees/agent-1/f"), "x").unwrap();
+    assert_eq!(git(&repo, &["status", "--porcelain", "-uall"]), "");
 }

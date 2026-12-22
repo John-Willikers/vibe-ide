@@ -508,7 +508,8 @@ impl IssuesView {
             .into_any_element()
     }
 
-    /// "One session for the whole epic" vs "one per child issue".
+    /// "One session for the whole epic" vs "one per child issue" vs an
+    /// Epic session (a coordinator running sub-agents).
     fn render_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let number = self.choice?;
         let list = self.list.as_ref()?;
@@ -546,6 +547,21 @@ impl IssuesView {
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_with(number, IssueSessionMode::PerChild, cx)
+                        })),
+                )
+                .child(
+                    Button::new("epic-coordinated")
+                        .outline()
+                        .w_full()
+                        .label(
+                            "Epic session: sub-agents build each child, reviewed and merged for you",
+                        )
+                        .tooltip(
+                            "One session coordinates: children run in waves that wait for their \
+                             blockers, and each is reviewed and merged into its branch",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_with(number, IssueSessionMode::Epic, cx)
                         })),
                 ),
         )

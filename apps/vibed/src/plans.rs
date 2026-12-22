@@ -879,15 +879,28 @@ pub(crate) fn start_issue_sessions(
     number: u64,
     mode: IssueSessionMode,
 ) -> Result<Vec<SessionInfo>> {
-    state.projects.path_of(project_id)?;
+    let dir = state.projects.path_of(project_id)?;
     let plans = crate::issues::issue_session_plans(state, project_id, number, mode)
         .map_err(|e| PlanFail::new(ErrorCode::InvalidRequest, e))?;
+    // An Epic session's workers get worktrees under the main checkout's
+    // `.claude/worktrees/`: keep them out of its `git status`.
+    if mode == IssueSessionMode::Epic
+        && plans.iter().any(|p| !p.extra_args.is_empty())
+        && let Err(e) = vibe_core::git_exclude(
+            &dir,
+            crate::epic::WORKTREES_EXCLUDE,
+            "Claude Code sub-agent worktrees (Vibe IDE Epic sessions)",
+        )
+    {
+        eprintln!("vibed: excluding {}: {e}", crate::epic::WORKTREES_EXCLUDE);
+    }
     let mut created = Vec::new();
     for p in plans {
         let opts = CreateOpts {
             prompt: Some(p.prompt),
             issues: p.issues,
             title: Some(p.title),
+            extra_args: p.extra_args,
             ..CreateOpts::default()
         };
         match state.sessions.create(project_id, opts) {
