@@ -146,6 +146,17 @@ pub fn branch_note(p: &MergePreview) -> Option<String> {
     })
 }
 
+/// The session was merged before and has new work: say this merges what
+/// came after.
+pub fn remerge_note(p: &MergePreview) -> Option<String> {
+    p.merged_before.then(|| {
+        format!(
+            "Merged into {} before. This merges the work done since.",
+            p.base
+        )
+    })
+}
+
 /// Why Merge can't be pressed right now (`None` = it can).
 pub fn submit_blocker(
     p: &MergePreview,
@@ -455,6 +466,7 @@ mod tests {
             head_branch: Some("vibe/0123abcd".into()),
             branch_mismatch: false,
             nothing_to_merge: false,
+            merged_before: false,
         }
     }
 
@@ -620,6 +632,12 @@ mod tests {
         let mut merged = preview();
         merged.merged = true;
         assert!(submit_blocker(&merged, Strategy::Local, "T", false).is_some());
+        // New work after the merge: it can go again.
+        merged.merged = false;
+        merged.merged_before = true;
+        assert_eq!(submit_blocker(&merged, Strategy::Local, "T", false), None);
+        assert!(remerge_note(&merged).unwrap().contains("work done since"));
+        assert_eq!(remerge_note(&preview()), None);
     }
 
     #[test]

@@ -3605,3 +3605,35 @@ async fn push_and_pull_the_main_checkout() {
     assert!(repo.join("theirs.txt").exists());
     d.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_work_after_a_merge_can_be_merged_again() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(no_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (repo, s) = merge_fixture(&d, &c, "again").await;
+    let wt = PathBuf::from(&s.worktree_path);
+
+    std::fs::write(wt.join("one.txt"), "1\n").unwrap();
+    let r = merge(&c, &s.id, MergeStrategy::Local).await;
+    assert!(r.ok, "{}", r.message);
+    let p = preview(&c, &s.id).await;
+    assert!(p.merged && !p.merged_before, "nothing new yet");
+
+    // More work in the same session.
+    std::fs::write(wt.join("two.txt"), "2\n").unwrap();
+    let p = preview(&c, &s.id).await;
+    assert!(!p.merged && p.merged_before && !p.nothing_to_merge, "{p:?}");
+    let r = merge(&c, &s.id, MergeStrategy::Local).await;
+    assert!(r.ok, "{}", r.message);
+    assert!(repo.join("two.txt").exists(), "the new work reached master");
+    let p = preview(&c, &s.id).await;
+    assert!(p.merged && !p.merged_before);
+
+    // Committed (not just uncommitted) new work counts too.
+    std::fs::write(wt.join("three.txt"), "3\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "three"]);
+    let p = preview(&c, &s.id).await;
+    assert!(!p.merged && p.merged_before);
+    d.shutdown().await;
+}

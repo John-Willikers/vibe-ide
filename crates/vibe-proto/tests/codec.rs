@@ -774,6 +774,7 @@ fn server_samples() -> Vec<ServerMsg> {
         head_branch: Some("feature/login".into()),
         branch_mismatch: true,
         nothing_to_merge: false,
+        merged_before: true,
     })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),

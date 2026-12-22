@@ -1457,6 +1457,9 @@ pub struct MergePreview {
     /// HEAD has no commits that aren't on `base` and nothing is
     /// uncommitted: a merge would do nothing, so it's refused.
     pub nothing_to_merge: bool,
+    /// Merged before, and there is new work since: it can be merged again
+    /// (`merged` is then false, and a merged PR's `pr_url` is dropped).
+    pub merged_before: bool,
 }
 
 /// Uncommitted file size above which [`MergePreview::large_files`] warns.

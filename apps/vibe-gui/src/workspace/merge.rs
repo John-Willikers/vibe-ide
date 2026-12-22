@@ -641,6 +641,15 @@ impl Workspace {
         if let Some(preview) = &p.preview {
             col = col
                 .child(self.render_merge_summary(preview, cx))
+                .children(rules::remerge_note(preview).map(|note| {
+                    bulk_box(
+                        rules::BulkWarning {
+                            headline: note,
+                            lines: Vec::new(),
+                        },
+                        cx,
+                    )
+                }))
                 .children(rules::branch_note(preview).map(|note| {
                     bulk_box(
                         rules::BulkWarning {

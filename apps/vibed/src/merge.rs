@@ -242,6 +242,15 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let check = git.merge_check(&c.repo, &c.base, &snapshot)?;
     let remote_url = git.remote_url(&c.repo, REMOTE)?.map(|u| redact_url(&u));
     let merge = state.sessions.merge_state(session_id)?;
+    // Work after a merge can be merged again: new commits since the merged
+    // HEAD (sessions merged before it was recorded: commits not on the
+    // base), or uncommitted changes.
+    let merged_before = merge.merged_at.is_some()
+        && (!uncommitted.is_empty()
+            || match &merge.merged_head {
+                Some(h) => *h != head.commit,
+                None => ahead_commits > 0,
+            });
     Ok(MergePreview {
         large_files: large_files(&c.worktree, &uncommitted),
         uncommitted_dirs: if uncommitted_files > MANY_UNCOMMITTED {
@@ -262,8 +271,10 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         suggested_title: suggested_title(&c.info),
         suggested_body: suggested_body(&head.label(), &c.base, &files),
         files,
-        pr_url: merge.pr_url,
-        merged: merge.merged_at.is_some(),
+        // The merged PR is done with; new work gets a new one.
+        pr_url: merge.pr_url.filter(|_| !merged_before),
+        merged: merge.merged_at.is_some() && !merged_before,
+        merged_before,
         branch_mismatch: head.mismatch(&c.info.branch),
         nothing_to_merge: ahead_commits == 0 && uncommitted.is_empty(),
         head_branch: head.branch,
@@ -375,7 +386,10 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
             ),
         ));
     }
-    state.sessions.mark_merged(sid, FilesSummary::of(&files))?;
+    let merged_head = git.rev_parse(&c.worktree, "HEAD").ok();
+    state
+        .sessions
+        .mark_merged(sid, FilesSummary::of(&files), merged_head)?;
     remember_title(state, sid, title);
     let mut message = format!("Merged {} into {}.", head.label(), c.base);
     if head.mismatch(&c.info.branch) {
@@ -428,7 +442,13 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
             "The worktree is on a detached HEAD; check out a branch to open a pull request.",
         ));
     };
-    let existing = state.sessions.merge_state(sid)?.pr_url;
+    // After a merge, new work gets a new pull request.
+    let was_merged = state.sessions.merge_state(sid)?.merged_at.is_some();
+    let existing = state
+        .sessions
+        .merge_state(sid)?
+        .pr_url
+        .filter(|_| !was_merged);
     let message = commit_message(title, body);
     if let Err(e) = git.commit_all(&c.worktree, &message) {
         return Ok(result(
@@ -491,6 +511,9 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         return Ok(result(sid, false, format!("gh pr create failed: {detail}")));
     };
     state.sessions.set_pr(sid, &url, pr_number(&url))?;
+    if was_merged {
+        state.sessions.clear_merged(sid)?;
+    }
     remember_title(state, sid, title);
     Ok(MergeResult {
         pr_url: Some(url.clone()),
@@ -647,7 +670,12 @@ fn mark_merged_now(state: &State, session_id: &str) {
         .changed_files(session_id)
         .map(|f| FilesSummary::of(&f))
         .unwrap_or_default();
-    if let Err(e) = state.sessions.mark_merged(session_id, files) {
+    let head = state
+        .sessions
+        .get(session_id)
+        .ok()
+        .and_then(|i| CliGit.rev_parse(Path::new(&i.worktree_path), "HEAD").ok());
+    if let Err(e) = state.sessions.mark_merged(session_id, files, head) {
         eprintln!("vibed: could not record the merge of session {session_id}: {e}");
     }
 }
