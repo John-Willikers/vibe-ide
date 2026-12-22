@@ -54,10 +54,29 @@ pub const BUNDLE_DIR_ENV: &str = "VIBE_BUNDLE_DIR";
 
 /// Reports the os/arch and the installed `vibed` (or `missing`).
 pub fn probe_script() -> String {
-    format!(
+    let mut script = format!(
         "uname -sm; {} --version 2>/dev/null || echo missing",
         crate::cli::remote_vibed()
-    )
+    );
+    if crate::cli::is_dev_remote() {
+        // Dev builds all say `0.1.0 (protocol N)`: compare the binaries.
+        script.push_str(&format!(
+            "; (sha256sum {0} 2>/dev/null || shasum -a 256 {0} 2>/dev/null) | sed 's/^\\([0-9a-f]*\\).*/sha256 \\1/'",
+            crate::cli::remote_vibed()
+        ));
+    }
+    script
+}
+
+/// The installed binary's sha256, from a dev [`probe_script`]'s output.
+pub fn parse_installed_sha(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("sha256 "))
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
 }
 
 /// Stop the running daemon (if any) with the installed binary; the next
@@ -739,7 +758,22 @@ pub fn ensure_vibed(
             .as_ref()
             .map_or("missing".into(), |v| v.to_string())
     );
-    match plan(&probe, want) {
+    let mut plan = plan(&probe, want);
+    // A dev build (its own remote dir) replaces a dev vibed that differs
+    // from the one it ships, even with the same version: two dev builds of
+    // one protocol can still disagree on a message's fields.
+    if crate::cli::is_dev_remote()
+        && plan == Plan::UpToDate
+        && let Some(installed) = parse_installed_sha(&out.stdout)
+        && let Ok(binary) = find_bundled(&probe, bundle_dirs)
+        && let Ok((_, ours)) = file_digest(&binary)
+        && ours != installed
+    {
+        plan = Plan::Install {
+            reason: "this dev build ships a different vibed".into(),
+        };
+    }
+    match plan {
         Plan::UpToDate if restart_if_current => {
             progress(Step::Restarting);
             let out = run_script(shell, &stop_script(), None, cancel)?;
@@ -786,6 +820,22 @@ pub fn ensure_vibed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_sha_is_read_from_the_probe() {
+        let h = "bf92cd44435385f9fb737388c1b24c888e7f82a555540bc294e483e263492bc8";
+        let out = format!("motd\nLinux x86_64\nvibed 0.1.0 (protocol 19)\nsha256 {h}\n");
+        assert_eq!(parse_installed_sha(&out).as_deref(), Some(h));
+        assert!(
+            parse_probe(&out).unwrap().installed.is_some(),
+            "still parses"
+        );
+        assert_eq!(
+            parse_installed_sha("Linux x86_64\nmissing\nsha256 \n"),
+            None
+        );
+        assert_eq!(parse_installed_sha("sha256 nothex"), None);
+    }
 
     fn v(version: &str, protocol: Option<u32>) -> VibedVersion {
         VibedVersion {
