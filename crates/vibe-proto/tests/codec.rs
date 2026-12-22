@@ -496,6 +496,30 @@ fn client_samples() -> Vec<ClientMsg> {
             issue_number: 10,
             mode: IssueSessionMode::PerChild,
         },
+        ClientMsg::AddIdea {
+            project_id: "p".into(),
+            text: "dark mode".into(),
+            attachments: vec![],
+        },
+        ClientMsg::AddIdea {
+            project_id: "p".into(),
+            text: String::new(),
+            attachments: vec![
+                IdeaUpload {
+                    name: "shot.png".into(),
+                    bytes: b"\x89PNG\r\n\x1a\n..".to_vec(),
+                },
+                IdeaUpload {
+                    name: "notes.txt".into(),
+                    bytes: b"hi".to_vec(),
+                },
+            ],
+        },
+        ClientMsg::GetIdeaAttachment {
+            project_id: "p".into(),
+            idea_id: "ab12cd34".into(),
+            name: "shot.png".into(),
+        },
     ]
 }
 
@@ -1252,6 +1276,36 @@ fn server_samples() -> Vec<ServerMsg> {
         health_checked: true,
         error: None,
     })));
+    v.push(ServerMsg::Inbox {
+        project_id: "p".into(),
+        ideas: vec![
+            InboxIdea {
+                id: "ab12cd34".into(),
+                text: "dark mode".into(),
+                created_at: 1_766_400_000,
+                thread_id: None,
+                attachments: vec![
+                    IdeaAttachment {
+                        name: "shot.png".into(),
+                        size: 10,
+                        media_type: Some("image/png".into()),
+                    },
+                    IdeaAttachment {
+                        name: "notes.txt".into(),
+                        size: 2,
+                        media_type: None,
+                    },
+                ],
+            },
+            InboxIdea {
+                id: "ef56".into(),
+                text: "plain".into(),
+                created_at: 1,
+                thread_id: Some("t".into()),
+                attachments: vec![],
+            },
+        ],
+    });
     v
 }
 
@@ -1670,8 +1724,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_25() {
-    assert_eq!(PROTOCOL_VERSION, 25);
+fn protocol_version_is_26() {
+    assert_eq!(PROTOCOL_VERSION, 26);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

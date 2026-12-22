@@ -31,9 +31,10 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use vibe_core::{CoreError, CreateOpts, SessionManager};
 use vibe_plan::{PlanError, PlanStore, ThreadStore};
+use vibe_proto::attach::{ATTACHMENTS_DIR, attachment_block};
 use vibe_proto::{
-    ContentBlock, ErrorCode, InboxIdea, IssueDraft, IssueSessionMode, PlanState, SessionInfo,
-    SessionKind, SpikeStatus,
+    ContentBlock, ErrorCode, IdeaUpload, InboxIdea, IssueDraft, IssueSessionMode, PlanState,
+    SessionInfo, SessionKind, SpikeStatus,
 };
 
 use crate::plan_prompts;
@@ -88,9 +89,10 @@ impl From<CoreError> for PlanFail {
 impl From<PlanError> for PlanFail {
     fn from(e: PlanError) -> Self {
         let code = match &e {
-            PlanError::NoDraft(_) | PlanError::NoSpike(_) | PlanError::NoIdea(_) => {
-                ErrorCode::NotFound
-            }
+            PlanError::NoDraft(_)
+            | PlanError::NoSpike(_)
+            | PlanError::NoIdea(_)
+            | PlanError::NoAttachment(_) => ErrorCode::NotFound,
             PlanError::Invalid(_) => ErrorCode::InvalidRequest,
             PlanError::Io(_) => ErrorCode::Io,
             PlanError::Corrupt { .. } => ErrorCode::Internal,
@@ -110,9 +112,14 @@ pub(crate) fn list_inbox(state: &State, project_id: &str) -> Result<Vec<InboxIde
 }
 
 /// `ClientMsg::AddIdea`: also pushed to every connection.
-pub(crate) fn add_idea(state: &State, project_id: &str, text: &str) -> Result<Vec<InboxIdea>> {
+pub(crate) fn add_idea(
+    state: &State,
+    project_id: &str,
+    text: &str,
+    attachments: Vec<IdeaUpload>,
+) -> Result<Vec<InboxIdea>> {
     state.projects.path_of(project_id)?;
-    let ideas = state.plans.add_idea(project_id, text)?;
+    let ideas = state.plans.add_idea(project_id, text, attachments)?;
     push_inbox(state, project_id, &ideas);
     Ok(ideas)
 }
@@ -128,6 +135,21 @@ pub(crate) fn delete_idea(
     Ok(ideas)
 }
 
+/// `ClientMsg::GetIdeaAttachment`: `(name, bytes, is_binary)`.
+pub(crate) fn idea_attachment(
+    state: &State,
+    project_id: &str,
+    idea_id: &str,
+    name: &str,
+) -> Result<(Vec<u8>, bool)> {
+    state.projects.path_of(project_id)?;
+    let bytes = state
+        .plans
+        .read_idea_attachment(project_id, idea_id, name)?;
+    let is_binary = bytes[..bytes.len().min(crate::files::BINARY_SNIFF)].contains(&0);
+    Ok((bytes, is_binary))
+}
+
 fn push_inbox(state: &State, project_id: &str, ideas: &[InboxIdea]) {
     let _ = state.updates.send(Push::Inbox {
         project_id: project_id.to_string(),
@@ -138,8 +160,12 @@ fn push_inbox(state: &State, project_id: &str, ideas: &[InboxIdea]) {
 // ---- Threads ----
 
 /// `ClientMsg::StartPlanThread`: a chat-only Plan session whose first
-/// message is `prompt`, else the idea's text (none: it waits for the
-/// user). The idea, if any, is linked to the thread once it exists.
+/// message is `prompt`, else the idea (none: it waits for the user). The
+/// idea, if any, is linked to the thread once it exists. An idea with
+/// attachments is sent with `chat_send` instead of as the session's
+/// prompt: its text, then an `Image` block per picture Claude takes and a
+/// `File` block per other file, copied into the worktree's
+/// `.vibe/attachments/` (its inbox folder goes once they are sent).
 pub(crate) fn start_thread(
     state: &State,
     project_id: &str,
@@ -158,10 +184,24 @@ pub(crate) fn start_thread(
         ),
         None => None,
     };
-    let prompt = prompt
-        .filter(|p| !p.trim().is_empty())
-        .or_else(|| idea.as_ref().map(|i| i.text.clone()));
-    let title = prompt.as_deref().and_then(title_of);
+    let prompt = prompt.filter(|p| !p.trim().is_empty());
+    // The idea goes as a chat message (after the session exists) when it
+    // has files; else as the session's prompt.
+    let send_idea = prompt
+        .is_none()
+        .then_some(idea.as_ref())
+        .flatten()
+        .filter(|i| !i.attachments.is_empty())
+        .cloned();
+    let prompt = match (&prompt, &send_idea) {
+        (Some(_), _) => prompt,
+        (None, Some(_)) => None,
+        (None, None) => idea.as_ref().map(|i| i.text.clone()),
+    };
+    let title = match &send_idea {
+        Some(i) => title_of(&i.text).or_else(|| title_of(&i.attachments[0].name)),
+        None => prompt.as_deref().and_then(title_of),
+    };
 
     let id = vibe_core::new_session_id();
     let thread = state.plans.thread(project_id, &id)?;
@@ -183,7 +223,19 @@ pub(crate) fn start_thread(
             return Err(e.into());
         }
     };
-    if let Some(idea_id) = idea_id {
+    let mut link = idea_id;
+    if let Some(idea) = &send_idea
+        && let Err(e) = send_idea_message(state, project_id, &info.id, idea)
+    {
+        // The thread is there; the idea stays in the inbox, files and all,
+        // to be tried again.
+        eprintln!(
+            "vibed: sending idea {} to {}: {}",
+            idea.id, info.id, e.message
+        );
+        link = None;
+    }
+    if let Some(idea_id) = link {
         // The thread exists either way; a lost link only leaves the idea
         // listed.
         match state.plans.link_idea(project_id, &idea_id, &info.id) {
@@ -194,9 +246,42 @@ pub(crate) fn start_thread(
             }
             Err(e) => eprintln!("vibed: linking idea {idea_id} to {}: {e}", info.id),
         }
+        if send_idea.is_some()
+            && let Err(e) = state.plans.remove_idea_files(project_id, &idea_id)
+        {
+            eprintln!("vibed: removing idea {idea_id}'s files: {e}");
+        }
     }
     state.publish(&info.id);
     Ok(state.with_cached_files(info))
+}
+
+/// Copy an idea's files into the thread's `.vibe/attachments/` and send
+/// the idea as the thread's first message.
+fn send_idea_message(
+    state: &State,
+    project_id: &str,
+    session_id: &str,
+    idea: &InboxIdea,
+) -> Result<()> {
+    let info = state.sessions.get(session_id)?;
+    // Before writing, so the attachments never show as changes.
+    state.sessions.exclude_vibe_dir(session_id)?;
+    let dest = Path::new(&info.worktree_path).join(ATTACHMENTS_DIR);
+    fs::create_dir_all(&dest).map_err(PlanError::from)?;
+    let mut blocks = Vec::with_capacity(idea.attachments.len() + 1);
+    if !idea.text.trim().is_empty() {
+        blocks.push(ContentBlock::Text(idea.text.clone()));
+    }
+    for a in &idea.attachments {
+        let bytes = state
+            .plans
+            .read_idea_attachment(project_id, &idea.id, &a.name)?;
+        fs::write(dest.join(&a.name), &bytes).map_err(PlanError::from)?;
+        blocks.push(attachment_block(&a.name, a.media_type.as_deref(), bytes));
+    }
+    state.sessions.chat_send(session_id, blocks)?;
+    Ok(())
 }
 
 /// The thread `thread_id`: its live Plan session's, or (ended threads) the

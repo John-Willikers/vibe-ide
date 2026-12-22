@@ -774,6 +774,7 @@ mod tests {
             text: id.into(),
             created_at: at,
             thread_id: thread.map(Into::into),
+            attachments: vec![],
         };
         let ideas = vec![
             idea("a", 1, None),

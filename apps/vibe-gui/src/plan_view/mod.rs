@@ -384,6 +384,7 @@ impl PlanView {
         let msg = ClientMsg::AddIdea {
             project_id: self.project_id.clone(),
             text,
+            attachments: vec![],
         };
         self.inbox_request(msg, "Add idea", cx);
         cx.notify();

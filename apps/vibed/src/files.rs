@@ -25,7 +25,7 @@ use vibe_proto::{DirEntry, ErrorCode};
 /// Largest file `ReadFile` returns.
 pub const MAX_READ_FILE: u64 = 8 * 1024 * 1024;
 /// Largest file `UploadFile` writes.
-pub const MAX_UPLOAD_FILE: usize = 8 * 1024 * 1024;
+pub const MAX_UPLOAD_FILE: usize = vibe_proto::attach::MAX_ATTACHMENT;
 /// How much of a file is scanned for NUL bytes to decide `is_binary`.
 pub const BINARY_SNIFF: usize = 8 * 1024;
 /// Never listed.
@@ -369,10 +369,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Where session uploads (chat attachments) may go.
-pub const ATTACHMENTS_DIR: &str = ".vibe/attachments";
-/// Longest attachment file name, in bytes.
-pub const MAX_ATTACHMENT_NAME: usize = 200;
+/// Where session uploads (chat attachments) may go, the longest attachment
+/// name, and the name rule (control characters dropped, separators made
+/// `_`, no leading dots, length capped): shared with the clients and the
+/// plan store.
+pub use vibe_proto::attach::{ATTACHMENTS_DIR, MAX_ATTACHMENT_NAME, sanitize_attachment_name};
 
 /// The path a session-scope upload of `rel` is written to: it must be
 /// `.vibe/attachments/<name>`, and `<name>` is sanitized (see
@@ -392,35 +393,6 @@ pub fn attachment_upload_path(rel: &str) -> Result<String, FileError> {
         "{ATTACHMENTS_DIR}/{}",
         sanitize_attachment_name(name)
     ))
-}
-
-/// A safe file name: control characters (newlines included) dropped, path
-/// separators made `_`, no leading dots, at most [`MAX_ATTACHMENT_NAME`]
-/// bytes with the extension kept. Unchanged if already clean.
-pub fn sanitize_attachment_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
-        .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim();
-    let cleaned = if cleaned.is_empty() {
-        "attachment"
-    } else {
-        cleaned
-    };
-    if cleaned.len() <= MAX_ATTACHMENT_NAME {
-        return cleaned.to_string();
-    }
-    let (stem, ext) = match cleaned.rfind('.') {
-        Some(i) if i > 0 && cleaned.len() - i <= 32 => (&cleaned[..i], &cleaned[i..]),
-        _ => (cleaned, ""),
-    };
-    let mut end = MAX_ATTACHMENT_NAME - ext.len();
-    while !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{ext}", &stem[..end])
 }
 
 #[cfg(test)]
