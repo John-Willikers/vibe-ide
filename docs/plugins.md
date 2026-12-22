@@ -65,11 +65,21 @@ Open **Settings → Plugins** and paste a source into **Install**:
 
 | Source | Example |
 | --- | --- |
-| A git URL (the plugin at the repository's root) | `https://github.com/owner/unity-plugin` |
-| … at a branch, tag or commit | `https://github.com/owner/unity-plugin#v1.2.0` |
+| A git URL (the plugin at the repository's root) | `https://github.com/John-Willikers/vibe-godot` |
+| … at a branch, tag or commit | `https://github.com/John-Willikers/vibe-godot#v0.1.0` |
 | … in a folder of the repository | `https://github.com/John-Willikers/vibe-ide#master:examples/plugins/hello` |
 | A GitHub folder link | `https://github.com/John-Willikers/vibe-ide/tree/master/examples/plugins/hello` |
 | A folder on the server (absolute, `~/` allowed) | `/home/me/my-plugin` |
+
+**Example: the Godot plugin.** Godot 4 support is a third-party plugin in
+its own repository, [John-Willikers/vibe-godot](https://github.com/John-Willikers/vibe-godot),
+not bundled with Vibe IDE: paste `https://github.com/John-Willikers/vibe-godot`
+into **Install** and it lists as `godot` with that source and the commit it
+got. It follows the Unity plugin's layout (detect `project.godot`, Godot 4,
+Node and Git LFS in Server setup, the `vibe-godot` Claude plugin with a
+Godot MCP server and skill, and editor/play/export/import/git-setup Run
+targets), and its README has the manual test. **Update** fetches its
+`master` again.
 
 `vibed` clones (shallow, with `git` from the agent `PATH`, prompts off) or
 copies the source into a dot-folder of `<state_dir>/plugins/`, checks it
