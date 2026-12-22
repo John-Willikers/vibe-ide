@@ -76,12 +76,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GUI only: the daemon is unix-only. Release builds use the
-          # windows subsystem (no console); logs go to a file.
+          # The GUI and its local daemon (vibed.exe). Release builds use
+          # the windows subsystem (no console); logs go to a file.
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            packages: -p vibe-gui
+            packages: -p vibe-gui -p vibed
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin

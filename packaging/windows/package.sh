@@ -2,7 +2,7 @@
 # Package the Windows build (run in Git Bash on a Windows runner):
 #   dist/vibe-ide-<version>-windows-x86_64-portable.zip
 #   dist/VibeIDE-Setup-<version>-x86_64.exe   (Inno Setup)
-# Usage: packaging/windows/package.sh <dir with vibe-gui.exe> <dir with vibed-linux-*>
+# Usage: packaging/windows/package.sh <dir with vibe-gui.exe and vibed.exe> <dir with vibed-linux-*>
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 bin="$(cd "$1" && pwd)"
@@ -16,6 +16,8 @@ stage="$dist/stage/$name"
 
 rm -rf "$stage" && mkdir -p "$stage"
 cp "$bin/vibe-gui.exe" "$stage/"
+# The local daemon ("This computer"): the GUI starts the one next to it.
+cp "$bin/vibed.exe" "$stage/"
 # Streaming live dictation (sherpa-onnx + onnxruntime, loaded at runtime;
 # the app falls back to Whisper without them). Copied next to the exe by
 # sherpa-onnx-sys's build script.

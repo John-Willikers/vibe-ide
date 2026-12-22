@@ -1,7 +1,7 @@
 Vibe IDE - https://github.com/John-Willikers/vibe-ide
 
 vibe-gui              the desktop app
-vibed                 the daemon for local mode (Linux/macOS only)
+vibed (vibed.exe)     the daemon for local mode
 vibed-linux-x86_64,   the daemon for Linux servers; vibe-gui uploads the
 vibed-linux-aarch64   right one for you (keep them next to vibe-gui)
 
@@ -11,8 +11,12 @@ where <ssh-host> is a host or alias from your ssh config (the same name you
 use with VS Code Remote-SSH). Key-based ssh auth is required. vibe-gui
 installs or upgrades ~/.vibe/bin/vibed on the server itself.
 
-Local (Linux/macOS): start Vibe IDE and pick "This computer"; it starts the
-vibed next to it.
+Local: start Vibe IDE and pick "This computer"; it starts the vibed next to
+it. On Windows it needs Git for Windows, Claude Code and the GitHub CLI;
+the Setup page installs what's missing (winget).
+
+WSL (Windows): pick "WSL: <distro>"; vibe-gui installs vibed in the distro
+like on an ssh host.
 
 The builds are not signed:
   Windows: SmartScreen may warn on first run: More info -> Run anyway.

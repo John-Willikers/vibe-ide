@@ -1,8 +1,9 @@
 ; Inno Setup script for the Vibe IDE Windows installer.
 ; Built by packaging/windows/package.sh, which passes:
 ;   /DAppVersion=0.1.0   the version (from Cargo)
-;   /DStageDir=<dir>     a folder holding vibe-gui.exe, vibed-linux-x86_64,
-;                        vibed-linux-aarch64 and README.txt
+;   /DStageDir=<dir>     a folder holding vibe-gui.exe, vibed.exe,
+;                        vibed-linux-x86_64, vibed-linux-aarch64 and
+;                        README.txt
 ;   /DOutDir=<dir>       where VibeIDE-Setup-<version>-x86_64.exe goes
 ;
 ; Per-user install (no admin) into %LOCALAPPDATA%\Programs\Vibe IDE.
@@ -59,6 +60,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#StageDir}\vibe-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\vibed.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\vibed-linux-x86_64"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\vibed-linux-aarch64"; DestDir: "{app}"; Flags: ignoreversion
@@ -79,7 +81,25 @@ Filename: "{app}\vibe-gui.exe"; Description: "{cm:LaunchProgram,Vibe IDE}"; Flag
 ; installs, and ShouldRelaunch out of silent installs without /RELAUNCH=1.
 Filename: "{app}\vibe-gui.exe"; Description: "{cm:LaunchProgram,Vibe IDE}"; Flags: nowait postinstall skipifnotsilent runasoriginaluser; Check: ShouldRelaunch
 
+[UninstallRun]
+; The local daemon keeps vibed.exe open: stop it before its files go.
+Filename: "{app}\vibed.exe"; Parameters: "stop"; Flags: runhidden skipifdoesntexist; RunOnceId: "StopVibed"
+
 [Code]
+{ An upgrade can't replace a running vibed.exe: stop the local daemon
+  first (gracefully; its sessions come back as Exited, as after a
+  restart). `vibed stop` succeeds when none is running. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Vibed: String;
+  Code: Integer;
+begin
+  Result := '';
+  Vibed := ExpandConstant('{app}\vibed.exe');
+  if FileExists(Vibed) then
+    Exec(Vibed, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 { /RELAUNCH=1 on the command line: start Vibe IDE once a silent install is done. }
 function ShouldRelaunch: Boolean;
 begin
