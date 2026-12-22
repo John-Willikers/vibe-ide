@@ -382,14 +382,271 @@ pub fn blocked_by_labels(draft: &IssueDraft, drafts: &[IssueDraft]) -> Vec<Strin
     draft
         .blocked_by
         .iter()
-        .map(|r| match drafts.iter().find(|d| &d.id == r) {
-            Some(d) => match d.issue_number {
-                Some(n) => format!("#{n}"),
-                None => d.title.clone(),
-            },
-            None => r.clone(),
+        .map(|r| blocker_label(r, drafts))
+        .collect()
+}
+
+/// One "blocked by" ref as shown (see [`blocked_by_labels`]).
+pub fn blocker_label(r: &str, drafts: &[IssueDraft]) -> String {
+    match drafts.iter().find(|d| d.id == r) {
+        Some(d) => match d.issue_number {
+            Some(n) => format!("#{n}"),
+            None => d.title.clone(),
+        },
+        None => r.to_string(),
+    }
+}
+
+/// A blocker of an epic's child, as its reader shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildBlocker {
+    /// Another child of the same epic: its build-order number (1-based).
+    Sibling(usize),
+    /// Anything else (a `#N` ref, a draft outside the epic, an unknown
+    /// id), as [`blocked_by_labels`] shows it.
+    Text(String),
+}
+
+/// One child in an epic's reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRow<'a> {
+    /// Build-order number, 1-based (shown as ①②③).
+    pub number: usize,
+    pub draft: &'a IssueDraft,
+    pub blockers: Vec<ChildBlocker>,
+}
+
+/// The direct children of epic `epic_id` in build order (by `order`,
+/// then id), numbered from 1, with their blockers: sibling ids become
+/// sibling numbers, the rest stays text. A draft that is its own parent
+/// isn't its own child.
+pub fn epic_children<'a>(drafts: &'a [IssueDraft], epic_id: &str) -> Vec<ChildRow<'a>> {
+    let mut kids: Vec<&IssueDraft> = drafts
+        .iter()
+        .filter(|d| d.parent.as_deref() == Some(epic_id) && d.id != epic_id)
+        .collect();
+    kids.sort_by(|a, b| sibling_order(a, b));
+    let number_of = |id: &str| kids.iter().position(|k| k.id == id).map(|i| i + 1);
+    kids.iter()
+        .enumerate()
+        .map(|(i, d)| ChildRow {
+            number: i + 1,
+            draft: d,
+            blockers: d
+                .blocked_by
+                .iter()
+                .map(|r| match number_of(r) {
+                    Some(n) => ChildBlocker::Sibling(n),
+                    None => ChildBlocker::Text(blocker_label(r, drafts)),
+                })
+                .collect(),
         })
         .collect()
+}
+
+/// `n` as a circled number (①..⑳), or `(n)` outside 1..=20.
+pub fn circled(n: usize) -> String {
+    match n {
+        1..=20 => char::from_u32(0x2460 + n as u32 - 1)
+            .map(String::from)
+            .unwrap_or_else(|| format!("({n})")),
+        _ => format!("({n})"),
+    }
+}
+
+// ---- focus view -------------------------------------------------------------
+
+/// The draft the focus view shows: `reading` while it still exists, else
+/// the first epic of the tree, else the tree's first draft (`None`: no
+/// drafts).
+pub fn focus_selection(drafts: &[IssueDraft], reading: Option<&str>) -> Option<String> {
+    if let Some(id) = reading.filter(|id| drafts.iter().any(|d| d.id == *id)) {
+        return Some(id.to_string());
+    }
+    let tree = draft_tree(drafts);
+    tree.iter()
+        .find(|r| r.draft.size == DraftSize::Epic)
+        .or_else(|| tree.first())
+        .map(|r| r.draft.id.clone())
+}
+
+/// The focus view's tree rows: [`draft_tree`] without the drafts under a
+/// collapsed one (the collapsed draft itself stays).
+pub fn visible_tree<'a>(
+    drafts: &'a [IssueDraft],
+    collapsed: &HashSet<String>,
+) -> Vec<DraftRow<'a>> {
+    let mut out = Vec::new();
+    // Depth of the collapsed row being skipped under, if any.
+    let mut hiding: Option<usize> = None;
+    for row in draft_tree(drafts) {
+        if let Some(depth) = hiding {
+            if row.depth > depth {
+                continue;
+            }
+            hiding = None;
+        }
+        if collapsed.contains(&row.draft.id) {
+            hiding = Some(row.depth);
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// Whether draft `id` has children (its tree row gets a collapse toggle).
+pub fn has_children(drafts: &[IssueDraft], id: &str) -> bool {
+    drafts
+        .iter()
+        .any(|d| d.parent.as_deref() == Some(id) && d.id != id)
+}
+
+/// The focus view's reader header: `d3 · FEATURE`.
+pub fn focus_heading(d: &IssueDraft) -> String {
+    format!("{} · {}", d.id, size_label(d.size).to_uppercase())
+}
+
+// ---- board ------------------------------------------------------------------
+
+/// The focus view's left pane: the draft tree, or the board of an epic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusLayout {
+    #[default]
+    List,
+    Board,
+}
+
+/// The epic the board shows: the selected draft when it is an epic, else
+/// its nearest epic ancestor (`None`: nothing selected, or no epic above
+/// it). Safe with parent cycles.
+pub fn board_epic<'a>(drafts: &'a [IssueDraft], selected: Option<&str>) -> Option<&'a IssueDraft> {
+    let mut cur = drafts.iter().find(|d| Some(d.id.as_str()) == selected)?;
+    let mut seen = HashSet::new();
+    loop {
+        if cur.size == DraftSize::Epic {
+            return Some(cur);
+        }
+        if !seen.insert(cur.id.as_str()) {
+            return None;
+        }
+        let parent = cur.parent.as_deref()?;
+        cur = drafts.iter().find(|d| d.id == parent)?;
+    }
+}
+
+/// An epic's children laid out by dependency wave.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DraftWaves<'a> {
+    /// Wave 0: the children with no in-epic blockers; wave n: those whose
+    /// in-epic blockers are all in earlier waves. Each by `order`, then id.
+    pub waves: Vec<Vec<&'a IssueDraft>>,
+    /// The children left over by a `blocked_by` cycle (in it, or waiting
+    /// on it), by `order`: shown as a last "⚠ cycle" column.
+    pub cycle: Vec<&'a IssueDraft>,
+}
+
+/// The direct children of epic `epic_id` by dependency wave (see
+/// [`DraftWaves`]). Only blockers that are children of the same epic
+/// place a card; `#N` refs, other drafts and unknown ids don't (the card
+/// shows them as chips).
+pub fn draft_waves<'a>(drafts: &'a [IssueDraft], epic_id: &str) -> DraftWaves<'a> {
+    let kids: Vec<&IssueDraft> = epic_children(drafts, epic_id)
+        .into_iter()
+        .map(|r| r.draft)
+        .collect();
+    let is_kid = |id: &str| kids.iter().any(|k| k.id == id);
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut left = kids.clone();
+    let mut out = DraftWaves::default();
+    while !left.is_empty() {
+        let (ready, rest): (Vec<&IssueDraft>, Vec<&IssueDraft>) = left.into_iter().partition(|k| {
+            k.blocked_by
+                .iter()
+                .filter(|b| is_kid(b))
+                .all(|b| placed.contains(b.as_str()))
+        });
+        if ready.is_empty() {
+            out.cycle = rest;
+            break;
+        }
+        placed.extend(ready.iter().map(|k| k.id.as_str()));
+        out.waves.push(ready);
+        left = rest;
+    }
+    out
+}
+
+/// What a hovered board card lights up: the children of the same epic it
+/// waits on, and those that wait on it (direct links only).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BoardLinks {
+    pub blockers: HashSet<String>,
+    pub dependents: HashSet<String>,
+}
+
+/// The [`BoardLinks`] of child `id` of epic `epic_id`.
+pub fn board_links(drafts: &[IssueDraft], epic_id: &str, id: &str) -> BoardLinks {
+    let kids: Vec<&IssueDraft> = epic_children(drafts, epic_id)
+        .into_iter()
+        .map(|r| r.draft)
+        .collect();
+    let Some(me) = kids.iter().find(|k| k.id == id) else {
+        return BoardLinks::default();
+    };
+    BoardLinks {
+        blockers: me
+            .blocked_by
+            .iter()
+            .filter(|b| b.as_str() != id && kids.iter().any(|k| k.id == **b))
+            .cloned()
+            .collect(),
+        dependents: kids
+            .iter()
+            .filter(|k| k.id != id && k.blocked_by.iter().any(|b| b == id))
+            .map(|k| k.id.clone())
+            .collect(),
+    }
+}
+
+/// A card's excerpt: the body's first line of prose (headings, rules,
+/// code fences and blank lines skipped; list and quote markers and `**`
+/// dropped), clipped to `max` characters with "…" (empty: none).
+pub fn body_excerpt(body: &str, max: usize) -> String {
+    let mut fenced = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || t.is_empty() || t.starts_with('#') || t.chars().all(|c| "-*_=".contains(c)) {
+            continue;
+        }
+        let mut t = t.trim_start_matches('>').trim_start();
+        for marker in ["- [ ] ", "- [x] ", "- ", "* ", "+ "] {
+            if let Some(rest) = t.strip_prefix(marker) {
+                t = rest;
+                break;
+            }
+        }
+        if let Some((n, rest)) = t.split_once(". ")
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+        {
+            t = rest;
+        }
+        let t = t.replace("**", "");
+        let t = t.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.chars().count() <= max {
+            return t.to_string();
+        }
+        let clipped: String = t.chars().take(max.saturating_sub(1)).collect();
+        return format!("{}…", clipped.trim_end());
+    }
+    String::new()
 }
 
 // ---- spikes -----------------------------------------------------------------
@@ -1035,6 +1292,307 @@ mod tests {
         let c = draft("c", None, 2);
         let all = vec![a, b.clone(), c];
         assert_eq!(blocked_by_labels(&b, &all), ["#4", "title c", "#9", "zz"]);
+    }
+
+    fn blocked(mut d: IssueDraft, by: &[&str]) -> IssueDraft {
+        d.blocked_by = by.iter().map(|s| s.to_string()).collect();
+        d
+    }
+
+    fn child_ids<'a>(rows: &[ChildRow<'a>]) -> Vec<(usize, &'a str)> {
+        rows.iter()
+            .map(|r| (r.number, r.draft.id.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn epic_children_in_build_order() {
+        let drafts = vec![
+            draft("c3", Some("e"), 2),
+            draft("e", None, 0),
+            draft("c1", Some("e"), 0),
+            draft("other", None, 1),
+            draft("c2b", Some("e"), 1),
+            draft("c2a", Some("e"), 1),
+            draft("grand", Some("c1"), 0),
+        ];
+        let rows = epic_children(&drafts, "e");
+        // By order, then id; grandchildren and other drafts aren't listed.
+        assert_eq!(
+            child_ids(&rows),
+            [(1, "c1"), (2, "c2a"), (3, "c2b"), (4, "c3")]
+        );
+        assert!(epic_children(&drafts, "other").is_empty());
+        assert!(epic_children(&drafts, "missing").is_empty());
+    }
+
+    #[test]
+    fn epic_children_blockers() {
+        let mut outside = draft("o", None, 5);
+        outside.issue_number = Some(7);
+        let drafts = vec![
+            draft("e", None, 0),
+            draft("a", Some("e"), 0),
+            blocked(draft("b", Some("e"), 1), &["a"]),
+            blocked(draft("c", Some("e"), 2), &["b", "a", "#12", "o", "n", "zz"]),
+            outside,
+            draft("n", None, 6),
+        ];
+        let rows = epic_children(&drafts, "e");
+        assert_eq!(child_ids(&rows), [(1, "a"), (2, "b"), (3, "c")]);
+        assert!(rows[0].blockers.is_empty());
+        assert_eq!(rows[1].blockers, [ChildBlocker::Sibling(1)]);
+        assert_eq!(
+            rows[2].blockers,
+            [
+                ChildBlocker::Sibling(2),
+                ChildBlocker::Sibling(1),
+                ChildBlocker::Text("#12".into()),
+                // Outside the epic: its issue number, or its title.
+                ChildBlocker::Text("#7".into()),
+                ChildBlocker::Text("title n".into()),
+                ChildBlocker::Text("zz".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn epic_children_survive_parent_cycles() {
+        let drafts = vec![
+            draft("a", Some("b"), 0),
+            draft("b", Some("a"), 1),
+            draft("s", Some("s"), 0),
+        ];
+        assert_eq!(child_ids(&epic_children(&drafts, "a")), [(1, "b")]);
+        assert_eq!(child_ids(&epic_children(&drafts, "b")), [(1, "a")]);
+        // Its own parent: not its own child.
+        assert!(epic_children(&drafts, "s").is_empty());
+    }
+
+    #[test]
+    fn circled_numbers() {
+        assert_eq!(circled(1), "①");
+        assert_eq!(circled(3), "③");
+        assert_eq!(circled(20), "⑳");
+        assert_eq!(circled(21), "(21)");
+        assert_eq!(circled(0), "(0)");
+    }
+
+    fn sized(mut d: IssueDraft, size: DraftSize) -> IssueDraft {
+        d.size = size;
+        d
+    }
+
+    #[test]
+    fn focus_selection_keeps_the_reader_else_first_epic_else_first() {
+        let drafts = vec![
+            sized(draft("n", None, 0), DraftSize::Note),
+            draft("f", None, 1),
+            sized(draft("e2", None, 3), DraftSize::Epic),
+            sized(draft("e1", None, 2), DraftSize::Epic),
+            draft("c", Some("e1"), 0),
+        ];
+        // The open reader wins, even a child.
+        assert_eq!(focus_selection(&drafts, Some("c")).as_deref(), Some("c"));
+        // None open, or a deleted one: the first epic in tree order.
+        assert_eq!(focus_selection(&drafts, None).as_deref(), Some("e1"));
+        assert_eq!(
+            focus_selection(&drafts, Some("gone")).as_deref(),
+            Some("e1")
+        );
+        // No epic: the tree's first draft.
+        let flat = vec![
+            draft("b", None, 1),
+            sized(draft("a", None, 0), DraftSize::Note),
+        ];
+        assert_eq!(focus_selection(&flat, None).as_deref(), Some("a"));
+        assert_eq!(focus_selection(&[], None), None);
+        assert_eq!(focus_selection(&[], Some("a")), None);
+    }
+
+    #[test]
+    fn visible_tree_hides_what_is_under_a_collapsed_draft() {
+        let drafts = vec![
+            draft("e", None, 0),
+            draft("c1", Some("e"), 0),
+            draft("g", Some("c1"), 0),
+            draft("c2", Some("e"), 1),
+            draft("x", None, 1),
+            draft("y", Some("x"), 0),
+        ];
+        let ids = |collapsed: &[&str]| -> Vec<String> {
+            let set: HashSet<String> = collapsed.iter().map(|s| s.to_string()).collect();
+            visible_tree(&drafts, &set)
+                .into_iter()
+                .map(|r| r.draft.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&[]), ["e", "c1", "g", "c2", "x", "y"]);
+        assert_eq!(ids(&["e"]), ["e", "x", "y"]);
+        assert_eq!(ids(&["c1"]), ["e", "c1", "c2", "x", "y"]);
+        assert_eq!(ids(&["e", "x"]), ["e", "x"]);
+        // A leaf or an unknown id hides nothing.
+        assert_eq!(ids(&["g", "nope"]), ["e", "c1", "g", "c2", "x", "y"]);
+        // Depths are kept.
+        let set = HashSet::from(["c1".to_string()]);
+        let depths: Vec<usize> = visible_tree(&drafts, &set)
+            .iter()
+            .map(|r| r.depth)
+            .collect();
+        assert_eq!(depths, [0, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn has_children_and_heading() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("c", Some("e"), 0),
+            draft("self", Some("self"), 0),
+        ];
+        assert!(has_children(&drafts, "e"));
+        assert!(!has_children(&drafts, "c"));
+        assert!(!has_children(&drafts, "self"));
+        assert_eq!(focus_heading(&drafts[0]), "e · EPIC");
+        assert_eq!(focus_heading(&drafts[1]), "c · FEATURE");
+    }
+
+    fn wave_ids<'a>(w: &DraftWaves<'a>) -> (Vec<Vec<&'a str>>, Vec<&'a str>) {
+        (
+            w.waves
+                .iter()
+                .map(|wave| wave.iter().map(|d| d.id.as_str()).collect())
+                .collect(),
+            w.cycle.iter().map(|d| d.id.as_str()).collect(),
+        )
+    }
+
+    #[test]
+    fn draft_waves_linear_chain() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            blocked(draft("c", Some("e"), 0), &["b"]),
+            blocked(draft("b", Some("e"), 1), &["a"]),
+            draft("a", Some("e"), 2),
+        ];
+        let (waves, cycle) = wave_ids(&draft_waves(&drafts, "e"));
+        assert_eq!(waves, [vec!["a"], vec!["b"], vec!["c"]]);
+        assert!(cycle.is_empty());
+    }
+
+    #[test]
+    fn draft_waves_fan_in_and_independent_pieces() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("b", Some("e"), 1),
+            draft("a", Some("e"), 0),
+            blocked(draft("join", Some("e"), 2), &["a", "b"]),
+            draft("solo", Some("e"), 3),
+            // Waits on a wave-1 card and a wave-0 one: wave 2.
+            blocked(draft("last", Some("e"), 4), &["join", "solo"]),
+            // Not the epic's child: not on its board.
+            draft("x", None, 1),
+            draft("grand", Some("a"), 0),
+        ];
+        let (waves, cycle) = wave_ids(&draft_waves(&drafts, "e"));
+        assert_eq!(waves, [vec!["a", "b", "solo"], vec!["join"], vec!["last"]]);
+        assert!(cycle.is_empty());
+        let none = draft_waves(&drafts, "x");
+        assert!(none.waves.is_empty() && none.cycle.is_empty());
+    }
+
+    #[test]
+    fn draft_waves_outside_blockers_do_not_place_a_card() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("other", None, 1),
+            draft("a", Some("e"), 0),
+            // `#N`, a draft outside the epic, a missing id: all wave 0.
+            blocked(draft("b", Some("e"), 1), &["#12", "other", "gone"]),
+            blocked(draft("c", Some("e"), 2), &["gone", "a"]),
+        ];
+        let (waves, cycle) = wave_ids(&draft_waves(&drafts, "e"));
+        assert_eq!(waves, [vec!["a", "b"], vec!["c"]]);
+        assert!(cycle.is_empty());
+        assert!(draft_waves(&drafts, "missing").waves.is_empty());
+    }
+
+    #[test]
+    fn draft_waves_cycle_goes_last() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("a", Some("e"), 0),
+            blocked(draft("b", Some("e"), 1), &["a", "c"]),
+            blocked(draft("c", Some("e"), 2), &["b"]),
+            // Waits on the cycle: left over with it.
+            blocked(draft("d", Some("e"), 3), &["c"]),
+            blocked(draft("self", Some("e"), 4), &["self"]),
+        ];
+        let (waves, cycle) = wave_ids(&draft_waves(&drafts, "e"));
+        assert_eq!(waves, [vec!["a"]]);
+        assert_eq!(cycle, ["b", "c", "d", "self"]);
+        // All in a cycle: no wave at all.
+        let ring = vec![
+            blocked(draft("p", Some("e"), 0), &["q"]),
+            blocked(draft("q", Some("e"), 1), &["p"]),
+        ];
+        let (waves, cycle) = wave_ids(&draft_waves(&ring, "e"));
+        assert!(waves.is_empty());
+        assert_eq!(cycle, ["p", "q"]);
+    }
+
+    #[test]
+    fn board_epic_is_the_selection_or_its_epic() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("c", Some("e"), 0),
+            sized(draft("g", Some("c"), 0), DraftSize::Note),
+            draft("solo", None, 1),
+            draft("p", Some("q"), 0),
+            draft("q", Some("p"), 0),
+        ];
+        let epic = |sel: Option<&str>| board_epic(&drafts, sel).map(|d| d.id.as_str());
+        assert_eq!(epic(Some("e")), Some("e"));
+        assert_eq!(epic(Some("c")), Some("e"));
+        assert_eq!(epic(Some("g")), Some("e"));
+        assert_eq!(epic(Some("solo")), None);
+        assert_eq!(epic(Some("p")), None);
+        assert_eq!(epic(Some("gone")), None);
+        assert_eq!(epic(None), None);
+    }
+
+    #[test]
+    fn board_links_of_a_card() {
+        let drafts = vec![
+            sized(draft("e", None, 0), DraftSize::Epic),
+            draft("a", Some("e"), 0),
+            blocked(draft("b", Some("e"), 1), &["a", "#3", "x", "b"]),
+            blocked(draft("c", Some("e"), 2), &["b"]),
+            blocked(draft("d", Some("e"), 3), &["b", "a"]),
+            blocked(draft("x", None, 1), &["b"]),
+        ];
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let l = board_links(&drafts, "e", "b");
+        assert_eq!(l.blockers, set(&["a"]));
+        assert_eq!(l.dependents, set(&["c", "d"]));
+        let l = board_links(&drafts, "e", "a");
+        assert!(l.blockers.is_empty());
+        assert_eq!(l.dependents, set(&["b", "d"]));
+        assert_eq!(board_links(&drafts, "e", "x"), BoardLinks::default());
+    }
+
+    #[test]
+    fn body_excerpts() {
+        assert_eq!(
+            body_excerpt("## Why\n\nA list doesn't show **shape**.\nMore.", 80),
+            "A list doesn't show shape."
+        );
+        assert_eq!(body_excerpt("```\ncode\n```\n- [ ] do it", 80), "do it");
+        assert_eq!(body_excerpt("---\n> quoted\n", 80), "quoted");
+        assert_eq!(body_excerpt("1. first step", 80), "first step");
+        assert_eq!(body_excerpt("abcdefghij", 5), "abcd…");
+        assert_eq!(body_excerpt("abcde", 5), "abcde");
+        assert_eq!(body_excerpt("# Only a heading\n\n", 80), "");
+        assert_eq!(body_excerpt("", 80), "");
     }
 
     fn spike(id: &str, status: SpikeStatus, at: i64) -> Spike {

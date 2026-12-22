@@ -15,12 +15,17 @@
 //! chats of Plan threads and spikes; [`new_idea`] is the inbox's **New
 //! idea** dialog and the pictures of saved ideas; [`drafts`] draws the right-hand draft
 //! panel (drafts as a tree, the draft editor, publishing, spikes);
+//! [`focus`] is the focus view (⤢), which swaps the chat and the draft
+//! panel for a wide two-pane reader with the chat as a strip below;
+//! [`board`] is its Board layout (an epic's children by dependency wave);
 //! [`issues`] is the Issues view ([`IssuesView`]). The workspace owns
 //! both, feeds them the project's planner sessions (which never get a
 //! session tab, see [`crate::logic::plan`]) and routes daemon pushes here.
 //! Rules live in [`crate::logic::plan`].
 
+mod board;
 mod drafts;
+mod focus;
 mod issues;
 mod new_idea;
 
@@ -104,7 +109,7 @@ pub struct PlanView {
     /// The view's own, focused when a dialog closes with no chat to take
     /// the focus (a removed element's focus would leave the app's key
     /// bindings without a context).
-    focus: FocusHandle,
+    view_focus: FocusHandle,
     focus_pending: bool,
     /// `StartPlanThread` in flight (with the idea it picks up, if any).
     starting: Option<Option<String>>,
@@ -127,6 +132,25 @@ pub struct PlanView {
     needs_repo: Option<bool>,
     /// The draft being edited (expanded in the panel).
     editor: Option<DraftEditor>,
+    /// The draft shown in read mode (its id), expanded under its row. Its
+    /// editor, when open, takes the reader's place until Save or Cancel.
+    reading: Option<String>,
+    /// The focus view (⤢) is on: the chat and the draft panel give way
+    /// to a draft tree, a wide reader and the chat as a strip below. Per
+    /// view, not persisted; switching thread keeps it.
+    focus: bool,
+    /// The focus view shows the thread's spikes instead of a draft.
+    focus_spikes: bool,
+    /// The focus view's left pane: the draft tree (List) or the board of
+    /// the selected epic (Board). Per view, not persisted.
+    focus_layout: rules::FocusLayout,
+    /// The board card under the mouse (its draft id): its blockers and
+    /// dependents light up.
+    board_hover: Option<String>,
+    /// Drafts collapsed in the focus view's tree (the selected thread's).
+    collapsed: HashSet<String>,
+    /// The focus view's keyboard focus (Esc leaves it).
+    focus_handle: FocusHandle,
     /// "End thread?" being asked.
     ending: Option<EndThreadDialog>,
     /// Requests in flight, by key ("spike:<id>", "draft:<id>",
@@ -156,7 +180,7 @@ impl PlanView {
             idea_images: HashMap::new(),
             viewing_image: None,
             viewer_focus: cx.focus_handle(),
-            focus: cx.focus_handle(),
+            view_focus: cx.focus_handle(),
             focus_pending: false,
             starting: None,
             selected: None,
@@ -168,6 +192,13 @@ impl PlanView {
             unavailable: None,
             needs_repo: None,
             editor: None,
+            reading: None,
+            focus: false,
+            focus_spikes: false,
+            focus_layout: rules::FocusLayout::List,
+            board_hover: None,
+            collapsed: HashSet::new(),
+            focus_handle: cx.focus_handle(),
             ending: None,
             busy: HashSet::new(),
         }
@@ -259,6 +290,7 @@ impl PlanView {
             self.selected = None;
             self.shown_chat = None;
             self.editor = None;
+            self.reading = None;
         }
         if self
             .shown_chat
@@ -426,6 +458,10 @@ impl PlanView {
     fn select_thread(&mut self, id: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.editor = None;
+            self.reading = None;
+            self.focus_spikes = false;
+            self.board_hover = None;
+            self.collapsed.clear();
         }
         self.selected = Some(id.clone());
         self.show_chat(id.clone(), cx);
@@ -438,6 +474,11 @@ impl PlanView {
         let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else {
             return;
         };
+        // A spike's chat is shown in the middle column, not the strip.
+        if matches!(s.kind, SessionKind::Spike { .. }) {
+            self.focus = false;
+            self.focus_spikes = false;
+        }
         let chat = self
             .chats
             .entry(id.clone())
@@ -635,6 +676,13 @@ impl PlanView {
             && !state.drafts.iter().any(|d| d.id == e.draft_id)
         {
             self.editor = None;
+        }
+        // So does a read one (the selected thread's).
+        if self.selected.as_deref() == Some(state.thread_id.as_str())
+            && let Some(id) = &self.reading
+            && !state.drafts.iter().any(|d| &d.id == id)
+        {
+            self.reading = None;
         }
         self.plans.insert(state.thread_id.clone(), state);
         cx.notify();
@@ -1132,18 +1180,21 @@ fn section_title(icon: Lucide, title: &'static str, cx: &Context<PlanView>) -> A
 impl Render for PlanView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.focus_pending) {
-            window.focus(&self.focus, cx);
+            window.focus(&self.view_focus, cx);
         }
         let new_idea = self.render_new_idea_dialog(cx);
         let viewer = self.render_image_viewer(cx);
         let inbox = self.render_inbox(cx);
         let threads = self.render_threads(cx);
-        let center = self.render_center(cx);
-        let drafts = self.render_drafts(cx);
         let dialog = self.render_end_dialog(cx);
+        let (center, drafts) = if self.focus {
+            (self.render_focus(cx), None)
+        } else {
+            (self.render_center(cx), Some(self.render_drafts(cx)))
+        };
         let theme = cx.theme();
         h_flex()
-            .track_focus(&self.focus)
+            .track_focus(&self.view_focus)
             .size_full()
             .relative()
             .bg(theme.background)
@@ -1163,16 +1214,18 @@ impl Render for PlanView {
                     .child(threads),
             )
             .child(div().flex_1().min_w_0().h_full().child(center))
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .w(px(DRAFTS_WIDTH))
-                    .h_full()
-                    .bg(theme.sidebar)
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .child(drafts),
-            )
+            .when_some(drafts, |el, drafts| {
+                el.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .w(px(DRAFTS_WIDTH))
+                        .h_full()
+                        .bg(theme.sidebar)
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .child(drafts),
+                )
+            })
             .children(dialog)
             .children(new_idea)
             .children(viewer)
