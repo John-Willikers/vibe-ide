@@ -1,8 +1,10 @@
 //! Suggest targets for a repo without a run profile.
 //!
 //! Only cheap, certain signals: a Rust binary crate, a `package.json` with
-//! a `dev` or `start` script. The suggestion is shown, not saved; the user
-//! (or the session's agent) writes the real `.vibe/run.toml`.
+//! a `dev` or `start` script. The suggestion is shown; the daemon saves
+//! it as a `.vibe/run.toml` ([`crate::profile::render`]) when a plugin with
+//! suggestions is enabled or the user asks, and the user (or the
+//! session's agent) builds on that.
 //!
 //! Plugins the repo enables add their own suggestions ([`detect_with`]):
 //! a Unity project gets "Play" and "Build" from the Unity plugin's
