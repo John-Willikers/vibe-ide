@@ -822,6 +822,7 @@ fn server_samples() -> Vec<ServerMsg> {
         base: "master".into(),
         branch: "vibe/0b6c3a0e".into(),
         ahead_commits: 2,
+        unpushed_commits: 1,
         uncommitted_files: 1,
         files: session().files,
         clean: false,
@@ -1670,8 +1671,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_25() {
-    assert_eq!(PROTOCOL_VERSION, 25);
+fn protocol_version_is_26() {
+    assert_eq!(PROTOCOL_VERSION, 26);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

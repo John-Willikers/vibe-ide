@@ -2135,6 +2135,10 @@ pub struct MergePreview {
     pub branch: String,
     /// Commits on the session branch not on `base`.
     pub ahead_commits: u32,
+    /// Commits on HEAD that aren't on `origin/<branch>` (all of
+    /// `ahead_commits` when the branch was never pushed): what a push to
+    /// an open PR would add, besides the uncommitted files.
+    pub unpushed_commits: u32,
     /// Uncommitted paths in the worktree (untracked included); a merge
     /// commits them first.
     pub uncommitted_files: u32,

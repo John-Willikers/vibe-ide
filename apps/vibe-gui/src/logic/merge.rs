@@ -450,6 +450,7 @@ mod tests {
             base: "master".into(),
             branch: "vibe/0123abcd".into(),
             ahead_commits: 0,
+            unpushed_commits: 0,
             uncommitted_files: 2,
             files: vec![file("a.rs", 10, 2), file("b.rs", 3, 0)],
             clean: true,
