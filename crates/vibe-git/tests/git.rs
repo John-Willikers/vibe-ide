@@ -815,6 +815,23 @@ fn snapshot_commit_captures_uncommitted_work_without_touching_index() {
 }
 
 #[test]
+fn command_error_reads_as_an_exit_code_not_an_option() {
+    let err = |code| GitError::Command {
+        args: vec!["add".into(), "-A".into()],
+        code,
+        stderr: "fatal: oops".into(),
+    };
+    assert_eq!(
+        err(Some(128)).to_string(),
+        "git add -A failed (exit 128): fatal: oops"
+    );
+    assert_eq!(
+        err(None).to_string(),
+        "git add -A failed (killed by signal): fatal: oops"
+    );
+}
+
+#[test]
 fn snapshot_commit_drives_a_merge_check_with_uncommitted_conflicts() {
     let (_tmp, repo, wt) = repo_with_worktree();
     // master changes keep.txt line 1; the worktree changes it too, uncommitted.
