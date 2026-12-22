@@ -25,6 +25,8 @@ mod hooks;
 mod issues;
 mod limits;
 pub mod lock;
+mod mcp;
+mod memory;
 pub mod merge;
 pub mod plan_mcp;
 mod plan_prompts;

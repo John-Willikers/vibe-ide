@@ -99,6 +99,19 @@ pub(crate) struct State {
     pub runs: Arc<crate::runs::Runs>,
     /// The issue planner's inbox, drafts and spikes (`<state>/plans`).
     pub plans: vibe_plan::PlanStore,
+    /// Claude Code's user-scope files the Claude page edits (see
+    /// `crate::memory` and `crate::mcp`).
+    pub claude_paths: Mutex<ClaudePaths>,
+}
+
+/// Where Claude Code keeps its user-scope files.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClaudePaths {
+    /// `~/.claude` (`$CLAUDE_CONFIG_DIR`): `CLAUDE.md` and the projects'
+    /// memory folders. `None`: the memory requests fail.
+    pub dir: Option<PathBuf>,
+    /// `~/.claude.json`: the user-scope MCP servers.
+    pub json: Option<PathBuf>,
 }
 
 /// Something every client should hear about.
@@ -135,6 +148,13 @@ pub(crate) enum Push {
 }
 
 impl State {
+    pub fn claude_paths(&self) -> ClaudePaths {
+        self.claude_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn files(&self) -> MutexGuard<'_, FilesCache> {
         self.files.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -432,6 +452,10 @@ impl Server {
             pricing,
             runs,
             plans: vibe_plan::PlanStore::new(config_plans_root),
+            claude_paths: Mutex::new(ClaudePaths {
+                dir: crate::memory::default_claude_dir(),
+                json: vibe_core::claude_trust::default_config_file(),
+            }),
         });
         Ok(Self {
             state,
@@ -462,6 +486,18 @@ impl Server {
     /// touches it. Tests point it at a temp file.
     pub fn with_claude_config(self, file: Option<PathBuf>) -> Self {
         self.state.sessions.set_claude_config(file);
+        self
+    }
+
+    /// Claude Code's user-scope dir (default `~/.claude`) and config file
+    /// (default `~/.claude.json`) for the Claude page's memory and MCP
+    /// requests. Tests point them at temp files.
+    pub fn with_claude_paths(self, dir: Option<PathBuf>, json: Option<PathBuf>) -> Self {
+        *self
+            .state
+            .claude_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ClaudePaths { dir, json };
         self
     }
 

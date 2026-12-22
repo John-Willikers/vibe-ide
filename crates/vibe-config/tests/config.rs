@@ -117,10 +117,7 @@ fn claude_table_sets_permissions_and_model() {
     .unwrap();
     assert!(!c.claude.skip_permissions);
     assert_eq!(c.claude.model.as_deref(), Some("claude-opus-5-5[1m]"));
-    assert_eq!(
-        c.claude.session_args(),
-        ["--model", "claude-opus-5-5[1m]"]
-    );
+    assert_eq!(c.claude.session_args(), ["--model", "claude-opus-5-5[1m]"]);
     // A blank model is Claude's default; a bad one is refused.
     let c = Config::parse(Path::new("/s"), "[claude]\nmodel = \" \"\n").unwrap();
     assert_eq!(c.claude.model, None);
@@ -154,7 +151,11 @@ fn old_claude_args_without_the_flag_mean_ask() {
     let c = Config::parse(Path::new("/s"), text).unwrap();
     assert!(!c.claude.skip_permissions);
     // Overriding only the command says nothing about permissions.
-    let c = Config::parse(Path::new("/s"), "[agents.claude]\ncommand = \"/opt/claude\"\n").unwrap();
+    let c = Config::parse(
+        Path::new("/s"),
+        "[agents.claude]\ncommand = \"/opt/claude\"\n",
+    )
+    .unwrap();
     assert!(c.claude.skip_permissions);
 }
 

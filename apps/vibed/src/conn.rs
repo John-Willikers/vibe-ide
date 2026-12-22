@@ -1150,6 +1150,42 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             model,
         } => crate::agents::save_claude_settings(state, skip_permissions, model)
             .map_err(Fail::from)?,
+        ClientMsg::ListMemory => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            ServerMsg::Memory(Box::new(roots.list()))
+        }
+        ClientMsg::ReadMemory { path } => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            let (text, sha) = crate::memory::read(&roots, &path).map_err(Fail::from)?;
+            ServerMsg::MemoryFile { path, text, sha }
+        }
+        ClientMsg::WriteMemory {
+            path,
+            text,
+            expected_sha,
+        } => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            let sha = crate::memory::write(&roots, &path, &text, expected_sha.as_deref())
+                .map_err(Fail::from)?;
+            ServerMsg::MemoryFile { path, text, sha }
+        }
+        ClientMsg::DeleteMemory { path } => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            crate::memory::delete(&roots, &path).map_err(Fail::from)?;
+            ServerMsg::Memory(Box::new(roots.list()))
+        }
+        ClientMsg::ListMcpServers { health } => {
+            ServerMsg::McpServers(Box::new(crate::mcp::list(state, health)))
+        }
+        ClientMsg::AddMcpServer { server } => ServerMsg::McpServers(Box::new(
+            crate::mcp::add(state, &server).map_err(Fail::from)?,
+        )),
+        ClientMsg::RemoveMcpServer { name } => ServerMsg::McpServers(Box::new(
+            crate::mcp::remove(state, &name).map_err(Fail::from)?,
+        )),
+        ClientMsg::InstallMcpFromGitHub { url } => ServerMsg::ToolStarted(
+            crate::mcp::install_from_github(state, &url).map_err(Fail::from)?,
+        ),
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

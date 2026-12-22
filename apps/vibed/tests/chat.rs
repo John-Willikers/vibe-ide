@@ -1136,13 +1136,19 @@ async fn claude_settings_become_session_flags_and_persist() {
     w.output("CONSOLE:").await;
     let argv = dirs.argv();
     assert!(argv[0].contains("--model opus"), "{argv:?}");
-    assert!(!argv[0].contains("--dangerously-skip-permissions"), "{argv:?}");
+    assert!(
+        !argv[0].contains("--dangerously-skip-permissions"),
+        "{argv:?}"
+    );
     // The chat process too.
     switch(&c, &info.id, ViewMode::Chat).await;
     send(&c, &info.id, text("ping")).await.unwrap();
     w.turn(1).await;
     let argv = dirs.argv();
-    let chat = argv.iter().find(|a| a.contains(" -p ") || a.starts_with("-p ")).unwrap();
+    let chat = argv
+        .iter()
+        .find(|a| a.contains(" -p ") || a.starts_with("-p "))
+        .unwrap();
     assert!(chat.contains("--model opus"), "{chat}");
     assert!(!chat.contains("--dangerously-skip-permissions"), "{chat}");
     drop(c);

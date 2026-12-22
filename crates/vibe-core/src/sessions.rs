@@ -583,7 +583,7 @@ impl SessionManager {
 
     /// `command` as an absolute path (unless it already contains `/`),
     /// looked up in the agent `PATH`.
-    fn resolve_command(&self, command: &str) -> Result<PathBuf> {
+    pub fn resolve_command(&self, command: &str) -> Result<PathBuf> {
         let own;
         let path = match &self.agent_path {
             Some(p) => p.as_os_str(),

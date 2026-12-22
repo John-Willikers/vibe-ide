@@ -220,6 +220,37 @@ impl Setup {
         Ok(ActionResult::Tool(info))
     }
 
+    /// Start `program args` as a setup terminal in the home folder, with
+    /// the setup `PATH` (e.g. Claude installing an MCP server).
+    pub fn start_terminal(
+        &self,
+        title: &str,
+        program: &Path,
+        args: &[String],
+    ) -> Result<ToolTerminal, Fail> {
+        self.tools
+            .start(ToolSpec {
+                title,
+                program,
+                args,
+                cwd: &self.home,
+                path_env: Some(&self.path),
+                env: &[],
+                find_link: true,
+            })
+            .map_err(|e| (ErrorCode::Internal, e.to_string()))
+    }
+
+    /// The setup `PATH` (the agent `PATH` plus the usual bin dirs).
+    pub fn path(&self) -> &OsStr {
+        &self.path
+    }
+
+    /// The daemon user's home folder.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// `git config --global user.name` / `user.email`.
     pub fn set_git_identity(&self, name: &str, email: &str) -> Result<Readiness, Fail> {
         let (name, email) = (name.trim(), email.trim());
@@ -576,9 +607,23 @@ pub(crate) fn run(
     path: Option<&OsStr>,
     timeout: Duration,
 ) -> Option<Output> {
+    run_in(program, args, path, None, timeout)
+}
+
+/// [`run`] in the folder `cwd` (the daemon's own when `None`).
+pub(crate) fn run_in(
+    program: &Path,
+    args: &[&str],
+    path: Option<&OsStr>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Option<Output> {
     let mut cmd = Command::new(program);
     if let Some(p) = path {
         cmd.env("PATH", p);
+    }
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
     }
     cmd.args(args)
         .stdin(Stdio::null())

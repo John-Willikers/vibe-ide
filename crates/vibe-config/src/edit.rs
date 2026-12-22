@@ -235,11 +235,7 @@ pub fn save_claude(text: &str, claude: &ClaudeConfig) -> Result<String> {
     }
     let mut doc = parse(text)?;
     let t = claude_table(&mut doc)?;
-    set(
-        t,
-        "skip_permissions",
-        Some(value(claude.skip_permissions)),
-    );
+    set(t, "skip_permissions", Some(value(claude.skip_permissions)));
     set(t, "model", claude.model.as_deref().map(value));
     Ok(doc.to_string())
 }

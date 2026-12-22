@@ -333,9 +333,8 @@ impl Config {
             }
         }
         let claude = file.claude.unwrap_or_default();
-        config.claude.skip_permissions = claude
-            .skip_permissions
-            .unwrap_or(!claude_args_without_skip);
+        config.claude.skip_permissions =
+            claude.skip_permissions.unwrap_or(!claude_args_without_skip);
         if let Some(m) = claude.model {
             let m = m.trim().to_string();
             if !m.is_empty() {

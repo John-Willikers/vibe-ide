@@ -1,0 +1,392 @@
+//! The Claude page end to end: an in-process `vibed` with a temp Claude
+//! folder and `.claude.json`, and a fake `claude` on its agent `PATH` that
+//! keeps one MCP server in that file. Memory files are listed, edited
+//! (with the sha check) and deleted; MCP servers added, listed with their
+//! health, removed; and "Install from GitHub" opens a setup terminal.
+#![cfg(unix)] // the daemon is unix-only
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use vibe_proto::{
+    ClientMsg, ErrorCode, McpList, McpServerSpec, MemoryKind, MemoryList, ServerMsg, SessionStatus,
+};
+use vibe_transport::{Client, ClientEvent, Events};
+
+const T: Duration = Duration::from_secs(30);
+
+/// `mcp add-json --scope user NAME JSON` writes `{"mcpServers":{NAME:JSON}}`
+/// to `$D/claude.json`; `mcp remove` empties it; `mcp list` reports the
+/// last added server connected. Anything else (the install terminal) just
+/// logs its arguments. Every call is logged to `argv.log`.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+D="$(dirname "$0")/.."
+printf '%s\n' "$*" >> "$D/argv.log"
+case "$1 $2" in
+  "mcp add-json")
+    [ "$3 $4" = "--scope user" ] || { echo "not user scope" >&2; exit 1; }
+    printf '{"mcpServers":{"%s":%s}}' "$5" "$6" > "$D/claude.json"
+    echo "$5" > "$D/last"
+    echo "Added stdio MCP server $5 to user config" ;;
+  "mcp remove")
+    printf '{"mcpServers":{}}' > "$D/claude.json"
+    echo "Removed MCP server $5" ;;
+  "mcp list")
+    echo "Checking MCP server health…"
+    echo
+    echo "$(cat "$D/last"): npx -y thing - ✔ Connected" ;;
+  *) echo "INSTALLER:$*" ;;
+esac
+"#;
+
+struct Fixture {
+    tmp: TempDir,
+    sock: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        // SAFETY: set before the daemon (and any thread reading it) starts;
+        // every test sets the same values.
+        unsafe {
+            std::env::set_var("VIBED_UPDATES", "off");
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        }
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let bin = tmp.path().join("bin");
+        for d in [&state, &bin, &tmp.path().join("projects")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            state.join("config.toml"),
+            format!(
+                "projects_root = \"{}\"\ntrust_projects = false\nauto_title = false\n",
+                tmp.path().join("projects").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(bin.join("claude"), FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap();
+        let server = vibed::Server::bind_with_agent_path(&state, move || Some(path))
+            .await
+            .unwrap()
+            .with_claude_config(None)
+            .with_claude_paths(
+                Some(tmp.path().join("dot-claude")),
+                Some(tmp.path().join("claude.json")),
+            );
+        let sock = server.socket_path().to_path_buf();
+        let (stop, rx) = oneshot::channel();
+        let join = tokio::spawn(server.run(async {
+            let _ = rx.await;
+        }));
+        Self {
+            tmp,
+            sock,
+            stop: Some(stop),
+            join: Some(join),
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.tmp.path().join(rel)
+    }
+
+    fn argv(&self) -> String {
+        std::fs::read_to_string(self.path("argv.log")).unwrap_or_default()
+    }
+
+    async fn client(&self) -> (Client, Events) {
+        let c = Client::connect_unix(&self.sock).await.unwrap();
+        let ev = c.events().unwrap();
+        c.handshake().await.unwrap();
+        (c, ev)
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(T, self.join.take().unwrap())
+            .await
+            .expect("daemon shut down in time")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+async fn code(c: &Client, msg: ClientMsg) -> ErrorCode {
+    c.request(msg).await.unwrap_err().code().unwrap()
+}
+
+async fn memory(c: &Client, msg: ClientMsg) -> MemoryList {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::Memory(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn file(c: &Client, msg: ClientMsg) -> (String, String) {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::MemoryFile { text, sha, .. } => (text, sha),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn mcp(c: &Client, msg: ClientMsg) -> McpList {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::McpServers(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn s(p: PathBuf) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_files_are_listed_edited_and_deleted() {
+    let f = Fixture::start().await;
+    let (c, _ev) = f.client().await;
+    let project = match c
+        .request(ClientMsg::CreateProject { name: "p".into() })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ProjectOpened(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let list = memory(&c, ClientMsg::ListMemory).await;
+    assert_eq!(list.groups.len(), 2);
+    assert_eq!(list.groups[0].label, "Global");
+    let global = list.groups[0].files[0].clone();
+    assert_eq!(global.path, s(f.path("dot-claude/CLAUDE.md")));
+    assert!(!global.exists);
+    let group = &list.groups[1];
+    assert_eq!(group.project_id.as_deref(), Some("p"));
+    let slug: String = project
+        .path
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mem_dir = f.path("dot-claude/projects").join(&slug).join("memory");
+    assert_eq!(
+        group.memory_dir.as_deref(),
+        Some(s(mem_dir.clone()).as_str())
+    );
+    assert_eq!(group.files[0].path, format!("{}/CLAUDE.md", project.path));
+
+    // The global CLAUDE.md: create, edit with its sha, refuse a stale one.
+    let (_, sha) = file(
+        &c,
+        ClientMsg::WriteMemory {
+            path: global.path.clone(),
+            text: "- keep\n- store project plans in project-plans\n".into(),
+            expected_sha: None,
+        },
+    )
+    .await;
+    let (text, sha2) = file(
+        &c,
+        ClientMsg::ReadMemory {
+            path: global.path.clone(),
+        },
+    )
+    .await;
+    assert_eq!(sha, sha2);
+    let edited = text.replace("- store project plans in project-plans\n", "");
+    file(
+        &c,
+        ClientMsg::WriteMemory {
+            path: global.path.clone(),
+            text: edited,
+            expected_sha: Some(sha.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(f.path("dot-claude/CLAUDE.md")).unwrap(),
+        "- keep\n"
+    );
+    assert_eq!(
+        code(
+            &c,
+            ClientMsg::WriteMemory {
+                path: global.path.clone(),
+                text: "x".into(),
+                expected_sha: Some(sha),
+            }
+        )
+        .await,
+        ErrorCode::Conflict
+    );
+
+    // A memory and its index line; deleting it drops the line.
+    let mem = s(mem_dir.join("plans.md"));
+    file(
+        &c,
+        ClientMsg::WriteMemory {
+            path: mem.clone(),
+            text: "---\nname: plans\ndescription: Where plans go\n---\nproject-plans/\n".into(),
+            expected_sha: None,
+        },
+    )
+    .await;
+    file(
+        &c,
+        ClientMsg::WriteMemory {
+            path: s(mem_dir.join("MEMORY.md")),
+            text: "- [Plans](plans.md) — where plans go\n- [Other](other.md) — x\n".into(),
+            expected_sha: None,
+        },
+    )
+    .await;
+    let list = memory(&c, ClientMsg::ListMemory).await;
+    let files = &list.groups[1].files;
+    let kinds: Vec<_> = files.iter().map(|f| (f.kind, f.name.as_str())).collect();
+    assert_eq!(
+        kinds,
+        [
+            (MemoryKind::Instructions, "CLAUDE.md"),
+            (MemoryKind::Index, "MEMORY.md"),
+            (MemoryKind::Memory, "plans"),
+        ]
+    );
+    assert_eq!(files[2].description, "Where plans go");
+    let list = memory(&c, ClientMsg::DeleteMemory { path: mem.clone() }).await;
+    assert_eq!(list.groups[1].files.len(), 2);
+    assert!(!mem_dir.join("plans.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(mem_dir.join("MEMORY.md")).unwrap(),
+        "- [Other](other.md) — x\n"
+    );
+
+    // Nothing outside the allow-list.
+    for path in [
+        s(f.path("dot-claude/settings.json")),
+        s(mem_dir.join("../../../CLAUDE.md")),
+        s(f.path("state/config.toml")),
+        "CLAUDE.md".to_string(),
+    ] {
+        assert_eq!(
+            code(&c, ClientMsg::ReadMemory { path: path.clone() }).await,
+            ErrorCode::InvalidRequest,
+            "{path}"
+        );
+    }
+    drop(c);
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_servers_added_listed_removed_and_installed() {
+    let f = Fixture::start().await;
+    let (c, mut ev) = f.client().await;
+    let list = mcp(&c, ClientMsg::ListMcpServers { health: false }).await;
+    assert!(list.servers.is_empty() && list.error.is_none(), "{list:?}");
+
+    let spec = McpServerSpec {
+        name: "fs".into(),
+        transport: "stdio".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "thing".into()],
+        url: String::new(),
+        env: vec![("TOKEN".into(), "s3cret".into())],
+        headers: vec![],
+    };
+    let list = mcp(
+        &c,
+        ClientMsg::AddMcpServer {
+            server: spec.clone(),
+        },
+    )
+    .await;
+    assert_eq!(list.servers.len(), 1);
+    let fs = &list.servers[0];
+    assert_eq!(
+        (fs.name.as_str(), fs.transport.as_str(), fs.command.as_str()),
+        ("fs", "stdio", "npx")
+    );
+    assert_eq!(fs.env, ["TOKEN"]);
+    assert!(!format!("{list:?}").contains("s3cret"));
+    assert!(
+        f.argv().contains("mcp add-json --scope user fs {"),
+        "{}",
+        f.argv()
+    );
+
+    let list = mcp(&c, ClientMsg::ListMcpServers { health: true }).await;
+    assert!(list.health_checked, "{list:?}");
+    assert_eq!(list.servers[0].health.as_deref(), Some("✔ Connected"));
+    assert_eq!(list.servers[0].healthy, Some(true));
+
+    // Bad input never reaches claude.
+    let mut bad = spec.clone();
+    bad.name = "has space".into();
+    assert_eq!(
+        code(&c, ClientMsg::AddMcpServer { server: bad }).await,
+        ErrorCode::InvalidRequest
+    );
+
+    let list = mcp(&c, ClientMsg::RemoveMcpServer { name: "fs".into() }).await;
+    assert!(list.servers.is_empty());
+    assert!(f.argv().contains("mcp remove --scope user fs"));
+
+    // Install from a GitHub link: a setup terminal with interactive
+    // claude, never skipping permissions.
+    assert_eq!(
+        code(
+            &c,
+            ClientMsg::InstallMcpFromGitHub {
+                url: "https://example.com/o/r".into()
+            }
+        )
+        .await,
+        ErrorCode::InvalidRequest
+    );
+    let tool = match c
+        .request(ClientMsg::InstallMcpFromGitHub {
+            url: "https://github.com/acme/weather-mcp".into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ToolStarted(t) => t,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(tool.title, "Install MCP server acme/weather-mcp");
+    tokio::time::timeout(T, async {
+        loop {
+            match ev.recv().await {
+                Some(ClientEvent::Server(ServerMsg::ToolUpdated(t)))
+                    if t.id == tool.id && matches!(t.status, SessionStatus::Exited { .. }) =>
+                {
+                    break;
+                }
+                Some(ClientEvent::Server(_)) | Some(ClientEvent::Pty { .. }) => {}
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the install terminal exits");
+    let argv = f.argv();
+    assert!(
+        argv.contains(
+            "\nInstall the MCP server from the GitHub repository https://github.com/acme/weather-mcp"
+        ),
+        "{argv}"
+    );
+    assert!(!argv.contains("--dangerously-skip-permissions"), "{argv}");
+    drop(c);
+    f.shutdown().await;
+}
