@@ -283,7 +283,9 @@ impl VibeApp {
                 distro: distro.clone(),
             },
             HostChoice::Local => match vibe_config::Config::default_state_dir() {
-                Ok(state_dir) => Target::Local { state_dir },
+                Ok(state_dir) => Target::Local {
+                    state_dir: crate::cli::local_state_dir(state_dir),
+                },
                 Err(e) => {
                     self.link = Link::Down;
                     self.screen = Screen::ConnectFailed(format!("{e:#}").into());

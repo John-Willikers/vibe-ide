@@ -30,7 +30,8 @@ pub struct Cli {
     /// The folder under the server's home holding vibed and its state.
     /// Default `.vibe`. A development build (e.g. started by Run) uses its
     /// own, like `.vibe-dev`, so it installs and talks to its own daemon and
-    /// never replaces the real one. Same as VIBE_REMOTE_DIR.
+    /// never replaces the real one. "This computer" then uses `~/<NAME>` as
+    /// its state dir too. Same as VIBE_REMOTE_DIR.
     #[arg(long, value_name = "NAME")]
     pub remote_dir: Option<String>,
 
@@ -125,6 +126,21 @@ pub fn remote_dir() -> String {
         .ok()
         .filter(|d| valid_remote_dir(d))
         .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string())
+}
+
+/// The state dir of "This computer": `default` (`~/.vibe`) normally; for
+/// a development build ([`is_dev_remote`]) the same folder name as on
+/// servers (`~/.vibe-dev`), so it never stops or replaces the installed
+/// app's local daemon.
+pub fn local_state_dir(default: std::path::PathBuf) -> std::path::PathBuf {
+    local_state_dir_for(default, &remote_dir())
+}
+
+fn local_state_dir_for(default: std::path::PathBuf, remote_dir: &str) -> std::path::PathBuf {
+    match default.parent() {
+        Some(home) if remote_dir != DEFAULT_REMOTE_DIR => home.join(remote_dir),
+        _ => default,
+    }
 }
 
 /// A development build talking to its own daemon (not `~/.vibe`).
@@ -362,6 +378,19 @@ mod tests {
             }
             .label(),
             "WSL: Ubuntu"
+        );
+    }
+
+    #[test]
+    fn dev_builds_keep_their_own_local_state_dir() {
+        let home = PathBuf::from("/home/u");
+        assert_eq!(
+            local_state_dir_for(home.join(".vibe"), DEFAULT_REMOTE_DIR),
+            home.join(".vibe")
+        );
+        assert_eq!(
+            local_state_dir_for(home.join(".vibe"), ".vibe-dev"),
+            home.join(".vibe-dev")
         );
     }
 }

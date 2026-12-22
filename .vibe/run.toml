@@ -11,20 +11,25 @@ package = "vibe-gui"
 triple = "x86_64-pc-windows-gnu"
 profile = "ci-release"
 dockerfile = ".vibe/windows/Dockerfile"
-# Also this branch's vibed for the server: the dev GUI installs and runs it
-# in ~/.vibe-dev (--remote-dir), so it never replaces your real daemon in
-# ~/.vibe, and protocol changes can be tried before they're merged.
+# Also this branch's vibed: for the server (and WSL), which the dev GUI
+# installs and runs in ~/.vibe-dev (--remote-dir), and vibed.exe for "This
+# computer", which runs on the PC with ~/.vibe-dev as its state dir. Either
+# way it never replaces your real daemon in ~/.vibe, and protocol changes
+# can be tried before they're merged.
 build = """
 cargo zigbuild --profile ci-release --locked -p vibed --target x86_64-unknown-linux-gnu.2.31
 mkdir -p /cache/target/dev-bundle
 cp /cache/target/x86_64-unknown-linux-gnu/ci-release/vibed /cache/target/dev-bundle/vibed-linux-x86_64
+cargo build --profile ci-release --locked -p vibed --target x86_64-pc-windows-gnu
 """
 # Shipped next to vibe-gui.exe: the sherpa DLLs (vibe-voice's build script
-# puts them there) and the server's vibed (the bootstrap looks for it there).
+# puts them there), the server's vibed (the bootstrap looks for it there)
+# and the local daemon, vibed.exe (the GUI starts the one next to it).
 artifacts = [
   "/cache/target/x86_64-pc-windows-gnu/ci-release/sherpa-onnx-c-api.dll",
   "/cache/target/x86_64-pc-windows-gnu/ci-release/onnxruntime.dll",
   "/cache/target/dev-bundle/vibed-linux-x86_64",
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/vibed.exe",
 ]
 args = ["--remote-dir", ".vibe-dev"]
 
