@@ -131,7 +131,9 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn end_session(&mut self, cx: &mut Context<Self>) {
+    /// End the End dialog's session, removing its worktree; its branch too
+    /// unless `keep_branch`.
+    pub(super) fn end_session(&mut self, keep_branch: bool, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else {
             if let Some(Dialog::EndSession(d)) = &mut self.dialog {
                 d.error = Some("Not connected to vibed.".into());
@@ -142,7 +144,8 @@ impl Workspace {
         let Some(Dialog::EndSession(d)) = &mut self.dialog else {
             return;
         };
-        if d.busy {
+        // Not before knowing whether it would delete unmerged commits.
+        if d.busy || d.checking {
             return;
         }
         d.busy = true;
@@ -151,6 +154,7 @@ impl Workspace {
         let fut = b.request(ClientMsg::EndSession {
             session_id: session_id.clone(),
             cleanup: true,
+            keep_branch,
         });
         let token = self.generation.current();
         cx.notify();
@@ -195,6 +199,21 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// "Merge…" from the End dialog: merge the session's commits rather
+    /// than delete them.
+    pub(super) fn merge_instead_of_ending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::EndSession(d)) = &self.dialog else {
+            return;
+        };
+        if d.busy {
+            return;
+        }
+        let id = d.session_id.clone();
+        self.dialog = None;
+        self.open_merge_panel(id, window, cx);
+        cx.notify();
     }
 }
 

@@ -840,6 +840,7 @@ async fn new_conversation_images_and_attachments() {
         .request(ClientMsg::EndSession {
             session_id: sid.clone(),
             cleanup: true,
+            keep_branch: false,
         })
         .await
         .unwrap();

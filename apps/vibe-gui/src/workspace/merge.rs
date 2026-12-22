@@ -791,6 +791,7 @@ impl Workspace {
         let fut = b.request(ClientMsg::EndSession {
             session_id: session_id.clone(),
             cleanup: true,
+            keep_branch: false,
         });
         let token = self.generation.current();
         cx.notify();

@@ -593,6 +593,7 @@ async fn acp_session_chats_edits_and_attributes() {
         ClientMsg::EndSession {
             session_id: sid.clone(),
             cleanup: true,
+            keep_branch: false,
         },
     )
     .await;
@@ -722,6 +723,7 @@ async fn acp_cancel_restart_and_resume() {
         ClientMsg::EndSession {
             session_id: sid.clone(),
             cleanup: true,
+            keep_branch: false,
         },
     )
     .await;
@@ -1027,6 +1029,7 @@ async fn agent_registry_edits_config_and_project_defaults() {
             ClientMsg::EndSession {
                 session_id: id,
                 cleanup: true,
+                keep_branch: false,
             },
         )
         .await;
