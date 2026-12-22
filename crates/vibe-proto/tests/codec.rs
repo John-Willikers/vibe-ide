@@ -511,6 +511,10 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "p".into(),
             enabled: vec!["unity".into(), "hello".into()],
         },
+        ClientMsg::InstallPluginRequirement {
+            plugin: "unity".into(),
+            requirement: "unity-hub".into(),
+        },
     ]
 }
 
@@ -1053,6 +1057,8 @@ fn server_samples() -> Vec<ServerMsg> {
                 state: ReadinessState::Missing,
                 detail: "not installed".into(),
                 actions: vec![SetupAction::InstallClaude],
+                group: None,
+                link: None,
             },
             ReadinessItem {
                 id: "git".into(),
@@ -1060,6 +1066,17 @@ fn server_samples() -> Vec<ServerMsg> {
                 state: ReadinessState::Ok,
                 detail: "2.25.1".into(),
                 actions: vec![],
+                group: None,
+                link: None,
+            },
+            ReadinessItem {
+                id: "unity/unity-hub".into(),
+                title: "Unity Hub".into(),
+                state: ReadinessState::Missing,
+                detail: "Not found.".into(),
+                actions: vec![SetupAction::InstallPluginRequirement],
+                group: Some("unity".into()),
+                link: Some("https://unity.com".into()),
             },
         ],
         checked_at: 1_766_300_000,
@@ -1717,8 +1734,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_26() {
-    assert_eq!(PROTOCOL_VERSION, 26);
+fn protocol_version_is_27() {
+    assert_eq!(PROTOCOL_VERSION, 27);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

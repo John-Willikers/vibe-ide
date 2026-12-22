@@ -721,6 +721,16 @@ pub enum ClientMsg {
         project_id: String,
         enabled: Vec<String>,
     },
+    /// Run the install command of a plugin's requirement for the server's
+    /// OS (`install.<os>` of a `[[requires]]`, see [`ReadinessItem::group`])
+    /// as a setup terminal in the plugin's folder. Replies
+    /// [`ServerMsg::ToolStarted`]; readiness is re-checked when it exits.
+    /// `NotFound` for an unknown plugin or requirement, `Conflict` when it
+    /// has no install command for this OS.
+    InstallPluginRequirement {
+        plugin: String,
+        requirement: String,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1671,7 +1681,8 @@ impl Readiness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessItem {
     /// Stable id: `git`, `git-identity`, `claude`, `claude-login`, `gh`,
-    /// `github`, `github-git`, `node`.
+    /// `github`, `github-git`, `node`; a plugin's requirement is
+    /// `<plugin>/<requirement id>`.
     pub id: String,
     pub title: String,
     pub state: ReadinessState,
@@ -1679,6 +1690,12 @@ pub struct ReadinessItem {
     pub detail: String,
     /// What fixes it, the recommended one first.
     pub actions: Vec<SetupAction>,
+    /// The plugin whose `[[requires]]` this is; `None` for the built-in
+    /// items. Shown grouped under the plugin's name, after the built-ins.
+    pub group: Option<String>,
+    /// A page explaining how to install it by hand (the plugin's
+    /// `homepage`, when it has no install command for this OS).
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1730,6 +1747,11 @@ pub enum SetupAction {
     InstallGitHubCli,
     /// Windows: `winget install Docker.DockerDesktop` (Run targets).
     InstallDocker,
+    /// A plugin requirement's install command for this OS: sent as
+    /// [`ClientMsg::InstallPluginRequirement`] with the item's
+    /// [`group`](ReadinessItem::group) and requirement id
+    /// (`RunSetupAction` refuses it).
+    InstallPluginRequirement,
 }
 
 /// Where a run target's program runs.

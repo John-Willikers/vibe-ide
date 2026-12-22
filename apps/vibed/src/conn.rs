@@ -893,6 +893,15 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             crate::setup::ActionResult::Readiness(r) => ServerMsg::Readiness(Box::new(r)),
             crate::setup::ActionResult::Connectors(list) => ServerMsg::Connectors(list),
         },
+        ClientMsg::InstallPluginRequirement {
+            plugin,
+            requirement,
+        } => ServerMsg::ToolStarted(
+            state
+                .setup
+                .install_requirement(&plugin, &requirement)
+                .map_err(|(code, m)| Fail::new(code, m))?,
+        ),
         ClientMsg::StopTool { id } => {
             if !is_tool_id(&id) {
                 return Err(Fail::new(

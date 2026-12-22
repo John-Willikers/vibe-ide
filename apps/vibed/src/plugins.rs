@@ -777,10 +777,12 @@ pub(crate) fn list(state: &State) -> PluginList {
     }
 }
 
-/// The new list, pushed to every client.
+/// The new list, pushed to every client; Setup re-checks the plugins'
+/// requirements in the background.
 fn changed(state: &State) -> PluginList {
     let list = list(state);
     let _ = state.updates.send(Push::Plugins(Box::new(list.clone())));
+    state.setup.plugins_changed();
     list
 }
 
