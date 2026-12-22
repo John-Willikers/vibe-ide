@@ -255,6 +255,32 @@ pub fn check_tone(c: &PrCheck) -> CheckTone {
     }
 }
 
+/// The distinct GitHub Actions run ids behind failed checks, in first-seen
+/// order: one `RerunFailed` request each re-queues every failed job of that
+/// run. Checks without a run id (commit statuses, other CI) are left out.
+pub fn failed_runs(checks: &[PrCheck]) -> Vec<u64> {
+    let mut runs = Vec::new();
+    for c in checks {
+        if check_tone(c) != CheckTone::Fail {
+            continue;
+        }
+        if let Some(id) = c.run_id
+            && !runs.contains(&id)
+        {
+            runs.push(id);
+        }
+    }
+    runs
+}
+
+/// The toast after `n` workflow runs were re-queued.
+pub fn rerun_toast(n: usize) -> String {
+    match n {
+        1 => "Re-running the failed checks".into(),
+        n => format!("Re-running the failed checks of {n} workflow runs"),
+    }
+}
+
 /// "2 passed · 1 failed · 1 pending", or "No checks".
 pub fn checks_summary(checks: &[PrCheck]) -> String {
     if checks.is_empty() {
@@ -516,7 +542,46 @@ mod tests {
             name: "ci".into(),
             status: status.into(),
             conclusion: conclusion.into(),
+            run_id: None,
+            job_id: None,
         }
+    }
+
+    fn run_check(conclusion: &str, run_id: Option<u64>) -> PrCheck {
+        PrCheck {
+            run_id,
+            job_id: run_id.map(|r| r * 10),
+            ..check("COMPLETED", conclusion)
+        }
+    }
+
+    #[test]
+    fn failed_runs_are_distinct_actions_runs() {
+        assert!(failed_runs(&[]).is_empty());
+        let checks = [
+            run_check("FAILURE", Some(5)),
+            run_check("SUCCESS", Some(6)),
+            run_check("CANCELLED", Some(7)),
+            run_check("FAILURE", Some(5)),
+            run_check("FAILURE", None),
+            run_check("TIMED_OUT", Some(3)),
+            PrCheck {
+                run_id: Some(8),
+                ..check("IN_PROGRESS", "")
+            },
+            run_check("SKIPPED", Some(9)),
+        ];
+        assert_eq!(failed_runs(&checks), [5, 7, 3]);
+        assert!(failed_runs(&[run_check("FAILURE", None)]).is_empty());
+    }
+
+    #[test]
+    fn rerun_toasts() {
+        assert_eq!(rerun_toast(1), "Re-running the failed checks");
+        assert_eq!(
+            rerun_toast(3),
+            "Re-running the failed checks of 3 workflow runs"
+        );
     }
 
     fn status(state: PrState, mergeable: PrMergeable) -> PrStatus {

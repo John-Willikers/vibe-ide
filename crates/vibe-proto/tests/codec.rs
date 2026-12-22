@@ -861,6 +861,8 @@ fn server_samples() -> Vec<ServerMsg> {
                 name: "build".into(),
                 status: "COMPLETED".into(),
                 conclusion: "SUCCESS".into(),
+                run_id: Some(12345),
+                job_id: Some(67890),
             }],
         }));
     }
@@ -1670,8 +1672,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_25() {
-    assert_eq!(PROTOCOL_VERSION, 25);
+fn protocol_version_is_26() {
+    assert_eq!(PROTOCOL_VERSION, 26);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

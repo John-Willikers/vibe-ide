@@ -2225,6 +2225,12 @@ pub struct PrCheck {
     /// GitHub's conclusion once completed, upper case: `SUCCESS`,
     /// `FAILURE`, `NEUTRAL`, `SKIPPED`, `CANCELLED`, ...; empty before.
     pub conclusion: String,
+    /// The GitHub Actions workflow run behind this check, parsed from its
+    /// `detailsUrl` (`.../actions/runs/<run_id>/job/<job_id>`). `None` for
+    /// commit statuses and checks from other CI.
+    pub run_id: Option<u64>,
+    /// The Actions job behind this check; `None` like [`Self::run_id`].
+    pub job_id: Option<u64>,
 }
 
 /// Reply to [`ClientMsg::PrStatus`].
