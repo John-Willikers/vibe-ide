@@ -8,14 +8,17 @@
 //! - [`attach`]: attachment validation and upload paths (pure);
 //! - [`logic`]: footer labels, composer decisions, the view switch (pure);
 //! - [`voice`]: voice provider presets and the level meter (pure);
-//! - [`view`]: the [`ChatView`] entity (sync, send, stop, attachments);
-//! - [`render`] / [`composer`]: drawing; [`voice_ui`]: push-to-talk;
+//! - [`view`]: the [`ChatView`] entity (sync, send, stop);
+//! - [`composer`]: the reusable [`Composer`] (textarea, attachments, mic,
+//!   Send), with [`voice_ui`] (push-to-talk) on it;
+//! - [`render`] / [`frame`]: the chat view's drawing;
 //! - [`permissions`]: Allow / Deny prompts when Claude asks before a tool.
 
 pub mod attach;
-mod composer;
+pub mod composer;
 #[doc(hidden)]
 pub mod fixture;
+mod frame;
 pub mod logic;
 pub mod model;
 pub mod permissions;
@@ -28,6 +31,7 @@ mod voice_ui;
 
 use gpui::{App, actions};
 
+pub use composer::{Attachment, Composer, ComposerEvent, ComposerOptions, ComposerStatus};
 pub use view::{ChatView, ChatViewEvent};
 
 actions!(
@@ -35,12 +39,12 @@ actions!(
     [
         /// Switch the selected session between its console and the chat.
         ToggleChatView,
-        /// Start / stop push-to-talk in the chat composer.
+        /// Start / stop push-to-talk in the focused composer.
         ToggleVoice
     ]
 );
 
 /// Chat setup. Its key bindings (Ctrl+Shift+J toggles Console/Chat
-/// anywhere, Ctrl+Shift+Space the mic in the composer) are part of the
+/// anywhere, Ctrl+Shift+Space the mic in the focused composer) are part of the
 /// app keymap ([`crate::commands`]).
 pub fn init(_cx: &mut App) {}

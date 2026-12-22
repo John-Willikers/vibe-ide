@@ -44,7 +44,7 @@ pub enum Scope {
     Global,
     /// Everywhere except a focused terminal (whose keys go to the program).
     App,
-    /// In the chat composer only.
+    /// In a composer (or the chat view around one).
     Chat,
     /// In the file editor only.
     Editor,
@@ -56,7 +56,7 @@ impl Scope {
         match self {
             Scope::Global => None,
             Scope::App => Some("!VibeTerminal"),
-            Scope::Chat => Some("ChatView"),
+            Scope::Chat => Some("ChatView || Composer"),
             Scope::Editor => Some("VibeEditor"),
         }
     }
@@ -739,6 +739,8 @@ mod tests {
         assert_eq!(terminal_reserved(&effective(Os::Other, &o)).len(), 2);
         assert_eq!(Scope::App.context(), Some("!VibeTerminal"));
         assert_eq!(Scope::Global.context(), None);
+        assert_eq!(Scope::Chat.context(), Some("ChatView || Composer"));
+        assert!(gpui::KeyBindingContextPredicate::parse("ChatView || Composer").is_ok());
     }
 
     /// Global defaults never take a key terminal programs use (readline's
