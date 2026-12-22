@@ -26,7 +26,8 @@ pub struct RunPlan {
     pub dockerfile: Option<String>,
     /// Baked (as root) into a cached image on top of `image`.
     pub setup: Vec<String>,
-    /// Shell commands, run in [`WORK_DIR`]: the build, then the program.
+    /// Shell commands, run in the worktree (at its session path, see
+    /// [`crate::session_work_dir`]): the build, then the program.
     pub build: Option<String>,
     pub run: Option<String>,
     pub ports: Vec<PortSpec>,

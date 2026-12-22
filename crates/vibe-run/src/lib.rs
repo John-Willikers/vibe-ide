@@ -30,5 +30,21 @@ pub const PROFILE_PATH: &str = ".vibe/run.toml";
 
 /// Where the session's worktree is mounted in the container.
 pub const WORK_DIR: &str = "/work";
+/// The worktree is mounted a second time at `<SESSION_WORK_ROOT>/<session
+/// id>`, and commands run from there (see [`session_work_dir`]).
+pub const SESSION_WORK_ROOT: &str = "/s";
+
+/// Where a session's commands run: its worktree under a path of its own.
+///
+/// Every session of a project shares the cache's cargo target dir, and
+/// cargo decides a local crate is fresh by its *path* and file mtimes. Had
+/// every session built from `/work`, a session whose files are older than
+/// another session's last build would reuse that session's artifacts
+/// (stale code, baffling compile errors). A per-session path gives each
+/// session's workspace crates their own artifacts, while registry
+/// dependencies stay shared.
+pub fn session_work_dir(session_id: &str) -> String {
+    format!("{SESSION_WORK_ROOT}/{session_id}")
+}
 /// Where the project's run cache (cargo home, target dir...) is mounted.
 pub const CACHE_DIR: &str = "/cache";
