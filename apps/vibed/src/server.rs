@@ -99,6 +99,9 @@ pub(crate) struct State {
     pub runs: Arc<crate::runs::Runs>,
     /// The issue planner's inbox, drafts and spikes (`<state>/plans`).
     pub plans: vibe_plan::PlanStore,
+    /// Live plans of sessions started from issues (see
+    /// `crate::session_plan`).
+    pub session_plans: Arc<crate::session_plan::SessionPlans>,
 }
 
 /// Something every client should hear about.
@@ -132,6 +135,8 @@ pub(crate) enum Push {
     Plan(Box<vibe_proto::PlanState>),
     /// `ServerMsg::Issues`.
     Issues(Box<vibe_proto::IssueList>),
+    /// `ServerMsg::SessionPlanChanged`.
+    SessionPlan(Box<vibe_proto::SessionPlan>),
 }
 
 impl State {
@@ -409,6 +414,13 @@ impl Server {
             updates.clone(),
         );
         let config_plans_root = config.state_dir.join("plans");
+        let session_plans = crate::session_plan::SessionPlans::new(
+            Arc::new(crate::session_plan::ServerGh {
+                projects: Arc::clone(&projects),
+                sessions: Arc::clone(&sessions),
+            }),
+            updates.clone(),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -432,6 +444,7 @@ impl Server {
             pricing,
             runs,
             plans: vibe_plan::PlanStore::new(config_plans_root),
+            session_plans,
         });
         Ok(Self {
             state,

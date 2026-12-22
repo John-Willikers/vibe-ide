@@ -326,7 +326,7 @@ mod tests {
         let out = set_done(FEATURE, List::Tasks, 2, true).unwrap();
         assert_eq!(out.len(), FEATURE.len());
         assert_eq!(out.replace("* [x] One a i", "* [ ] One a i"), FEATURE);
-        assert_eq!(parse(&out).tasks[2].done, true);
+        assert!(parse(&out).tasks[2].done);
         // Unticking; an X already ticked stays as it is.
         let out = set_done(FEATURE, List::Tasks, 1, false).unwrap();
         assert!(out.contains("  - [ ] One a\n"));
@@ -383,10 +383,7 @@ mod tests {
         assert_eq!(i, 1);
         assert_eq!(
             out,
-            FEATURE.replace(
-                "- [x] Fixed a typo\n",
-                "- [x] Fixed a typo\n- [ ] Second\n"
-            )
+            FEATURE.replace("- [x] Fixed a typo\n", "- [x] Fixed a typo\n- [ ] Second\n")
         );
         assert_eq!(parse(&out).found.len(), 2);
         // An empty section: right under the heading.

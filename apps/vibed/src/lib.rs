@@ -31,6 +31,7 @@ mod plan_prompts;
 mod plans;
 mod runs;
 pub mod server;
+mod session_plan;
 mod setup;
 pub mod updates;
 mod usage;

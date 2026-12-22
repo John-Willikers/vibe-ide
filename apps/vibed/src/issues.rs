@@ -483,18 +483,29 @@ fn with_sessions(state: &State, mut list: IssueList) -> IssueList {
 
 /// The project's GitHub repository, through the server's gh.
 pub(crate) fn client(state: &State, project_id: &str) -> Result<GhIssues, ConnectorError> {
-    let dir = state
-        .projects
+    client_in(&state.projects, state.sessions.agent_path(), project_id)
+}
+
+/// [`client`] from the project manager and the agent `PATH`.
+pub(crate) fn client_in(
+    projects: &vibe_core::ProjectManager,
+    agent_path: Option<&std::ffi::OsStr>,
+    project_id: &str,
+) -> Result<GhIssues, ConnectorError> {
+    let dir = projects
         .path_of(project_id)
         .map_err(|e| ConnectorError::Failed(e.to_string()))?;
-    let (resolve, path) = gh_lookup(state);
+    let (resolve, path) = gh_lookup_in(agent_path);
     GhIssues::for_dir(&resolve, Some(path), &dir)
 }
 
 /// Where gh and git are found, and the `PATH` they run with: the agent
 /// `PATH` plus the usual bin dirs, as for the GitHub connector.
 fn gh_lookup(state: &State) -> (vibe_connect::github::Resolve, OsString) {
-    let agent = state.sessions.agent_path();
+    gh_lookup_in(state.sessions.agent_path())
+}
+
+fn gh_lookup_in(agent: Option<&std::ffi::OsStr>) -> (vibe_connect::github::Resolve, OsString) {
     let own = std::env::var_os("PATH");
     let path = agent_env::merge_paths(
         agent,
