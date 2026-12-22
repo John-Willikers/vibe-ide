@@ -22,7 +22,8 @@
 //! request) is no chat event: it comes back as [`LineInfo::rate_limit`].
 //! Background agents outlive the turn that launched them: each change to
 //! the set running comes as `system/background_tasks_changed` with the
-//! whole list ([`LineInfo::background_agents`]).
+//! whole list ([`LineInfo::background_agents`]); so do background shells
+//! (a dev server, [`LineInfo::background_shells`]).
 
 use std::collections::HashSet;
 
@@ -61,6 +62,9 @@ pub struct LineInfo {
     /// `system/background_tasks_changed`: how many background agents run
     /// now (shells such as a dev server don't count).
     pub background_agents: Option<usize>,
+    /// `system/background_tasks_changed`: how many background shells
+    /// (`local_bash`) run now.
+    pub background_shells: Option<usize>,
 }
 
 /// A `rate_limit_event`: the account's plan limits after a request.
@@ -188,15 +192,18 @@ impl StreamParser {
             // that launched them ends.
             Some("background_tasks_changed") => {
                 let tasks = v.get("tasks").and_then(Value::as_array);
-                info.background_agents = Some(tasks.map_or(0, |t| {
-                    t.iter()
-                        .filter(|t| {
-                            t.get("task_type")
-                                .and_then(Value::as_str)
-                                .is_some_and(|k| k.contains("agent") || k.contains("workflow"))
-                        })
-                        .count()
-                }));
+                let count = |kind: fn(&str) -> bool| {
+                    tasks.map_or(0, |t| {
+                        t.iter()
+                            .filter(|t| {
+                                t.get("task_type").and_then(Value::as_str).is_some_and(kind)
+                            })
+                            .count()
+                    })
+                };
+                info.background_agents =
+                    Some(count(|k| k.contains("agent") || k.contains("workflow")));
+                info.background_shells = Some(count(|k| k.contains("bash") || k.contains("shell")));
             }
             _ => {}
         }
@@ -1061,11 +1068,15 @@ mod tests {
         let (events, info) = p.feed(line);
         assert!(events.is_empty());
         assert_eq!(info.background_agents, Some(1));
+        assert_eq!(info.background_shells, Some(1));
         let done = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"u","session_id":"s"}"#;
-        assert_eq!(p.feed(done).1.background_agents, Some(0));
-        // Other lines leave the count alone.
+        let info = p.feed(done).1;
+        assert_eq!(info.background_agents, Some(0));
+        assert_eq!(info.background_shells, Some(0));
+        // Other lines leave the counts alone.
         let started = r#"{"type":"system","subtype":"task_started","task_id":"a1","task_type":"local_agent"}"#;
         assert_eq!(p.feed(started).1.background_agents, None);
+        assert_eq!(p.feed(started).1.background_shells, None);
     }
 
     #[test]
