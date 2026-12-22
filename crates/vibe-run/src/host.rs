@@ -1,7 +1,7 @@
 //! Host targets (`run_on = "host"`): no container, no image. The daemon
 //! runs the plan's `build`, then its `run`, straight on its own machine in
 //! the session's worktree, through the host's shell ([`Shell::host`]):
-//! `/bin/sh -c` on Linux and macOS, `cmd.exe /d /s /c` on Windows.
+//! `/bin/sh -c` on Linux and macOS, `cmd.exe /d /v:off /s /c` on Windows.
 //!
 //! [`host_launch`] turns a plan into a [`HostLaunch`]: plain data the run
 //! terminal (`vibed run-launch --host <file>`) carries out, so it gets
@@ -79,7 +79,8 @@ pub fn shell_argv(shell: Shell, command: &str) -> (&'static str, Vec<String>) {
     match shell {
         Shell::Posix => ("/bin/sh", vec!["-c".into(), command.into()]),
         // `/s`: strip the outer quotes and run the rest exactly as written.
-        Shell::Cmd => ("cmd.exe", vec![format!("/d /s /c \"{command}\"")]),
+        // `/v:off`: no delayed `!x!` expansion, whatever the registry says.
+        Shell::Cmd => ("cmd.exe", vec![format!("/d /v:off /s /c \"{command}\"")]),
     }
 }
 
@@ -110,7 +111,7 @@ mod tests {
         assert_eq!(w.steps[1].command, "./game && ./after");
         assert_eq!(
             shell_argv(Shell::Cmd, &w.steps[0].command),
-            ("cmd.exe", vec!["/d /s /c \"make\"".to_string()])
+            ("cmd.exe", vec!["/d /v:off /s /c \"make\"".to_string()])
         );
         assert_eq!(
             shell_argv(Shell::Posix, "x").1,

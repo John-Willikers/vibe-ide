@@ -27,7 +27,7 @@ pub fn quote(s: &str) -> String {
 pub enum Shell {
     /// `/bin/sh -c` (containers; host targets on Linux and macOS).
     Posix,
-    /// `cmd.exe /d /s /c` (host targets on Windows).
+    /// `cmd.exe /d /v:off /s /c` (host targets on Windows).
     Cmd,
 }
 
@@ -54,19 +54,21 @@ impl Shell {
 /// `s` as one `cmd.exe` word: bare when plainly safe, else in double
 /// quotes. Trailing backslashes are doubled so the program's own argument
 /// parsing (MSVC rules) doesn't read `\"` as a literal quote.
+///
+/// `%` is refused too: cmd.exe expands `%VAR%` before it parses quotes, so
+/// a value with `%` would be changed, and a variable holding `"` could
+/// break out of the quotes. `,`, `;` and `=` (argument separators for
+/// cmd's built-ins) are quoted.
 fn cmd_quote(s: &str) -> Result<String, String> {
-    if s.contains(['"', '\n', '\r', '\0']) {
+    if s.contains(['"', '%', '\n', '\r', '\0']) {
         return Err(format!(
-            "{s:?} can't be passed to cmd.exe (it has a double quote or a line break)"
+            "{s:?} can't be passed to cmd.exe (it has a double quote, a '%' or a line break)"
         ));
     }
     let safe = !s.is_empty()
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b'\\' | b':' | b'=' | b'@' | b'+' | b','
-                )
+                || matches!(b, b'-' | b'_' | b'.' | b'/' | b'\\' | b':' | b'@' | b'+')
         });
     if safe {
         return Ok(s.to_string());
@@ -106,6 +108,13 @@ mod tests {
         assert_eq!(q("").unwrap(), "\"\"");
         assert!(q("say \"hi\"").is_err());
         assert!(q("a\nb").is_err());
+        // cmd.exe expands %VAR% even inside quotes.
+        assert!(q("100%").is_err());
+        assert!(q(r"C:\%TEMP%\x").is_err());
+        // Separators for cmd's built-ins are quoted.
+        assert_eq!(q("a,b").unwrap(), "\"a,b\"");
+        assert_eq!(q("a;b").unwrap(), "\"a;b\"");
+        assert_eq!(q("a=b").unwrap(), "\"a=b\"");
         assert_eq!(Shell::Posix.quote("a b").unwrap(), "'a b'");
     }
 }

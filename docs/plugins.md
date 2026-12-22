@@ -176,7 +176,10 @@ Values are inserted already quoted as one word for the shell that runs the
 command (`sh` in containers and on Linux/macOS hosts, `cmd.exe` on Windows
 hosts), so paths with spaces just work: write `unity -projectPath
 {worktree}`, not `"{worktree}"`. `cmd.exe` can't take a value with a double
-quote or a line break; such a value is an error. Write `{{` and `}}` for
+quote, a `%` (it expands `%VAR%` even inside quotes) or a line break; such a
+value is an error, and that includes the worktree or plugin folder path on a
+Windows host. Host commands run with `cmd.exe /d /v:off /s /c`, so `!x!`
+is never expanded either. Write `{{` and `}}` for
 literal braces (a shell's `${HOME}` is `${{HOME}}`); any other `{...}` is an
 error, so a typo in a placeholder fails instead of reaching the shell. On a
 Windows host, the lines of a multi-line command are joined with `&&`.
