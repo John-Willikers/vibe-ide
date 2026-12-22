@@ -771,6 +771,30 @@ fn end_with_cleanup_removes_worktree_and_branch() {
     ));
 }
 
+/// A first End whose worktree removal stopped on a locked file (Windows)
+/// left a folder git no longer knows: ending again cleans it up.
+#[test]
+fn end_finishes_a_half_removed_worktree() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    let wt = Path::new(&info.worktree_path);
+    std::fs::write(wt.join("f.txt"), "x").unwrap();
+    let admin = git(wt, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::remove_dir_all(admin.trim()).unwrap();
+    std::fs::remove_file(wt.join(".git")).unwrap();
+
+    let (ended, notes) = sm.end_with_notes(&info.id, true, false).unwrap();
+    assert_eq!(ended.status, SessionStatus::Ended);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(!wt.exists());
+    assert_eq!(
+        git(&fx.project_path(), &["branch", "--list", &info.branch]),
+        ""
+    );
+    assert!(sm.list(None).is_empty());
+}
+
 #[test]
 fn end_keeping_branch_removes_worktree_but_keeps_unmerged_commits() {
     let fx = Fixture::new();
