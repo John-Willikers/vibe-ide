@@ -7876,6 +7876,7 @@ dependencies = [
  "vibe-config",
  "vibe-git",
  "vibe-launch",
+ "vibe-plugin",
  "vibe-proto",
  "windows-sys 0.61.2",
 ]

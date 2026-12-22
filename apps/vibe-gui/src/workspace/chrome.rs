@@ -93,11 +93,13 @@ impl Workspace {
                 let sid = s.id.clone();
                 let toggle = self.render_view_toggle(&s.id, cx);
                 let run_button = self.render_run_button(&s.id, cx);
+                let warnings = render_session_warnings(&s.warnings, cx);
                 el.child(
                     h_flex()
                         .gap_3()
                         .flex_shrink_0()
                         .text_sm()
+                        .children(warnings)
                         .children(toggle)
                         .children(run_button)
                         .child(
@@ -623,4 +625,28 @@ impl Workspace {
         }
         row.into_any_element()
     }
+}
+
+/// A warning sign in the header when the session's last start had problems
+/// (a plugin the project enables is missing or broken...); hover for them.
+fn render_session_warnings(warnings: &[String], cx: &Context<Workspace>) -> Option<AnyElement> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let theme = cx.theme();
+    let tooltip: SharedString = warnings.join("\n").into();
+    Some(
+        h_flex()
+            .id("session-warnings")
+            .gap_1()
+            .text_color(theme.warning)
+            .child(Icon::new(Lucide::TriangleAlert).small())
+            .child(if warnings.len() == 1 {
+                "1 warning".to_string()
+            } else {
+                format!("{} warnings", warnings.len())
+            })
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .into_any_element(),
+    )
 }

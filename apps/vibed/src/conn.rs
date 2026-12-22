@@ -1642,6 +1642,7 @@ mod tests {
             pending_view: None,
             kind: SessionKind::Code,
             issues: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

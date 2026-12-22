@@ -106,6 +106,7 @@ fn session() -> SessionInfo {
             spike_id: "s1".into(),
         },
         issues: vec![12, 14],
+        warnings: vec!["Plugin \"x\" is enabled for this project but not installed.".into()],
     }
 }
 

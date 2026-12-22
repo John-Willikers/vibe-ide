@@ -1539,3 +1539,216 @@ fn git_exclude_adds_an_entry_once_from_any_worktree() {
     fs::write(repo.join(".claude/worktrees/agent-1/f"), "x").unwrap();
     assert_eq!(git(&repo, &["status", "--porcelain", "-uall"]), "");
 }
+
+// ----------------------------------------------------------------- plugins
+
+/// A fake `claude` (a script file: `supports_flag` asks it `--help`) that
+/// lists `help` there and otherwise prints its arguments.
+fn fake_claude(dir: &Path, name: &str, help: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = dir.join(name);
+    fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '  {help}'; exit 0; fi\n\
+             printf 'ARGS:%s|\\n' \"$*\"; exec cat\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    // A script just written can fail to exec while another test's fork
+    // still holds it open (ETXTBSY): wait until it runs.
+    wait_until("the fake claude to run", || {
+        Command::new(&exe)
+            .arg("--help")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    exe
+}
+
+fn claude_agent(name: &str, exe: &Path, protocol: AgentProtocol) -> AgentSpec {
+    AgentSpec {
+        name: name.into(),
+        command: exe.to_string_lossy().into_owned(),
+        args: vec![],
+        resume_args: vec![],
+        hooks: Default::default(),
+        session_prompt: false,
+        protocol,
+        acp_args: vec![],
+    }
+}
+
+/// `<state>/plugins/hello`, with a Claude Code plugin folder and an MCP
+/// server in its `.mcp.json`. Returns the Claude Code plugin folder.
+fn install_hello_plugin(fx: &Fixture) -> PathBuf {
+    let dir = fx.state.path().join("plugins/hello");
+    fs::create_dir_all(dir.join("claude/.claude-plugin")).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        "schema = 1\nname = \"hello\"\nversion = \"0.1.0\"\nclaude_plugin = \"claude\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("claude/.claude-plugin/plugin.json"),
+        r#"{"name": "hello"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("claude/.mcp.json"),
+        r#"{"mcpServers": {"hello": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/s.js"]}}}"#,
+    )
+    .unwrap();
+    dir.join("claude")
+}
+
+/// Commit `.vibe/plugins.toml` to `project` (sessions branch off it).
+fn enable_plugins(project: &Path, text: &str) {
+    fs::create_dir_all(project.join(".vibe")).unwrap();
+    fs::write(project.join(".vibe/plugins.toml"), text).unwrap();
+    git(project, &["add", ".vibe/plugins.toml"]);
+    git(
+        project,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "enable plugins",
+        ],
+    );
+}
+
+/// The arguments the fake claude printed on its first start.
+fn first_args(sm: &SessionManager, id: &str) -> String {
+    wait_output(sm, id, "ARGS:");
+    let out = String::from_utf8_lossy(&full_output(sm, id)).into_owned();
+    let line = out.lines().find(|l| l.contains("ARGS:")).unwrap();
+    line.trim_start_matches("ARGS:")
+        .trim_end()
+        .trim_end_matches('|')
+        .to_string()
+}
+
+#[test]
+fn enabled_plugins_become_plugin_dirs_for_claude_sessions_of_that_project_only() {
+    let fx = Fixture::new();
+    let claude_dir = install_hello_plugin(&fx);
+    enable_plugins(&fx.project_path(), "enabled = [\"hello\", \"gone\"]\n");
+    fx.projects.create("other").unwrap();
+    let bin = TempDir::new().unwrap();
+    let exe = fake_claude(bin.path(), "claude", "--plugin-dir <path>");
+    let sm = manager_with(
+        &fx,
+        vec![
+            claude_agent("cc", &exe, AgentProtocol::Claude),
+            claude_agent("pty", &exe, AgentProtocol::Pty),
+        ],
+    );
+    let plugin_arg = format!("--plugin-dir {}", claude_dir.display());
+
+    // A Claude session in the project that enables it.
+    let info = sm.create("proj", opts("cc")).unwrap();
+    let args = first_args(&sm, &info.id);
+    assert!(args.contains(&plugin_arg), "{args}");
+    assert!(
+        !args.contains("--mcp-config"),
+        "Claude loads plugin servers itself: {args}"
+    );
+    assert_eq!(
+        sm.get(&info.id).unwrap().warnings,
+        vec![r#"Plugin "gone" is enabled for this project but not installed."#]
+    );
+    // Resume: passed again.
+    sm.stop(&info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    wait_until("second start", || {
+        String::from_utf8_lossy(&full_output(&sm, &info.id))
+            .matches("ARGS:")
+            .count()
+            == 2
+    });
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    let last = out.lines().rfind(|l| l.contains("ARGS:")).unwrap();
+    assert!(last.contains(&plugin_arg), "{out}");
+
+    // Another project: nothing, no warnings.
+    let other = sm.create("other", opts("cc")).unwrap();
+    let args = first_args(&sm, &other.id);
+    assert!(!args.contains("--plugin-dir"), "{args}");
+    assert!(sm.get(&other.id).unwrap().warnings.is_empty());
+
+    // Not a Claude agent: nothing either.
+    let pty = sm.create("proj", opts("pty")).unwrap();
+    let args = first_args(&sm, &pty.id);
+    assert!(!args.contains("--plugin-dir"), "{args}");
+    assert!(sm.get(&pty.id).unwrap().warnings.is_empty());
+
+    // Under `--strict-mcp-config` (plan threads, spikes) Claude skips
+    // plugin servers: they come with `--mcp-config` too.
+    let strict = sm
+        .create(
+            "proj",
+            CreateOpts {
+                extra_args: vec!["--strict-mcp-config".into()],
+                ..opts("cc")
+            },
+        )
+        .unwrap();
+    let args = first_args(&sm, &strict.id);
+    assert!(args.contains(&plugin_arg), "{args}");
+    let config = format!(
+        r#"--mcp-config={{"mcpServers":{{"plugin_hello_hello":{{"command":"node","args":["{}/s.js"]}}}}}}"#,
+        claude_dir.display()
+    );
+    assert!(args.contains(&config), "{args}");
+}
+
+#[test]
+fn an_old_claude_without_plugin_dir_starts_without_plugins_and_warns() {
+    let fx = Fixture::new();
+    install_hello_plugin(&fx);
+    enable_plugins(&fx.project_path(), "enabled = [\"hello\"]\n");
+    let bin = TempDir::new().unwrap();
+    let exe = fake_claude(bin.path(), "old-claude", "--model <model>");
+    let sm = manager_with(&fx, vec![claude_agent("old", &exe, AgentProtocol::Claude)]);
+    let info = sm.create("proj", opts("old")).unwrap();
+    let args = first_args(&sm, &info.id);
+    assert!(!args.contains("--plugin-dir"), "{args}");
+    let warnings = sm.get(&info.id).unwrap().warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("no --plugin-dir flag"), "{warnings:?}");
+}
+
+#[test]
+fn a_broken_enabled_plugin_is_skipped_with_a_warning() {
+    let fx = Fixture::new();
+    let good = install_hello_plugin(&fx);
+    let broken = fx.state.path().join("plugins/broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(
+        broken.join("plugin.toml"),
+        "schema = 1\nname = \"broken\"\n",
+    )
+    .unwrap();
+    enable_plugins(&fx.project_path(), "enabled = [\"broken\", \"hello\"]\n");
+    let bin = TempDir::new().unwrap();
+    let exe = fake_claude(bin.path(), "claude", "--plugin-dir <path>");
+    let sm = manager_with(&fx, vec![claude_agent("cc", &exe, AgentProtocol::Claude)]);
+    let info = sm.create("proj", opts("cc")).unwrap();
+    let args = first_args(&sm, &info.id);
+    assert!(
+        args.contains(&format!("--plugin-dir {}", good.display())),
+        "{args}"
+    );
+    assert!(!args.contains("broken"), "{args}");
+    let warnings = sm.get(&info.id).unwrap().warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(r#"Plugin "broken" skipped: "#),
+        "{warnings:?}"
+    );
+}
