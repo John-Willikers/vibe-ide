@@ -1,17 +1,23 @@
 # 🗺️ Vibe IDE: Issue Planner (brainstorm → GitHub issues → sessions)
 
-> Author: John-Willikers. Times are America/Chicago. Status: **📝 DESIGN APPROVED** (2026-12-22; branch `vibe/eb291c3e`). No code yet.
+> Author: John-Willikers. Times are America/Chicago. Status: **🔨 BUILDING** (approved 2026-12-22; branch `vibe/eb291c3e`). All four milestones are being built in parallel.
 > Goal: a place to spitball ideas with Claude that turns them into reviewed GitHub issues (a quick note, a feature, or a full epic), and later lets you pick an issue and spawn a session to build it. This replaces "talk a bit, then put Claude in plan mode."
 
 ## 📍 Progress
 | Milestone | Status | Notes |
 |---|---|---|
-| 🧠 M1: Plan threads (local) | ⬜ Not started | |
-| 🚀 M2: Publish to GitHub | ⬜ Not started | |
-| 🎯 M3: Issues → sessions | ⬜ Not started | |
-| 🧪 M4: Spike mode | ⬜ Not started | |
+| 🧠 M1: Plan threads (local) | 🔨 In progress | protocol 20, `vibe-plan` store and session kinds done |
+| 🚀 M2: Publish to GitHub | 🔨 In progress | |
+| 🎯 M3: Issues → sessions | 🔨 In progress | |
+| 🧪 M4: Spike mode | 🔨 In progress | |
 
-_Currently working on:_ nothing yet. The design is approved, and M1 is next.
+_Currently working on:_ three agents in parallel: 🛰️ daemon (inbox, threads, spikes, push, merge `Closes #N`), 🔌 tool server + prompts + GitHub publish, and 🖥️ GUI (Plan tab, draft panel, Issues view).
+
+## 🛠️ Implementation notes
+- **🧵 A Plan thread is a session** of `SessionKind::Plan`: chat-only (no PTY), with its own `plan/…` branch worktree of the default branch, so the chat, voice, history and resume plumbing all come for free. The thread id is the session id.
+- **💾 `crates/vibe-plan`** holds the store: JSON files under `<state>/plans`, each read-modify-write under a `flock`, because the daemon and the tool server both write them.
+- **🔌 Tool server = `vibed plan-mcp`**, an MCP stdio server that Claude starts. It writes `plan.json` directly. The daemon sees the tool call through the PostToolUse hook (matcher `*`) and pushes `PlanUpdated`.
+- **🧪 Spikes** are sessions of `SessionKind::Spike` on a `spike/…` branch, with `git push` blocked.
 
 ## ✅ Decisions (from the brainstorm)
 - **🔎 Research depth:** by default the planner **reads and searches**: code (Read/Grep/Glob) plus the web. It can't edit or run anything.
@@ -109,3 +115,4 @@ When a feature grows mid-thread, the planner suggests splitting it into an epic 
 
 ## 📓 Log
 - 2026-12-22: design brainstormed and approved in session `vibe/eb291c3e`.
+- 2026-12-22: foundation committed (protocol 20, `vibe-plan` store, session kinds, contract stubs); three build agents launched.
