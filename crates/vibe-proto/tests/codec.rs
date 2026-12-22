@@ -101,7 +101,10 @@ fn session() -> SessionInfo {
         created_at: 1_766_300_123,
         editing: vec!["a.txt".into()],
         pending_view: Some(ViewMode::Console),
-        kind: SessionKind::Spike { thread_id: "t".into(), spike_id: "s1".into() },
+        kind: SessionKind::Spike {
+            thread_id: "t".into(),
+            spike_id: "s1".into(),
+        },
         issues: vec![12, 14],
     }
 }

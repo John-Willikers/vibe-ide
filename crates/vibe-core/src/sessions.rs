@@ -29,8 +29,8 @@ use vibe_config::agents::{AgentProtocol, AgentSpec};
 use vibe_config::{Config as FullConfig, HookFlavor};
 use vibe_git::GitBackend;
 use vibe_proto::{
-    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionKind, SessionStatus,
-    ViewMode,
+    ArchivedSession, ChangedFile, ChatEntry, ChatEvent, ContentBlock, SessionInfo, SessionKind,
+    SessionStatus, ViewMode,
 };
 
 use crate::acp::{AcpLaunch, AcpRuntime, Prompt};

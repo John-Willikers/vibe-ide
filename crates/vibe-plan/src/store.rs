@@ -7,9 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use vibe_proto::{
-    DraftSize, InboxIdea, IssueDraft, IssueList, PlanState, Spike, SpikeStatus,
-};
+use vibe_proto::{DraftSize, InboxIdea, IssueDraft, IssueList, PlanState, Spike, SpikeStatus};
 
 use crate::{PlanError, Result};
 
@@ -60,7 +58,10 @@ impl PlanStore {
     /// A thread's folder (not created).
     pub fn thread_dir(&self, project_id: &str, thread_id: &str) -> Result<PathBuf> {
         check_name(thread_id)?;
-        Ok(self.project_dir(project_id)?.join(THREADS_DIR).join(thread_id))
+        Ok(self
+            .project_dir(project_id)?
+            .join(THREADS_DIR)
+            .join(thread_id))
     }
 
     /// A thread's store.
@@ -210,7 +211,9 @@ impl ThreadStore {
             p.and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .map(str::to_string)
-                .ok_or_else(|| PlanError::Invalid(format!("not a thread folder: {}", dir.display())))
+                .ok_or_else(|| {
+                    PlanError::Invalid(format!("not a thread folder: {}", dir.display()))
+                })
         };
         let thread_id = name(Some(&dir))?;
         let project_id = name(dir.parent().and_then(Path::parent))?;
@@ -351,8 +354,8 @@ impl PlanFile {
             Some(old) => {
                 draft.issue_number = old.issue_number;
                 draft.issue_url = old.issue_url.clone();
-                draft.dirty = old.issue_number.is_some()
-                    && (old.dirty || content_differs(old, &draft));
+                draft.dirty =
+                    old.issue_number.is_some() && (old.dirty || content_differs(old, &draft));
                 *old = draft;
             }
             None => {
@@ -457,7 +460,10 @@ fn content_differs(a: &IssueDraft, b: &IssueDraft) -> bool {
 }
 
 fn open_ideas(ideas: Vec<InboxIdea>) -> Vec<InboxIdea> {
-    ideas.into_iter().filter(|i| i.thread_id.is_none()).collect()
+    ideas
+        .into_iter()
+        .filter(|i| i.thread_id.is_none())
+        .collect()
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -579,7 +585,10 @@ mod tests {
         store.delete_idea("p", &open[0].id).unwrap();
         assert!(store.inbox("p").unwrap().is_empty());
         assert!(store.add_idea("p", "   ").is_err());
-        assert!(matches!(store.delete_idea("p", "nope"), Err(PlanError::NoIdea(_))));
+        assert!(matches!(
+            store.delete_idea("p", "nope"),
+            Err(PlanError::NoIdea(_))
+        ));
     }
 
     #[test]
@@ -658,12 +667,13 @@ mod tests {
             ..draft("d1", "A")
         });
         assert!(looped.is_err());
-        assert!(f
-            .upsert_draft(IssueDraft {
+        assert!(
+            f.upsert_draft(IssueDraft {
                 parent: Some("d9".into()),
                 ..draft("", "C")
             })
-            .is_err());
+            .is_err()
+        );
         assert!(f.upsert_draft(draft("", "  ")).is_err());
     }
 
@@ -695,7 +705,9 @@ mod tests {
     #[test]
     fn spikes() {
         let mut f = PlanFile::default();
-        let id = f.propose_spike("dump the API", "stub plugin", None, 1).unwrap();
+        let id = f
+            .propose_spike("dump the API", "stub plugin", None, 1)
+            .unwrap();
         assert_eq!(id, "s1");
         assert_eq!(f.spikes[0].time_limit_minutes, 5);
         assert_eq!(f.spikes[0].status, SpikeStatus::Proposed);

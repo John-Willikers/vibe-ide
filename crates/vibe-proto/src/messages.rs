@@ -794,7 +794,9 @@ pub enum SpikeStatus {
     Done,
     /// Stopped by the user or its time limit.
     Stopped,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// A throwaway experiment for a Plan thread.
