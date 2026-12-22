@@ -111,7 +111,7 @@ impl SettingsView {
             .child(Self::row(
                 "Check automatically",
                 Some(
-                    "On connect and every 30 minutes. The server polls GitHub every 10 minutes and downloads new master builds ahead of time."
+                    "On connect and every 30 minutes. The server polls GitHub every 2 minutes and downloads new master builds ahead of time."
                         .into(),
                 ),
                 Self::switch("updates-auto", s.updates.auto_check, |s, v| {

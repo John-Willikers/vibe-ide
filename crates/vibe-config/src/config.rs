@@ -158,7 +158,7 @@ pub struct UpdatesConfig {
     pub branch: String,
     /// Workflow file. Default `ci.yml`.
     pub workflow: String,
-    /// Minutes between polls (at least 1). Default 10.
+    /// Minutes between polls (at least 1). Default 2.
     pub interval_mins: u64,
     /// The `gh` to run; default: `gh` on the agent `PATH`.
     pub gh: Option<String>,
@@ -171,7 +171,7 @@ impl Default for UpdatesConfig {
             repo: "John-Willikers/vibe-ide".into(),
             branch: "master".into(),
             workflow: "ci.yml".into(),
-            interval_mins: 10,
+            interval_mins: 2,
             gh: None,
         }
     }

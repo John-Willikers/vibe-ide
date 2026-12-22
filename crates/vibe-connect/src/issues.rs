@@ -713,7 +713,6 @@ fn run_with_timeout(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     use super::*;
@@ -804,8 +803,7 @@ esac
 "#,
             log = log.display()
         );
-        fs::write(&gh, script).unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&gh, &script);
         gh
     }
 
@@ -886,15 +884,13 @@ esac
         // A fake gh logging its arguments, one per line.
         let log = dir.path().join("args");
         let gh = dir.path().join("gh");
-        fs::write(
+        crate::write_script(
             &gh,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}'; done\necho https://github.com/me/calc\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let gh2 = gh.clone();
         let resolve: Resolve = Arc::new(move |cmd: &str| match cmd {
             "gh" => Some(gh2.clone()),
