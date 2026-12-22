@@ -18,8 +18,9 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    ClientMsg, ContentBlock, DraftSize, ErrorCode, InboxIdea, IssueSessionMode, MergeStrategy,
-    PlanState, ServerMsg, SessionInfo, SessionKind, SpikeStatus, ViewMode,
+    ChatEvent, ClientMsg, ContentBlock, DraftSize, ErrorCode, IdeaUpload, InboxIdea,
+    IssueSessionMode, MergeStrategy, PlanState, ServerMsg, SessionInfo, SessionKind, SpikeStatus,
+    ViewMode,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 
@@ -284,6 +285,7 @@ async fn inbox_round_trip_and_push() {
         c.request(ClientMsg::AddIdea {
             project_id: "p".into(),
             text: "  Dark mode  ".into(),
+            attachments: vec![],
         })
         .await
         .unwrap(),
@@ -326,6 +328,7 @@ async fn inbox_round_trip_and_push() {
         .request(ClientMsg::AddIdea {
             project_id: "p".into(),
             text: "   ".into(),
+            attachments: vec![],
         })
         .await
         .unwrap_err();
@@ -340,6 +343,199 @@ async fn inbox_round_trip_and_push() {
     daemon.shutdown().await;
 }
 
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+async fn add_idea(c: &Client, text: &str, files: &[(&str, &[u8])]) -> Vec<InboxIdea> {
+    inbox(
+        c.request(ClientMsg::AddIdea {
+            project_id: "p".into(),
+            text: text.into(),
+            attachments: files
+                .iter()
+                .map(|(name, bytes)| IdeaUpload {
+                    name: (*name).into(),
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+        })
+        .await
+        .unwrap(),
+    )
+}
+
+/// The session's chat log so far.
+async fn chat_events(c: &Client, sid: &str) -> Vec<ChatEvent> {
+    match c
+        .request(ClientMsg::ChatHistory {
+            session_id: sid.into(),
+            before: None,
+            limit: 200,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ChatHistory { events, .. } => events.into_iter().map(|e| e.event).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idea_attachments_are_kept_and_sent_with_the_first_message() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    create_project(&c).await;
+
+    let ideas = add_idea(
+        &c,
+        "Redo the login screen",
+        &[("mock.png", PNG), ("notes.txt", b"keep the logo")],
+    )
+    .await;
+    assert_eq!(ideas.len(), 1);
+    let idea = ideas[0].clone();
+    let names: Vec<&str> = idea.attachments.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["mock.png", "notes.txt"]);
+    assert_eq!(idea.attachments[0].media_type.as_deref(), Some("image/png"));
+    assert_eq!(idea.attachments[1].media_type, None);
+    assert_eq!(idea.attachments[1].size, 13);
+    let idea_dir = dirs.plans().idea_dir("p", &idea.id).unwrap();
+    assert!(idea_dir.join("mock.png").is_file());
+
+    // The bytes come back for thumbnails.
+    match c
+        .request(ClientMsg::GetIdeaAttachment {
+            project_id: "p".into(),
+            idea_id: idea.id.clone(),
+            name: "mock.png".into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::FileContent {
+            path,
+            bytes,
+            is_binary,
+        } => {
+            assert_eq!(path, "mock.png");
+            assert_eq!(bytes, PNG);
+            assert!(is_binary);
+        }
+        other => panic!("{other:?}"),
+    }
+    let err = c
+        .request(ClientMsg::GetIdeaAttachment {
+            project_id: "p".into(),
+            idea_id: idea.id.clone(),
+            name: "../inbox.json".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NotFound));
+
+    // Too many files: refused, nothing kept.
+    let many: Vec<(&str, &[u8])> = (0..11).map(|_| ("x.txt", &b"x"[..])).collect();
+    let err = c
+        .request(ClientMsg::AddIdea {
+            project_id: "p".into(),
+            text: "many".into(),
+            attachments: many
+                .iter()
+                .map(|(n, b)| IdeaUpload {
+                    name: (*n).into(),
+                    bytes: b.to_vec(),
+                })
+                .collect(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::InvalidRequest));
+
+    // A restart keeps the idea and its files.
+    drop(c);
+    daemon.shutdown().await;
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    let listed = inbox(
+        c.request(ClientMsg::ListInbox {
+            project_id: "p".into(),
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(listed, vec![idea.clone()]);
+
+    // Plan it: the text, the picture inline, the file by name.
+    let info = start_thread(&c, Some(idea.id.clone()), None).await;
+    assert_eq!(info.title.as_deref(), Some("Redo the login screen"));
+    let wt = PathBuf::from(&info.worktree_path);
+    assert_eq!(
+        std::fs::read(wt.join(".vibe/attachments/notes.txt")).unwrap(),
+        b"keep the logo"
+    );
+    assert!(wt.join(".vibe/attachments/mock.png").is_file());
+    wait_for("the first message", || {
+        dirs.stdin().contains("Attached file:")
+    })
+    .await;
+    let line = dirs.stdin();
+    assert!(line.contains("Redo the login screen"), "{line}");
+    assert!(line.contains(r#""type":"image""#), "{line}");
+    assert!(line.contains("notes.txt"), "{line}");
+    let events = chat_events(&c, &info.id).await;
+    let blocks = events
+        .iter()
+        .find_map(|e| match e {
+            ChatEvent::UserMessage { blocks, .. } => Some(blocks.clone()),
+            _ => None,
+        })
+        .expect("a UserMessage");
+    assert_eq!(
+        blocks,
+        vec![
+            ContentBlock::Text("Redo the login screen".into()),
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: PNG.to_vec(),
+            },
+            ContentBlock::File {
+                name: "notes.txt".into(),
+                path: ".vibe/attachments/notes.txt".into(),
+            },
+        ]
+    );
+    // The attachments never show as changes.
+    assert_eq!(git(&wt, &["status", "--porcelain"]).unwrap(), "");
+    // Copied, linked: the idea left the inbox and its folder went.
+    assert!(
+        inbox(
+            c.request(ClientMsg::ListInbox {
+                project_id: "p".into(),
+            })
+            .await
+            .unwrap(),
+        )
+        .is_empty()
+    );
+    assert!(!idea_dir.exists());
+
+    // Deleting an idea removes its files.
+    let ideas = add_idea(&c, "", &[("only.txt", b"x")]).await;
+    let dir = dirs.plans().idea_dir("p", &ideas[0].id).unwrap();
+    assert!(dir.join("only.txt").is_file());
+    let left = inbox(
+        c.request(ClientMsg::DeleteIdea {
+            project_id: "p".into(),
+            idea_id: ideas[0].id.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    assert!(left.is_empty());
+    assert!(!dir.exists());
+    daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plan_thread_drafts_and_live_tool_push() {
     let dirs = Dirs::new();
@@ -350,6 +546,7 @@ async fn plan_thread_drafts_and_live_tool_push() {
         c.request(ClientMsg::AddIdea {
             project_id: "p".into(),
             text: "Add a dark mode toggle".into(),
+            attachments: vec![],
         })
         .await
         .unwrap(),
