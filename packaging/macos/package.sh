@@ -24,6 +24,9 @@ rm -rf "$stage" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 sed "s/@VERSION@/$version/g" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 cp "$root/assets/icon/vibe-ide.icns" "$app/Contents/Resources/"
+# First-party plugins (Unity): vibed installs them from here on first start
+# (Resources, not MacOS: that folder is for code only).
+cp -R "$root/plugins" "$app/Contents/Resources/plugins"
 cp "$bin/vibe-gui" "$bin/vibed" "$app/Contents/MacOS/"
 cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$app/Contents/MacOS/"
 # Streaming live dictation (sherpa-onnx + onnxruntime, loaded at runtime;

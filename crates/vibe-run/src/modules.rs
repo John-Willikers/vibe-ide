@@ -476,7 +476,11 @@ impl DeclarativeModule {
     /// The templates' `{target.<key>}` keys (`name` excluded).
     pub fn params(&self) -> Result<BTreeSet<String>, String> {
         let mut keys = BTreeSet::new();
-        for tpl in [&self.spec.build, &self.spec.run].into_iter().flatten() {
+        for tpl in [&self.spec.build, &self.spec.run]
+            .into_iter()
+            .flatten()
+            .flat_map(vibe_plugin::Template::all)
+        {
             template::expand(tpl, Shell::Posix, |v| {
                 if let Var::Target(k) = v
                     && k != "name"
@@ -562,8 +566,26 @@ impl Module for DeclarativeModule {
                 },
             }
         };
-        let expand = |tpl: &Option<String>| -> Result<Option<String>, PlanError> {
-            tpl.as_deref()
+        let windows = shell == Shell::Cmd;
+        let has_one = |tpl: &Option<vibe_plugin::Template>| {
+            tpl.as_ref()
+                .and_then(|t| t.for_shell(windows))
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if !has_one(&self.spec.build) && !has_one(&self.spec.run) {
+            return Err(plugin_err(format!(
+                "has no command for {} (its `build` and `run` only set `{}`)",
+                if windows {
+                    "Windows (cmd.exe)"
+                } else {
+                    "sh (Linux, macOS, containers)"
+                },
+                if windows { "unix" } else { "windows" },
+            )));
+        }
+        let expand = |tpl: &Option<vibe_plugin::Template>| -> Result<Option<String>, PlanError> {
+            tpl.as_ref()
+                .and_then(|t| t.for_shell(windows))
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| template::expand(s, shell, &value))
                 .transpose()
@@ -1029,6 +1051,42 @@ suggest = "Build"
     }
 
     #[test]
+    fn plugin_modules_pick_the_template_of_the_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plugin(
+            tmp.path(),
+            "editor",
+            "[[run_module]]\nname = \"open\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+             build = \"prepare {worktree}\"\n\
+             run = { unix = \"sh {plugin_dir}/open.sh {target.scene}\", windows = \"open.cmd {target.scene}\" }\n\
+             defaults = { scene = \"Main\" }\n\
+             [[run_module]]\nname = \"win-only\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+             run = { windows = \"x {target.only_win}\" }\n",
+        );
+        let m = Modules::with_plugins([&p]);
+        let open = "[[target]]\nname = \"o\"\nmodule = \"open\"\n";
+        let pd = crate::quote(&p.dir.to_string_lossy());
+        let plan = plan_in(&m, open, Shell::Posix).unwrap();
+        assert_eq!(plan.build.as_deref(), Some("prepare '/home/me/my game'"));
+        assert_eq!(
+            plan.run.as_deref(),
+            Some(format!("sh {pd}/open.sh Main").as_str())
+        );
+        let plan = plan_in(&m, open, Shell::Cmd).unwrap();
+        assert_eq!(plan.build.as_deref(), Some("prepare \"/home/me/my game\""));
+        assert_eq!(plan.run.as_deref(), Some("open.cmd Main"));
+
+        // Parameters of every shell's template are the module's keys.
+        let wo = "[[target]]\nname = \"w\"\nmodule = \"win-only\"\nonly_win = \"1\"\n";
+        assert_eq!(
+            plan_in(&m, wo, Shell::Cmd).unwrap().run.as_deref(),
+            Some("x 1")
+        );
+        let e = plan_in(&m, wo, Shell::Posix).unwrap_err();
+        assert!(e.message.contains("has no command for sh"), "{e}");
+    }
+
+    #[test]
     fn bad_templates_and_built_in_keys_are_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let p = plugin(
@@ -1077,6 +1135,81 @@ suggest = "Build"
             host.run.as_deref(),
             Some("echo Hello from hello-host in /home/me/proj")
         );
+    }
+
+    /// `plugins/unity`: its suggested targets plan on both host shells.
+    #[test]
+    fn the_unity_plugin_runs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/unity");
+        let p = vibe_plugin::Plugin::load(&dir).unwrap();
+        let m = Modules::with_plugins([&p]);
+        let suggested = m.suggested();
+        let names: Vec<_> = suggested.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["editor", "play", "build", "tests", "git-setup"]);
+        let pd = p.dir.to_string_lossy().into_owned();
+        let plan = |t: &Target, shell: Shell, wt: &str| {
+            let cx = PlanContext {
+                worktree: Path::new(wt),
+                host_shell: shell,
+            };
+            let plan = m.plan(t, &cx).unwrap();
+            assert_eq!(plan.run_on, RunOn::Host, "{}", t.name);
+            plan.run.unwrap()
+        };
+        let by = |name: &str| suggested.iter().find(|t| t.name == name).unwrap();
+
+        // sh (Linux, macOS): the helper script, quoted paths.
+        let wt = "/home/me/My Game";
+        assert_eq!(
+            plan(by("editor"), Shell::Posix, wt),
+            format!(
+                "sh {}/scripts/unity.sh open '/home/me/My Game'",
+                crate::quote(&pd)
+            )
+        );
+        assert_eq!(
+            plan(by("play"), Shell::Posix, wt),
+            "unity command --project-path '/home/me/My Game' editor.playmode start"
+        );
+        assert_eq!(
+            plan(by("build"), Shell::Posix, wt),
+            format!(
+                "sh {}/scripts/unity.sh build '/home/me/My Game' auto auto",
+                crate::quote(&pd)
+            )
+        );
+        assert_eq!(
+            plan(by("tests"), Shell::Posix, wt),
+            "unity test '/home/me/My Game' --mode EditMode --output Logs/test-results.xml"
+        );
+
+        // cmd.exe (Windows): PowerShell runs the helper.
+        let wt = r"C:\Users\Me\My Game";
+        let open = plan(by("editor"), Shell::Cmd, wt);
+        assert!(
+            open.starts_with("powershell -NoProfile -ExecutionPolicy Bypass -File ")
+                && open.ends_with(r#"\scripts\unity.ps1 open "C:\Users\Me\My Game""#),
+            "{open}"
+        );
+        let build = "[[target]]\nname = \"win\"\nmodule = \"unity-build\"\n\
+                     build_target = \"StandaloneWindows64\"\noutput = \"Builds/Win/My Game.exe\"\n";
+        let t = &parse(build).unwrap().targets[0];
+        assert!(
+            plan(t, Shell::Cmd, wt).ends_with(
+                r#"unity.ps1 build "C:\Users\Me\My Game" StandaloneWindows64 "Builds/Win/My Game.exe""#
+            ),
+            "{}",
+            plan(t, Shell::Cmd, wt)
+        );
+        let tests = "[[target]]\nname = \"pm\"\nmodule = \"unity-test\"\nmode = \"PlayMode\"\n";
+        let t = &parse(tests).unwrap().targets[0];
+        assert_eq!(
+            plan(t, Shell::Cmd, wt),
+            r#"unity test "C:\Users\Me\My Game" --mode PlayMode --output Logs/test-results.xml"#
+        );
+        for name in ["play", "git-setup"] {
+            plan(by(name), Shell::Cmd, wt);
+        }
     }
 
     #[test]

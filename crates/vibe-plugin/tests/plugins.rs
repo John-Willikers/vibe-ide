@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use vibe_plugin::{
-    Check, Plugin, PluginError, PluginSet, RunOn, SCHEMA_VERSION, enabled_for, parse_enabled,
+    Check, Plugin, PluginError, PluginSet, RunOn, SCHEMA_VERSION, Template, enabled_for,
+    parse_enabled,
 };
 
 /// A full manifest using every section.
@@ -376,6 +377,72 @@ fn run_modules_take_defaults_and_a_suggested_target() {
 }
 
 #[test]
+fn run_module_templates_can_differ_per_shell() {
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"open\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+         build = \"unity --version\"\n\
+         run = {{ unix = \"sh open.sh\", windows = \"open.cmd\" }}\n",
+        minimal("p")
+    ))
+    .unwrap();
+    let rm = &p.manifest.run_modules[0];
+    assert_eq!(rm.build, Some(Template::from("unity --version")));
+    let run = rm.run.as_ref().unwrap();
+    assert_eq!(run.for_shell(false), Some("sh open.sh"));
+    assert_eq!(run.for_shell(true), Some("open.cmd"));
+    assert_eq!(run.all(), ["sh open.sh", "open.cmd"]);
+    assert_eq!(
+        rm.build.as_ref().unwrap().for_shell(true),
+        Some("unity --version")
+    );
+
+    // One shell only is fine on the host.
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"w\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+         run = {{ windows = \"x\" }}\n",
+        minimal("p")
+    ))
+    .unwrap();
+    assert_eq!(
+        p.manifest.run_modules[0]
+            .run
+            .as_ref()
+            .unwrap()
+            .for_shell(false),
+        None
+    );
+
+    let module = |body: &str| {
+        format!(
+            "{}[[run_module]]\nname = \"m\"\ndescribe = \"d\"\n{body}\n",
+            minimal("a")
+        )
+    };
+    expect_err(
+        &module("run_on = \"host\"\nrun = { unx = \"x\" }"),
+        "syntax",
+        "unx",
+    );
+    expect_err(
+        &module("run_on = \"host\"\nrun = {}"),
+        "invalid",
+        "needs `unix`, `windows` or both",
+    );
+    expect_err(
+        &module("run_on = \"host\"\nrun = { unix = \"x\", windows = \" \" }"),
+        "invalid",
+        "empty command line",
+    );
+    // A container always runs sh.
+    expect_err(
+        &module("run = { windows = \"x\" }"),
+        "invalid",
+        "needs `unix`",
+    );
+    expect_err(&module("run = 3"), "syntax", "command line");
+}
+
+#[test]
 fn refuses_bad_agents() {
     let agent = |name: &str, body: &str| format!("{}[agents.{name}]\n{body}\n", minimal("a"));
     expect_err(
@@ -574,6 +641,73 @@ fn project_enables_plugins_in_vibe_plugins_toml() {
     assert!(err.to_string().contains("plugins.toml"), "{err}");
     let err = parse_enabled("enabled = [\"../x\"]", Path::new("p.toml")).unwrap_err();
     assert!(matches!(err, PluginError::Invalid { .. }), "{err:?}");
+}
+
+/// `plugins/unity`, the first-party Unity plugin (bundled with the
+/// installers).
+#[test]
+fn unity_plugin_loads() {
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let set = PluginSet::scan(&plugins);
+    assert!(set.broken.is_empty(), "{:?}", set.broken);
+    let unity = set.get("unity").expect("plugins/unity");
+    let m = &unity.manifest;
+    assert_eq!(m.detect.files, ["ProjectSettings/ProjectVersion.txt"]);
+
+    // Its Claude Code plugin: the Unity MCP server and the skill.
+    let claude = unity.claude_plugin_dir().unwrap();
+    assert!(claude.join(".claude-plugin/plugin.json").is_file());
+    assert!(claude.join("skills/unity-project/SKILL.md").is_file());
+    let mcp = fs::read_to_string(claude.join(".mcp.json")).unwrap();
+    assert!(
+        mcp.contains("\"unity\"") && mcp.contains("\"mcp\""),
+        "{mcp}"
+    );
+
+    // Requirements: Windows and macOS can install each one.
+    let ids: Vec<&str> = m.requires.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["unity-cli", "unity-hub", "unity-editor", "git-lfs"]);
+    for r in &m.requires {
+        for os in ["windows", "macos"] {
+            assert!(r.install.for_os(os).is_some(), "{} on {os}", r.id);
+        }
+    }
+    // The Editor check has a script for each shell, and they exist.
+    let editor = &m.requires[2];
+    let checks = editor.checks();
+    assert_eq!(checks.len(), 2);
+    for script in ["scripts/unity.ps1", "scripts/unity.sh"] {
+        assert!(unity.dir.join(script).is_file(), "{script}");
+        assert!(
+            checks
+                .iter()
+                .any(|c| matches!(c, Check::Command(argv) if argv.iter().any(|a| a == script))),
+            "{script}"
+        );
+    }
+    for t in ["templates/unity.gitignore", "templates/unity.gitattributes"] {
+        assert!(unity.dir.join(t).is_file(), "{t}");
+    }
+
+    // Run modules, all on the host.
+    let names: Vec<&str> = m.run_modules.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "unity-editor",
+            "unity-play",
+            "unity-build",
+            "unity-test",
+            "unity-pipeline",
+            "unity-git-setup"
+        ]
+    );
+    for rm in &m.run_modules {
+        assert_eq!(rm.run_on, RunOn::Host, "{}", rm.name);
+        let run = rm.run.as_ref().unwrap();
+        assert!(run.for_shell(false).is_some(), "{} on sh", rm.name);
+        assert!(run.for_shell(true).is_some(), "{} on cmd.exe", rm.name);
+    }
 }
 
 #[test]

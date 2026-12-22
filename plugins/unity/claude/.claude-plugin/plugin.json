@@ -1,0 +1,5 @@
+{
+  "name": "vibe-unity",
+  "description": "Unity Editor access (the Unity CLI's MCP server) and Unity conventions, from the Vibe IDE Unity plugin",
+  "version": "0.1.0"
+}

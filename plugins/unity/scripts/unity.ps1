@@ -1,0 +1,298 @@
+# Helper of the Vibe IDE Unity plugin, for Windows (scripts/unity.sh is the
+# Linux/macOS one). Written for Windows PowerShell 5.1. It drives the Unity
+# CLI (`unity`).
+#
+#   unity.ps1 check                      Setup: are the Editor versions the
+#                                        projects in $env:VIBE_PROJECTS name installed?
+#   unity.ps1 install                    Setup: install the missing ones
+#   unity.ps1 open <project>             Run: open the project in its Editor
+#   unity.ps1 build <project> <target> <output>
+#                                        Run: build a player ("auto": Windows 64-bit)
+#   unity.ps1 git-setup <project>        Run: Unity .gitignore + Git LFS rules
+param(
+    [Parameter(Position = 0)][string]$Command,
+    [Parameter(Position = 1)][string]$Project,
+    [Parameter(Position = 2)][string]$Target = 'auto',
+    [Parameter(Position = 3)][string]$Output = 'auto'
+)
+
+# Not 'Stop': Windows PowerShell 5.1 then turns a native command's
+# redirected stderr into errors. Exit codes are checked instead.
+$ErrorActionPreference = 'Continue'
+$PluginDir = Split-Path -Parent $PSScriptRoot
+
+function Fail([string]$Message) {
+    [Console]::Error.WriteLine($Message)
+    exit 1
+}
+
+# @{ Version; Changeset; Valid } from a project's ProjectVersion.txt, or
+# $null when it has none. The file comes from the repository, so only a
+# well-formed version (and changeset) is Valid, and only a Valid one ever
+# reaches a `unity` command line or a path.
+function Get-ProjectVersion([string]$Path) {
+    $file = Join-Path $Path 'ProjectSettings\ProjectVersion.txt'
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+    $text = Get-Content -LiteralPath $file
+    $v = $text | Select-String -Pattern '^m_EditorVersion:(.*)$' | Select-Object -First 1
+    if (-not $v) { return $null }
+    $version = $v.Matches[0].Groups[1].Value.Trim()
+    if (-not $version) { return $null }
+    $c = $text | Select-String -Pattern '^m_EditorVersionWithRevision:[^(]*\((.*)\)' | Select-Object -First 1
+    $changeset = $null
+    if ($c) { $changeset = $c.Matches[0].Groups[1].Value }
+    $valid = ($version -cmatch '^[0-9]+\.[0-9]+\.[0-9]+[abfpx][0-9]+$') -and
+        (-not $changeset -or ($changeset -cmatch '^[0-9a-f]{12}$'))
+    [pscustomobject]@{ Version = $version; Changeset = $changeset; Valid = $valid }
+}
+
+function Assert-Cli {
+    if (-not (Get-Command unity -ErrorAction SilentlyContinue)) {
+        Fail 'The Unity CLI (unity) is not installed: install it in Settings > Server setup.'
+    }
+}
+
+# Is Editor $Version installed? (`unity editors path` exits 11 when not.)
+function Test-Editor([string]$Version) {
+    & unity editors path $Version *> $null
+    return $LASTEXITCODE -eq 0
+}
+
+# The projects whose ProjectVersion.txt isn't a Unity version (filled by
+# Get-Needed).
+$script:Unrecognised = @()
+
+# The versions the projects enabling the plugin need ($env:VIBE_PROJECTS is
+# joined like PATH), each once; unrecognised ones go to $script:Unrecognised.
+function Get-Needed {
+    $seen = @{}
+    $list = @()
+    $projects = @()
+    $script:Unrecognised = @()
+    if ($env:VIBE_PROJECTS) { $projects = $env:VIBE_PROJECTS -split ';' }
+    foreach ($p in $projects) {
+        if (-not $p) { continue }
+        $pv = Get-ProjectVersion $p
+        if ($pv -and -not $pv.Valid) {
+            $script:Unrecognised += $p
+            continue
+        }
+        if ($pv -and -not $seen.ContainsKey($pv.Version)) {
+            $seen[$pv.Version] = $true
+            $list += $pv
+        }
+    }
+    return $list
+}
+
+function Invoke-Check {
+    Assert-Cli
+    $env:UNITY_NON_INTERACTIVE = '1'
+    $have = @()
+    $missing = @()
+    $needed = Get-Needed
+    if ($script:Unrecognised.Count -gt 0) {
+        Write-Output ('Unrecognised Editor version in ' + ($script:Unrecognised -join ', '))
+        exit 1
+    }
+    foreach ($pv in $needed) {
+        if (Test-Editor $pv.Version) { $have += $pv.Version } else { $missing += $pv.Version }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Output ('Missing Unity Editor: ' + ($missing -join ', '))
+        exit 1
+    }
+    if ($have.Count -gt 0) {
+        Write-Output ('Unity Editor ' + ($have -join ', ') + ' installed')
+    } else {
+        Write-Output 'No Unity project names an Editor version yet'
+    }
+    exit 0
+}
+
+function Invoke-Install {
+    Assert-Cli
+    $needed = Get-Needed
+    foreach ($p in $script:Unrecognised) {
+        Write-Output "Unrecognised Editor version in ${p}: skipped"
+    }
+    foreach ($pv in $needed) {
+        if (Test-Editor $pv.Version) {
+            Write-Output "Unity $($pv.Version) is installed."
+            continue
+        }
+        Write-Output "Installing Unity $($pv.Version)..."
+        if ($pv.Changeset) {
+            & unity install $pv.Version -c $pv.Changeset
+        } else {
+            & unity install $pv.Version
+        }
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    exit 0
+}
+
+# Unity.exe of Editor $Version: from the CLI's install folder, else the
+# Hub's default place; $null when not found.
+function Get-EditorExe([string]$Version) {
+    $dirs = @()
+    $out = & unity editors path $Version 2>$null
+    foreach ($line in @($out)) {
+        $l = "$line".Trim()
+        if ($l -and (Test-Path -LiteralPath $l)) { $dirs += $l }
+    }
+    $dirs += Join-Path $env:ProgramFiles "Unity\Hub\Editor\$Version"
+    foreach ($d in $dirs) {
+        foreach ($exe in @($d, (Join-Path $d 'Unity.exe'), (Join-Path $d 'Editor\Unity.exe'))) {
+            if ($exe -like '*.exe' -and (Test-Path -LiteralPath $exe -PathType Leaf)) { return $exe }
+        }
+    }
+    return $null
+}
+
+function Test-Pipeline([string]$Path) {
+    $manifest = Join-Path $Path 'Packages\manifest.json'
+    if (-not (Test-Path -LiteralPath $manifest)) { return $false }
+    return [bool](Select-String -LiteralPath $manifest -SimpleMatch '"com.unity.pipeline"' -Quiet)
+}
+
+function Invoke-Open {
+    if (-not $Project) { Fail 'usage: unity.ps1 open <project>' }
+    Assert-Cli
+    $pv = Get-ProjectVersion $Project
+    if (-not $pv) { Fail "$Project is not a Unity project (no ProjectSettings\ProjectVersion.txt)." }
+    if (-not $pv.Valid) { Fail "Unrecognised Editor version in $Project\ProjectSettings\ProjectVersion.txt." }
+    $v = $pv.Version
+    if (-not (Test-Editor $v)) {
+        Fail "Unity $v isn't installed. Install it in Settings > Server setup (Unity plugin), or run: unity install $v"
+    }
+    Write-Output "Opening $Project in Unity $v"
+    # Start the Editor on its own, outside this run: the next run (Play,
+    # Build...) stops this one and everything in its Job Object. A process
+    # created through WMI (Win32_Process.Create) isn't in the job.
+    $started = $false
+    $exe = Get-EditorExe $v
+    if ($exe) {
+        try {
+            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine      = "`"$exe`" -projectPath `"$Project`""
+                CurrentDirectory = $Project
+            }
+            if ($r.ReturnValue -eq 0) { $started = $true }
+            else { Write-Output "(couldn't start $exe through WMI: error $($r.ReturnValue))" }
+        } catch {
+            Write-Output "(couldn't start $exe through WMI: $($_.Exception.Message))"
+        }
+    }
+    if (-not $started) {
+        Write-Output '(starting it through the Unity CLI: if the next run closes the Editor, reopen it from Unity Hub)'
+        & unity open $Project
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    if (Test-Pipeline $Project) {
+        Write-Output 'Waiting for the Editor to be ready...'
+        & unity wait ready --project-path $Project --timeout 900
+        if ($LASTEXITCODE -eq 0) {
+            Write-Output "The Editor is ready: Claude's Unity tools and the play target work now."
+        } else {
+            Write-Output "The Editor didn't report ready (still importing?). Check its window."
+        }
+    } else {
+        Write-Output 'The Editor is starting. Note: this project has no Unity Pipeline package'
+        Write-Output "(com.unity.pipeline), which Claude's Unity tools and the play target need."
+        Write-Output 'Add it with a target using module = "unity-pipeline", or ask Claude.'
+    }
+    exit 0
+}
+
+# The project's product name (Player settings), for the default output.
+function Get-ProductName([string]$Path) {
+    $file = Join-Path $Path 'ProjectSettings\ProjectSettings.asset'
+    if (Test-Path -LiteralPath $file) {
+        $m = Select-String -LiteralPath $file -Pattern '^\s*productName:\s*(.+)$' | Select-Object -First 1
+        if ($m) {
+            $name = $m.Matches[0].Groups[1].Value.Trim() -replace '[\\/:*?"<>|]', ''
+            if ($name) { return $name }
+        }
+    }
+    return 'Game'
+}
+
+function Invoke-Build {
+    if (-not $Project) { Fail 'usage: unity.ps1 build <project> <target> <output>' }
+    Assert-Cli
+    $t = $Target
+    if (-not $t -or $t -eq 'auto') { $t = 'StandaloneWindows64' }
+    $o = $Output
+    if (-not $o -or $o -eq 'auto') {
+        $name = Get-ProductName $Project
+        switch -Wildcard ($t) {
+            'StandaloneWindows*' { $o = "Builds\$t\$name.exe" }
+            'StandaloneOSX' { $o = "Builds\$t\$name.app" }
+            default { $o = "Builds\$t\$name" }
+        }
+    }
+    Write-Output "Building $t into $o"
+    & unity build $Project --target $t --output $o
+    exit $LASTEXITCODE
+}
+
+# Append the lines of template $Template missing from $Dest (blank lines
+# and comments aside), or copy it when $Dest doesn't exist.
+function Merge-Lines([string]$Template, [string]$Dest) {
+    $name = Split-Path -Leaf $Dest
+    if (-not (Test-Path -LiteralPath $Dest)) {
+        Copy-Item -LiteralPath $Template -Destination $Dest
+        Write-Output "Created $name"
+        return
+    }
+    $have = @{}
+    foreach ($l in Get-Content -LiteralPath $Dest) { $have[$l.TrimEnd()] = $true }
+    $missing = @()
+    foreach ($l in Get-Content -LiteralPath $Template) {
+        $t = $l.TrimEnd()
+        if (-not $t -or $t.StartsWith('#')) { continue }
+        if (-not $have.ContainsKey($t)) { $missing += $t }
+    }
+    if ($missing.Count -gt 0) {
+        $text = [IO.File]::ReadAllText($Dest)
+        $nl = "`n"
+        if ($text.Contains("`r`n")) { $nl = "`r`n" }
+        $add = ''
+        if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $add += $nl }
+        $add += $nl + '# Added by the Vibe IDE Unity plugin' + $nl + ($missing -join $nl) + $nl
+        [IO.File]::AppendAllText($Dest, $add)
+    }
+    Write-Output "${name}: $($missing.Count) line(s) added"
+}
+
+function Invoke-GitSetup {
+    if (-not $Project) { Fail 'usage: unity.ps1 git-setup <project>' }
+    if (-not (Test-Path -LiteralPath $Project -PathType Container)) { Fail "No folder $Project" }
+    Set-Location -LiteralPath $Project
+    Merge-Lines (Join-Path $PluginDir 'templates\unity.gitignore') (Join-Path $Project '.gitignore')
+    Merge-Lines (Join-Path $PluginDir 'templates\unity.gitattributes') (Join-Path $Project '.gitattributes')
+    $lfs = $false
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        & git lfs version *> $null
+        $lfs = ($LASTEXITCODE -eq 0)
+    }
+    if ($lfs) {
+        & git lfs install --local *> $null
+        if ($LASTEXITCODE -eq 0) { Write-Output 'Git LFS is on for this repository.' }
+    } else {
+        Write-Output "Git LFS isn't installed: install it in Settings > Server setup, then run this again."
+    }
+    Write-Output 'Review and commit .gitignore and .gitattributes. Files committed before'
+    Write-Output 'keep their old form; moving them to LFS rewrites history (git lfs migrate).'
+    exit 0
+}
+
+switch ($Command) {
+    'check' { Invoke-Check }
+    'install' { Invoke-Install }
+    'open' { Invoke-Open }
+    'build' { Invoke-Build }
+    'git-setup' { Invoke-GitSetup }
+    default { Fail 'usage: unity.ps1 check|install|open <project>|build <project> <target> <output>|git-setup <project>' }
+}

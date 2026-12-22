@@ -155,6 +155,97 @@ pub enum RunOn {
     Host,
 }
 
+/// A `build`/`run` command template of a run module: one command line for
+/// every shell (`run = "..."`), or one per shell
+/// (`run = { unix = "...", windows = "..." }`). `unix` is for `sh`
+/// (containers, Linux and macOS hosts), `windows` for `cmd.exe` (Windows
+/// hosts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Template {
+    /// The same command line in every shell.
+    Any(String),
+    /// A command line per shell; a missing one means the module has
+    /// nothing to run there.
+    PerShell {
+        unix: Option<String>,
+        windows: Option<String>,
+    },
+}
+
+impl Template {
+    /// The command line for `sh` (`windows == false`) or for `cmd.exe`
+    /// (`windows == true`), if it has one.
+    pub fn for_shell(&self, windows: bool) -> Option<&str> {
+        match self {
+            Template::Any(s) => Some(s),
+            Template::PerShell { unix, windows: w } => {
+                if windows {
+                    w.as_deref()
+                } else {
+                    unix.as_deref()
+                }
+            }
+        }
+    }
+
+    /// Every command line it holds.
+    pub fn all(&self) -> Vec<&str> {
+        match self {
+            Template::Any(s) => vec![s],
+            Template::PerShell { unix, windows } => [unix, windows]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+}
+
+impl From<&str> for Template {
+    fn from(s: &str) -> Self {
+        Template::Any(s.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Template {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Template;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a command line, or a table { unix = \"...\", windows = \"...\" }")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Template, E> {
+                Ok(Template::Any(s.to_string()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Template, A::Error> {
+                let (mut unix, mut windows) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    let slot = match key.as_str() {
+                        "unix" => &mut unix,
+                        "windows" => &mut windows,
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["unix", "windows"],
+                            ));
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(serde::de::Error::custom(format!("`{key}` is set twice")));
+                    }
+                    *slot = Some(map.next_value::<String>()?);
+                }
+                Ok(Template::PerShell { unix, windows })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// `[[run_module]]`: a Run module the plugin adds. `build`/`run` are
 /// command templates (`{worktree}`, `{plugin_dir}`, `{target.<key>}`),
 /// expanded by the Run side (`vibe_run::modules::DeclarativeModule`).
@@ -169,8 +260,8 @@ pub struct RunModule {
     pub run_on: RunOn,
     /// Container image (not with `run_on = "host"`).
     pub image: Option<String>,
-    pub build: Option<String>,
-    pub run: Option<String>,
+    pub build: Option<Template>,
+    pub run: Option<Template>,
     /// Values for `{target.<key>}` placeholders a target doesn't set.
     #[serde(default)]
     pub defaults: BTreeMap<String, String>,
@@ -440,7 +531,37 @@ fn check(m: &Manifest) -> Result<(), String> {
                 rm.name
             ));
         }
-        let has = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
+        for (key, t) in [("build", &rm.build), ("run", &rm.run)] {
+            let Some(Template::PerShell { unix, windows }) = t else {
+                continue;
+            };
+            if unix.is_none() && windows.is_none() {
+                return Err(format!(
+                    "run module {:?}: `{key}` per shell needs `unix`, `windows` or both",
+                    rm.name
+                ));
+            }
+            if [unix, windows]
+                .into_iter()
+                .flatten()
+                .any(|s| s.trim().is_empty())
+            {
+                return Err(format!(
+                    "run module {:?}: `{key}` has an empty command line",
+                    rm.name
+                ));
+            }
+            if rm.run_on != RunOn::Host && unix.is_none() {
+                return Err(format!(
+                    "run module {:?}: `{key}` runs in a container (sh), so it needs `unix`",
+                    rm.name
+                ));
+            }
+        }
+        let has = |t: &Option<Template>| {
+            t.as_ref()
+                .is_some_and(|t| t.all().iter().any(|s| !s.trim().is_empty()))
+        };
         if !has(&rm.build) && !has(&rm.run) {
             return Err(format!(
                 "run module {:?}: set `build`, `run` or both",

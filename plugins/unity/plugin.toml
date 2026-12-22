@@ -1,0 +1,122 @@
+# The Unity plugin for Vibe IDE, and the worked example of docs/plugins.md.
+#
+# Claude sessions in projects that enable it get the Unity MCP server
+# (`unity mcp`, from the Unity CLI) and a skill with Unity's conventions;
+# ▶ Run gets Open in Editor, Play, Build, Tests and a Git setup target; the
+# Setup view checks the Unity CLI, the Hub, the Editor versions the projects
+# need, and Git LFS.
+schema = 1
+name = "unity"
+version = "0.1.0"
+description = "Unity game projects: the Editor through Unity MCP, and Open, Play, Build and Tests in Run"
+homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity"
+# Top-level keys go before the first [table], or TOML puts them in that table.
+claude_plugin = "claude"
+
+# Every Unity project has this file (it names the Editor version).
+[detect]
+files = ["ProjectSettings/ProjectVersion.txt"]
+
+# The Unity CLI (`unity`): installs Editors, opens, builds and tests
+# projects, and is the MCP server Claude talks to (`unity mcp`).
+[[requires]]
+id = "unity-cli"
+label = "Unity CLI"
+check = ["unity", "--version"]
+install.windows = "winget install --id Unity.CLI --exact --source winget --accept-package-agreements --accept-source-agreements"
+install.macos = "brew install --cask unity-cli"
+install.linux = "curl -fsSL https://unity.com/install.sh | bash"
+
+# Unity Hub: where you sign in and manage your Unity license.
+[[requires]]
+id = "unity-hub"
+label = "Unity Hub (sign in and license)"
+any_of = [
+  "C:/Program Files/Unity Hub/Unity Hub.exe",
+  "~/AppData/Local/Programs/Unity Hub/Unity Hub.exe",
+  "/Applications/Unity Hub.app",
+  "/opt/unityhub/unityhub",
+]
+install.windows = "winget install --id Unity.UnityHub --exact --source winget --accept-package-agreements --accept-source-agreements"
+install.macos = "brew install --cask unity-hub"
+install.linux = "unity hub install"
+
+# The Editor version each enabled project names in its
+# ProjectSettings/ProjectVersion.txt (the checks get the projects in
+# VIBE_PROJECTS). PowerShell on Windows, sh elsewhere: whichever runs here.
+[[requires]]
+id = "unity-editor"
+label = "Unity Editor (the versions your projects use)"
+any_of = [
+  ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/unity.ps1", "check"],
+  ["sh", "scripts/unity.sh", "check"],
+]
+install.windows = "& ./scripts/unity.ps1 install"
+install.macos = "sh scripts/unity.sh install"
+install.linux = "sh scripts/unity.sh install"
+
+# Large binary assets (textures, audio, models) belong in Git LFS.
+[[requires]]
+id = "git-lfs"
+label = "Git LFS (large binary assets)"
+check = ["git", "lfs", "version"]
+install.windows = "winget install --id GitHub.GitLFS --exact --source winget --accept-package-agreements --accept-source-agreements"
+install.macos = "brew install git-lfs"
+install.linux = "sudo apt-get install -y git-lfs"
+
+# ▶ Run: open the session's worktree in its Editor version. The Editor is
+# started on its own (not as part of the run), so running Play, Build or
+# Tests next doesn't close it; the run ends once the Editor is up.
+[[run_module]]
+name = "unity-editor"
+describe = "Open the project in its Unity Editor version"
+run_on = "host"
+run = { unix = "sh {plugin_dir}/scripts/unity.sh open {worktree}", windows = "powershell -NoProfile -ExecutionPolicy Bypass -File {plugin_dir}\\scripts\\unity.ps1 open {worktree}" }
+suggest = "editor"
+
+# ▶ Run: enter Play mode in the open Editor (needs the Unity Pipeline
+# package in the project, like Claude's Unity tools).
+[[run_module]]
+name = "unity-play"
+describe = "Enter Play mode in the open Editor"
+run_on = "host"
+run = "unity command --project-path {worktree} editor.playmode start"
+suggest = "play"
+
+# ▶ Run: build a player in batch mode. `build_target` and `output` default
+# to this computer's desktop player under Builds/.
+[[run_module]]
+name = "unity-build"
+describe = "Build a player in batch mode (close the Editor first)"
+run_on = "host"
+run = { unix = "sh {plugin_dir}/scripts/unity.sh build {worktree} {target.build_target} {target.output}", windows = "powershell -NoProfile -ExecutionPolicy Bypass -File {plugin_dir}\\scripts\\unity.ps1 build {worktree} {target.build_target} {target.output}" }
+defaults = { build_target = "auto", output = "auto" }
+suggest = "build"
+
+# ▶ Run: the Unity Test Framework tests in batch mode; the results print in
+# the run's log and are written to `results`.
+[[run_module]]
+name = "unity-test"
+describe = "Run the EditMode or PlayMode tests in batch mode (close the Editor first)"
+run_on = "host"
+run = "unity test {worktree} --mode {target.mode} --output {target.results}"
+defaults = { mode = "EditMode", results = "Logs/test-results.xml" }
+suggest = "tests"
+
+# ▶ Run: add the Unity Pipeline package (com.unity.pipeline) to the project,
+# which Claude's Unity tools and Play need. Sign in first: `unity auth login`.
+[[run_module]]
+name = "unity-pipeline"
+describe = "Add the Unity Pipeline package (Claude's Unity tools and Play need it)"
+run_on = "host"
+run = "unity pipeline install --project-path {worktree}"
+
+# ▶ Run: Git hygiene for a Unity project. Adds what's missing from Unity's
+# .gitignore and the Git LFS rules for binary assets (.gitattributes), and
+# turns on Git LFS for the repository. Review and commit the two files.
+[[run_module]]
+name = "unity-git-setup"
+describe = "Add Unity's .gitignore and Git LFS rules for binary assets"
+run_on = "host"
+run = { unix = "sh {plugin_dir}/scripts/unity.sh git-setup {worktree}", windows = "powershell -NoProfile -ExecutionPolicy Bypass -File {plugin_dir}\\scripts\\unity.ps1 git-setup {worktree}" }
+suggest = "git-setup"
