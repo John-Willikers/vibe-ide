@@ -68,6 +68,7 @@ vibe-run = { path = "crates/vibe-run" }
 vibe-launch = { path = "crates/vibe-launch" }
 vibe-plan = { path = "crates/vibe-plan" }
 vibe-ipc = { path = "crates/vibe-ipc" }
+vibe-plugin = { path = "crates/vibe-plugin" }
 vibed = { path = "apps/vibed" }
 toml = "=1.2.3"
 # Comment-preserving edits of config.toml (already in the tree via toml).

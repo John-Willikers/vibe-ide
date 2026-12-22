@@ -144,9 +144,9 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check -p vibe-gui
-      - run: cargo clippy -p vibed -p vibe-core -p vibe-ipc --all-targets -- -D warnings
+      - run: cargo clippy -p vibed -p vibe-core -p vibe-ipc -p vibe-plugin --all-targets -- -D warnings
       # --no-fail-fast: one failing crate doesn't hide the others' results.
-      - run: cargo test --no-fail-fast -p vibed -p vibe-core -p vibe-config -p vibe-git -p vibe-plan -p vibe-hook -p vibe-ipc -p vibe-launch
+      - run: cargo test --no-fail-fast -p vibed -p vibe-core -p vibe-config -p vibe-git -p vibe-plan -p vibe-hook -p vibe-ipc -p vibe-launch -p vibe-plugin
       - run: cargo test -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
       - uses: actions/cache@v4
         with:

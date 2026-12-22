@@ -1,0 +1,174 @@
+# Vibe IDE plugins
+
+A plugin adds support for a kind of project (a game engine, a framework, a
+toolchain) without changing Vibe IDE itself. It is **declarative**: a folder
+with a `plugin.toml` manifest, plus the files the manifest points to. No
+plugin code runs inside `vibed`; the daemon only reads the manifest, and runs
+the commands it declares the same way it runs any other command (setup
+terminals, Run targets, Claude sessions).
+
+The manifest is parsed and checked by the `vibe-plugin` crate
+(`crates/vibe-plugin`). A minimal working plugin is in
+[`examples/plugins/hello/`](../examples/plugins/hello/).
+
+> **Status:** this page describes the format and what each part is for.
+> Installing plugins, the Setup checks, Claude `--plugin-dir` and Run
+> modules are being wired in step by step (epic #37); the format itself is
+> what the loader accepts today.
+
+## Where plugins live
+
+Installed plugins live in the daemon's state directory, one folder each,
+named after the plugin:
+
+```
+<state_dir>/plugins/
+  hello/
+    plugin.toml
+    claude/
+      .claude-plugin/plugin.json
+      skills/hello/SKILL.md
+  unity/
+    plugin.toml
+    ...
+```
+
+Folders starting with `.` (e.g. an install in progress) and plain files are
+ignored. Every other folder is loaded; a folder that fails to load (no
+`plugin.toml`, a syntax error, a broken rule, or a folder name that doesn't
+match the plugin's `name`) is listed as **broken** with its error, never
+skipped silently.
+
+## Enabling plugins for a project
+
+A project turns plugins on in `.vibe/plugins.toml`, next to `.vibe/run.toml`.
+Commit it, so everyone working on the repo gets the same set:
+
+```toml
+enabled = ["unity"]
+```
+
+Names that aren't installed are reported as missing; unknown keys are
+errors.
+
+## `plugin.toml`
+
+```toml
+schema = 1                     # required; this format is schema 1
+name = "unity"                 # required; also the folder name
+version = "0.1.0"              # required
+description = "Unity game projects: Editor via MCP, open/play/build"
+homepage = "https://github.com/..."
+
+# A Claude Code plugin folder (skills, commands, agents, hooks, .mcp.json),
+# relative to this folder. Passed to Claude with --plugin-dir in sessions
+# of projects that enable the plugin.
+claude_plugin = "claude"
+
+# Which projects it suits; drives the "enable for this project?" hint.
+[detect]
+files = ["ProjectSettings/ProjectVersion.txt"]
+
+# Tools it needs on the host, with per-OS install commands.
+[[requires]]
+id = "unity-hub"
+label = "Unity Hub"
+check = ["unityhub", "--version"]
+install.windows = "winget install -e --id Unity.UnityHub"
+install.macos = "brew install --cask unity-hub"
+
+# Run modules it adds to ▶ Run.
+[[run_module]]
+name = "unity-play"
+describe = "Open the project in the Unity Editor and enter Play mode"
+run_on = "host"
+run = "..."
+
+# Agent presets it adds, same keys as [agents.*] in config.toml.
+[agents.my-agent]
+command = "my-agent"
+```
+
+> **Put top-level keys first.** In TOML, a key written after a `[table]` or
+> `[[array]]` header belongs to that table. `claude_plugin = "claude"` placed
+> after `[[requires]]` becomes a key of the requirement, which is then
+> refused as unknown. Keep `schema`, `name`, `version`, `description`,
+> `homepage` and `claude_plugin` above the first header.
+
+### Rules
+
+The loader refuses a manifest (and says why, naming the file) when:
+
+- it isn't valid TOML, or has a **key it doesn't know**, anywhere. A typo
+  fails loudly rather than silently doing nothing;
+- `schema` is missing, not an integer, or not `1`. A manifest for a newer
+  schema says so instead of tripping over the keys that schema added;
+- a **name** (`name`, a requirement `id`, a run module `name`, an agent
+  name) isn't 1–64 characters of `a-z`, `0-9` and `-`, starts or ends with
+  `-`, or is a reserved Windows device name (`con`, `nul`, `com1`...). The
+  plugin name is a folder name, so it must be safe as one on every OS;
+- a **path** is absolute (`/x`, `\x`, `C:\x`), uses `..`, or is empty.
+  `claude_plugin` must also exist as a folder inside the plugin folder, and
+  may not lead out of it through a symlink;
+- `version` is empty, or two requirements/run modules share a name.
+
+### `[detect]`
+
+| Key     | Meaning |
+|---------|---------|
+| `files` | Paths relative to a project's root. The plugin suits the project when **any** of them exists. Empty or missing: never suggested. |
+
+### `[[requires]]`
+
+A tool the plugin needs on the machine the daemon runs on. The Setup view
+checks each one and offers its install command in a setup terminal.
+
+| Key       | Meaning |
+|-----------|---------|
+| `id`      | Unique within the plugin (`a-z0-9-`). |
+| `label`   | What the Setup view shows. |
+| `check`   | A command as an argv array, e.g. `["unityhub", "--version"]`. Installed when it runs and exits 0. |
+| `path`    | A file or folder that exists when the tool is installed. |
+| `any_of`  | A list of checks, installed when any passes. Each is an argv array (a command) or a string (a path): `any_of = [["unity", "-version"], "C:/Program Files/Unity/Hub/Editor"]`. |
+| `install.windows`, `install.macos`, `install.linux` | Shell command lines that install the tool on that OS. All optional; with none for the host's OS, the plugin's `homepage` is shown instead. |
+
+Exactly one of `check`, `path` and `any_of` is set.
+
+### `claude_plugin`
+
+A folder in the Claude Code plugin format (a `.claude-plugin/plugin.json`
+plus `skills/`, `commands/`, `agents/`, `hooks/`, `.mcp.json`...). Claude
+sessions in projects that enable the plugin get it with `--plugin-dir`, so
+its skills and MCP servers are there without touching the project's own
+`.claude/` folder.
+
+### `[[run_module]]`
+
+A module for ▶ Run targets (`module = "<name>"` in `.vibe/run.toml`).
+
+| Key        | Meaning |
+|------------|---------|
+| `name`     | Unique within the plugin (`a-z0-9-`). |
+| `describe` | One line for the Run view. |
+| `run_on`   | `server` (default: a container on the server), `client` (built on the server, run on your machine) or `host` (straight on the daemon's machine, no container: GUI tools like the Unity Editor). |
+| `image`    | Container image. Not allowed with `run_on = "host"`. |
+| `build`, `run` | Command templates; at least one is set. They can use `{worktree}`, `{plugin_dir}` and `{target.<key>}`. |
+
+### `[agents.<name>]`
+
+Agent presets, with the keys of `[agents.*]` in `config.toml`: `command`
+(required), `protocol`, `args`, `acp_args`, `resume_args`, `hooks`,
+`session_prompt`. A plugin can add agents but not redefine a built-in one
+(`claude`, `gemini`, ...).
+
+## Writing a plugin
+
+1. Copy `examples/plugins/hello/` and rename the folder and `name`.
+2. Fill in `[detect]`, `[[requires]]` and the rest as needed; delete what
+   you don't use (every section is optional).
+3. Put skills, commands and `.mcp.json` for Claude in `claude/`.
+4. Symlink or copy the folder into `<state_dir>/plugins/` and enable it in a
+   project's `.vibe/plugins.toml`.
+
+Check a manifest from Rust with `vibe_plugin::Plugin::load(dir)`; errors
+name the file and the rule it breaks.
