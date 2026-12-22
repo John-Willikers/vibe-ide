@@ -8,7 +8,9 @@
 //! the panel offers to end the session (remove its worktree); after a PR
 //! is opened it shows the link (and **Actions**: the Actions view on the
 //! session's branch) and polls `PrStatus` every
-//! [`PR_POLL_INTERVAL`] while open, with "Merge PR (squash)".
+//! [`PR_POLL_INTERVAL`] while open, with "Merge PR (squash)". Failed
+//! GitHub Actions checks can be re-run from there (`ActionControl` with
+//! `RerunFailed`, once per workflow run).
 //!
 //! Every async result checks the workspace generation and the panel's
 //! own id, so a reply for a closed (or reopened) panel is dropped.
@@ -27,8 +29,8 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    ArchivedSession, ClientMsg, MergePreview, MergeResult, MergeStrategy, PrMergeMethod, PrState,
-    PrStatus, ServerMsg, SessionStatus,
+    ActionOp, ArchivedSession, ClientMsg, MergePreview, MergeResult, MergeStrategy, PrMergeMethod,
+    PrState, PrStatus, ServerMsg, SessionStatus,
 };
 
 use crate::backend::error_text;
@@ -39,6 +41,9 @@ use super::{Source, Workspace, mono};
 
 /// Width of the merge panel.
 const PANEL_WIDTH: f32 = 440.;
+
+/// Wait after a check re-run request before re-reading the PR status.
+const RERUN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Where the panel is in the flow.
 pub(super) enum Stage {
@@ -75,6 +80,8 @@ pub(super) struct MergePanel {
     /// `EndSession` in flight.
     pub(super) ending: bool,
     pub(super) poll: Option<Task<()>>,
+    /// Actions run ids with a re-run request in flight.
+    pub(super) rerunning: Vec<u64>,
 }
 
 impl MergePanel {
@@ -131,6 +138,7 @@ impl Workspace {
             end_after: true,
             ending: false,
             poll: None,
+            rerunning: Vec::new(),
         });
         self.load_merge_preview(cx);
         cx.notify();
@@ -439,6 +447,73 @@ impl Workspace {
             self.enter_pr_stage(id, url, cx);
             cx.notify();
         }
+    }
+
+    /// Re-run the failed jobs of these GitHub Actions runs (one
+    /// `ActionControl { RerunFailed }` each), toast the result, then re-read
+    /// the PR status so the checks show as pending again.
+    pub(super) fn rerun_checks(&mut self, runs: Vec<u64>, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let project_id = self.project.id.clone();
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        let runs: Vec<u64> = runs
+            .into_iter()
+            .filter(|r| !p.rerunning.contains(r))
+            .collect();
+        if runs.is_empty() {
+            return;
+        }
+        p.rerunning.extend(&runs);
+        let id = p.id;
+        // `request` sends right away: the re-runs go out together.
+        let requests: Vec<_> = runs
+            .iter()
+            .map(|&run_id| {
+                b.request(ClientMsg::ActionControl {
+                    project_id: project_id.clone(),
+                    run_id,
+                    op: ActionOp::RerunFailed,
+                })
+            })
+            .collect();
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut errors = Vec::new();
+            for fut in requests {
+                match fut.await {
+                    Ok(ServerMsg::Ok) => {}
+                    Ok(other) => errors.push(format!("unexpected reply: {other:?}")),
+                    Err(e) => errors.push(error_text(&e)),
+                }
+            }
+            let ok = runs.len() - errors.len();
+            if ok > 0 {
+                // GitHub takes a moment to queue the new attempts.
+                cx.background_executor().timer(RERUN_SETTLE).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let Some(p) = this.panel_mut(id) else { return };
+                p.rerunning.retain(|r| !runs.contains(r));
+                if ok > 0 {
+                    this.toast_success_later(rules::rerun_toast(ok), cx);
+                    this.refresh_pr_status(cx);
+                }
+                if !errors.is_empty() {
+                    this.toast_later(format!("Re-run failed: {}", errors.join("; ")), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn merge_pr(&mut self, cx: &mut Context<Self>) {
@@ -993,6 +1068,11 @@ impl Workspace {
         merging: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let rerunning: Vec<u64> = self
+            .merge_panel
+            .as_ref()
+            .map(|p| p.rerunning.clone())
+            .unwrap_or_default();
         let theme = cx.theme();
         let link = url.to_string();
         let label = match rules::pr_number(url) {
@@ -1055,6 +1135,13 @@ impl Workspace {
                 )
             }
             Some(s) => {
+                // Re-running only makes sense while the PR is open.
+                let open = s.state == PrState::Open;
+                let failed = if open {
+                    rules::failed_runs(&s.checks)
+                } else {
+                    vec![]
+                };
                 let state_color = match s.state {
                     PrState::Open => theme.success,
                     PrState::Merged => theme.primary,
@@ -1087,17 +1174,37 @@ impl Workspace {
                             .gap_1()
                             .child(
                                 h_flex()
-                                    .justify_between()
+                                    .gap_2()
                                     .child(field_label("Checks", cx))
+                                    .child(div().flex_1())
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(rules::checks_summary(&s.checks)),
-                                    ),
+                                    )
+                                    .when(!failed.is_empty(), |el| {
+                                        let runs = failed.clone();
+                                        el.child(
+                                            Button::new("merge-pr-rerun-failed")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::RefreshCw)
+                                                .label("Re-run failed")
+                                                .tooltip("Re-run the failed GitHub Actions jobs")
+                                                .loading(
+                                                    failed.iter().all(|r| rerunning.contains(r)),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rerun_checks(runs.clone(), cx)
+                                                })),
+                                        )
+                                    }),
                             )
-                            .children(s.checks.iter().map(|c| {
-                                let (icon, color) = match rules::check_tone(c) {
+                            .children(s.checks.iter().enumerate().map(|(ix, c)| {
+                                let tone = rules::check_tone(c);
+                                let rerun = c.run_id.filter(|_| open && tone == CheckTone::Fail);
+                                let (icon, color) = match tone {
                                     CheckTone::Pass => (IconName::CircleCheck, theme.success),
                                     CheckTone::Fail => (IconName::CircleX, theme.danger),
                                     CheckTone::Pending => (IconName::LoaderCircle, theme.warning),
@@ -1119,6 +1226,19 @@ impl Workspace {
                                             },
                                         ),
                                     )
+                                    .when_some(rerun, |el, run_id| {
+                                        el.child(
+                                            Button::new(("merge-pr-rerun", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip("Re-run this workflow's failed jobs")
+                                                .loading(rerunning.contains(&run_id))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rerun_checks(vec![run_id], cx)
+                                                })),
+                                        )
+                                    })
                             })),
                     );
             }
