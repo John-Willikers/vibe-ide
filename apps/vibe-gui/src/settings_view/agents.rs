@@ -60,6 +60,7 @@ impl SettingsView {
             self.welcome = Some(b.welcome().clone());
         }
         self.agents.backend = backend;
+        self.reset_claude();
         self.agents.list = None;
         self.agents.busy = false;
         self.agents.loading = false;
@@ -317,6 +318,8 @@ impl SettingsView {
         let info = a.clone();
         let name = a.name.clone();
         let name_del = a.name.clone();
+        // Claude Code has a page of its own (permissions, model, memory, MCP).
+        let configurable = a.protocol == AgentProtocol::Claude && a.builtin;
         h_flex()
             .px_3()
             .py_2p5()
@@ -392,6 +395,19 @@ impl SettingsView {
                 h_flex()
                     .flex_shrink_0()
                     .gap_1()
+                    .when(configurable, |el| {
+                        el.child(
+                            Button::new(("agent-configure", ix))
+                                .outline()
+                                .xsmall()
+                                .icon(Lucide::Settings2)
+                                .label("Configure")
+                                .tooltip("Permissions, model, memory and MCP servers")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show(super::Section::Claude, cx)
+                                })),
+                        )
+                    })
                     .when(!is_default, |el| {
                         el.child(
                             Button::new(("agent-default", ix))

@@ -7,10 +7,11 @@
 //! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets),
 //! [`plan`] (the issue planner: Plan tab and Issues view), [`actions`]
 //! (the Actions view), [`usage`] (the usage meter: pill, limits drop-down
-//! and Settings → Usage).
+//! and Settings → Usage), [`claude`] (Settings → Claude).
 
 pub mod actions;
 pub mod agents;
+pub mod claude;
 pub mod crawl;
 pub mod editor;
 pub mod explorer;

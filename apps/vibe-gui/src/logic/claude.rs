@@ -1,0 +1,299 @@
+//! Settings → Claude: the model picker's entries, new memory files, and
+//! the MCP server rows and form.
+
+use vibe_proto::{McpServerInfo, McpServerSpec};
+
+use super::agents::{join_args, split_args};
+
+/// The picker entry for "no `--model`".
+pub const DEFAULT_MODEL: &str = "Claude's default";
+/// The picker entry that reveals the free-text field.
+pub const OTHER_MODEL: &str = "Other…";
+
+/// The model picker's entries (default, the suggestions, the current
+/// model if it isn't one of them, "Other…") and the selected one.
+pub fn model_items(models: &[String], current: Option<&str>) -> (Vec<String>, usize) {
+    let mut items = vec![DEFAULT_MODEL.to_string()];
+    items.extend(models.iter().cloned());
+    if let Some(m) = current
+        && !models.iter().any(|x| x == m)
+    {
+        items.push(m.to_string());
+    }
+    items.push(OTHER_MODEL.to_string());
+    let selected = current
+        .and_then(|m| items.iter().position(|x| x == m))
+        .unwrap_or(0);
+    (items, selected)
+}
+
+/// What picking an entry means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelChoice {
+    Default,
+    Other,
+    Named(String),
+}
+
+pub fn model_choice(item: &str) -> ModelChoice {
+    match item {
+        DEFAULT_MODEL => ModelChoice::Default,
+        OTHER_MODEL => ModelChoice::Other,
+        m => ModelChoice::Named(m.to_string()),
+    }
+}
+
+/// A typed model name, trimmed; `None` when blank or not a model name
+/// (the daemon checks the same rule).
+pub fn typed_model(text: &str) -> Result<Option<String>, String> {
+    let m = text.trim();
+    if m.is_empty() {
+        return Ok(None);
+    }
+    let ok = m.len() <= 100
+        && !m.starts_with('-')
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._[]:/@".contains(&b));
+    if ok {
+        Ok(Some(m.to_string()))
+    } else {
+        Err("Model: letters, digits and - . _ [ ] : / @ only.".into())
+    }
+}
+
+/// The file name of a new memory called `name`: lower case, words joined
+/// by `-`, `.md` added.
+pub fn memory_file_name(name: &str) -> Result<String, String> {
+    let base = name.trim().trim_end_matches(".md");
+    let mut slug = String::new();
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        return Err("Name the memory, e.g. \"deploy steps\".".into());
+    }
+    if slug.len() > 100 {
+        return Err("A shorter name, please.".into());
+    }
+    if slug.eq_ignore_ascii_case("memory") {
+        return Err("MEMORY.md is the index; pick another name.".into());
+    }
+    Ok(format!("{slug}.md"))
+}
+
+/// What a new memory file starts with (Claude's memory frontmatter).
+pub fn memory_template(file_name: &str) -> String {
+    let slug = file_name.trim_end_matches(".md");
+    format!(
+        "---\nname: {slug}\ndescription: One line on when this matters\nmetadata:\n  type: project\n---\n\n"
+    )
+}
+
+/// What an MCP server runs or reaches: `command args…` or the URL.
+pub fn mcp_target(s: &McpServerInfo) -> String {
+    if s.url.is_empty() {
+        let mut parts = vec![s.command.clone()];
+        parts.extend(s.args.iter().cloned());
+        join_args(&parts)
+    } else {
+        s.url.clone()
+    }
+}
+
+/// The add form's fields, as typed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpForm {
+    pub name: String,
+    /// `stdio`, `http` or `sse`.
+    pub transport: String,
+    pub command: String,
+    pub args: String,
+    pub url: String,
+    /// Env vars (stdio) or headers (http / sse); blank rows are dropped.
+    pub pairs: Vec<(String, String)>,
+}
+
+/// The server to add, or what to fix first.
+pub fn mcp_spec(f: &McpForm) -> Result<McpServerSpec, String> {
+    let name = f.name.trim();
+    let name_ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !name_ok {
+        return Err("Name: letters, digits, - and _ only.".into());
+    }
+    let mut pairs = Vec::new();
+    for (k, v) in &f.pairs {
+        let k = k.trim();
+        if k.is_empty() {
+            if !v.trim().is_empty() {
+                return Err("A value without a name.".into());
+            }
+            continue;
+        }
+        pairs.push((k.to_string(), v.clone()));
+    }
+    let stdio = f.transport == "stdio";
+    if stdio {
+        let mut words = split_args(&f.command).map_err(|e| format!("Command: {e}"))?;
+        if words.is_empty() {
+            return Err("Command: which program runs the server, e.g. npx.".into());
+        }
+        let command = words.remove(0);
+        words.extend(split_args(&f.args).map_err(|e| format!("Arguments: {e}"))?);
+        Ok(McpServerSpec {
+            name: name.to_string(),
+            transport: "stdio".into(),
+            command,
+            args: words,
+            url: String::new(),
+            env: pairs,
+            headers: Vec::new(),
+        })
+    } else {
+        let url = f.url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("URL: the server's https:// address.".into());
+        }
+        Ok(McpServerSpec {
+            name: name.to_string(),
+            transport: f.transport.clone(),
+            command: String::new(),
+            args: Vec::new(),
+            url: url.to_string(),
+            env: Vec::new(),
+            headers: pairs,
+        })
+    }
+}
+
+/// A GitHub repository link (what "Install from GitHub" takes).
+pub fn is_github_repo(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    rest.strip_prefix("github.com/")
+        .map(|r| r.split('/').filter(|p| !p.is_empty()).count() >= 2)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_picker_entries() {
+        let models = vec!["opus".to_string(), "sonnet".to_string()];
+        assert_eq!(
+            model_items(&models, None),
+            (
+                vec![
+                    DEFAULT_MODEL.to_string(),
+                    "opus".into(),
+                    "sonnet".into(),
+                    OTHER_MODEL.into()
+                ],
+                0
+            )
+        );
+        assert_eq!(model_items(&models, Some("sonnet")).1, 2);
+        let (items, sel) = model_items(&models, Some("my-model"));
+        assert_eq!(items[sel], "my-model");
+        assert_eq!(items.last().unwrap(), OTHER_MODEL);
+        assert_eq!(model_choice(DEFAULT_MODEL), ModelChoice::Default);
+        assert_eq!(model_choice(OTHER_MODEL), ModelChoice::Other);
+        assert_eq!(model_choice("opus"), ModelChoice::Named("opus".into()));
+        assert_eq!(typed_model("  "), Ok(None));
+        assert_eq!(
+            typed_model(" claude-opus-5-5[1m] "),
+            Ok(Some("claude-opus-5-5[1m]".into()))
+        );
+        assert!(typed_model("a b").is_err());
+        assert!(typed_model("--x").is_err());
+    }
+
+    #[test]
+    fn new_memory_names() {
+        assert_eq!(
+            memory_file_name("Deploy steps"),
+            Ok("deploy-steps.md".into())
+        );
+        assert_eq!(memory_file_name("user_role.md"), Ok("user_role.md".into()));
+        assert_eq!(memory_file_name(" a / b !"), Ok("a-b.md".into()));
+        assert!(memory_file_name("  ").is_err());
+        assert!(memory_file_name("Memory").is_err());
+        let t = memory_template("deploy-steps.md");
+        assert!(t.starts_with("---\nname: deploy-steps\n"), "{t}");
+    }
+
+    #[test]
+    fn mcp_rows_and_form() {
+        let s = McpServerInfo {
+            name: "fs".into(),
+            transport: "stdio".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "a b".into()],
+            url: String::new(),
+            env: vec![],
+            headers: vec![],
+            health: None,
+            healthy: None,
+        };
+        assert_eq!(mcp_target(&s), "npx -y 'a b'");
+        let form = McpForm {
+            name: "fs".into(),
+            transport: "stdio".into(),
+            command: "npx -y".into(),
+            args: "@x/server --root '/a b'".into(),
+            url: String::new(),
+            pairs: vec![("TOKEN".into(), "s".into()), (" ".into(), String::new())],
+        };
+        let spec = mcp_spec(&form).unwrap();
+        assert_eq!(spec.command, "npx");
+        assert_eq!(spec.args, ["-y", "@x/server", "--root", "/a b"]);
+        assert_eq!(spec.env, [("TOKEN".to_string(), "s".to_string())]);
+        let web = McpForm {
+            name: "web".into(),
+            transport: "http".into(),
+            url: " https://x.example/mcp ".into(),
+            pairs: vec![("Authorization".into(), "Bearer t".into())],
+            ..Default::default()
+        };
+        let spec = mcp_spec(&web).unwrap();
+        assert_eq!(spec.url, "https://x.example/mcp");
+        assert_eq!(spec.headers.len(), 1);
+        assert!(spec.env.is_empty());
+        for bad in [
+            McpForm {
+                name: "a b".into(),
+                ..web.clone()
+            },
+            McpForm {
+                url: "x.example".into(),
+                ..web.clone()
+            },
+            McpForm {
+                pairs: vec![(String::new(), "orphan".into())],
+                ..web.clone()
+            },
+            McpForm {
+                command: " ".into(),
+                ..form.clone()
+            },
+        ] {
+            assert!(mcp_spec(&bad).is_err(), "{bad:?}");
+        }
+        assert!(is_github_repo("https://github.com/o/r"));
+        assert!(is_github_repo("github.com/o/r/tree/main"));
+        assert!(!is_github_repo("https://github.com/o"));
+        assert!(!is_github_repo("https://gitlab.com/o/r"));
+    }
+}

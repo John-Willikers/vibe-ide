@@ -369,6 +369,16 @@ impl Workspace {
                 } => {
                     self.notices.insert(session_id.clone(), message.clone());
                 }
+                ServerMsg::AgentEvent {
+                    session_id,
+                    event:
+                        event @ (AgentEvent::PermissionAsk { .. }
+                        | AgentEvent::PermissionResolved { .. }),
+                } => {
+                    if let Some(v) = self.session_views.get(session_id) {
+                        v.update(cx, |v, cx| v.on_permission_event(event, cx));
+                    }
+                }
                 ServerMsg::ChatEvent {
                     session_id,
                     seq,

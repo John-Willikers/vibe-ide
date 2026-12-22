@@ -325,6 +325,12 @@ impl SessionView {
         self.chat.update(cx, |c, cx| c.on_event(seq, event, cx));
     }
 
+    /// A permission prompt (or its resolution) for this session's chat.
+    pub fn on_permission_event(&mut self, event: &vibe_proto::AgentEvent, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |c, cx| c.on_permission_event(event, cx));
+    }
+
     /// The Run view.
     pub fn run_view(&self) -> &Entity<RunView> {
         &self.run
