@@ -589,6 +589,45 @@ pub enum ClientMsg {
         run_id: u64,
         op: ActionOp,
     },
+    // ---- Session plans (protocol 22) ----
+    /// The live plan of a session started from GitHub issues: its issues
+    /// and their task lists. `refresh` re-reads the issues from GitHub
+    /// first (the Plan tab does on opening and every few minutes);
+    /// otherwise a recent copy may be served. Replies
+    /// [`ServerMsg::SessionPlan`].
+    GetSessionPlan {
+        session_id: String,
+        refresh: bool,
+    },
+    /// Tick (or untick) one of an issue's tasks. Applied at once (pushed as
+    /// [`ServerMsg::SessionPlanChanged`]), then written to the issue on
+    /// GitHub in the background. Replies [`ServerMsg::SessionPlan`].
+    SetPlanTask {
+        session_id: String,
+        issue: u64,
+        task: PlanTaskRef,
+        done: bool,
+    },
+    /// Add a task to the issue's "Found along the way" checklist (created
+    /// when missing). Replies [`ServerMsg::SessionPlan`].
+    AddFoundTask {
+        session_id: String,
+        issue: u64,
+        text: String,
+        done: bool,
+    },
+}
+
+/// Which task [`ClientMsg::SetPlanTask`] means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanTaskRef {
+    /// Position in [`PlanIssue::tasks`], from 0.
+    Task(u32),
+    /// Position in [`PlanIssue::found`], from 0.
+    Found(u32),
+    /// The task's exact text (tasks first, then found tasks; case is
+    /// ignored when nothing matches exactly).
+    Text(String),
 }
 
 /// What [`ClientMsg::ActionControl`] does to a run.
@@ -793,6 +832,68 @@ pub enum ServerMsg {
         job_id: u64,
         text: String,
     },
+    // ---- Session plans (protocol 22) ----
+    /// Reply to the session plan requests.
+    SessionPlan(Box<SessionPlan>),
+    /// A session's plan changed (a task ticked or added, a write reached
+    /// GitHub or failed, a refresh saw edits made on GitHub). Pushed to
+    /// every connection.
+    SessionPlanChanged(Box<SessionPlan>),
+}
+
+/// The plan of a session started from GitHub issues, built from them: the
+/// issues in work order (an epic before its sub-issues, which come
+/// blockers first) with their `- [ ]` task lists. GitHub is the source of
+/// truth: changes are written back to the issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPlan {
+    pub session_id: String,
+    pub items: Vec<PlanIssue>,
+    /// Unix seconds of the last change or GitHub read; 0 = never read.
+    pub updated_at: i64,
+    /// The last read from GitHub failed (the items are the last copy).
+    pub error: Option<String>,
+}
+
+/// One issue of a [`SessionPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanIssue {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub open: bool,
+    /// Its epic, when it is a sub-issue.
+    pub parent: Option<u64>,
+    /// The checklist under `## Tasks` (the whole body's when it has no
+    /// such section), in order.
+    pub tasks: Vec<PlanTask>,
+    /// The checklist under `## Found along the way`: small side tasks
+    /// found while working.
+    pub found: Vec<PlanTask>,
+    /// Why the last write to GitHub failed (it is being retried).
+    pub sync_error: Option<String>,
+}
+
+/// One `- [ ]` line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTask {
+    /// Markdown (inline).
+    pub text: String,
+    pub done: bool,
+    /// Nesting: 0 for top-level items.
+    pub depth: u32,
+    /// `false` while the change isn't on GitHub yet.
+    pub synced: bool,
+}
+
+impl SessionPlan {
+    /// `(done, total)` over every issue's tasks and found tasks.
+    pub fn progress(&self) -> (usize, usize) {
+        self.items
+            .iter()
+            .flat_map(|i| i.tasks.iter().chain(&i.found))
+            .fold((0, 0), |(d, t), task| (d + usize::from(task.done), t + 1))
+    }
 }
 
 /// One GitHub Actions workflow run. Statuses and conclusions are GitHub's,

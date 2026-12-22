@@ -431,6 +431,28 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "p".into(),
             op: SyncOp::Pull,
         },
+        ClientMsg::GetSessionPlan {
+            session_id: "s".into(),
+            refresh: true,
+        },
+        ClientMsg::SetPlanTask {
+            session_id: "s".into(),
+            issue: 12,
+            task: PlanTaskRef::Found(1),
+            done: true,
+        },
+        ClientMsg::SetPlanTask {
+            session_id: "s".into(),
+            issue: 12,
+            task: PlanTaskRef::Text("Add `x`".into()),
+            done: false,
+        },
+        ClientMsg::AddFoundTask {
+            session_id: "s".into(),
+            issue: 12,
+            text: "Fix a typo".into(),
+            done: true,
+        },
     ]
 }
 
@@ -1126,6 +1148,28 @@ fn server_samples() -> Vec<ServerMsg> {
         message: "rejected".into(),
         sync,
     });
+    let plan = SessionPlan {
+        session_id: "s".into(),
+        items: vec![PlanIssue {
+            number: 12,
+            title: "Dark mode".into(),
+            url: "https://github.com/o/r/issues/12".into(),
+            open: true,
+            parent: Some(10),
+            tasks: vec![PlanTask {
+                text: "Add `dark`".into(),
+                done: true,
+                depth: 1,
+                synced: false,
+            }],
+            found: Vec::new(),
+            sync_error: Some("offline".into()),
+        }],
+        updated_at: 1_700_000_000,
+        error: None,
+    };
+    v.push(ServerMsg::SessionPlan(Box::new(plan.clone())));
+    v.push(ServerMsg::SessionPlanChanged(Box::new(plan)));
     v
 }
 
@@ -1544,8 +1588,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_21() {
-    assert_eq!(PROTOCOL_VERSION, 21);
+fn protocol_version_is_22() {
+    assert_eq!(PROTOCOL_VERSION, 22);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

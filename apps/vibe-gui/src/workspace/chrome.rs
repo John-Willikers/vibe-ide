@@ -462,6 +462,52 @@ impl Workspace {
                 )
                 .into_any_element();
         };
+        let active_tab = self
+            .center_session(cx)
+            .filter(|sid| sid == &s.id)
+            .and_then(|_| self.active_tab(cx));
+        // A session started from issues: its live plan, first.
+        if !s.issues.is_empty() {
+            let active = active_tab == Some(ActiveTab::Plan);
+            row = row
+                .child(
+                    h_flex()
+                        .id("file-tab-plan")
+                        .flex_shrink_0()
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(active, |el| el.bg(theme.secondary_active))
+                        .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("The session's issues and their tasks, live")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.open_plan(cx)))
+                        .child(
+                            Icon::new(Lucide::ListTodo)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.foreground)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Plan"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .mx_1()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .bg(theme.border),
+                );
+        }
         if s.files.is_empty() {
             return row
                 .child(
@@ -473,10 +519,6 @@ impl Workspace {
                 )
                 .into_any_element();
         }
-        let active_tab = self
-            .center_session(cx)
-            .filter(|sid| sid == &s.id)
-            .and_then(|_| self.active_tab(cx));
         let n = s.files.len();
         let (adds, dels) = s
             .files

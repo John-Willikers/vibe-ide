@@ -720,6 +720,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             // Its container has the worktree mounted.
             state.runs.end_session(&session_id);
             let (_, notes) = sessions.end_with_notes(&session_id, cleanup)?;
+            state.session_plans.forget(&session_id);
             if notes.is_empty() {
                 ServerMsg::Ok
             } else {
@@ -1144,6 +1145,39 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 .map_err(|e| Fail::new(ErrorCode::Io, e))?;
             ServerMsg::Ok
         }
+        ClientMsg::GetSessionPlan {
+            session_id,
+            refresh,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            ServerMsg::SessionPlan(Box::new(state.session_plans.get(&(&s).into(), refresh)))
+        }
+        ClientMsg::SetPlanTask {
+            session_id,
+            issue,
+            task,
+            done,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            let plan = state
+                .session_plans
+                .set_task(&(&s).into(), issue, &task, done)
+                .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            ServerMsg::SessionPlan(Box::new(plan))
+        }
+        ClientMsg::AddFoundTask {
+            session_id,
+            issue,
+            text,
+            done,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            let plan = state
+                .session_plans
+                .add_found(&(&s).into(), issue, &text, done)
+                .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            ServerMsg::SessionPlan(Box::new(plan))
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -1441,6 +1475,7 @@ where
             Ok(Push::Inbox { project_id, ideas }) => ServerMsg::Inbox { project_id, ideas },
             Ok(Push::Plan(plan)) => ServerMsg::PlanUpdated(plan),
             Ok(Push::Issues(list)) => ServerMsg::Issues(list),
+            Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

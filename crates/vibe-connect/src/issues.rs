@@ -235,6 +235,25 @@ impl GhIssues {
         .map(|_| ())
     }
 
+    /// Replace an issue's body only (its title and labels are left as
+    /// they are on GitHub).
+    pub fn edit_body(&self, number: u64, body: &str) -> CResult<()> {
+        let input = json!({"body": body});
+        self.api(
+            "PATCH",
+            &format!("repos/{}/issues/{number}", self.repo),
+            Some(&input),
+        )
+        .map(|_| ())
+    }
+
+    /// Issue `number` as it is now (open or closed; no children).
+    pub fn get_issue(&self, number: u64) -> CResult<RemoteIssue> {
+        let v = self.api("GET", &format!("repos/{}/issues/{number}", self.repo), None)?;
+        parse_issue(&v)
+            .ok_or_else(|| ConnectorError::Failed(format!("GitHub has no issue #{number}")))
+    }
+
     /// The database id of issue `number`.
     pub fn issue_id(&self, number: u64) -> CResult<u64> {
         let v = self.api("GET", &format!("repos/{}/issues/{number}", self.repo), None)?;
@@ -772,6 +791,7 @@ case "$M $E" in
   "POST repos/o/r/labels") echo '{{}}' ;;
   "POST repos/o/r/issues") echo '{{"number":12,"id":9012,"html_url":"https://github.com/o/r/issues/12"}}' ;;
   "PATCH repos/o/r/issues/12") echo '{{}}' ;;
+  "GET repos/o/r/issues/12") echo '{{"number":12,"id":9012,"title":"Child","body":"- [ ] a","html_url":"u12","state":"closed","labels":[],"parent_issue_url":"https://api.github.com/repos/o/r/issues/11","updated_at":"t"}}' ;;
   "POST repos/o/r/issues/11/sub_issues")
     echo '{{"message":"Not Found"}}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "GET repos/o/r/issues?state=open&per_page=100&page=1")
@@ -802,6 +822,10 @@ esac
             .unwrap();
         assert_eq!((issue.number, issue.id), (12, 9012));
         gh.edit_issue(12, "T2", "B2", &[]).unwrap();
+        gh.edit_body(12, "B3\r\n- [x] a").unwrap();
+        let one = gh.get_issue(12).unwrap();
+        assert_eq!((one.number, one.open, one.parent), (12, false, Some(11)));
+        assert_eq!(one.body, "- [ ] a");
         let err = gh.add_sub_issue(11, 9012).unwrap_err();
         assert!(err.to_string().contains("Not Found"), "{err}");
 
@@ -818,6 +842,7 @@ esac
             r#""labels":["epic"]"#,
             r#""sub_issue_id":9012"#,
             r#""replace_parent":true"#,
+            r#"{"body":"B3\r\n- [x] a"}"#,
         ] {
             assert!(log.contains(part), "{part} in {log}");
         }
