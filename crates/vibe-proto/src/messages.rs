@@ -1954,6 +1954,11 @@ pub struct SessionInfo {
     pub kind: SessionKind,
     /// GitHub issues this session works on; its merge closes them.
     pub issues: Vec<u64>,
+    /// Problems from the agent's last start worth showing (protocol 26),
+    /// e.g. a plugin the project enables that isn't installed or is
+    /// broken, or a Claude Code too old for `--plugin-dir`. The session
+    /// started anyway.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

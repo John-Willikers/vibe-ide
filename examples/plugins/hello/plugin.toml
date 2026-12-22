@@ -4,7 +4,8 @@ name = "hello"
 version = "0.1.0"
 description = "Example plugin: says hello from Claude, a Run module and the Setup view"
 homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/examples/plugins/hello"
-# Claude Code plugin folder (a `hello` skill). Top-level keys go before the
+# Claude Code plugin folder (a `hello` skill and a tiny `hello` MCP server
+# in .mcp.json, run with node). Top-level keys go before the
 # first [table], or TOML puts them in that table.
 claude_plugin = "claude"
 

@@ -182,6 +182,36 @@ sessions in projects that enable the plugin get it with `--plugin-dir`, so
 its skills and MCP servers are there without touching the project's own
 `.claude/` folder.
 
+How sessions get it:
+
+- On every start of a Claude session (new, resumed, console or chat),
+  `vibed` reads the session worktree's `.vibe/plugins.toml` and passes
+  `--plugin-dir <state_dir>/plugins/<name>/<claude_plugin>` for each enabled
+  plugin that has one. Sessions in other projects, and non-Claude agents,
+  get nothing. It sits next to the user's own MCP servers (no
+  `--strict-mcp-config`). Since the list is read from the worktree, enabling
+  a plugin applies to sessions created after `.vibe/plugins.toml` is
+  committed on their base branch.
+- Plan threads and spikes run with `--strict-mcp-config`, under which
+  Claude skips a plugin's MCP servers. For them, the plugin's servers (from
+  `.mcp.json`, or `mcpServers` in `.claude-plugin/plugin.json`) are passed
+  with `--mcp-config` too, named as Claude names plugin servers
+  (`plugin_<plugin>_<server>`, so tools are still
+  `mcp__plugin_<plugin>_<server>__<tool>`), with `${CLAUDE_PLUGIN_ROOT}`
+  filled in.
+- A plugin that is enabled but not installed, or broken, is skipped; the
+  session starts anyway, and the warning shows in the session's header
+  (`SessionInfo::warnings`) and the daemon log.
+- `--plugin-dir` needs a Claude Code that has it (checked with 2.1.280).
+  Rather than trusting a version number, `vibed` asks `claude --help` once
+  per binary; when the flag isn't listed, plugins are left out with a
+  warning to update Claude Code.
+
+The [`hello`](../examples/plugins/hello/) example ships a `hello` skill and
+a tiny dependency-free MCP server (`claude/mcp/hello-server.js`, run with
+`node`) with one tool, `say_hello`: enable it for a project, start a
+Claude session there, and `/mcp` lists `plugin:hello:hello`.
+
 ### `[[run_module]]`
 
 A module for ▶ Run targets (`module = "<name>"` in `.vibe/run.toml`).

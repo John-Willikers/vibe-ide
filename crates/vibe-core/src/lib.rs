@@ -16,6 +16,7 @@ pub mod chat;
 pub mod claude_trust;
 pub mod error;
 pub mod fsutil;
+pub mod plugins;
 mod proctree;
 pub mod projects;
 pub mod pty;
