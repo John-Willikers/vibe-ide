@@ -10,9 +10,11 @@
 # in its chat). The fake can't call the planner tools, so the thread's
 # drafts and spikes are seeded by writing its plan.json (an epic with two
 # children, a published note changed since, a proposed spike and a done
-# one), then the thread is re-selected (GetPlan). Then a draft is opened
-# in the editor, the Issues view shows a seeded issues cache (an epic with
-# children, a blocked issue), Start… on the epic asks one session or one
+# one), then the thread is re-selected (GetPlan). Then the epic is opened
+# in read mode (its body rendered, its children in build order, the
+# blocked one with a ⛓ ① chip), its first child is read by clicking it in
+# that list, and ✎ Edit opens it in the editor. The Issues view shows a
+# seeded issues cache (an epic with children, a blocked issue), Start… on the epic asks one session or one
 # per child, "one session" starts it (its tab shows #N), and Refresh hits
 # the fake gh (GitHub unavailable: the cached copy stays).
 #
@@ -213,7 +215,8 @@ def draft(id, title, size, order, parent=None, labels=(), blocked=(), number=Non
 plan = {
     "drafts": [
         draft("d1", "Dark mode for the settings screen", "Epic", 0, labels=["epic"],
-              body="## Goal\nA dark theme for Settings.\n\n## Why\nThe white screen at night."),
+              body="## Goal\nA dark theme for Settings.\n\n## Why\nThe white screen at night.\n\n"
+                   "## Done when\n- every widget reads the theme\n- the toggle **persists**"),
         draft("d2", "Theme tokens for the settings widgets", "Feature", 0, parent="d1",
               labels=["enhancement"],
               body="## Why\nColors are hard-coded.\n\n## Approach\n`src/settings.rs`: read the theme.\n\n## Tasks\n- [ ] tokens\n- [ ] wire them\n\n## Done when\nNo literal colors left."),
@@ -266,10 +269,21 @@ click "${THREAD_X:-120}" "${THREAD_Y:-260}"
 sleep "$WAIT"
 shot 02-plan.png
 
-# A draft in the editor (the first child of the epic).
-click "${DRAFT_X:-1400}" "${DRAFT_Y:-328}"
+# The epic in read mode (its row is the first).
+click "${EPIC_ROW_X:-1400}" "${EPIC_ROW_Y:-256}"
 sleep "$WAIT"
-shot 03-draft-editor.png
+shot 03-epic-reader.png
+
+# Its first child, from the reader's child list: its reader opens under
+# its own row.
+click "${CHILD_X:-1400}" "${CHILD_Y:-612}"
+sleep "$WAIT"
+shot 03b-draft-reader.png
+
+# ✎ Edit: the editor takes the reader's place.
+click "${EDIT_X:-1552}" "${EDIT_Y:-740}"
+sleep "$WAIT"
+shot 03c-draft-editor.png
 
 # The Issues view (the seeded cache).
 click "$ISSUES_X" $HEADER_Y
