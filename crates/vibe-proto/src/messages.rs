@@ -746,13 +746,17 @@ pub enum ClientMsg {
     RemovePlugin {
         name: String,
     },
-    /// Write the project's `.vibe/plugins.toml` in its main checkout (an
-    /// ordinary change the user commits) with `enabled`, in that order.
-    /// When newly enabled plugins suggest Run targets and the checkout has
-    /// no `.vibe/run.toml`, the suggestions are written there too
-    /// ([`PluginList::wrote_run_profile`]); an existing one is never
-    /// touched. Replies [`ServerMsg::Plugins`] (also pushed);
-    /// `InvalidRequest` for a bad plugin name.
+    /// Write the project's `.vibe/plugins.toml` in its main checkout with
+    /// `enabled`, in that order, pinning each newly enabled plugin's
+    /// version. When newly enabled plugins suggest Run targets and the
+    /// checkout has no `.vibe/run.toml`, the suggestions are written there
+    /// too ([`PluginList::wrote_run_profile`]); an existing one is never
+    /// touched. When the checkout is on its default branch, the file(s)
+    /// are then committed there, and nothing else
+    /// ([`PluginList::committed`], or why not in
+    /// [`PluginList::not_committed`]); never pushed. Replies
+    /// [`ServerMsg::Plugins`] (also pushed); `InvalidRequest` for a bad
+    /// plugin name.
     SetProjectPlugins {
         project_id: String,
         enabled: Vec<String>,
@@ -1048,6 +1052,25 @@ pub struct PluginList {
     /// push): it also wrote the project's `.vibe/run.toml`.
     #[serde(default)]
     pub wrote_run_profile: Option<WroteRunProfile>,
+    /// In the reply to [`ClientMsg::SetProjectPlugins`]: the commit it made
+    /// on the main checkout's default branch.
+    #[serde(default)]
+    pub committed: Option<PluginsCommit>,
+    /// In the reply to [`ClientMsg::SetProjectPlugins`]: why it wrote the
+    /// files but didn't commit them (another branch checked out, a merge in
+    /// progress, a git error...).
+    #[serde(default)]
+    pub not_committed: Option<String>,
+}
+
+/// The commit [`ClientMsg::SetProjectPlugins`] made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginsCommit {
+    pub project_id: String,
+    /// The branch it is on (the default branch).
+    pub branch: String,
+    /// Its short oid.
+    pub sha: String,
 }
 
 /// `.vibe/run.toml` written by [`ClientMsg::SetProjectPlugins`] from the
@@ -1096,6 +1119,10 @@ pub struct ProjectPlugins {
     pub suggested: Vec<String>,
     /// `.vibe/plugins.toml` can't be read.
     pub error: Option<String>,
+    /// Enabled plugins whose installed version isn't the one the project
+    /// pins, as "godot: project pins 0.1.0, installed 0.2.0".
+    #[serde(default)]
+    pub drift: Vec<String>,
 }
 
 /// A sample of the server's load ([`ServerMsg::SystemStats`]).

@@ -1453,9 +1453,12 @@ fn server_samples() -> Vec<ServerMsg> {
             enabled: vec!["gone".into()],
             suggested: vec!["hello".into()],
             error: None,
+            drift: vec!["godot: project pins 0.1.0, installed 0.2.0".into()],
         }],
         plugins_dir: "/s/plugins".into(),
         wrote_run_profile: None,
+        committed: None,
+        not_committed: None,
     };
     v.push(ServerMsg::Plugins(Box::new(PluginList {
         wrote_run_profile: Some(WroteRunProfile {
@@ -1463,6 +1466,15 @@ fn server_samples() -> Vec<ServerMsg> {
             plugins: vec!["unity".into()],
             targets: vec!["editor".into(), "play".into()],
         }),
+        committed: Some(PluginsCommit {
+            project_id: "p".into(),
+            branch: "master".into(),
+            sha: "3f2a9c1".into(),
+        }),
+        ..plugins.clone()
+    })));
+    v.push(ServerMsg::Plugins(Box::new(PluginList {
+        not_committed: Some("the main checkout is on feature, not master".into()),
         ..plugins.clone()
     })));
     v.push(ServerMsg::Plugins(Box::new(plugins.clone())));
@@ -1890,8 +1902,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_30() {
-    assert_eq!(PROTOCOL_VERSION, 30);
+fn protocol_version_is_31() {
+    assert_eq!(PROTOCOL_VERSION, 31);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

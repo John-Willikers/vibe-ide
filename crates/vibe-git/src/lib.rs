@@ -150,6 +150,21 @@ pub trait GitBackend: Send + Sync {
     /// `git add -A` and commit everything in `worktree` with `message`
     /// (identity fallback applied). `false` if there was nothing to commit.
     fn commit_all(&self, worktree: &Path, message: &str) -> Result<bool>;
+    /// Commit only `paths` (relative to `worktree`) as they are on disk,
+    /// with `message` (identity fallback applied, no hooks): `git add` then
+    /// `git commit --only`, so the user's other staged and unstaged changes
+    /// stay exactly as they were. Each path must exist or be tracked.
+    /// Returns the new commit's short oid, `None` if `paths` held nothing
+    /// to commit.
+    fn commit_paths(
+        &self,
+        worktree: &Path,
+        paths: &[&str],
+        message: &str,
+    ) -> Result<Option<String>>;
+    /// The operation `dir` is in the middle of, for messages: `"a merge"`,
+    /// `"a rebase"`, `"a cherry-pick"` or `"a revert"`; `None` when idle.
+    fn operation_in_progress(&self, dir: &Path) -> Result<Option<&'static str>>;
     /// A commit holding the working tree of `worktree` as it is on disk
     /// (uncommitted and untracked, non-ignored files included), with HEAD as
     /// its parent, built through a temporary index so the real index and
@@ -1120,6 +1135,78 @@ impl GitBackend for CliGit {
             return Err(command_error(worktree, &args, &out));
         }
         Ok(true)
+    }
+
+    fn commit_paths(
+        &self,
+        worktree: &Path,
+        paths: &[&str],
+        message: &str,
+    ) -> Result<Option<String>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let with_paths = |head: &[&str]| -> Vec<String> {
+            head.iter()
+                .chain(&["--"])
+                .chain(paths)
+                .map(|s| s.to_string())
+                .collect()
+        };
+        // Stages the paths only (an untracked file must be known to git
+        // for `commit --only`); the rest of the index is left alone.
+        run(worktree, &with_paths(&["add"]))?;
+        let diff = with_paths(&["diff", "--cached", "--quiet", "--no-ext-diff"]);
+        let staged = run_raw(worktree, &diff)?;
+        match staged.status.code() {
+            Some(0) => return Ok(None),
+            Some(1) => {}
+            _ => return Err(command_error(worktree, &diff, &staged)),
+        }
+        // Like `commit_all`: message on stdin, no hooks.
+        let mut args = identity_fallback_args(worktree)?;
+        args.extend(with_paths(&[
+            "commit",
+            "-q",
+            "--only",
+            "--no-verify",
+            "--cleanup=verbatim",
+            "-F",
+            "-",
+        ]));
+        let out = run_with_stdin(worktree, &args, message.as_bytes(), &[])?;
+        if !out.status.success() {
+            return Err(command_error(worktree, &args, &out));
+        }
+        Ok(Some(run_string(
+            worktree,
+            &["rev-parse", "--short", "HEAD"],
+        )?))
+    }
+
+    fn operation_in_progress(&self, dir: &Path) -> Result<Option<&'static str>> {
+        for (head, what) in [
+            ("MERGE_HEAD", "a merge"),
+            ("CHERRY_PICK_HEAD", "a cherry-pick"),
+            ("REVERT_HEAD", "a revert"),
+        ] {
+            if run_raw(dir, &["rev-parse", "--verify", "--quiet", head])?
+                .status
+                .success()
+            {
+                return Ok(Some(what));
+            }
+        }
+        for folder in ["rebase-merge", "rebase-apply"] {
+            let path = run_string(
+                dir,
+                &["rev-parse", "--path-format=absolute", "--git-path", folder],
+            )?;
+            if Path::new(&path).exists() {
+                return Ok(Some("a rebase"));
+            }
+        }
+        Ok(None)
     }
 
     fn snapshot_commit(&self, worktree: &Path) -> Result<String> {

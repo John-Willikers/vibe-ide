@@ -835,6 +835,98 @@ fn commit_all_commits_everything_and_reports_nothing_to_do() {
 }
 
 #[test]
+fn commit_paths_commits_only_those_paths() {
+    let (_tmp, repo) = new_repo();
+    write(&repo, "a.txt", "a\n");
+    write(&repo, "b.txt", "b\n");
+    write(&repo, "c.txt", "c\n");
+    commit_all(&repo, "base");
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(CliGit.commit_paths(&repo, &[], "nothing").unwrap(), None);
+
+    // A dirty, partly staged repo: a staged and unstaged change to the same
+    // file, an unstaged one, a staged new file, an untracked one.
+    write(&repo, "a.txt", "a staged\n");
+    git(&repo, &["add", "a.txt"]);
+    write(&repo, "a.txt", "a staged then edited\n");
+    write(&repo, "b.txt", "b unstaged\n");
+    write(&repo, "new.txt", "new staged\n");
+    git(&repo, &["add", "new.txt"]);
+    write(&repo, "untracked.txt", "u\n");
+    let status = git(&repo, &["status", "--porcelain", "-z"]);
+    let cached = git(&repo, &["diff", "--cached"]);
+    let unstaged = git(&repo, &["diff"]);
+
+    // Ours: a new file and a tracked one.
+    write(&repo, ".vibe/plugins.toml", "enabled = []\n");
+    write(&repo, "c.txt", "c ours\n");
+    let sha = CliGit
+        .commit_paths(&repo, &[".vibe/plugins.toml", "c.txt"], "-ours\n\nbody\n")
+        .unwrap()
+        .expect("a commit");
+    assert_eq!(git(&repo, &["rev-parse", "--short", "HEAD"]).trim(), sha);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD~1"]), head);
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%B"]),
+        "-ours\n\nbody\n\n"
+    );
+    assert_eq!(
+        git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+        ".vibe/plugins.toml\nc.txt\n"
+    );
+    // Everything else is exactly as it was.
+    assert_eq!(git(&repo, &["status", "--porcelain", "-z"]), status);
+    assert_eq!(git(&repo, &["diff", "--cached"]), cached);
+    assert_eq!(git(&repo, &["diff"]), unstaged);
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "a staged then edited\n"
+    );
+
+    // Nothing more to commit.
+    assert_eq!(
+        CliGit
+            .commit_paths(&repo, &[".vibe/plugins.toml", "c.txt"], "again")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn operation_in_progress_sees_a_merge() {
+    let (_tmp, repo) = new_repo();
+    write(&repo, "f.txt", "base\n");
+    commit_all(&repo, "base");
+    assert_eq!(CliGit.operation_in_progress(&repo).unwrap(), None);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    write(&repo, "f.txt", "other\n");
+    commit_all(&repo, "other");
+    git(&repo, &["checkout", "-q", "master"]);
+    write(&repo, "f.txt", "master\n");
+    commit_all(&repo, "master");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "merge",
+            "other",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "conflicts");
+    assert_eq!(
+        CliGit.operation_in_progress(&repo).unwrap(),
+        Some("a merge")
+    );
+    git(&repo, &["merge", "--abort"]);
+    assert_eq!(CliGit.operation_in_progress(&repo).unwrap(), None);
+}
+
+#[test]
 fn commit_all_uses_the_repo_identity_when_set() {
     let (_tmp, repo, wt) = repo_with_worktree();
     git(&repo, &["config", "user.name", "Repo Owner"]);

@@ -1,10 +1,12 @@
 //! Settings → Plugins end to end, on every platform: an in-process `vibed`
 //! installs `examples/plugins/hello` from a local git repository (and from
 //! a folder), reports it, suggests it for a project with a `hello.txt`,
-//! enables it there (`.vibe/plugins.toml` in the main checkout, an ordinary
-//! uncommitted change, with a `.vibe/run.toml` of the targets it suggests
-//! when there is none), updates and removes it, pushing `PluginsChanged`
-//! to the other clients each time.
+//! enables it there (`.vibe/plugins.toml` in the main checkout, pinning its
+//! version, with a `.vibe/run.toml` of the targets it suggests when there
+//! is none, committed on the default branch and nothing else with them, or
+//! only written on another branch), updates it (the project row then shows
+//! the drift) and removes it, pushing `PluginsChanged` to the other clients
+//! each time.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -184,8 +186,17 @@ async fn install_enable_update_and_remove_a_plugin() {
     // The project has a hello.txt: the hint.
     assert_eq!(list.projects[0].suggested, vec!["hello".to_string()]);
 
+    // The user's own work in progress: staged, unstaged and untracked.
+    std::fs::write(checkout.join("hello.txt"), "hi there").unwrap();
+    std::fs::write(checkout.join("staged.txt"), "s").unwrap();
+    git(&checkout, &["add", "staged.txt"]);
+    std::fs::write(checkout.join("notes.txt"), "n").unwrap();
+    let head_before = git(&checkout, &["rev-parse", "HEAD"]);
+    let status_before = git(&checkout, &["status", "--porcelain", "-z"]);
+
     // Enable it for the project: `.vibe/plugins.toml` in its checkout,
-    // and `.vibe/run.toml` with the targets it suggests (there was none).
+    // and `.vibe/run.toml` with the targets it suggests (there was none),
+    // committed on master, and only those.
     let list = plugins(
         &c,
         ClientMsg::SetProjectPlugins {
@@ -207,6 +218,7 @@ async fn install_enable_update_and_remove_a_plugin() {
         pushed(&mut ev).await,
         PluginList {
             wrote_run_profile: None,
+            committed: None,
             ..list.clone()
         }
     );
@@ -223,17 +235,48 @@ async fn install_enable_update_and_remove_a_plugin() {
         vibe_plugin::enabled_for(&checkout).unwrap(),
         vec!["hello".to_string()]
     );
-    let status = git(
-        &checkout,
-        &["status", "--porcelain", "--untracked-files=all"],
+    let committed = list.committed.clone().expect("committed");
+    assert_eq!(list.not_committed, None);
+    assert_eq!(committed.project_id, project.id);
+    assert_eq!(committed.branch, "master");
+    assert_eq!(
+        git(&checkout, &["rev-parse", "--short", "HEAD"]).trim(),
+        committed.sha
     );
-    assert!(status.contains(".vibe/plugins.toml"), "{status}");
-    assert!(status.contains(".vibe/run.toml"), "{status}");
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD~1"]), head_before);
+    assert_eq!(
+        git(&checkout, &["show", "--name-only", "--format=", "HEAD"]),
+        ".vibe/plugins.toml\n.vibe/run.toml\n"
+    );
+    let message = git(&checkout, &["log", "-1", "--format=%B"]);
+    assert!(
+        message.starts_with("Enable the hello plugin 0.1.0 (Vibe IDE)\n"),
+        "{message}"
+    );
+    assert!(message.contains("hello, hello-host"), "{message}");
+    // The user's work is exactly as it was.
+    assert_eq!(
+        git(&checkout, &["status", "--porcelain", "-z"]),
+        status_before
+    );
+    // The committed file pins what was installed.
+    let pinned = vibe_plugin::parse_project(
+        &git(&checkout, &["show", "HEAD:.vibe/plugins.toml"]),
+        Path::new("plugins.toml"),
+    )
+    .unwrap();
+    let pin = &pinned.pins["hello"];
+    assert_eq!(pin.version, "0.1.0");
+    assert_eq!(pin.commit, hello.commit);
+    assert_eq!(pin.source.as_deref(), Some(source.as_str()));
+    assert!(pin.enabled_at.is_some());
+    assert!(list.projects[0].drift.is_empty());
 
     // Written once: the user's edits stay when the plugin is turned off
-    // and on again.
+    // and on again, and aren't swept into a commit.
     let mine = "[[target]]\nname = \"mine\"\nrun = \"true\"\n";
     std::fs::write(&run_toml, mine).unwrap();
+    let head = git(&checkout, &["rev-parse", "HEAD"]);
     for enabled in [vec![], vec!["hello".to_string()]] {
         let list = plugins(
             &c,
@@ -245,8 +288,12 @@ async fn install_enable_update_and_remove_a_plugin() {
         .await;
         pushed(&mut ev).await;
         assert_eq!(list.wrote_run_profile, None);
+        assert_eq!(list.committed, None);
+        let why = list.not_committed.unwrap_or_default();
+        assert!(why.contains(".vibe/run.toml"), "{why}");
         assert_eq!(std::fs::read_to_string(&run_toml).unwrap(), mine);
     }
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
 
     // The same name from somewhere else is refused; the copy stays.
     assert_eq!(
@@ -300,6 +347,11 @@ async fn install_enable_update_and_remove_a_plugin() {
     .await;
     assert_eq!(pushed(&mut ev).await, list);
     assert_eq!(list.plugins[0].version, "0.2.0");
+    // The project still pins 0.1.0.
+    assert_eq!(
+        list.projects[0].drift,
+        vec!["hello: project pins 0.1.0, installed 0.2.0".to_string()]
+    );
 
     // Removed: the project now enables a missing plugin.
     let list = plugins(
@@ -360,6 +412,9 @@ async fn install_enable_update_and_remove_a_plugin() {
         other => panic!("{other:?}"),
     };
     let other_checkout = PathBuf::from(&other.path);
+    // On a feature branch: written, not committed.
+    git(&other_checkout, &["checkout", "-q", "-b", "feature"]);
+    let other_head = git(&other_checkout, &["rev-parse", "HEAD"]);
     let list = plugins(
         &c,
         ClientMsg::SetProjectPlugins {
@@ -374,6 +429,10 @@ async fn install_enable_update_and_remove_a_plugin() {
         vec!["quiet".to_string()]
     );
     assert!(!other_checkout.join(".vibe/run.toml").exists());
+    assert_eq!(list.committed, None);
+    let why = list.not_committed.unwrap_or_default();
+    assert!(why.contains("feature") && why.contains("master"), "{why}");
+    assert_eq!(git(&other_checkout, &["rev-parse", "HEAD"]), other_head);
 
     drop((c, watcher));
     let _ = stop.send(());

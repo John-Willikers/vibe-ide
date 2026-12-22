@@ -20,6 +20,7 @@
 //!
 //! Nothing here runs plugin code; `git` is the only program run.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -27,8 +28,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use vibe_plugin::{Plugin, PluginError, PluginSet};
-use vibe_proto::{ErrorCode, PluginInfo, PluginList, ProjectPlugins, WroteRunProfile};
+use vibe_git::{CliGit, GitBackend};
+use vibe_plugin::{Pin, Plugin, PluginError, PluginSet};
+use vibe_proto::{
+    ErrorCode, PluginInfo, PluginList, PluginsCommit, ProjectPlugins, WroteRunProfile,
+};
 
 use crate::server::{Push, State};
 
@@ -751,21 +755,71 @@ pub(crate) fn seed_bundled(plugins_dir: &Path) {
     }
 }
 
-/// The text of a project's `.vibe/plugins.toml` enabling `enabled`.
-pub(crate) fn project_file_text(enabled: &[String]) -> String {
-    let names: Vec<String> = enabled.iter().map(|n| format!("{n:?}")).collect();
-    format!(
+/// A TOML basic string.
+fn quoted(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+/// The text of a project's `.vibe/plugins.toml` enabling `enabled`, with
+/// the pins of those that have one (in `enabled`'s order).
+pub(crate) fn project_file_text(enabled: &[String], pins: &BTreeMap<String, Pin>) -> String {
+    let names: Vec<String> = enabled.iter().map(|n| quoted(n)).collect();
+    let mut text = format!(
         "# Vibe IDE plugins this project enables (see docs/plugins.md).\n\
-         # Settings -> Plugins edits this file; commit it with the project.\n\
+         # Settings -> Plugins edits this file and commits it.\n\
          enabled = [{}]\n",
         names.join(", ")
-    )
+    );
+    for name in enabled {
+        let Some(pin) = pins.get(name) else {
+            continue;
+        };
+        text.push_str(&format!(
+            "\n[plugin.{name}]\nversion = {}\n",
+            quoted(&pin.version)
+        ));
+        for (key, value) in [
+            ("commit", &pin.commit),
+            ("source", &pin.source),
+            ("enabled_at", &pin.enabled_at),
+        ] {
+            if let Some(v) = value {
+                text.push_str(&format!("{key} = {}\n", quoted(v)));
+            }
+        }
+    }
+    text
+}
+
+/// Now, in America/Chicago, as RFC 3339 (a pin's `enabled_at`).
+pub(crate) fn now_chicago() -> Option<String> {
+    let now = jiff::ZonedDateTime::now().in_tz("America/Chicago").ok()?;
+    Some(now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
+}
+
+/// The pin for `name` as installed in `set`, enabled at `enabled_at`
+/// (`None`: not installed, or broken).
+fn pin_for(set: &PluginSet, name: &str, enabled_at: Option<&str>) -> Option<Pin> {
+    let p = set.get(name)?;
+    let rec = read_source(&p.dir);
+    Some(Pin {
+        version: p.manifest.version.clone(),
+        commit: rec.as_ref().and_then(|r| r.commit.clone()),
+        source: rec.map(|r| r.source),
+        enabled_at: enabled_at.map(str::to_string),
+    })
 }
 
 /// Write `.vibe/plugins.toml` in `worktree`. Names are checked and
 /// de-duplicated; nothing is written when there is no file and nothing to
-/// enable.
-pub(crate) fn write_project(worktree: &Path, enabled: &[String]) -> Result<(), PluginsError> {
+/// enable. A newly enabled plugin is pinned at its version in `set` (and
+/// the time); one that was already enabled keeps its pin, and a disabled
+/// one loses it. Returns whether the file changed.
+pub(crate) fn write_project(
+    worktree: &Path,
+    enabled: &[String],
+    set: &PluginSet,
+) -> Result<bool, PluginsError> {
     let mut names: Vec<String> = Vec::new();
     for n in enabled {
         if !vibe_plugin::is_valid_name(n) {
@@ -781,24 +835,37 @@ pub(crate) fn write_project(worktree: &Path, enabled: &[String]) -> Result<(), P
     let path = worktree.join(vibe_plugin::PROJECT_PLUGINS_PATH);
     // A file that doesn't read (edited by hand) is the user's to fix: never
     // overwrite it.
-    if let Err(e) = vibe_plugin::enabled_for(worktree) {
-        return Err((
+    let before = vibe_plugin::project_for(worktree).map_err(|e| {
+        (
             ErrorCode::Conflict,
             format!("{e}; fix or delete the file first"),
-        ));
-    }
+        )
+    })?;
     if names.is_empty() && !path.exists() {
-        return Ok(());
+        return Ok(false);
     }
-    let text = project_file_text(&names);
+    let now = now_chicago();
+    let mut pins = BTreeMap::new();
+    for name in &names {
+        let pin = if before.enabled.contains(name) {
+            before.pins.get(name).cloned()
+        } else {
+            pin_for(set, name, now.as_deref())
+        };
+        if let Some(pin) = pin {
+            pins.insert(name.clone(), pin);
+        }
+    }
+    let text = project_file_text(&names, &pins);
     if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
-        return Ok(());
+        return Ok(false);
     }
     let io = |e: std::io::Error| (ErrorCode::Io, format!("{}: {e}", path.display()));
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io)?;
     }
-    std::fs::write(&path, text).map_err(io)
+    std::fs::write(&path, text).map_err(io)?;
+    Ok(true)
 }
 
 /// One plugin folder for the list.
@@ -855,10 +922,19 @@ pub(crate) fn project_plugins(
     name: &str,
     worktree: &Path,
 ) -> ProjectPlugins {
-    let (enabled, error) = match vibe_plugin::enabled_for(worktree) {
-        Ok(names) => (names, None),
-        Err(e) => (Vec::new(), Some(e.to_string())),
+    let (project, error) = match vibe_plugin::project_for(worktree) {
+        Ok(p) => (p, None),
+        Err(e) => (vibe_plugin::ProjectFile::default(), Some(e.to_string())),
     };
+    let drift = project
+        .enabled
+        .iter()
+        .filter_map(|n| {
+            let installed = set.get(n)?;
+            project.pins.get(n)?.drift(n, &installed.manifest.version)
+        })
+        .collect();
+    let enabled = project.enabled;
     let suggested = set
         .detected_for(worktree)
         .into_iter()
@@ -871,6 +947,7 @@ pub(crate) fn project_plugins(
         enabled,
         suggested,
         error,
+        drift,
     }
 }
 
@@ -891,6 +968,8 @@ pub(crate) fn list(state: &State) -> PluginList {
         projects,
         plugins_dir: dir.display().to_string(),
         wrote_run_profile: None,
+        committed: None,
+        not_committed: None,
     }
 }
 
@@ -921,7 +1000,8 @@ pub(crate) fn remove(state: &State, name: &str) -> Result<PluginList, PluginsErr
     Ok(changed(state))
 }
 
-/// `SetProjectPlugins`: in the project's main checkout.
+/// `SetProjectPlugins`: in the project's main checkout, then committed
+/// there when it is on its default branch ([`commit_project`]).
 pub(crate) fn set_project(
     state: &State,
     project_id: &str,
@@ -932,17 +1012,155 @@ pub(crate) fn set_project(
         .path_of(project_id)
         .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
     let before = vibe_plugin::enabled_for(&path).unwrap_or_default();
-    write_project(&path, enabled)?;
     let set = PluginSet::scan(&plugins_dir(state));
-    let wrote =
-        write_run_scaffold(&set, &path, &before).map(|(plugins, targets)| WroteRunProfile {
-            project_id: project_id.to_string(),
-            plugins,
-            targets,
-        });
+    // Before writing: uncommitted edits of the user's own in our files
+    // mean we don't commit (they'd be swept in).
+    let foreign = foreign_edits(&CliGit, &path);
+    write_project(&path, enabled, &set)?;
+    let wrote = write_run_scaffold(&set, &path, &before);
+    let commit = foreign.and_then(|foreign| {
+        commit_project(
+            &CliGit,
+            &path,
+            &before,
+            wrote.as_ref().map(|w| &w.1),
+            &foreign,
+        )
+    });
     let mut list = changed(state);
-    list.wrote_run_profile = wrote;
+    list.wrote_run_profile = wrote.map(|(plugins, targets)| WroteRunProfile {
+        project_id: project_id.to_string(),
+        plugins,
+        targets,
+    });
+    match commit {
+        Ok(Some((branch, sha))) => {
+            list.committed = Some(PluginsCommit {
+                project_id: project_id.to_string(),
+                branch,
+                sha,
+            })
+        }
+        Ok(None) => {}
+        Err(why) => list.not_committed = Some(why),
+    }
     Ok(list)
+}
+
+/// The text a Vibe IDE before pins wrote to `.vibe/plugins.toml`.
+fn legacy_project_file_text(enabled: &[String]) -> String {
+    let names: Vec<String> = enabled.iter().map(|n| format!("{n:?}")).collect();
+    format!(
+        "# Vibe IDE plugins this project enables (see docs/plugins.md).\n\
+         # Settings -> Plugins edits this file; commit it with the project.\n\
+         enabled = [{}]\n",
+        names.join(", ")
+    )
+}
+
+/// Which of `.vibe/plugins.toml` and `.vibe/run.toml` in the checkout
+/// `dir` have uncommitted changes that Vibe IDE didn't write: a
+/// `plugins.toml` exactly as Settings -> Plugins writes it (now or before
+/// pins) is ours to commit; anything else, and any uncommitted
+/// `run.toml`, is the user's. `Err`: why we can't tell (no repo...).
+fn foreign_edits(git: &impl GitBackend, dir: &Path) -> Result<Vec<&'static str>, String> {
+    let dirty = git
+        .uncommitted_paths(dir)
+        .map_err(|e| format!("git: {e}"))?;
+    let mut out = Vec::new();
+    if dirty.iter().any(|p| p == vibe_plugin::PROJECT_PLUGINS_PATH) {
+        let ours = std::fs::read_to_string(dir.join(vibe_plugin::PROJECT_PLUGINS_PATH))
+            .ok()
+            .zip(vibe_plugin::project_for(dir).ok())
+            .is_some_and(|(text, p)| {
+                text == project_file_text(&p.enabled, &p.pins)
+                    || (p.pins.is_empty() && text == legacy_project_file_text(&p.enabled))
+            });
+        if !ours {
+            out.push(vibe_plugin::PROJECT_PLUGINS_PATH);
+        }
+    }
+    if dirty.iter().any(|p| p == vibe_run::PROFILE_PATH) {
+        out.push(vibe_run::PROFILE_PATH);
+    }
+    Ok(out)
+}
+
+/// The commit message for `.vibe/plugins.toml` going from `before` to
+/// what `dir` enables now (pinned versions in the subject), plus a line
+/// for the `run.toml` targets when one was written.
+fn commit_message(dir: &Path, before: &[String], targets: Option<&Vec<String>>) -> String {
+    let now = vibe_plugin::project_for(dir).unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    for name in now.enabled.iter().filter(|n| !before.contains(n)) {
+        parts.push(match now.pins.get(name) {
+            Some(pin) => format!("enable the {name} plugin {}", pin.version),
+            None => format!("enable the {name} plugin"),
+        });
+    }
+    for name in before.iter().filter(|n| !now.enabled.contains(n)) {
+        parts.push(format!("disable the {name} plugin"));
+    }
+    let mut subject = if parts.is_empty() {
+        "update the project's plugins".to_string()
+    } else {
+        parts.join(", ")
+    };
+    // Sentence case.
+    subject.replace_range(..1, &subject[..1].to_uppercase());
+    let mut message = format!("{subject} (Vibe IDE)\n");
+    if let Some(targets) = targets {
+        message.push_str(&format!(
+            "\nRun targets in {}: {}.\n",
+            vibe_run::PROFILE_PATH,
+            targets.join(", ")
+        ));
+    }
+    message
+}
+
+/// Commit `.vibe/plugins.toml` (and `.vibe/run.toml` when `targets` says
+/// it was just written) in the main checkout `dir`, and nothing else, when
+/// it is on its default branch, not in the middle of a merge or rebase,
+/// and those files hold no edits of the user's (`foreign`). Never pushed.
+/// `Ok(Some((branch, short sha)))`: committed; `Ok(None)`: nothing to
+/// commit; `Err`: why not, for Settings.
+fn commit_project(
+    git: &impl GitBackend,
+    dir: &Path,
+    before: &[String],
+    targets: Option<&Vec<String>>,
+    foreign: &[&str],
+) -> Result<Option<(String, String)>, String> {
+    let git_err = |e: vibe_git::GitError| format!("git: {e}");
+    let Some(branch) = git.current_branch(dir).map_err(git_err)? else {
+        return Err("the main checkout has a detached HEAD".into());
+    };
+    let default = git.default_branch(dir).map_err(git_err)?;
+    if branch != default {
+        return Err(format!(
+            "the main checkout is on {branch}, not the default branch {default}"
+        ));
+    }
+    if let Some(what) = git.operation_in_progress(dir).map_err(git_err)? {
+        return Err(format!("the main checkout is in the middle of {what}"));
+    }
+    if !foreign.is_empty() {
+        return Err(format!(
+            "{} already had uncommitted changes of your own",
+            foreign.join(" and ")
+        ));
+    }
+    let mut paths = Vec::new();
+    if dir.join(vibe_plugin::PROJECT_PLUGINS_PATH).exists() {
+        paths.push(vibe_plugin::PROJECT_PLUGINS_PATH);
+    }
+    if targets.is_some() {
+        paths.push(vibe_run::PROFILE_PATH);
+    }
+    let message = commit_message(dir, before, targets);
+    let sha = git.commit_paths(dir, &paths, &message).map_err(git_err)?;
+    Ok(sha.map(|sha| (branch, sha)))
 }
 
 /// After `.vibe/plugins.toml` changed in `worktree` (it enabled `before`):
@@ -1314,34 +1532,194 @@ mod tests {
     fn project_plugins_toml_is_written() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path();
+        let set = PluginSet::default();
         // Nothing to enable and no file: nothing written.
-        write_project(wt, &[]).unwrap();
+        assert!(!write_project(wt, &[], &set).unwrap());
         assert!(!wt.join(".vibe").exists());
 
-        write_project(wt, &["unity".into(), "hello".into(), "unity".into()]).unwrap();
+        assert!(
+            write_project(wt, &["unity".into(), "hello".into(), "unity".into()], &set).unwrap()
+        );
         let path = wt.join(vibe_plugin::PROJECT_PLUGINS_PATH);
         assert_eq!(
             vibe_plugin::enabled_for(wt).unwrap(),
             vec!["unity".to_string(), "hello".into()]
         );
         assert!(std::fs::read_to_string(&path).unwrap().starts_with('#'));
+        // Not installed: nothing to pin.
+        assert!(vibe_plugin::project_for(wt).unwrap().pins.is_empty());
 
-        write_project(wt, &[]).unwrap();
+        assert!(write_project(wt, &[], &set).unwrap());
         assert!(vibe_plugin::enabled_for(wt).unwrap().is_empty());
         assert!(path.exists(), "kept, now empty: the change shows up");
+        assert!(!write_project(wt, &[], &set).unwrap(), "unchanged");
 
         assert_eq!(
-            write_project(wt, &["../x".into()]).unwrap_err().0,
+            write_project(wt, &["../x".into()], &set).unwrap_err().0,
             ErrorCode::InvalidRequest
         );
 
         // A broken hand-edited file is left alone.
         std::fs::write(&path, "enabled = [\"a\"\nmine = 1\n").unwrap();
-        let (code, msg) = write_project(wt, &["hello".into()]).unwrap_err();
+        let (code, msg) = write_project(wt, &["hello".into()], &set).unwrap_err();
         assert_eq!(code, ErrorCode::Conflict, "{msg}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "enabled = [\"a\"\nmine = 1\n"
+        );
+    }
+
+    #[test]
+    fn newly_enabled_plugins_are_pinned_and_others_keep_their_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("plugins");
+        for (name, version) in [("hello", "0.1.0"), ("other", "2.0.0")] {
+            std::fs::create_dir_all(plugins.join(name)).unwrap();
+            std::fs::write(
+                plugins.join(name).join("plugin.toml"),
+                format!("schema = 1\nname = \"{name}\"\nversion = \"{version}\"\n"),
+            )
+            .unwrap();
+        }
+        write_source(
+            &plugins.join("hello"),
+            &SourceRecord {
+                source: "https://example.com/hello \"q\"".into(),
+                commit: Some("abc1234".into()),
+            },
+        )
+        .unwrap();
+        let wt = tmp.path().join("proj");
+        std::fs::create_dir_all(&wt).unwrap();
+        let set = PluginSet::scan(&plugins);
+
+        write_project(&wt, &["hello".into()], &set).unwrap();
+        let p = vibe_plugin::project_for(&wt).unwrap();
+        let pin = &p.pins["hello"];
+        assert_eq!(pin.version, "0.1.0");
+        assert_eq!(pin.commit.as_deref(), Some("abc1234"));
+        assert_eq!(
+            pin.source.as_deref(),
+            Some("https://example.com/hello \"q\"")
+        );
+        let at = pin.enabled_at.clone().expect("enabled_at");
+        // RFC 3339 with Chicago's offset (CST or CDT).
+        assert!(at.ends_with("-06:00") || at.ends_with("-05:00"), "{at}");
+        assert_eq!(at.len(), "2026-12-22T14:03:11-06:00".len(), "{at}");
+
+        // Pretend it was enabled long ago; enabling another plugin keeps it.
+        let text = std::fs::read_to_string(wt.join(vibe_plugin::PROJECT_PLUGINS_PATH)).unwrap();
+        let old = text.replace(&at, "2020-01-01T00:00:00-06:00");
+        std::fs::write(wt.join(vibe_plugin::PROJECT_PLUGINS_PATH), &old).unwrap();
+        write_project(&wt, &["hello".into(), "other".into()], &set).unwrap();
+        let p = vibe_plugin::project_for(&wt).unwrap();
+        assert_eq!(
+            p.pins["hello"].enabled_at.as_deref(),
+            Some("2020-01-01T00:00:00-06:00")
+        );
+        assert_eq!(p.pins["other"].version, "2.0.0");
+        assert_eq!(p.pins["other"].commit, None);
+        assert_eq!(p.pins["other"].source, None);
+
+        // Disabling drops the pin; enabling again re-pins it.
+        write_project(&wt, &["other".into()], &set).unwrap();
+        let p = vibe_plugin::project_for(&wt).unwrap();
+        assert_eq!(p.pins.keys().collect::<Vec<_>>(), ["other"]);
+        write_project(&wt, &["other".into(), "hello".into()], &set).unwrap();
+        let p = vibe_plugin::project_for(&wt).unwrap();
+        assert_ne!(
+            p.pins["hello"].enabled_at.as_deref(),
+            Some("2020-01-01T00:00:00-06:00")
+        );
+    }
+
+    #[test]
+    fn commits_are_skipped_with_a_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        sh_git(dir, &["init", "-q", "-b", "master"]);
+        sh_git(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let path = dir.join(vibe_plugin::PROJECT_PLUGINS_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // A file Vibe IDE wrote (before pins too) is ours to commit.
+        std::fs::write(&path, legacy_project_file_text(&["unity".into()])).unwrap();
+        assert!(foreign_edits(&CliGit, dir).unwrap().is_empty());
+        write_project(
+            dir,
+            &["unity".into(), "godot".into()],
+            &PluginSet::default(),
+        )
+        .unwrap();
+        assert!(foreign_edits(&CliGit, dir).unwrap().is_empty());
+        // A hand edit isn't.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("# mine\n{text}")).unwrap();
+        assert_eq!(
+            foreign_edits(&CliGit, dir).unwrap(),
+            [vibe_plugin::PROJECT_PLUGINS_PATH]
+        );
+        let why = commit_project(
+            &CliGit,
+            dir,
+            &[],
+            None,
+            &[vibe_plugin::PROJECT_PLUGINS_PATH],
+        )
+        .unwrap_err();
+        assert!(why.contains("uncommitted changes of your own"), "{why}");
+
+        sh_git(dir, &["checkout", "-q", "-b", "feature"]);
+        let why = commit_project(&CliGit, dir, &[], None, &[]).unwrap_err();
+        assert_eq!(
+            why,
+            "the main checkout is on feature, not the default branch master"
+        );
+        sh_git(dir, &["checkout", "-q", "--detach"]);
+        let why = commit_project(&CliGit, dir, &[], None, &[]).unwrap_err();
+        assert_eq!(why, "the main checkout has a detached HEAD");
+
+        // Not a repository at all.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(
+            foreign_edits(&CliGit, plain.path())
+                .unwrap_err()
+                .starts_with("git: ")
+        );
+    }
+
+    #[test]
+    fn commit_messages_name_the_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pins = BTreeMap::from([(
+            "godot".to_string(),
+            Pin {
+                version: "0.1.0".into(),
+                ..Pin::default()
+            },
+        )]);
+        std::fs::create_dir_all(dir.join(".vibe")).unwrap();
+        std::fs::write(
+            dir.join(vibe_plugin::PROJECT_PLUGINS_PATH),
+            project_file_text(&["godot".into()], &pins),
+        )
+        .unwrap();
+        assert_eq!(
+            commit_message(dir, &[], None),
+            "Enable the godot plugin 0.1.0 (Vibe IDE)\n"
+        );
+        assert_eq!(
+            commit_message(
+                dir,
+                &["godot".into(), "unity".into()],
+                Some(&vec!["editor".into(), "play".into()])
+            ),
+            "Disable the unity plugin (Vibe IDE)\n\nRun targets in .vibe/run.toml: editor, play.\n"
+        );
+        assert_eq!(
+            commit_message(dir, &["godot".into()], None),
+            "Update the project's plugins (Vibe IDE)\n"
         );
     }
 
@@ -1360,7 +1738,7 @@ mod tests {
         std::fs::write(wt.join("hello.txt"), "hi").unwrap();
         let p = project_plugins(&set, "p", "proj", &wt);
         assert_eq!(p.suggested, vec!["hello".to_string()]);
-        write_project(&wt, &["hello".into()]).unwrap();
+        write_project(&wt, &["hello".into()], &set).unwrap();
         let p = project_plugins(&set, "p", "proj", &wt);
         assert!(p.suggested.is_empty());
         assert_eq!(p.enabled, vec!["hello".to_string()]);
@@ -1459,7 +1837,7 @@ mod tests {
         let game = tmp.path().join("game");
         std::fs::create_dir_all(game.join("ProjectSettings")).unwrap();
         std::fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "x").unwrap();
-        write_project(&game, &["unity".into()]).unwrap();
+        write_project(&game, &["unity".into()], &set).unwrap();
         let (by, targets) = write_run_scaffold(&set, &game, &[]).unwrap();
         assert_eq!(by, ["unity"]);
         assert_eq!(

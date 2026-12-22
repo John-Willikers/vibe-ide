@@ -10,7 +10,8 @@
 //! - [`PluginSet::scan`] loads every plugin under `<state_dir>/plugins/`,
 //!   keeping broken ones next to their error.
 //! - [`enabled_for`] reads a project's committed [`PROJECT_PLUGINS_PATH`]
-//!   (`.vibe/plugins.toml`): the plugins that project turns on;
+//!   (`.vibe/plugins.toml`): the plugins that project turns on
+//!   ([`project_for`] adds the versions they were pinned at);
 //!   [`plugins_root`] picks a session worktree's own file or else the main
 //!   checkout's.
 //!
@@ -27,7 +28,9 @@ pub use manifest::{
     AgentPreset, Check, CheckSpec, Detect, Install, Manifest, Plugin, Requirement, RunModule,
     RunOn, Template, is_valid_name, is_valid_param, is_valid_target_name,
 };
-pub use project::{enabled_for, parse_enabled, plugins_root};
+pub use project::{
+    Pin, ProjectFile, enabled_for, parse_enabled, parse_project, plugins_root, project_for,
+};
 pub use set::{BrokenPlugin, Enabled, PluginSet};
 
 /// The manifest at the root of a plugin folder.
