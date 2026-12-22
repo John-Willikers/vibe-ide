@@ -496,6 +496,8 @@ fn client_samples() -> Vec<ClientMsg> {
             issue_number: 10,
             mode: IssueSessionMode::PerChild,
         },
+        ClientMsg::WatchSystem { on: true },
+        ClientMsg::WatchSystem { on: false },
     ]
 }
 
@@ -1252,6 +1254,63 @@ fn server_samples() -> Vec<ServerMsg> {
         health_checked: true,
         error: None,
     })));
+    v.push(ServerMsg::SystemStats(Box::default()));
+    v.push(ServerMsg::SystemStats(Box::new(SystemStats {
+        sampled_at: 1_766_400_000_000,
+        host: HostStats {
+            cpu_bp: 2300,
+            cores: 8,
+            load_avg: Some([152, 98, 40]),
+            mem_total: 16 << 30,
+            mem_used: 9 << 30,
+            swap_total: 2 << 30,
+            swap_used: 0,
+            disk: Some(DiskStats {
+                mount: "/".into(),
+                total: 500 << 30,
+                used: 200 << 30,
+            }),
+        },
+        groups: vec![
+            ProcGroup {
+                kind: ProcGroupKind::Daemon,
+                label: "vibed".into(),
+                cpu_bp: 12,
+                rss: 40 << 20,
+                procs: 1,
+            },
+            ProcGroup {
+                kind: ProcGroupKind::Session {
+                    session_id: "s1".into(),
+                },
+                label: "fix-login".into(),
+                cpu_bp: 800,
+                rss: 300 << 20,
+                procs: 4,
+            },
+            ProcGroup {
+                kind: ProcGroupKind::Other,
+                label: "Other".into(),
+                cpu_bp: 0,
+                rss: 5 << 20,
+                procs: 1,
+            },
+        ],
+        top: vec![ProcStat {
+            pid: 4242,
+            name: "claude".into(),
+            cpu_bp: 700,
+            rss: 250 << 20,
+        }],
+        containers: vec![ContainerStat {
+            name: "vibe-run-s1".into(),
+            session_id: Some("s1".into()),
+            label: "fix-login".into(),
+            cpu_bp: 150,
+            mem: 120 << 20,
+            mem_limit: 16 << 30,
+        }],
+    })));
     v
 }
 
@@ -1670,8 +1729,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_25() {
-    assert_eq!(PROTOCOL_VERSION, 25);
+fn protocol_version_is_26() {
+    assert_eq!(PROTOCOL_VERSION, 26);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

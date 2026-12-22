@@ -339,6 +339,26 @@ impl Default for UsageSettings {
     }
 }
 
+/// The system-resources pill in the top bar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemSettings {
+    /// Show server CPU/RAM in the top bar (the daemon samples only while
+    /// it's shown).
+    pub show_pill: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            show_pill: true,
+            extra: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -356,6 +376,7 @@ pub struct Settings {
     pub sessions: SessionSettings,
     pub updates: UpdateSettings,
     pub usage: UsageSettings,
+    pub system: SystemSettings,
     /// Set just before the app quits to install an update: the next
     /// launch connects straight back to this host (and clears it).
     pub resume_after_update: Option<HostChoice>,
@@ -739,6 +760,18 @@ mod tests {
         // System wins over a name an older GUI left behind.
         let a = appearance(r#"{"appearance": {"theme": "system", "theme_name": "Monokai Pro"}}"#);
         assert_eq!(a.theme_name(true), crate::themes::VIBE_DARK);
+    }
+
+    #[test]
+    fn system_settings_default_on() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.system.show_pill);
+        let s: Settings = serde_json::from_str(r#"{"system": {}}"#).unwrap();
+        assert!(s.system.show_pill, "missing keys default");
+        let s: Settings = serde_json::from_str(r#"{"system": {"show_pill": false}}"#).unwrap();
+        assert!(!s.system.show_pill);
+        let back: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 
     #[test]
