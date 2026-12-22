@@ -666,6 +666,9 @@ impl Workspace {
         }
         self.selected = Some(id);
         self.center = Center::Session;
+        if self.mode == MainMode::Plan {
+            self.plan.update(cx, |p, cx| p.hidden(cx));
+        }
         self.mode = MainMode::Sessions;
         self.actions.update(cx, |a, cx| a.set_shown(false, cx));
         self.ensure_explorer(cx);

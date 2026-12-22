@@ -44,7 +44,7 @@ pub enum Scope {
     Global,
     /// Everywhere except a focused terminal (whose keys go to the program).
     App,
-    /// In the chat composer only.
+    /// In a composer (or the chat view around one).
     Chat,
     /// In the file editor only.
     Editor,
@@ -56,7 +56,7 @@ impl Scope {
         match self {
             Scope::Global => None,
             Scope::App => Some("!VibeTerminal"),
-            Scope::Chat => Some("ChatView"),
+            Scope::Chat => Some("ChatView || Composer"),
             Scope::Editor => Some("VibeEditor"),
         }
     }
@@ -149,6 +149,8 @@ commands! {
     SwitchTheme = "Theme: Switch…", "General", App, "", "", true;
     /// The project's Plan tab (issue planner); again: back to the sessions.
     ShowPlan = "Plan: open the Plan tab", "View", App, "", "", true;
+    /// The Plan tab's New idea dialog (text, pictures, files, dictation).
+    NewIdea = "Plan: new idea", "View", App, "ctrl-alt-i", "cmd-alt-i", true;
     /// The project's open GitHub issues.
     ShowIssues = "Issues: open the issue list", "View", App, "", "", true;
     /// The project's GitHub Actions runs.
@@ -739,6 +741,8 @@ mod tests {
         assert_eq!(terminal_reserved(&effective(Os::Other, &o)).len(), 2);
         assert_eq!(Scope::App.context(), Some("!VibeTerminal"));
         assert_eq!(Scope::Global.context(), None);
+        assert_eq!(Scope::Chat.context(), Some("ChatView || Composer"));
+        assert!(gpui::KeyBindingContextPredicate::parse("ChatView || Composer").is_ok());
     }
 
     /// Global defaults never take a key terminal programs use (readline's

@@ -6,6 +6,8 @@
 //! Render it as the last child of a `relative()` container that fills the
 //! view.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, KeyDownEvent, MouseButton, SharedString, Window,
@@ -20,6 +22,30 @@ pub fn modal<V: 'static>(
     on_cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    scrim(id, card, Rc::new(on_cancel), false, cx)
+}
+
+/// Like [`modal`], and a click outside the card (on the scrim) runs
+/// `on_cancel` too.
+pub fn modal_dismissable<V: 'static>(
+    id: &'static str,
+    card: impl IntoElement,
+    on_cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    scrim(id, card, Rc::new(on_cancel), true, cx)
+}
+
+type Cancel<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
+
+fn scrim<V: 'static>(
+    id: &'static str,
+    card: impl IntoElement,
+    on_cancel: Cancel<V>,
+    outside_cancels: bool,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let on_escape = on_cancel.clone();
     div()
         .id(id)
         .absolute()
@@ -30,14 +56,31 @@ pub fn modal<V: 'static>(
         .bg(gpui::black().opacity(0.55))
         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.key == "escape" {
-                on_cancel(this, window, cx);
+                on_escape(this, window, cx);
                 cx.stop_propagation();
             }
         }))
+        .when(outside_cancels, |el| {
+            el.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| on_cancel(this, window, cx)),
+            )
+        })
         // Clicks on the scrim must not reach what is underneath.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(card)
+        .map(|el| {
+            if outside_cancels {
+                // A click inside the card is not a click outside.
+                el.child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card),
+                )
+            } else {
+                el.child(card)
+            }
+        })
         .into_any_element()
 }
 

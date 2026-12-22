@@ -1046,9 +1046,25 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let ideas = plans::list_inbox(state, &project_id)?;
             ServerMsg::Inbox { project_id, ideas }
         }
-        ClientMsg::AddIdea { project_id, text } => {
-            let ideas = plans::add_idea(state, &project_id, &text)?;
+        ClientMsg::AddIdea {
+            project_id,
+            text,
+            attachments,
+        } => {
+            let ideas = plans::add_idea(state, &project_id, &text, attachments)?;
             ServerMsg::Inbox { project_id, ideas }
+        }
+        ClientMsg::GetIdeaAttachment {
+            project_id,
+            idea_id,
+            name,
+        } => {
+            let (bytes, is_binary) = plans::idea_attachment(state, &project_id, &idea_id, &name)?;
+            ServerMsg::FileContent {
+                path: name,
+                bytes,
+                is_binary,
+            }
         }
         ClientMsg::DeleteIdea {
             project_id,

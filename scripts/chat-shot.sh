@@ -178,15 +178,23 @@ say() { # type a message into the composer and send it
 # at y 106; the Console | Chat toggle sits left of the branch name.
 HEADER_Y=66
 TABS_Y=106
-CHAT_X=${CHAT_X:-1225}
+CHAT_X=${CHAT_X:-1152}
 COMPOSER_X=900              # the composer's text area (y 908)
 COMPOSER_Y=908
 
+# The throwaway HOME has no Claude login: Server setup opens once the
+# readiness check is back; close it (again after opening the project, in
+# case it came late: the spot is an empty part of the session tab row there).
+sleep 3
+click 1552 97
+sleep 1
 click 360 285               # the demo card
 for _ in $(seq 50); do      # until the workspace shows (its ＋)
   sleep 0.3
   [ -d "$PROJECTS/demo" ] && grep -q '"demo"' "$STATE"/*.json 2>/dev/null && break
 done
+sleep 3
+click 1552 97
 sleep "$WAIT"
 worktrees() { { find "$PROJECTS/.worktrees/demo" -mindepth 1 -maxdepth 1 -type d 2>/dev/null || true; } | wc -l; }
 for _ in 1 2 3; do

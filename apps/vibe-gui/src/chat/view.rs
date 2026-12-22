@@ -1,29 +1,26 @@
 //! The chat view entity: one per session, kept alive next to its
 //! terminal. It owns the session's [`ChatLog`], keeps it in sync with the
-//! daemon (history pages, live `ChatEvent`s, gaps, reconnects), and the
-//! composer's state (draft, attachments, voice). Drawing is split into
-//! [`super::render`] (the message list) and [`super::composer`].
+//! daemon (history pages, live `ChatEvent`s, gaps, reconnects), and sends
+//! what its [`Composer`] submits (uploads + `ChatSend`). Drawing is split
+//! into [`super::render`] (the message list) and [`super::frame`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyWindowHandle, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Image, ImageFormat,
-    SharedString, Subscription, Task, Window,
+    AnyWindowHandle, Context, Entity, EventEmitter, FocusHandle, Image, ImageFormat, SharedString,
+    Subscription, Task, Window,
 };
 use gpui_component::{
-    WindowExt,
-    input::{InputEvent, TextareaState},
-    message_scroller::MessageScrollerState,
-    notification::Notification,
+    WindowExt, message_scroller::MessageScrollerState, notification::Notification,
 };
 use vibe_proto::{ChatEntry, ChatEvent, ClientMsg, ContentBlock, FileScope, ServerMsg};
 
 use super::attach::{self, Plan};
-use super::logic::{self, EnterAction};
+use super::composer::{Attachment, Composer, ComposerEvent, ComposerOptions, ComposerStatus};
+use super::logic;
 use super::model::{ChatLog, Push, Rebuilt};
-use super::voice_ui::VoiceUi;
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
 
@@ -46,18 +43,6 @@ pub enum ChatViewEvent {
     StayInChat,
     /// A send (uploads + `ChatSend`) finished, taken or not.
     SendFinished,
-}
-
-/// A file or image waiting in the composer.
-pub(super) struct Attachment {
-    pub id: u64,
-    pub name: String,
-    pub bytes: Arc<Vec<u8>>,
-    pub plan: Plan,
-    /// An image (shown as a thumbnail).
-    pub is_image: bool,
-    /// The downscaled thumbnail, once made.
-    pub thumb: Option<Arc<Image>>,
 }
 
 /// An attachment on its way: inline image (`inline` media type) or upload.
@@ -108,11 +93,10 @@ pub struct ChatView {
     pub(super) summaries:
         std::cell::RefCell<HashMap<String, (usize, std::rc::Rc<super::tools::ToolSummary>)>>,
     // ---- composer ----
-    /// Created on first render (it needs a window).
-    pub(super) input: Option<Entity<TextareaState>>,
-    pub(super) attachments: Vec<Attachment>,
-    pub(super) next_attachment: u64,
-    pub(super) pasted: usize,
+    /// The textarea, attachments and voice.
+    pub(super) composer: Entity<Composer>,
+    /// The composer's events (needs a window: made on first render).
+    pub(super) composer_sub: Option<Subscription>,
     /// Uploads + ChatSend in flight.
     pub(super) sending: bool,
     pub(super) stopping: bool,
@@ -126,11 +110,7 @@ pub struct ChatView {
     pub(super) permissions: Vec<super::permissions::PendingAsk>,
     /// The session has a console to switch to (not Plan threads, spikes).
     pub(super) has_console: bool,
-    pub(super) voice: VoiceUi,
     pub(super) focus: FocusHandle,
-    pub(super) focus_pending: bool,
-    /// Last time the view was drawn (a hidden chat stops recording).
-    pub(super) drawn_at: std::time::Instant,
     pub(super) _subs: Vec<Subscription>,
     pub(super) _tasks: Vec<Task<()>>,
 }
@@ -159,6 +139,31 @@ impl ChatView {
             }
             cx.notify();
         });
+        let composer = cx.new(|cx| {
+            let mut c = Composer::new(
+                ComposerOptions {
+                    placeholder: "Message Claude…  (drop files or paste images to attach)".into(),
+                    // Files dropped anywhere on the chat attach.
+                    accept_drops: false,
+                    ..ComposerOptions::default()
+                },
+                cx,
+            );
+            c.set_backend(backend.clone());
+            c.request_focus(cx);
+            c
+        });
+        let me = cx.weak_entity();
+        composer.update(cx, |c, _| {
+            let chat = me.clone();
+            c.set_tidy_context(move |cx| {
+                chat.upgrade()
+                    .map(|c| c.read(cx).log.transcript().last_assistant_text())
+                    .unwrap_or_default()
+            });
+            let chat = me.clone();
+            c.set_trailing(move |_, cx| chat.upgrade()?.read(cx).render_stop(chat.clone()));
+        });
         let mut view = Self {
             session_id,
             worktree,
@@ -175,10 +180,8 @@ impl ChatView {
             thumbs: HashMap::new(),
             pending_remeasure: Default::default(),
             summaries: Default::default(),
-            input: None,
-            attachments: Vec::new(),
-            next_attachment: 0,
-            pasted: 0,
+            composer,
+            composer_sub: None,
             sending: false,
             stopping: false,
             stop_guard: logic::StopGuard::default(),
@@ -186,10 +189,7 @@ impl ChatView {
             switch_after_turn: false,
             permissions: Vec::new(),
             has_console: true,
-            voice: VoiceUi::default(),
             focus: cx.focus_handle(),
-            focus_pending: true,
-            drawn_at: std::time::Instant::now(),
             _subs: vec![sub],
             _tasks: Vec::new(),
         };
@@ -257,7 +257,7 @@ impl ChatView {
         }
         if !active {
             self.log.begin_sync();
-            self.cancel_voice(cx);
+            self.composer.update(cx, |c, cx| c.cancel_voice(cx));
         }
         cx.notify();
     }
@@ -267,6 +267,8 @@ impl ChatView {
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         self.generation.bump();
         let connected = backend.is_some();
+        self.composer
+            .update(cx, |c, _| c.set_backend(backend.clone()));
         self.backend = backend;
         self.history.loading = false;
         self.history.loading_older = false;
@@ -282,8 +284,13 @@ impl ChatView {
 
     /// Give the composer keyboard focus the next time it is drawn.
     pub fn request_focus(&mut self, cx: &mut Context<Self>) {
-        self.focus_pending = true;
+        self.composer.update(cx, |c, cx| c.request_focus(cx));
         cx.notify();
+    }
+
+    /// The chat's composer.
+    pub fn composer(&self) -> &Entity<Composer> {
+        &self.composer
     }
 
     // ---- history / live events ---------------------------------------------
@@ -540,245 +547,84 @@ impl ChatView {
 
     // ---- composer ----------------------------------------------------------
 
-    /// The composer input, created on first use.
-    pub(super) fn ensure_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
+    /// Listen to the composer (once; its submit needs the window).
+    pub(super) fn ensure_composer_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window.is_none() {
             self.window = Some(window.window_handle());
         }
-        if let Some(i) = &self.input {
-            return i.clone();
-        }
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Message Claude…  (drop files or paste images to attach)")
-                .submit_on_enter(true)
-                .auto_grow(1, 12)
-        });
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { shift, .. } => {
-                    let has = this.has_content(cx);
-                    let connected = this.backend.is_some();
-                    if logic::enter_action(*shift, has, connected, this.sending)
-                        == EnterAction::Send
-                    {
-                        this.send(window, cx);
-                    }
-                }
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        );
-        self._subs.push(sub);
-        self.input = Some(input.clone());
-        input
-    }
-
-    pub(super) fn draft(&self, cx: &gpui::App) -> String {
-        self.input
-            .as_ref()
-            .map(|i| i.read(cx).value().to_string())
-            .unwrap_or_default()
-    }
-
-    pub(super) fn has_content(&self, cx: &gpui::App) -> bool {
-        logic::message_text(&self.draft(cx)).is_some() || !self.attachments.is_empty()
-    }
-
-    /// Add `bytes` named `name` to the composer (validated).
-    pub(super) fn add_attachment(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if let Err(e) = attach::check_count(self.attachments.len()) {
-            self.toast(e.to_string(), cx);
+        if self.composer_sub.is_some() {
             return;
         }
-        let plan = match attach::plan(&name, &bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                self.toast(e.to_string(), cx);
-                return;
+        self.composer_sub = Some(cx.subscribe_in(
+            &self.composer,
+            window,
+            |this, _, ev: &ComposerEvent, window, cx| match ev {
+                ComposerEvent::Submit {
+                    text,
+                    raw,
+                    attachments,
+                } => this.send(text.clone(), raw.clone(), attachments.clone(), window, cx),
+                ComposerEvent::Changed => cx.notify(),
+                ComposerEvent::Error(e) => this.toast(e.clone(), cx),
+            },
+        ));
+    }
+
+    /// What the composer shows for this chat: connected or not, a send in
+    /// flight, a turn running, the hint line.
+    pub(super) fn composer_status(&self, cx: &gpui::App) -> ComposerStatus {
+        let connected = self.backend.is_some();
+        let hint: SharedString = if !connected {
+            "Not connected to vibed: messages can't be sent until it's back.".into()
+        } else {
+            match crate::commands::chord_label(crate::logic::keymap::Command::ToggleChatView, cx)
+                .filter(|_| self.has_console)
+            {
+                Some(k) => {
+                    format!("Enter to send · Shift+Enter for a new line · {k} for the console")
+                        .into()
+                }
+                None => "Enter to send · Shift+Enter for a new line".into(),
             }
         };
-        let is_image = attach::sniff_image(&bytes).is_some();
-        self.next_attachment += 1;
-        let id = self.next_attachment;
-        let bytes = Arc::new(bytes);
-        if is_image {
-            let data = bytes.clone();
-            let job = cx
-                .background_executor()
-                .spawn(async move { attach::thumbnail_png(&data, attach::THUMB_MAX) });
-            cx.spawn(async move |this, cx| {
-                let png = job.await;
-                let _ = this.update(cx, |this, cx| {
-                    if let (Some(png), Some(a)) =
-                        (png, this.attachments.iter_mut().find(|a| a.id == id))
-                    {
-                        a.thumb = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)));
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        ComposerStatus {
+            enabled: connected,
+            busy: self.sending,
+            running: self.is_running(),
+            hint: Some(hint),
         }
-        self.attachments.push(Attachment {
-            id,
-            name,
-            bytes,
-            plan,
-            is_image,
-            thumb: None,
-        });
-        self.focus_pending = true;
-        cx.notify();
     }
 
-    pub(super) fn remove_attachment(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.attachments.retain(|a| a.id != id);
-        cx.notify();
-    }
-
-    /// Read files from disk (dialog, drop) on a background thread, then
-    /// attach them.
-    pub(super) fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move {
-            paths
-                .into_iter()
-                .map(|p| {
-                    let name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "file".into());
-                    let read = match std::fs::metadata(&p) {
-                        Ok(m) if m.is_dir() => Err(format!("{name} is a folder")),
-                        Ok(m) if m.len() > attach::MAX_UPLOAD as u64 => Err(format!(
-                            "{name} is too large ({}; the limit is 8 MB)",
-                            crate::logic::files::size_label(m.len())
-                        )),
-                        Ok(_) => std::fs::read(&p).map_err(|e| format!("{name}: {e}")),
-                        Err(e) => Err(format!("{name}: {e}")),
-                    };
-                    (name, read)
-                })
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |this, cx| {
-            let files = task.await;
-            let _ = this.update(cx, |this, cx| {
-                for (name, read) in files {
-                    match read {
-                        Ok(bytes) => this.add_attachment(name, bytes, cx),
-                        Err(e) => this.toast(e, cx),
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// The 📎 button: the native file dialog.
-    pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let paths = match rx.await {
-                Ok(Ok(Some(paths))) => paths,
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => {
-                    let _ =
-                        this.update(cx, |this, cx| this.toast(format!("File dialog: {e:#}"), cx));
-                    return;
-                }
-            };
-            let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
-        })
-        .detach();
-    }
-
-    /// Files dropped on the chat.
-    pub(super) fn on_drop_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        self.attach_paths(paths.paths().to_vec(), cx);
-    }
-
-    /// The clipboard on paste: images (and copied files) become
-    /// attachments. Returns true when it handled the paste.
-    pub(super) fn on_paste(&mut self, item: &gpui::ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let mut handled = false;
-        for entry in item.entries() {
-            match entry {
-                gpui::ClipboardEntry::Image(img) => {
-                    self.pasted += 1;
-                    handled = true;
-                    if attach::sniff_image(&img.bytes).is_some() {
-                        let name = attach::pasted_name(self.pasted, img.format.mime_type());
-                        self.add_attachment(name, img.bytes.clone(), cx);
-                        continue;
-                    }
-                    // Windows hands screenshots over as a BMP (CF_DIB);
-                    // Claude takes PNG: re-encode off the UI thread.
-                    let n = self.pasted;
-                    let bytes = img.bytes.clone();
-                    let png = cx
-                        .background_executor()
-                        .spawn(async move { attach::to_png(&bytes) });
-                    cx.spawn(async move |this, cx| {
-                        let png = png.await;
-                        let _ = this.update(cx, |this, cx| match png {
-                            Some(png) => {
-                                this.add_attachment(attach::pasted_name(n, "image/png"), png, cx)
-                            }
-                            None => this.toast("Can't read the pasted image.", cx),
-                        });
-                    })
-                    .detach();
-                }
-                gpui::ClipboardEntry::ExternalPaths(p) => {
-                    self.attach_paths(p.paths().to_vec(), cx);
-                    handled = true;
-                }
-                gpui::ClipboardEntry::String(_) => {}
-            }
-        }
-        handled
+    /// Something typed or attached in the composer.
+    pub(super) fn has_content(&self, cx: &gpui::App) -> bool {
+        self.composer.read(cx).has_content(cx)
     }
 
     /// Upload attachments, then `ChatSend` the message. On failure the
     /// draft and attachments come back.
-    pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// (The composer's [`ComposerEvent::Submit`]; a submit while Claude
+    /// tidies a dictation waits in the composer for the clean text.)
+    pub(super) fn send(
+        &mut self,
+        text: Option<String>,
+        raw: String,
+        attachments: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.sending {
-            return;
-        }
-        if matches!(
-            self.voice.state,
-            super::voice_ui::VoiceState::Tidying { .. }
-        ) {
-            // Sent once Claude's clean text is in.
-            self.voice.send_after_tidy = true;
-            cx.notify();
             return;
         }
         let Some(b) = self.backend.clone() else {
             self.toast("Not connected to vibed.", cx);
             return;
         };
-        let raw = self.draft(cx);
-        let text = logic::message_text(&raw);
-        if text.is_none() && self.attachments.is_empty() {
+        if text.is_none() && attachments.is_empty() {
             return;
         }
         // The draft and attachments stay until the daemon took the message
         // (a failed upload or ChatSend keeps them for another try).
         self.guard_stop(cx);
-        let attachments = &self.attachments;
         let sent_ids: Vec<u64> = attachments.iter().map(|a| a.id).collect();
         self.sending = true;
         cx.notify();
@@ -853,12 +699,8 @@ impl ChatView {
                         // while): Stop waits from here.
                         this.guard_stop(cx);
                         // Clear what was sent (not what was typed since).
-                        if this.draft(cx) == raw
-                            && let Some(i) = &this.input
-                        {
-                            i.update(cx, |i, cx| i.set_value("", window, cx));
-                        }
-                        this.attachments.retain(|a| !sent_ids.contains(&a.id));
+                        this.composer
+                            .update(cx, |c, cx| c.clear_submitted(&raw, &sent_ids, window, cx));
                         this.jump_to_latest(cx);
                     }
                     Err(e) => {
@@ -954,33 +796,8 @@ impl ChatView {
     /// Insert a snippet (a file reference, code) at the composer's cursor
     /// on lines of its own, and focus the composer.
     pub fn insert_snippet(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.ensure_input(window, cx);
-        let (before, after) = {
-            let i = input.read(cx);
-            let v = i.value();
-            let at = i.cursor().min(v.len());
-            (
-                v.get(..at).unwrap_or_default().to_string(),
-                v.get(at..).unwrap_or_default().to_string(),
-            )
-        };
-        let lead = if before.is_empty() || before.ends_with("\n\n") {
-            ""
-        } else if before.ends_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        };
-        let tail = if after.is_empty() || after.starts_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        };
-        let ins = format!("{lead}{text}{tail}");
-        input.update(cx, |i, cx| {
-            i.insert(ins, window, cx);
-            i.focus(window, cx);
-        });
+        self.composer
+            .update(cx, |c, cx| c.insert_snippet(text, window, cx));
         cx.notify();
     }
 
@@ -1008,7 +825,8 @@ impl ChatView {
     }
 
     pub fn preview_attach(&mut self, name: &str, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        self.add_attachment(name.to_string(), bytes, cx);
+        self.composer
+            .update(cx, |c, cx| c.add_attachment(name.to_string(), bytes, cx));
     }
 
     /// Expand a card: `tool:<id>`, `sub:<id>`, `more:<id>`, `think:<msg>:<part>`.
@@ -1019,17 +837,14 @@ impl ChatView {
     }
 
     pub fn preview_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.ensure_input(window, cx);
-        input.update(cx, |i, cx| {
-            i.set_value(text.to_string(), window, cx);
-            // As if typed: the cursor at the end.
-            i.set_selected_range(text.len()..text.len(), cx);
-        });
+        // As if typed: the cursor at the end.
+        self.composer
+            .update(cx, |c, cx| c.set_text(text, window, cx));
         cx.notify();
     }
 
     pub fn preview_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_voice(window, cx);
+        self.composer.update(cx, |c, cx| c.toggle_voice(window, cx));
     }
 
     /// Show a voice step that never ends (the status line's timer runs).
@@ -1039,7 +854,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.preview_voice_step(step, window, cx);
+        self.composer
+            .update(cx, |c, cx| c.preview_voice_step(step, window, cx));
     }
 
     /// Show the composer downloading `kind` (see
@@ -1050,13 +866,16 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.preview_voice_downloading(kind, window, cx);
+        self.composer
+            .update(cx, |c, cx| c.preview_voice_downloading(kind, window, cx));
     }
 
     /// Show a voice error.
     pub fn preview_voice_error(&mut self, msg: &str, cx: &mut Context<Self>) {
-        self.voice.error = Some(msg.to_string().into());
-        cx.notify();
+        self.composer.update(cx, |c, cx| {
+            c.voice.error = Some(msg.to_string().into());
+            cx.notify();
+        });
     }
 
     pub fn preview_scroll_top(&mut self, cx: &mut Context<Self>) {

@@ -1163,6 +1163,7 @@ impl VibeApp {
             | Command::ExplorerShowMaster
             | Command::ExplorerFollowSession
             | Command::ShowPlan
+            | Command::NewIdea
             | Command::ShowIssues
             | Command::ShowActions
             | Command::CreateGitHubRepo => ws.is_some(),
@@ -1275,6 +1276,11 @@ impl VibeApp {
                         };
                         ws.show_mode(to, cx)
                     });
+                }
+            }
+            Command::NewIdea => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| ws.new_idea(cx));
                 }
             }
             Command::CreateGitHubRepo => {
@@ -1800,6 +1806,7 @@ fn command_icon(c: Command) -> Lucide {
         Command::ExplorerFollowSession => Lucide::GitBranch,
         Command::SwitchTheme => Lucide::Palette,
         Command::ShowPlan => Lucide::Map,
+        Command::NewIdea => Lucide::Lightbulb,
         Command::ShowIssues => Lucide::CircleDot,
         Command::ShowActions => Lucide::Workflow,
         Command::CreateGitHubRepo => Lucide::Github,
@@ -2002,6 +2009,7 @@ macro_rules! with_command_actions {
             cmds::ExplorerFollowSession => ExplorerFollowSession,
             cmds::SwitchTheme => SwitchTheme,
             cmds::ShowPlan => ShowPlan,
+            cmds::NewIdea => NewIdea,
             cmds::ShowIssues => ShowIssues,
             cmds::ShowActions => ShowActions,
             cmds::CreateGitHubRepo => CreateGitHubRepo,

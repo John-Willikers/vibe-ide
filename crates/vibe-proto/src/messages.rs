@@ -465,11 +465,25 @@ pub enum ClientMsg {
     ListInbox {
         project_id: String,
     },
-    /// Add a one-line idea to the inbox. Replies [`ServerMsg::Inbox`]
-    /// (also pushed to every connection).
+    /// Add an idea to the inbox, with files and pictures (protocol 27; at
+    /// most [`attach::MAX_ATTACHMENTS`](crate::attach::MAX_ATTACHMENTS) of
+    /// up to [`attach::MAX_ATTACHMENT`](crate::attach::MAX_ATTACHMENT)
+    /// bytes, and the whole message must fit in one frame). The text may
+    /// be empty when there is at least one attachment. Replies
+    /// [`ServerMsg::Inbox`] (also pushed to every connection).
     AddIdea {
         project_id: String,
         text: String,
+        #[serde(default)]
+        attachments: Vec<IdeaUpload>,
+    },
+    /// One attachment of an inbox idea (e.g. to draw a thumbnail). Replies
+    /// [`ServerMsg::FileContent`] with `path` = `name`; `NotFound` if the
+    /// idea or the file is gone.
+    GetIdeaAttachment {
+        project_id: String,
+        idea_id: String,
+        name: String,
     },
     /// Remove an idea from the inbox. Replies [`ServerMsg::Inbox`] (also
     /// pushed).
@@ -1357,7 +1371,7 @@ pub struct PlanState {
     pub rev: u64,
 }
 
-/// A one-line idea waiting in a project's inbox.
+/// An idea waiting in a project's inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxIdea {
     pub id: String,
@@ -1366,6 +1380,30 @@ pub struct InboxIdea {
     pub created_at: i64,
     /// The Plan thread it was picked up in.
     pub thread_id: Option<String>,
+    /// Its files, in the order they were added (protocol 27).
+    #[serde(default)]
+    pub attachments: Vec<IdeaAttachment>,
+}
+
+/// A file stored with an inbox idea (fetch it with
+/// [`ClientMsg::GetIdeaAttachment`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaAttachment {
+    /// The stored (sanitized, unique within the idea) file name.
+    pub name: String,
+    /// Bytes.
+    pub size: u64,
+    /// Set for images Claude accepts (PNG, JPEG, GIF, WebP).
+    pub media_type: Option<String>,
+}
+
+/// A file sent with [`ClientMsg::AddIdea`]. The daemon sanitizes and
+/// de-duplicates `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaUpload {
+    pub name: String,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 /// How [`ClientMsg::StartIssueSession`] splits an epic.
