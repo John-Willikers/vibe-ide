@@ -10,6 +10,7 @@
 //! - [`events`]: batching daemon events into one UI update;
 //! - [`project_list`]: the Project list screen;
 //! - [`plan_view`]: the issue planner's Plan tab and Issues view;
+//! - [`actions_view`]: the project's GitHub Actions runs;
 //! - [`terminal`]: the live session terminal (Task 2.4);
 //! - [`logic`]: pure helpers (filtering, labels), unit tested;
 //! - [`badges`]: agent badges and pulsing dots (hook telemetry);
@@ -20,6 +21,7 @@
 //!   [`palette`]: the command palette and file finder;
 //! - [`updates`]: new builds from the server, the update pill and install.
 
+pub mod actions_view;
 pub mod app;
 pub mod app_icon;
 pub mod app_settings;

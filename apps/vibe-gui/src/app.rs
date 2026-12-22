@@ -1069,6 +1069,7 @@ impl VibeApp {
             | Command::ExplorerFollowSession
             | Command::ShowPlan
             | Command::ShowIssues
+            | Command::ShowActions
             | Command::CreateGitHubRepo => ws.is_some(),
             Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
                 ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
@@ -1163,12 +1164,12 @@ impl VibeApp {
                     ws.update(cx, |ws, cx| ws.toggle_explorer(cx));
                 }
             }
-            Command::ShowPlan | Command::ShowIssues => {
+            Command::ShowPlan | Command::ShowIssues | Command::ShowActions => {
                 if let Some(ws) = need_ws(self, window, cx) {
-                    let want = if cmd == Command::ShowPlan {
-                        MainMode::Plan
-                    } else {
-                        MainMode::Issues
+                    let want = match cmd {
+                        Command::ShowPlan => MainMode::Plan,
+                        Command::ShowIssues => MainMode::Issues,
+                        _ => MainMode::Actions,
                     };
                     ws.update(cx, |ws, cx| {
                         // Again: back to the sessions.
@@ -1676,6 +1677,7 @@ fn command_icon(c: Command) -> Lucide {
         Command::SwitchTheme => Lucide::Palette,
         Command::ShowPlan => Lucide::Map,
         Command::ShowIssues => Lucide::CircleDot,
+        Command::ShowActions => Lucide::Workflow,
         Command::CreateGitHubRepo => Lucide::Github,
     }
 }
@@ -1817,6 +1819,7 @@ macro_rules! with_command_actions {
             cmds::SwitchTheme => SwitchTheme,
             cmds::ShowPlan => ShowPlan,
             cmds::ShowIssues => ShowIssues,
+            cmds::ShowActions => ShowActions,
             cmds::CreateGitHubRepo => CreateGitHubRepo,
         )
     };
