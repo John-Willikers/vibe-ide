@@ -299,7 +299,8 @@ merge_lines() {
   added=0
   missing=$(while IFS= read -r line; do
     line=$(printf '%s' "$line" | tr -d '\r')
-    case "$line" in ''|'#'*) continue ;; esac
+    # ("(pattern)": macOS's bash 3.2 can't parse a bare one inside $(...).)
+    case "$line" in (''|'#'*) continue ;; esac
     tr -d '\r' < "$dest" | grep -qxF -- "$line" || printf '%s\n' "$line"
   done < "$tpl")
   if [ -n "$missing" ]; then
