@@ -5,7 +5,9 @@
 //! tool use), a tool result and a `result`. A message containing "slow"
 //! instead streams some text and waits for the interrupt control request;
 //! one containing "gated" streams some text and answers once the file
-//! `release` exists.
+//! `release` exists; one containing "serve" starts a background shell
+//! (`background_tasks_changed` with a `local_bash`) that reports its exit
+//! once the file `shell-done` exists.
 //! `--resume` of a session it never started fails like Claude does. Every
 //! start is appended to `argv.log` and every stdin line to `stdin.log`.
 #![cfg(unix)]
@@ -81,6 +83,12 @@ while IFS= read -r line; do
       echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":null}'
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":5,"num_turns":1}'
       continue ;;
+  esac
+  case "$line" in
+    *serve*)
+      echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"npm run dev"}]}'
+      ( while [ ! -f "$D/shell-done" ]; do sleep 0.05; done
+        echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}' ) & ;;
   esac
   reply=pong
   case "$line" in *'"type":"image"'*) reply="IMAGE_OK" ;; esac
@@ -881,6 +889,36 @@ async fn chat_process_crash_is_reported() {
     w.until("idle", |s| s.status == SessionStatus::Idle).await;
     send(&c, &sid, text("ping")).await.unwrap();
     assert_eq!(w.turn(1).await.text, "pong");
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// A turn that leaves a background shell running ends in Standby; a
+/// message from there works as from Idle; the shell's exit makes it Idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_shells_keep_a_chat_session_in_standby() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon).await;
+    let sid = info.id.clone();
+    w.output("CONSOLE:").await;
+    switch(&c, &sid, ViewMode::Chat).await;
+    send(&c, &sid, text("serve the app")).await.unwrap();
+    w.turn(1).await;
+    w.until("standby", |s| {
+        s.status == SessionStatus::Standby { shells: 1 }
+    })
+    .await;
+    // A message in Standby goes straight through and gets its turn.
+    send(&c, &sid, text("and then?")).await.unwrap();
+    let r = w.turn(2).await;
+    assert_eq!(r.text, "pong");
+    w.until("standby again", |s| {
+        s.status == SessionStatus::Standby { shells: 1 }
+    })
+    .await;
+    std::fs::write(dirs.tmp.path().join("shell-done"), "").unwrap();
+    w.until("idle", |s| s.status == SessionStatus::Idle).await;
     drop(c);
     daemon.shutdown().await;
 }

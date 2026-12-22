@@ -8,8 +8,9 @@
 //! prints `READY`, then executes one line of PTY input at a time: a JSON
 //! line is piped into the hook, `sh:<cmd>` runs a shell command in the
 //! worktree, `bg:<script>` starts `sh -c <script>` in the background (as
-//! Claude Code starts a background Bash shell). Run as `<agent> -p ...` (the title fallback) it checks the
-//! hardening flags, reads the prompt from stdin and prints a title.
+//! Claude Code starts a background Bash shell). Run as `<agent> -p ...`
+//! (the title fallback) it checks the hardening flags, reads the prompt
+//! from stdin and prints a title.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
