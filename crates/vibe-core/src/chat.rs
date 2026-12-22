@@ -187,6 +187,9 @@ struct Proc {
     /// Background agents running (they outlive the turn that launched
     /// them): the session stays Working until they are done.
     background_agents: usize,
+    /// Background shells running (a dev server): once the turn and every
+    /// agent are done, the session is in Standby until they are gone.
+    background_shells: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -220,8 +223,8 @@ impl ChatRuntime {
     }
 
     /// `Working` while a turn runs or background agents it launched still
-    /// do, else `Idle` (also with no process: the next message starts
-    /// one).
+    /// do; else `Standby` while background shells it started run, else
+    /// `Idle` (also with no process: the next message starts one).
     pub fn status(&self) -> SessionStatus {
         lock(&self.inner).status.clone()
     }
@@ -232,7 +235,8 @@ impl ChatRuntime {
 
     /// A turn is in progress, or a message sent during the last one is
     /// still expected to start its own (for up to [`QUEUED_GRACE`] after
-    /// that turn's `result`). Never with no process.
+    /// that turn's `result`). Never with no process; Standby is no turn
+    /// (a message goes straight through, as from Idle).
     pub fn turn_active(&self) -> bool {
         let inner = lock(&self.inner);
         if inner.proc.is_none() {
@@ -265,8 +269,9 @@ impl ChatRuntime {
     /// and Idle come from the stream (a send, a turn's `result`): hooks
     /// arrive asynchronously, so a late one could otherwise flash Idle
     /// mid-turn (the headless `SessionStart`) or leave Working after the
-    /// result. Hooks may only raise NeedsInput, and end it with Working.
-    /// True if it changed.
+    /// result. Hooks may only raise NeedsInput, and end it with Working;
+    /// they never move a session into or out of Standby (the stream's
+    /// `background_tasks_changed` reports shells live). True if it changed.
     pub fn set_agent_status(&self, status: SessionStatus) -> bool {
         let mut inner = lock(&self.inner);
         let allowed = match status {
@@ -500,6 +505,7 @@ impl ChatRuntime {
             next_request: 0,
             in_turn: false,
             background_agents: 0,
+            background_shells: 0,
         });
         inner.launch = Some(launch.clone());
         drop(inner);
@@ -580,8 +586,10 @@ impl ChatRuntime {
             // A turn starting after the previous result: a queued message's,
             // or one Claude started itself.
             let queued_turn;
-            // Nothing runs any more: no turn, no background agent.
-            let all_done;
+            // What the session settles to (Idle, or Standby while shells
+            // run): the turn and every agent are done, or the shells
+            // running after them changed.
+            let settled;
             {
                 let mut guard = lock(&self.inner);
                 let inner = &mut *guard;
@@ -607,11 +615,25 @@ impl ChatRuntime {
                 if let Some(n) = info.background_agents {
                     proc.background_agents = n;
                 }
+                let shells_before = proc.background_shells;
+                if let Some(n) = info.background_shells {
+                    proc.background_shells = n;
+                }
+                let at_rest = !proc.in_turn && proc.background_agents == 0;
                 // Done when the turn ends with no agent left, or the last
-                // agent finishes after it ended.
-                all_done = !proc.in_turn
-                    && proc.background_agents == 0
-                    && (info.result || agents_before > 0);
+                // agent finishes after it ended; in Standby, when the
+                // shell count changes.
+                let in_standby = matches!(inner.status, SessionStatus::Standby { .. });
+                settled = (at_rest
+                    && (info.result
+                        || agents_before > 0
+                        || (in_standby && proc.background_shells != shells_before)))
+                    .then(|| match proc.background_shells {
+                        0 => SessionStatus::Idle,
+                        n => SessionStatus::Standby {
+                            shells: u32::try_from(n).unwrap_or(u32::MAX),
+                        },
+                    });
                 if !proc.init_seen {
                     proc.held.append(&mut emit);
                     continue;
@@ -620,14 +642,18 @@ impl ChatRuntime {
                     inner.unanswered = inner.unanswered.saturating_sub(1);
                     inner.last_result = Some(Instant::now());
                 }
-                queued_turn =
-                    info.init && inner.unanswered > 0 && inner.status == SessionStatus::Idle;
+                queued_turn = info.init
+                    && inner.unanswered > 0
+                    && matches!(
+                        inner.status,
+                        SessionStatus::Idle | SessionStatus::Standby { .. }
+                    );
             }
             if let Err(e) = self.record(emit) {
                 eprintln!("vibe-core: chat log of {}: {e}", self.session_id);
             }
-            if all_done {
-                self.set_status(SessionStatus::Idle);
+            if let Some(status) = settled {
+                self.set_status(status);
             } else if queued_turn {
                 self.set_status(SessionStatus::Working);
             }
@@ -1520,16 +1546,62 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const SHELL_2: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"},{"task_id":"b2","task_type":"local_bash"}]}"#;
+
+    /// Hand the fake agent a `go` line (its `go` function waits for one).
+    #[cfg(unix)]
+    fn feed_fake(rt: &ChatRuntime) {
+        lock(&rt.inner)
+            .proc
+            .as_ref()
+            .and_then(|p| p.input.clone())
+            .unwrap()
+            .try_send("go\n".into())
+            .unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn background_shells_dont_keep_the_session_working() {
+    fn background_shells_put_the_session_in_standby_until_they_exit() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime(dir.path());
         let script = format!(
-            "read -r l\necho '{INIT}'\necho '{SHELL_1}'\necho '{RESULT}'\nwhile read -r l; do :; done"
+            "go() {{ while read -r l; do [ \"$l\" = go ] && return; done; }}\nread -r l\necho '{INIT}'\necho '{SHELL_2}'\necho '{RESULT}'\ngo\necho '{SHELL_1}'\ngo\necho '{AGENTS_0}'\nwhile read -r l; do :; done"
         );
         rt.start(&fake(dir.path(), &script)).unwrap();
         rt.send("serve").unwrap();
+        wait_status(&rt, SessionStatus::Standby { shells: 2 });
+        // No turn: a message would go straight through.
+        assert!(!rt.turn_active());
+        // Hooks can't move it out of Standby (or back in).
+        assert!(!rt.set_agent_status(SessionStatus::Working));
+        assert!(!rt.set_agent_status(SessionStatus::NeedsInput));
+        assert!(!rt.set_agent_status(SessionStatus::Idle));
+        assert_eq!(rt.status(), SessionStatus::Standby { shells: 2 });
+        // One shell exits, then the other.
+        feed_fake(&rt);
+        wait_status(&rt, SessionStatus::Standby { shells: 1 });
+        feed_fake(&rt);
         wait_status(&rt, SessionStatus::Idle);
+        rt.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_from_standby_starts_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let script = format!(
+            "read -r l\necho '{INIT}'\necho '{SHELL_1}'\necho '{RESULT}'\nread -r l\necho '{INIT}'\necho '{RESULT}'\nwhile read -r l; do :; done"
+        );
+        rt.start(&fake(dir.path(), &script)).unwrap();
+        rt.send("serve").unwrap();
+        wait_status(&rt, SessionStatus::Standby { shells: 1 });
+        rt.send("next").unwrap();
+        assert_eq!(rt.status(), SessionStatus::Working);
+        assert!(rt.turn_active());
+        // The shell still runs when that turn ends.
+        wait_status(&rt, SessionStatus::Standby { shells: 1 });
         rt.stop().unwrap();
     }
 

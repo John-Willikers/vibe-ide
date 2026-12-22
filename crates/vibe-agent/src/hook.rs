@@ -87,24 +87,38 @@ pub struct Hook {
     /// (`background_tasks`; shells such as a dev server left out). `None`
     /// when the payload has no list.
     pub background_agents: Option<BTreeSet<String>>,
+    /// `Stop` / `SubagentStop`: ids of the background shells still running
+    /// (a dev server, a watcher; `background_tasks` of type `shell`).
+    /// `None` when the payload has no list.
+    pub background_shells: Option<BTreeSet<String>>,
 }
 
-/// Running agent tasks of a `background_tasks` list (Claude Code 2.1.280:
-/// `{"id", "type": "subagent", "status": "running", ...}`).
-fn background_agents(payload: &Value) -> Option<BTreeSet<String>> {
+/// Ids of the running tasks of a `background_tasks` list whose `type`
+/// passes `kind` (Claude Code 2.1.280:
+/// `{"id", "type": "subagent" | "shell", "status": "running", ...}`).
+fn background_tasks(payload: &Value, kind: impl Fn(&str) -> bool) -> Option<BTreeSet<String>> {
     let tasks = payload.get("background_tasks")?.as_array()?;
     Some(
         tasks
             .iter()
             .filter(|t| {
-                t.get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.contains("agent") || k.contains("workflow"))
+                t.get("type").and_then(Value::as_str).is_some_and(&kind)
                     && t.get("status").and_then(Value::as_str) == Some("running")
             })
             .filter_map(|t| str_field(t, "id"))
             .collect(),
     )
+}
+
+/// Running agent tasks (`subagent`, workflows).
+fn background_agents(payload: &Value) -> Option<BTreeSet<String>> {
+    background_tasks(payload, |k| k.contains("agent") || k.contains("workflow"))
+}
+
+/// Running shell tasks: `shell` in hooks (chat's stream-json says
+/// `local_bash`, so anything with `bash` counts too).
+fn background_shells(payload: &Value) -> Option<BTreeSet<String>> {
+    background_tasks(payload, |k| k.contains("shell") || k.contains("bash"))
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -163,6 +177,7 @@ impl Hook {
             message: str_field(payload, "message"),
             claude_session_id: str_field(payload, "session_id"),
             background_agents: background_agents(payload),
+            background_shells: background_shells(payload),
         })
     }
 
@@ -320,6 +335,54 @@ mod tests {
             .unwrap();
         assert!(old.needs_input());
         assert_eq!(n("x").message.as_deref(), Some("m"));
+    }
+
+    fn fixture(name: &str) -> Value {
+        let path = format!(
+            "{}/../../tests/fixtures/hooks/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn ids(v: &[&str]) -> Option<BTreeSet<String>> {
+        Some(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn background_shells_from_recorded_stops() {
+        // Claude Code 2.1.280: two `sleep`/`http.server` shells, then one
+        // after the first was killed, then none.
+        let h = Hook::parse(&fixture("stop-2-shells.json")).unwrap();
+        assert_eq!(h.kind, HookKind::Stop);
+        assert_eq!(h.background_shells, ids(&["b5dhzpd1s", "bqlc61nrd"]));
+        assert_eq!(h.background_agents, ids(&[]));
+        let h = Hook::parse(&fixture("stop-1-shell.json")).unwrap();
+        assert_eq!(h.background_shells, ids(&["b5dhzpd1s"]));
+        let h = Hook::parse(&fixture("stop-no-shells.json")).unwrap();
+        assert_eq!(h.background_shells, ids(&[]));
+        // The auto turn Claude starts when a shell dies has no list.
+        let h = Hook::parse(&fixture("task-notification-prompt.json")).unwrap();
+        assert_eq!(h.kind, HookKind::UserPromptSubmit);
+        assert_eq!(h.background_shells, None);
+    }
+
+    #[test]
+    fn background_tasks_split_into_agents_and_shells() {
+        let h = Hook::parse(&json!({
+            "hook_event_name": "Stop",
+            "background_tasks": [
+                {"id": "a1", "type": "subagent", "status": "running"},
+                {"id": "s1", "type": "shell", "status": "running"},
+                {"id": "s2", "type": "local_bash", "status": "running"},
+                {"id": "s3", "type": "shell", "status": "completed"},
+                {"type": "shell", "status": "running"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(h.background_agents, ids(&["a1"]));
+        assert_eq!(h.background_shells, ids(&["s1", "s2"]));
     }
 
     #[test]

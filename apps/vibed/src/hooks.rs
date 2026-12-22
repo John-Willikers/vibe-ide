@@ -60,6 +60,8 @@ pub(crate) struct Telemetry {
     /// Transcripts are only read below this directory (Claude Code's
     /// `projects` dir); `None`: never.
     transcript_root: Mutex<Option<PathBuf>>,
+    /// Sessions whose Standby liveness check runs (see `crate::shells`).
+    standby: Mutex<HashSet<String>>,
 }
 
 struct SessionTelemetry {
@@ -114,6 +116,40 @@ impl Telemetry {
         lock(&self.sessions).retain(|id, _| keep.contains(id));
         lock(&self.queues).retain(|id, _| keep.contains(id));
         lock(&self.editing).retain(|id, _| keep.contains(id));
+        lock(&self.standby).retain(|id| keep.contains(id));
+    }
+
+    /// Mark `id`'s Standby check as running; false if it already was.
+    #[cfg(not(windows))]
+    pub fn start_standby_watch(&self, id: &str) -> bool {
+        lock(&self.standby).insert(id.to_string())
+    }
+
+    #[cfg(not(windows))]
+    pub fn end_standby_watch(&self, id: &str) {
+        lock(&self.standby).remove(id);
+    }
+
+    /// The liveness check saw `alive` background shells under `sid`'s
+    /// agent: lower its Standby count, or move it to Idle at 0. Under the
+    /// session's telemetry lock, so it doesn't interleave with a hook.
+    #[cfg(not(windows))]
+    pub fn observe_live_shells(&self, state: &State, sid: &str, alive: u32) {
+        let Some(tel) = lock(&self.sessions).get(sid).cloned() else {
+            return;
+        };
+        let mut t = lock(&tel);
+        let Ok(current) = state.sessions.get(sid).map(|info| info.status) else {
+            return;
+        };
+        let changed = t
+            .tracker
+            .observe_live_shells(&current, alive)
+            .is_some_and(|next| state.sessions.set_agent_status(sid, next).unwrap_or(false));
+        drop(t);
+        if changed {
+            state.publish(sid);
+        }
     }
 
     /// The session's state, created from what vibe-core persisted.
@@ -176,6 +212,15 @@ async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::Receiver<J
             .await
             .ok()
             .flatten();
+        // Not on Windows: see `crate::shells`.
+        #[cfg(not(windows))]
+        if state
+            .sessions
+            .get(&sid)
+            .is_ok_and(|s| matches!(s.status, vibe_proto::SessionStatus::Standby { .. }))
+        {
+            crate::shells::watch(&state, &sid);
+        }
         if let Some(prompt) = fallback {
             tokio::spawn(generate_title(Arc::clone(&state), sid.clone(), prompt));
         }

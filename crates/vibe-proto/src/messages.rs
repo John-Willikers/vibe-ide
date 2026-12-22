@@ -2137,7 +2137,15 @@ pub enum SessionStatus {
     Working,
     NeedsInput,
     Idle,
-    Exited { code: Option<i32> },
+    /// The agent's turn is over and it waits for input, but background
+    /// shells it started (a dev server, a watcher) still run (protocol 29).
+    /// Acts like [`SessionStatus::Idle`] everywhere but the display.
+    Standby {
+        shells: u32,
+    },
+    Exited {
+        code: Option<i32>,
+    },
     Ended,
 }
 

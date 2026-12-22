@@ -14,6 +14,8 @@ pub enum StatusTone {
     Input,
     /// Idle: green.
     Idle,
+    /// Standby (turn over, background shells still running): teal.
+    Standby,
     /// Exited cleanly (or with an unknown code): grey.
     Exited,
     /// Exited with a non-zero code: red.
@@ -27,19 +29,22 @@ pub fn status_tone(status: &SessionStatus) -> StatusTone {
         SessionStatus::Starting | SessionStatus::Working => StatusTone::Busy,
         SessionStatus::NeedsInput => StatusTone::Input,
         SessionStatus::Idle => StatusTone::Idle,
+        SessionStatus::Standby { .. } => StatusTone::Standby,
         SessionStatus::Exited { code: Some(c) } if *c != 0 => StatusTone::Failed,
         SessionStatus::Exited { .. } => StatusTone::Exited,
         SessionStatus::Ended => StatusTone::Hidden,
     }
 }
 
-/// Short human label: "working", "exited (1)", ...
+/// Short human label: "working", "standby · 2 shells", "exited (1)", ...
 pub fn status_label(status: &SessionStatus) -> String {
     match status {
         SessionStatus::Starting => "starting".into(),
         SessionStatus::Working => "working".into(),
         SessionStatus::NeedsInput => "needs input".into(),
         SessionStatus::Idle => "idle".into(),
+        SessionStatus::Standby { shells: 1 } => "standby · 1 shell".into(),
+        SessionStatus::Standby { shells } => format!("standby · {shells} shells"),
         SessionStatus::Exited { code: Some(c) } => format!("exited ({c})"),
         SessionStatus::Exited { code: None } => "exited".into(),
         SessionStatus::Ended => "ended".into(),
@@ -336,6 +341,9 @@ pub(crate) mod tests {
         assert_eq!(status_tone(&Working), StatusTone::Busy);
         assert_eq!(status_tone(&NeedsInput), StatusTone::Input);
         assert_eq!(status_tone(&Idle), StatusTone::Idle);
+        assert_eq!(status_tone(&Standby { shells: 1 }), StatusTone::Standby);
+        assert_eq!(status_label(&Standby { shells: 1 }), "standby · 1 shell");
+        assert_eq!(status_label(&Standby { shells: 3 }), "standby · 3 shells");
         assert_eq!(status_tone(&Exited { code: Some(0) }), StatusTone::Exited);
         assert_eq!(status_tone(&Exited { code: None }), StatusTone::Exited);
         assert_eq!(status_tone(&Exited { code: Some(2) }), StatusTone::Failed);

@@ -1054,6 +1054,7 @@ pub(crate) fn is_live(status: &SessionStatus) -> bool {
             | SessionStatus::Working
             | SessionStatus::NeedsInput
             | SessionStatus::Idle
+            | SessionStatus::Standby { .. }
     )
 }
 

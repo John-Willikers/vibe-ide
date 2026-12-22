@@ -475,9 +475,12 @@ mod tests {
             s.contains(&format!("unless /usr/bin/docker image inspect {tag}")),
             "{s}"
         );
+        // Host paths are joined natively (`\` on Windows).
+        let dir = paths.3.join(hash);
         assert!(
             s.contains(&format!(
-                "build --label vibe.run.owner=own1 -t {tag} /home/u/.vibe/run-cache/images/{hash}"
+                "build --label vibe.run.owner=own1 -t {tag} {}",
+                dir.display()
             )),
             "{s}"
         );
@@ -509,16 +512,18 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        // Host paths are joined natively (`\` on Windows).
+        let wt = Path::new("/home/u/wt one");
         assert_eq!(
             build[2..],
             [
-                "--label",
-                "vibe.run.owner=own1",
-                "-t",
-                "vibe-run-df:vibe-run-abc-win",
-                "-f",
-                "/home/u/wt one/.vibe/w/Dockerfile",
-                "/home/u/wt one/.vibe/w"
+                "--label".to_string(),
+                "vibe.run.owner=own1".into(),
+                "-t".into(),
+                "vibe-run-df:vibe-run-abc-win".into(),
+                "-f".into(),
+                wt.join(".vibe/w/Dockerfile").display().to_string(),
+                wt.join(".vibe/w").display().to_string(),
             ]
         );
         assert!(text(&l).contains(" vibe-run-df:vibe-run-abc-win sh -c "));

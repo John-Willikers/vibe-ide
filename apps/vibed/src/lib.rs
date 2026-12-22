@@ -41,6 +41,8 @@ pub mod server;
 pub mod session_mcp;
 mod session_plan;
 mod setup;
+#[cfg(not(windows))]
+mod shells;
 mod sysstats;
 pub mod updates;
 mod usage;

@@ -848,6 +848,7 @@ fn server_samples() -> Vec<ServerMsg> {
         SessionStatus::Working,
         SessionStatus::NeedsInput,
         SessionStatus::Idle,
+        SessionStatus::Standby { shells: 2 },
         SessionStatus::Exited { code: None },
         SessionStatus::Ended,
     ];
@@ -1850,8 +1851,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_28() {
-    assert_eq!(PROTOCOL_VERSION, 28);
+fn protocol_version_is_29() {
+    assert_eq!(PROTOCOL_VERSION, 29);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

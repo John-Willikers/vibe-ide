@@ -85,14 +85,17 @@ pub fn touched_by(files: &[ChangedFile], path: &str, agent_id: &str) -> bool {
 /// Why a session wants the user's attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention {
-    /// It finished a turn (Working -> Idle).
+    /// It finished a turn (Working -> Idle), or the last background shell
+    /// of one ended (Standby -> Idle).
     Done,
     /// It is waiting for the user (anything -> NeedsInput).
     NeedsInput,
 }
 
 /// The attention a status change asks for: entering NeedsInput, or Idle
-/// after working. First sight of a session (`prev == None`) never does.
+/// after working or after Standby. Entering Standby doesn't: background
+/// shells still run, and the toast waits for them. First sight of a
+/// session (`prev == None`) never does.
 pub fn attention(prev: Option<&SessionStatus>, next: &SessionStatus) -> Option<Attention> {
     let prev = prev?;
     if prev == next {
@@ -100,7 +103,12 @@ pub fn attention(prev: Option<&SessionStatus>, next: &SessionStatus) -> Option<A
     }
     match next {
         SessionStatus::NeedsInput => Some(Attention::NeedsInput),
-        SessionStatus::Idle if matches!(prev, SessionStatus::Working | SessionStatus::Starting) => {
+        SessionStatus::Idle
+            if matches!(
+                prev,
+                SessionStatus::Working | SessionStatus::Starting | SessionStatus::Standby { .. }
+            ) =>
+        {
             Some(Attention::Done)
         }
         _ => None,
@@ -335,6 +343,29 @@ mod tests {
         );
         assert_eq!(attention(Some(&NeedsInput), &NeedsInput), None);
         assert_eq!(attention(Some(&Idle), &Working), None);
+    }
+
+    #[test]
+    fn standby_toasts_only_when_the_last_shell_ends() {
+        use SessionStatus::*;
+        let one = Standby { shells: 1 };
+        let two = Standby { shells: 2 };
+        // Entering Standby: none.
+        assert_eq!(attention(Some(&Working), &one), None);
+        assert_eq!(attention(Some(&Starting), &one), None);
+        // Fewer shells: none; the last one ends: Done.
+        assert_eq!(attention(Some(&two), &one), None);
+        assert_eq!(attention(Some(&one), &Idle), Some(Attention::Done));
+        // A turn from Standby back to Standby: none.
+        assert_eq!(attention(Some(&one), &Working), None);
+        assert_eq!(attention(Some(&Working), &one), None);
+        // Working -> Idle still is.
+        assert_eq!(attention(Some(&Working), &Idle), Some(Attention::Done));
+        // A permission prompt in Standby still asks.
+        assert_eq!(
+            attention(Some(&one), &NeedsInput),
+            Some(Attention::NeedsInput)
+        );
     }
 
     #[test]
