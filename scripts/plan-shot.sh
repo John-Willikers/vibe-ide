@@ -13,7 +13,10 @@
 # one), then the thread is re-selected (GetPlan). Then the epic is opened
 # in read mode (its body rendered, its children in build order, the
 # blocked one with a ⛓ ① chip), its first child is read by clicking it in
-# that list, and ✎ Edit opens it in the editor. The Issues view shows a
+# that list, and ✎ Edit opens it in the editor. ⤢ Focus then shows that
+# editor in the wide pane, the epic is picked in the focus view's tree
+# (rendered at full width, the chat as a strip below), then its Spikes
+# entry, and Esc goes back to the three columns. The Issues view shows a
 # seeded issues cache (an epic with children, a blocked issue), Start… on the epic asks one session or one
 # per child, "one session" starts it (its tab shows #N), and Refresh hits
 # the fake gh (GitHub unavailable: the cached copy stays).
@@ -24,7 +27,8 @@
 # the run stops there.
 #
 # Env: PLAN_SHOT_WAIT (seconds per step, default 2), PLAN_SHOT_KEEP=1 keeps
-#      the temp dir (logs), PLAN_SHOT_HOLD=N idles N seconds once the Plan
+#      the temp dir (logs), PLAN_SHOT_SETUP_WAIT (seconds for Server setup
+#      to open, default 3), PLAN_SHOT_HOLD=N idles N seconds once the Plan
 #      tab is open (prints DISPLAY and the window id, for calibrating
 #      coordinates), FAKE_CLAUDE_PACE scales the fake's delays.
 #      Binaries come from $CARGO_TARGET_DIR (default ./target).
@@ -162,12 +166,14 @@ INBOX_Y=${INBOX_Y:-150}
 
 # The throwaway HOME has no Claude login: Server setup opens once the
 # readiness check is back; close it (again after opening the project: the
-# spot is an empty part of the session tab row there).
-sleep 3
+# spot is an empty part of the session tab row there). PLAN_SHOT_SETUP_WAIT:
+# seconds for it to show (more on a busy machine).
+SETUP_WAIT=${PLAN_SHOT_SETUP_WAIT:-3}
+sleep "$SETUP_WAIT"
 click 1552 97
 sleep 1
 click 360 285               # the demo card
-sleep 3
+sleep "$SETUP_WAIT"
 click 1552 97
 sleep "$WAIT"
 shot 00-workspace.png
@@ -181,10 +187,14 @@ if [ -n "${PLAN_SHOT_HOLD:-}" ]; then
   exit 0
 fi
 
-# Two ideas into the inbox.
+# Two ideas into the inbox (a pause for the box to take the focus: on a
+# busy machine the first letters were lost).
 click "$INBOX_X" "$INBOX_Y"
+sleep 1
 xdotool type --delay 15 "Export runs as CSV"
 xdotool key Return
+sleep "$WAIT"
+click "$INBOX_X" "$INBOX_Y"  # the box loses the focus while AddIdea runs
 sleep 1
 xdotool type --delay 15 "Dark mode for the settings screen"
 xdotool key Return
@@ -284,6 +294,28 @@ shot 03b-draft-reader.png
 click "${EDIT_X:-1552}" "${EDIT_Y:-740}"
 sleep "$WAIT"
 shot 03c-draft-editor.png
+
+# ⤢ Focus (the draft panel's header): the open editor moves to the wide
+# pane, taller; the thread's chat is the strip below.
+click "${FOCUS_X:-1555}" "${FOCUS_Y:-107}"
+sleep "$WAIT"
+shot 03d-focus-editor.png
+
+# The epic, from the focus view's tree: rendered at full width, the
+# chat strip under it.
+click "${FOCUS_EPIC_X:-420}" "${FOCUS_EPIC_Y:-290}"
+sleep "$WAIT"
+shot 03e-focus-epic.png
+
+# Spikes (n) at the bottom of the tree: the spike cards in the wide pane.
+click "${FOCUS_SPIKES_X:-340}" "${FOCUS_SPIKES_Y:-458}"
+sleep "$WAIT"
+shot 03f-focus-spikes.png
+
+# Esc: back to the three columns (the chat keeps its history).
+xdotool key Escape
+sleep "$WAIT"
+shot 03g-focus-left.png
 
 # The Issues view (the seeded cache).
 click "$ISSUES_X" $HEADER_Y
