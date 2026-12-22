@@ -10,6 +10,7 @@
 //! - [`events`]: batching daemon events into one UI update;
 //! - [`project_list`]: the Project list screen;
 //! - [`plan_view`]: the issue planner's Plan tab and Issues view;
+//! - [`plan_tab`]: a session's live plan (its issues' task lists);
 //! - [`actions_view`]: the project's GitHub Actions runs;
 //! - [`terminal`]: the live session terminal (Task 2.4);
 //! - [`logic`]: pure helpers (filtering, labels), unit tested;
@@ -40,6 +41,7 @@ pub mod logic;
 pub mod modal;
 pub mod model_downloads;
 pub mod palette;
+pub mod plan_tab;
 pub mod plan_view;
 pub mod project_list;
 pub mod run_view;

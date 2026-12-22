@@ -357,6 +357,9 @@ impl Workspace {
         // Inbox, plans, issues and the planner chats.
         self.plan.update(cx, |p, cx| p.on_server_msgs(msgs, cx));
         self.issues.update(cx, |v, cx| v.on_server_msgs(msgs, cx));
+        if let Center::Plan(v) = &self.center {
+            v.update(cx, |v, cx| v.on_server_msgs(msgs, cx));
+        }
         for msg in msgs {
             match msg {
                 ServerMsg::SessionUpdated(info) => {
@@ -615,7 +618,7 @@ impl Workspace {
         if self.explorer_edit.as_ref().is_some_and(|e| e.scope == key) {
             self.explorer_edit = None;
         }
-        if let Center::Diff(_) | Center::Image(_) = &self.center
+        if let Center::Diff(_) | Center::Image(_) | Center::Plan(_) = &self.center
             && self.center_session(cx).as_deref() == Some(id)
         {
             self.center = Center::Session;
