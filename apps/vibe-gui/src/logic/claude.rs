@@ -94,6 +94,28 @@ pub fn memory_template(file_name: &str) -> String {
     )
 }
 
+/// A leading `---` YAML block (without its fences) and the rest.
+pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return (None, text);
+    };
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            let front = rest[..at].trim_end();
+            return (
+                Some(front),
+                rest[at + line.len()..].trim_start_matches(['\r', '\n']),
+            );
+        }
+        at += line.len();
+    }
+    (None, text)
+}
+
 /// What an MCP server runs or reaches: `command args…` or the URL.
 pub fn mcp_target(s: &McpServerInfo) -> String {
     if s.url.is_empty() {
@@ -218,6 +240,20 @@ mod tests {
         );
         assert!(typed_model("a b").is_err());
         assert!(typed_model("--x").is_err());
+    }
+
+    #[test]
+    fn frontmatter_is_split_off() {
+        let t = "---\nname: a\ndescription: b\n---\n\nBody\n";
+        assert_eq!(
+            split_frontmatter(t),
+            (Some("name: a\ndescription: b"), "Body\n")
+        );
+        assert_eq!(
+            split_frontmatter("# Title\n---\n"),
+            (None, "# Title\n---\n")
+        );
+        assert_eq!(split_frontmatter("---\nunclosed"), (None, "---\nunclosed"));
     }
 
     #[test]

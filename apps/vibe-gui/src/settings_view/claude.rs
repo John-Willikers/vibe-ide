@@ -328,7 +328,7 @@ impl SettingsView {
                         .small()
                         .text_color(theme.warning),
                 )
-                .child(div().flex_1().child(SKIP_WARNING))
+                .child(div().flex_1().min_w_0().child(SKIP_WARNING))
         } else {
             h_flex()
                 .items_start()
@@ -344,7 +344,7 @@ impl SettingsView {
                         .small()
                         .text_color(theme.success),
                 )
-                .child(div().flex_1().child(ASK_NOTE))
+                .child(div().flex_1().min_w_0().child(ASK_NOTE))
         };
         let picker = h_flex()
             .gap_2()

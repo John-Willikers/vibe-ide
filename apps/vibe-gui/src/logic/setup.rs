@@ -80,6 +80,18 @@ pub fn action_hint(action: SetupAction) -> &'static str {
     }
 }
 
+/// A setup terminal's command for its header: `$ ` and the first line
+/// (an install prompt runs over many), `…` when there is more.
+pub fn command_line(command: &str) -> String {
+    let mut lines = command.lines();
+    let first = lines.next().unwrap_or_default();
+    if lines.next().is_some() {
+        format!("$ {first}…")
+    } else {
+        format!("$ {first}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +151,14 @@ mod tests {
         assert!(is_primary(0, &bad));
         assert!(!is_primary(0, &ok));
         assert!(!is_primary(1, &bad));
+    }
+
+    #[test]
+    fn command_lines_show_the_first_line() {
+        assert_eq!(command_line("claude auth login"), "$ claude auth login");
+        assert_eq!(
+            command_line("claude 'Install\n\n1. Read'"),
+            "$ claude 'Install…"
+        );
     }
 }

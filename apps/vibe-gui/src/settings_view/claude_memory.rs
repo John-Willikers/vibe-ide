@@ -571,6 +571,9 @@ impl SettingsView {
                 .child("Empty.")
                 .into_any_element()
         } else {
+            // The YAML frontmatter as it is; the rest as markdown.
+            let (front, body) = logic::split_frontmatter(&o.text);
+            let (front, body) = (front.map(str::to_string), body.to_string());
             div()
                 .id("memory-preview")
                 .flex_1()
@@ -580,12 +583,23 @@ impl SettingsView {
                 .pb_4()
                 .text_sm()
                 .line_height(relative(1.5))
-                .child(
-                    TextView::markdown(
-                        SharedString::from(format!("memory-{}", o.path)),
-                        o.text.clone(),
+                .when_some(front, |el, f| {
+                    el.child(
+                        div()
+                            .mb_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .font_family(crate::workspace::mono())
+                            .text_color(theme.muted_foreground)
+                            .child(f),
                     )
-                    .selectable(true),
+                })
+                .child(
+                    TextView::markdown(SharedString::from(format!("memory-{}", o.path)), body)
+                        .selectable(true),
                 )
                 .into_any_element()
         };
