@@ -32,7 +32,7 @@ use super::PlanView;
 use super::drafts::size_badge;
 
 /// Width of a wave column.
-const COLUMN_WIDTH: f32 = 230.;
+const COLUMN_WIDTH: f32 = 200.;
 /// Characters of the body shown on a card.
 const EXCERPT_CHARS: usize = 90;
 

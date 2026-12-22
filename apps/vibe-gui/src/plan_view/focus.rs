@@ -45,7 +45,7 @@ use super::drafts::{editor_rows, indent, size_badge};
 /// Width of the focus view's draft tree.
 const TREE_WIDTH: f32 = 300.;
 /// Default width of the Board pane (it is resizable).
-const BOARD_WIDTH: f32 = 620.;
+const BOARD_WIDTH: f32 = 700.;
 /// Default height of the chat strip.
 const CHAT_HEIGHT: f32 = 220.;
 
