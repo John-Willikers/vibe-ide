@@ -25,6 +25,10 @@ use crate::logic::sessions::{self, StatusTone};
 use crate::run_view::{RunView, RunViewEvent};
 use crate::terminal::{TerminalEvent, TerminalRouter, TerminalView};
 
+/// Wait between pasting a message into the agent's terminal and pressing
+/// Enter, so the paste lands as text before the submit.
+const SUBMIT_AFTER_PASTE: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// A view request, as sent to the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Switch {
@@ -365,6 +369,35 @@ impl SessionView {
         }
         self.focus_pending = true;
         cx.notify();
+    }
+
+    /// Send `text` to the agent as a message right away: `ChatSend` in
+    /// Chat, pasted + Enter in the Console. The Run view steps aside and
+    /// the view takes focus. Resolves once the message went out (the chat
+    /// reply's error, e.g. `WrongView`, as text).
+    pub fn submit_to_agent(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
+        self.run_shown = false;
+        self.focus_pending = true;
+        cx.notify();
+        if self.switch.shown() == ViewMode::Chat {
+            return self.chat.update(cx, |c, cx| c.send_text(text, cx));
+        }
+        if sessions::is_exited(&self.info.status) {
+            return gpui::Task::ready(Err("The agent has exited: restart it first.".into()));
+        }
+        self.terminal.update(cx, |t, cx| t.paste(&text, cx));
+        let terminal = self.terminal.downgrade();
+        cx.spawn(async move |_, cx| {
+            // Let the agent's prompt take in the paste before Enter.
+            cx.background_executor().timer(SUBMIT_AFTER_PASTE).await;
+            terminal
+                .update(cx, |t, cx| t.submit(cx))
+                .map_err(|_| "The session's terminal is gone.".to_string())
+        })
     }
 
     /// New connection (or none) for the chat (the terminal goes through
