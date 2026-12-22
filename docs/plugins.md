@@ -183,14 +183,19 @@ How Settings → Server setup uses them:
 - A `check` command's program is looked up on the agent `PATH` (with
   `PATHEXT` on Windows, so `unityhub` finds `unityhub.exe`); a program
   written as a path (`./scripts/check.sh`) is relative to the plugin's
-  folder. It runs in the plugin's folder, and the first line it prints
-  (stdout, else stderr) is shown, usually its version.
+  folder. It runs in the plugin's folder with `VIBE_PLUGIN_DIR` set to
+  it, and the first line it prints (stdout, else stderr) is shown, usually
+  its version. A check gets 10 seconds (all requirements are checked at
+  once); one that runs longer counts as failed. Don't leave processes
+  running in the background: output they print after the check exits is
+  ignored.
 - A `path` starting with `~/` is in the home folder; a relative one is in
   the plugin's folder.
 - **Install** runs `install.<os>` as a setup terminal on the server: with
   `sh -c` on Linux and macOS, PowerShell (`-Command`) on Windows, in the
   plugin's folder, with `VIBE_PLUGIN_DIR` set to it. When it exits the
-  requirement is checked again and turns green if it is now met.
+  requirement is checked again and turns green if it is now met. Only
+  plugins some project enables can install their requirements.
 
 ### `claude_plugin`
 

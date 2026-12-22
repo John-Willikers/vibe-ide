@@ -215,7 +215,7 @@ async fn plugin_requirements_show_up_and_install_in_a_setup_terminal() {
         .unwrap_err();
     assert_eq!(err.code(), Some(ErrorCode::InvalidRequest));
 
-    // Disabling it drops its requirements.
+    // Disabling it drops its requirements, and its installs.
     c.request(ClientMsg::SetProjectPlugins {
         project_id: project.id.clone(),
         enabled: vec![],
@@ -223,6 +223,14 @@ async fn plugin_requirements_show_up_and_install_in_a_setup_terminal() {
     .await
     .unwrap();
     readiness(&mut ev, |r| r.items.iter().all(|i| i.group.is_none())).await;
+    let err = c
+        .request(ClientMsg::InstallPluginRequirement {
+            plugin: "demo".into(),
+            requirement: "marker".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Conflict), "{err:?}");
 
     let _ = stop.send(());
     tokio::time::timeout(T, join)

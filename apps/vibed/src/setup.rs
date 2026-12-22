@@ -339,12 +339,23 @@ impl Setup {
             .clone()
             .ok_or_else(|| (ErrorCode::NotFound, "no plugins on this server".to_string()))?;
         let set = PluginSet::scan(&source.dir);
-        let p = set.get(plugin).ok_or_else(|| {
-            (
+        if set.get(plugin).is_none() {
+            return Err((
                 ErrorCode::NotFound,
                 format!("plugin {plugin:?} is not installed"),
-            )
-        })?;
+            ));
+        }
+        // Like the check: only plugins some project uses.
+        let enabled = enabled_anywhere(&set, &(source.worktrees)());
+        let p = enabled
+            .into_iter()
+            .find(|p| p.name() == plugin)
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Conflict,
+                    format!("no project enables the {plugin} plugin"),
+                )
+            })?;
         let r = p
             .manifest
             .requires
@@ -730,27 +741,50 @@ pub(crate) fn enabled_anywhere<'a>(set: &'a PluginSet, worktrees: &[PathBuf]) ->
 /// [`std::env::consts::OS`]).
 pub(crate) fn plugin_items(
     plugins: &[&Plugin],
-    find: &dyn Fn(&str) -> Option<PathBuf>,
+    find: &Find<'_>,
     path: &OsStr,
     home: &Path,
     os: &str,
 ) -> Vec<ReadinessItem> {
-    plugins
+    let all: Vec<(&Plugin, &Requirement)> = plugins
         .iter()
-        .flat_map(|p| {
-            p.manifest
-                .requires
-                .iter()
-                .map(move |r| requirement_item(p, r, find, path, home, os))
-        })
-        .collect()
+        .flat_map(|p| p.manifest.requires.iter().map(move |r| (*p, r)))
+        .collect();
+    // In parallel, so a few slow checks cost one timeout, not one each.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = all
+            .iter()
+            .map(|(p, r)| s.spawn(move || requirement_item(p, r, find, path, home, os)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(&all)
+            .map(|(h, (p, r))| {
+                h.join().unwrap_or_else(|_| ReadinessItem {
+                    id: format!("{}/{}", p.name(), r.id),
+                    title: r.label.clone(),
+                    state: ReadinessState::Warning,
+                    detail: "The check crashed.".into(),
+                    actions: vec![],
+                    group: Some(p.name().to_string()),
+                    link: None,
+                })
+            })
+            .collect()
+    })
 }
+
+/// Looks a program up on the setup `PATH`.
+pub(crate) type Find<'a> = dyn Fn(&str) -> Option<PathBuf> + Sync + 'a;
+
+/// How long one plugin check command may take.
+const PLUGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Check one requirement: met when any of its checks passes.
 fn requirement_item(
     p: &Plugin,
     r: &Requirement,
-    find: &dyn Fn(&str) -> Option<PathBuf>,
+    find: &Find<'_>,
     path: &OsStr,
     home: &Path,
     os: &str,
@@ -825,7 +859,7 @@ const MAX_DETAIL: usize = 160;
 fn run_check(
     c: &Check,
     plugin_dir: &Path,
-    find: &dyn Fn(&str) -> Option<PathBuf>,
+    find: &Find<'_>,
     path: &OsStr,
     home: &Path,
 ) -> Result<String, String> {
@@ -856,14 +890,21 @@ fn run_check(
                 });
             };
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let Some(out) = run_in(
+            let out = match run_with(
                 &resolved,
                 &args,
                 Some(path),
                 Some(plugin_dir),
-                PROBE_TIMEOUT,
-            ) else {
-                return Err(format!("`{}` did not answer in time", argv.join(" ")));
+                &[("VIBE_PLUGIN_DIR", plugin_dir.as_os_str())],
+                PLUGIN_CHECK_TIMEOUT,
+            ) {
+                Ok(out) => out,
+                Err(RunError::Timeout) => {
+                    return Err(format!("`{}` did not answer in time", argv.join(" ")));
+                }
+                Err(RunError::Spawn(e)) => {
+                    return Err(format!("`{program}` could not start: {e}"));
+                }
             };
             if !out.ok {
                 return Err(format!("`{}` failed", argv.join(" ")));
@@ -1091,6 +1132,35 @@ pub(crate) fn run_in(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Option<Output> {
+    run_with(program, args, path, cwd, &[], timeout).ok()
+}
+
+/// Why [`run_with`] has no output.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RunError {
+    /// It couldn't start (the OS error).
+    Spawn(String),
+    /// It didn't exit within the timeout (and was killed).
+    Timeout,
+}
+
+/// Once the program exited, how long its output may still take to reach
+/// end of file. A process it left in the background (`tool &`, a helper
+/// that forks a server) keeps the pipes open: what arrived by then is
+/// the output.
+const OUTPUT_GRACE: Duration = Duration::from_millis(500);
+
+/// [`run_in`] with extra environment variables, and why it failed. Never
+/// blocks much past `timeout`, even when the program leaves a background
+/// process holding its stdout or stderr open.
+pub(crate) fn run_with(
+    program: &Path,
+    args: &[&str],
+    path: Option<&OsStr>,
+    cwd: Option<&Path>,
+    env: &[(&str, &OsStr)],
+    timeout: Duration,
+) -> Result<Output, RunError> {
     let mut cmd = Command::new(program);
     if let Some(p) = path {
         cmd.env("PATH", p);
@@ -1104,40 +1174,82 @@ pub(crate) fn run_in(
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     for k in agent_env::PARENT_SESSION_ENV {
         cmd.env_remove(k);
     }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
+    let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
+    // Readers send chunks (stream 0: stdout, 1: stderr) and `None` at end
+    // of file; they're left behind if a pipe never closes.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>)>();
+    let mut open = 0;
+    let readers: [Option<Box<dyn Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ];
+    for (i, r) in readers.into_iter().enumerate() {
+        let Some(mut r) = r else { continue };
+        open += 1;
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send((i, Some(buf[..n].to_vec()))).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((i, None));
+        });
+    }
+    drop(tx);
+    let mut bytes: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut drain = |until: Instant, open: &mut i32| {
+        while *open > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((i, Some(chunk))) => bytes[i].extend_from_slice(&chunk),
+                Ok((_, None)) => *open -= 1,
+                Err(_) => break,
+            }
+        }
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
+        // Keep the pipes drained while it runs (a full pipe would stall it).
+        drain(Instant::now() + Duration::from_millis(20), &mut open);
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                if open == 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(RunError::Timeout);
             }
         }
     };
-    Some(Output {
+    drain((Instant::now() + OUTPUT_GRACE).min(deadline), &mut open);
+    let [out, err] = bytes;
+    Ok(Output {
         ok: status.success(),
-        out: out_t.join().unwrap_or_default(),
-        err: err_t.join().unwrap_or_default(),
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err: String::from_utf8_lossy(&err).into_owned(),
     })
 }
 
@@ -1391,6 +1503,61 @@ check = ["./check.sh"]
         // A relative program is the plugin's, and runs in its folder.
         assert_eq!(by("script").state, ReadinessState::Ok);
         assert_eq!(by("script").detail, "in demo");
+    }
+
+    // A check that leaves a process holding its stdout must not hang the
+    // probe (and with it every later re-check).
+    #[cfg(unix)]
+    #[test]
+    fn plugin_checks_dont_wait_for_background_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = demo_plugin(
+            tmp.path(),
+            r#"
+[[requires]]
+id = "bg"
+label = "Background"
+check = ["sh", "-c", "echo v1; sleep 300 &"]
+
+[[requires]]
+id = "env"
+label = "Env"
+check = ["sh", "-c", "basename \"$VIBE_PLUGIN_DIR\""]
+"#,
+        );
+        let start = Instant::now();
+        let items = items_for(&p, tmp.path(), std::env::consts::OS);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(items[0].state, ReadinessState::Ok);
+        assert_eq!(items[0].detail, "v1");
+        assert_eq!(items[1].detail, "demo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_tells_spawn_failures_from_timeouts() {
+        let r = run_with(
+            Path::new("/nonexistent/vibe-tool"),
+            &[],
+            None,
+            None,
+            &[],
+            QUICK_TIMEOUT,
+        );
+        assert!(matches!(r, Err(RunError::Spawn(_))));
+        let r = run_with(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 5"],
+            None,
+            None,
+            &[],
+            Duration::from_millis(100),
+        );
+        assert!(matches!(r, Err(RunError::Timeout)));
     }
 
     #[test]
