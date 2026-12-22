@@ -47,6 +47,7 @@ use crate::settings_view::{Section, SettingsEvent, SettingsView};
 use crate::setup::{SetupCenter, SetupEvent};
 use crate::terminal::TerminalRouter;
 use crate::updates::{UpdateCenter, UpdateEvent};
+use crate::usage::{UsageCenter, UsageEvent};
 use crate::workspace::{MainMode, SelectedAction, Workspace, WorkspaceEvent};
 
 /// The file finder refreshes its list at most this often while indexing.
@@ -122,6 +123,11 @@ pub struct VibeApp {
     updates: Entity<UpdateCenter>,
     /// The update panel under the pill is open.
     update_panel: bool,
+    /// Plan limits and token history (the top-bar usage pill, Settings →
+    /// Usage).
+    usage: Entity<UsageCenter>,
+    /// The usage drop-down under its pill is open.
+    usage_panel: bool,
     /// Routes the connection's PTY channels to every terminal view: the
     /// open workspace's sessions and the setup terminal.
     terminals: TerminalRouter,
@@ -170,6 +176,14 @@ impl VibeApp {
         let updates_sub = cx.subscribe(&updates, |this, _, ev: &UpdateEvent, cx| match ev {
             UpdateEvent::Installing => this.quit_for_update(cx),
         });
+        let usage = cx.new(UsageCenter::new);
+        let usage_seen = cx.observe(&usage, |_, _, cx| cx.notify());
+        let usage_sub = cx.subscribe(&usage, |this, _, ev: &UsageEvent, cx| match ev {
+            UsageEvent::Alert(text) => {
+                this.notice = Some(text.clone().into());
+                cx.notify();
+            }
+        });
         let terminals = TerminalRouter::new(None);
         let router = terminals.clone();
         let setup = cx.new(|_| SetupCenter::new(router));
@@ -215,12 +229,16 @@ impl VibeApp {
                 appearance,
                 updates_seen,
                 updates_sub,
+                usage_seen,
+                usage_sub,
                 setup_seen,
                 setup_sub,
             ],
             _ws_sub: None,
             updates,
             update_panel: false,
+            usage,
+            usage_panel: false,
             terminals,
             setup,
         };
@@ -301,6 +319,8 @@ impl VibeApp {
         self.projects
             .update(cx, |list, cx| list.set_backend(None, cx));
         self.updates.update(cx, |u, cx| u.set_backend(None, cx));
+        self.usage.update(cx, |u, cx| u.set_backend(None, cx));
+        self.set_usage_panel(false, cx);
         self.terminals.set_backend(None, cx);
         self.setup.update(cx, |s, cx| s.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
@@ -427,6 +447,8 @@ impl VibeApp {
                     .update(cx, |list, cx| list.set_backend(Some(backend.clone()), cx));
                 let b = Some(backend.clone());
                 self.updates.update(cx, |u, cx| u.set_backend(b, cx));
+                let b = Some(backend.clone());
+                self.usage.update(cx, |u, cx| u.set_backend(b, cx));
                 // Terminals re-attach before the workspace reloads.
                 self.terminals.set_backend(Some(backend.clone()), cx);
                 let b = Some(backend.clone());
@@ -494,9 +516,16 @@ impl VibeApp {
             self.terminals.dispatch(channel, chunks, cx);
         }
         for m in &batch.server {
-            if let ServerMsg::UpdateInfo(info) = m {
-                let info = (**info).clone();
-                self.updates.update(cx, |u, cx| u.on_info(info, cx));
+            match m {
+                ServerMsg::UpdateInfo(info) => {
+                    let info = (**info).clone();
+                    self.updates.update(cx, |u, cx| u.on_info(info, cx));
+                }
+                ServerMsg::UsageLimits(limits) => {
+                    let limits = limits.clone();
+                    self.usage.update(cx, |u, cx| u.on_limits(limits, cx));
+                }
+                _ => {}
             }
         }
         if batch.server.iter().any(|m| {
@@ -534,6 +563,7 @@ impl VibeApp {
             self.projects
                 .update(cx, |list, cx| list.set_backend(None, cx));
             self.updates.update(cx, |u, cx| u.set_backend(None, cx));
+            self.usage.update(cx, |u, cx| u.set_backend(None, cx));
             self.terminals.set_backend(None, cx);
             self.setup.update(cx, |s, cx| s.set_backend(None, cx));
             if let Screen::Workspace(ws) = &self.screen {
@@ -678,6 +708,20 @@ impl VibeApp {
         };
         let panel_open = self.update_panel;
         let setup_pill = self.setup.read(cx).pill_label();
+        let usage_pill = {
+            let app = cx.entity().downgrade();
+            crate::usage::render_pill(
+                &self.usage,
+                self.usage_panel,
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        let open = !this.usage_panel;
+                        this.set_usage_panel(open, cx);
+                    });
+                },
+                cx,
+            )
+        };
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -776,6 +820,7 @@ impl VibeApp {
                                 .child(label),
                         )
                     })
+                    .children(usage_pill)
                     .when_some(update_pill, |el, label| {
                         let accent = crate::updates::accent(cx);
                         el.child(
@@ -794,6 +839,9 @@ impl VibeApp {
                                 .hover(move |s| s.bg(accent.opacity(0.26)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.update_panel = !this.update_panel;
+                                    if this.update_panel {
+                                        this.set_usage_panel(false, cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(Icon::new(Lucide::CircleArrowUp).xsmall().text_color(accent))
@@ -1281,10 +1329,12 @@ impl VibeApp {
         }
         let backend = self.backend.clone();
         let updates = self.updates.clone();
+        let usage = self.usage.clone();
         let setup = self.setup.clone();
         let welcome = self.welcome.clone();
-        let view =
-            cx.new(|cx| SettingsView::new(section, backend, updates, setup, welcome, window, cx));
+        let view = cx.new(|cx| {
+            SettingsView::new(section, backend, updates, usage, setup, welcome, window, cx)
+        });
         let sub = cx.subscribe_in(
             &view,
             window,
@@ -1294,6 +1344,16 @@ impl VibeApp {
         );
         self._overlay_subs = vec![sub];
         self.settings = Some(view);
+        cx.notify();
+    }
+
+    /// Open or close the usage drop-down (only one top-bar panel at once).
+    fn set_usage_panel(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.usage_panel = open;
+        if open {
+            self.update_panel = false;
+        }
+        self.usage.update(cx, |u, cx| u.set_panel_open(open, cx));
         cx.notify();
     }
 
@@ -1719,6 +1779,26 @@ impl Render for VibeApp {
                 cx,
             )
         });
+        let usage_panel = self.usage_panel.then(|| {
+            let working = self
+                .workspace()
+                .map_or(0, |ws| ws.read(cx).working_sessions());
+            let app = cx.entity().downgrade();
+            let app2 = app.clone();
+            crate::usage::render_panel(
+                &self.usage,
+                working,
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| this.set_usage_panel(false, cx));
+                },
+                move |window, cx| {
+                    let _ = app2.update(cx, |this, cx| {
+                        this.open_settings(Section::Usage, window, cx)
+                    });
+                },
+                cx,
+            )
+        });
         let theme = cx.theme();
         let root = v_flex()
             .id("vibe-app")
@@ -1753,6 +1833,19 @@ impl Render for VibeApp {
                                 this.update_panel = false;
                                 cx.notify();
                             }),
+                        )
+                        .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
+                )
+            })
+            .when_some(usage_panel, |el, panel| {
+                el.child(
+                    div()
+                        .id("usage-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.set_usage_panel(false, cx)),
                         )
                         .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
                 )

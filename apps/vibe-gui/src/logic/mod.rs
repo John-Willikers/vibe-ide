@@ -6,7 +6,8 @@
 //! [`keymap`] (commands and key bindings), [`fuzzy`] (palette matching),
 //! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets),
 //! [`plan`] (the issue planner: Plan tab and Issues view), [`actions`]
-//! (the Actions view).
+//! (the Actions view), [`usage`] (the usage meter: pill, limits drop-down
+//! and Settings → Usage).
 
 pub mod actions;
 pub mod agents;
@@ -23,6 +24,7 @@ pub mod run;
 pub mod sessions;
 pub mod setup;
 pub mod updates;
+pub mod usage;
 
 use chrono::{DateTime, Datelike, TimeZone};
 use vibe_proto::ProjectInfo;

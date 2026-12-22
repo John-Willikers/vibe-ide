@@ -11,6 +11,7 @@ mod agents;
 mod keys;
 mod setup;
 mod updates;
+mod usage;
 mod voice;
 
 use gpui::prelude::*;
@@ -49,11 +50,12 @@ pub enum Section {
     Accounts,
     Keybindings,
     Agents,
+    Usage,
     Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Section::Appearance,
         Section::Terminal,
         Section::Editor,
@@ -64,6 +66,7 @@ impl Section {
         Section::Accounts,
         Section::Keybindings,
         Section::Agents,
+        Section::Usage,
         Section::Updates,
     ];
 
@@ -79,6 +82,7 @@ impl Section {
             Section::Accounts => "Accounts",
             Section::Keybindings => "Keyboard shortcuts",
             Section::Agents => "Agents",
+            Section::Usage => "Usage",
             Section::Updates => "Updates & about",
         }
     }
@@ -95,6 +99,7 @@ impl Section {
             Section::Accounts => Lucide::UserRound,
             Section::Keybindings => Lucide::Keyboard,
             Section::Agents => Lucide::Bot,
+            Section::Usage => Lucide::ChartColumn,
             Section::Updates => Lucide::CircleArrowUp,
         }
     }
@@ -117,6 +122,9 @@ impl Section {
             }
             Section::Keybindings => "Click a shortcut, then press the new keys.",
             Section::Agents => "The coding agents sessions can run.",
+            Section::Usage => {
+                "Plan limits, and what your agents' tokens would have cost on the API."
+            }
             Section::Updates => {
                 "New master builds, fetched by the server and installed in one click."
             }
@@ -150,6 +158,9 @@ pub struct SettingsView {
     voice: VoiceForm,
     agents: agents::AgentsPane,
     updates: Entity<crate::updates::UpdateCenter>,
+    /// Plan limits and token history (Usage).
+    usage: Entity<crate::usage::UsageCenter>,
+    usage_pane: usage::UsagePane,
     /// Server readiness and accounts (Server setup, Accounts).
     setup: Entity<crate::setup::SetupCenter>,
     setup_form: setup::SetupForm,
@@ -206,10 +217,12 @@ fn theme_items(cx: &App) -> (Vec<SharedString>, usize) {
 }
 
 impl SettingsView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         section: Section,
         backend: Option<crate::backend::Backend>,
         updates: Entity<crate::updates::UpdateCenter>,
+        usage: Entity<crate::usage::UsageCenter>,
         setup: Entity<crate::setup::SetupCenter>,
         welcome: Option<crate::backend::Welcome>,
         window: &mut Window,
@@ -230,8 +243,9 @@ impl SettingsView {
                 .default_value(s.terminal.scrollback.to_string())
         });
         let key_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts…"));
-        let subs = vec![
+        let mut subs = vec![
             cx.observe(&updates, |_, _, cx| cx.notify()),
+            cx.observe(&usage, |_, _, cx| cx.notify()),
             cx.observe(&setup, |_, _, cx| cx.notify()),
             cx.subscribe(
                 &theme_select,
@@ -288,6 +302,16 @@ impl SettingsView {
         ];
         let voice = VoiceForm::new(&s.voice, window, cx);
         let setup_form = setup::SetupForm::new(window, cx);
+        let usage_pane = usage::UsagePane::new(window, cx);
+        subs.extend(usage_pane.subscribe(cx));
+        // Settings → Usage keeps the history fresh only while it shows.
+        subs.push(cx.on_release(|this: &mut Self, cx| {
+            this.usage
+                .update(cx, |u, cx| u.set_settings_open(false, cx));
+        }));
+        if section == Section::Usage {
+            usage.update(cx, |u, cx| u.set_settings_open(true, cx));
+        }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -304,6 +328,8 @@ impl SettingsView {
             error: None,
             agents: agents::AgentsPane::new(backend),
             updates,
+            usage,
+            usage_pane,
             setup,
             setup_form,
             welcome,
@@ -326,6 +352,10 @@ impl SettingsView {
     }
 
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
+        if section != self.section {
+            let open = section == Section::Usage;
+            self.usage.update(cx, |u, cx| u.set_settings_open(open, cx));
+        }
         self.section = section;
         self.stop_capture(cx);
         self.error = None;
@@ -931,6 +961,7 @@ impl Render for SettingsView {
             Section::Accounts => self.render_accounts(cx),
             Section::Keybindings => self.render_keybindings(window, cx),
             Section::Agents => self.render_agents(cx),
+            Section::Usage => self.render_usage(cx),
             Section::Updates => self.render_updates(cx),
         };
         let theme = cx.theme();

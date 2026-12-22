@@ -50,6 +50,7 @@ pub mod setup;
 pub mod terminal;
 pub mod themes;
 pub mod updates;
+pub mod usage;
 pub mod workspace;
 
 /// This GUI's build: version, CI build number, commit (see

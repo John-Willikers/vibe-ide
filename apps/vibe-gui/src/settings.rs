@@ -258,6 +258,32 @@ impl Default for UpdateSettings {
     }
 }
 
+/// The usage meter: the top-bar pill and Settings → Usage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSettings {
+    /// What the plan is called ("Max 20x"); shown on the plan tile.
+    pub plan_name: String,
+    /// What the plan costs a month (US$): prorated into "what you paid"
+    /// and the value multiple. `None`: not set, those tiles hide.
+    pub plan_monthly_usd: Option<f64>,
+    /// Show the plan-limits pill in the top bar.
+    pub show_pill: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for UsageSettings {
+    fn default() -> Self {
+        Self {
+            plan_name: String::new(),
+            plan_monthly_usd: None,
+            show_pill: true,
+            extra: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -273,6 +299,7 @@ pub struct Settings {
     pub terminal: TerminalSettings,
     pub sessions: SessionSettings,
     pub updates: UpdateSettings,
+    pub usage: UsageSettings,
     /// Set just before the app quits to install an update: the next
     /// launch connects straight back to this host (and clears it).
     pub resume_after_update: Option<HostChoice>,
@@ -655,6 +682,22 @@ mod tests {
         // System wins over a name an older GUI left behind.
         let a = appearance(r#"{"appearance": {"theme": "system", "theme_name": "Monokai Pro"}}"#);
         assert_eq!(a.theme_name(true), crate::themes::VIBE_DARK);
+    }
+
+    #[test]
+    fn usage_settings_default_and_round_trip() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.usage.show_pill);
+        assert_eq!(s.usage.plan_monthly_usd, None);
+        let s: Settings = serde_json::from_str(
+            r#"{"usage": {"plan_name": "Max 20x", "plan_monthly_usd": 200.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.usage.plan_name, "Max 20x");
+        assert_eq!(s.usage.plan_monthly_usd, Some(200.0));
+        assert!(s.usage.show_pill, "missing keys default");
+        let back: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 
     #[test]

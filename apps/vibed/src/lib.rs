@@ -33,8 +33,6 @@ mod runs;
 pub mod server;
 mod setup;
 pub mod updates;
-// Nothing serves the usage history yet (the connection wiring comes next).
-#[cfg_attr(not(test), allow(dead_code))]
 mod usage;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
