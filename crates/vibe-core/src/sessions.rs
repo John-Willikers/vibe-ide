@@ -144,6 +144,10 @@ struct SessionRecord {
     /// branch no longer differs from its base).
     #[serde(default)]
     merged_files: Option<FilesSummary>,
+    /// The worktree's HEAD commit when it was merged: work after it is new
+    /// and can be merged again.
+    #[serde(default)]
+    merged_head: Option<String>,
     /// Title of the merge commit or PR, kept for the archive when the
     /// session has no title of its own.
     #[serde(default)]
@@ -189,6 +193,8 @@ pub struct MergeState {
     pub pr_url: Option<String>,
     pub pr_number: Option<u64>,
     pub merged_at: Option<i64>,
+    /// See [`SessionManager::mark_merged`].
+    pub merged_head: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -696,6 +702,7 @@ impl SessionManager {
             pr_number: None,
             merged_at: None,
             merged_files: None,
+            merged_head: None,
             merge_title: None,
             touched: BTreeMap::new(),
             chat_view: acp,
@@ -890,6 +897,7 @@ impl SessionManager {
             pr_url: r.pr_url.clone(),
             pr_number: r.pr_number,
             merged_at: r.merged_at,
+            merged_head: r.merged_head.clone(),
         })
     }
 
@@ -909,11 +917,26 @@ impl SessionManager {
 
     /// Record that the session's branch was merged now, with the
     /// changed-files summary from just before the merge (persisted).
-    pub fn mark_merged(&self, session_id: &str, files: FilesSummary) -> Result<()> {
+    pub fn mark_merged(
+        &self,
+        session_id: &str,
+        files: FilesSummary,
+        head: Option<String>,
+    ) -> Result<()> {
         let at = now();
         self.update_record(session_id, |r| {
             r.merged_at = Some(at);
             r.merged_files = Some(files);
+            r.merged_head = head;
+        })
+    }
+
+    /// New work after a merge got its own pull request: the session is
+    /// unmerged again (until that one merges).
+    pub fn clear_merged(&self, session_id: &str) -> Result<()> {
+        self.update_record(session_id, |r| {
+            r.merged_at = None;
+            r.merged_head = None;
         })
     }
 

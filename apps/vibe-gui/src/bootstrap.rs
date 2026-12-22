@@ -53,11 +53,42 @@ pub const SSH_ENV: &str = "VIBE_SSH";
 pub const BUNDLE_DIR_ENV: &str = "VIBE_BUNDLE_DIR";
 
 /// Reports the os/arch and the installed `vibed` (or `missing`).
-pub const PROBE_SCRIPT: &str = "uname -sm; ~/.vibe/bin/vibed --version 2>/dev/null || echo missing";
+pub fn probe_script() -> String {
+    let mut script = format!(
+        "uname -sm; {} --version 2>/dev/null || echo missing",
+        crate::cli::remote_vibed()
+    );
+    if crate::cli::is_dev_remote() {
+        // Dev builds all say `0.1.0 (protocol N)`: compare the binaries.
+        script.push_str(&format!(
+            "; (sha256sum {0} 2>/dev/null || shasum -a 256 {0} 2>/dev/null) | sed 's/^\\([0-9a-f]*\\).*/sha256 \\1/'",
+            crate::cli::remote_vibed()
+        ));
+    }
+    script
+}
+
+/// The installed binary's sha256, from a dev [`probe_script`]'s output.
+pub fn parse_installed_sha(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("sha256 "))
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+}
 
 /// Stop the running daemon (if any) with the installed binary; the next
 /// attach starts a fresh one.
-pub const STOP_SCRIPT: &str = "\"$HOME/.vibe/bin/vibed\" stop";
+pub fn stop_script() -> String {
+    let d = crate::cli::remote_dir();
+    if crate::cli::is_dev_remote() {
+        format!("\"$HOME/{d}/bin/vibed\" --state-dir \"$HOME/{d}\" stop")
+    } else {
+        format!("\"$HOME/{d}/bin/vibed\" stop")
+    }
+}
 
 /// Exit status of [`upload_script`] when the upload arrived incomplete or
 /// corrupted.
@@ -74,7 +105,7 @@ pub const UPLOAD_BAD_BINARY: i32 = 5;
 /// file on any failure. Prints the binary's `--version`.
 pub fn upload_script(size: u64, sha256: &str, want: &VibedVersion) -> String {
     format!(
-        r#"d="$HOME/.vibe/bin"; t="$d/vibed.new.$$"
+        r#"d="$HOME/{dir}/bin"; t="$d/vibed.new.$$"
 mkdir -p "$d" || exit 1
 # Leftovers of interrupted uploads (not a concurrent one: older than 1 h).
 find "$d" -maxdepth 1 -name 'vibed.new.*' -mmin +60 -exec rm -f {{}} + 2>/dev/null
@@ -94,6 +125,7 @@ mv -f "$t" "$d/vibed" || exit 1
 "#,
         corrupt = UPLOAD_CORRUPT,
         bad = UPLOAD_BAD_BINARY,
+        dir = crate::cli::remote_dir(),
     )
 }
 
@@ -273,7 +305,7 @@ pub struct Probe {
     pub installed: Option<VibedVersion>,
 }
 
-/// Parse [`PROBE_SCRIPT`]'s output. Login noise printed by shell startup
+/// Parse [`probe_script`]'s output. Login noise printed by shell startup
 /// files before it is skipped: the answer is the last `vibed …`/`missing`
 /// line and the `uname` line right before it.
 pub fn parse_probe(stdout: &str) -> anyhow::Result<Probe> {
@@ -408,8 +440,9 @@ pub fn find_bundled(probe: &Probe, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> 
     };
     anyhow::bail!(
         "cannot install vibed on this server: {what}. Install it by hand: build it on the \
-         server with `cargo build --release -p vibed` and copy it to ~/.vibe/bin/vibed \
-         (see \"Server setup\" in the README)."
+         server with `cargo build --release -p vibed` and copy it to {} \
+         (see \"Server setup\" in the README).",
+        crate::cli::remote_vibed()
     )
 }
 
@@ -711,7 +744,7 @@ pub fn ensure_vibed(
     progress: &mut dyn FnMut(Step),
 ) -> anyhow::Result<Outcome> {
     progress(Step::Checking);
-    let out = run_script(shell, PROBE_SCRIPT, None, cancel)?;
+    let out = run_script(shell, &probe_script(), None, cancel)?;
     if out.code != Some(0) {
         return Err(failed("checking the server", shell, &out));
     }
@@ -725,10 +758,25 @@ pub fn ensure_vibed(
             .as_ref()
             .map_or("missing".into(), |v| v.to_string())
     );
-    match plan(&probe, want) {
+    let mut plan = plan(&probe, want);
+    // A dev build (its own remote dir) replaces a dev vibed that differs
+    // from the one it ships, even with the same version: two dev builds of
+    // one protocol can still disagree on a message's fields.
+    if crate::cli::is_dev_remote()
+        && plan == Plan::UpToDate
+        && let Some(installed) = parse_installed_sha(&out.stdout)
+        && let Ok(binary) = find_bundled(&probe, bundle_dirs)
+        && let Ok((_, ours)) = file_digest(&binary)
+        && ours != installed
+    {
+        plan = Plan::Install {
+            reason: "this dev build ships a different vibed".into(),
+        };
+    }
+    match plan {
         Plan::UpToDate if restart_if_current => {
             progress(Step::Restarting);
-            let out = run_script(shell, STOP_SCRIPT, None, cancel)?;
+            let out = run_script(shell, &stop_script(), None, cancel)?;
             if out.code != Some(0) {
                 return Err(failed("restarting the daemon", shell, &out));
             }
@@ -755,7 +803,7 @@ pub fn ensure_vibed(
                 return Err(failed("uploading vibed", shell, &out));
             }
             progress(Step::Restarting);
-            let out = run_script(shell, STOP_SCRIPT, None, cancel)?;
+            let out = run_script(shell, &stop_script(), None, cancel)?;
             let restart_failed = (out.code != Some(0)).then(|| {
                 let why = tail(&out.stderr, STDERR_TAIL);
                 log::warn!("installed vibed {want}, but stopping the old daemon failed: {why}");
@@ -772,6 +820,22 @@ pub fn ensure_vibed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_sha_is_read_from_the_probe() {
+        let h = "bf92cd44435385f9fb737388c1b24c888e7f82a555540bc294e483e263492bc8";
+        let out = format!("motd\nLinux x86_64\nvibed 0.1.0 (protocol 19)\nsha256 {h}\n");
+        assert_eq!(parse_installed_sha(&out).as_deref(), Some(h));
+        assert!(
+            parse_probe(&out).unwrap().installed.is_some(),
+            "still parses"
+        );
+        assert_eq!(
+            parse_installed_sha("Linux x86_64\nmissing\nsha256 \n"),
+            None
+        );
+        assert_eq!(parse_installed_sha("sha256 nothex"), None);
+    }
 
     fn v(version: &str, protocol: Option<u32>) -> VibedVersion {
         VibedVersion {

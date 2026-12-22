@@ -402,12 +402,32 @@ impl Runs {
                 stopping: false,
             },
         );
+        // One lock at a time: guards in format arguments live to the end of
+        // the statement.
+        let (module, image) = {
+            let t = self.table();
+            let e = &t[session_id];
+            (
+                e.plan.module.clone(),
+                docker::image_in(&e.plan, &e.container),
+            )
+        };
+        eprintln!(
+            "vibed: run {} started: session {session_id}, target {target} ({module} on {:?}), image {image}, ports {:?}",
+            info.id,
+            info.run_on,
+            info.ports
+                .iter()
+                .map(|p| (p.container, p.host))
+                .collect::<Vec<_>>(),
+        );
         self.publish(&info);
         Ok(info)
     }
 
     /// Stop the session's run (blocking). `NotFound` when it has none.
     pub fn stop(&self, session_id: &str) -> Result<RunInfo, Fail> {
+        eprintln!("vibed: stopping the run of session {session_id}");
         let (id, container, live) = {
             let mut t = self.table();
             let e = t
@@ -472,6 +492,9 @@ impl Runs {
     /// Up to [`UPDATE_CHUNK`] bytes of artifact `index` of run `run_id`
     /// from `offset`, and its size (blocking).
     pub fn chunk(&self, run_id: &str, index: u32, offset: u64) -> Result<(Vec<u8>, u64), Fail> {
+        if offset == 0 {
+            eprintln!("vibed: run {run_id}: client downloading artifact {index}");
+        }
         let path = self
             .table()
             .values()
@@ -573,7 +596,7 @@ impl Runs {
         if e.info.phase != RunPhase::Running {
             return;
         }
-        e.info.phase = if e.stopping {
+        let ended = if e.stopping {
             RunPhase::Stopped
         } else if code != Some(0) {
             RunPhase::Failed { code }
@@ -591,6 +614,25 @@ impl Runs {
                 None => RunPhase::Succeeded,
             }
         };
+        eprintln!(
+            "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}",
+            t.id,
+            if e.info.artifacts.is_empty() && e.artifact_files.is_empty() {
+                ""
+            } else {
+                ", artifacts "
+            },
+            e.info
+                .artifacts
+                .iter()
+                .map(|a| format!("{} ({} bytes)", a.name, a.size))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        if let Some(n) = &e.info.note {
+            eprintln!("vibed: run {}: {n}", t.id);
+        }
+        e.info.phase = ended;
         self.publish(&e.info);
     }
 

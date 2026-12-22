@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, EventEmitter, Render, Window, div, px};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants, DropdownButton},
     h_flex,
     menu::{PopupMenu, PopupMenuItem},
@@ -79,6 +79,9 @@ pub struct RunView {
     /// By the run's host port.
     tunnels: HashMap<u16, Tunnel>,
     starting: bool,
+    /// A client run: show the server's build log instead of the program's
+    /// output.
+    show_build_log: bool,
 }
 
 impl EventEmitter<RunViewEvent> for RunView {}
@@ -101,6 +104,7 @@ impl RunView {
             launch_task: None,
             tunnels: HashMap::new(),
             starting: false,
+            show_build_log: false,
         };
         v.refresh(cx);
         v
@@ -208,8 +212,10 @@ impl RunView {
             ));
             return;
         };
+        log::info!("run: starting {target} for session {}", self.session_id);
         self.kill_local();
         self.client = ClientPhase::Idle;
+        self.show_build_log = false;
         self.client_log = cx.new(|cx| TerminalView::log(self.router.clone(), cx));
         self.starting = true;
         let fut = b.request(ClientMsg::StartRun {
@@ -295,9 +301,11 @@ impl RunView {
     }
 
     fn showing_client_log(&self) -> bool {
-        self.run
-            .as_ref()
-            .is_some_and(|r| r.phase == RunPhase::Ready && self.client != ClientPhase::Idle)
+        !self.show_build_log
+            && self
+                .run
+                .as_ref()
+                .is_some_and(|r| r.phase == RunPhase::Ready && self.client != ClientPhase::Idle)
     }
 
     // ---- client runs ----------------------------------------------------
@@ -311,6 +319,12 @@ impl RunView {
             return;
         }
         self.kill_local();
+        self.show_build_log = false;
+        log::info!(
+            "run {}: downloading {} artifact(s) to launch here",
+            run.id,
+            run.artifacts.len()
+        );
         let base = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("Vibe IDE");
@@ -399,6 +413,7 @@ impl RunView {
             };
             let _ = this.update(cx, |this, cx| {
                 this.process = Some(Arc::clone(&process));
+                log::info!("run: launched {} (pid {})", program.display(), process.id());
                 this.client = ClientPhase::Running;
                 cx.notify();
             });
@@ -435,6 +450,10 @@ impl RunView {
                 {
                     this.process = None;
                     this.launch_task = None;
+                    log::info!("run: the program exited ({code:?})");
+                    let note = format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n");
+                    this.client_log
+                        .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
                     this.client = ClientPhase::Exited { code };
                 }
                 cx.notify();
@@ -472,6 +491,7 @@ impl RunView {
                 .await;
             let _ = this.update(cx, |this, cx| match opened {
                 Ok((local, ssh)) => {
+                    log::info!("run: forwarded server port {host} to localhost:{local}");
                     this.tunnels.insert(
                         host,
                         Tunnel {
@@ -512,6 +532,12 @@ impl RunView {
             })
             .unwrap_or_default();
         let selected = self.selected.clone();
+        // A client run has the server's build log and the program's output.
+        let two_logs = self.server_log.is_some()
+            && self
+                .run
+                .as_ref()
+                .is_some_and(|r| r.phase == RunPhase::Ready && self.client != ClientPhase::Idle);
         let weak = cx.entity().downgrade();
         let can_run = connected
             && selected.is_some()
@@ -591,6 +617,30 @@ impl RunView {
                     .when(tone == Tone::Busy, |el| el.child(Spinner::new().xsmall()))
                     .child(div().truncate().text_color(color).child(text)),
             )
+            .when(two_logs, |el| {
+                el.child(
+                    Button::new("run-log-build")
+                        .xsmall()
+                        .ghost()
+                        .label("Build log")
+                        .selected(self.show_build_log)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_build_log = true;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("run-log-output")
+                        .xsmall()
+                        .ghost()
+                        .label("Output")
+                        .selected(!self.show_build_log)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_build_log = false;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("run-refresh")
                     .ghost()

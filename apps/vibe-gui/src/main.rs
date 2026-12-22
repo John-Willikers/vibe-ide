@@ -23,6 +23,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(d) = &args.remote_dir {
+        if !cli::valid_remote_dir(d) {
+            eprintln!("vibe-gui: --remote-dir must be a plain folder name like .vibe-dev");
+            return ExitCode::from(2);
+        }
+        // SAFETY: still single-threaded (no runtime or UI yet).
+        unsafe { std::env::set_var(cli::REMOTE_DIR_ENV, d) };
+    }
     let exe = std::env::current_exe().ok();
     let vibed = cli::resolve_vibed(args.vibed.as_deref(), exe.as_deref(), |p| p.is_file());
     let rt = match backend::start_runtime() {

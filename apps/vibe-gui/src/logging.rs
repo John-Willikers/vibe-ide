@@ -13,6 +13,15 @@ use std::path::{Path, PathBuf};
 /// Env var: `1` attaches to the parent terminal instead of logging to a
 /// file (Windows release builds).
 pub const CONSOLE_ENV: &str = "VIBE_GUI_CONSOLE";
+/// Env var set by Vibe IDE's Run (`vibe_launch::RUN_ENV`): stdout/stderr
+/// are captured into the Run view, so log there (not to the log file),
+/// and more of it.
+pub const RUN_ENV: &str = "VIBE_RUN";
+
+/// Started by Vibe IDE's Run.
+pub fn under_run() -> bool {
+    std::env::var_os(RUN_ENV).is_some_and(|v| v == "1")
+}
 
 /// The log file is moved to `<name>.old` at startup once it reaches this.
 pub const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
@@ -44,13 +53,21 @@ pub fn rotate(path: &Path, limit: u64) -> std::io::Result<()> {
 
 /// Route output (see the module docs), then start env_logger.
 pub fn init(console: bool) {
-    if cfg!(all(windows, not(debug_assertions))) {
+    // Under Run, stderr already leads somewhere: the Run view's pipe.
+    if cfg!(all(windows, not(debug_assertions))) && !under_run() {
         #[cfg(windows)]
         redirect_windows(console);
     }
     let _ = console;
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_FILTER))
-        .init();
+    let filter = if under_run() {
+        RUN_FILTER
+    } else {
+        DEFAULT_FILTER
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter)).init();
+    if under_run() {
+        log::info!("started by Run: logging to the Run view ({filter})");
+    }
     log::info!(
         "vibe-gui {} on {} {}",
         env!("CARGO_PKG_VERSION"),
@@ -63,6 +80,9 @@ pub fn init(console: bool) {
 /// everything, plus our own crates' step-by-step info (voice timings,
 /// connection changes) so a user's log shows where something stopped.
 pub const DEFAULT_FILTER: &str = "warn,vibe_gui=info,vibe_voice=info,vibe_transport=info";
+/// The filter under Run (a development build someone is watching).
+pub const RUN_FILTER: &str =
+    "info,vibe_gui=debug,vibe_voice=debug,vibe_transport=debug,vibe_launch=debug";
 
 #[cfg(windows)]
 fn redirect_windows(console: bool) {

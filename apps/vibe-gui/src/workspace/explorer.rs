@@ -86,7 +86,14 @@ impl Workspace {
         let scope = self.current_scope();
         let tree = self.trees.entry(scope.clone()).or_default();
         if !tree.is_loaded("") && !tree.is_loading("") {
-            self.load_dir(scope, String::new(), true, cx);
+            self.load_dir(scope.clone(), String::new(), true, cx);
+        }
+        // Showing the main checkout: what's there to push or pull (once;
+        // the refresh button fetches again).
+        if matches!(scope, FileScope::Project { .. }) && !self.sync_asked && self.backend.is_some()
+        {
+            self.sync_asked = true;
+            self.load_base_sync(true, cx);
         }
     }
 
@@ -195,6 +202,8 @@ impl Workspace {
         if let scope @ FileScope::Project { .. } = self.current_scope() {
             self.dirty_scopes.insert(scope);
             self.refresh_dirty(cx);
+            // And see what there is to push or pull.
+            self.load_base_sync(true, cx);
         }
         cx.notify();
     }
@@ -505,6 +514,8 @@ impl Workspace {
 
     pub(super) fn render_explorer(&self, cx: &mut Context<Self>) -> AnyElement {
         let scope = self.current_scope();
+        let on_master = matches!(scope, FileScope::Project { .. });
+        let sync_row = on_master.then(|| self.render_sync_row("explorer-sync", cx));
         let scope_label = match &scope {
             FileScope::Project { .. } => format!("{} (read-only)", self.master_label()),
             FileScope::Session { .. } => self.scope_label(&scope),
@@ -685,6 +696,7 @@ impl Workspace {
             .border_color(theme.border)
             .child(header)
             .child(picker)
+            .children(sync_row.map(|row| div().flex_shrink_0().px_3().pb_2().child(row)))
             .child(
                 div()
                     .id("explorer-body")

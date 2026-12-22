@@ -32,6 +32,7 @@ use vibe_proto::{
 
 use crate::backend::error_text;
 use crate::logic::merge::{self as rules, CheckTone, PR_POLL_INTERVAL, Strategy};
+use gpui_kit_assets::IconName as Lucide;
 
 use super::{Source, Workspace, mono};
 
@@ -103,6 +104,8 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| p.session_id == session_id)
         {
+            // Already open: look again (there may be new work).
+            self.load_merge_preview(cx);
             return;
         }
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
@@ -130,6 +133,19 @@ impl Workspace {
         });
         self.load_merge_preview(cx);
         cx.notify();
+    }
+
+    /// The session's files changed: if the panel shows it as merged, look
+    /// again; new work makes it mergeable again.
+    pub(super) fn merge_panel_session_changed(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let stale = self
+            .merge_panel
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id && p.merged() && !p.busy && !p.ending);
+        if stale {
+            log::info!("merge panel: session {session_id} changed after its merge; re-checking");
+            self.load_merge_preview(cx);
+        }
     }
 
     pub(super) fn close_merge_panel(&mut self, cx: &mut Context<Self>) {
@@ -202,9 +218,23 @@ impl Workspace {
             self.known_prs
                 .insert(preview.session_id.clone(), url.clone());
         }
+        log::info!(
+            "merge preview {}: {} ahead, {} uncommitted, merged {}, new since merge {}, clean {}",
+            preview.branch,
+            preview.ahead_commits,
+            preview.uncommitted_files,
+            preview.merged,
+            preview.merged_before,
+            preview.clean
+        );
         let Some(p) = self.panel_mut(id) else { return };
         p.loading = false;
         p.error = None;
+        // Shown as merged, but there's new work: back to the form.
+        if p.merged() && !preview.merged && !preview.nothing_to_merge {
+            p.stage = Stage::Form;
+            p.conflicts.clear();
+        }
         p.strategy = rules::initial_strategy(&preview);
         let body = preview.suggested_body.clone();
         let existing_pr = preview.pr_url.clone();
@@ -313,6 +343,8 @@ impl Workspace {
                 };
             }
             self.toast_success_later(format!("Merged into {base}"), cx);
+            // What's now there to push.
+            self.load_base_sync(false, cx);
             return;
         }
         let Some(url) = r.pr_url else {
@@ -565,6 +597,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// **Fix**: hand the merge's problem to the session's agent, with a
+    /// prompt that says what's wrong and what to do.
+    fn fix_button(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        Button::new(id)
+            .small()
+            .primary()
+            .icon(Lucide::Sparkles)
+            .label("Fix")
+            .tooltip("Ask the session's agent to fix this (pastes a detailed prompt)")
+            .on_click(cx.listener(|this, _, window, cx| this.fix_merge(window, cx)))
+            .into_any_element()
+    }
+
+    fn fix_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.merge_panel.as_ref() else {
+            return;
+        };
+        let Some(preview) = p.preview.as_ref() else {
+            return;
+        };
+        let prompt = rules::fix_prompt(
+            preview,
+            &p.conflicts,
+            p.error.as_ref().map(|e| e.as_ref()),
+            &self.project.path,
+        );
+        self.send_to_session(prompt, false, window, cx);
+    }
+
     /// Success toast from any context (deferred to the window).
     pub(super) fn toast_success_later(
         &mut self,
@@ -609,6 +670,15 @@ impl Workspace {
         if let Some(preview) = &p.preview {
             col = col
                 .child(self.render_merge_summary(preview, cx))
+                .children(rules::remerge_note(preview).map(|note| {
+                    bulk_box(
+                        rules::BulkWarning {
+                            headline: note,
+                            lines: Vec::new(),
+                        },
+                        cx,
+                    )
+                }))
                 .children(rules::branch_note(preview).map(|note| {
                     bulk_box(
                         rules::BulkWarning {
@@ -622,9 +692,22 @@ impl Workspace {
                 .children(rules::bulk_warning(preview).map(|w| bulk_box(w, cx)));
             col = match &p.stage {
                 Stage::Form => col.child(self.render_merge_form(p, preview, cx)),
-                Stage::LocalMerged { message } => col
-                    .child(success_box(message.clone(), cx))
-                    .child(self.render_finish(p, cx)),
+                Stage::LocalMerged { message } => {
+                    let col = col.child(success_box(message.clone(), cx));
+                    let col = if preview.has_remote {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
+                                    format!("Push {} to origin when you're ready", preview.base),
+                                ))
+                                .child(self.render_sync_row("merge-sync", cx)),
+                        )
+                    } else {
+                        col
+                    };
+                    col.child(self.render_finish(p, cx))
+                }
                 Stage::Pr {
                     url,
                     status,
@@ -648,6 +731,13 @@ impl Workspace {
         }
         if let Some(e) = p.error.clone() {
             col = col.child(crate::modal::error_line(e, cx));
+            if matches!(p.stage, Stage::Form) && p.preview.is_some() {
+                col = col.child(
+                    h_flex()
+                        .justify_end()
+                        .child(self.fix_button("merge-fix-error", cx)),
+                );
+            }
         }
         let theme = cx.theme();
         Some(
@@ -760,6 +850,12 @@ impl Workspace {
                     .text_color(theme.foreground)
                     .child(c.clone())
             }))
+            .child(
+                h_flex()
+                    .pt_1()
+                    .justify_end()
+                    .child(self.fix_button("merge-fix-conflicts", cx)),
+            )
             .into_any_element()
     }
 

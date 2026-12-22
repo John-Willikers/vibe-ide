@@ -52,9 +52,9 @@ use std::time::Duration;
 use vibe_core::{CoreError, FilesSummary};
 use vibe_git::{CliGit, GitBackend, GitError, NETWORK_TIMEOUT, output_with_timeout};
 use vibe_proto::{
-    ArchivedSession, ChangedFile, DirCount, ErrorCode, LARGE_FILE_BYTES, LargeFile,
+    ArchivedSession, BaseSync, ChangedFile, DirCount, ErrorCode, LARGE_FILE_BYTES, LargeFile,
     MANY_UNCOMMITTED, MergePreview, MergeResult, MergeStrategy, PrCheck, PrMergeMethod,
-    PrMergeable, PrState, PrStatus, SessionInfo,
+    PrMergeable, PrState, PrStatus, SessionInfo, SyncOp,
 };
 
 use crate::server::State;
@@ -242,6 +242,15 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let check = git.merge_check(&c.repo, &c.base, &snapshot)?;
     let remote_url = git.remote_url(&c.repo, REMOTE)?.map(|u| redact_url(&u));
     let merge = state.sessions.merge_state(session_id)?;
+    // Work after a merge can be merged again: new commits since the merged
+    // HEAD (sessions merged before it was recorded: commits not on the
+    // base), or uncommitted changes.
+    let merged_before = merge.merged_at.is_some()
+        && (!uncommitted.is_empty()
+            || match &merge.merged_head {
+                Some(h) => *h != head.commit,
+                None => ahead_commits > 0,
+            });
     Ok(MergePreview {
         large_files: large_files(&c.worktree, &uncommitted),
         uncommitted_dirs: if uncommitted_files > MANY_UNCOMMITTED {
@@ -262,8 +271,10 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         suggested_title: suggested_title(&c.info),
         suggested_body: suggested_body(&head.label(), &c.base, &files),
         files,
-        pr_url: merge.pr_url,
-        merged: merge.merged_at.is_some(),
+        // The merged PR is done with; new work gets a new one.
+        pr_url: merge.pr_url.filter(|_| !merged_before),
+        merged: merge.merged_at.is_some() && !merged_before,
+        merged_before,
         branch_mismatch: head.mismatch(&c.info.branch),
         nothing_to_merge: ahead_commits == 0 && uncommitted.is_empty(),
         head_branch: head.branch,
@@ -375,7 +386,10 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
             ),
         ));
     }
-    state.sessions.mark_merged(sid, FilesSummary::of(&files))?;
+    let merged_head = git.rev_parse(&c.worktree, "HEAD").ok();
+    state
+        .sessions
+        .mark_merged(sid, FilesSummary::of(&files), merged_head)?;
     remember_title(state, sid, title);
     let mut message = format!("Merged {} into {}.", head.label(), c.base);
     if head.mismatch(&c.info.branch) {
@@ -428,7 +442,13 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
             "The worktree is on a detached HEAD; check out a branch to open a pull request.",
         ));
     };
-    let existing = state.sessions.merge_state(sid)?.pr_url;
+    // After a merge, new work gets a new pull request.
+    let was_merged = state.sessions.merge_state(sid)?.merged_at.is_some();
+    let existing = state
+        .sessions
+        .merge_state(sid)?
+        .pr_url
+        .filter(|_| !was_merged);
     let message = commit_message(title, body);
     if let Err(e) = git.commit_all(&c.worktree, &message) {
         return Ok(result(
@@ -491,6 +511,9 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         return Ok(result(sid, false, format!("gh pr create failed: {detail}")));
     };
     state.sessions.set_pr(sid, &url, pr_number(&url))?;
+    if was_merged {
+        state.sessions.clear_merged(sid)?;
+    }
     remember_title(state, sid, title);
     Ok(MergeResult {
         pr_url: Some(url.clone()),
@@ -647,7 +670,12 @@ fn mark_merged_now(state: &State, session_id: &str) {
         .changed_files(session_id)
         .map(|f| FilesSummary::of(&f))
         .unwrap_or_default();
-    if let Err(e) = state.sessions.mark_merged(session_id, files) {
+    let head = state
+        .sessions
+        .get(session_id)
+        .ok()
+        .and_then(|i| CliGit.rev_parse(Path::new(&i.worktree_path), "HEAD").ok());
+    if let Err(e) = state.sessions.mark_merged(session_id, files, head) {
         eprintln!("vibed: could not record the merge of session {session_id}: {e}");
     }
 }
@@ -805,6 +833,155 @@ pub fn redact_url(url: &str) -> String {
         Some(at) => format!("{}{}", &url[..scheme_end + 3], &rest[at + 1..]),
         None => url.to_string(),
     }
+}
+
+// ---- push / pull the main checkout ---------------------------------------
+
+/// Where project `project_id`'s main checkout stands against `origin`
+/// (blocking; with `fetch`, a network fetch first, its failure reported
+/// in `fetch_error`).
+pub(crate) fn base_sync(state: &State, project_id: &str, fetch: bool) -> Result<BaseSync> {
+    let repo = state.projects.path_of(project_id)?;
+    let git = CliGit;
+    let branch = git.current_branch(&repo)?;
+    let remote = git.remote_url(&repo, REMOTE)?;
+    let mut fetch_error = None;
+    if fetch
+        && remote.is_some()
+        && let Some(b) = &branch
+        && let Err(e) = git.fetch(&repo, REMOTE, b, NETWORK_TIMEOUT)
+    {
+        fetch_error = Some(git_error_text(&e));
+    }
+    Ok(sync_state(
+        &git,
+        project_id,
+        &repo,
+        branch,
+        remote,
+        fetch_error,
+    ))
+}
+
+fn sync_state(
+    git: &CliGit,
+    project_id: &str,
+    repo: &Path,
+    branch: Option<String>,
+    remote: Option<String>,
+    fetch_error: Option<String>,
+) -> BaseSync {
+    let (ahead, behind) = match (&branch, &remote) {
+        (Some(b), Some(_)) => {
+            let tracking = format!("{REMOTE}/{b}");
+            (
+                git.count_commits(repo, &tracking, b).ok(),
+                git.count_commits(repo, b, &tracking).ok(),
+            )
+        }
+        _ => (None, None),
+    };
+    BaseSync {
+        project_id: project_id.to_string(),
+        branch,
+        remote_url: remote.map(|u| redact_url(&u)),
+        ahead,
+        behind,
+        dirty: !git.is_clean(repo).unwrap_or(true),
+        fetch_error,
+    }
+}
+
+/// Push or pull (fast-forward only) the main checkout's branch, under the
+/// main checkout's merge lock (blocking). `(ok, message, state after)`.
+pub(crate) fn sync_base(
+    state: &State,
+    project_id: &str,
+    op: SyncOp,
+) -> Result<(bool, String, BaseSync)> {
+    let repo = state.projects.path_of(project_id)?;
+    let git = CliGit;
+    let branch = git.current_branch(&repo)?;
+    let remote = git.remote_url(&repo, REMOTE)?;
+    let done = |ok: bool, msg: String, branch: Option<String>, remote: Option<String>| {
+        (
+            ok,
+            msg,
+            sync_state(&git, project_id, &repo, branch, remote, None),
+        )
+    };
+    let Some(_guard) = state.merging.repo(&repo) else {
+        return Ok(done(
+            false,
+            "A merge into the main checkout is running; try again when it finishes.".into(),
+            branch,
+            remote,
+        ));
+    };
+    let Some(b) = branch.clone() else {
+        return Ok(done(
+            false,
+            format!("The main checkout at {} isn't on a branch.", repo.display()),
+            branch,
+            remote,
+        ));
+    };
+    if remote.is_none() {
+        return Ok(done(
+            false,
+            "This project has no `origin` remote.".into(),
+            branch,
+            remote,
+        ));
+    }
+    let tracking = format!("{REMOTE}/{b}");
+    let (ok, msg) = match op {
+        SyncOp::Push => {
+            let ahead = git.count_commits(&repo, &tracking, &b).ok();
+            match git.push_branch(&repo, REMOTE, &b, NETWORK_TIMEOUT) {
+                Ok(()) => (
+                    true,
+                    match ahead {
+                        Some(0) => format!("{b} was already up to date on origin."),
+                        Some(1) => format!("Pushed 1 commit to origin/{b}."),
+                        Some(n) => format!("Pushed {n} commits to origin/{b}."),
+                        None => format!("Pushed {b} to origin."),
+                    },
+                ),
+                Err(e) => (false, format!("git push failed: {}", git_error_text(&e))),
+            }
+        }
+        SyncOp::Pull => {
+            if !git.is_clean(&repo).unwrap_or(false) {
+                (
+                    false,
+                    format!(
+                        "The main checkout at {} has uncommitted changes; commit or stash them, then pull.",
+                        repo.display()
+                    ),
+                )
+            } else {
+                let before = git.rev_parse(&repo, &b).ok();
+                match git.pull_ff(&repo, REMOTE, &b, NETWORK_TIMEOUT) {
+                    Ok(()) => {
+                        let n = before
+                            .and_then(|old| git.count_commits(&repo, &old, &b).ok())
+                            .unwrap_or(0);
+                        (
+                            true,
+                            match n {
+                                0 => format!("{b} is already up to date."),
+                                1 => format!("Pulled 1 commit into {b}."),
+                                n => format!("Pulled {n} commits into {b}."),
+                            },
+                        )
+                    }
+                    Err(e) => (false, format!("git pull failed: {}", git_error_text(&e))),
+                }
+            }
+        }
+    };
+    Ok(done(ok, msg, branch, remote))
 }
 
 // ---- text ----------------------------------------------------------------

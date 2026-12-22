@@ -1145,6 +1145,7 @@ fn ended_sessions_are_archived_with_pr_and_merge_facts() {
             additions: 5,
             deletions: 1,
         },
+        Some("abc".into()),
     )
     .unwrap();
     let st = sm.merge_state(&b.id).unwrap();

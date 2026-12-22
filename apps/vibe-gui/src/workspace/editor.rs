@@ -629,7 +629,7 @@ impl Workspace {
 
     /// Hand `text` to the selected session: its chat composer, or its
     /// terminal (bracketed paste, so nothing runs until Enter).
-    fn send_to_session(
+    pub(super) fn send_to_session(
         &mut self,
         text: String,
         to_console: bool,

@@ -14,6 +14,11 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
+/// Set (to `1`) in the environment of every program launched here, so a
+/// program can tell its output is being captured (Vibe IDE's own GUI then
+/// logs to it instead of its log file).
+pub const RUN_ENV: &str = "VIBE_RUN";
+
 /// Receives output chunks (stdout and stderr interleaved), on reader
 /// threads.
 pub type OnOutput = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -36,6 +41,7 @@ impl Process {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
+            .env(RUN_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -243,6 +249,27 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         assert!(text.contains("out") && text.contains("err"), "{text:?}");
+    }
+
+    #[test]
+    fn programs_know_they_run_under_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, buf) = collect();
+        let p = Process::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "echo \"run=$VIBE_RUN\"".into()],
+            dir.path(),
+            out,
+        )
+        .unwrap();
+        wait_exit(&p);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            String::from_utf8(buf.lock().unwrap().clone())
+                .unwrap()
+                .trim(),
+            "run=1"
+        );
     }
 
     #[test]

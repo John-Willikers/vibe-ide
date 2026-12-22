@@ -439,7 +439,7 @@ fn handshake_error(target: &Target, e: TransportError) -> anyhow::Error {
         (Target::Remote { host }, TransportError::Disconnected) => anyhow::anyhow!(
             "ssh to {host} closed before the daemon answered (is vibed installed at {} \
              and key-based ssh login working?)",
-            cli::REMOTE_VIBED
+            cli::remote_vibed()
         ),
         (Target::Local { .. }, TransportError::Disconnected) => {
             anyhow::anyhow!("`vibed attach` exited before the daemon answered")

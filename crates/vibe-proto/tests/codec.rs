@@ -418,6 +418,14 @@ fn client_samples() -> Vec<ClientMsg> {
             index: 1,
             offset: 1 << 20,
         },
+        ClientMsg::GetBaseSync {
+            project_id: "p".into(),
+            fetch: true,
+        },
+        ClientMsg::SyncBase {
+            project_id: "p".into(),
+            op: SyncOp::Pull,
+        },
     ]
 }
 
@@ -766,6 +774,7 @@ fn server_samples() -> Vec<ServerMsg> {
         head_branch: Some("feature/login".into()),
         branch_mismatch: true,
         nothing_to_merge: false,
+        merged_before: true,
     })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),
@@ -1096,6 +1105,21 @@ fn server_samples() -> Vec<ServerMsg> {
         offset: 0,
         bytes: vec![0, 1, 2],
         total: 3,
+    });
+    let sync = BaseSync {
+        project_id: "p".into(),
+        branch: Some("master".into()),
+        remote_url: Some("https://github.com/o/r.git".into()),
+        ahead: Some(3),
+        behind: None,
+        dirty: true,
+        fetch_error: Some("offline".into()),
+    };
+    v.push(ServerMsg::BaseSync(sync.clone()));
+    v.push(ServerMsg::BaseSynced {
+        ok: false,
+        message: "rejected".into(),
+        sync,
     });
     v
 }
@@ -1515,8 +1539,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_18() {
-    assert_eq!(PROTOCOL_VERSION, 18);
+fn protocol_version_is_19() {
+    assert_eq!(PROTOCOL_VERSION, 19);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
