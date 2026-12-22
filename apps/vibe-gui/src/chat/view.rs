@@ -713,6 +713,36 @@ impl ChatView {
         .detach();
     }
 
+    /// `ChatSend` `text` as a message of its own (the composer's draft is
+    /// left alone). Resolves once the daemon took it; a running turn
+    /// queues it like a normal send.
+    pub fn send_text(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
+        let Some(b) = self.backend.clone() else {
+            return gpui::Task::ready(Err("Not connected to vibed.".into()));
+        };
+        self.guard_stop(cx);
+        let fut = b.request(ClientMsg::ChatSend {
+            session_id: self.session_id.clone(),
+            blocks: vec![ContentBlock::Text(text)],
+        });
+        let token = self.generation.current();
+        cx.spawn(async move |this, cx| {
+            let result = fut.await.map(|_| ()).map_err(|e| error_text(&e));
+            let _ = this.update(cx, |this, cx| {
+                if this.generation.is_current(token) && result.is_ok() {
+                    this.guard_stop(cx);
+                    this.jump_to_latest(cx);
+                    cx.notify();
+                }
+            });
+            result
+        })
+    }
+
     /// Stop the running turn (the Stop button or Escape: always the
     /// user's doing). Ignored right after a send, see [`logic::StopGuard`].
     pub(super) fn stop(&mut self, source: &str, cx: &mut Context<Self>) {

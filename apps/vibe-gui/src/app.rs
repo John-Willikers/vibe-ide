@@ -45,6 +45,7 @@ use crate::project_list::{ProjectList, ProjectListEvent};
 use crate::settings::HostChoice;
 use crate::settings_view::{Section, SettingsEvent, SettingsView};
 use crate::setup::{SetupCenter, SetupEvent};
+use crate::sysstats::SystemCenter;
 use crate::terminal::TerminalRouter;
 use crate::updates::{UpdateCenter, UpdateEvent};
 use crate::usage::{UsageCenter, UsageEvent};
@@ -128,6 +129,10 @@ pub struct VibeApp {
     usage: Entity<UsageCenter>,
     /// The usage drop-down under its pill is open.
     usage_panel: bool,
+    /// Server load and Vibe's footprint (the top-bar system pill).
+    system: Entity<SystemCenter>,
+    /// The system drop-down under its pill is open.
+    system_panel: bool,
     /// Routes the connection's PTY channels to every terminal view: the
     /// open workspace's sessions and the setup terminal.
     terminals: TerminalRouter,
@@ -184,6 +189,8 @@ impl VibeApp {
                 cx.notify();
             }
         });
+        let system = cx.new(SystemCenter::new);
+        let system_seen = cx.observe(&system, |_, _, cx| cx.notify());
         let terminals = TerminalRouter::new(None);
         let router = terminals.clone();
         let setup = cx.new(|_| SetupCenter::new(router));
@@ -231,6 +238,7 @@ impl VibeApp {
                 updates_sub,
                 usage_seen,
                 usage_sub,
+                system_seen,
                 setup_seen,
                 setup_sub,
             ],
@@ -239,6 +247,8 @@ impl VibeApp {
             update_panel: false,
             usage,
             usage_panel: false,
+            system,
+            system_panel: false,
             terminals,
             setup,
         };
@@ -326,6 +336,9 @@ impl VibeApp {
         self.updates.update(cx, |u, cx| u.set_backend(None, cx));
         self.usage.update(cx, |u, cx| u.set_backend(None, cx));
         self.set_usage_panel(false, cx);
+        self.system
+            .update(cx, |s, cx| s.set_backend(None, false, cx));
+        self.set_system_panel(false, cx);
         self.terminals.set_backend(None, cx);
         self.setup.update(cx, |s, cx| s.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
@@ -454,6 +467,10 @@ impl VibeApp {
                 self.updates.update(cx, |u, cx| u.set_backend(b, cx));
                 let b = Some(backend.clone());
                 self.usage.update(cx, |u, cx| u.set_backend(b, cx));
+                let b = Some(backend.clone());
+                let same_host = self.same_host();
+                self.system
+                    .update(cx, |s, cx| s.set_backend(b, same_host, cx));
                 // Terminals re-attach before the workspace reloads.
                 self.terminals.set_backend(Some(backend.clone()), cx);
                 let b = Some(backend.clone());
@@ -530,6 +547,10 @@ impl VibeApp {
                     let limits = limits.clone();
                     self.usage.update(cx, |u, cx| u.on_limits(limits, cx));
                 }
+                ServerMsg::SystemStats(stats) => {
+                    let stats = (**stats).clone();
+                    self.system.update(cx, |s, cx| s.on_stats(stats, cx));
+                }
                 _ => {}
             }
         }
@@ -569,6 +590,8 @@ impl VibeApp {
                 .update(cx, |list, cx| list.set_backend(None, cx));
             self.updates.update(cx, |u, cx| u.set_backend(None, cx));
             self.usage.update(cx, |u, cx| u.set_backend(None, cx));
+            self.system
+                .update(cx, |s, cx| s.set_backend(None, false, cx));
             self.terminals.set_backend(None, cx);
             self.setup.update(cx, |s, cx| s.set_backend(None, cx));
             if let Screen::Workspace(ws) = &self.screen {
@@ -729,6 +752,20 @@ impl VibeApp {
                 cx,
             )
         };
+        let system_pill = {
+            let app = cx.entity().downgrade();
+            crate::sysstats::render_pill(
+                &self.system,
+                self.system_panel,
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        let open = !this.system_panel;
+                        this.set_system_panel(open, cx);
+                    });
+                },
+                cx,
+            )
+        };
         h_flex()
             .h(px(44.))
             .flex_shrink_0()
@@ -827,6 +864,7 @@ impl VibeApp {
                                 .child(label),
                         )
                     })
+                    .children(system_pill)
                     .children(usage_pill)
                     .when_some(update_pill, |el, label| {
                         let accent = crate::updates::accent(cx);
@@ -848,6 +886,7 @@ impl VibeApp {
                                     this.update_panel = !this.update_panel;
                                     if this.update_panel {
                                         this.set_usage_panel(false, cx);
+                                        this.set_system_panel(false, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1366,9 +1405,26 @@ impl VibeApp {
         self.usage_panel = open;
         if open {
             self.update_panel = false;
+            self.system_panel = false;
         }
         self.usage.update(cx, |u, cx| u.set_panel_open(open, cx));
         cx.notify();
+    }
+
+    /// Open or close the system drop-down (only one top-bar panel at once).
+    fn set_system_panel(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.system_panel = open;
+        if open {
+            self.update_panel = false;
+            self.set_usage_panel(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// The daemon runs on this machine (a local target: one merged
+    /// section in the system drop-down; ssh and WSL hosts are elsewhere).
+    fn same_host(&self) -> bool {
+        matches!(self.target, Some(Target::Local { .. }))
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1814,6 +1870,20 @@ impl Render for VibeApp {
                 cx,
             )
         });
+        // Hidden (setting off, no sample yet): close it too.
+        if self.system_panel && !self.system.read(cx).show_pill(cx) {
+            self.system_panel = false;
+        }
+        let system_panel = self.system_panel.then(|| {
+            let app = cx.entity().downgrade();
+            crate::sysstats::render_panel(
+                &self.system,
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| this.set_system_panel(false, cx));
+                },
+                cx,
+            )
+        });
         let theme = cx.theme();
         let root = v_flex()
             .id("vibe-app")
@@ -1861,6 +1931,19 @@ impl Render for VibeApp {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.set_usage_panel(false, cx)),
+                        )
+                        .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
+                )
+            })
+            .when_some(system_panel, |el, panel| {
+                el.child(
+                    div()
+                        .id("system-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.set_system_panel(false, cx)),
                         )
                         .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
                 )

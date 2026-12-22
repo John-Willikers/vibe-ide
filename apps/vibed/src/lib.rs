@@ -40,6 +40,7 @@ pub mod server;
 pub mod session_mcp;
 mod session_plan;
 mod setup;
+mod sysstats;
 pub mod updates;
 mod usage;
 
