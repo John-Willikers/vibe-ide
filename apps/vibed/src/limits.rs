@@ -202,8 +202,6 @@ fn merge(account: &mut AccountLimits, limit: &RateLimit, now: u64) {
 /// `agent`'s spans of extra usage from the ledger under `state_dir`, as
 /// `[start, end)` unix seconds, oldest first; the one still running has no
 /// end. Unreadable lines are skipped.
-// Only the tests read the ledger so far; the usage history will.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn overage_spans(state_dir: &Path, agent: &str) -> Vec<(u64, Option<u64>)> {
     let text =
         std::fs::read_to_string(state_dir.join("usage").join(LEDGER_FILE)).unwrap_or_default();

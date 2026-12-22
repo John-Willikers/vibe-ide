@@ -1095,6 +1095,21 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             issue_number,
             mode,
         )?),
+        ClientMsg::GetUsageHistory { from_hour, to_hour } => {
+            // Reads what's new first: one scan at a time (the store's lock);
+            // the first one reads every transcript.
+            state.usage.scan().map_err(|e| {
+                Fail::new(
+                    ErrorCode::Internal,
+                    format!("reading the Claude transcripts: {e}"),
+                )
+            })?;
+            ServerMsg::UsageHistory(Box::new(state.usage.query(
+                from_hour,
+                to_hour,
+                &state.pricing,
+            )))
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

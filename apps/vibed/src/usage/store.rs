@@ -227,6 +227,11 @@ impl UsageStore {
         }
     }
 
+    /// Read transcripts from `root` from now on; `None`: none (tests).
+    pub fn set_root(&self, root: Option<PathBuf>) {
+        *lock(&self.root) = root;
+    }
+
     fn path(&self) -> PathBuf {
         self.state_dir.join("usage").join(STORE_FILE)
     }

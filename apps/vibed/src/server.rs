@@ -91,6 +91,10 @@ pub(crate) struct State {
     pub setup: Arc<crate::setup::Setup>,
     /// Plan limits agents reported (see `crate::limits`).
     pub limits: Arc<crate::limits::Limits>,
+    /// Token usage read from Claude's transcripts (see `crate::usage`).
+    pub usage: Arc<crate::usage::store::UsageStore>,
+    /// API prices for the usage history: built in, under `[usage.prices]`.
+    pub pricing: crate::usage::pricing::Pricing,
     /// Sessions' runs (the Run button; see `crate::runs`).
     pub runs: Arc<crate::runs::Runs>,
     /// The issue planner's inbox, drafts and spikes (`<state>/plans`).
@@ -393,6 +397,11 @@ impl Server {
             updates.clone(),
         );
         let limits = Arc::new(crate::limits::Limits::open(&config.state_dir));
+        let usage = Arc::new(crate::usage::store::UsageStore::open(
+            hooks::default_transcript_root(),
+            &config.state_dir,
+        ));
+        let pricing = crate::usage::pricing::Pricing::new(&config.usage.prices);
         let runs = crate::runs::Runs::new(
             crate::runs::RunOptions::from_config(&config.run, &config.state_dir),
             sessions.agent_path().map(|p| p.to_os_string()),
@@ -419,6 +428,8 @@ impl Server {
             updater,
             setup,
             limits,
+            usage,
+            pricing,
             runs,
             plans: vibe_plan::PlanStore::new(config_plans_root),
         });
@@ -454,10 +465,12 @@ impl Server {
         self
     }
 
-    /// Where agent transcripts may be read from for titles (default
-    /// Claude Code's `~/.claude/projects`); `None`: never.
+    /// Where agent transcripts may be read from for titles and the usage
+    /// history (default Claude Code's `~/.claude/projects`); `None`:
+    /// never.
     pub fn with_transcript_root(self, root: Option<PathBuf>) -> Self {
         self.state.sessions.set_transcript_root(root.clone());
+        self.state.usage.set_root(root.clone());
         self.state.telemetry.set_transcript_root(root);
         self
     }
