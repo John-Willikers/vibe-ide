@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ┌ Inbox ───────────┬ chat of the selected thread ─┬ Drafts ─────────────┐
-//! │ [drop an idea… ] │                              │ EPIC  Dark mode  #12│
+//! │ INBOX     + Idea │                              │ EPIC  Dark mode  #12│
 //! │ • idea  Plan it ×│  (the session ChatView:      │   FEATURE  Toggle   │
 //! │ Threads  + New   │   history, streaming, tool   │ NOTE  Fix flicker   │
 //! │ ● Dark mode      │   cards, voice dictation)    │ Spikes              │
@@ -12,7 +12,8 @@
 //! ```
 //!
 //! [`PlanView`] (this module) holds the inbox, the thread list and the
-//! chats of Plan threads and spikes; [`drafts`] draws the right-hand draft
+//! chats of Plan threads and spikes; [`new_idea`] is the inbox's **New
+//! idea** dialog and the pictures of saved ideas; [`drafts`] draws the right-hand draft
 //! panel (drafts as a tree, the draft editor, publishing, spikes);
 //! [`issues`] is the Issues view ([`IssuesView`]). The workspace owns
 //! both, feeds them the project's planner sessions (which never get a
@@ -21,19 +22,19 @@
 
 mod drafts;
 mod issues;
+mod new_idea;
 
 use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, Render, SharedString, Subscription,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, FontWeight, Render, SharedString,
     Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{Input, InputEvent, InputState},
     spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
@@ -92,9 +93,19 @@ pub struct PlanView {
     inbox: Vec<InboxIdea>,
     inbox_loaded: bool,
     inbox_error: Option<SharedString>,
-    idea_input: Entity<InputState>,
-    /// `AddIdea` in flight.
-    adding: bool,
+    /// The **New idea** dialog, while open.
+    new_idea: Option<new_idea::NewIdeaDialog>,
+    /// The pictures of inbox ideas, fetched for their thumbnails.
+    idea_images: HashMap<new_idea::ImageKey, new_idea::IdeaImage>,
+    /// The idea picture shown large.
+    viewing_image: Option<new_idea::ImageKey>,
+    /// The picture viewer's (it takes Escape).
+    viewer_focus: FocusHandle,
+    /// The view's own, focused when a dialog closes with no chat to take
+    /// the focus (a removed element's focus would leave the app's key
+    /// bindings without a context).
+    focus: FocusHandle,
+    focus_pending: bool,
     /// `StartPlanThread` in flight (with the idea it picks up, if any).
     starting: Option<Option<String>>,
     /// The selected Plan thread (its session id).
@@ -121,7 +132,6 @@ pub struct PlanView {
     /// Requests in flight, by key ("spike:<id>", "draft:<id>",
     /// "publish", "cleanup"): their buttons spin.
     busy: HashSet<String>,
-    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<PlanViewEvent> for PlanView {}
@@ -130,21 +140,9 @@ impl PlanView {
     pub fn new(
         backend: Option<Backend>,
         project_id: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let idea_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Drop an idea for later, then Enter")
-        });
-        let sub = cx.subscribe_in(
-            &idea_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.add_idea(window, cx);
-                }
-            },
-        );
         Self {
             backend,
             project_id,
@@ -154,8 +152,12 @@ impl PlanView {
             inbox: Vec::new(),
             inbox_loaded: false,
             inbox_error: None,
-            idea_input,
-            adding: false,
+            new_idea: None,
+            idea_images: HashMap::new(),
+            viewing_image: None,
+            viewer_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
+            focus_pending: false,
             starting: None,
             selected: None,
             shown_chat: None,
@@ -168,7 +170,6 @@ impl PlanView {
             editor: None,
             ending: None,
             busy: HashSet::new(),
-            _subs: vec![sub],
         }
     }
 
@@ -206,7 +207,6 @@ impl PlanView {
     /// once shown, everything is asked for again.
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         self.generation.bump();
-        self.adding = false;
         self.starting = None;
         self.plan_loading.clear();
         self.busy.clear();
@@ -218,6 +218,7 @@ impl PlanView {
         }
         let connected = backend.is_some();
         self.backend = backend.clone();
+        self.new_idea_set_backend(cx);
         for c in self.chats.values() {
             let b = backend.clone();
             c.update(cx, |c, cx| c.set_backend(b, cx));
@@ -292,10 +293,7 @@ impl PlanView {
         for msg in msgs {
             match msg {
                 ServerMsg::Inbox { project_id, ideas } if *project_id == self.project_id => {
-                    self.inbox = ideas.clone();
-                    self.inbox_loaded = true;
-                    self.inbox_error = None;
-                    cx.notify();
+                    self.set_inbox(ideas.clone(), cx);
                 }
                 ServerMsg::PlanUpdated(state) if state.project_id == self.project_id => {
                     self.apply_plan((**state).clone(), cx);
@@ -334,7 +332,6 @@ impl PlanView {
             cx.emit(PlanViewEvent::Error("Not connected to vibed.".into()));
             return;
         };
-        let adding = matches!(msg, ClientMsg::AddIdea { .. });
         let fut = b.request(msg);
         let token = self.generation.current();
         cx.spawn(async move |this, cx| {
@@ -343,15 +340,8 @@ impl PlanView {
                 if !this.generation.is_current(token) {
                     return;
                 }
-                if adding {
-                    this.adding = false;
-                }
                 match reply {
-                    Ok(ServerMsg::Inbox { ideas, .. }) => {
-                        this.inbox = ideas;
-                        this.inbox_loaded = true;
-                        this.inbox_error = None;
-                    }
+                    Ok(ServerMsg::Inbox { ideas, .. }) => this.set_inbox(ideas, cx),
                     Ok(other) => {
                         this.inbox_error =
                             Some(format!("{what}: unexpected reply {other:?}").into())
@@ -369,25 +359,6 @@ impl PlanView {
             });
         })
         .detach();
-    }
-
-    fn add_idea(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.adding {
-            return;
-        }
-        let Some(text) = rules::idea_text(&self.idea_input.read(cx).value()) else {
-            return;
-        };
-        self.idea_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.adding = true;
-        let msg = ClientMsg::AddIdea {
-            project_id: self.project_id.clone(),
-            text,
-            attachments: vec![],
-        };
-        self.inbox_request(msg, "Add idea", cx);
-        cx.notify();
     }
 
     fn delete_idea(&mut self, idea_id: String, cx: &mut Context<Self>) {
@@ -740,7 +711,7 @@ impl PlanView {
                     .px_3()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("No ideas waiting. Type one above and press Enter."),
+                    .child("No ideas waiting. + Idea drops one here for later."),
             );
         }
         for (ix, idea) in ideas.into_iter().enumerate() {
@@ -748,8 +719,14 @@ impl PlanView {
             let del_id = idea.id.clone();
             let starting_this = self.starting.as_ref() == Some(&Some(idea.id.clone()));
             let group: SharedString = format!("idea-{ix}").into();
+            let attachments = self.render_idea_attachments(ix, idea, cx);
+            let text: SharedString = if idea.text.is_empty() {
+                rules::attachments_label(idea.attachments.len()).into()
+            } else {
+                idea.text.clone().into()
+            };
             list = list.child(
-                h_flex()
+                v_flex()
                     .id(("idea", ix))
                     .group(group.clone())
                     .mx_1()
@@ -760,52 +737,59 @@ impl PlanView {
                     .text_sm()
                     .hover(|st| st.bg(theme.secondary_hover))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .line_clamp(2)
-                            .child(idea.text.clone()),
-                    )
-                    .child(
-                        Button::new(("idea-plan", ix))
-                            .xsmall()
-                            .outline()
-                            .label("Plan it")
-                            .loading(starting_this)
-                            .disabled(!connected || self.starting.is_some())
-                            .tooltip("Start a Plan thread from this idea")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_thread(Some(plan_id.clone()), cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .invisible()
-                            .group_hover(group, |st| st.visible())
+                        h_flex()
+                            .gap_1()
                             .child(
-                                Button::new(("idea-delete", ix))
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_clamp(2)
+                                    .when(idea.text.is_empty(), |el| {
+                                        el.text_color(theme.muted_foreground)
+                                    })
+                                    .child(text),
+                            )
+                            .child(
+                                Button::new(("idea-plan", ix))
                                     .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .disabled(!connected)
-                                    .tooltip("Delete this idea")
+                                    .outline()
+                                    .label("Plan it")
+                                    .loading(starting_this)
+                                    .disabled(!connected || self.starting.is_some())
+                                    .tooltip("Start a Plan thread from this idea")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_idea(del_id.clone(), cx)
+                                        this.start_thread(Some(plan_id.clone()), cx)
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .invisible()
+                                    .group_hover(group, |st| st.visible())
+                                    .child(
+                                        Button::new(("idea-delete", ix))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .disabled(!connected)
+                                            .tooltip("Delete this idea")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_idea(del_id.clone(), cx)
+                                            })),
+                                    ),
                             ),
-                    ),
+                    )
+                    .children(attachments),
             );
         }
         v_flex()
             .pt_3()
             .gap_2()
-            .child(section_title(Lucide::Inbox, "Inbox", cx))
             .child(
-                div().px_3().child(
-                    Input::new(&self.idea_input)
-                        .small()
-                        .disabled(!connected || self.adding),
-                ),
+                h_flex()
+                    .justify_between()
+                    .pr_2()
+                    .child(section_title(Lucide::Inbox, "Inbox", cx))
+                    .child(new_idea::new_idea_button(connected, cx)),
             )
             .child(list)
             .into_any_element()
@@ -1146,7 +1130,12 @@ fn section_title(icon: Lucide, title: &'static str, cx: &Context<PlanView>) -> A
 }
 
 impl Render for PlanView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            window.focus(&self.focus, cx);
+        }
+        let new_idea = self.render_new_idea_dialog(cx);
+        let viewer = self.render_image_viewer(cx);
         let inbox = self.render_inbox(cx);
         let threads = self.render_threads(cx);
         let center = self.render_center(cx);
@@ -1154,6 +1143,7 @@ impl Render for PlanView {
         let dialog = self.render_end_dialog(cx);
         let theme = cx.theme();
         h_flex()
+            .track_focus(&self.focus)
             .size_full()
             .relative()
             .bg(theme.background)
@@ -1184,5 +1174,7 @@ impl Render for PlanView {
                     .child(drafts),
             )
             .children(dialog)
+            .children(new_idea)
+            .children(viewer)
     }
 }
