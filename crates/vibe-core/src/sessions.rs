@@ -174,6 +174,35 @@ impl Default for CreateOpts {
     }
 }
 
+/// Keep `entry` (a directory, e.g. `/.vibe/`) out of git for the
+/// repository `dir` belongs to, through the main checkout's
+/// `.git/info/exclude` (local, never committed). Added once, after a
+/// `# comment` line; nothing happens when the entry is there already,
+/// spelt with or without its leading or trailing `/`.
+pub fn git_exclude(dir: &Path, entry: &str, comment: &str) -> Result<()> {
+    let root = vibe_git::main_repo_root(dir)?;
+    let info = root.join(".git").join("info");
+    let file = info.join("exclude");
+    let current = match fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let bare = |l: &str| l.trim().trim_matches('/').to_string();
+    let want = bare(entry);
+    if current.lines().any(|l| bare(l) == want) {
+        return Ok(());
+    }
+    fs::create_dir_all(&info)?;
+    let mut text = current;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("# {comment}\n{entry}\n"));
+    write_atomic(&file, text.as_bytes())?;
+    Ok(())
+}
+
 /// A fresh session id (a v4 UUID), for [`CreateOpts::id`].
 pub fn new_session_id() -> String {
     Uuid::new_v4().to_string()
@@ -1776,28 +1805,11 @@ impl SessionManager {
     /// repository, through its `.git/info/exclude`.
     pub fn exclude_vibe_dir(&self, session_id: &str) -> Result<()> {
         let s = self.session(session_id)?;
-        let root = vibe_git::main_repo_root(&s.record.worktree_path)?;
-        let info = root.join(".git").join("info");
-        let file = info.join("exclude");
-        let current = match fs::read_to_string(&file) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
-        if current
-            .lines()
-            .any(|l| matches!(l.trim(), ".vibe" | ".vibe/" | "/.vibe" | "/.vibe/"))
-        {
-            return Ok(());
-        }
-        fs::create_dir_all(&info)?;
-        let mut text = current;
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("# Vibe IDE chat attachments\n/.vibe/\n");
-        write_atomic(&file, text.as_bytes())?;
-        Ok(())
+        git_exclude(
+            &s.record.worktree_path,
+            "/.vibe/",
+            "Vibe IDE chat attachments",
+        )
     }
 
     fn agent_spec(&self, s: &Session) -> Result<AgentSpec> {

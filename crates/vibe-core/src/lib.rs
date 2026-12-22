@@ -29,6 +29,7 @@ pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;
 pub use sessions::{
-    Attachment, CreateOpts, FilesSummary, HookSetup, MergeState, SessionManager, new_session_id,
+    Attachment, CreateOpts, FilesSummary, HookSetup, MergeState, SessionManager, git_exclude,
+    new_session_id,
 };
 pub use socket::{prepare_socket_path, socket_path};

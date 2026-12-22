@@ -486,6 +486,16 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::InstallMcpFromGitHub {
             url: "https://github.com/o/r".into(),
         },
+        ClientMsg::StartIssueSession {
+            project_id: "p".into(),
+            issue_number: 49,
+            mode: IssueSessionMode::Epic,
+        },
+        ClientMsg::StartIssueSession {
+            project_id: "p".into(),
+            issue_number: 10,
+            mode: IssueSessionMode::PerChild,
+        },
     ]
 }
 
@@ -1660,8 +1670,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_24() {
-    assert_eq!(PROTOCOL_VERSION, 24);
+fn protocol_version_is_25() {
+    assert_eq!(PROTOCOL_VERSION, 25);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

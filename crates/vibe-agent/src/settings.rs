@@ -31,6 +31,12 @@ pub const HOOK_TIMEOUT_SECS: u64 = 5;
 
 /// The settings object registering `command` (program and arguments, e.g.
 /// `["/home/u/.vibe/bin/vibed", "hook"]`; each word shell-quoted).
+///
+/// It also sets `worktree.baseRef: "head"`, so sub-agents with
+/// `isolation: "worktree"` branch from the session's current HEAD. Claude's
+/// default (`"fresh"`) branches from the default branch instead, and an Epic
+/// session's worker for a blocked child would silently miss its blocker's
+/// merged work.
 pub fn claude_settings(command: &[String]) -> Value {
     let command = command
         .iter()
@@ -52,7 +58,7 @@ pub fn claude_settings(command: &[String]) -> Value {
             (event.to_string(), json!([group]))
         })
         .collect();
-    json!({ "hooks": hooks })
+    json!({ "hooks": hooks, "worktree": { "baseRef": "head" } })
 }
 
 /// `s` as one POSIX shell word: unchanged when it is only safe characters,
@@ -91,6 +97,12 @@ mod tests {
                 assert!(matcher.is_none(), "{event}");
             }
         }
+    }
+
+    #[test]
+    fn worktrees_branch_from_head() {
+        let v = claude_settings(&["vibed".into(), "hook".into()]);
+        assert_eq!(v["worktree"]["baseRef"], "head");
     }
 
     #[test]
