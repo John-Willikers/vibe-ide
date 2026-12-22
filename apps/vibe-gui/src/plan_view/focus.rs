@@ -17,15 +17,19 @@
 //! is open. The chat strip is the thread's own [`ChatView`] entity, so its
 //! history and unsent text carry over both ways. Esc or ⤡ leaves.
 //!
+//! List | Board in the tree's header ([`PlanView::focus_layout`]) swaps
+//! the tree for the board of the selected epic (see [`super::board`]), in
+//! a wider, resizable pane; both share the selection.
+//!
 //! [`ChatView`]: crate::chat::ChatView
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, KeyDownEvent, SharedString, Window, div, px};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
-    resizable::{resizable_panel, v_resizable},
+    resizable::{h_resizable, resizable_panel, v_resizable},
     spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
@@ -40,6 +44,8 @@ use super::drafts::{editor_rows, indent, size_badge};
 
 /// Width of the focus view's draft tree.
 const TREE_WIDTH: f32 = 300.;
+/// Default width of the Board pane (it is resizable).
+const BOARD_WIDTH: f32 = 620.;
 /// Default height of the chat strip.
 const CHAT_HEIGHT: f32 = 220.;
 
@@ -87,12 +93,40 @@ impl PlanView {
 
     /// A tree row was clicked: show its draft (an open editor of another
     /// draft, even a new one, closes).
-    fn focus_select(&mut self, draft_id: String, cx: &mut Context<Self>) {
+    pub(super) fn focus_select(&mut self, draft_id: String, cx: &mut Context<Self>) {
         if self.editor.as_ref().is_some_and(|e| e.draft_id != draft_id) {
             self.editor = None;
         }
         self.focus_spikes = false;
         self.read_draft(draft_id, cx);
+    }
+
+    /// List | Board in the tree pane's header. Board needs an epic: the
+    /// selected one, or the one above the selected draft.
+    fn set_focus_layout(&mut self, layout: rules::FocusLayout, cx: &mut Context<Self>) {
+        if layout == rules::FocusLayout::Board {
+            if self.board_epic().is_none() {
+                return;
+            }
+            self.focus_spikes = false;
+        }
+        self.focus_layout = layout;
+        self.board_hover = None;
+        cx.notify();
+    }
+
+    /// The epic the board shows (see [`rules::board_epic`]), whatever the
+    /// layout.
+    fn board_epic(&self) -> Option<&IssueDraft> {
+        let plan = self.plan()?;
+        let sel = rules::focus_selection(&plan.drafts, self.reading.as_deref());
+        rules::board_epic(&plan.drafts, sel.as_deref())
+    }
+
+    /// The board is shown: Board is on and there is an epic for it (else
+    /// the list stands in, e.g. once the epic is deleted).
+    fn board_shown(&self) -> bool {
+        self.focus_layout == rules::FocusLayout::Board && self.board_epic().is_some()
     }
 
     fn toggle_collapsed(&mut self, draft_id: String, cx: &mut Context<Self>) {
@@ -134,6 +168,32 @@ impl PlanView {
                 .into_any_element(),
             None => reader,
         };
+        let board = self.board_shown();
+        let left = v_flex()
+            .size_full()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(tree);
+        // The board needs room for its columns: a resizable pane, wider
+        // than the tree's.
+        let body = if board {
+            h_resizable("plan-board-split")
+                .child(
+                    resizable_panel()
+                        .size(px(BOARD_WIDTH))
+                        .size_range(px(320.)..px(1600.))
+                        .child(left),
+                )
+                .child(resizable_panel().child(div().size_full().child(right)))
+                .into_any_element()
+        } else {
+            h_flex()
+                .size_full()
+                .child(div().flex_shrink_0().w(px(TREE_WIDTH)).h_full().child(left))
+                .child(div().flex_1().min_w_0().h_full().child(right))
+                .into_any_element()
+        };
         h_flex()
             .id("plan-focus")
             .key_context("PlanFocus")
@@ -149,17 +209,7 @@ impl PlanView {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .w(px(TREE_WIDTH))
-                    .h_full()
-                    .bg(theme.sidebar)
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .child(tree),
-            )
-            .child(div().flex_1().min_w_0().h_full().child(right))
+            .child(body)
             .into_any_element()
     }
 
@@ -182,8 +232,13 @@ impl PlanView {
         let title = div()
             .flex_1()
             .min_w_0()
+            .truncate()
             .font_weight(FontWeight::SEMIBOLD)
-            .child("Drafts");
+            .child(if self.board_shown() {
+                "Board"
+            } else {
+                "Drafts"
+            });
         let plan = self.selected.as_ref().and_then(|t| self.plans.get(t));
         let Some(plan) = plan else {
             let body = match self.selected.as_ref().and_then(|t| self.plan_errors.get(t)) {
@@ -293,14 +348,54 @@ impl PlanView {
                     .child(format!("Spikes ({})", plan.spikes.len())),
             );
         }
+        let epic = self.board_epic();
+        let body = match epic.filter(|_| self.board_shown()) {
+            Some(epic) => self.render_board(plan, epic, selected.as_deref(), cx),
+            None => col.into_any_element(),
+        };
         v_flex()
             .size_full()
             .child(
                 self.focus_header(cx)
                     .child(title)
+                    .child(self.render_layout_toggle(epic.is_some(), cx))
                     .child(self.render_publish_buttons(plan, true, cx)),
             )
-            .child(col)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    /// List | Board (`can_board`: there's an epic for the board).
+    fn render_layout_toggle(&self, can_board: bool, cx: &Context<Self>) -> AnyElement {
+        let board = self.board_shown();
+        ButtonGroup::new("focus-layout")
+            .outline()
+            .xsmall()
+            .child(
+                Button::new("focus-layout-list")
+                    .icon(Lucide::List)
+                    .tooltip("List: the drafts as a tree")
+                    .selected(!board),
+            )
+            .child(
+                Button::new("focus-layout-board")
+                    .icon(Lucide::Columns3)
+                    .tooltip(if can_board {
+                        "Board: the epic's children by dependency wave"
+                    } else {
+                        "Board: select an epic (or one of its drafts) first"
+                    })
+                    .selected(board)
+                    .disabled(!can_board),
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                let layout = if clicks.contains(&1) {
+                    rules::FocusLayout::Board
+                } else {
+                    rules::FocusLayout::List
+                };
+                this.set_focus_layout(layout, cx);
+            }))
             .into_any_element()
     }
 
