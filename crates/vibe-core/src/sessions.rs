@@ -1354,7 +1354,11 @@ impl SessionManager {
     /// the chat view: its runtime reports background shells itself).
     pub fn terminal_agent_pid(&self, session_id: &str) -> Result<Option<u32>> {
         let s = self.session(session_id)?;
-        Ok(if s.chat_view() { None } else { s.rt.agent_pid() })
+        Ok(if s.chat_view() {
+            None
+        } else {
+            s.rt.agent_pid()
+        })
     }
 
     /// Set (and persist) the session's title. True if it changed.
