@@ -3,10 +3,27 @@
 //! Only cheap, certain signals: a Rust binary crate, a `package.json` with
 //! a `dev` or `start` script. The suggestion is shown, not saved; the user
 //! (or the session's agent) writes the real `.vibe/run.toml`.
+//!
+//! Plugins the repo enables add their own suggestions ([`detect_with`]):
+//! a Unity project gets "Play" and "Build" from the Unity plugin's
+//! modules (`suggest` in its `[[run_module]]`s).
 
 use std::path::Path;
 
+use crate::modules::Modules;
 use crate::profile::{PortSpec, Target};
+
+/// [`detect`], then the targets `modules`' plugin modules suggest (a name
+/// already taken keeps the first target).
+pub fn detect_with(root: &Path, modules: &Modules) -> Vec<Target> {
+    let mut out = detect(root);
+    for t in modules.suggested() {
+        if !out.iter().any(|o| o.name == t.name) {
+            out.push(t);
+        }
+    }
+    out
+}
 
 /// Suggested targets for the repo at `root` (empty when nothing is clear).
 pub fn detect(root: &Path) -> Vec<Target> {

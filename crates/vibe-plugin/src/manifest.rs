@@ -157,7 +157,7 @@ pub enum RunOn {
 
 /// `[[run_module]]`: a Run module the plugin adds. `build`/`run` are
 /// command templates (`{worktree}`, `{plugin_dir}`, `{target.<key>}`),
-/// expanded by the Run side.
+/// expanded by the Run side (`vibe_run::modules::DeclarativeModule`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunModule {
@@ -171,6 +171,30 @@ pub struct RunModule {
     pub image: Option<String>,
     pub build: Option<String>,
     pub run: Option<String>,
+    /// Values for `{target.<key>}` placeholders a target doesn't set.
+    #[serde(default)]
+    pub defaults: BTreeMap<String, String>,
+    /// Suggest a target with this name, using this module, to projects
+    /// that enable the plugin and have no `.vibe/run.toml` yet.
+    pub suggest: Option<String>,
+}
+
+/// True for a key usable as `{target.<key>}`: 1-64 of `[A-Za-z0-9_-]`.
+pub fn is_valid_param(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// True for a Run target name: letters, digits, `-`, `_` and `.` (the
+/// rule of `.vibe/run.toml`).
+pub fn is_valid_target_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// `[agents.<name>]`: an agent preset the plugin adds, with the keys of
@@ -420,6 +444,22 @@ fn check(m: &Manifest) -> Result<(), String> {
         if !has(&rm.build) && !has(&rm.run) {
             return Err(format!(
                 "run module {:?}: set `build`, `run` or both",
+                rm.name
+            ));
+        }
+        for key in rm.defaults.keys() {
+            if !is_valid_param(key) {
+                return Err(format!(
+                    "run module {:?}: default {key:?} must be 1-64 of A-Z, a-z, 0-9, '_' and '-'",
+                    rm.name
+                ));
+            }
+        }
+        if let Some(t) = &rm.suggest
+            && !is_valid_target_name(t)
+        {
+            return Err(format!(
+                "run module {:?}: suggested target name {t:?} may only use letters, digits, '-', '_' and '.'",
                 rm.name
             ));
         }

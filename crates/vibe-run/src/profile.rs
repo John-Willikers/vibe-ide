@@ -16,7 +16,10 @@
 //! triple = "x86_64-pc-windows-gnu"
 //! ```
 //!
-//! Unknown keys are errors, so a typo doesn't silently do nothing.
+//! Unknown keys are errors, so a typo doesn't silently do nothing. Keys
+//! the built-in fields don't know are kept in [`Target::extra`]: a plugin
+//! module takes them as its parameters (`{target.<key>}`), and every
+//! module refuses the ones it doesn't use when the target is planned.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -35,6 +38,20 @@ pub enum RunOn {
     Server,
     /// Built on the server, shipped to the user's machine and run there.
     Client,
+    /// Straight on the daemon's machine, in the session's worktree, with
+    /// no container: GUI tools (the Unity Editor...) that must run where
+    /// the user sees them. Only offered when the daemon runs locally.
+    Host,
+}
+
+impl From<vibe_plugin::RunOn> for RunOn {
+    fn from(r: vibe_plugin::RunOn) -> Self {
+        match r {
+            vibe_plugin::RunOn::Server => RunOn::Server,
+            vibe_plugin::RunOn::Client => RunOn::Client,
+            vibe_plugin::RunOn::Host => RunOn::Host,
+        }
+    }
 }
 
 /// A port the program listens on inside the container.
@@ -53,14 +70,14 @@ fn root_path() -> String {
 }
 
 /// One `[[target]]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Target {
     pub name: String,
     /// The runner module (`command` when unset).
     pub module: Option<String>,
-    #[serde(default)]
-    pub run_on: RunOn,
+    /// Where it runs; unset means the module's choice (`server` for the
+    /// built-in modules).
+    pub run_on: Option<RunOn>,
     /// The container image (the module's default when unset).
     pub image: Option<String>,
     /// A Dockerfile in the repo (worktree-relative) to build the image from
@@ -95,7 +112,34 @@ pub struct Target {
     pub profile: Option<String>,
     #[serde(default)]
     pub features: Vec<String>,
+
+    /// Every other key: parameters of a plugin module (`{target.<key>}`
+    /// in its templates). Planning refuses the ones the module doesn't
+    /// use, so typos still fail.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
 }
+
+/// The keys [`Target`] has fields for (so not plugin parameters).
+pub const TARGET_KEYS: &[&str] = &[
+    "name",
+    "module",
+    "run_on",
+    "image",
+    "dockerfile",
+    "setup",
+    "build",
+    "run",
+    "ports",
+    "env",
+    "artifacts",
+    "args",
+    "package",
+    "bin",
+    "triple",
+    "profile",
+    "features",
+];
 
 impl Target {
     pub fn module_name(&self) -> &str {
@@ -104,7 +148,7 @@ impl Target {
 }
 
 /// A parsed `.vibe/run.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Profile {
     pub targets: Vec<Target>,
 }
@@ -222,11 +266,12 @@ mod tests {
         assert_eq!(p.targets.len(), 2);
         let web = p.target("web").unwrap();
         assert_eq!(web.module_name(), "command");
-        assert_eq!(web.run_on, RunOn::Server);
+        assert_eq!(web.run_on, None);
         assert_eq!(web.ports[0].path, "/");
         assert_eq!(web.env["NODE_ENV"], "development");
+        assert!(web.extra.is_empty());
         let gui = p.target("gui-windows").unwrap();
-        assert_eq!(gui.run_on, RunOn::Client);
+        assert_eq!(gui.run_on, Some(RunOn::Client));
         assert_eq!(gui.triple.as_deref(), Some("x86_64-pc-windows-gnu"));
     }
 
@@ -235,10 +280,23 @@ mod tests {
         assert_eq!(parse("").unwrap(), Profile::default());
     }
 
+    /// Keys without a field are kept for the module, which refuses the
+    /// ones it doesn't use (see `modules::tests::unknown_keys_are_errors`).
     #[test]
-    fn typos_are_errors() {
-        let e = parse("[[target]]\nname = \"a\"\nbuidl = \"x\"\n").unwrap_err();
-        assert!(matches!(e, ProfileError::Syntax(m) if m.contains("buidl")));
+    fn other_keys_are_kept_for_the_module() {
+        let p = parse("[[target]]\nname = \"a\"\nbuidl = \"x\"\nscene = 3\n").unwrap();
+        let t = &p.targets[0];
+        assert_eq!(t.extra["buidl"].as_str(), Some("x"));
+        assert_eq!(t.extra["scene"].as_integer(), Some(3));
+        // Known keys with the wrong type are still syntax errors.
+        let e = parse("[[target]]\nname = \"a\"\nports = 3\n").unwrap_err();
+        assert!(matches!(e, ProfileError::Syntax(_)), "{e:?}");
+    }
+
+    #[test]
+    fn host_is_a_place() {
+        let p = parse("[[target]]\nname = \"a\"\nrun_on = \"host\"\nrun = \"x\"\n").unwrap();
+        assert_eq!(p.targets[0].run_on, Some(RunOn::Host));
     }
 
     #[test]
