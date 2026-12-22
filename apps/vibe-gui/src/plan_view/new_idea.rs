@@ -179,6 +179,16 @@ impl PlanView {
         let Some(text) = rules::idea_text(text.as_deref().unwrap_or(""), attachments.len()) else {
             return;
         };
+        // Over a frame the connection would drop: say so, send nothing.
+        let files: Vec<(usize, usize)> = attachments
+            .iter()
+            .map(|a| (a.name.len(), a.bytes.len()))
+            .collect();
+        if let Some(e) = rules::idea_too_large(text.len(), &files) {
+            d.error = Some(e.into());
+            cx.notify();
+            return;
+        }
         d.busy = true;
         d.error = None;
         let fut = b.request(ClientMsg::AddIdea {

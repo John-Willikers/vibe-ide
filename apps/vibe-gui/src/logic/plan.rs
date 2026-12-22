@@ -140,6 +140,27 @@ pub fn idea_text(input: &str, attachments: usize) -> Option<String> {
     (!t.is_empty() || attachments > 0).then(|| t.to_string())
 }
 
+/// Room [`idea_too_large`] keeps in a frame for the envelope and the
+/// message's other fields.
+pub const IDEA_FRAME_MARGIN: usize = 64 * 1024;
+
+/// Why a new idea can't be sent, if it can't: `AddIdea` carries its files
+/// inline in one frame, and a frame over [`vibe_proto::MAX_FRAME_LEN`]
+/// can't be encoded (the connection would drop). `files`: (name length,
+/// size) of each attachment.
+pub fn idea_too_large(text_len: usize, files: &[(usize, usize)]) -> Option<String> {
+    let bytes: usize = files.iter().map(|(_, b)| b).sum();
+    let names: usize = files.iter().map(|(n, _)| n).sum();
+    let total = text_len + names + bytes + IDEA_FRAME_MARGIN;
+    (total > vibe_proto::MAX_FRAME_LEN).then(|| {
+        format!(
+            "These files add up to {}; an idea can carry about {} MB. Remove some.",
+            super::files::size_label(bytes as u64),
+            vibe_proto::MAX_FRAME_LEN >> 20
+        )
+    })
+}
+
 /// What an inbox row shows for an idea without text: "1 attachment",
 /// "3 attachments".
 pub fn attachments_label(n: usize) -> String {
@@ -815,6 +836,22 @@ mod tests {
         assert_eq!(idea_text("a\n\nb", 0), Some("a\n\nb".into()));
         assert_eq!(attachments_label(1), "1 attachment");
         assert_eq!(attachments_label(2), "2 attachments");
+    }
+
+    #[test]
+    fn an_idea_must_fit_in_a_frame() {
+        // Text, names and bytes, plus the margin, fill a frame at most.
+        let room = vibe_proto::MAX_FRAME_LEN - IDEA_FRAME_MARGIN;
+        assert_eq!(idea_too_large(10, &[(5, room - 15)]), None);
+        assert_eq!(idea_too_large(0, &[]), None);
+        assert!(idea_too_large(10, &[(5, room - 14)]).is_some());
+        assert!(idea_too_large(11, &[(5, room - 15)]).is_some());
+        let mib8 = 8 << 20;
+        assert_eq!(idea_too_large(0, &[(8, mib8)]), None);
+        assert_eq!(
+            idea_too_large(0, &[(8, mib8); 10]).as_deref(),
+            Some("These files add up to 80.0 MB; an idea can carry about 16 MB. Remove some.")
+        );
     }
 
     fn draft(id: &str, parent: Option<&str>, order: u32) -> IssueDraft {

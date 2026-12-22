@@ -11,10 +11,10 @@
 # (Ctrl+V; scripts/x11-clip-png.py serves it): the dialog and the inbox
 # row with its thumbnail are shot, and the thumbnail opens larger. "Plan
 # it" on that one (a Plan thread starts with the picture in its first
-# message; the fake answers in its chat). The fake can't call the planner tools, so the thread's
-# drafts and spikes are seeded by writing its plan.json (an epic with two
-# children, a published note changed since, a proposed spike and a done
-# one), then the thread is re-selected (GetPlan). Then a draft is opened
+# message; the fake answers in its chat). The fake can't call the
+# planner tools, so the thread's drafts and spikes are seeded by writing
+# its plan.json (an epic with two children, a published note changed
+# since, a proposed spike and a done one), then the thread is re-selected (GetPlan). Then a draft is opened
 # in the editor, the Issues view shows a seeded issues cache (an epic with
 # children, a blocked issue), Start… on the epic asks one session or one
 # per child, "one session" starts it (its tab shows #N), and Refresh hits
