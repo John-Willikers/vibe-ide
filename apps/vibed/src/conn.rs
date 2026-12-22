@@ -347,7 +347,10 @@ async fn handshake(
         req_id,
         ServerMsg::Welcome {
             version: PROTOCOL_VERSION,
-            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            // With CI build metadata (`0.1.0+build.57.a1b2c3d`), so a GUI
+            // can tell builds of one version apart (the Windows local
+            // daemon is restarted when the GUI ships another build).
+            daemon_version: crate::vibe_build_info().semver(),
             host: state.host.clone(),
             projects_root: state.config.projects_root.to_string_lossy().into_owned(),
             agents,

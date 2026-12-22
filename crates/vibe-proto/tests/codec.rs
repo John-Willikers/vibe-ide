@@ -1660,8 +1660,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_23() {
-    assert_eq!(PROTOCOL_VERSION, 23);
+fn protocol_version_is_24() {
+    assert_eq!(PROTOCOL_VERSION, 24);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

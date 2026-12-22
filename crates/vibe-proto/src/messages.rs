@@ -1606,7 +1606,8 @@ impl ReadinessState {
 /// A fix the daemon knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SetupAction {
-    /// The official native installer (`curl -fsSL https://claude.ai/install.sh | bash`).
+    /// The official native installer (`curl -fsSL https://claude.ai/install.sh | bash`;
+    /// `install.ps1` with PowerShell on Windows).
     InstallClaude,
     /// `claude update`.
     UpdateClaude,
@@ -1622,6 +1623,13 @@ pub enum SetupAction {
     ShareGitHubWithGit,
     /// [`ClientMsg::SetGitIdentity`] (the client asks for name and email).
     SetGitIdentity,
+    /// Windows: `winget install Git.Git` (git, and the Git Bash Claude Code
+    /// needs).
+    InstallGit,
+    /// Windows: `winget install GitHub.cli`.
+    InstallGitHubCli,
+    /// Windows: `winget install Docker.DockerDesktop` (Run targets).
+    InstallDocker,
 }
 
 /// Where a run target's program runs.
