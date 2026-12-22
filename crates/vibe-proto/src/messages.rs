@@ -2241,6 +2241,10 @@ pub struct MergePreview {
     pub branch: String,
     /// Commits on the session branch not on `base`.
     pub ahead_commits: u32,
+    /// Commits on HEAD that aren't on `origin/<branch>` (all of
+    /// `ahead_commits` when the branch was never pushed): what a push to
+    /// an open PR would add, besides the uncommitted files.
+    pub unpushed_commits: u32,
     /// Uncommitted paths in the worktree (untracked included); a merge
     /// commits them first.
     pub uncommitted_files: u32,
@@ -2331,6 +2335,12 @@ pub struct PrCheck {
     /// GitHub's conclusion once completed, upper case: `SUCCESS`,
     /// `FAILURE`, `NEUTRAL`, `SKIPPED`, `CANCELLED`, ...; empty before.
     pub conclusion: String,
+    /// The GitHub Actions workflow run behind this check, parsed from its
+    /// `detailsUrl` (`.../actions/runs/<run_id>/job/<job_id>`). `None` for
+    /// commit statuses and checks from other CI.
+    pub run_id: Option<u64>,
+    /// The Actions job behind this check; `None` like [`Self::run_id`].
+    pub job_id: Option<u64>,
 }
 
 /// Reply to [`ClientMsg::PrStatus`].

@@ -1024,6 +1024,11 @@ impl TerminalView {
         self.paste_text(text, cx);
     }
 
+    /// Press Enter (submits what was pasted to the agent's prompt).
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
+        self.send_input(b"\r".to_vec(), cx);
+    }
+
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if text.is_empty() {
             return;

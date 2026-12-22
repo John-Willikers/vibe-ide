@@ -824,6 +824,7 @@ fn server_samples() -> Vec<ServerMsg> {
         base: "master".into(),
         branch: "vibe/0b6c3a0e".into(),
         ahead_commits: 2,
+        unpushed_commits: 1,
         uncommitted_files: 1,
         files: session().files,
         clean: false,
@@ -863,6 +864,8 @@ fn server_samples() -> Vec<ServerMsg> {
                 name: "build".into(),
                 status: "COMPLETED".into(),
                 conclusion: "SUCCESS".into(),
+                run_id: Some(12345),
+                job_id: Some(67890),
             }],
         }));
     }
