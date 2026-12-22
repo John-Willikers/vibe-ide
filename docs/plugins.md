@@ -95,23 +95,58 @@ Every client connected to the server sees changes at once
 ## Enabling plugins for a project
 
 A project turns plugins on in `.vibe/plugins.toml`, next to `.vibe/run.toml`.
-Commit it, so everyone working on the repo gets the same set:
+It is committed with the repo, so everyone working on it gets the same set:
 
 ```toml
-enabled = ["unity"]
+# Vibe IDE plugins this project enables (see docs/plugins.md).
+# Settings -> Plugins edits this file and commits it.
+enabled = ["godot"]
+
+[plugin.godot]
+version = "0.1.0"
+commit = "3f2a9c1e..."
+source = "https://github.com/John-Willikers/vibe-godot"
+enabled_at = "2026-12-22T14:03:11-06:00"
 ```
 
-Names that aren't installed are reported as missing; unknown keys are
-errors.
+`enabled` is what counts. A `[plugin.<name>]` table *pins* what was
+installed when the plugin was turned on: the manifest `version`, the git
+`commit` and `source` it was installed from (from `<name>/.vibe-source`,
+when there is one) and when (`enabled_at`, RFC 3339, America/Chicago). Only
+`version` is required, and files with just `enabled` are fine. Names that
+aren't installed are reported as missing; a `[plugin.x]` for a name that
+isn't in `enabled`, and unknown keys, are errors.
 
 **Settings → Plugins → Projects** has a switch per installed plugin for
 every project; it writes `.vibe/plugins.toml` in the project's main
-checkout, which then shows up as an ordinary change to commit. Session
-worktrees without a `.vibe/plugins.toml` of their own use the main
-checkout's until then (see "How sessions get it" below). When an
-installed plugin's `[detect]` matches a project that doesn't enable it yet,
-the page asks: *"This looks like a Unity project: enable the Unity
+checkout. A plugin you switch on is pinned at the installed version; the
+plugins already on keep their pins, and one you switch off loses its pin.
+When an installed plugin's `[detect]` matches a project that doesn't enable
+it yet, the page asks: *"This looks like a Unity project: enable the Unity
 plugin?"*.
+
+**The commit.** When the main checkout is on its default branch (`master`,
+else `main`), the switch then commits `.vibe/plugins.toml` (and a
+`.vibe/run.toml` it just wrote, see below) there, and nothing else: your
+other staged and unstaged work is left exactly as it was. The message says
+what changed (*"Enable the godot plugin 0.1.0 (Vibe IDE)"*, *"Disable the
+unity plugin (Vibe IDE)"*), plus the `run.toml` targets when it wrote one.
+It is never pushed: push when you like. The page shows *"Committed to master
+as 3f2a9c1."*
+
+It writes the files but doesn't commit them, and the page says why, when
+the main checkout is on another branch or a detached HEAD, is in the middle
+of a merge, rebase, cherry-pick or revert, or when `.vibe/plugins.toml` or
+`.vibe/run.toml` already had uncommitted changes of your own (a file
+exactly as Settings wrote it doesn't count). Commit them yourself then.
+Session worktrees without a `.vibe/plugins.toml` of their own use the main
+checkout's in the meantime (see "How sessions get it" below).
+
+**Version drift.** After a plugin **Update**, a project may pin another
+version than the one installed. The project's row in Settings and the
+warnings of a Claude session starting in it then say so (*"godot: project
+pins 0.1.0, installed 0.2.0"*). The installed version is still used; turn
+the plugin off and on to re-pin it.
 
 **A starting `.vibe/run.toml`.** When the plugin you switch on has Run
 modules with a [`suggest`](#run_module) and the main checkout has no
@@ -119,9 +154,9 @@ modules with a [`suggest`](#run_module) and the main checkout has no
 target the project would be offered (the plugins' suggestions, plus a Rust
 binary or an npm `dev`/`start` script the project has). The page says so
 (*"Also wrote .vibe/run.toml with 6 Unity targets (editor, play, build,
-tests, pipeline, git-setup); commit both files."*). Commit it next to
-`.vibe/plugins.toml`: sessions created after that see the targets as the
-project's own, and you (or the agent) add more by copying a `[[target]]`
+tests, pipeline, git-setup)."*) and commits it with `.vibe/plugins.toml`
+(see above): sessions created after that see the targets as the project's
+own, and you (or the agent) add more by copying a `[[target]]`
 table, e.g. one per scene. An existing `.vibe/run.toml` is never touched
 (not overwritten, not merged into), and switching a plugin off leaves it
 alone.
@@ -627,8 +662,9 @@ local mode ("This computer"):
    (Unity Hub's New project works too; then run the `pipeline` target in
    step 6.)
 3. Add the folder as a project in Vibe IDE. Settings → Plugins offers to
-   enable the Unity plugin ("This looks like a Unity project"): enable it,
-   and commit `.vibe/plugins.toml` in the main checkout.
+   enable the Unity plugin ("This looks like a Unity project"): enable it.
+   It commits `.vibe/plugins.toml` (and `.vibe/run.toml`) on `master` and
+   says "Committed to master as ...".
 4. Settings → Server setup: the **unity** card shows Unity CLI, Unity Hub,
    Unity Editor (the project's version, e.g. "Unity Editor 6000.3.7f1
    installed") and Git LFS. Install whatever is red; sign in to Unity Hub
