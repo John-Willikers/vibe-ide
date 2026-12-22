@@ -684,6 +684,43 @@ pub enum ClientMsg {
     InstallMcpFromGitHub {
         url: String,
     },
+    // ---- Plugins (protocol 26) ----
+    /// The plugins installed on the daemon host (`<state_dir>/plugins/`)
+    /// and the projects' `.vibe/plugins.toml`. Replies
+    /// [`ServerMsg::Plugins`].
+    ListPlugins,
+    /// Install a plugin from `source`: a git URL, optionally followed by
+    /// `#<ref>` or `#<ref>:<subfolder>` (a branch, tag or commit; the
+    /// plugin in a folder of the repository), a GitHub
+    /// `https://github.com/<owner>/<repo>/tree/<ref>/<path>` link, or a
+    /// folder on the daemon host. Validated before it goes into place.
+    /// Replies [`ServerMsg::Plugins`] (also pushed as
+    /// [`ServerMsg::PluginsChanged`]); `InvalidRequest` for an invalid
+    /// plugin or a source that can't be fetched, `AlreadyExists` when a
+    /// plugin of that name came from somewhere else.
+    InstallPlugin {
+        source: String,
+    },
+    /// Fetch an installed plugin again from its source and re-validate it;
+    /// a failed update keeps the installed copy. Replies
+    /// [`ServerMsg::Plugins`] (also pushed).
+    UpdatePlugin {
+        name: String,
+    },
+    /// Delete an installed (or broken) plugin's folder. Projects that
+    /// enable it then report it missing. Replies [`ServerMsg::Plugins`]
+    /// (also pushed).
+    RemovePlugin {
+        name: String,
+    },
+    /// Write the project's `.vibe/plugins.toml` in its main checkout (an
+    /// ordinary change the user commits) with `enabled`, in that order.
+    /// Replies [`ServerMsg::Plugins`] (also pushed); `InvalidRequest` for
+    /// a bad plugin name.
+    SetProjectPlugins {
+        project_id: String,
+        enabled: Vec<String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -927,6 +964,61 @@ pub enum ServerMsg {
     },
     /// Reply to the MCP server requests.
     McpServers(Box<McpList>),
+    // ---- Plugins (protocol 26) ----
+    /// Reply to the plugin requests.
+    Plugins(Box<PluginList>),
+    /// The installed plugins or a project's enabled ones changed (any
+    /// client's plugin request). Pushed to every connection.
+    PluginsChanged(Box<PluginList>),
+}
+
+/// The plugins on the daemon host and what each project enables. See
+/// [`ClientMsg::ListPlugins`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginList {
+    /// Installed plugins (broken ones included), by name.
+    pub plugins: Vec<PluginInfo>,
+    /// Every project, by name.
+    pub projects: Vec<ProjectPlugins>,
+    /// Where plugins are installed on the host.
+    pub plugins_dir: String,
+}
+
+/// One installed plugin folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    /// The plugin's name (its folder's, for a broken one).
+    pub name: String,
+    /// Empty for a broken plugin.
+    pub version: String,
+    pub description: String,
+    pub homepage: Option<String>,
+    /// Where it was installed from (`None`: copied in by hand).
+    pub source: Option<String>,
+    /// The commit it was installed at, for a git source.
+    pub commit: Option<String>,
+    /// Why it doesn't load (`None`: it does).
+    pub error: Option<String>,
+    /// Its manifest declares a Claude Code plugin folder.
+    pub has_claude_plugin: bool,
+    /// How many `[[requires]]`, `[[run_module]]` and `[agents.*]` it has.
+    pub requires: u32,
+    pub run_modules: u32,
+    pub agents: u32,
+}
+
+/// A project's `.vibe/plugins.toml`, and the plugins that suit it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPlugins {
+    pub project_id: String,
+    pub name: String,
+    /// The plugins it enables, in the file's order (installed or not).
+    pub enabled: Vec<String>,
+    /// Installed plugins whose `[detect]` matches the project but that it
+    /// doesn't enable: the "enable it?" hint.
+    pub suggested: Vec<String>,
+    /// `.vibe/plugins.toml` can't be read.
+    pub error: Option<String>,
 }
 
 /// The plan of a session started from GitHub issues, built from them: the

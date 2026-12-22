@@ -496,6 +496,20 @@ fn client_samples() -> Vec<ClientMsg> {
             issue_number: 10,
             mode: IssueSessionMode::PerChild,
         },
+        ClientMsg::ListPlugins,
+        ClientMsg::InstallPlugin {
+            source: "https://github.com/o/r#main:plugins/unity".into(),
+        },
+        ClientMsg::UpdatePlugin {
+            name: "unity".into(),
+        },
+        ClientMsg::RemovePlugin {
+            name: "unity".into(),
+        },
+        ClientMsg::SetProjectPlugins {
+            project_id: "p".into(),
+            enabled: vec!["unity".into(), "hello".into()],
+        },
     ]
 }
 
@@ -1252,6 +1266,38 @@ fn server_samples() -> Vec<ServerMsg> {
         health_checked: true,
         error: None,
     })));
+    let plugins = PluginList {
+        plugins: vec![
+            PluginInfo {
+                name: "hello".into(),
+                version: "0.1.0".into(),
+                description: "says hello".into(),
+                homepage: Some("https://example.com".into()),
+                source: Some("file:///r#main".into()),
+                commit: Some("abc123".into()),
+                error: None,
+                has_claude_plugin: true,
+                requires: 1,
+                run_modules: 1,
+                agents: 0,
+            },
+            PluginInfo {
+                name: "broken".into(),
+                error: Some("plugin.toml: missing".into()),
+                ..PluginInfo::default()
+            },
+        ],
+        projects: vec![ProjectPlugins {
+            project_id: "p".into(),
+            name: "game".into(),
+            enabled: vec!["gone".into()],
+            suggested: vec!["hello".into()],
+            error: None,
+        }],
+        plugins_dir: "/s/plugins".into(),
+    };
+    v.push(ServerMsg::Plugins(Box::new(plugins.clone())));
+    v.push(ServerMsg::PluginsChanged(Box::new(plugins)));
     v
 }
 
@@ -1670,8 +1716,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_25() {
-    assert_eq!(PROTOCOL_VERSION, 25);
+fn protocol_version_is_26() {
+    assert_eq!(PROTOCOL_VERSION, 26);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

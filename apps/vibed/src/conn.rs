@@ -1230,6 +1230,22 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::InstallMcpFromGitHub { url } => ServerMsg::ToolStarted(
             crate::mcp::install_from_github(state, &url).map_err(Fail::from)?,
         ),
+        ClientMsg::ListPlugins => ServerMsg::Plugins(Box::new(crate::plugins::list(state))),
+        ClientMsg::InstallPlugin { source } => ServerMsg::Plugins(Box::new(
+            crate::plugins::install(state, &source).map_err(Fail::from)?,
+        )),
+        ClientMsg::UpdatePlugin { name } => ServerMsg::Plugins(Box::new(
+            crate::plugins::update(state, &name).map_err(Fail::from)?,
+        )),
+        ClientMsg::RemovePlugin { name } => ServerMsg::Plugins(Box::new(
+            crate::plugins::remove(state, &name).map_err(Fail::from)?,
+        )),
+        ClientMsg::SetProjectPlugins {
+            project_id,
+            enabled,
+        } => ServerMsg::Plugins(Box::new(
+            crate::plugins::set_project(state, &project_id, &enabled).map_err(Fail::from)?,
+        )),
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -1528,6 +1544,7 @@ where
             Ok(Push::Plan(plan)) => ServerMsg::PlanUpdated(plan),
             Ok(Push::Issues(list)) => ServerMsg::Issues(list),
             Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
+            Ok(Push::Plugins(list)) => ServerMsg::PluginsChanged(list),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

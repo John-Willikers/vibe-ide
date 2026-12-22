@@ -12,9 +12,9 @@ The manifest is parsed and checked by the `vibe-plugin` crate
 [`examples/plugins/hello/`](../examples/plugins/hello/).
 
 > **Status:** this page describes the format and what each part is for.
-> Installing plugins, the Setup checks, Claude `--plugin-dir` and Run
-> modules are being wired in step by step (epic #37); the format itself is
-> what the loader accepts today.
+> Installing and enabling plugins works (**Settings → Plugins**); the Setup
+> checks, Claude `--plugin-dir` and Run modules are being wired in step by
+> step (epic #37); the format itself is what the loader accepts today.
 
 ## Where plugins live
 
@@ -39,6 +39,39 @@ ignored. Every other folder is loaded; a folder that fails to load (no
 match the plugin's `name`) is listed as **broken** with its error, never
 skipped silently.
 
+## Installing plugins
+
+Open **Settings → Plugins** and paste a source into **Install**:
+
+| Source | Example |
+| --- | --- |
+| A git URL (the plugin at the repository's root) | `https://github.com/owner/unity-plugin` |
+| … at a branch, tag or commit | `https://github.com/owner/unity-plugin#v1.2.0` |
+| … in a folder of the repository | `https://github.com/John-Willikers/vibe-ide#master:examples/plugins/hello` |
+| A GitHub folder link | `https://github.com/John-Willikers/vibe-ide/tree/master/examples/plugins/hello` |
+| A folder on the server (absolute, `~/` allowed) | `/home/me/my-plugin` |
+
+`vibed` clones (shallow, with `git` from the agent `PATH`, prompts off) or
+copies the source into a dot-folder of `<state_dir>/plugins/`, checks it
+exactly as the loader does, and only then moves it into place as
+`<name>/`. The `.git` folder isn't kept, and where it came from (plus the
+commit) is written to `<name>/.vibe-source`. Symlinks in a cloned
+repository are left out, and a `:folder` that leads outside the repository
+is refused; a local folder's symlinks are followed. A plugin that doesn't load is
+refused with its error; installing a plugin whose name is already taken by
+one from another source (or one copied in by hand) is refused too: remove
+that one first. Installing again from the same source replaces it.
+
+**Update** fetches the plugin again from its `.vibe-source` and checks it;
+if that fails (the source is gone, the new version is broken, or it now
+holds a different plugin) the installed copy is kept as it was. A plugin
+copied into the folder by hand has no source and can't be updated.
+**Remove** deletes the folder; projects that enable it then list it as
+missing.
+
+Every client connected to the server sees changes at once
+(`PluginsChanged`).
+
 ## Enabling plugins for a project
 
 A project turns plugins on in `.vibe/plugins.toml`, next to `.vibe/run.toml`.
@@ -50,6 +83,13 @@ enabled = ["unity"]
 
 Names that aren't installed are reported as missing; unknown keys are
 errors.
+
+**Settings → Plugins → Projects** has a switch per installed plugin for
+every project; it writes `.vibe/plugins.toml` in the project's main
+checkout, which then shows up as an ordinary change to commit. When an
+installed plugin's `[detect]` matches a project that doesn't enable it yet,
+the page asks: *"This looks like a Unity project: enable the Unity
+plugin?"*.
 
 ## `plugin.toml`
 
