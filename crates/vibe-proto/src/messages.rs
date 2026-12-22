@@ -1649,6 +1649,10 @@ pub enum RunPlace {
     /// Built on the server; the client downloads [`RunInfo::artifacts`]
     /// and runs the first one.
     Client,
+    /// Straight on the daemon's machine, no container (GUI tools like the
+    /// Unity Editor). Only useful when the daemon runs on the user's own
+    /// machine: the GUI offers these targets only on local connections.
+    Host,
 }
 
 /// One target of a session's run profile.

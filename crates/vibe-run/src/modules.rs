@@ -1055,6 +1055,30 @@ suggest = "Build"
         assert!(e.message.contains("only `name`"), "{e}");
     }
 
+    /// `examples/plugins/hello`: its modules are suggested and plan.
+    #[test]
+    fn the_example_plugin_runs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/hello");
+        let p = vibe_plugin::Plugin::load(&dir).unwrap();
+        let m = Modules::with_plugins([&p]);
+        let suggested = m.suggested();
+        let names: Vec<_> = suggested.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["hello", "hello-host"]);
+        let cx = PlanContext {
+            worktree: Path::new("/home/me/proj"),
+            host_shell: Shell::Posix,
+        };
+        let print = m.plan(&suggested[0], &cx).unwrap();
+        assert_eq!(print.run.as_deref(), Some("cat /work/hello.txt"));
+        assert_eq!(print.image, "alpine:3");
+        let host = m.plan(&suggested[1], &cx).unwrap();
+        assert_eq!(host.run_on, RunOn::Host);
+        assert_eq!(
+            host.run.as_deref(),
+            Some("echo Hello from hello-host in /home/me/proj")
+        );
+    }
+
     #[test]
     fn the_registry_follows_the_worktree_plugins() {
         let tmp = tempfile::tempdir().unwrap();

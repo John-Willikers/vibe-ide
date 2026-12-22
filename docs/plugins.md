@@ -12,9 +12,10 @@ The manifest is parsed and checked by the `vibe-plugin` crate
 [`examples/plugins/hello/`](../examples/plugins/hello/).
 
 > **Status:** this page describes the format and what each part is for.
-> Installing plugins, the Setup checks, Claude `--plugin-dir` and Run
-> modules are being wired in step by step (epic #37); the format itself is
-> what the loader accepts today.
+> Run modules work (▶ Run uses the modules of a project's enabled
+> plugins). Installing plugins, the Setup checks and Claude `--plugin-dir`
+> are being wired in step by step (epic #37); the format itself is what the
+> loader accepts today.
 
 ## Where plugins live
 
@@ -110,7 +111,12 @@ The loader refuses a manifest (and says why, naming the file) when:
 - a **path** is absolute (`/x`, `\x`, `C:\x`), uses `..`, or is empty.
   `claude_plugin` must also exist as a folder inside the plugin folder, and
   may not lead out of it through a symlink;
-- `version` is empty, or two requirements/run modules share a name.
+- `version` is empty, or two requirements/run modules share a name;
+- a run module's `defaults` key isn't 1–64 of `A-Z`, `a-z`, `0-9`, `_`
+  and `-`, or its `suggest` isn't a valid target name.
+
+Run module templates are checked when a target uses them (an unknown
+placeholder is then an error on that target in the Run view).
 
 ### `[detect]`
 
@@ -144,15 +150,65 @@ its skills and MCP servers are there without touching the project's own
 
 ### `[[run_module]]`
 
-A module for ▶ Run targets (`module = "<name>"` in `.vibe/run.toml`).
+A module for ▶ Run targets (`module = "<name>"` in `.vibe/run.toml`),
+available in projects that enable the plugin.
 
 | Key        | Meaning |
 |------------|---------|
 | `name`     | Unique within the plugin (`a-z0-9-`). |
 | `describe` | One line for the Run view. |
 | `run_on`   | `server` (default: a container on the server), `client` (built on the server, run on your machine) or `host` (straight on the daemon's machine, no container: GUI tools like the Unity Editor). |
-| `image`    | Container image. Not allowed with `run_on = "host"`. |
-| `build`, `run` | Command templates; at least one is set. They can use `{worktree}`, `{plugin_dir}` and `{target.<key>}`. |
+| `image`    | Container image (default `debian:bookworm`). Not allowed with `run_on = "host"`. |
+| `build`, `run` | Command templates; at least one is set. The build runs first, then the program. |
+| `defaults` | Values for `{target.<key>}` placeholders a target doesn't set: `defaults = { scene = "Assets/Scenes/Main.unity" }`. |
+| `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. |
+
+**Templates.** `build` and `run` are shell command lines with placeholders:
+
+| Placeholder      | In a container (`server`, `client`) | On the host (`host`) |
+|------------------|-------------------------------------|----------------------|
+| `{worktree}`     | `/work` (the session's worktree)    | the worktree's real path |
+| `{plugin_dir}`   | `/plugin` (this plugin's folder, mounted read-only) | the plugin folder's real path |
+| `{target.name}`  | the target's name                   | the same |
+| `{target.<key>}` | the target's own key `<key>`, else `defaults.<key>` | the same |
+
+Values are inserted already quoted as one word for the shell that runs the
+command (`sh` in containers and on Linux/macOS hosts, `cmd.exe` on Windows
+hosts), so paths with spaces just work: write `unity -projectPath
+{worktree}`, not `"{worktree}"`. `cmd.exe` can't take a value with a double
+quote or a line break; such a value is an error. Write `{{` and `}}` for
+literal braces (a shell's `${HOME}` is `${{HOME}}`); any other `{...}` is an
+error, so a typo in a placeholder fails instead of reaching the shell. On a
+Windows host, the lines of a multi-line command are joined with `&&`.
+
+**Targets using a plugin module.** The `{target.<key>}` keys are the
+module's parameters: a target sets them next to its other keys, and a key
+no template uses is refused (`unknown key`), as are `build`/`run` (the
+module brings them) and a `run_on` other than the module's. `env` works as
+for any target. Templates can't read the built-in target keys (`image`,
+`ports`...) except `name`.
+
+```toml
+# .vibe/run.toml
+[[target]]
+name = "play-level-2"
+module = "unity-play"
+scene = "Assets/Scenes/Level2.unity"   # {target.scene}
+```
+
+**Host runs** (`run_on = "host"`, in a run module or on a plain
+`module = "command"` target) run on the machine the daemon runs on, in the
+session's worktree, with no container: the build, then the program, each
+through the host's shell. They take no `image`, `dockerfile`, `setup`,
+`ports` or `artifacts`, and don't need Docker. Their output streams to the
+Run view like any run, and **Stop** ends the program with everything it
+started (a process group on Linux/macOS, a Job Object on Windows). The GUI
+offers host targets only when it is connected to a daemon on the same
+computer (local or WSL, not ssh), so a remote server never opens a window
+nobody can see.
+
+A module whose name is already taken (by a built-in module, `command` or
+`cargo`, or by a plugin enabled earlier in `.vibe/plugins.toml`) is left out.
 
 ### `[agents.<name>]`
 
