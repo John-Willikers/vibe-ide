@@ -476,7 +476,11 @@ impl DeclarativeModule {
     /// The templates' `{target.<key>}` keys (`name` excluded).
     pub fn params(&self) -> Result<BTreeSet<String>, String> {
         let mut keys = BTreeSet::new();
-        for tpl in [&self.spec.build, &self.spec.run].into_iter().flatten() {
+        for tpl in [&self.spec.build, &self.spec.run]
+            .into_iter()
+            .flatten()
+            .flat_map(vibe_plugin::Template::all)
+        {
             template::expand(tpl, Shell::Posix, |v| {
                 if let Var::Target(k) = v
                     && k != "name"
@@ -562,8 +566,26 @@ impl Module for DeclarativeModule {
                 },
             }
         };
-        let expand = |tpl: &Option<String>| -> Result<Option<String>, PlanError> {
-            tpl.as_deref()
+        let windows = shell == Shell::Cmd;
+        let has_one = |tpl: &Option<vibe_plugin::Template>| {
+            tpl.as_ref()
+                .and_then(|t| t.for_shell(windows))
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if !has_one(&self.spec.build) && !has_one(&self.spec.run) {
+            return Err(plugin_err(format!(
+                "has no command for {} (its `build` and `run` only set `{}`)",
+                if windows {
+                    "Windows (cmd.exe)"
+                } else {
+                    "sh (Linux, macOS, containers)"
+                },
+                if windows { "unix" } else { "windows" },
+            )));
+        }
+        let expand = |tpl: &Option<vibe_plugin::Template>| -> Result<Option<String>, PlanError> {
+            tpl.as_ref()
+                .and_then(|t| t.for_shell(windows))
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| template::expand(s, shell, &value))
                 .transpose()
@@ -1026,6 +1048,42 @@ suggest = "Build"
         // A value cmd.exe can't take.
         let e = plan_in(&m, &format!("{play}scene = 'say \"hi\"'\n"), Shell::Cmd).unwrap_err();
         assert!(e.message.contains("cmd.exe"), "{e}");
+    }
+
+    #[test]
+    fn plugin_modules_pick_the_template_of_the_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plugin(
+            tmp.path(),
+            "editor",
+            "[[run_module]]\nname = \"open\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+             build = \"prepare {worktree}\"\n\
+             run = { unix = \"sh {plugin_dir}/open.sh {target.scene}\", windows = \"open.cmd {target.scene}\" }\n\
+             defaults = { scene = \"Main\" }\n\
+             [[run_module]]\nname = \"win-only\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+             run = { windows = \"x {target.only_win}\" }\n",
+        );
+        let m = Modules::with_plugins([&p]);
+        let open = "[[target]]\nname = \"o\"\nmodule = \"open\"\n";
+        let pd = crate::quote(&p.dir.to_string_lossy());
+        let plan = plan_in(&m, open, Shell::Posix).unwrap();
+        assert_eq!(plan.build.as_deref(), Some("prepare '/home/me/my game'"));
+        assert_eq!(
+            plan.run.as_deref(),
+            Some(format!("sh {pd}/open.sh Main").as_str())
+        );
+        let plan = plan_in(&m, open, Shell::Cmd).unwrap();
+        assert_eq!(plan.build.as_deref(), Some("prepare \"/home/me/my game\""));
+        assert_eq!(plan.run.as_deref(), Some("open.cmd Main"));
+
+        // Parameters of every shell's template are the module's keys.
+        let wo = "[[target]]\nname = \"w\"\nmodule = \"win-only\"\nonly_win = \"1\"\n";
+        assert_eq!(
+            plan_in(&m, wo, Shell::Cmd).unwrap().run.as_deref(),
+            Some("x 1")
+        );
+        let e = plan_in(&m, wo, Shell::Posix).unwrap_err();
+        assert!(e.message.contains("has no command for sh"), "{e}");
     }
 
     #[test]

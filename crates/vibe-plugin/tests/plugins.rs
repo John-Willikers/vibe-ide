@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use vibe_plugin::{
-    Check, Plugin, PluginError, PluginSet, RunOn, SCHEMA_VERSION, enabled_for, parse_enabled,
+    Check, Plugin, PluginError, PluginSet, RunOn, SCHEMA_VERSION, Template, enabled_for,
+    parse_enabled,
 };
 
 /// A full manifest using every section.
@@ -373,6 +374,72 @@ fn run_modules_take_defaults_and_a_suggested_target() {
     let rm = &p.manifest.run_modules[0];
     assert_eq!(rm.suggest.as_deref(), Some("Play"));
     assert_eq!(rm.defaults["scene"], "Main");
+}
+
+#[test]
+fn run_module_templates_can_differ_per_shell() {
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"open\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+         build = \"unity --version\"\n\
+         run = {{ unix = \"sh open.sh\", windows = \"open.cmd\" }}\n",
+        minimal("p")
+    ))
+    .unwrap();
+    let rm = &p.manifest.run_modules[0];
+    assert_eq!(rm.build, Some(Template::from("unity --version")));
+    let run = rm.run.as_ref().unwrap();
+    assert_eq!(run.for_shell(false), Some("sh open.sh"));
+    assert_eq!(run.for_shell(true), Some("open.cmd"));
+    assert_eq!(run.all(), ["sh open.sh", "open.cmd"]);
+    assert_eq!(
+        rm.build.as_ref().unwrap().for_shell(true),
+        Some("unity --version")
+    );
+
+    // One shell only is fine on the host.
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"w\"\ndescribe = \"d\"\nrun_on = \"host\"\n\
+         run = {{ windows = \"x\" }}\n",
+        minimal("p")
+    ))
+    .unwrap();
+    assert_eq!(
+        p.manifest.run_modules[0]
+            .run
+            .as_ref()
+            .unwrap()
+            .for_shell(false),
+        None
+    );
+
+    let module = |body: &str| {
+        format!(
+            "{}[[run_module]]\nname = \"m\"\ndescribe = \"d\"\n{body}\n",
+            minimal("a")
+        )
+    };
+    expect_err(
+        &module("run_on = \"host\"\nrun = { unx = \"x\" }"),
+        "syntax",
+        "unx",
+    );
+    expect_err(
+        &module("run_on = \"host\"\nrun = {}"),
+        "invalid",
+        "needs `unix`, `windows` or both",
+    );
+    expect_err(
+        &module("run_on = \"host\"\nrun = { unix = \"x\", windows = \" \" }"),
+        "invalid",
+        "empty command line",
+    );
+    // A container always runs sh.
+    expect_err(
+        &module("run = { windows = \"x\" }"),
+        "invalid",
+        "needs `unix`",
+    );
+    expect_err(&module("run = 3"), "syntax", "command line");
 }
 
 #[test]
