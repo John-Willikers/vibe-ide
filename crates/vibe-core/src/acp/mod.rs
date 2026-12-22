@@ -1025,6 +1025,8 @@ fn tail(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    // Runs `sleep`.
+    #[cfg(unix)]
     #[test]
     fn an_agent_that_never_answers_times_out() {
         let dir = tempfile::tempdir().unwrap();

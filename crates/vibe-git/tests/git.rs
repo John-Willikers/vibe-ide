@@ -22,7 +22,11 @@ fn setup() {
         // `Once` blocks all other callers until this closure finishes, so no
         // other thread reads the environment concurrently.
         unsafe {
-            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            // An empty global config (`NUL` is Windows' null device).
+            std::env::set_var(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            );
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }
     });
