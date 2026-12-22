@@ -4,7 +4,8 @@
 //! minimal turn; a message containing "runhook" first pipes the file
 //! `hook.json` into the real `vibed hook` (found in its `--settings`), the
 //! way Claude Code reports a tool call. Run without `-p` (a code session's
-//! console) it just waits. Every stdin line is appended to `stdin.log`.
+//! console) it just waits. Every stdin line is appended to `stdin.log`,
+//! and each chat process writes its environment to `env-<session>.log`.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ case " $* " in
   *" -p "*) ;;
   *) exec cat ;;
 esac
+env > "$D/env-$VIBE_SESSION_ID.log"
 S=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--settings" ]; then S="$2"; fi
@@ -66,6 +68,9 @@ impl Dirs {
             std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::set_var("VIBED_UPDATES", "off");
+            // Credentials a spike's agent must not inherit.
+            std::env::set_var("SSH_AUTH_SOCK", "/nonexistent/agent.sock");
+            std::env::set_var("GH_ENTERPRISE_TOKEN", "not-for-spikes");
         }
         let tmp = TempDir::new().unwrap();
         let d = Self { tmp };
@@ -106,6 +111,16 @@ hooks = "claude"
 
     fn stdin(&self) -> String {
         std::fs::read_to_string(self.tmp.path().join("stdin.log")).unwrap_or_default()
+    }
+
+    /// The environment session `sid`'s chat process started with.
+    fn agent_env(&self, sid: &str) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.tmp.path().join(format!("env-{sid}.log")))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     fn plans(&self) -> vibe_plan::PlanStore {
@@ -497,6 +512,31 @@ async fn spikes_refuse_push_stop_and_clean_up() {
         &["remote", "add", "origin", remote.to_str().unwrap()],
     )
     .unwrap();
+    // And one whose push URL is the repo's own (it must not add up with
+    // the spike's).
+    let mirror = dirs.tmp.path().join("mirror.git");
+    let mirror_push = dirs.tmp.path().join("mirror-push.git");
+    for r in [&mirror, &mirror_push] {
+        git(
+            dirs.tmp.path(),
+            &["init", "-q", "--bare", r.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    git(
+        &dirs.project(),
+        &["remote", "add", "mirror", mirror.to_str().unwrap()],
+    )
+    .unwrap();
+    git(
+        &dirs.project(),
+        &[
+            "config",
+            "remote.mirror.pushurl",
+            mirror_push.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
 
     let info = start_thread(&c, None, Some("Should we cache?")).await;
     let tid = info.id.clone();
@@ -577,10 +617,48 @@ async fn spikes_refuse_push_stop_and_clean_up() {
     assert!(err.contains("git-push-is-disabled"), "{err}");
     let err = git(&wt, &["push", "--no-verify", "origin", "HEAD"]).unwrap_err();
     assert!(err.contains("git-push-is-disabled"), "{err}");
-    // ...and to a URL (the pre-push hook).
-    let err = git(&wt, &["push", remote.to_str().unwrap(), "HEAD"]).unwrap_err();
-    assert!(err.contains("git push is disabled"), "{err}");
-    assert!(git(&remote, &["branch", "--list"]).unwrap().is_empty());
+    let err = git(&wt, &["-C", ".", "push", "--no-verify", "origin", "HEAD"]).unwrap_err();
+    assert!(err.contains("git-push-is-disabled"), "{err}");
+    // ...a remote with a push URL of its own too...
+    let err = git(&wt, &["push", "--no-verify", "mirror", "HEAD"]).unwrap_err();
+    assert!(err.contains("git-push-is-disabled"), "{err}");
+    // ...and to a URL, `--no-verify` or not: the worktree's config sends
+    // it nowhere too (an agent that drops that config could push here: a
+    // local URL needs no credentials)...
+    let url = format!("file://{}", remote.display());
+    for args in [
+        &["push", remote.to_str().unwrap(), "HEAD"][..],
+        &["push", "--no-verify", &url, "HEAD"],
+    ] {
+        let err = git(&wt, args).unwrap_err();
+        assert!(err.contains("git-push-is-disabled"), "{err}");
+    }
+    // ...and the pre-push hook refuses whatever gets past that (a URL the
+    // user's own `pushInsteadOf` rewrites).
+    let hooks = git(&wt, &["config", "--get", "core.hooksPath"]).unwrap();
+    let hook = Command::new(Path::new(&hooks).join("pre-push"))
+        .output()
+        .unwrap();
+    assert!(!hook.status.success());
+    assert!(String::from_utf8_lossy(&hook.stderr).contains("git push is disabled"));
+    for r in [&remote, &mirror, &mirror_push] {
+        assert!(git(r, &["branch", "--list"]).unwrap().is_empty(), "{r:?}");
+    }
+    // The agent has no credentials to push anywhere else with.
+    let env = dirs.agent_env(&ssid);
+    let var = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(var("SSH_AUTH_SOCK"), None, "{env:?}");
+    assert_eq!(var("GH_ENTERPRISE_TOKEN"), None);
+    assert_eq!(var("GH_TOKEN"), None);
+    assert_eq!(var("GIT_TERMINAL_PROMPT"), Some("0"));
+    assert_eq!(var("GIT_CONFIG_KEY_0"), Some("credential.helper"));
+    assert_eq!(var("GIT_CONFIG_VALUE_0"), Some(""));
+    let gh_dir = PathBuf::from(var("GH_CONFIG_DIR").unwrap());
+    assert_eq!(
+        std::fs::read_dir(&gh_dir).unwrap().count(),
+        0,
+        "gh logged out"
+    );
     // ...while the main checkout pushes as before.
     git(&dirs.project(), &["push", "-q", "origin", "master"]).unwrap();
     assert_eq!(git(&remote, &["branch", "--list"]).unwrap(), "* master");
@@ -683,6 +761,78 @@ async fn spikes_refuse_push_stop_and_clean_up() {
         )
         .is_err()
     );
+    assert_eq!(
+        git(
+            &dirs.project(),
+            &["config", "--get-all", "remote.mirror.pushurl"]
+        )
+        .unwrap(),
+        mirror_push.to_str().unwrap()
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_in_progress_is_refused_and_a_restart_ends_it() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    create_project(&c).await;
+    let tid = start_thread(&c, None, Some("Dark mode")).await.id;
+    let t = dirs.thread(&tid);
+    t.update(|f| f.upsert_draft(vibe_plan::blank_draft("Dark mode", DraftSize::Feature)))
+        .unwrap();
+
+    // Without GitHub the publish fails, and is over: `publishing` cleared.
+    let p = plan(
+        c.request(ClientMsg::PublishDrafts {
+            thread_id: tid.clone(),
+            draft_ids: Vec::new(),
+        })
+        .await
+        .unwrap(),
+    );
+    assert!(!p.publishing);
+    assert!(p.error.is_some());
+
+    // Another publish of the thread is running: refused.
+    t.update(|f| {
+        f.publishing = true;
+        Ok(())
+    })
+    .unwrap();
+    let err = c
+        .request(ClientMsg::PublishDrafts {
+            thread_id: tid.clone(),
+            draft_ids: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Conflict), "{err}");
+    assert!(
+        t.load().unwrap().publishing,
+        "the other publish's flag kept"
+    );
+
+    // No publish survives a restart.
+    drop(c);
+    daemon.shutdown().await;
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    let p = loop {
+        let p = plan(
+            c.request(ClientMsg::GetPlan {
+                thread_id: tid.clone(),
+            })
+            .await
+            .unwrap(),
+        );
+        if !p.publishing {
+            break p;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(p.error.unwrap().contains("restarted"));
     daemon.shutdown().await;
 }
 

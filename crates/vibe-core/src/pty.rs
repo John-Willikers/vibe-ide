@@ -100,6 +100,8 @@ pub(crate) struct SpawnSpec<'a> {
     pub path_env: Option<&'a OsStr>,
     /// Extra environment variables.
     pub env: &'a [(String, String)],
+    /// Variables removed from the inherited environment.
+    pub env_remove: &'a [String],
 }
 
 pub(crate) struct Runtime {
@@ -522,6 +524,9 @@ impl Runtime {
         cmd.args(spec.args);
         cmd.cwd(spec.cwd);
         for k in crate::agent_env::PARENT_SESSION_ENV {
+            cmd.env_remove(k);
+        }
+        for k in spec.env_remove {
             cmd.env_remove(k);
         }
         cmd.env("TERM", "xterm-256color");
@@ -952,6 +957,7 @@ mod tests {
             cwd: dir.path(),
             path_env: None,
             env: &[],
+            env_remove: &[],
         })
         .unwrap();
         wait_for("exit", Duration::from_secs(5), || {

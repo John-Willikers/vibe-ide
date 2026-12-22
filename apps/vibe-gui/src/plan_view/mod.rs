@@ -39,7 +39,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, InboxIdea, PlanState, ServerMsg, SessionInfo, SessionKind};
+use vibe_proto::{ClientMsg, ErrorCode, InboxIdea, PlanState, ServerMsg, SessionInfo, SessionKind};
 
 use crate::backend::{Backend, error_text};
 use crate::chat::ChatView;
@@ -61,6 +61,11 @@ const DRAFTS_WIDTH: f32 = 420.;
 pub enum PlanViewEvent {
     /// Show an error toast.
     Error(String),
+    /// Show a toast that is not an error.
+    Notice(String),
+    /// These planner sessions (a Plan thread and its spikes) were ended:
+    /// the workspace drops them from the project's planner sessions.
+    SessionsEnded(Vec<String>),
     /// A Plan thread was started (`StartPlanThread`'s reply): the
     /// workspace adds it to the project's planner sessions.
     SessionCreated(Box<SessionInfo>),
@@ -103,6 +108,8 @@ pub struct PlanView {
     unavailable: Option<String>,
     /// The draft being edited (expanded in the panel).
     editor: Option<DraftEditor>,
+    /// "End thread?" being asked.
+    ending: Option<EndThreadDialog>,
     /// Requests in flight, by key ("spike:<id>", "draft:<id>",
     /// "publish", "cleanup"): their buttons spin.
     busy: HashSet<String>,
@@ -150,6 +157,7 @@ impl PlanView {
             plan_errors: HashMap::new(),
             unavailable: None,
             editor: None,
+            ending: None,
             busy: HashSet::new(),
             _subs: vec![sub],
         }
@@ -192,6 +200,9 @@ impl PlanView {
         if let Some(e) = &mut self.editor {
             e.saving = false;
         }
+        if let Some(d) = &mut self.ending {
+            d.busy = false;
+        }
         let connected = backend.is_some();
         self.backend = backend.clone();
         for c in self.chats.values() {
@@ -223,6 +234,13 @@ impl PlanView {
                 .iter()
                 .any(|s| s.id == id && s.kind == SessionKind::Plan)
         };
+        if self
+            .ending
+            .as_ref()
+            .is_some_and(|d| !d.busy && !thread_alive(&d.thread_id))
+        {
+            self.ending = None;
+        }
         if self.selected.as_deref().is_some_and(|id| !thread_alive(id)) {
             self.selected = None;
             self.shown_chat = None;
@@ -241,6 +259,17 @@ impl PlanView {
         {
             let id = first.id.clone();
             self.select_thread(id, cx);
+        }
+        // A thread selected before its session arrived (a new one) gets
+        // its chat now.
+        if self
+            .shown_chat
+            .as_ref()
+            .is_none_or(|id| !self.chats.contains_key(id))
+            && let Some(id) = self.selected.clone()
+            && self.sessions.iter().any(|s| s.id == id)
+        {
+            self.show_chat(id, cx);
         }
         cx.notify();
     }
@@ -439,6 +468,84 @@ impl PlanView {
         cx.notify();
     }
 
+    /// Ask "End this thread?" for Plan thread `id`.
+    fn ask_end_thread(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(t) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        self.ending = Some(EndThreadDialog {
+            label: rules::thread_label(t),
+            thread_id: id,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn close_end_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.ending.as_ref().is_some_and(|d| !d.busy) {
+            self.ending = None;
+            cx.notify();
+        }
+    }
+
+    /// End the thread of the open "End thread?" dialog: `CleanupSpikes`
+    /// if a spike still has a branch, then `EndSession` (with cleanup)
+    /// for its spike sessions and the thread. Its drafts stay on disk.
+    fn end_thread(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let Some(d) = &mut self.ending else { return };
+        if d.busy {
+            return;
+        }
+        let Some(b) = backend else {
+            d.error = Some("Not connected to vibed.".into());
+            cx.notify();
+            return;
+        };
+        d.busy = true;
+        d.error = None;
+        let thread_id = d.thread_id.clone();
+        let known = self.plans.get(&thread_id).map(|p| p.spikes.clone());
+        let sessions = self.sessions.clone();
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = end_thread_requests(&b, &thread_id, known, &sessions).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                match result {
+                    Ok(done) => {
+                        if this
+                            .ending
+                            .as_ref()
+                            .is_some_and(|d| d.thread_id == thread_id)
+                        {
+                            this.ending = None;
+                        }
+                        this.plans.remove(&thread_id);
+                        this.plan_errors.remove(&thread_id);
+                        for note in done.notes {
+                            cx.emit(PlanViewEvent::Notice(note));
+                        }
+                        cx.emit(PlanViewEvent::SessionsEnded(done.ended));
+                    }
+                    Err(e) => match &mut this.ending {
+                        Some(d) if d.thread_id == thread_id => {
+                            d.busy = false;
+                            d.error = Some(e.into());
+                        }
+                        _ => cx.emit(PlanViewEvent::Error(format!("End thread: {e}"))),
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---- plans -------------------------------------------------------------
 
     fn load_plan(&mut self, thread_id: String, cx: &mut Context<Self>) {
@@ -468,6 +575,10 @@ impl PlanView {
             ClientMsg::GetPlan { thread_id } => Some(thread_id.clone()),
             _ => None,
         };
+        let publishing = match &msg {
+            ClientMsg::PublishDrafts { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        };
         if let Some(k) = &busy {
             self.busy.insert(k.clone());
         }
@@ -494,6 +605,19 @@ impl PlanView {
                     Ok(other) => cx.emit(PlanViewEvent::Error(format!(
                         "{what}: unexpected reply {other:?}"
                     ))),
+                    Err(e)
+                        if e.code() == Some(ErrorCode::Conflict)
+                            && let Some(t) = &publishing =>
+                    {
+                        // Another publish of this thread is running: its
+                        // buttons wait for it (the daemon's final push, or
+                        // the state asked for now, turns them back on).
+                        if let Some(p) = this.plans.get_mut(t) {
+                            p.publishing = true;
+                        }
+                        cx.emit(PlanViewEvent::Notice(rules::PUBLISH_RUNNING.into()));
+                        this.load_plan(t.clone(), cx);
+                    }
                     Err(e) => {
                         let text = format!("{what}: {}", error_text(&e));
                         match &loading {
@@ -676,11 +800,15 @@ impl PlanView {
             let selected = self.selected.as_deref() == Some(t.id.as_str());
             let showing = self.shown_chat.as_deref() == Some(t.id.as_str());
             let id = t.id.clone();
+            let end_id = t.id.clone();
             let tone = session_logic::status_tone(&t.status);
             let tip: SharedString = session_logic::status_label(&t.status).into();
+            let group: SharedString = format!("thread-{row_ix}").into();
+            let ending = self.ending.as_ref().is_some_and(|d| d.thread_id == t.id);
             list = list.child(
                 h_flex()
                     .id(("thread", row_ix))
+                    .group(group.clone())
                     .mx_1()
                     .px_2()
                     .py_1p5()
@@ -703,6 +831,25 @@ impl PlanView {
                             .min_w_0()
                             .truncate()
                             .child(rules::thread_label(t)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .when(!ending, |el| {
+                                el.invisible().group_hover(group, |st| st.visible())
+                            })
+                            .child(
+                                Button::new(("thread-end", row_ix))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .disabled(!connected)
+                                    .tooltip("End this thread (its drafts are kept)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ask_end_thread(end_id.clone(), cx)
+                                    })),
+                            ),
                     ),
             );
             row_ix += 1;
@@ -830,6 +977,130 @@ impl PlanView {
     }
 }
 
+/// "End <thread>?" (see [`PlanView::end_thread`]).
+struct EndThreadDialog {
+    thread_id: String,
+    label: String,
+    busy: bool,
+    error: Option<SharedString>,
+}
+
+/// What ending a thread did: the sessions ended, and what the daemon
+/// reported on the way (branches it kept, spikes it couldn't end).
+struct EndedThread {
+    ended: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// The requests of ending Plan thread `thread_id`, in order (see
+/// [`rules::end_thread_steps`]). `spikes`: the thread's, if known
+/// (else `GetPlan` first). `Err`: why the thread is still there.
+async fn end_thread_requests(
+    b: &Backend,
+    thread_id: &str,
+    spikes: Option<Vec<vibe_proto::Spike>>,
+    sessions: &[SessionInfo],
+) -> Result<EndedThread, String> {
+    let spikes = match spikes {
+        Some(s) => s,
+        None => match b
+            .request(ClientMsg::GetPlan {
+                thread_id: thread_id.to_string(),
+            })
+            .await
+        {
+            Ok(ServerMsg::Plan(state)) => state.spikes,
+            Ok(other) => return Err(format!("unexpected reply {other:?}")),
+            Err(e) => return Err(format!("Load spikes: {}", error_text(&e))),
+        },
+    };
+    let steps = rules::end_thread_steps(&spikes, sessions, thread_id);
+    if steps.cleanup_spikes {
+        b.request(ClientMsg::CleanupSpikes {
+            thread_id: thread_id.to_string(),
+        })
+        .await
+        .map_err(|e| format!("Clean up spike branches: {}", error_text(&e)))?;
+    }
+    let mut notes = Vec::new();
+    let mut ended = Vec::new();
+    for id in steps.spike_sessions {
+        match b
+            .request(ClientMsg::EndSession {
+                session_id: id.clone(),
+                cleanup: true,
+            })
+            .await
+        {
+            Ok(reply) => {
+                if let ServerMsg::MergeResult(r) = reply {
+                    notes.push(r.message);
+                }
+                ended.push(id);
+            }
+            // Cleaning up the spikes may have ended it already.
+            Err(e) if e.code() == Some(ErrorCode::NotFound) => ended.push(id),
+            Err(e) => notes.push(format!("End spike: {}", error_text(&e))),
+        }
+    }
+    let reply = b
+        .request(ClientMsg::EndSession {
+            session_id: thread_id.to_string(),
+            cleanup: true,
+        })
+        .await
+        .map_err(|e| error_text(&e))?;
+    if let ServerMsg::MergeResult(r) = reply {
+        notes.push(r.message);
+    }
+    ended.push(thread_id.to_string());
+    Ok(EndedThread { ended, notes })
+}
+
+impl PlanView {
+    fn render_end_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.ending.as_ref()?;
+        let card = crate::modal::card(
+            460.,
+            format!("End \"{}\"?", d.label),
+            Some(
+                "Ends the Plan thread and its spikes, and deletes their worktrees and \
+                 spike branches. Its drafts are kept, and issues already on GitHub \
+                 stay there."
+                    .into(),
+            ),
+            cx,
+        )
+        .id("end-thread-dialog")
+        .when_some(d.error.clone(), |el, e| {
+            el.child(crate::modal::error_line(e, cx))
+        })
+        .child(
+            crate::modal::footer()
+                .child(
+                    Button::new("end-thread-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .disabled(d.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.close_end_dialog(cx))),
+                )
+                .child(
+                    Button::new("end-thread-confirm")
+                        .danger()
+                        .label("End thread")
+                        .loading(d.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.end_thread(cx))),
+                ),
+        );
+        Some(crate::modal::modal(
+            "end-thread-modal",
+            card,
+            |this: &mut Self, _, cx| this.close_end_dialog(cx),
+            cx,
+        ))
+    }
+}
+
 /// A small section heading with an icon.
 fn section_title(icon: Lucide, title: &'static str, cx: &Context<PlanView>) -> AnyElement {
     let theme = cx.theme();
@@ -850,9 +1121,11 @@ impl Render for PlanView {
         let threads = self.render_threads(cx);
         let center = self.render_center(cx);
         let drafts = self.render_drafts(cx);
+        let dialog = self.render_end_dialog(cx);
         let theme = cx.theme();
         h_flex()
             .size_full()
+            .relative()
             .bg(theme.background)
             .child(
                 v_flex()
@@ -880,5 +1153,6 @@ impl Render for PlanView {
                     .border_color(theme.border)
                     .child(drafts),
             )
+            .children(dialog)
     }
 }

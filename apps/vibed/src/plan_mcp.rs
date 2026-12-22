@@ -24,8 +24,11 @@ use serde_json::{Value, json};
 use vibe_plan::{PlanError, PlanFile, ThreadStore, blank_draft, body};
 use vibe_proto::{DraftSize, IssueDraft, SpikeStatus};
 
+/// The `initialize`-handshake protocol revisions this server speaks,
+/// oldest first. A client asking for another one gets the newest.
+const SUPPORTED: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 /// Protocol revision answered when the client asks for one we don't know.
-const LATEST: &str = "2025-11-25";
+const LATEST: &str = SUPPORTED[SUPPORTED.len() - 1];
 /// Largest file `add_spike_findings` keeps.
 pub const MAX_SPIKE_FILE: u64 = 5 * 1024 * 1024;
 /// Files per `add_spike_findings` call.
@@ -111,7 +114,11 @@ impl Server {
         Some(match method {
             "initialize" => {
                 let asked = params["protocolVersion"].as_str().unwrap_or(LATEST);
-                let version = if is_revision(asked) { asked } else { LATEST };
+                let version = SUPPORTED
+                    .iter()
+                    .find(|v| **v == asked)
+                    .copied()
+                    .unwrap_or(LATEST);
                 ok(
                     id,
                     json!({
@@ -584,17 +591,6 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// `YYYY-MM-DD`: a protocol revision.
-fn is_revision(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-}
-
 fn plan_err(e: PlanError) -> String {
     e.to_string()
 }
@@ -816,6 +812,16 @@ mod tests {
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}"#)
             .unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+        // Revisions it doesn't speak (later, made up, malformed) get the
+        // newest it does.
+        for asked in ["2026-06-30", "2024-01-01", "latest"] {
+            let r = s
+                .handle_line(&format!(
+                    r#"{{"jsonrpc":"2.0","id":9,"method":"initialize","params":{{"protocolVersion":"{asked}"}}}}"#
+                ))
+                .unwrap();
+            assert_eq!(r["result"]["protocolVersion"], LATEST, "{asked}");
+        }
         assert_eq!(r["result"]["capabilities"], json!({"tools": {}}));
         assert!(
             s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)

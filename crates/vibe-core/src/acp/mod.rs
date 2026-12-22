@@ -81,6 +81,8 @@ pub struct AcpLaunch {
     pub cwd: PathBuf,
     pub path_env: Option<OsString>,
     pub env: Vec<(String, String)>,
+    /// Variables removed from the inherited environment.
+    pub env_remove: Vec<String>,
     /// The agent's name (attribution: `AgentRef::kind`).
     pub agent: String,
     /// Answer permission requests "allow" without asking.
@@ -255,6 +257,9 @@ impl AcpRuntime {
             .process_group(0)
             .kill_on_drop(false);
         for k in crate::agent_env::PARENT_SESSION_ENV {
+            cmd.env_remove(k);
+        }
+        for k in &launch.env_remove {
             cmd.env_remove(k);
         }
         if let Some(p) = &launch.path_env {
@@ -1019,6 +1024,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             path_env: None,
             env: vec![],
+            env_remove: vec![],
             agent: "mute".into(),
             auto_approve: true,
             setup_timeout: Duration::from_millis(300),

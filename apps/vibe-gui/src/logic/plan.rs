@@ -4,7 +4,7 @@
 //! - the inbox list;
 //! - the draft tree (epics with their children) and which publish
 //!   buttons show;
-//! - spike labels and cleanup;
+//! - spike labels and cleanup, and what ending a thread takes;
 //! - the issue tree (epics expandable with their children) and the
 //!   Start session choice;
 //! - small labels: sizes, `#N` lists, the issue list's age.
@@ -224,19 +224,20 @@ pub fn subtree<'a>(drafts: &'a [IssueDraft], id: &str) -> Vec<&'a IssueDraft> {
     out
 }
 
-/// The button on a top-level draft (or epic) row.
+/// The button on a draft row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
-    /// Something in it isn't on GitHub yet.
+    /// Not on GitHub yet (and its parent, if any, is): creates it, an
+    /// epic with its children.
     Publish,
-    /// All of it is published, and something changed since.
+    /// Published, and changed since: edits it on GitHub.
     PushChanges,
 }
 
 /// What the draft panel offers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishButtons {
-    /// Per top-level draft id.
+    /// Per draft id (any depth), in tree order.
     pub rows: Vec<(String, RowAction)>,
     /// "Publish all": something isn't published yet.
     pub publish_all: bool,
@@ -244,20 +245,28 @@ pub struct PublishButtons {
     pub push_changes: Vec<String>,
 }
 
-/// Which publish buttons show for these drafts.
+/// Which publish buttons show for these drafts. Publish goes on the
+/// topmost unpublished draft of each branch (the daemon brings its
+/// children along); Push on every published draft changed since.
 pub fn publish_buttons(drafts: &[IssueDraft]) -> PublishButtons {
+    let unpublished = |id: &str| {
+        drafts
+            .iter()
+            .any(|d| d.id == id && d.issue_number.is_none())
+    };
     let mut b = PublishButtons::default();
-    for row in draft_tree(drafts).into_iter().filter(|r| r.depth == 0) {
-        let tree = subtree(drafts, &row.draft.id);
-        let action = if tree.iter().any(|d| d.issue_number.is_none()) {
-            Some(RowAction::Publish)
-        } else if tree.iter().any(|d| d.dirty) {
-            Some(RowAction::PushChanges)
-        } else {
-            None
+    for row in draft_tree(drafts) {
+        let d = row.draft;
+        let action = match d.issue_number {
+            None if row.depth == 0 || !d.parent.as_deref().is_some_and(unpublished) => {
+                Some(RowAction::Publish)
+            }
+            None => None,
+            Some(_) if d.dirty => Some(RowAction::PushChanges),
+            Some(_) => None,
         };
         if let Some(a) = action {
-            b.rows.push((row.draft.id.clone(), a));
+            b.rows.push((d.id.clone(), a));
         }
     }
     b.publish_all = drafts.iter().any(|d| d.issue_number.is_none());
@@ -268,6 +277,31 @@ pub fn publish_buttons(drafts: &[IssueDraft]) -> PublishButtons {
         .collect();
     b
 }
+
+/// A publish button of the draft panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishTarget<'a> {
+    /// "Publish all".
+    All,
+    /// "Push changes" in the header.
+    PushChanges,
+    /// A row's Publish or Push.
+    Row(&'a str),
+}
+
+/// The `draft_ids` of `PublishDrafts` for a button: `[]` for Publish
+/// all, the changed published drafts for Push changes, `[id]` for a row.
+pub fn publish_ids(target: PublishTarget<'_>, drafts: &[IssueDraft]) -> Vec<String> {
+    match target {
+        PublishTarget::All => Vec::new(),
+        PublishTarget::PushChanges => publish_buttons(drafts).push_changes,
+        PublishTarget::Row(id) => vec![id.to_string()],
+    }
+}
+
+/// The toast when the daemon refuses a publish with `Conflict`.
+pub const PUBLISH_RUNNING: &str =
+    "A publish of this plan is already running; the buttons come back when it's done.";
 
 /// Why publishing can't be clicked right now (shown as its tooltip), or
 /// `None` when it can.
@@ -341,6 +375,28 @@ pub fn spike_status_label(status: &SpikeStatus) -> String {
 /// "Clean up spike branches" shows while any spike still has a branch.
 pub fn can_clean_up_spikes(spikes: &[Spike]) -> bool {
     spikes.iter().any(|s| s.branch.is_some())
+}
+
+/// What ending a Plan thread takes, in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndThread {
+    /// `CleanupSpikes` first: some spike still has a branch.
+    pub cleanup_spikes: bool,
+    /// Then `EndSession` for each of the thread's spike sessions still
+    /// running (oldest first), then for the thread itself.
+    pub spike_sessions: Vec<String>,
+}
+
+/// The steps to end Plan thread `thread_id`, from its spikes and the
+/// project's planner sessions.
+pub fn end_thread_steps(spikes: &[Spike], all: &[SessionInfo], thread_id: &str) -> EndThread {
+    EndThread {
+        cleanup_spikes: can_clean_up_spikes(spikes),
+        spike_sessions: thread_spikes(all, thread_id)
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect(),
+    }
 }
 
 /// Spikes in display order: waiting ones first (they need an answer),
@@ -693,22 +749,33 @@ mod tests {
         assert!(b.publish_all);
         assert!(b.push_changes.is_empty());
 
-        // The epic is out but a child isn't: the epic still offers Publish.
+        // The epic is out but a child isn't: the child offers Publish.
         drafts[0].issue_number = Some(10);
         drafts[2].issue_number = Some(12);
         let b = publish_buttons(&drafts);
-        assert_eq!(b.rows, vec![("e".to_string(), RowAction::Publish)]);
+        assert_eq!(b.rows, vec![("c".to_string(), RowAction::Publish)]);
         assert!(b.publish_all);
 
-        // All out; then the child changes: Push changes.
+        // All out; then the child changes: Push on the child itself.
         drafts[1].issue_number = Some(11);
         let b = publish_buttons(&drafts);
         assert!(b.rows.is_empty());
         assert!(!b.publish_all);
         drafts[1].dirty = true;
         let b = publish_buttons(&drafts);
-        assert_eq!(b.rows, vec![("e".to_string(), RowAction::PushChanges)]);
+        assert_eq!(b.rows, vec![("c".to_string(), RowAction::PushChanges)]);
         assert_eq!(b.push_changes, vec!["c".to_string()]);
+
+        // The epic changes too: both rows offer Push.
+        drafts[0].dirty = true;
+        let b = publish_buttons(&drafts);
+        assert_eq!(
+            b.rows,
+            vec![
+                ("e".to_string(), RowAction::PushChanges),
+                ("c".to_string(), RowAction::PushChanges)
+            ]
+        );
 
         // A dirty unpublished draft is just unpublished.
         let mut d = draft("x", None, 0);
@@ -716,6 +783,49 @@ mod tests {
         let b = publish_buttons(&[d]);
         assert!(b.push_changes.is_empty());
         assert!(b.publish_all);
+    }
+
+    #[test]
+    fn publish_sends_what_the_daemon_expects() {
+        let mut drafts = vec![
+            draft("e", None, 0),
+            draft("c1", Some("e"), 0),
+            draft("c2", Some("e"), 1),
+            draft("n", None, 1),
+            draft("new", None, 2),
+        ];
+        for d in &mut drafts[..4] {
+            d.issue_number = Some(1);
+        }
+        drafts[1].dirty = true;
+        drafts[3].dirty = true;
+        // A dirty unpublished draft is not a push.
+        drafts[4].dirty = true;
+        assert!(publish_ids(PublishTarget::All, &drafts).is_empty());
+        assert_eq!(
+            publish_ids(PublishTarget::PushChanges, &drafts),
+            ["c1", "n"]
+        );
+        assert_eq!(publish_ids(PublishTarget::Row("new"), &drafts), ["new"]);
+        assert_eq!(publish_ids(PublishTarget::Row("c1"), &drafts), ["c1"]);
+        // Every row button sends its own id.
+        let b = publish_buttons(&drafts);
+        assert_eq!(
+            b.rows,
+            vec![
+                ("c1".to_string(), RowAction::PushChanges),
+                ("n".to_string(), RowAction::PushChanges),
+                ("new".to_string(), RowAction::Publish)
+            ]
+        );
+        // An unpublished epic: one Publish on the epic, none on its
+        // (unpublished) children.
+        let epic = vec![draft("e", None, 0), draft("c", Some("e"), 0)];
+        assert_eq!(
+            publish_buttons(&epic).rows,
+            vec![("e".to_string(), RowAction::Publish)]
+        );
+        assert_eq!(publish_ids(PublishTarget::Row("e"), &epic), ["e"]);
     }
 
     #[test]
@@ -787,6 +897,27 @@ mod tests {
             }),
             "failed: boom"
         );
+    }
+
+    #[test]
+    fn ending_a_thread_cleans_spikes_then_ends_their_sessions() {
+        let mut gone = kind("s0", "p", 1, spike_kind("t"));
+        gone.status = SessionStatus::Ended;
+        let all = vec![
+            kind("t", "p", 1, SessionKind::Plan),
+            kind("s2", "p", 4, spike_kind("t")),
+            kind("s1", "p", 3, spike_kind("t")),
+            kind("other", "p", 2, spike_kind("u")),
+            gone,
+        ];
+        let mut spikes = vec![spike("a", SpikeStatus::Done, 1)];
+        let steps = end_thread_steps(&spikes, &all, "t");
+        assert!(!steps.cleanup_spikes);
+        assert_eq!(steps.spike_sessions, ["s1", "s2"]);
+        spikes[0].branch = Some("spike/t-a".into());
+        assert!(end_thread_steps(&spikes, &all, "t").cleanup_spikes);
+        assert_eq!(end_thread_steps(&[], &all, "u").spike_sessions, ["other"]);
+        assert_eq!(end_thread_steps(&[], &all, "none"), EndThread::default());
     }
 
     fn issue(number: u64, parent: Option<u64>, children: &[u64]) -> IssueInfo {

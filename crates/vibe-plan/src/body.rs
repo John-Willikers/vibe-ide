@@ -55,10 +55,64 @@ fn is_blocked_line(line: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("blocked by"))
 }
 
-/// Issue numbers on the body's `Blocked by` lines, in order, no repeats.
+/// Whether a line is exactly the list publish writes
+/// ([`blocked_by_line`]): `Blocked by #12, #14`, `#d3` draft references
+/// too, trailing whitespace allowed. Prose that starts with "Blocked by"
+/// is not.
+fn is_written_blocked_line(line: &str) -> bool {
+    let Some(rest) = line.trim_end().strip_prefix("Blocked by ") else {
+        return false;
+    };
+    rest.split(',').all(|r| {
+        r.trim().strip_prefix('#').is_some_and(|n| {
+            let n = n.strip_prefix('d').unwrap_or(n);
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+/// Which of `lines` are in a fenced code block (``` or ~~~, the fence
+/// lines included). An unclosed fence runs to the end.
+fn fenced(lines: &[&str]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut open: Option<(char, usize)> = None;
+    for l in lines {
+        let t = l.trim_start_matches(' ');
+        let fence = (l.len() - t.len() <= 3).then(|| fence_of(t)).flatten();
+        match (open, fence) {
+            (None, Some(f)) => open = Some(f),
+            (Some((c, n)), Some((c2, n2)))
+                if c == c2 && n2 >= n && t.trim_end().chars().all(|x| x == c) =>
+            {
+                open = None;
+                out.push(true);
+                continue;
+            }
+            _ => {}
+        }
+        out.push(open.is_some());
+    }
+    out
+}
+
+/// A fence's character and length, if `t` starts with one.
+fn fence_of(t: &str) -> Option<(char, usize)> {
+    let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = t.chars().take_while(|x| *x == c).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// Issue numbers on the body's `Blocked by` lines (outside code blocks),
+/// in order, no repeats.
 pub fn parse_blocked_by(body: &str) -> Vec<u64> {
+    let lines: Vec<&str> = body.lines().collect();
+    let inside = fenced(&lines);
     let mut out = Vec::new();
-    for line in body.lines().filter(|l| is_blocked_line(l)) {
+    let found = lines
+        .iter()
+        .zip(&inside)
+        .filter(|(l, f)| !**f && is_blocked_line(l));
+    for (line, _) in found {
         for n in hash_numbers(line) {
             if !out.contains(&n) {
                 out.push(n);
@@ -68,10 +122,16 @@ pub fn parse_blocked_by(body: &str) -> Vec<u64> {
     out
 }
 
-/// The body without its `Blocked by` lines (publish writes its own).
+/// The body without the `Blocked by` lists publish wrote (it writes its
+/// own); other lines, and anything in a code block, are kept.
 pub fn strip_blocked_by(body: &str) -> String {
-    body.lines()
-        .filter(|l| !is_blocked_line(l))
+    let lines: Vec<&str> = body.lines().collect();
+    let inside = fenced(&lines);
+    lines
+        .iter()
+        .zip(&inside)
+        .filter(|(l, f)| **f || !is_written_blocked_line(l))
+        .map(|(l, _)| *l)
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
@@ -150,21 +210,23 @@ pub fn draft_refs(body: &str) -> Vec<String> {
 
 /// Replace the `## <heading>` section of a Markdown body (up to the next
 /// `#`/`##` heading) with `content`; without one, add it before the
-/// `## <before>` section if there is one, else at the end.
+/// `## <before>` section if there is one, else at the end. Lines in
+/// fenced code blocks are never headings.
 pub fn set_section(body: &str, heading: &str, content: &str, before: Option<&str>) -> String {
     let title = format!("## {heading}");
     let lines: Vec<&str> = body.lines().collect();
-    let is_top = |l: &str| l.starts_with("# ") || l.starts_with("## ");
+    let inside = fenced(&lines);
+    let is_top =
+        |i: usize| !inside[i] && (lines[i].starts_with("# ") || lines[i].starts_with("## "));
+    let heading_at = |t: &str| {
+        (0..lines.len()).find(|&i| !inside[i] && lines[i].trim_end().eq_ignore_ascii_case(t))
+    };
     let section = format!("{title}\n\n{}", content.trim());
-    match lines
-        .iter()
-        .position(|l| l.trim_end().eq_ignore_ascii_case(&title))
-    {
+    match heading_at(&title) {
         Some(start) => {
-            let end = lines[start + 1..]
-                .iter()
-                .position(|l| is_top(l))
-                .map_or(lines.len(), |e| start + 1 + e);
+            let end = (start + 1..lines.len())
+                .find(|&i| is_top(i))
+                .unwrap_or(lines.len());
             let before = lines[..start].join("\n");
             let after = lines[end..].join("\n");
             let mut out = before.trim_end().to_string();
@@ -181,11 +243,7 @@ pub fn set_section(body: &str, heading: &str, content: &str, before: Option<&str
         None if body.trim().is_empty() => section,
         None => {
             let next = before.map(|b| format!("## {b}"));
-            let at = next.and_then(|n| {
-                lines
-                    .iter()
-                    .position(|l| l.trim_end().eq_ignore_ascii_case(&n))
-            });
+            let at = next.and_then(|n| heading_at(&n));
             match at {
                 Some(at) => {
                     let head = lines[..at].join("\n");
@@ -225,7 +283,25 @@ mod tests {
         assert_eq!(blocked_by_line(&[]), None);
         let body = "Blocked by #12, #14\n\nText #99\n**Blocked by:** #3 and #12";
         assert_eq!(parse_blocked_by(body), vec![12, 14, 3]);
-        assert_eq!(strip_blocked_by(body), "Text #99");
+        // Only the list publish writes is stripped.
+        assert_eq!(
+            strip_blocked_by(body),
+            "Text #99\n**Blocked by:** #3 and #12"
+        );
+        assert_eq!(strip_blocked_by("Blocked by #d2, #4  \nx"), "x");
+    }
+
+    #[test]
+    fn blocked_by_prose_and_code_are_kept() {
+        let body = "Blocked by #3\n\nBlocked by the upstream bug, see #7.\n\
+                    Blocked by #1 and #2\n\n```\nBlocked by #5\n```\n~~~sh\nBlocked by #6\n~~~";
+        assert_eq!(
+            strip_blocked_by(body),
+            "Blocked by the upstream bug, see #7.\nBlocked by #1 and #2\n\n\
+             ```\nBlocked by #5\n```\n~~~sh\nBlocked by #6\n~~~"
+        );
+        // Code blocks aren't read either.
+        assert_eq!(parse_blocked_by(body), vec![3, 7, 1, 2]);
     }
 
     #[test]
@@ -265,6 +341,28 @@ mod tests {
         assert_eq!(
             set_section("", "Spike findings", "f", None),
             "## Spike findings\n\nf"
+        );
+    }
+
+    #[test]
+    fn headings_in_code_blocks_are_not_sections() {
+        let body = "## Spike findings\n\nRun:\n\n```sh\n# comment\n## not a heading\nmake\n```\n\n\
+                    ~~~\n# also code\n~~~\n\n## Open questions\n\n- q";
+        assert_eq!(
+            set_section(body, "Spike findings", "new", None),
+            "## Spike findings\n\nnew\n\n## Open questions\n\n- q"
+        );
+        // A heading-like line in code is not the section itself either.
+        let code = "```\n## Spike findings\n```";
+        assert_eq!(
+            set_section(code, "Spike findings", "f", None),
+            "```\n## Spike findings\n```\n\n## Spike findings\n\nf"
+        );
+        // A longer fence isn't closed by a shorter one.
+        let long = "## Spike findings\n\n````\n```\n# x\n````\n\n## Next\n\ny";
+        assert_eq!(
+            set_section(long, "Spike findings", "f", None),
+            "## Spike findings\n\nf\n\n## Next\n\ny"
         );
     }
 }

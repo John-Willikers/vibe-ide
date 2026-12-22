@@ -128,6 +128,8 @@ pub struct ChatLaunch {
     pub cwd: PathBuf,
     pub path_env: Option<OsString>,
     pub env: Vec<(String, String)>,
+    /// Variables removed from the inherited environment.
+    pub env_remove: Vec<String>,
 }
 
 /// The chat side of one session. Shared behind an `Arc`.
@@ -435,6 +437,9 @@ impl ChatRuntime {
         .stderr(Stdio::piped())
         .env("VIBE_SESSION_ID", &self.session_id);
         for k in crate::agent_env::PARENT_SESSION_ENV {
+            cmd.env_remove(k);
+        }
+        for k in &launch.env_remove {
             cmd.env_remove(k);
         }
         if let Some(p) = &launch.path_env {
@@ -1234,6 +1239,7 @@ mod tests {
             cwd: dir.to_path_buf(),
             path_env: None,
             env: vec![],
+            env_remove: vec![],
         }
     }
 

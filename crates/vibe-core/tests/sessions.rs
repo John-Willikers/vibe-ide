@@ -61,6 +61,10 @@ fn test_agents() -> Vec<AgentSpec> {
         sh_agent("exit3", "printf 'bye\\n'; exit 3"),
         sh_agent("stty", "while read x; do stty size; done"),
         sh_agent(
+            "ownenv",
+            "printf 'OWN:%s:%s|\\n' \"${VIBE_TEST_OWN-unset}\" \"${HOME-removed}\"; exec cat",
+        ),
+        sh_agent(
             "env",
             "printf 'ENV:%s:%s:%s|\\n' \"$TERM\" \"$COLORTERM\" \"$VIBE_SESSION_ID\"; pwd; exec cat",
         ),
@@ -301,6 +305,36 @@ fn agent_runs_in_worktree_with_terminal_env() {
     );
     let canon = std::fs::canonicalize(&info.worktree_path).unwrap();
     wait_output(&sm, &info.id, canon.to_str().unwrap());
+}
+
+#[test]
+fn a_sessions_own_env_is_set_removed_and_kept_across_restarts() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                env: vec![
+                    ("VIBE_TEST_OWN".into(), Some("yes".into())),
+                    ("HOME".into(), None),
+                ],
+                ..opts("ownenv")
+            },
+        )
+        .unwrap();
+    wait_output(&sm, &info.id, "OWN:yes:removed|");
+    sm.shutdown();
+    drop(sm);
+    // Persisted: a new manager starts it the same way.
+    let sm = fx.manager();
+    sm.restart(&info.id).unwrap();
+    wait_until("second start", || {
+        String::from_utf8_lossy(&full_output(&sm, &info.id))
+            .matches("OWN:yes:removed|")
+            .count()
+            >= 1
+    });
 }
 
 #[test]

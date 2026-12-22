@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, px};
 use gpui_component::{ActiveTheme, Icon, Sizable, h_flex, tooltip::Tooltip};
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, IssueSessionMode, ServerMsg};
+use vibe_proto::{ClientMsg, IssueSessionMode, ServerMsg, SessionInfo, SessionStatus};
 
 use crate::backend::error_text;
 use crate::logic::keymap::Command;
@@ -68,7 +68,23 @@ impl Workspace {
 
     pub(super) fn on_plan_event(&mut self, ev: &PlanViewEvent, cx: &mut Context<Self>) {
         match ev {
-            PlanViewEvent::Error(msg) => self.toast_later(msg.clone(), cx),
+            PlanViewEvent::Error(msg) | PlanViewEvent::Notice(msg) => {
+                self.toast_later(msg.clone(), cx)
+            }
+            PlanViewEvent::SessionsEnded(ids) => {
+                // Drop them now; the daemon's own Ended pushes are then
+                // no-ops (Ended is final: no reply can be newer).
+                let ended: Vec<SessionInfo> = self
+                    .planners
+                    .iter()
+                    .filter(|s| ids.contains(&s.id))
+                    .cloned()
+                    .collect();
+                for mut info in ended {
+                    info.status = SessionStatus::Ended;
+                    self.apply_session(info, Source::Push, cx);
+                }
+            }
             PlanViewEvent::SessionCreated(info) => {
                 self.apply_session((**info).clone(), Source::Push, cx)
             }

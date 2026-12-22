@@ -1,23 +1,30 @@
 # 🗺️ Vibe IDE: Issue Planner (brainstorm → GitHub issues → sessions)
 
-> Author: John-Willikers. Times are America/Chicago. Status: **🔨 BUILDING** (approved 2026-12-22; branch `vibe/eb291c3e`). All four milestones are being built in parallel.
+> Author: John-Willikers. Times are America/Chicago. Status: **🧪 READY TO TEST** (approved 2026-12-22; branch `vibe/eb291c3e`). Built, reviewed and tested on the server. The Windows checks and a real GitHub publish are still to do.
 > Goal: a place to spitball ideas with Claude that turns them into reviewed GitHub issues (a quick note, a feature, or a full epic), and later lets you pick an issue and spawn a session to build it. This replaces "talk a bit, then put Claude in plan mode."
 
 ## 📍 Progress
 | Milestone | Status | Notes |
 |---|---|---|
-| 🧠 M1: Plan threads (local) | 🔨 In progress | protocol 20, `vibe-plan` store and session kinds done |
-| 🚀 M2: Publish to GitHub | 🔨 In progress | |
-| 🎯 M3: Issues → sessions | 🔨 In progress | |
-| 🧪 M4: Spike mode | 🔨 In progress | |
+| 🧠 M1: Plan threads (local) | ✅ Built | needs a hands-on check |
+| 🚀 M2: Publish to GitHub | ✅ Built | needs a hands-on check |
+| 🎯 M3: Issues → sessions | ✅ Built | needs a hands-on check |
+| 🧪 M4: Spike mode | ✅ Built | needs a hands-on check |
 
-_Currently working on:_ three agents in parallel: 🛰️ daemon (inbox, threads, spikes, push, merge `Closes #N`), 🔌 tool server + prompts + GitHub publish, and 🖥️ GUI (Plan tab, draft panel, Issues view).
+_Currently working on:_ nothing. It's waiting for you to try it: a real Plan thread, then publish to a test repo, then the Windows installer.
 
 ## 🛠️ Implementation notes
 - **🧵 A Plan thread is a session** of `SessionKind::Plan`: chat-only (no PTY), with its own `plan/…` branch worktree of the default branch, so the chat, voice, history and resume plumbing all come for free. The thread id is the session id.
 - **💾 `crates/vibe-plan`** holds the store: JSON files under `<state>/plans`, each read-modify-write under a `flock`, because the daemon and the tool server both write them.
 - **🔌 Tool server = `vibed plan-mcp`**, an MCP stdio server that Claude starts. It writes `plan.json` directly. The daemon sees the tool call through the PostToolUse hook (matcher `*`) and pushes `PlanUpdated`.
 - **🧪 Spikes** are sessions of `SessionKind::Spike` on a `spike/…` branch, with `git push` blocked.
+
+## ⚠️ Known limits
+- **🧪 The spike push guard is defence in depth, not a sandbox.**
+  - Credentials and SSH agent are removed, and named remotes and URLs get a fake push URL plus a `pre-push` hook.
+  - An agent that deliberately overrides git config (`git -c …`) and pushes to a local path or a passphrase-less SSH key could still get through.
+- **🔧 `extensions.worktreeConfig`** is turned on in a project repo the first time it runs a spike (skipped for repos with `core.bare` or `core.worktree` set).
+- **🖐️ Not tried for real yet:** a publish to real GitHub, a live planner conversation that calls the tools from the GUI, and the Windows build.
 
 ## ✅ Decisions (from the brainstorm)
 - **🔎 Research depth:** by default the planner **reads and searches**: code (Read/Grep/Glob) plus the web. It can't edit or run anything.
@@ -90,29 +97,30 @@ When a feature grows mid-thread, the planner suggests splitting it into an epic 
 
 ## 🏁 Milestones
 ### 🧠 M1: Plan threads (local, no GitHub)
-- [ ] Plan store in `vibed` (inbox, threads, drafts) + protocol messages (v20)
-- [ ] Draft tool server (MCP subcommand) + change push to the GUI
-- [ ] Read-only planner agent per thread, with resume
-- [ ] GUI Plan tab: inbox, thread list, chat, live draft panel you can edit
-- [ ] Planner system prompt: sizing rules and issue templates
+- [x] Plan store in `vibed` (inbox, threads, drafts) + protocol messages (v20)
+- [x] Draft tool server (MCP subcommand) + change push to the GUI
+- [x] Read-only planner agent per thread, with resume
+- [x] GUI Plan tab: inbox, thread list, chat, live draft panel you can edit
+- [x] Planner system prompt: sizing rules and issue templates
 
 ### 🚀 M2: Publish to GitHub
-- [ ] `vibe-connect`: create/edit issues, ensure labels, sub-issues
-- [ ] Publish ordering, `Blocked by` numbers filled in, retry without duplicates
-- [ ] Push changes for issues that are already published
-- [ ] Sub-issue fallback
+- [x] `vibe-connect`: create/edit issues, ensure labels, sub-issues
+- [x] Publish ordering, `Blocked by` numbers filled in, retry without duplicates
+- [x] Push changes for issues that are already published
+- [x] Sub-issue fallback
 
 ### 🎯 M3: Issues → sessions
-- [ ] Issues view (cached, epics as a tree)
-- [ ] Start session (epic: one session vs one per child)
-- [ ] Session ↔ issue link, `Closes #N` in the merge commit
-- [ ] Spike branch cleanup offer
+- [x] Issues view (cached, epics as a tree)
+- [x] Start session (epic: one session vs one per child)
+- [x] Session ↔ issue link, `Closes #N` in the merge commit
+- [x] Spike branch cleanup offer
 
 ### 🧪 M4: Spike mode
-- [ ] `propose_spike` → approval card in the GUI
-- [ ] Scratch worktree + pre-push guard + time/turn limit
-- [ ] `add_spike_findings` → the draft's **Spike findings** section + attached files
+- [x] `propose_spike` → approval card in the GUI
+- [x] Scratch worktree + pre-push guard + time/turn limit
+- [x] `add_spike_findings` → the draft's **Spike findings** section + attached files
 
 ## 📓 Log
 - 2026-12-22: design brainstormed and approved in session `vibe/eb291c3e`.
+- 2026-12-22: built by 3 parallel agents. A review found 9 bugs (stuck `publishing`, duplicate creates on concurrent publishes or timeouts, the planner able to reach the user's MCP servers, a bypassable spike push guard, body parsing, Push changes over-reaching) and all were fixed. 1,087 workspace tests pass, and `plan-shot.sh` was checked by eye.
 - 2026-12-22: foundation committed (protocol 20, `vibe-plan` store, session kinds, contract stubs); three build agents launched.

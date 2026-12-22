@@ -1,5 +1,6 @@
 //! Files and locking (see the crate docs).
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -200,6 +201,11 @@ pub struct PlanFile {
     pub next_draft: u32,
     #[serde(default)]
     pub next_spike: u32,
+    /// Drafts whose issue lists its children as a task list, because
+    /// GitHub refused to link them as sub-issues: every later rewrite of
+    /// that issue keeps (and updates) the list.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sub_issue_lists: BTreeSet<String>,
 }
 
 impl ThreadStore {

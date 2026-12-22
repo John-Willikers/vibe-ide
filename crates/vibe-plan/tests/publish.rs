@@ -1,6 +1,6 @@
 //! Publishing drafts against a fake GitHub: ordering, `Blocked by`
-//! numbers, retries without duplicates, the sub-issue fallback and
-//! "Push changes".
+//! numbers, retries without duplicates (adopting creates whose numbers
+//! were lost), the sub-issue fallback and "Push changes".
 
 use std::collections::BTreeMap;
 
@@ -27,6 +27,9 @@ struct Fake {
     log: Vec<String>,
     /// Fail the create of the issue with this title (once).
     fail_create: Option<String>,
+    /// Create the issue with this title, then fail as if gh timed out
+    /// (once).
+    lose_create: Option<String>,
     no_sub_issues: bool,
 }
 
@@ -53,6 +56,20 @@ impl IssueApi for Fake {
         }
         let number = self.issues.keys().last().copied().unwrap_or(10) + 1;
         self.log.push(format!("create {title}"));
+        if self.lose_create.as_deref() == Some(title) {
+            self.lose_create = None;
+            self.issues.insert(
+                number,
+                Issue {
+                    title: title.into(),
+                    body: body.into(),
+                    labels: labels.to_vec(),
+                    children: Vec::new(),
+                    blocked_by: Vec::new(),
+                },
+            );
+            return Err("gh timed out".into());
+        }
         self.issues.insert(
             number,
             Issue {
@@ -120,6 +137,27 @@ impl IssueApi for Fake {
             .blocked_by
             .push(blocker_id / 1000);
         Ok(())
+    }
+
+    fn marked_issues(&mut self, thread_id: &str) -> Result<Vec<(String, Created)>, String> {
+        self.log.push("list".into());
+        Ok(self
+            .issues
+            .iter()
+            .filter_map(|(n, i)| {
+                let (t, d) = body::parse_marker(&i.body)?;
+                (t == thread_id).then(|| {
+                    (
+                        d,
+                        Created {
+                            number: *n,
+                            id: n * 1000,
+                            url: format!("https://github.com/o/r/issues/{n}"),
+                        },
+                    )
+                })
+            })
+            .collect())
     }
 }
 
@@ -191,6 +229,7 @@ fn parents_first_then_links_then_numbers() {
             "label bug",
             "label enhancement",
             "label epic",
+            "list",
             "create Epic",
             "create Store",
             "create Server",
@@ -338,6 +377,7 @@ fn a_new_child_of_a_published_epic_is_linked() {
     assert_eq!(
         gh.log,
         [
+            "list".to_string(),
             "create Docs".to_string(),
             format!("link #{epic_n} #{docs_n}")
         ]
@@ -355,4 +395,146 @@ fn unknown_drafts_are_refused() {
     let t = epic(tmp.path());
     let err = publish(&t, &mut Fake::default(), &["d9".into()], &mut |_| {}).unwrap_err();
     assert_eq!(err.message, "no draft d9");
+}
+
+#[test]
+fn a_create_lost_on_the_way_back_is_adopted_on_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = epic(tmp.path());
+    let mut gh = Fake {
+        lose_create: Some("Server".into()),
+        ..Fake::default()
+    };
+    let err = publish(&t, &mut gh, &[], &mut |_| {}).unwrap_err();
+    assert!(err.message.contains("timed out"), "{}", err.message);
+    assert_eq!(gh.issues.len(), 3, "GitHub has Server, the store doesn't");
+    assert!(
+        t.load()
+            .unwrap()
+            .draft("d3")
+            .unwrap()
+            .issue_number
+            .is_none()
+    );
+
+    gh.log.clear();
+    let report = publish(&t, &mut gh, &[], &mut |_| {}).unwrap();
+    assert_eq!(report.adopted, ["d3"]);
+    assert_eq!(report.created, ["d3", "d4", "d5"]);
+    assert_eq!(gh.issues.len(), 5, "no duplicate");
+    let titles: Vec<&str> = gh.issues.values().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Epic", "Store", "Server", "GUI", "Typo"]);
+    assert_eq!(number(&t, "d3"), 13);
+    // One listing for the whole run; the adopted issue is rewritten (its
+    // body may be stale) and linked.
+    assert_eq!(gh.log.iter().filter(|l| *l == "list").count(), 1);
+    assert!(gh.log.contains(&"edit #13".to_string()), "{:?}", gh.log);
+    assert!(gh.issues[&11].children.contains(&13));
+}
+
+#[test]
+fn pushing_a_published_epic_creates_none_of_its_new_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = epic(tmp.path());
+    let mut gh = Fake::default();
+    publish(&t, &mut gh, &[], &mut |_| {}).unwrap();
+    t.update(|f| {
+        let mut e = f.draft("d1").unwrap().clone();
+        e.body = "Now with docs.".into();
+        f.upsert_draft(e)?;
+        f.upsert_draft(IssueDraft {
+            parent: Some("d1".into()),
+            order: 3,
+            ..draft("Docs", DraftSize::Note)
+        })
+    })
+    .unwrap();
+    gh.log.clear();
+    let report = publish(&t, &mut gh, &["d1".into()], &mut |_| {}).unwrap();
+    assert!(report.created.is_empty(), "{report:?}");
+    assert_eq!(gh.log, [format!("edit #{}", number(&t, "d1"))]);
+    assert_eq!(gh.issues.len(), 5);
+}
+
+#[test]
+fn unselected_changes_are_not_pushed_with_new_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = epic(tmp.path());
+    let mut gh = Fake::default();
+    // The epic and Store only: Store's `#d4` stays unresolved.
+    publish(&t, &mut gh, &["d2".into()], &mut |_| {}).unwrap();
+    let store_n = number(&t, "d2");
+    // Store gets a local edit nobody asked to push yet.
+    t.update(|f| {
+        let mut d = f.draft("d2").unwrap().clone();
+        d.title = "Store (local edit)".into();
+        f.upsert_draft(d)
+    })
+    .unwrap();
+    gh.log.clear();
+    let report = publish(&t, &mut gh, &["d4".into()], &mut |_| {}).unwrap();
+    assert_eq!(report.created, ["d4"]);
+    assert!(
+        !gh.log.contains(&format!("edit #{store_n}")),
+        "{:?}",
+        gh.log
+    );
+    assert_eq!(gh.issues[&store_n].title, "Store");
+    assert!(t.load().unwrap().draft("d2").unwrap().dirty, "still dirty");
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("unpublished changes"))
+    );
+
+    // Clean, it would have been rewritten for the new number.
+    publish(&t, &mut gh, &["d2".into()], &mut |_| {}).unwrap();
+    let gui_n = number(&t, "d4");
+    assert!(gh.issues[&store_n].body.contains(&format!("(#{gui_n})")));
+    assert!(!t.load().unwrap().draft("d2").unwrap().dirty);
+}
+
+#[test]
+fn the_task_list_fallback_survives_pushing_the_epic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = epic(tmp.path());
+    let mut gh = Fake {
+        no_sub_issues: true,
+        ..Fake::default()
+    };
+    publish(&t, &mut gh, &["d1".into()], &mut |_| {}).unwrap();
+    assert!(t.load().unwrap().sub_issue_lists.contains("d1"));
+    t.update(|f| {
+        let mut e = f.draft("d1").unwrap().clone();
+        e.body = "Reworded.".into();
+        f.upsert_draft(e)
+    })
+    .unwrap();
+    publish(&t, &mut gh, &["d1".into()], &mut |_| {}).unwrap();
+    let epic = &gh.issues[&number(&t, "d1")].body;
+    assert!(epic.starts_with("Reworded."), "{epic}");
+    assert!(
+        epic.contains(&format!(
+            "## Sub-issues\n\n- [ ] #{} Store",
+            number(&t, "d2")
+        )),
+        "{epic}"
+    );
+    // A new child is added to the list.
+    let (id, _) = t
+        .update(|f| {
+            f.upsert_draft(IssueDraft {
+                parent: Some("d1".into()),
+                order: 3,
+                ..draft("Docs", DraftSize::Note)
+            })
+        })
+        .unwrap();
+    publish(&t, &mut gh, std::slice::from_ref(&id), &mut |_| {}).unwrap();
+    let epic = &gh.issues[&number(&t, "d1")].body;
+    assert!(
+        epic.contains(&format!("- [ ] #{} Docs", number(&t, &id))),
+        "{epic}"
+    );
 }

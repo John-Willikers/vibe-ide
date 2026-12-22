@@ -577,7 +577,7 @@ impl Server {
         }
         {
             // Spikes an earlier daemon left marked running (their agents
-            // died with it).
+            // died with it), and publishes it left unfinished.
             let plans = state.plans.clone();
             tokio::task::spawn_blocking(move || crate::plans::startup(&plans));
         }

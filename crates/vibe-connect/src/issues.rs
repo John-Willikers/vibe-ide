@@ -288,32 +288,7 @@ impl GhIssues {
     /// children. Bounded: [`MAX_PAGES`] pages, sub-issues fetched for at
     /// most [`MAX_EPICS`] parents.
     pub fn list_open_issues(&self) -> CResult<Vec<RemoteIssue>> {
-        let mut out = Vec::new();
-        let mut totals = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let v = self.api(
-                "GET",
-                &format!(
-                    "repos/{}/issues?state=open&per_page=100&page={page}",
-                    self.repo
-                ),
-                None,
-            )?;
-            let items = v.as_array().cloned().unwrap_or_default();
-            for i in &items {
-                if !i["pull_request"].is_null() {
-                    continue;
-                }
-                let Some(issue) = parse_issue(i) else {
-                    continue;
-                };
-                totals.push(i["sub_issues_summary"]["total"].as_u64().unwrap_or(0));
-                out.push(issue);
-            }
-            if items.len() < 100 {
-                break;
-            }
-        }
+        let (mut out, totals) = self.open_issue_pages()?;
         // Children in GitHub's order where it says there are some.
         let mut fetched = 0;
         for (k, total) in totals.iter().enumerate() {
@@ -349,6 +324,44 @@ impl GhIssues {
             }
         }
         Ok(out)
+    }
+
+    /// Open issues (pull requests skipped), newest first, without
+    /// fetching sub-issues: one call per page, [`MAX_PAGES`] at most.
+    /// Publishing reads its markers from these.
+    pub fn list_open_issues_flat(&self) -> CResult<Vec<RemoteIssue>> {
+        Ok(self.open_issue_pages()?.0)
+    }
+
+    /// The pages of open issues, and each one's sub-issue count.
+    fn open_issue_pages(&self) -> CResult<(Vec<RemoteIssue>, Vec<u64>)> {
+        let mut out = Vec::new();
+        let mut totals = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let v = self.api(
+                "GET",
+                &format!(
+                    "repos/{}/issues?state=open&per_page=100&page={page}",
+                    self.repo
+                ),
+                None,
+            )?;
+            let items = v.as_array().cloned().unwrap_or_default();
+            for i in &items {
+                if !i["pull_request"].is_null() {
+                    continue;
+                }
+                let Some(issue) = parse_issue(i) else {
+                    continue;
+                };
+                totals.push(i["sub_issues_summary"]["total"].as_u64().unwrap_or(0));
+                out.push(issue);
+            }
+            if items.len() < 100 {
+                break;
+            }
+        }
+        Ok((out, totals))
     }
 
     /// `gh api` with JSON in and out.

@@ -6,13 +6,19 @@
 //! 1. labels the drafts use are created if missing;
 //! 2. drafts without an issue are created, parents before children. Each
 //!    one's number is saved right after its create, so a publish that
-//!    dies halfway is retried without duplicates;
+//!    dies halfway is retried without duplicates. A create GitHub did but
+//!    whose number was never saved (gh killed by its timeout, the daemon
+//!    dying) is found by its marker and adopted, not made again: open
+//!    issues are listed once per publish that creates anything;
 //! 3. children are linked to their parent as sub-issues (those already
 //!    linked are skipped). If GitHub refuses, the parent's body lists its
-//!    children as a task list instead;
+//!    children as a task list instead, from then on
+//!    ([`PlanFile::sub_issue_lists`]);
 //! 4. bodies are rewritten where they changed: `Blocked by #N` and `#d3`
 //!    references now have real numbers, changed published drafts
-//!    ("Push changes") are edited and lose their `dirty` mark.
+//!    ("Push changes") are edited and lose their `dirty` mark. Only the
+//!    run's own drafts (selected or just created) are pushed with their
+//!    local changes: another draft is rewritten only while it has none.
 //!
 //! Every body ends with the hidden marker pointing back to the thread
 //! (see [`crate::body`]).
@@ -60,14 +66,21 @@ pub trait IssueApi {
     /// Record GitHub's own "blocked by" dependency. Best effort: the
     /// body's `Blocked by #N` line is what counts.
     fn add_blocked_by(&mut self, number: u64, blocker_id: u64) -> Result<(), String>;
+    /// Open issues whose body carries `thread_id`'s marker, with the draft
+    /// id each one names ([`body::parse_marker`]). Called at most once per
+    /// publish, before its first create.
+    fn marked_issues(&mut self, thread_id: &str) -> Result<Vec<(String, Created)>, String>;
 }
 
 /// What a publish did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub state: PlanState,
-    /// Draft ids created, in order.
+    /// Draft ids created, in order (adopted ones included).
     pub created: Vec<String>,
+    /// Draft ids whose issue already existed (found by its marker) and
+    /// was adopted instead of created.
+    pub adopted: Vec<String>,
     /// Draft ids whose issue was edited.
     pub edited: Vec<String>,
     /// Things that didn't work but didn't stop the publish (sub-issue
@@ -91,9 +104,9 @@ impl std::fmt::Display for Failed {
 /// Heading of the fallback task list of an epic's children.
 pub const SUB_ISSUES_HEADING: &str = "Sub-issues";
 
-/// Publish `draft_ids` (empty = every draft; an epic includes its
-/// children, and unpublished parents come along) of the thread in
-/// `store`. `on_change` sees the state after every saved step. Does not
+/// Publish `draft_ids` (empty = every draft; an unpublished epic
+/// includes its children, and unpublished parents come along) of the
+/// thread in `store`. `on_change` sees the state after every saved step. Does not
 /// touch `publishing`/`error`: the caller owns those.
 pub fn publish(
     store: &ThreadStore,
@@ -120,6 +133,7 @@ pub fn publish(
     let mut report = Report {
         state: store.to_state(&snap),
         created: Vec::new(),
+        adopted: Vec::new(),
         edited: Vec::new(),
         notes: Vec::new(),
     };
@@ -138,22 +152,62 @@ pub fn publish(
             .map_err(|e| fail(format!("creating labels: {e}"), None))?;
     }
 
-    // 2. Create, parents first; save each number at once.
-    for id in order.iter().filter(|id| selected.contains(*id)) {
-        let Some(d) = snap.draft(id) else { continue };
-        if d.issue_number.is_some() {
-            continue;
-        }
-        let text = render_body(d, &thread_id, &numbers, None);
-        let created = api.create_issue(&d.title, &text, &d.labels).map_err(|e| {
+    // 2. Create, parents first; save each number at once. Issues of ours
+    // made by an earlier run that lost their numbers are adopted.
+    let to_create: Vec<&IssueDraft> = order
+        .iter()
+        .filter(|id| selected.contains(*id))
+        .filter_map(|id| snap.draft(id))
+        .filter(|d| d.issue_number.is_none())
+        .collect();
+    let mut found: HashMap<String, Created> = HashMap::new();
+    if !to_create.is_empty() {
+        let marked = api.marked_issues(&thread_id).map_err(|e| {
             fail(
-                format!("creating \"{}\": {e}", d.title),
+                format!("looking for issues already created: {e}"),
                 Some(report.state.clone()),
             )
         })?;
+        let taken: BTreeSet<u64> = numbers.values().copied().collect();
+        for (draft, issue) in marked {
+            if taken.contains(&issue.number) {
+                continue;
+            }
+            // Duplicates from before: the oldest one.
+            match found.get(&draft) {
+                Some(f) if f.number <= issue.number => {}
+                _ => {
+                    found.insert(draft, issue);
+                }
+            }
+        }
+    }
+    let mut adopted: BTreeSet<String> = BTreeSet::new();
+    for d in to_create {
+        let id = &d.id;
+        let created = match found.remove(id) {
+            Some(issue) => {
+                report.notes.push(format!(
+                    "#{} was already created for \"{}\": adopted",
+                    issue.number, d.title
+                ));
+                adopted.insert(id.clone());
+                issue
+            }
+            None => {
+                let text = render_body(d, &thread_id, &numbers, None);
+                let created = api.create_issue(&d.title, &text, &d.labels).map_err(|e| {
+                    fail(
+                        format!("creating \"{}\": {e}", d.title),
+                        Some(report.state.clone()),
+                    )
+                })?;
+                sent.insert(id.clone(), text);
+                created
+            }
+        };
         numbers.insert(id.clone(), created.number);
         ids.insert(id.clone(), created.id);
-        sent.insert(id.clone(), text);
         let (_, state) = store
             .update(|f| {
                 if let Some(cur) = f.draft_mut(id) {
@@ -174,6 +228,7 @@ pub fn publish(
         report.state = state;
         report.created.push(id.clone());
     }
+    report.adopted = adopted.iter().cloned().collect();
 
     // 3. Sub-issue links; a parent GitHub refuses gets a task list.
     let mut linked: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -244,6 +299,21 @@ pub fn publish(
         }
     }
 
+    // Remember the task lists: a later rewrite (say "Push changes" of
+    // the epic) must keep them.
+    let mut lists = snap.sub_issue_lists.clone();
+    if !fallback.is_subset(&lists) {
+        let (_, state) = store
+            .update(|f| {
+                f.sub_issue_lists.extend(fallback.iter().cloned());
+                Ok(())
+            })
+            .map_err(|e| fail(e.to_string(), Some(report.state.clone())))?;
+        on_change(&state);
+        report.state = state;
+        lists.extend(fallback.iter().cloned());
+    }
+
     // 4. Rewrite bodies that changed.
     let created: BTreeSet<&String> = report.created.iter().collect();
     for id in &order {
@@ -251,14 +321,34 @@ pub fn publish(
         let Some(&num) = numbers.get(id) else {
             continue;
         };
-        let children = fallback
-            .contains(id)
-            .then(|| task_list(&snap, id, &numbers));
+        let listed = lists.contains(id);
+        let children = listed.then(|| task_list(&snap, id, &numbers));
         let text = render_body(d, &thread_id, &numbers, children.as_deref());
         let refs_new = !created.contains(id) && referenced(d).iter().any(|r| created.contains(r));
         let push = selected.contains(id) && d.dirty;
         let changed = sent.get(id).is_some_and(|s| s != &text);
-        if !(push || changed || refs_new || fallback.contains(id)) {
+        let new_child = listed
+            && snap
+                .children(Some(id))
+                .iter()
+                .any(|c| created.contains(&c.id));
+        let needed = push
+            || changed
+            || refs_new
+            || new_child
+            || fallback.contains(id)
+            || adopted.contains(id);
+        if !needed {
+            continue;
+        }
+        // Not this run's: rewriting it would push its local changes too.
+        let ours = selected.contains(id) || created.contains(id);
+        if !ours && d.dirty {
+            report.notes.push(format!(
+                "#{num} \"{}\" has unpublished changes, so it wasn't updated: push its \
+                 changes to fix its references",
+                d.title
+            ));
             continue;
         }
         api.edit_issue(num, &d.title, &text, &d.labels)
@@ -269,7 +359,7 @@ pub fn publish(
                 )
             })?;
         report.edited.push(id.clone());
-        if d.dirty {
+        if ours && d.dirty {
             let (_, state) = store
                 .update(|f| {
                     if let Some(cur) = f.draft_mut(id)
@@ -375,8 +465,10 @@ fn tree_order(file: &PlanFile) -> Vec<String> {
     out
 }
 
-/// The drafts to publish: the asked ones, their descendants, and their
-/// unpublished ancestors (a child needs its parent's issue).
+/// The drafts to publish: the asked ones, the descendants of those not
+/// published yet (publishing an epic publishes its children; pushing a
+/// published epic's changes doesn't), and their unpublished ancestors (a
+/// child needs its parent's issue).
 fn select(file: &PlanFile, order: &[String], ids: &[String]) -> Result<BTreeSet<String>, String> {
     if ids.is_empty() {
         return Ok(order.iter().cloned().collect());
@@ -393,12 +485,17 @@ fn select(file: &PlanFile, order: &[String], ids: &[String]) -> Result<BTreeSet<
         }
         out.insert(id.clone());
     }
-    // Descendants: anything whose ancestor chain hits a selected id.
+    let unpublished: Vec<&String> = ids
+        .iter()
+        .filter(|i| file.draft(i).is_some_and(|d| d.issue_number.is_none()))
+        .collect();
+    // Descendants: anything whose ancestor chain hits an unpublished
+    // selected id.
     for id in order {
         let mut at = parents.get(id.as_str()).copied().flatten();
         let mut steps = 0;
         while let Some(p) = at {
-            if ids.iter().any(|i| i == p) {
+            if unpublished.iter().any(|i| *i == p) {
                 out.insert(id.clone());
                 break;
             }

@@ -10,15 +10,17 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use vibe_connect::ConnectorError;
 use vibe_connect::issues::{GhIssues, RemoteIssue};
 use vibe_core::agent_env;
-use vibe_plan::body;
 use vibe_plan::publish::{Created, IssueApi};
-use vibe_proto::{IssueInfo, IssueList, IssueSessionMode, PlanState, SessionStatus};
+use vibe_plan::{ThreadStore, body};
+use vibe_proto::{ErrorCode, IssueInfo, IssueList, IssueSessionMode, PlanState, SessionStatus};
 
+use crate::plans::PlanFail;
 use crate::server::{Push, State};
 
 /// Longest issue body put in a session's first prompt (bytes).
@@ -31,31 +33,52 @@ const MAX_SPIKES: usize = 3;
 /// Other drafts of the thread named in it, at most.
 const MAX_SIBLINGS: usize = 15;
 
+/// Threads being published by this process, by folder: a second publish
+/// of one is refused even before `publishing` is read (belt and braces
+/// for the flag, which also covers the tool server's process).
+static PUBLISHING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// What a refused second publish says.
+const ALREADY_PUBLISHING: &str = "This Plan thread is already being published.";
+
 /// Publish `draft_ids` (empty = all) of a thread: sets `publishing` (and
 /// pushes `Push::Plan`) while it runs, records `error` on failure, pushes
 /// the final state and refreshes the Issues cache (`Push::Issues`).
-/// `Err` only when the thread can't be read at all.
+/// `Err` when the thread can't be read, or (`Conflict`) is being
+/// published already. However the publish ends (a panic too),
+/// `publishing` is cleared.
 pub(crate) fn publish(
     state: &State,
     project_id: &str,
     thread_id: &str,
     draft_ids: Vec<String>,
-) -> Result<PlanState, String> {
-    let thread = state
-        .plans
-        .thread(project_id, thread_id)
-        .map_err(|e| e.to_string())?;
-    thread.state().map_err(|e| e.to_string())?;
+) -> Result<PlanState, PlanFail> {
+    let thread = state.plans.thread(project_id, thread_id)?;
+    thread.state()?;
     let push = |s: &PlanState| {
         let _ = state.updates.send(Push::Plan(Box::new(s.clone())));
     };
-    let (_, started) = thread
-        .update(|f| {
-            f.publishing = true;
-            f.error = None;
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
+    let busy = || PlanFail::new(ErrorCode::Conflict, ALREADY_PUBLISHING);
+    if !lock(&PUBLISHING).insert(thread.dir().to_path_buf()) {
+        return Err(busy());
+    }
+    let mut guard = Publishing {
+        thread: &thread,
+        set: true,
+    };
+    let (claimed, started) = thread.update(|f| {
+        if f.publishing {
+            return Ok(false);
+        }
+        f.publishing = true;
+        f.error = None;
+        Ok(true)
+    })?;
+    if !claimed {
+        // Not ours to clear.
+        guard.set = false;
+        return Err(busy());
+    }
     push(&started);
 
     let client = client(state, project_id);
@@ -75,19 +98,56 @@ pub(crate) fn publish(
             }
         }
     };
-    let (_, done) = thread
-        .update(|f| {
-            f.publishing = false;
-            f.error = error.clone();
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
+    let (_, done) = thread.update(|f| {
+        f.publishing = false;
+        f.error = error.clone();
+        Ok(())
+    })?;
+    guard.set = false;
+    drop(guard);
     push(&done);
     if reached {
         let list = list_issues(state, project_id, true);
         let _ = state.updates.send(Push::Issues(Box::new(list)));
     }
     Ok(done)
+}
+
+/// A publish in progress: dropping it (a panic, an early return) clears
+/// `publishing` if it is still `set`, with an error saying the publish
+/// stopped, and frees the thread in [`PUBLISHING`].
+struct Publishing<'a> {
+    thread: &'a ThreadStore,
+    set: bool,
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        if self.set {
+            let cleared = self.thread.update(|f| {
+                f.publishing = false;
+                f.error = Some("The publish stopped unexpectedly: try again.".into());
+                Ok(())
+            });
+            if let Err(e) = cleared {
+                eprintln!(
+                    "vibed: clearing `publishing` of thread {}: {e}",
+                    self.thread.thread_id()
+                );
+            }
+        }
+        lock(&PUBLISHING).remove(self.thread.dir());
+    }
+}
+
+/// Whether this process is publishing the thread in `dir` right now.
+pub(crate) fn publishing_here(dir: &std::path::Path) -> bool {
+    lock(&PUBLISHING).contains(dir)
+}
+
+/// The set, even after a panic while it was held.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The project's issues: the cache, or fetched first with `refresh` (or
@@ -462,6 +522,29 @@ impl IssueApi for Gh {
             .add_blocked_by(number, blocker_id)
             .map_err(|e| e.to_string())
     }
+
+    fn marked_issues(&mut self, thread_id: &str) -> Result<Vec<(String, Created)>, String> {
+        let open = self.0.list_open_issues_flat().map_err(|e| e.to_string())?;
+        Ok(marked(open, thread_id))
+    }
+}
+
+/// The issues among `open` whose marker names `thread_id`, with the
+/// draft id each names.
+fn marked(open: Vec<RemoteIssue>, thread_id: &str) -> Vec<(String, Created)> {
+    open.into_iter()
+        .filter_map(|i| {
+            let (t, d) = body::parse_marker(&i.body)?;
+            (t == thread_id && !d.is_empty()).then(|| {
+                let issue = Created {
+                    number: i.number,
+                    id: i.id,
+                    url: i.url,
+                };
+                (d, issue)
+            })
+        })
+        .collect()
 }
 
 /// Lines added to a merge commit's (or PR's) body so the push closes the
@@ -586,6 +669,69 @@ mod tests {
         });
         assert_eq!(info.blocked_by, [3, 4]);
         assert_eq!(info.plan_thread.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn a_publish_that_panics_still_clears_publishing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let thread = vibe_plan::PlanStore::new(tmp.path())
+            .thread("p", "t1")
+            .unwrap();
+        thread
+            .update(|f| {
+                f.publishing = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(lock(&PUBLISHING).insert(thread.dir().to_path_buf()));
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = Publishing {
+                thread: &thread,
+                set: true,
+            };
+            panic!("gh exploded");
+        });
+        assert!(panicked.is_err());
+        let f = thread.load().unwrap();
+        assert!(!f.publishing);
+        assert!(f.error.unwrap().contains("stopped unexpectedly"));
+        assert!(!lock(&PUBLISHING).contains(thread.dir()), "freed");
+    }
+
+    #[test]
+    fn marked_issues_are_this_threads_only() {
+        let remote = |number: u64, body: &str| RemoteIssue {
+            number,
+            id: number * 10,
+            title: String::new(),
+            body: body.into(),
+            url: format!("u{number}"),
+            open: true,
+            labels: Vec::new(),
+            parent: None,
+            children: Vec::new(),
+            updated_at: String::new(),
+        };
+        let found = marked(
+            vec![
+                remote(1, &format!("x\n\n{}", body::marker("t1", "d2"))),
+                remote(2, &body::marker("t2", "d2")),
+                remote(3, "no marker"),
+                remote(4, "<!-- vibe:plan thread=t1 -->"),
+            ],
+            "t1",
+        );
+        assert_eq!(
+            found,
+            [(
+                "d2".to_string(),
+                Created {
+                    number: 1,
+                    id: 10,
+                    url: "u1".into()
+                }
+            )]
+        );
     }
 
     #[test]

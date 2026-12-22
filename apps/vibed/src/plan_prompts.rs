@@ -63,6 +63,9 @@ pub(crate) fn planner_args(vibed_exe: &Path, thread_dir: &Path, project_name: &s
         format!("--tools={PLANNER_TOOLS}"),
         format!("--allowedTools=WebSearch,WebFetch,mcp__{MCP_SERVER}"),
         format!("--mcp-config={}", mcp_config(vibed_exe, thread_dir, None)),
+        // Only the planner tools: the user's own MCP servers can write and
+        // run things (and the agent may skip permission prompts).
+        "--strict-mcp-config".into(),
         "--append-system-prompt".into(),
         planner_prompt(project_name),
     ]
@@ -80,6 +83,9 @@ pub(crate) fn spike_args(vibed_exe: &Path, thread_dir: &Path, spike: &Spike) -> 
             "--mcp-config={}",
             mcp_config(vibed_exe, thread_dir, Some(&spike.id))
         ),
+        // Nothing of the user's MCP servers (they may reach the network
+        // or the user's accounts): the spike works with its own tools.
+        "--strict-mcp-config".into(),
         "--append-system-prompt".into(),
         spike_prompt(spike),
     ]
@@ -246,11 +252,11 @@ mod tests {
             server["args"],
             json!(["plan-mcp", "--thread-dir", "/s/plans/p/threads/t 1"])
         );
-        assert_eq!(args[3], "--append-system-prompt");
-        assert!(args[4].contains("\"app\""));
-        assert!(args[4].contains("upsert_draft"));
-        assert_eq!(args.len(), 5);
-        assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        assert_eq!(args[3], "--strict-mcp-config");
+        assert_eq!(args[4], "--append-system-prompt");
+        assert!(args[5].contains("\"app\""));
+        assert!(args[5].contains("upsert_draft"));
+        assert_eq!(args.len(), 6);
     }
 
     #[test]
@@ -263,8 +269,9 @@ mod tests {
             mcp_server(&args)["args"],
             json!(["plan-mcp", "--thread-dir", "/s/t", "--spike", "s1"])
         );
-        assert!(args[4].contains("Find the save format"));
-        assert!(args[4].contains("30 minutes"));
+        assert_eq!(args[3], "--strict-mcp-config");
+        assert!(args[5].contains("Find the save format"));
+        assert!(args[5].contains("30 minutes"));
     }
 
     #[test]

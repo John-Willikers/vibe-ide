@@ -116,6 +116,10 @@ pub struct CreateOpts {
     pub id: Option<String>,
     /// The session's title from the start (persisted).
     pub title: Option<String>,
+    /// Environment of every start of the agent (persisted): `Some` sets a
+    /// variable, `None` removes it from the inherited environment. Set
+    /// after the hook variables, so it can't replace those.
+    pub env: Vec<(String, Option<String>)>,
 }
 
 impl Default for CreateOpts {
@@ -132,6 +136,7 @@ impl Default for CreateOpts {
             branch: None,
             id: None,
             title: None,
+            env: Vec::new(),
         }
     }
 }
@@ -191,6 +196,9 @@ struct SessionRecord {
     /// GitHub issues the session works on (its merge closes them).
     #[serde(default)]
     issues: Vec<u64>,
+    /// The agent's own environment ([`CreateOpts::env`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    env: Vec<(String, Option<String>)>,
 }
 
 fn code_kind() -> SessionKind {
@@ -761,6 +769,7 @@ impl SessionManager {
             acp,
             kind: opts.kind.clone(),
             issues: opts.issues.clone(),
+            env: opts.env.clone(),
         };
         if spec.hooks == HookFlavor::Claude {
             self.trust_worktree(&repo, &worktree);
@@ -1350,7 +1359,7 @@ impl SessionManager {
     ) -> Result<()> {
         let r = &s.record;
         let mut args = spec.render_args(&r.id, resume, &r.extra_args);
-        let (hook_args, env) = self.hook_args(s, spec)?;
+        let (hook_args, env, env_remove) = self.hook_args(s, spec)?;
         args.extend(hook_args);
         if let Some(prompt) = prompt {
             args.push("--".to_string());
@@ -1362,6 +1371,7 @@ impl SessionManager {
             cwd: &r.worktree_path,
             path_env: self.agent_path.as_deref(),
             env: &env,
+            env_remove: &env_remove,
         })
     }
 
@@ -1369,7 +1379,8 @@ impl SessionManager {
     /// resume and chat): `--settings` and the environment for its hooks,
     /// with a new token that replaces the session's (set now: the agent's
     /// first hook can arrive as soon as it starts), and the session prompt
-    /// (`--append-system-prompt`) when the agent wants it.
+    /// (`--append-system-prompt`) when the agent wants it. The session's
+    /// own environment ([`CreateOpts::env`]) comes last.
     fn hook_args(&self, s: &Session, spec: &AgentSpec) -> Result<HookLaunch> {
         let r = &s.record;
         let mut args = Vec::new();
@@ -1396,7 +1407,9 @@ impl SessionManager {
             args.push(vibe_config::agents::session_prompt(&r.branch, &r.base));
         }
         *s.hook_token.lock().unwrap_or_else(|e| e.into_inner()) = token;
-        Ok((args, env))
+        let (set, remove) = own_env(&r.env);
+        env.extend(set);
+        Ok((args, env, remove))
     }
 
     /// Write `sessions/<id>/settings.json` (owner-only) and return its path.
@@ -1702,12 +1715,14 @@ impl SessionManager {
     /// The caller holds `op`.
     fn start_acp(&self, s: &Session, spec: &AgentSpec, command: &Path) -> Result<()> {
         let r = &s.record;
+        let (env, env_remove) = own_env(&r.env);
         let launch = AcpLaunch {
             command: command.to_path_buf(),
             args: spec.render_acp_args(&r.id, &r.extra_args),
             cwd: r.worktree_path.clone(),
             path_env: self.agent_path.clone(),
-            env: Vec::new(),
+            env,
+            env_remove,
             agent: r.agent.clone(),
             auto_approve: self.agent_table().acp_auto_approve,
             setup_timeout: crate::acp::SETUP_TIMEOUT,
@@ -1781,7 +1796,7 @@ impl SessionManager {
         let spec = self.agent_spec(s)?;
         let command = self.resolve_command(&spec.command)?;
         let r = &s.record;
-        let (hook_args, env) = self.hook_args(s, &spec)?;
+        let (hook_args, env, env_remove) = self.hook_args(s, &spec)?;
         let chat_args = |resume: bool| {
             let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
             args.extend(spec.render_args(&r.id, resume, &r.extra_args));
@@ -1795,6 +1810,7 @@ impl SessionManager {
             cwd: r.worktree_path.clone(),
             path_env: self.agent_path.clone(),
             env,
+            env_remove,
         })
     }
 
@@ -1898,8 +1914,21 @@ impl Drop for SessionManager {
     }
 }
 
-/// Extra agent arguments and environment for hook telemetry.
-type HookLaunch = (Vec<String>, Vec<(String, String)>);
+/// Extra agent arguments, environment, and variables to remove from it.
+type HookLaunch = (Vec<String>, Vec<(String, String)>, Vec<String>);
+
+/// [`CreateOpts::env`] as variables to set and variables to remove.
+fn own_env(env: &[(String, Option<String>)]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut set = Vec::new();
+    let mut remove = Vec::new();
+    for (k, v) in env {
+        match v {
+            Some(v) => set.push((k.clone(), v.clone())),
+            None => remove.push(k.clone()),
+        }
+    }
+    (set, remove)
+}
 
 /// Ask a console Claude to quit the way a user would: Ctrl-C presses
 /// (the first stops a running turn, the next ones exit), so it saves its

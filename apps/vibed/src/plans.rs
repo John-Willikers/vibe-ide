@@ -51,6 +51,18 @@ pub(crate) const PUSH_REFUSED: &str =
 /// exists (so even `git push --no-verify` goes nowhere), named so git's
 /// "does not appear to be a git repository" says why.
 const NO_PUSH_URL: &str = "/git-push-is-disabled-in-vibe-spike-worktrees";
+/// Folder in a spike session's private directory that is gh's (empty)
+/// config directory: gh there is logged out.
+const SPIKE_GH_DIR: &str = "gh-config";
+/// Credentials removed from a spike agent's environment.
+const SPIKE_ENV_REMOVE: [&str; 6] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "SSH_AUTH_SOCK",
+    "SSH_ASKPASS",
+];
 
 /// A failed planner request, ready for `ServerMsg::Error`.
 #[derive(Debug)]
@@ -60,7 +72,7 @@ pub(crate) struct PlanFail {
 }
 
 impl PlanFail {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -259,7 +271,6 @@ pub(crate) fn delete_draft(state: &State, thread_id: &str, draft_id: &str) -> Re
 pub(crate) fn publish(state: &State, thread_id: &str, draft_ids: Vec<String>) -> Result<PlanState> {
     let t = thread(state, thread_id)?;
     crate::issues::publish(state, t.project_id(), thread_id, draft_ids)
-        .map_err(|e| PlanFail::new(ErrorCode::Internal, e))
 }
 
 // ---- Spikes ----
@@ -350,7 +361,19 @@ pub(crate) fn decide_spike(
         thread_id.get(..8).unwrap_or(thread_id),
         spike_id
     );
+    let repo = state.projects.path_of(&project_id)?;
+    // The id first: the agent's environment names its private folder.
+    let sid = vibe_core::new_session_id();
+    let dir = state.sessions.session_dir(&sid);
+    let hooks = dir.join(SPIKE_HOOKS_DIR);
+    let guard = push_guard_config(&repo, &hooks).map_err(|e| {
+        PlanFail::new(
+            ErrorCode::Io,
+            format!("could not read the repository's remotes: {e}"),
+        )
+    })?;
     let opts = CreateOpts {
+        id: Some(sid.clone()),
         kind: SessionKind::Spike {
             thread_id: thread_id.to_string(),
             spike_id: spike_id.to_string(),
@@ -360,13 +383,13 @@ pub(crate) fn decide_spike(
         title: title_of(&format!("Spike: {}", spike.goal)),
         // Sent below, once `git push` is refused in the worktree.
         prompt: None,
+        env: spike_env(&dir.join(SPIKE_GH_DIR), &guard),
         ..CreateOpts::default()
     };
     let info = state.sessions.create(&project_id, opts)?;
-    let sid = info.id.clone();
-    let repo = state.projects.path_of(&project_id)?;
-    let hooks = state.sessions.session_dir(&sid).join(SPIKE_HOOKS_DIR);
-    if let Err(e) = guard_push(&repo, Path::new(&info.worktree_path), &hooks) {
+    let guarded = private_dir(&dir.join(SPIKE_GH_DIR))
+        .and_then(|()| guard_push(&repo, Path::new(&info.worktree_path), &hooks, &guard));
+    if let Err(e) = guarded {
         let _ = state.sessions.end(&sid, true);
         return Err(PlanFail::new(
             ErrorCode::Io,
@@ -468,7 +491,9 @@ pub(crate) fn stop_spike(state: &State, thread_id: &str, spike_id: &str) -> Resu
 }
 
 /// `ClientMsg::CleanupSpikes`: end every spike session of the thread and
-/// remove its worktree and branch. Findings and kept files stay.
+/// remove its worktree and branch. Findings and kept files stay. A spike
+/// counts as cleaned (its `branch` cleared) only once its branch is gone;
+/// the others are named in the `Conflict` error.
 pub(crate) fn cleanup_spikes(state: &State, thread_id: &str) -> Result<PlanState> {
     let t = thread(state, thread_id)?;
     let repo = state.projects.path_of(t.project_id()).ok();
@@ -495,9 +520,14 @@ pub(crate) fn cleanup_spikes(state: &State, thread_id: &str) -> Result<PlanState
                 errors.push(format!("{}: {e}", s.id));
                 continue;
             }
-        } else if let (Some(repo), Some(b)) = (&repo, branch) {
-            // The session was ended without cleanup: its branch is left.
-            delete_spike_branch(repo, b);
+        }
+        // A session ended without cleanup leaves its worktree and branch
+        // (and ending one can fail to remove them).
+        if let (Some(repo), Some(b)) = (&repo, branch)
+            && let Err(e) = remove_spike_branch(repo, b)
+        {
+            errors.push(format!("{}: {e}", s.id));
+            continue;
         }
         cleaned.push(s.id.clone());
     }
@@ -521,35 +551,92 @@ pub(crate) fn cleanup_spikes(state: &State, thread_id: &str) -> Result<PlanState
     Ok(plan)
 }
 
-/// Force-delete a leftover `spike/…` branch (never anything else).
-fn delete_spike_branch(repo: &Path, branch: &str) {
+/// Remove a leftover `spike/…` branch (never anything else), with the
+/// worktree that has it checked out (git won't delete it otherwise).
+/// `Ok` once the branch is gone.
+fn remove_spike_branch(repo: &Path, branch: &str) -> std::result::Result<(), String> {
     if !branch.starts_with("spike/") {
-        return;
+        return Err(format!("{branch} is not a spike branch"));
     }
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["branch", "-D", "--", branch])
-        .output();
+    let exists = |b: &str| {
+        git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{b}"),
+            ],
+        )
+        .is_ok()
+    };
+    if !exists(branch) {
+        return Ok(());
+    }
+    if let Some(wt) = worktree_of(repo, branch) {
+        // Twice: a locked worktree too.
+        let wt = wt.to_string_lossy();
+        if let Err(e) = git(repo, &["worktree", "remove", "--force", "--force", &wt]) {
+            eprintln!("vibed: removing spike worktree {wt}: {e}");
+        }
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    let deleted = git(repo, &["branch", "-D", "--", branch]);
+    if !exists(branch) {
+        return Ok(());
+    }
+    Err(match deleted {
+        Err(e) => e.to_string(),
+        Ok(_) => format!("branch {branch} is still there"),
+    })
+}
+
+/// The linked worktree (not the main checkout) that has `branch` checked
+/// out.
+fn worktree_of(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let want = format!("branch refs/heads/{branch}");
+    list.split("\n\n")
+        .skip(1)
+        .find(|block| block.lines().any(|l| l == want))
+        .and_then(|block| block.lines().next()?.strip_prefix("worktree "))
+        .map(PathBuf::from)
 }
 
 /// Make `git push` fail in a spike's worktree, without changing what other
-/// worktrees of the repo do:
+/// worktrees of the repo do. Defence in depth, not a sandbox: the agent
+/// runs as the daemon's user and can undo any of this. In layers:
 ///
-/// - `extensions.worktreeConfig` is turned on in the repo (once; git reads
-///   it with any repository format version, and it changes nothing until
-///   a worktree has a `config.worktree`);
-/// - every remote gets a push URL that doesn't exist ([`NO_PUSH_URL`]), in
-///   the worktree's config only, so pushing to a remote fails before
-///   anything is sent, `--no-verify` or not (a remote with a `pushurl` of
-///   its own keeps it too: push URLs add up);
-/// - the worktree's own config points `core.hooksPath` at `hooks_dir`,
-///   whose `pre-push` prints [`PUSH_REFUSED`] and exits 1: that catches
-///   pushes to such remotes and to explicit URLs (the repo's other hooks
-///   don't run in a spike worktree).
+/// - the push config ([`push_guard_config`]): `core.hooksPath` points at
+///   `hooks_dir`, whose `pre-push` prints [`PUSH_REFUSED`] and exits 1;
+///   every remote gets a push URL that doesn't exist ([`NO_PUSH_URL`]) and
+///   the repo's own push URLs are rewritten to it (push URLs add up), so
+///   pushing to a remote fails before anything is sent, `--no-verify` or
+///   not; any other URL (`git push --no-verify <url>`) is rewritten there
+///   too, unless the user's config has a more specific `pushInsteadOf`;
+/// - that config is in the worktree's own config file, with
+///   `extensions.worktreeConfig` turned on in the repo (once; git reads it
+///   with any repository format version, and it changes nothing until a
+///   worktree has a `config.worktree`). Not on a repo whose common config
+///   sets `core.bare` or `core.worktree`: there it would apply to every
+///   worktree. Such a repo relies on the next layer only (logged);
+/// - the same config is in the agent's environment (`GIT_CONFIG_*`, see
+///   [`spike_env`]), with no credentials: no GitHub tokens, no SSH agent,
+///   no credential helper or askpass, no terminal prompt, and gh logged
+///   out. So a push to a GitHub URL over HTTPS has nothing to log in with.
+///
+/// What still gets through: a push to a URL that needs no credentials
+/// (`file://`, a local path) when the agent drops the config (`git -c`,
+/// `env -u`); and SSH remotes with a key the agent can read without an SSH
+/// agent (`~/.ssh/id_*` with no passphrase).
 ///
 /// Removing the worktree (`git worktree remove`) drops its config.
-pub(crate) fn guard_push(repo: &Path, worktree: &Path, hooks_dir: &Path) -> std::io::Result<()> {
+pub(crate) fn guard_push(
+    repo: &Path,
+    worktree: &Path,
+    hooks_dir: &Path,
+    config: &[(String, String)],
+) -> std::io::Result<()> {
     fs::create_dir_all(hooks_dir)?;
     let hook = hooks_dir.join("pre-push");
     fs::write(
@@ -568,21 +655,98 @@ pub(crate) fn guard_push(repo: &Path, worktree: &Path, hooks_dir: &Path) -> std:
     )
     .is_ok_and(|v| v.trim() == "true");
     if !on {
+        if let Some(why) = shared_worktree_settings(repo) {
+            eprintln!(
+                "vibed: {} sets {why}: spike worktrees refuse pushes through their \
+                 agent's environment only",
+                repo.display()
+            );
+            return Ok(());
+        }
         git(repo, &["config", "extensions.worktreeConfig", "true"])?;
     }
-    let hooks = hooks_dir.to_string_lossy();
-    git(
-        worktree,
-        &["config", "--worktree", "core.hooksPath", &hooks],
-    )?;
-    let remotes = git(worktree, &["remote"])?;
-    for r in remotes.lines().map(str::trim).filter(|r| !r.is_empty()) {
-        let key = format!("remote.{r}.pushurl");
-        if git(repo, &["config", "--get", &key]).is_err() {
-            git(worktree, &["config", "--worktree", &key, NO_PUSH_URL])?;
-        }
+    for (key, value) in config {
+        git(worktree, &["config", "--worktree", "--add", key, value])?;
     }
     Ok(())
+}
+
+/// The setting of the repo's common config that makes
+/// `extensions.worktreeConfig` unsafe to turn on (`core.bare` true, or
+/// `core.worktree`): git would apply it to every worktree.
+fn shared_worktree_settings(repo: &Path) -> Option<&'static str> {
+    let bare = git(
+        repo,
+        &["config", "--local", "--type=bool", "--get", "core.bare"],
+    )
+    .is_ok_and(|v| v.trim() == "true");
+    if bare {
+        return Some("core.bare");
+    }
+    git(repo, &["config", "--local", "--get", "core.worktree"])
+        .is_ok()
+        .then_some("core.worktree")
+}
+
+/// The git config (keys and values, in order, keys repeated) that makes
+/// pushes from a spike go nowhere (see [`guard_push`]).
+fn push_guard_config(repo: &Path, hooks_dir: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let nowhere = format!("url.{NO_PUSH_URL}");
+    let mut out = vec![
+        (
+            "core.hooksPath".to_string(),
+            hooks_dir.to_string_lossy().into_owned(),
+        ),
+        // Every URL a push uses that has no push URL of its own (an
+        // explicit one too): an empty prefix matches them all.
+        (format!("{nowhere}.pushInsteadOf"), String::new()),
+    ];
+    let remotes = git(repo, &["remote"])?;
+    for r in remotes.lines().map(str::trim).filter(|r| !r.is_empty()) {
+        let key = format!("remote.{r}.pushurl");
+        // The repo's own push URLs still count: rewritten to nowhere
+        // (fetching from the same URL breaks too, in the spike only).
+        let own = git(repo, &["config", "--get-all", &key]).unwrap_or_default();
+        for url in own.lines().map(str::trim).filter(|u| !u.is_empty()) {
+            out.push((format!("{nowhere}.insteadOf"), url.to_string()));
+        }
+        out.push((key, NO_PUSH_URL.to_string()));
+    }
+    Ok(out)
+}
+
+/// A spike agent's environment: the push config `config` as `GIT_CONFIG_*`
+/// (after git's credential helpers are reset and askpass is
+/// `/bin/false`), no credentials ([`SPIKE_ENV_REMOVE`]), no terminal
+/// prompt, and gh pointed at `gh_dir`, an empty config folder.
+fn spike_env(gh_dir: &Path, config: &[(String, String)]) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = SPIKE_ENV_REMOVE
+        .iter()
+        .map(|k| (k.to_string(), None))
+        .collect();
+    let mut set = |k: &str, v: &str| out.push((k.to_string(), Some(v.to_string())));
+    set("GIT_TERMINAL_PROMPT", "0");
+    set("GIT_ASKPASS", "/bin/false");
+    set("GH_CONFIG_DIR", &gh_dir.to_string_lossy());
+    set("GH_PROMPT_DISABLED", "1");
+    let mut entries = vec![
+        // An empty helper empties the list (URL-specific helpers too).
+        ("credential.helper".to_string(), String::new()),
+        ("core.askPass".to_string(), "/bin/false".to_string()),
+    ];
+    entries.extend(config.iter().cloned());
+    set("GIT_CONFIG_COUNT", &entries.len().to_string());
+    for (i, (k, v)) in entries.iter().enumerate() {
+        set(&format!("GIT_CONFIG_KEY_{i}"), k);
+        set(&format!("GIT_CONFIG_VALUE_{i}"), v);
+    }
+    out
+}
+
+/// Create `dir` (and its parents) readable by the owner only.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 /// Run git in `dir`; its stdout, or an error with its stderr.
@@ -600,7 +764,8 @@ fn git(dir: &Path, args: &[&str]) -> std::io::Result<String> {
 }
 
 /// On daemon start: agents never outlive the daemon, so a spike still
-/// marked running has no agent any more and becomes `Stopped`.
+/// marked running has no agent any more and becomes `Stopped`; nor does
+/// a publish, so no thread is left `publishing`.
 pub(crate) fn startup(plans: &PlanStore) {
     let Ok(entries) = fs::read_dir(plans.root()) else {
         return;
@@ -616,10 +781,10 @@ pub(crate) fn startup(plans: &PlanStore) {
             let Ok(t) = plans.thread(&project_id, &tid) else {
                 continue;
             };
-            let running = t
-                .load()
-                .is_ok_and(|f| f.spikes.iter().any(|s| s.status == SpikeStatus::Running));
-            if !running {
+            let stale = t.load().is_ok_and(|f| {
+                f.publishing || f.spikes.iter().any(|s| s.status == SpikeStatus::Running)
+            });
+            if !stale {
                 continue;
             }
             let stopped = t.update(|f| {
@@ -628,10 +793,18 @@ pub(crate) fn startup(plans: &PlanStore) {
                         s.status = SpikeStatus::Stopped;
                     }
                 }
+                // (Startup runs in the background: a publish begun since
+                // is this daemon's own.)
+                if f.publishing && !crate::issues::publishing_here(t.dir()) {
+                    f.publishing = false;
+                    f.error = Some(
+                        "The server restarted during the publish: publish again to finish.".into(),
+                    );
+                }
                 Ok(())
             });
             if let Err(e) = stopped {
-                eprintln!("vibed: stopping spikes of thread {tid}: {e}");
+                eprintln!("vibed: resetting thread {tid}: {e}");
             }
         }
     }
@@ -773,6 +946,118 @@ mod tests {
         let t = title_of(&long).unwrap();
         assert_eq!(t.chars().count(), TITLE_MAX);
         assert!(t.ends_with('…'));
+    }
+
+    /// A repo with one commit, its own git config only.
+    fn repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "T"],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+        ] {
+            git(&repo, args).unwrap();
+        }
+        repo
+    }
+
+    #[test]
+    fn a_repo_with_core_worktree_keeps_worktree_config_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let wt = tmp.path().join("wt");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "spike/x",
+                wt.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let own = repo.to_string_lossy().into_owned();
+        git(&repo, &["config", "core.worktree", &own]).unwrap();
+        let hooks = tmp.path().join("hooks");
+        let config = push_guard_config(&repo, &hooks).unwrap();
+        guard_push(&repo, &wt, &hooks, &config).unwrap();
+        assert!(git(&repo, &["config", "--get", "extensions.worktreeConfig"]).is_err());
+        assert!(hooks.join("pre-push").exists(), "the hook is still there");
+        // A normal repo gets it.
+        git(&repo, &["config", "--unset", "core.worktree"]).unwrap();
+        guard_push(&repo, &wt, &hooks, &config).unwrap();
+        assert_eq!(
+            git(&wt, &["config", "--worktree", "--get", "core.hooksPath"])
+                .unwrap()
+                .trim(),
+            hooks.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn spike_env_has_no_credentials_and_the_push_config() {
+        let config = vec![("remote.origin.pushurl".to_string(), NO_PUSH_URL.to_string())];
+        let env = spike_env(Path::new("/s/gh-config"), &config);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        for k in SPIKE_ENV_REMOVE {
+            assert_eq!(get(k), Some(None), "{k} removed");
+        }
+        assert_eq!(get("GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
+        assert_eq!(get("GH_CONFIG_DIR"), Some(Some("/s/gh-config".into())));
+        assert_eq!(get("GIT_CONFIG_COUNT"), Some(Some("3".into())));
+        assert_eq!(
+            get("GIT_CONFIG_KEY_0"),
+            Some(Some("credential.helper".into()))
+        );
+        assert_eq!(get("GIT_CONFIG_VALUE_0"), Some(Some(String::new())));
+        assert_eq!(get("GIT_CONFIG_VALUE_1"), Some(Some("/bin/false".into())));
+        assert_eq!(
+            get("GIT_CONFIG_KEY_2"),
+            Some(Some("remote.origin.pushurl".into()))
+        );
+    }
+
+    #[test]
+    fn a_leftover_spike_worktree_and_branch_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let wt = tmp.path().join("wt");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "spike/abc-s1",
+                wt.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        fs::write(wt.join("dirty.txt"), "x").unwrap();
+        let found = worktree_of(&repo, "spike/abc-s1").unwrap();
+        assert_eq!(
+            fs::canonicalize(found).unwrap(),
+            fs::canonicalize(&wt).unwrap()
+        );
+        remove_spike_branch(&repo, "spike/abc-s1").unwrap();
+        assert!(!wt.exists());
+        assert!(
+            git(&repo, &["branch", "--list", "spike/abc-s1"])
+                .unwrap()
+                .is_empty()
+        );
+        // Gone already: fine. Not a spike branch: refused.
+        remove_spike_branch(&repo, "spike/abc-s1").unwrap();
+        assert!(remove_spike_branch(&repo, "master").is_err());
+        // The main checkout's branch can't go: reported, not cleaned.
+        git(&repo, &["checkout", "-q", "-b", "spike/main"]).unwrap();
+        let err = remove_spike_branch(&repo, "spike/main").unwrap_err();
+        assert!(err.contains("spike/main"), "{err}");
     }
 
     #[test]

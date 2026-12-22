@@ -20,7 +20,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, DraftSize, IssueDraft, PlanState, Spike, SpikeStatus};
 
-use crate::logic::plan::{self as rules, RowAction};
+use crate::logic::plan::{self as rules, PublishTarget, RowAction};
 
 use super::{PlanView, PlanViewEvent};
 
@@ -204,18 +204,28 @@ impl PlanView {
         );
     }
 
-    /// Publish (or push changes of) `draft_ids`; empty: every draft.
-    fn publish(&mut self, draft_ids: Vec<String>, key: String, cx: &mut Context<Self>) {
+    /// Publish (or push changes of) what `target` names: `PublishDrafts`
+    /// with the ids of [`rules::publish_ids`].
+    fn publish(&mut self, target: PublishTarget<'_>, cx: &mut Context<Self>) {
         let Some(thread_id) = self.selected.clone() else {
             return;
         };
+        let drafts = self
+            .plans
+            .get(&thread_id)
+            .map(|p| p.drafts.as_slice())
+            .unwrap_or_default();
+        let draft_ids = rules::publish_ids(target, drafts);
+        if target == PublishTarget::PushChanges && draft_ids.is_empty() {
+            return;
+        }
         self.plan_request(
             ClientMsg::PublishDrafts {
                 thread_id,
                 draft_ids,
             },
             "Publish",
-            Some(key),
+            Some("publish".into()),
             cx,
         );
     }
@@ -317,7 +327,6 @@ impl PlanView {
         let publishing = plan.publishing || self.busy.contains("publish");
         let blocked = rules::publish_blocked(connected, publishing, self.unavailable.as_deref());
         let buttons = rules::publish_buttons(&plan.drafts);
-        let push_ids = buttons.push_changes.clone();
         let top =
             header("Drafts")
                 .id("drafts-header")
@@ -326,7 +335,7 @@ impl PlanView {
                     h_flex()
                         .gap_1()
                         .when(publishing, |el| el.child(Spinner::new().xsmall()))
-                        .when(!push_ids.is_empty(), |el| {
+                        .when(!buttons.push_changes.is_empty(), |el| {
                             el.child(
                                 Button::new("push-changes")
                                     .xsmall()
@@ -337,8 +346,8 @@ impl PlanView {
                                     .tooltip(blocked.clone().unwrap_or_else(|| {
                                         "Edit the changed issues on GitHub".into()
                                     }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.publish(push_ids.clone(), "publish".into(), cx)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.publish(PublishTarget::PushChanges, cx)
                                     })),
                             )
                         })
@@ -354,7 +363,7 @@ impl PlanView {
                                         "Create every unpublished draft as a GitHub issue".into()
                                     }))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.publish(Vec::new(), "publish".into(), cx)
+                                        this.publish(PublishTarget::All, cx)
                                     })),
                             )
                         }),
@@ -526,7 +535,7 @@ impl PlanView {
                         "Create this issue on GitHub"
                     },
                 ),
-                RowAction::PushChanges => ("Push", "Edit the changed issues on GitHub"),
+                RowAction::PushChanges => ("Push", "Edit this issue on GitHub with your changes"),
             };
             let tip: SharedString = blocked.map(str::to_string).unwrap_or(tip.into()).into();
             Button::new(("draft-publish", ix))
@@ -537,8 +546,7 @@ impl PlanView {
                 .tooltip(tip)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    let ids = vec![id_publish.clone()];
-                    this.publish(ids, "publish".into(), cx)
+                    this.publish(PublishTarget::Row(&id_publish), cx)
                 }))
         });
         v_flex()
