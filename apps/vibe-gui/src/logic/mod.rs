@@ -7,7 +7,8 @@
 //! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets),
 //! [`plan`] (the issue planner: Plan tab and Issues view), [`actions`]
 //! (the Actions view), [`usage`] (the usage meter: pill, limits drop-down
-//! and Settings → Usage), [`claude`] (Settings → Claude).
+//! and Settings → Usage), [`session_plan`] (a session's Plan tab), [`claude`]
+//! (Settings → Claude).
 
 pub mod actions;
 pub mod agents;
@@ -22,6 +23,7 @@ pub mod keymap;
 pub mod merge;
 pub mod plan;
 pub mod run;
+pub mod session_plan;
 pub mod sessions;
 pub mod setup;
 pub mod updates;

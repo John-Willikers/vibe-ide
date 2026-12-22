@@ -1,0 +1,949 @@
+//! A session's live plan, built from the GitHub issues it works on
+//! (`SessionInfo::issues`): each issue's `- [ ]` task list and "Found along
+//! the way" list (see [`vibe_plan::checklist`]). GitHub stays the source of
+//! truth; this keeps the last copy of each issue and the changes not yet
+//! written back.
+//!
+//! A change (tick a task, add a found task) is applied in memory and
+//! pushed to clients at once, then written by the issue's writer thread:
+//! it re-reads the issue, applies the change to that fresh body (edits
+//! made on GitHub meanwhile are kept) and saves the body. Changes to one
+//! issue are written one at a time, in order. A failed write leaves the
+//! change "not synced" with the error shown, and is retried (after
+//! [`RETRY`] runs out, it is dropped and the issue shows GitHub's state).
+//!
+//! Issues are re-read from GitHub when a client asks with `refresh` (the
+//! Plan tab does on opening and every few minutes) or the copy is older
+//! than [`STALE`]. Blocking (`gh` calls): run from `handle_blocking`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use tokio::sync::broadcast;
+use vibe_connect::issues::RemoteIssue;
+use vibe_plan::checklist::{self, Item, List};
+use vibe_proto::{PlanIssue, PlanTask, PlanTaskRef, SessionInfo, SessionPlan};
+
+use crate::server::Push;
+
+/// A copy of the issues older than this is read again before it is
+/// served.
+pub(crate) const STALE: Duration = Duration::from_secs(60);
+/// Waits between attempts to write a change to GitHub; then it is
+/// dropped.
+pub(crate) const RETRY: [Duration; 6] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+
+/// GitHub, as the plans need it.
+pub(crate) trait PlanGh: Send + Sync {
+    /// The issue as it is now.
+    fn get_issue(&self, project_id: &str, number: u64) -> Result<RemoteIssue, String>;
+    /// Replace the issue's body.
+    fn edit_body(&self, project_id: &str, number: u64, body: &str) -> Result<(), String>;
+}
+
+/// The plans of every session a client asked about.
+pub(crate) struct SessionPlans {
+    gh: Arc<dyn PlanGh>,
+    updates: broadcast::Sender<Push>,
+    retry: Vec<Duration>,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    sessions: HashMap<String, Tracked>,
+    issues: HashMap<Key, IssueState>,
+}
+
+/// `(project_id, issue number)`.
+type Key = (String, u64);
+
+/// A session whose plan was asked for.
+struct Tracked {
+    project_id: String,
+    issues: Vec<u64>,
+    read_at: Option<Instant>,
+    error: Option<String>,
+    /// The plan last served or pushed (`updated_at` moves only when the
+    /// rest changes).
+    last: Option<SessionPlan>,
+}
+
+/// One issue: GitHub's last copy and the changes on their way there.
+struct IssueState {
+    remote: RemoteIssue,
+    pending: VecDeque<Op>,
+    /// Its writer thread is running.
+    writing: bool,
+    error: Option<String>,
+    /// Bumped by every write, so a read that started before one doesn't
+    /// replace its result with an older body.
+    version: u64,
+}
+
+/// A change to an issue's body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Op {
+    /// Tick or untick an item, found again by its text when the list
+    /// moved.
+    Set {
+        list: List,
+        index: usize,
+        text: String,
+        done: bool,
+    },
+    /// Add a found task (or set it, when one with that text is there).
+    Add { text: String, done: bool },
+}
+
+/// A session, as the plan needs it.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionRef {
+    pub id: String,
+    pub project_id: String,
+    pub issues: Vec<u64>,
+}
+
+impl From<&SessionInfo> for SessionRef {
+    fn from(s: &SessionInfo) -> Self {
+        Self {
+            id: s.id.clone(),
+            project_id: s.project_id.clone(),
+            issues: s.issues.clone(),
+        }
+    }
+}
+
+impl SessionPlans {
+    pub(crate) fn new(gh: Arc<dyn PlanGh>, updates: broadcast::Sender<Push>) -> Arc<Self> {
+        Self::with_retry(gh, updates, RETRY.to_vec())
+    }
+
+    pub(crate) fn with_retry(
+        gh: Arc<dyn PlanGh>,
+        updates: broadcast::Sender<Push>,
+        retry: Vec<Duration>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            gh,
+            updates,
+            retry,
+            inner: Mutex::new(Inner::default()),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The session's plan: read from GitHub first with `refresh`, the
+    /// first time, or when the copy is [`STALE`]. A failed read is the
+    /// plan's `error` (the last copy is kept).
+    pub(crate) fn get(&self, s: &SessionRef, refresh: bool) -> SessionPlan {
+        let fresh = {
+            let mut inner = self.lock();
+            let t = inner.sessions.entry(s.id.clone()).or_insert(Tracked {
+                project_id: s.project_id.clone(),
+                issues: Vec::new(),
+                read_at: None,
+                error: None,
+                last: None,
+            });
+            let same = t.issues == s.issues;
+            t.project_id = s.project_id.clone();
+            t.issues = s.issues.clone();
+            same && t.read_at.is_some_and(|at| at.elapsed() < STALE)
+        };
+        if refresh || !fresh {
+            self.read(s);
+        }
+        let mut inner = self.lock();
+        self.publish(&mut inner, &s.id, false)
+    }
+
+    /// Read the session's issues from GitHub.
+    fn read(&self, s: &SessionRef) {
+        let versions: Vec<Option<u64>> = {
+            let inner = self.lock();
+            s.issues
+                .iter()
+                .map(|n| {
+                    inner
+                        .issues
+                        .get(&(s.project_id.clone(), *n))
+                        .map(|i| i.version)
+                })
+                .collect()
+        };
+        let mut read = Vec::new();
+        let mut error = None;
+        for n in &s.issues {
+            match self.gh.get_issue(&s.project_id, *n) {
+                Ok(r) => read.push(r),
+                Err(e) => {
+                    error = Some(format!("Couldn't read #{n} from GitHub: {e}"));
+                    // Logged out, offline...: the rest would fail the same.
+                    break;
+                }
+            }
+        }
+        let mut inner = self.lock();
+        for (r, version) in read.into_iter().zip(versions) {
+            let key = (s.project_id.clone(), r.number);
+            match inner.issues.get_mut(&key) {
+                // A write landed meanwhile: its body is newer.
+                Some(i) if Some(i.version) != version => {}
+                Some(i) => i.remote = r,
+                None => {
+                    inner.issues.insert(
+                        key,
+                        IssueState {
+                            remote: r,
+                            pending: VecDeque::new(),
+                            writing: false,
+                            error: None,
+                            version: 0,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(t) = inner.sessions.get_mut(&s.id) {
+            t.read_at = Some(Instant::now());
+            t.error = error;
+        }
+    }
+
+    /// Tick (or untick) a task of `issue`: applied now, written to GitHub
+    /// in the background. `Err` says what's wrong with the request.
+    pub(crate) fn set_task(
+        self: &Arc<Self>,
+        s: &SessionRef,
+        issue: u64,
+        task: &PlanTaskRef,
+        done: bool,
+    ) -> Result<SessionPlan, String> {
+        self.change(s, issue, |body| {
+            let (list, index) = resolve(&checklist::parse(body), issue, task)?;
+            let text = checklist::parse(body).list(list)[index].text.clone();
+            Ok(Op::Set {
+                list,
+                index,
+                text,
+                done,
+            })
+        })
+    }
+
+    /// Add a "Found along the way" task to `issue`.
+    pub(crate) fn add_found(
+        self: &Arc<Self>,
+        s: &SessionRef,
+        issue: u64,
+        text: &str,
+        done: bool,
+    ) -> Result<SessionPlan, String> {
+        let text = checklist::one_line(text);
+        if text.is_empty() {
+            return Err("The task's text is empty.".into());
+        }
+        self.change(s, issue, |_| {
+            Ok(Op::Add {
+                text: text.clone(),
+                done,
+            })
+        })
+    }
+
+    /// Queue the change `op` makes from the issue's current body (GitHub's
+    /// copy plus what's pending), push, and start the issue's writer.
+    fn change(
+        self: &Arc<Self>,
+        s: &SessionRef,
+        issue: u64,
+        op: impl FnOnce(&str) -> Result<Op, String>,
+    ) -> Result<SessionPlan, String> {
+        if !s.issues.contains(&issue) {
+            return Err(format!(
+                "#{issue} isn't one of this session's issues ({}).",
+                numbers(&s.issues)
+            ));
+        }
+        let plan = self.get(s, false);
+        let key = (s.project_id.clone(), issue);
+        let mut inner = self.lock();
+        let Some(state) = inner.issues.get_mut(&key) else {
+            return Err(plan
+                .error
+                .unwrap_or_else(|| format!("Couldn't read #{issue} from GitHub.")));
+        };
+        let (body, _) = pending_body(state);
+        let op = op(&body)?;
+        state.pending.push_back(op);
+        let start = !state.writing;
+        state.writing = true;
+        self.push_issue(&mut inner, &key);
+        let plan = self.publish(&mut inner, &s.id, false);
+        drop(inner);
+        if start {
+            let me = Arc::clone(self);
+            std::thread::Builder::new()
+                .name(format!("plan-write-{issue}"))
+                .spawn(move || me.write_loop(key))
+                .map_err(|e| format!("Couldn't start writing to GitHub: {e}"))?;
+        }
+        Ok(plan)
+    }
+
+    /// Write the issue's pending changes to GitHub, oldest first, until
+    /// none are left.
+    fn write_loop(&self, key: Key) {
+        let (project_id, number) = (key.0.as_str(), key.1);
+        let mut failures = 0;
+        loop {
+            let op = {
+                let mut inner = self.lock();
+                let Some(state) = inner.issues.get_mut(&key) else {
+                    return;
+                };
+                match state.pending.front() {
+                    Some(op) => op.clone(),
+                    None => {
+                        state.writing = false;
+                        return;
+                    }
+                }
+            };
+            let result = self.write(project_id, number, &op);
+            let mut inner = self.lock();
+            let Some(state) = inner.issues.get_mut(&key) else {
+                return;
+            };
+            let mut wait = None;
+            match result {
+                Ok(remote) => {
+                    state.remote = remote;
+                    state.pending.pop_front();
+                    state.error = None;
+                    state.version += 1;
+                    failures = 0;
+                }
+                Err(Failed::Gone(remote, why)) => {
+                    state.remote = *remote;
+                    state.pending.pop_front();
+                    state.error = Some(why);
+                    state.version += 1;
+                }
+                Err(Failed::Gh(e)) => match self.retry.get(failures) {
+                    Some(d) => {
+                        failures += 1;
+                        state.error = Some(format!("Not saved on GitHub yet (retrying): {e}"));
+                        wait = Some(*d);
+                    }
+                    None => {
+                        failures = 0;
+                        state.pending.pop_front();
+                        state.error = Some(format!("Couldn't save a change on GitHub: {e}"));
+                    }
+                },
+            }
+            self.push_issue(&mut inner, &key);
+            drop(inner);
+            if let Some(d) = wait {
+                std::thread::sleep(d);
+            }
+        }
+    }
+
+    /// Apply `op` to the issue's body as it is on GitHub now and save it.
+    fn write(&self, project_id: &str, number: u64, op: &Op) -> Result<RemoteIssue, Failed> {
+        let mut fresh = self.gh.get_issue(project_id, number).map_err(Failed::Gh)?;
+        let body = match apply(&fresh.body, op) {
+            Ok((body, _)) => body,
+            Err(why) => return Err(Failed::Gone(Box::new(fresh), why)),
+        };
+        if body != fresh.body {
+            self.gh
+                .edit_body(project_id, number, &body)
+                .map_err(Failed::Gh)?;
+            fresh.body = body;
+        }
+        Ok(fresh)
+    }
+
+    /// Push the plan of every tracked session with this issue.
+    fn push_issue(&self, inner: &mut Inner, key: &Key) {
+        let ids: Vec<String> = inner
+            .sessions
+            .iter()
+            .filter(|(_, t)| t.project_id == key.0 && t.issues.contains(&key.1))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.publish(inner, &id, true);
+        }
+    }
+
+    /// The session's plan now; pushed (with `push`) when it changed since
+    /// last time.
+    fn publish(&self, inner: &mut Inner, session_id: &str, push: bool) -> SessionPlan {
+        let Some(t) = inner.sessions.get(session_id) else {
+            return empty(session_id);
+        };
+        let mut plan = build(session_id, t, &inner.issues);
+        let t = inner.sessions.get_mut(session_id).expect("just read");
+        let changed = match &t.last {
+            Some(last) => last.items != plan.items || last.error != plan.error,
+            None => true,
+        };
+        if changed {
+            plan.updated_at = vibe_plan::now();
+            t.last = Some(plan.clone());
+            if push {
+                let _ = self.updates.send(Push::SessionPlan(Box::new(plan.clone())));
+            }
+        } else if let Some(last) = &t.last {
+            plan.updated_at = last.updated_at;
+        }
+        plan
+    }
+
+    /// Stop tracking a session (it ended).
+    pub(crate) fn forget(&self, session_id: &str) {
+        self.lock().sessions.remove(session_id);
+    }
+}
+
+/// Why a write didn't happen.
+enum Failed {
+    /// GitHub couldn't be reached or refused: retried.
+    Gh(String),
+    /// The change no longer applies (its task is gone): dropped, with
+    /// GitHub's copy.
+    Gone(Box<RemoteIssue>, String),
+}
+
+/// A plan with nothing in it.
+fn empty(session_id: &str) -> SessionPlan {
+    SessionPlan {
+        session_id: session_id.to_string(),
+        items: Vec::new(),
+        updated_at: 0,
+        error: None,
+    }
+}
+
+/// The plan from what is known: an epic first (an issue that is another
+/// one's parent), then the rest in the session's order (the order the
+/// session was started with: blockers first).
+fn build(session_id: &str, t: &Tracked, issues: &HashMap<Key, IssueState>) -> SessionPlan {
+    let known: Vec<&IssueState> = t
+        .issues
+        .iter()
+        .filter_map(|n| issues.get(&(t.project_id.clone(), *n)))
+        .collect();
+    let is_parent = |i: &IssueState| {
+        known
+            .iter()
+            .any(|o| o.remote.parent == Some(i.remote.number))
+    };
+    let (mut items, rest): (Vec<&IssueState>, Vec<&IssueState>) =
+        known.iter().partition(|i| is_parent(i));
+    items.extend(rest);
+    SessionPlan {
+        session_id: session_id.to_string(),
+        items: items.into_iter().map(view).collect(),
+        updated_at: 0,
+        error: t.error.clone(),
+    }
+}
+
+/// The issue as the plan shows it: GitHub's copy with the pending changes
+/// applied (and marked not synced).
+fn view(state: &IssueState) -> PlanIssue {
+    let (body, touched) = pending_body(state);
+    let list = checklist::parse(&body);
+    let tasks = |which: List, items: &[Item]| -> Vec<PlanTask> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| PlanTask {
+                text: item.text.clone(),
+                done: item.done,
+                depth: item.depth,
+                synced: !touched.contains(&(which, i)),
+            })
+            .collect()
+    };
+    let r = &state.remote;
+    PlanIssue {
+        number: r.number,
+        title: r.title.clone(),
+        url: r.url.clone(),
+        open: r.open,
+        parent: r.parent,
+        tasks: tasks(List::Tasks, &list.tasks),
+        found: tasks(List::Found, &list.found),
+        sync_error: state.error.clone(),
+    }
+}
+
+/// GitHub's body with the pending changes applied, and the items they
+/// touched.
+fn pending_body(state: &IssueState) -> (String, Vec<(List, usize)>) {
+    let mut body = state.remote.body.clone();
+    let mut touched = Vec::new();
+    for op in &state.pending {
+        if let Ok((b, at)) = apply(&body, op) {
+            body = b;
+            touched.push(at);
+        }
+    }
+    (body, touched)
+}
+
+/// `body` with `op` applied, and the item it changed. `Err` when the task
+/// it ticks is gone.
+fn apply(body: &str, op: &Op) -> Result<(String, (List, usize)), String> {
+    let parsed = checklist::parse(body);
+    match op {
+        Op::Set {
+            list,
+            index,
+            text,
+            done,
+        } => {
+            let items = parsed.list(*list);
+            let at = if items.get(*index).is_some_and(|i| &i.text == text) {
+                *index
+            } else {
+                items.iter().position(|i| &i.text == text).ok_or_else(|| {
+                    format!("The task \"{text}\" is no longer in the issue (edited on GitHub?).")
+                })?
+            };
+            let body = checklist::set_done(body, *list, at, *done).expect("found above");
+            Ok((body, (*list, at)))
+        }
+        Op::Add { text, done } => match parsed.found.iter().position(|i| &i.text == text) {
+            Some(at) => {
+                let body = checklist::set_done(body, List::Found, at, *done).expect("found");
+                Ok((body, (List::Found, at)))
+            }
+            None => {
+                let (body, at) = checklist::add_found(body, text, *done);
+                Ok((body, (List::Found, at)))
+            }
+        },
+    }
+}
+
+/// Which item `task` means.
+fn resolve(
+    c: &checklist::Checklist,
+    issue: u64,
+    task: &PlanTaskRef,
+) -> Result<(List, usize), String> {
+    let out_of = |what: &str, i: u32, n: usize| {
+        if n == 0 {
+            format!("#{issue} has no {what}.")
+        } else {
+            format!("#{issue} has no {what} {} (they are 1-{n}).", i + 1)
+        }
+    };
+    match task {
+        PlanTaskRef::Task(i) if (*i as usize) < c.tasks.len() => Ok((List::Tasks, *i as usize)),
+        PlanTaskRef::Task(i) => Err(out_of("task", *i, c.tasks.len())),
+        PlanTaskRef::Found(i) if (*i as usize) < c.found.len() => Ok((List::Found, *i as usize)),
+        PlanTaskRef::Found(i) => Err(out_of("found task", *i, c.found.len())),
+        PlanTaskRef::Text(t) => {
+            let t = checklist::one_line(t);
+            let find = |eq: &dyn Fn(&str) -> bool| {
+                c.tasks
+                    .iter()
+                    .position(|i| eq(&i.text))
+                    .map(|i| (List::Tasks, i))
+                    .or_else(|| {
+                        c.found
+                            .iter()
+                            .position(|i| eq(&i.text))
+                            .map(|i| (List::Found, i))
+                    })
+            };
+            find(&|x| x == t)
+                .or_else(|| find(&|x| x.eq_ignore_ascii_case(&t)))
+                .ok_or_else(|| format!("#{issue} has no task \"{t}\"."))
+        }
+    }
+}
+
+/// `#1, #2`.
+fn numbers(issues: &[u64]) -> String {
+    issues
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// [`PlanGh`] through the server's gh (see [`crate::issues::client`]).
+pub(crate) struct ServerGh {
+    pub projects: Arc<vibe_core::ProjectManager>,
+    pub sessions: Arc<vibe_core::SessionManager>,
+}
+
+impl PlanGh for ServerGh {
+    fn get_issue(&self, project_id: &str, number: u64) -> Result<RemoteIssue, String> {
+        crate::issues::client_in(&self.projects, self.sessions.agent_path(), project_id)
+            .and_then(|gh| gh.get_issue(number))
+            .map_err(|e| e.to_string())
+    }
+
+    fn edit_body(&self, project_id: &str, number: u64, body: &str) -> Result<(), String> {
+        crate::issues::client_in(&self.projects, self.sessions.agent_path(), project_id)
+            .and_then(|gh| gh.edit_body(number, body))
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use vibe_connect::issues::GhIssues;
+
+    use super::*;
+
+    const T: Duration = Duration::from_secs(10);
+
+    /// A fake gh keeping each issue's JSON in `<dir>/issue-<n>.json`: GET
+    /// prints it; PATCH (body only) logs the input and rewrites the file
+    /// with the new body. A file `<dir>/fail` makes calls fail (one call
+    /// per line in it, removed as used).
+    fn fake_gh(dir: &Path) -> PathBuf {
+        let gh = dir.join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+D="{dir}"
+M=GET; E=""; IN=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) M="$2"; shift ;;
+    -H|--hostname) shift ;;
+    --input) IN=1; shift ;;
+    repos/*) E="$1" ;;
+  esac
+  shift
+done
+if [ -s "$D/fail" ]; then
+  tail -n +2 "$D/fail" > "$D/fail.new"; mv "$D/fail.new" "$D/fail"
+  echo "gh: Service Unavailable (HTTP 503)" >&2; exit 1
+fi
+N=${{E##*/}}
+F="$D/issue-$N.json"
+[ -f "$F" ] || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }}
+case "$M" in
+  GET) cat "$F" ;;
+  PATCH)
+    cat > "$D/patch"
+    {{ echo "PATCH $N"; cat "$D/patch"; echo; }} >> "$D/log"
+    cat "$D/head-$N" > "$F"
+    printf ',' >> "$F"
+    tail -c +2 "$D/patch" >> "$F"
+    echo '{{}}' ;;
+esac
+"#,
+            dir = dir.display()
+        );
+        fs::write(&gh, script).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        gh
+    }
+
+    struct Fake {
+        dir: tempfile::TempDir,
+        gh: GhIssues,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = GhIssues::new(fake_gh(dir.path()), None, "github.com", "o/r");
+            Self { dir, gh }
+        }
+
+        /// Put issue `n` on the fake GitHub.
+        fn issue(&self, n: u64, title: &str, parent: Option<u64>, body: &str) {
+            let mut head = serde_json::json!({
+                "number": n, "id": 9000 + n, "title": title, "state": "open",
+                "html_url": format!("https://github.com/o/r/issues/{n}"),
+            });
+            if let Some(p) = parent {
+                head["parent_issue_url"] =
+                    format!("https://api.github.com/repos/o/r/issues/{p}").into();
+            }
+            // `head-<n>` is the issue without its body and closing brace:
+            // PATCH appends the new body to it.
+            let head = head.to_string();
+            fs::write(
+                self.dir.path().join(format!("head-{n}")),
+                &head[..head.len() - 1],
+            )
+            .unwrap();
+            let mut full: serde_json::Value = serde_json::from_str(&head).unwrap();
+            full["body"] = body.into();
+            fs::write(
+                self.dir.path().join(format!("issue-{n}.json")),
+                full.to_string(),
+            )
+            .unwrap();
+        }
+
+        fn body(&self, n: u64) -> String {
+            self.gh.get_issue(n).unwrap().body
+        }
+
+        fn fail_next(&self, calls: usize) {
+            fs::write(self.dir.path().join("fail"), "x\n".repeat(calls)).unwrap();
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+        }
+    }
+
+    impl PlanGh for Fake {
+        fn get_issue(&self, _: &str, number: u64) -> Result<RemoteIssue, String> {
+            self.gh.get_issue(number).map_err(|e| e.to_string())
+        }
+
+        fn edit_body(&self, _: &str, number: u64, body: &str) -> Result<(), String> {
+            self.gh.edit_body(number, body).map_err(|e| e.to_string())
+        }
+    }
+
+    fn plans(fake: &Arc<Fake>) -> (Arc<SessionPlans>, broadcast::Receiver<Push>) {
+        let (tx, rx) = broadcast::channel(64);
+        let gh: Arc<dyn PlanGh> = Arc::clone(fake) as Arc<dyn PlanGh>;
+        let p = SessionPlans::with_retry(gh, tx, vec![Duration::from_millis(50); 3]);
+        (p, rx)
+    }
+
+    fn session(issues: &[u64]) -> SessionRef {
+        SessionRef {
+            id: "s1".into(),
+            project_id: "p".into(),
+            issues: issues.to_vec(),
+        }
+    }
+
+    /// Wait for a pushed plan `want` accepts.
+    fn pushed(
+        rx: &mut broadcast::Receiver<Push>,
+        want: impl Fn(&SessionPlan) -> bool,
+    ) -> SessionPlan {
+        let deadline = Instant::now() + T;
+        loop {
+            match rx.try_recv() {
+                Ok(Push::SessionPlan(p)) if want(&p) => return *p,
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "no such push");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    fn texts(tasks: &[PlanTask]) -> Vec<(&str, bool)> {
+        tasks.iter().map(|t| (t.text.as_str(), t.done)).collect()
+    }
+
+    const BODY: &str = "## Why\nx\n\n## Tasks\n- [ ] One\n  - [ ] One a\n- [ ] Two\n\n<!-- vibe:plan thread=t1 draft=d2 -->";
+
+    #[test]
+    fn a_single_issue_in_an_epic() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", Some(10), BODY);
+        let (p, _rx) = plans(&fake);
+        let plan = p.get(&session(&[12]), false);
+        assert_eq!(plan.error, None);
+        assert_eq!(plan.items.len(), 1);
+        let i = &plan.items[0];
+        assert_eq!(
+            (i.number, i.title.as_str(), i.parent),
+            (12, "Child", Some(10))
+        );
+        assert_eq!(
+            texts(&i.tasks),
+            [("One", false), ("One a", false), ("Two", false)]
+        );
+        assert_eq!(i.tasks[1].depth, 1);
+        assert!(i.tasks.iter().all(|t| t.synced));
+        assert!(plan.updated_at > 0);
+    }
+
+    #[test]
+    fn a_whole_epic_comes_epic_first_then_in_session_order() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(10, "Epic", None, "## Goal\nall\n\n## Pieces\n- [ ] #11\n");
+        fake.issue(11, "One", Some(10), "- [ ] a");
+        fake.issue(13, "Three", Some(10), "- [x] b");
+        let (p, _rx) = plans(&fake);
+        // The session's order: children blockers first, the epic last.
+        let plan = p.get(&session(&[13, 11, 10]), false);
+        let order: Vec<u64> = plan.items.iter().map(|i| i.number).collect();
+        assert_eq!(order, [10, 13, 11]);
+        assert_eq!(plan.progress(), (1, 3));
+    }
+
+    #[test]
+    fn ticks_and_found_tasks_reach_github() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, mut rx) = plans(&fake);
+        let s = session(&[12]);
+        let plan = p.set_task(&s, 12, &PlanTaskRef::Task(1), true).unwrap();
+        // Applied at once, not synced yet.
+        let t = &plan.items[0].tasks[1];
+        assert!(t.done && !t.synced, "{t:?}");
+        let synced = pushed(&mut rx, |p| p.items[0].tasks[1].synced);
+        assert!(synced.items[0].tasks[1].done);
+        assert_eq!(
+            fake.body(12),
+            BODY.replace("  - [ ] One a", "  - [x] One a")
+        );
+
+        // Someone edits the issue on GitHub meanwhile: the change goes on
+        // top of their edit.
+        fake.issue(
+            12,
+            "Child",
+            None,
+            &BODY.replace("- [ ] Two", "- [ ] Two\n- [ ] Three"),
+        );
+        p.add_found(&s, 12, "Fix the\ntypo", false).unwrap();
+        pushed(&mut rx, |p| {
+            p.items[0].found.iter().all(|t| t.synced) && p.items[0].found.len() == 1
+        });
+        let body = fake.body(12);
+        assert!(body.contains("- [ ] Three\n"), "{body}");
+        assert!(body.ends_with(
+            "## Found along the way\n\n- [ ] Fix the typo\n\n<!-- vibe:plan thread=t1 draft=d2 -->"
+        ), "{body}");
+        // By text, a found task too; the same text again ticks it.
+        p.set_task(&s, 12, &PlanTaskRef::Text("fix the TYPO".into()), true)
+            .unwrap();
+        pushed(&mut rx, |p| {
+            p.items[0].found[0].done && p.items[0].found[0].synced
+        });
+        let plan = p.add_found(&s, 12, "Fix the typo", false).unwrap();
+        assert_eq!(plan.items[0].found.len(), 1);
+        pushed(&mut rx, |p| {
+            !p.items[0].found[0].done && p.items[0].found[0].synced
+        });
+        assert!(fake.log().matches("PATCH 12").count() >= 4);
+
+        // Wrong requests are errors.
+        let e = p.set_task(&s, 12, &PlanTaskRef::Task(9), true).unwrap_err();
+        assert!(e.contains("no task 10 (they are 1-4)"), "{e}");
+        assert!(p.set_task(&s, 99, &PlanTaskRef::Task(0), true).is_err());
+        assert!(
+            p.set_task(&s, 12, &PlanTaskRef::Text("nope".into()), true)
+                .is_err()
+        );
+        assert!(p.add_found(&s, 12, "  ", false).is_err());
+    }
+
+    #[test]
+    fn failed_writes_stay_unsynced_and_are_retried() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, mut rx) = plans(&fake);
+        let s = session(&[12]);
+        p.get(&s, false);
+        fake.fail_next(2);
+        p.set_task(&s, 12, &PlanTaskRef::Task(0), true).unwrap();
+        let failing = pushed(&mut rx, |p| p.items[0].sync_error.is_some());
+        assert!(!failing.items[0].tasks[0].synced);
+        assert!(failing.items[0].tasks[0].done);
+        assert!(
+            failing.items[0]
+                .sync_error
+                .as_ref()
+                .unwrap()
+                .contains("503")
+        );
+        let ok = pushed(&mut rx, |p| p.items[0].tasks[0].synced);
+        assert_eq!(ok.items[0].sync_error, None);
+        assert!(fake.body(12).contains("- [x] One\n"));
+
+        // Failing every time: given up, GitHub's state shown again.
+        fake.fail_next(100);
+        p.set_task(&s, 12, &PlanTaskRef::Task(2), true).unwrap();
+        let gave_up = pushed(&mut rx, |p| {
+            p.items[0]
+                .sync_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Couldn't save"))
+        });
+        assert!(!gave_up.items[0].tasks[2].done);
+        assert!(gave_up.items[0].tasks[2].synced);
+    }
+
+    #[test]
+    fn a_task_removed_on_github_drops_the_change() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, mut rx) = plans(&fake);
+        let s = session(&[12]);
+        p.get(&s, false);
+        // Removed on GitHub after the plan was read.
+        fake.issue(12, "Child", None, &BODY.replace("- [ ] Two\n", ""));
+        p.set_task(&s, 12, &PlanTaskRef::Task(2), true).unwrap();
+        let plan = pushed(&mut rx, |p| p.items[0].sync_error.is_some());
+        assert!(
+            plan.items[0]
+                .sync_error
+                .as_ref()
+                .unwrap()
+                .contains("no longer")
+        );
+        assert_eq!(plan.items[0].tasks.len(), 2);
+    }
+
+    #[test]
+    fn refresh_reads_edits_made_on_github() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, _rx) = plans(&fake);
+        let s = session(&[12]);
+        assert!(!p.get(&s, false).items[0].tasks[0].done);
+        fake.issue(
+            12,
+            "Renamed",
+            None,
+            &BODY.replace("- [ ] One\n", "- [x] One\n"),
+        );
+        // A recent copy is served without refresh.
+        assert_eq!(p.get(&s, false).items[0].title, "Child");
+        let plan = p.get(&s, true);
+        assert_eq!(plan.items[0].title, "Renamed");
+        assert!(plan.items[0].tasks[0].done);
+        // A failed read keeps the copy and says why.
+        fake.fail_next(1);
+        let plan = p.get(&s, true);
+        assert!(plan.error.as_ref().unwrap().contains("Couldn't read #12"));
+        assert_eq!(plan.items.len(), 1);
+    }
+}

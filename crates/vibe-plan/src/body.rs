@@ -73,7 +73,7 @@ fn is_written_blocked_line(line: &str) -> bool {
 
 /// Which of `lines` are in a fenced code block (``` or ~~~, the fence
 /// lines included). An unclosed fence runs to the end.
-fn fenced(lines: &[&str]) -> Vec<bool> {
+pub(crate) fn fenced(lines: &[&str]) -> Vec<bool> {
     let mut out = Vec::with_capacity(lines.len());
     let mut open: Option<(char, usize)> = None;
     for l in lines {

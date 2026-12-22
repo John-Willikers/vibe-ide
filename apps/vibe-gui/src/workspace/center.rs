@@ -1,5 +1,6 @@
 //! The center pane: the selected session, an open file (see [`super::editor`]),
-//! a diff (one changed file or "All changes") or an image (before / after).
+//! a diff (one changed file or "All changes"), an image (before / after) or
+//! the session's Plan tab (see [`crate::plan_tab`]).
 
 use gpui::prelude::*;
 use gpui::{
@@ -16,6 +17,7 @@ use vibe_proto::FileScope;
 use crate::diff_view::{
     self, DiffTarget, DiffView, DiffViewEvent, ImageSource, ImageView, ImageViewEvent,
 };
+use crate::plan_tab::PlanTabView;
 
 use super::Workspace;
 
@@ -84,11 +86,14 @@ pub(super) enum Center {
     File(FileKey),
     Diff(Entity<DiffView>),
     Image(Entity<ImageView>),
+    /// The selected session's live plan (sessions started from issues).
+    Plan(Entity<PlanTabView>),
 }
 
 /// Which file tab (row 2) the center shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ActiveTab {
+    Plan,
     All,
     File(String),
 }
@@ -106,6 +111,7 @@ impl Workspace {
                 FileScope::Session { session_id } => Some(session_id.clone()),
                 FileScope::Project { .. } => None,
             },
+            Center::Plan(v) => Some(v.read(cx).session_id().to_string()),
             Center::Session => None,
         }
     }
@@ -121,6 +127,7 @@ impl Workspace {
                 ImageSource::Session { path, .. } => Some(ActiveTab::File(path.clone())),
                 ImageSource::File { .. } => None,
             },
+            Center::Plan(_) => Some(ActiveTab::Plan),
             _ => None,
         }
     }
@@ -193,6 +200,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The Plan tab of the selected session (one started from issues).
+    pub(super) fn open_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.selected_session().cloned() else {
+            return;
+        };
+        if s.issues.is_empty() {
+            return;
+        }
+        if let Center::Plan(v) = &self.center
+            && v.read(cx).session_id() == s.id
+        {
+            return;
+        }
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| PlanTabView::new(backend, s.id.clone(), cx));
+        self.center = Center::Plan(view);
+        cx.notify();
+    }
+
     /// The image viewer for `source`; false (nothing opened) when its path
     /// isn't an image.
     pub(super) fn open_image(
@@ -247,6 +273,7 @@ impl Workspace {
         match &self.center {
             Center::Diff(v) => v.update(cx, |v, cx| v.set_backend(b, cx)),
             Center::Image(v) => v.update(cx, |v, cx| v.set_backend(b, cx)),
+            Center::Plan(v) => v.update(cx, |v, cx| v.set_backend(b, cx)),
             _ => {}
         }
     }
@@ -269,6 +296,7 @@ impl Workspace {
             Center::File(key) => return self.render_file_view(&key.clone(), cx),
             Center::Diff(v) => return v.clone().into_any_element(),
             Center::Image(v) => return v.clone().into_any_element(),
+            Center::Plan(v) => return v.clone().into_any_element(),
             Center::Session => {}
         }
         let theme = cx.theme();

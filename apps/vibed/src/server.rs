@@ -27,6 +27,8 @@ use crate::lock::DaemonLock;
 
 /// The `vibed` subcommand agents run as their hook.
 pub const HOOK_SUBCOMMAND: &str = "hook";
+/// The `vibed` subcommand issue sessions run as their plan tool server.
+pub const SESSION_MCP_SUBCOMMAND: &str = "session-mcp";
 
 /// How often sessions are polled for status/title/file changes.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -99,6 +101,9 @@ pub(crate) struct State {
     pub runs: Arc<crate::runs::Runs>,
     /// The issue planner's inbox, drafts and spikes (`<state>/plans`).
     pub plans: vibe_plan::PlanStore,
+    /// Live plans of sessions started from issues (see
+    /// `crate::session_plan`).
+    pub session_plans: Arc<crate::session_plan::SessionPlans>,
     /// Claude Code's user-scope files the Claude page edits (see
     /// `crate::memory` and `crate::mcp`).
     pub claude_paths: Mutex<ClaudePaths>,
@@ -148,6 +153,8 @@ pub(crate) enum Push {
     Plan(Box<vibe_proto::PlanState>),
     /// `ServerMsg::Issues`.
     Issues(Box<vibe_proto::IssueList>),
+    /// `ServerMsg::SessionPlanChanged`.
+    SessionPlan(Box<vibe_proto::SessionPlan>),
 }
 
 impl State {
@@ -333,11 +340,19 @@ fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
     (exe.file_name()? == "vibed").then_some(exe)
 }
 
-/// The hook command for `exe`: `[exe, "hook"]`.
-fn hook_setup(exe: PathBuf, socket: PathBuf) -> HookSetup {
+/// The hook command for `exe`: `[exe, "hook"]`, and the plan tool server
+/// of issue sessions: `[exe, "session-mcp", "--socket", <daemon socket>]`.
+fn hook_setup(exe: PathBuf, socket: PathBuf, daemon_socket: &Path) -> HookSetup {
+    let exe = exe.to_string_lossy().into_owned();
     HookSetup {
-        command: vec![exe.to_string_lossy().into_owned(), HOOK_SUBCOMMAND.into()],
+        command: vec![exe.clone(), HOOK_SUBCOMMAND.into()],
         socket,
+        session_mcp: vec![
+            exe,
+            SESSION_MCP_SUBCOMMAND.into(),
+            "--socket".into(),
+            daemon_socket.to_string_lossy().into_owned(),
+        ],
     }
 }
 
@@ -379,6 +394,7 @@ impl Server {
 
         let cfg = config.clone();
         let hook_socket = hook_socket_path.clone();
+        let daemon_socket = socket_path.clone();
         let (projects, sessions) = tokio::task::spawn_blocking(move || {
             let git = Arc::new(CliGit);
             let projects = Arc::new(ProjectManager::new(cfg.clone(), git.clone())?);
@@ -387,7 +403,8 @@ impl Server {
                 sessions = sessions.with_agent_path(path);
             }
             if let Some(exe) = default_hook_exe() {
-                sessions = sessions.with_hooks(hook_setup(exe, hook_socket.clone()));
+                sessions =
+                    sessions.with_hooks(hook_setup(exe, hook_socket.clone(), &daemon_socket));
             }
             sessions.set_claude_config(vibe_core::claude_trust::default_config_file());
             sessions.set_transcript_root(hooks::default_transcript_root());
@@ -432,6 +449,13 @@ impl Server {
             updates.clone(),
         );
         let config_plans_root = config.state_dir.join("plans");
+        let session_plans = crate::session_plan::SessionPlans::new(
+            Arc::new(crate::session_plan::ServerGh {
+                projects: Arc::clone(&projects),
+                sessions: Arc::clone(&sessions),
+            }),
+            updates.clone(),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -455,6 +479,7 @@ impl Server {
             pricing,
             runs,
             plans: vibe_plan::PlanStore::new(config_plans_root),
+            session_plans,
             permissions: Default::default(),
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
@@ -479,9 +504,10 @@ impl Server {
     /// Applies to agents started from now on.
     pub fn with_hook_exe(self, vibed: Option<PathBuf>) -> Self {
         let socket = self.hook_socket_path.clone();
+        let daemon_socket = self.socket_path.clone();
         self.state
             .sessions
-            .set_hooks(vibed.map(|exe| hook_setup(exe, socket)));
+            .set_hooks(vibed.map(|exe| hook_setup(exe, socket, &daemon_socket)));
         self
     }
 
@@ -1072,8 +1098,12 @@ mod tests {
         let deleted = PathBuf::from(format!("{} (deleted)", vibed.display()));
         assert_eq!(vibed_exe(deleted), Some(vibed));
         assert_eq!(vibed_exe(tmp.path().join("daemon-1234abcd")), None);
-        let setup = hook_setup("/x/vibed".into(), "/s".into());
+        let setup = hook_setup("/x/vibed".into(), "/s".into(), Path::new("/d.sock"));
         assert_eq!(setup.command, ["/x/vibed", "hook"]);
+        assert_eq!(
+            setup.session_mcp,
+            ["/x/vibed", "session-mcp", "--socket", "/d.sock"]
+        );
     }
 
     fn file(path: &str) -> ChangedFile {

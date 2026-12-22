@@ -386,6 +386,13 @@ fn session_prompt(
          don't close issues or push yourself.",
         closes.join(", ")
     ));
+    out.push_str(
+        "\n\nThe issues' task lists are this session's plan, shown live in the Plan tab. Call \
+         get_plan (the vibe-session tools) before you start, tick each task with complete_task \
+         as soon as it is really done, and record small side work you do along the way with \
+         add_found_task (not new issues). Don't write plan or progress Markdown files: the \
+         issues are the plan.",
+    );
     out
 }
 
@@ -483,18 +490,29 @@ fn with_sessions(state: &State, mut list: IssueList) -> IssueList {
 
 /// The project's GitHub repository, through the server's gh.
 pub(crate) fn client(state: &State, project_id: &str) -> Result<GhIssues, ConnectorError> {
-    let dir = state
-        .projects
+    client_in(&state.projects, state.sessions.agent_path(), project_id)
+}
+
+/// [`client`] from the project manager and the agent `PATH`.
+pub(crate) fn client_in(
+    projects: &vibe_core::ProjectManager,
+    agent_path: Option<&std::ffi::OsStr>,
+    project_id: &str,
+) -> Result<GhIssues, ConnectorError> {
+    let dir = projects
         .path_of(project_id)
         .map_err(|e| ConnectorError::Failed(e.to_string()))?;
-    let (resolve, path) = gh_lookup(state);
+    let (resolve, path) = gh_lookup_in(agent_path);
     GhIssues::for_dir(&resolve, Some(path), &dir)
 }
 
 /// Where gh and git are found, and the `PATH` they run with: the agent
 /// `PATH` plus the usual bin dirs, as for the GitHub connector.
 fn gh_lookup(state: &State) -> (vibe_connect::github::Resolve, OsString) {
-    let agent = state.sessions.agent_path();
+    gh_lookup_in(state.sessions.agent_path())
+}
+
+fn gh_lookup_in(agent: Option<&std::ffi::OsStr>) -> (vibe_connect::github::Resolve, OsString) {
     let own = std::env::var_os("PATH");
     let path = agent_env::merge_paths(
         agent,
@@ -656,6 +674,9 @@ mod tests {
         assert!(p.prompt.contains("part of epic #10: Epic"));
         assert!(p.prompt.contains("it works"));
         assert!(p.prompt.contains("closes #12 on GitHub"));
+        assert!(p.prompt.contains("Call get_plan"));
+        assert!(p.prompt.contains("add_found_task"));
+        assert!(p.prompt.ends_with("the issues are the plan."));
     }
 
     #[test]

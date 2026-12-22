@@ -416,6 +416,10 @@ impl AgentTable {
 pub struct HookSetup {
     pub command: Vec<String>,
     pub socket: PathBuf,
+    /// The plan tool server Claude sessions started from issues get
+    /// (program and arguments, normally `[<vibed>, "session-mcp",
+    /// "--socket", <vibed.sock>]`; `--session <id>` is added). Empty: none.
+    pub session_mcp: Vec<String>,
 }
 
 /// Creates, runs, attaches to and ends sessions. Share it behind an `Arc`;
@@ -1452,14 +1456,52 @@ impl SessionManager {
         // On resume and in the chat process too: the agent must keep to
         // the session's branch.
         // Plan threads and spikes bring their own prompt (in `extra_args`).
-        if spec.session_prompt && r.kind == SessionKind::Code {
+        let mut system = (spec.session_prompt && r.kind == SessionKind::Code)
+            .then(|| vibe_config::agents::session_prompt(&r.branch, &r.base));
+        // A session started from issues gets its plan tool server (on top
+        // of the user's own MCP servers: no `--strict-mcp-config`).
+        if let Some(config) = self.session_mcp_config(s, spec) {
+            let server = vibe_config::agents::SESSION_MCP_SERVER;
+            args.push(format!("--mcp-config={config}"));
+            args.push(format!("--allowedTools=mcp__{server}"));
+            let plan = vibe_config::agents::SESSION_PLAN_PROMPT;
+            system = Some(match system {
+                Some(p) => format!("{p}\n\n{plan}"),
+                None => plan.to_string(),
+            });
+        }
+        if let Some(prompt) = system {
             args.push("--append-system-prompt".into());
-            args.push(vibe_config::agents::session_prompt(&r.branch, &r.base));
+            args.push(prompt);
         }
         *s.hook_token.lock().unwrap_or_else(|e| e.into_inner()) = token;
         let (set, remove) = own_env(&r.env);
         env.extend(set);
         Ok((args, env, remove))
+    }
+
+    /// The `--mcp-config` JSON registering the session's plan tool server
+    /// (see [`HookSetup::session_mcp`]): for Claude code sessions started
+    /// from issues, once the daemon set it up.
+    fn session_mcp_config(&self, s: &Session, spec: &AgentSpec) -> Option<String> {
+        let r = &s.record;
+        if spec.hooks != HookFlavor::Claude || r.kind != SessionKind::Code || r.issues.is_empty() {
+            return None;
+        }
+        let hooks = self.hooks()?;
+        let (command, rest) = hooks.session_mcp.split_first()?;
+        let mut args = rest.to_vec();
+        args.extend(["--session".to_string(), r.id.clone()]);
+        let config = serde_json::json!({
+            "mcpServers": {
+                vibe_config::agents::SESSION_MCP_SERVER: {
+                    "type": "stdio",
+                    "command": command,
+                    "args": args,
+                }
+            }
+        });
+        Some(config.to_string())
     }
 
     /// Write `sessions/<id>/settings.json` (owner-only) and return its path.

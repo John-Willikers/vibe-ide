@@ -4,7 +4,17 @@ A native, all-Rust IDE built around vibe coding: AI agent sessions (Claude Code 
 
 ![Vibe IDE workspace](docs/screenshots/workspace.png)
 
-See [`foundation.md`](foundation.md) for the vision and [`project-plans/`](project-plans/) for the plan and live progress.
+See [`foundation.md`](foundation.md) for the vision. Work is planned in [GitHub issues](https://github.com/John-Willikers/vibe-ide/issues) (see [Planning with issues](#planning-with-issues)); [`project-plans/`](project-plans/) is the archived history from before.
+
+## Planning with issues
+
+Plans live in GitHub issues, not in Markdown files:
+
+1. **Plan mode → issues.** The header's **Plan** switch opens a Plan thread: talk an idea through with Claude, which shapes it into issue drafts (a note, a feature with `## Tasks`, or an epic with sub-issues), then **Publish** them to GitHub.
+2. **Issue → session.** In the **Issues** view, start a session from an issue (an epic: one session for all of it, or one per sub-issue). The session's first prompt carries the issue, its epic and its Plan thread.
+3. **Session → Plan tab.** A session started from issues has a **Plan** tab next to "All changes": its issues in work order with their `- [ ]` task lists, live. Claude gets a small tool server (`vibed session-mcp`: `get_plan`, `complete_task`, `add_found_task`) and ticks each task on GitHub as it finishes it; small side work goes under the issue's `## Found along the way` checklist instead of becoming new issues. The tab re-reads the issues every few minutes, so edits made on github.com show up; to change the plan, edit the issue on GitHub.
+
+Merging the session closes its issues. Agents are told not to write plan or progress Markdown files: the issues are the plan.
 
 ## Install
 
