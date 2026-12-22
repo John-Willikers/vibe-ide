@@ -404,8 +404,19 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
         return Ok(nothing_to_merge(sid, &head, &c.base));
     }
     // Pre-check before committing anything, uncommitted work included.
-    let snapshot = git.snapshot_commit(&c.worktree)?;
-    let check = git.merge_check(&c.repo, &c.base, &snapshot)?;
+    let check = match git
+        .snapshot_commit(&c.worktree)
+        .and_then(|snapshot| git.merge_check(&c.repo, &c.base, &snapshot))
+    {
+        Ok(check) => check,
+        Err(e) => {
+            return Ok(result(
+                sid,
+                false,
+                format!("Could not check the merge: {e}"),
+            ));
+        }
+    };
     if !check.clean {
         return Ok(conflicted(sid, &c.base, check.conflicts));
     }

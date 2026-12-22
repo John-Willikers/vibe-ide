@@ -1096,6 +1096,7 @@ async fn end_session_removes_worktree() {
         .request(ClientMsg::EndSession {
             session_id: info.id.clone(),
             cleanup: true,
+            keep_branch: false,
         })
         .await
         .unwrap();
@@ -1109,6 +1110,62 @@ async fn end_session_removes_worktree() {
         panic!()
     };
     assert!(list.is_empty());
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_session_can_keep_a_branch_with_unmerged_commits() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    let info = create_session(&c, "demo", None).await;
+    let wt = Path::new(&info.worktree_path);
+    let ask = ClientMsg::UnmergedCommits {
+        session_id: info.id.clone(),
+    };
+    let none = c.request(ask.clone()).await.unwrap();
+    assert!(
+        matches!(&none, ServerMsg::UnmergedCommits { count: 0, .. }),
+        "{none:?}"
+    );
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(wt.join(name), "x\n").unwrap();
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-q", "-m", name]);
+    }
+    let r = c.request(ask).await.unwrap();
+    assert_eq!(
+        r,
+        ServerMsg::UnmergedCommits {
+            session_id: info.id.clone(),
+            base: "master".into(),
+            count: 3,
+        }
+    );
+    let tip = git_out(wt, &["rev-parse", "HEAD"]);
+
+    let r = c
+        .request(ClientMsg::EndSession {
+            session_id: info.id.clone(),
+            cleanup: true,
+            keep_branch: true,
+        })
+        .await
+        .unwrap();
+    let ServerMsg::MergeResult(r) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(r.message, format!("Kept branch {}.", info.branch));
+    assert!(!wt.exists());
+    assert_eq!(git_out(&repo, &["rev-parse", &info.branch]), tip);
+    assert_eq!(
+        git_out(
+            &repo,
+            &["rev-list", "--count", &format!("master..{}", info.branch)]
+        ),
+        "3"
+    );
     d.shutdown().await;
 }
 
@@ -2725,6 +2782,7 @@ async fn local_merge_commits_uncommitted_work_and_merges() {
         .request(ClientMsg::EndSession {
             session_id: info.id.clone(),
             cleanup: true,
+            keep_branch: false,
         })
         .await
         .unwrap();
@@ -2918,6 +2976,7 @@ async fn pull_request_flow_with_fake_gh() {
     c.request(ClientMsg::EndSession {
         session_id: info.id.clone(),
         cleanup: true,
+        keep_branch: false,
     })
     .await
     .unwrap();
@@ -3095,6 +3154,7 @@ async fn end_session_and_a_second_merge_wait_for_a_running_merge() {
         .request(ClientMsg::EndSession {
             session_id: info.id.clone(),
             cleanup: true,
+            keep_branch: false,
         })
         .await;
     match end {
@@ -3120,6 +3180,7 @@ async fn end_session_and_a_second_merge_wait_for_a_running_merge() {
         .request(ClientMsg::EndSession {
             session_id: info.id.clone(),
             cleanup: true,
+            keep_branch: false,
         })
         .await
         .unwrap();
@@ -3236,6 +3297,7 @@ async fn end_session(c: &Client, sid: &str) -> ServerMsg {
     c.request(ClientMsg::EndSession {
         session_id: sid.into(),
         cleanup: true,
+        keep_branch: false,
     })
     .await
     .unwrap()

@@ -457,6 +457,7 @@ async fn ending_the_session_removes_its_run() {
     c.request(ClientMsg::EndSession {
         session_id: sid,
         cleanup: true,
+        keep_branch: false,
     })
     .await
     .unwrap();

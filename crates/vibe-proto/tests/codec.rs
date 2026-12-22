@@ -231,6 +231,7 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::EndSession {
             session_id: sid(),
             cleanup: true,
+            keep_branch: true,
         },
         ClientMsg::Ping,
         ClientMsg::RestartSession { session_id: sid() },
@@ -541,6 +542,7 @@ fn client_samples() -> Vec<ClientMsg> {
             plugin: "unity".into(),
             requirement: "unity-hub".into(),
         },
+        ClientMsg::UnmergedCommits { session_id: sid() },
     ]
 }
 
@@ -1433,6 +1435,11 @@ fn server_samples() -> Vec<ServerMsg> {
     };
     v.push(ServerMsg::Plugins(Box::new(plugins.clone())));
     v.push(ServerMsg::PluginsChanged(Box::new(plugins)));
+    v.push(ServerMsg::UnmergedCommits {
+        session_id: sid(),
+        base: "master".into(),
+        count: 4,
+    });
     v
 }
 
@@ -1851,8 +1858,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_29() {
-    assert_eq!(PROTOCOL_VERSION, 29);
+fn protocol_version_is_30() {
+    assert_eq!(PROTOCOL_VERSION, 30);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

@@ -784,13 +784,57 @@ fn end_finishes_a_half_removed_worktree() {
     std::fs::remove_dir_all(admin.trim()).unwrap();
     std::fs::remove_file(wt.join(".git")).unwrap();
 
-    let (ended, notes) = sm.end_with_notes(&info.id, true).unwrap();
+    let (ended, notes) = sm.end_with_notes(&info.id, true, false).unwrap();
     assert_eq!(ended.status, SessionStatus::Ended);
     assert!(notes.is_empty(), "{notes:?}");
     assert!(!wt.exists());
     assert_eq!(
         git(&fx.project_path(), &["branch", "--list", &info.branch]),
         ""
+    );
+    assert!(sm.list(None).is_empty());
+}
+
+#[test]
+fn end_keeping_branch_removes_worktree_but_keeps_unmerged_commits() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    let wt = Path::new(&info.worktree_path);
+    assert_eq!(sm.unmerged_commits(&info.id).unwrap(), 0);
+    for (i, name) in ["a.txt", "b.txt"].iter().enumerate() {
+        std::fs::write(wt.join(name), "x").unwrap();
+        git(wt, &["add", "."]);
+        git(
+            wt,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                &format!("work {i}"),
+            ],
+        );
+    }
+    // A clean worktree, but two commits only the branch has.
+    assert_eq!(git(wt, &["status", "--porcelain"]), "");
+    assert_eq!(sm.unmerged_commits(&info.id).unwrap(), 2);
+    let tip = git(wt, &["rev-parse", "HEAD"]);
+
+    let (ended, notes) = sm.end_with_notes(&info.id, true, true).unwrap();
+    assert_eq!(ended.status, SessionStatus::Ended);
+    assert!(!wt.exists());
+    assert_eq!(notes, vec![format!("Kept branch {}.", info.branch)]);
+    let repo = fx.project_path();
+    assert_eq!(git(&repo, &["rev-parse", &info.branch]), tip);
+    assert_eq!(
+        git(
+            &repo,
+            &["rev-list", "--count", &format!("HEAD..{}", info.branch)]
+        ),
+        "2"
     );
     assert!(sm.list(None).is_empty());
 }

@@ -31,7 +31,7 @@ const MAX_UNTRACKED_COUNT_LEN: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
-    #[error("git {} failed (exit {code:?}): {stderr}", args.join(" "))]
+    #[error("git {} failed ({}): {stderr}", args.join(" "), exit_text(*code))]
     Command {
         args: Vec<String>,
         code: Option<i32>,
@@ -223,6 +223,12 @@ where
         .env_remove("GIT_PREFIX")
         .stdin(Stdio::null());
     cmd
+}
+
+/// How a git process ended, for messages: `exit 128`, or `killed by
+/// signal` when it has no exit code.
+fn exit_text(code: Option<i32>) -> String {
+    code.map_or_else(|| "killed by signal".to_string(), |c| format!("exit {c}"))
 }
 
 /// Run git and return its output whatever the exit status.
@@ -1124,15 +1130,19 @@ impl GitBackend for CliGit {
             worktree,
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         )?;
+        // Only the path is kept (deleted on drop): git renames
+        // `<index>.lock` over it, which Windows refuses while we hold the
+        // file open ("unable to write new index file").
         let tmp = tempfile::Builder::new()
             .prefix("vibe-snapshot-index")
-            .tempfile()?;
-        match fs::copy(&index, tmp.path()) {
+            .tempfile()?
+            .into_temp_path();
+        match fs::copy(&index, &tmp) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", tmp.path().as_os_str())];
+        let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", tmp.as_os_str())];
         let with_index = |args: &[&str]| -> Result<Vec<u8>> {
             let out = run_with_stdin(worktree, args, &[], &env)?;
             if out.status.success() {

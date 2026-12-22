@@ -739,12 +739,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::EndSession {
             session_id,
             cleanup,
+            keep_branch,
         } => {
             // Never pull the worktree out from under a running merge.
             let _merging = state.merging.session(&session_id)?;
             // Its container has the worktree mounted.
             state.runs.end_session(&session_id);
-            let (_, notes) = sessions.end_with_notes(&session_id, cleanup)?;
+            let (_, notes) = sessions.end_with_notes(&session_id, cleanup, keep_branch)?;
             state.session_plans.forget(&session_id);
             if notes.is_empty() {
                 ServerMsg::Ok
@@ -807,6 +808,11 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             paths,
             mode,
         } => diff::get_diff_files(state, &session_id, &paths, mode)?,
+        ClientMsg::UnmergedCommits { session_id } => ServerMsg::UnmergedCommits {
+            base: sessions.base(&session_id)?,
+            count: sessions.unmerged_commits(&session_id)?,
+            session_id,
+        },
         ClientMsg::MergePreview { session_id } => {
             ServerMsg::MergePreview(Box::new(merge::preview(state, &session_id)?))
         }
