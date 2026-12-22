@@ -688,7 +688,11 @@ async fn forward_chat(state: Arc<State>, mut rx: broadcast::Receiver<ChatNotice>
                         .get(&session_id)
                         .map(|i| i.agent)
                         .unwrap_or_else(|_| st.config.default_agent.clone());
-                    st.limits.apply(&agent, &limit, crate::limits::now_secs());
+                    let now = crate::limits::now_secs();
+                    let alerts = st.limits.apply(&agent, &limit, now);
+                    if let Some(topic) = &st.config.usage.ntfy_topic {
+                        crate::limits::notify(topic, &alerts, now);
+                    }
                 })
                 .await;
             }
