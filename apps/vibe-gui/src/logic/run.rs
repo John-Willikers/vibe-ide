@@ -145,6 +145,13 @@ pub fn pick_target(profile: &RunProfileInfo, last: Option<&str>) -> Option<Strin
         .map(|t| t.name.clone())
 }
 
+/// Whether the profile note offers **Save as .vibe/run.toml**: the
+/// targets are suggestions (the worktree has no `.vibe/run.toml`) and
+/// there are some.
+pub fn can_save_profile(profile: &RunProfileInfo) -> bool {
+    profile.detected && profile.error.is_none() && !profile.targets.is_empty()
+}
+
 /// Where a client run's artifacts are saved: `<base>/runs/<run id>/`.
 pub fn artifact_dir(base: &Path, run_id: &str) -> PathBuf {
     let safe: String = run_id
@@ -364,6 +371,44 @@ mod tests {
             status(Some(&r), &ClientPhase::Idle),
             ("play is running on this computer".into(), Tone::Good)
         );
+    }
+
+    #[test]
+    fn save_is_offered_for_suggested_targets_only() {
+        let target = RunTargetInfo {
+            name: "play".into(),
+            module: "unity-play".into(),
+            run_on: RunPlace::Host,
+            summary: String::new(),
+            error: None,
+        };
+        let suggested = RunProfileInfo {
+            session_id: "s".into(),
+            targets: vec![target],
+            detected: true,
+            error: None,
+            disabled: None,
+        };
+        assert!(can_save_profile(&suggested));
+        // Runs being off doesn't stop saving the file.
+        assert!(can_save_profile(&RunProfileInfo {
+            disabled: Some("no docker".into()),
+            ..suggested.clone()
+        }));
+        // The repo's own profile (after saving, too).
+        assert!(!can_save_profile(&RunProfileInfo {
+            detected: false,
+            ..suggested.clone()
+        }));
+        // Nothing suggested: nothing to save.
+        assert!(!can_save_profile(&RunProfileInfo {
+            targets: Vec::new(),
+            ..suggested.clone()
+        }));
+        assert!(!can_save_profile(&RunProfileInfo {
+            error: Some("plugins.toml: bad".into()),
+            ..suggested
+        }));
     }
 
     #[test]
