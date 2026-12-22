@@ -9,13 +9,16 @@ terminals, Run targets, Claude sessions).
 
 The manifest is parsed and checked by the `vibe-plugin` crate
 (`crates/vibe-plugin`). A minimal working plugin is in
-[`examples/plugins/hello/`](../examples/plugins/hello/).
+[`examples/plugins/hello/`](../examples/plugins/hello/); a real one, the
+Unity plugin, is in [`plugins/unity/`](../plugins/unity/) and walked
+through in [Worked example: Unity](#worked-example-the-unity-plugin).
 
 > **Status:** this page describes the format and what each part is for.
 > Installing and enabling plugins works (**Settings → Plugins**), Claude
 > sessions get enabled plugins with `--plugin-dir`, and ▶ Run uses the
 > modules of a project's enabled plugins, and Server setup checks their
-> `[[requires]]`. The format itself is what the loader accepts today.
+> `[[requires]]`. The installers ship the first-party Unity plugin. The
+> format itself is what the loader accepts today.
 
 ## Where plugins live
 
@@ -39,6 +42,22 @@ ignored. Every other folder is loaded; a folder that fails to load (no
 `plugin.toml`, a syntax error, a broken rule, or a folder name that doesn't
 match the plugin's `name`) is listed as **broken** with its error, never
 skipped silently.
+
+### Bundled plugins
+
+The first-party plugins in this repository's [`plugins/`](../plugins/)
+folder (Unity) ship with the installers: in a `plugins` folder next to
+`vibed` (Windows installer and portable zip, Linux tarball) or in the macOS
+app's `Contents/Resources/plugins`. When `vibed` starts it installs each one
+into `<state_dir>/plugins/` **once**, from that folder (so Settings → Plugins
+shows it as installed from there, and **Update** works), and updates its
+copy when an upgrade of Vibe IDE ships another version. A bundled plugin you
+remove stays removed (the names already installed once are kept in
+`<state_dir>/plugins/.bundled`), and a plugin of the same name installed
+from somewhere else is left alone. Nothing is enabled: projects still turn
+plugins on themselves. A daemon on a remote server (installed over ssh) has
+no bundle: install the plugin there from its GitHub link,
+`https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity`.
 
 ## Installing plugins
 
@@ -190,8 +209,11 @@ How Settings → Server setup uses them:
   `PATHEXT` on Windows, so `unityhub` finds `unityhub.exe`); a program
   written as a path (`./scripts/check.sh`) is relative to the plugin's
   folder. It runs in the plugin's folder with `VIBE_PLUGIN_DIR` set to
-  it, and the first line it prints (stdout, else stderr) is shown, usually
-  its version. A check gets 10 seconds (all requirements are checked at
+  it and `VIBE_PROJECTS` set to the main checkouts of the projects that
+  enable the plugin, joined like `PATH` (`:` on Linux and macOS, `;` on
+  Windows), so a check can look at what those projects need (the Unity
+  plugin reads the Editor version each one names). The first line it
+  prints (stdout, else stderr) is shown, usually its version. A check gets 10 seconds (all requirements are checked at
   once); one that runs longer counts as failed. Don't leave processes
   running in the background: output they print after the check exits is
   ignored.
@@ -199,7 +221,8 @@ How Settings → Server setup uses them:
   the plugin's folder.
 - **Install** runs `install.<os>` as a setup terminal on the server: with
   `sh -c` on Linux and macOS, PowerShell (`-Command`) on Windows, in the
-  plugin's folder, with `VIBE_PLUGIN_DIR` set to it. When it exits the
+  plugin's folder, with `VIBE_PLUGIN_DIR` and `VIBE_PROJECTS` set as for
+  the checks. When it exits the
   requirement is checked again and turns green if it is now met. Only
   plugins some project enables can install their requirements.
 
@@ -252,7 +275,7 @@ available in projects that enable the plugin.
 | `describe` | One line for the Run view. |
 | `run_on`   | `server` (default: a container on the server), `client` (built on the server, run on your machine) or `host` (straight on the daemon's machine, no container: GUI tools like the Unity Editor). |
 | `image`    | Container image (default `debian:bookworm`). Not allowed with `run_on = "host"`. |
-| `build`, `run` | Command templates; at least one is set. The build runs first, then the program. |
+| `build`, `run` | Command templates; at least one is set. The build runs first, then the program. Each is one command line, or one per shell: `run = { unix = "...", windows = "..." }` (see below). |
 | `defaults` | Values for `{target.<key>}` placeholders a target doesn't set: `defaults = { scene = "Assets/Scenes/Main.unity" }`. |
 | `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. |
 
@@ -276,6 +299,24 @@ is never expanded either. Write `{{` and `}}` for
 literal braces (a shell's `${HOME}` is `${{HOME}}`); any other `{...}` is an
 error, so a typo in a placeholder fails instead of reaching the shell. On a
 Windows host, the lines of a multi-line command are joined with `&&`.
+
+**One command per shell.** A host command runs with `sh` on Linux and macOS
+but `cmd.exe` on Windows, and the same line rarely works in both. Give
+`build` or `run` as a table to write each:
+
+```toml
+run = { unix = "sh {plugin_dir}/scripts/open.sh {worktree}", windows = "powershell -NoProfile -ExecutionPolicy Bypass -File {plugin_dir}\\scripts\\open.ps1 {worktree}" }
+```
+
+`unix` is for `sh` (containers, Linux and macOS hosts), `windows` for
+`cmd.exe` (Windows hosts); only the keys `unix` and `windows` are allowed,
+and a string still means "every shell". A module with no command for the
+shell it would run in is an error on the target that uses it ("has no
+command for Windows (cmd.exe)"), and a container module (`server`,
+`client`) needs `unix`. The `{target.<key>}` parameters of all the
+variants are the module's parameters. Paths built from a placeholder work
+in both shells: `{plugin_dir}/x` in `sh`, `{plugin_dir}\x` in `cmd.exe`
+(a quoted value followed by more text is still one argument).
 
 **Targets using a plugin module.** The `{target.<key>}` keys are the
 module's parameters: a target sets them next to its other keys, and a key
@@ -315,7 +356,8 @@ Agent presets, with the keys of `[agents.*]` in `config.toml`: `command`
 
 ## Writing a plugin
 
-1. Copy `examples/plugins/hello/` and rename the folder and `name`.
+1. Copy `examples/plugins/hello/` (or `plugins/unity/` for a fuller one)
+   and rename the folder and `name`.
 2. Fill in `[detect]`, `[[requires]]` and the rest as needed; delete what
    you don't use (every section is optional).
 3. Put skills, commands and `.mcp.json` for Claude in `claude/`.
@@ -324,3 +366,228 @@ Agent presets, with the keys of `[agents.*]` in `config.toml`: `command`
 
 Check a manifest from Rust with `vibe_plugin::Plugin::load(dir)`; errors
 name the file and the rule it breaks.
+
+## Worked example: the Unity plugin
+
+[`plugins/unity/`](../plugins/unity/) is the first-party plugin for Unity
+game projects, and the reference for writing plugins: it uses every part of
+the format. It ships with the installers ([Bundled plugins](#bundled-plugins))
+and installs anywhere from
+`https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity`.
+
+With it, a Claude session in a Unity project can see and change the open
+scene through **Unity MCP**, and ▶ Run can open the project in its Editor,
+enter Play mode, build a player and run the tests. Everything goes through
+the **Unity CLI** (`unity`, 1.0 since November 2026), which installs
+Editors, opens, builds and tests projects, and is the MCP server: its
+`unity mcp` command replaces the deprecated MCP server of the AI Assistant
+package.
+
+```
+plugins/unity/
+  plugin.toml                     detect, requires, run modules
+  claude/                         the Claude Code plugin (--plugin-dir)
+    .claude-plugin/plugin.json    named "vibe-unity"
+    .mcp.json                     the Unity MCP server: unity mcp --tool-groups
+    skills/unity-project/SKILL.md Unity conventions for Claude
+  scripts/unity.ps1               Windows helper (PowerShell 5.1)
+  scripts/unity.sh                Linux/macOS helper (sh)
+  templates/unity.gitignore       Unity's .gitignore
+  templates/unity.gitattributes   Git LFS rules for binary assets
+```
+
+### How it uses each part
+
+**`[detect]`**: `ProjectSettings/ProjectVersion.txt`, which every Unity
+project has; Settings → Plugins then offers to enable the plugin.
+
+**`[[requires]]`** (Settings → Server setup, under "unity"):
+
+| Requirement | Check | Install (Windows / macOS / Linux) |
+|---|---|---|
+| Unity CLI | `unity --version` | `winget install --id Unity.CLI` / `brew install --cask unity-cli` / `curl -fsSL https://unity.com/install.sh \| bash` |
+| Unity Hub (sign in and license) | its install path | `winget install --id Unity.UnityHub` / `brew install --cask unity-hub` / `unity hub install` |
+| Unity Editor (the versions your projects use) | `scripts/unity.ps1 check` (PowerShell) or `scripts/unity.sh check` (sh), whichever runs | `unity.ps1 install` / `unity.sh install` |
+| Git LFS | `git lfs version` | `winget install --id GitHub.GitLFS` / `brew install git-lfs` / `apt-get install git-lfs` |
+
+The Editor check is why checks get `VIBE_PROJECTS`: it reads
+`m_EditorVersion` from each enabled project's `ProjectVersion.txt`, asks
+`unity editors path <version>` whether it's installed (exit 11 when not),
+and prints the versions it found ("Unity Editor 6000.3.7f1 installed"), or
+fails listing the missing ones. **Install** runs `unity install <version> -c
+<changeset>` for each missing one (the changeset from
+`m_EditorVersionWithRevision`), in a setup terminal, so the Editor's terms
+prompt (if any) can be answered. Both scripts are in `any_of`: on Windows
+the PowerShell one runs (`sh` is usually not on the `PATH`, and the sh
+script refuses to run on Windows); elsewhere `powershell` isn't there and
+`sh` runs.
+
+**`claude_plugin`**: `claude/.mcp.json` registers the Unity MCP server:
+
+```json
+{ "mcpServers": { "unity": { "type": "stdio", "command": "unity", "args": ["mcp", "--tool-groups"] } } }
+```
+
+`--tool-groups` gives one tool per command group (`scene`, `gameobject`,
+`asset`, `console`, `editor_playmode`, `test`...) instead of ~180, which is
+what `unity mcp configure` writes too. There is no `--project-path`: Claude
+starts the server in the session's worktree, and `unity mcp` drives the
+running Editor whose project contains its folder (the worktree's own
+Editor; worktrees live under the projects root, not inside another
+checkout, so no other Editor matches). The Claude plugin is named
+`vibe-unity`, not `unity`, so it doesn't clash with Unity's own Claude Code
+plugin (`unity@claude-plugins-official`, skills only), which can be used
+next to it. Tools are `mcp__plugin_vibe-unity_unity__<group>`. The
+`unity-project` skill tells Claude the Unity rules: open the Editor first,
+the Pipeline package, never hand-edit `.meta` files or scenes/prefabs (use
+the tools), one `MonoBehaviour` per file, assembly definitions, recompile
+and read the Console, Play mode and tests.
+
+**`[[run_module]]`**, all `run_on = "host"` (offered when Vibe IDE is
+connected to a daemon on the same computer). Projects without a
+`.vibe/run.toml` get the suggested targets:
+
+| Target | Module | Runs |
+|---|---|---|
+| `editor` | `unity-editor` | `unity.sh open` / `unity.ps1 open`: checks the project's Editor version is installed, starts that Editor on the worktree, and waits until it's ready (`unity wait ready`, when the project has the Pipeline package) |
+| `play` | `unity-play` | `unity command --project-path {worktree} editor.playmode start` in the open Editor |
+| `build` | `unity-build` | `unity build {worktree} --target <build_target> --output <output>`; `auto` (the default) is this OS's desktop player into `Builds/<target>/<productName>` |
+| `tests` | `unity-test` | `unity test {worktree} --mode EditMode --output Logs/test-results.xml` (`mode`, `results` are parameters); the results print in the run's log |
+| `git-setup` | `unity-git-setup` | adds what's missing from Unity's `.gitignore` and the Git LFS rules (`.gitattributes`), and `git lfs install --local` |
+| (not suggested) | `unity-pipeline` | `unity pipeline install --project-path {worktree}`: adds `com.unity.pipeline` (needs `unity auth login` first) |
+
+The Editor launch is the reason for [per-shell commands](#run_module): it
+needs PowerShell on Windows and `sh` elsewhere. It is also why `editor`
+**starts the Editor outside the run**: a session has one run at a time, and
+starting the next one (Play, Build...) stops the previous run with
+everything it started. So the helper starts the Editor on its own
+(Windows: through WMI, `Win32_Process.Create`, which is outside the run's
+Job Object; macOS: `open -n -a <Unity.app> --args -projectPath`; Linux:
+`setsid -f`), falling back to `unity open`; the `editor` run ends once the
+Editor is up, and the Editor stays open until you close it. `play` then
+works in it; `build` and `tests` start their own batch-mode Editor, which
+Unity refuses while the project is open in another one: close the Editor
+first, or ask Claude to run the tests in the open Editor (`test` tool).
+
+Other targets are plain `.vibe/run.toml` entries using the modules:
+
+```toml
+[[target]]
+name = "pipeline"
+module = "unity-pipeline"
+
+[[target]]
+name = "playmode-tests"
+module = "unity-test"
+mode = "PlayMode"
+results = "Logs/playmode-results.xml"
+
+[[target]]
+name = "windows-build"
+module = "unity-build"
+build_target = "StandaloneWindows64"
+output = "Builds/Windows/MyGame.exe"
+```
+
+**Git hygiene** is a Run target (`git-setup`) rather than a Setup action:
+Setup's actions are per machine, while `.gitignore` and `.gitattributes`
+belong to a project, and as a run in the session's worktree the changes show
+up in its diff for review and commit like any other. Files committed before
+keep their old form; moving them into LFS rewrites history (`git lfs
+migrate`), which the target doesn't do.
+
+### Open questions, answered
+
+- **Does Unity MCP need the Editor open?** Yes. `unity mcp` starts without
+  an Editor, but then lists only one tool, `unity-cli-status`, which says
+  why the Editor's tools are missing. When an Editor opens the project it
+  connects and the tools appear (MCP `tools/list_changed`), without
+  restarting the session. The Editor also needs the **Unity Pipeline
+  package** (`com.unity.pipeline`, Unity 6.0 or later): `unity projects
+  create` adds it to new projects; older ones get it from the `pipeline`
+  target or `unity pipeline install`. So: run **editor** before asking
+  Claude to work in the scene.
+- **Worktrees and `Library/`:** each session worktree is its own Unity
+  project folder with its own `Library/` cache, so the first `editor` run
+  in a new session imports the whole project (slow on big projects). The
+  Unity CLI's own guidance for worktrees is the same model: one Editor per
+  worktree, each call pinned to its own project. Not solved here; a
+  Unity Accelerator (`UNITY_ACCELERATOR`, a local cache server) makes
+  re-imports much faster, and copying `Library/` from the main checkout into
+  a new worktree, or a "one session at a time in the main checkout" mode,
+  are possible follow-ups.
+
+### What is verified, and what isn't
+
+Checked against Unity's documentation (docs.unity.com/en-us/unity-cli, CLI
+1.3.0, December 2026) and Unity's `unity-cli` agent skill: `unity mcp` and
+its `--tool-groups`, the target resolver (`--project-path`, else the
+Editor whose project holds the current folder), `unity open` (and that its
+`--wait` isn't supported on Windows), `unity editors path` (exit 11 when not
+installed), `unity install <version> -c <changeset>`, `unity build --target
+--output`, `unity test --mode --output` (exit 8 when tests fail), `unity
+command editor.playmode start`, `unity wait ready`, `unity pipeline
+install`, the winget ids `Unity.CLI` and `Unity.UnityHub`, and the Homebrew
+casks `unity-cli` and `unity-hub`.
+
+Not verified (this was written on a Linux server with no Unity):
+
+- `unity.ps1` hasn't run anywhere yet (no PowerShell here); `unity.sh` is
+  tested against a fake `unity` (`crates/vibe-plugin/tests/unity_scripts.rs`).
+- The exact output of `unity editors path`: the helpers take the first line
+  that names an existing path, then fall back to the Hub's default folders
+  (`C:\Program Files\Unity\Hub\Editor\<version>`,
+  `/Applications/Unity/Hub/Editor/<version>`, `~/Unity/Hub/Editor/<version>`).
+- That an Editor started through WMI on Windows shows its window and
+  licenses normally, and that `unity open` (the fallback) leaves the Editor
+  running when the next run stops the `editor` run.
+- That Setup's `PATH` lookup finds `unity.exe` when the CLI is installed
+  from winget (an MSIX app execution alias in
+  `%LOCALAPPDATA%\Microsoft\WindowsApps`). If the CLI shows as missing
+  after installing, restart Vibe IDE (the daemon's `PATH`), or install it
+  with Unity's script instead: `irm https://unity.com/install.ps1 | iex`.
+- That Claude Code picks up the tools when the Editor connects after the
+  session started (`tools/list_changed`). If not, `/mcp` → reconnect
+  `plugin:vibe-unity:unity`.
+
+### Manual test on Windows
+
+The end-to-end check (issue #43, task 6), on a Windows PC with Vibe IDE in
+local mode ("This computer"):
+
+1. Install this build of Vibe IDE and start it. Settings → Plugins lists
+   **unity** as installed (from `...\Vibe IDE\plugins\unity`).
+2. Make a new Unity project: in PowerShell, `unity auth login`, then
+   `unity projects create MyGame --no-cloud` (it adds the Pipeline
+   package), then `cd MyGame; git init; git add -A; git commit -m init`.
+   (Unity Hub's New project works too; then run the `pipeline` target in
+   step 6.)
+3. Add the folder as a project in Vibe IDE. Settings → Plugins offers to
+   enable the Unity plugin ("This looks like a Unity project"): enable it,
+   and commit `.vibe/plugins.toml` in the main checkout.
+4. Settings → Server setup: the **unity** card shows Unity CLI, Unity Hub,
+   Unity Editor (the project's version, e.g. "Unity Editor 6000.3.7f1
+   installed") and Git LFS. Install whatever is red; sign in to Unity Hub
+   if it asks for a license.
+5. Start a Claude session on the project. `/mcp` lists
+   `plugin:vibe-unity:unity`; `/skills` (or asking "what Unity skill do you
+   have?") shows `unity-project`.
+6. ▶ Run → **editor**: the project's Editor opens on the session's worktree
+   (the first import takes a while), and the run ends with "The Editor is
+   ready".
+7. Ask Claude: "Build a small scene: a ground plane, a cube that rotates
+   with a script, a light and a camera looking at it; save it as
+   Assets/Scenes/Main.unity and add it to the build settings". Watch the
+   Editor change; check Claude used the `mcp__plugin_vibe-unity_unity__*`
+   tools, didn't hand-edit the `.unity` file, and the Console has no errors.
+8. ▶ Run → **play**: the Editor enters Play mode and the cube spins. Leave
+   Play mode in the Editor.
+9. Close the Editor (save the scene), then ▶ Run → **build**: a player is
+   built into `Builds\StandaloneWindows64\MyGame.exe`; run it.
+10. ▶ Run → **tests** (Editor closed): runs the EditMode tests and prints
+    the results (ask Claude for one small EditMode test first, so there is
+    something to run; note what `unity test` does with none).
+11. ▶ Run → **git-setup**: `.gitignore` and `.gitattributes` show up in the
+    session's changes; `git lfs env` in the worktree shows LFS on.
+12. Note anything that didn't work as written above, especially the items
+    under "What isn't verified".
