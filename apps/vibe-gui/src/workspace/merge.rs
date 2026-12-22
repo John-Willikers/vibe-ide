@@ -10,7 +10,9 @@
 //! session's branch) and polls `PrStatus` every
 //! [`PR_POLL_INTERVAL`] while open, with "Merge PR (squash)". Failed
 //! GitHub Actions checks can be re-run from there (`ActionControl` with
-//! `RerunFailed`, once per workflow run).
+//! `RerunFailed`, once per workflow run), or handed to the session's agent
+//! with **Fix with AI** (the failed jobs' log tails via `ActionLog`, sent
+//! as a message right away).
 //!
 //! Every async result checks the workspace generation and the panel's
 //! own id, so a reply for a closed (or reopened) panel is dropped.
@@ -89,6 +91,8 @@ pub(super) struct MergePanel {
     pub(super) poll: Option<Task<()>>,
     /// Actions run ids with a re-run request in flight.
     pub(super) rerunning: Vec<u64>,
+    /// **Fix with AI** in flight (reading logs, then sending).
+    pub(super) fixing: bool,
 }
 
 impl MergePanel {
@@ -152,6 +156,7 @@ impl Workspace {
             ending: false,
             poll: None,
             rerunning: Vec::new(),
+            fixing: false,
         });
         self.load_merge_preview(cx);
         cx.notify();
@@ -525,6 +530,101 @@ impl Workspace {
                 }
                 if !errors.is_empty() {
                     this.toast_later(format!("Re-run failed: {}", errors.join("; ")), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// **Fix with AI**: read the log tails of the failed Actions jobs (a
+    /// few), build one prompt and send it to the session's agent right
+    /// away, then bring the session's view to the front. A log that can't
+    /// be read is noted in the prompt; the send still happens.
+    pub(super) fn fix_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let project_id = self.project.id.clone();
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        let Stage::Pr {
+            status: Some(pr), ..
+        } = &p.stage
+        else {
+            return;
+        };
+        if p.fixing || !rules::any_failed(&pr.checks) {
+            return;
+        }
+        let pr = pr.clone();
+        p.fixing = true;
+        let (id, session_id) = (p.id, p.session_id.clone());
+        // `request` sends right away: the log reads go out together.
+        let reads: Vec<_> = rules::fix_log_jobs(&pr.checks)
+            .into_iter()
+            .map(|(name, job_id)| {
+                let fut = b.request(ClientMsg::ActionLog {
+                    project_id: project_id.clone(),
+                    job_id,
+                });
+                (name, fut)
+            })
+            .collect();
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut logs = Vec::new();
+            let mut unread = 0;
+            for (name, fut) in reads {
+                match fut.await {
+                    Ok(ServerMsg::ActionLog { text, .. }) => logs.push((name, text)),
+                    Ok(other) => {
+                        log::warn!("ActionLog for {name}: unexpected reply {other:?}");
+                        unread += 1;
+                    }
+                    Err(e) => {
+                        log::warn!("ActionLog for {name}: {}", error_text(&e));
+                        unread += 1;
+                    }
+                }
+            }
+            let prompt = rules::fix_checks_prompt(&pr, &logs);
+            let failed = pr
+                .checks
+                .iter()
+                .filter(|c| rules::check_tone(c) == CheckTone::Fail)
+                .count();
+            let sent = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) || this.panel_mut(id).is_none() {
+                    return None;
+                }
+                let Some(view) = this.session_views.get(&session_id).cloned() else {
+                    if let Some(p) = this.panel_mut(id) {
+                        p.fixing = false;
+                    }
+                    this.toast_later("The session's view isn't open.", cx);
+                    cx.notify();
+                    return None;
+                };
+                // The session comes to the front so the user watches it work.
+                this.select_session(session_id.clone(), cx);
+                Some(view.update(cx, |v, cx| v.submit_to_agent(prompt, cx)))
+            });
+            let Ok(Some(sent)) = sent else { return };
+            let result = sent.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                if let Some(p) = this.panel_mut(id) {
+                    p.fixing = false;
+                }
+                match result {
+                    Ok(()) => this.toast_success_later(rules::fix_checks_toast(failed, unread), cx),
+                    Err(e) => this.toast_later(format!("Fix with AI: {e}"), cx),
                 }
                 cx.notify();
             });
@@ -1167,6 +1267,7 @@ impl Workspace {
             .as_ref()
             .map(|p| p.rerunning.clone())
             .unwrap_or_default();
+        let fixing = self.merge_panel.as_ref().is_some_and(|p| p.fixing);
         let theme = cx.theme();
         let link = url.to_string();
         let label = match rules::pr_number(url) {
@@ -1277,6 +1378,23 @@ impl Workspace {
                                             .text_color(theme.muted_foreground)
                                             .child(rules::checks_summary(&s.checks)),
                                     )
+                                    .when(open && rules::any_failed(&s.checks), |el| {
+                                        el.child(
+                                            Button::new("merge-pr-fix-checks")
+                                                .xsmall()
+                                                .primary()
+                                                .icon(Lucide::Sparkles)
+                                                .label("Fix with AI")
+                                                .tooltip(
+                                                    "Send the failed checks and their logs to the session's agent",
+                                                )
+                                                .loading(fixing)
+                                                .disabled(fixing)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.fix_checks(cx)
+                                                })),
+                                        )
+                                    })
                                     .when(!failed.is_empty(), |el| {
                                         let runs = failed.clone();
                                         el.child(

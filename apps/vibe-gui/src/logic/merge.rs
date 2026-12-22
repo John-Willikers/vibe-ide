@@ -409,9 +409,10 @@ pub fn fix_checks_prompt(pr: &PrStatus, logs: &[(String, String)]) -> String {
                 }
             }
             _ if read => notes.push(format!("- `{}`: its log couldn't be read.", c.name)),
-            _ if c.job_id.is_some() => {
-                notes.push(format!("- `{}`: log not included (too many failures).", c.name))
-            }
+            _ if c.job_id.is_some() => notes.push(format!(
+                "- `{}`: log not included (too many failures).",
+                c.name
+            )),
             _ => notes.push(format!(
                 "- `{}`: not a GitHub Actions job, no log available.",
                 c.name
@@ -433,12 +434,19 @@ pub fn fix_checks_prompt(pr: &PrStatus, logs: &[(String, String)]) -> String {
     m
 }
 
-/// The toast once the failed checks went to the agent.
-pub fn fix_checks_toast(n: usize) -> String {
-    match n {
-        1 => "Sent 1 failed check to the agent".into(),
-        n => format!("Sent {n} failed checks to the agent"),
+/// The toast once `n` failed checks went to the agent, `unread` of their
+/// logs missing.
+pub fn fix_checks_toast(n: usize, unread: usize) -> String {
+    let mut m = format!(
+        "Sent {} to the agent",
+        plural(n as u32, "failed check", "failed checks")
+    );
+    match unread {
+        0 => {}
+        1 => m.push_str(" (1 log couldn't be read)"),
+        u => m.push_str(&format!(" ({u} logs couldn't be read)")),
     }
+    m
 }
 
 /// "2 passed · 1 failed · 1 pending", or "No checks".
@@ -769,7 +777,11 @@ mod tests {
         assert!(!any_failed(&checks[..1]));
         assert_eq!(
             fix_log_jobs(&checks),
-            [("a".to_string(), 20), ("b".to_string(), 30), ("c".to_string(), 40)]
+            [
+                ("a".to_string(), 20),
+                ("b".to_string(), 30),
+                ("c".to_string(), 40)
+            ]
         );
     }
 
@@ -783,7 +795,9 @@ mod tests {
         assert!(tail.starts_with("line 251\n"));
         assert!(tail.ends_with("line 400"));
         // Few but huge lines: the byte cap wins, on a line start.
-        let wide: String = (1..=20).map(|i| format!("{i:>2}{}\n", "x".repeat(2000))).collect();
+        let wide: String = (1..=20)
+            .map(|i| format!("{i:>2}{}\n", "x".repeat(2000)))
+            .collect();
         let tail = log_tail(&wide);
         assert!(tail.len() <= FIX_LOG_BYTES);
         assert!(tail.ends_with(&"x".repeat(10)));
@@ -840,8 +854,16 @@ mod tests {
 
     #[test]
     fn fix_checks_toasts() {
-        assert_eq!(fix_checks_toast(1), "Sent 1 failed check to the agent");
-        assert_eq!(fix_checks_toast(2), "Sent 2 failed checks to the agent");
+        assert_eq!(fix_checks_toast(1, 0), "Sent 1 failed check to the agent");
+        assert_eq!(fix_checks_toast(2, 0), "Sent 2 failed checks to the agent");
+        assert_eq!(
+            fix_checks_toast(3, 1),
+            "Sent 3 failed checks to the agent (1 log couldn't be read)"
+        );
+        assert_eq!(
+            fix_checks_toast(3, 2),
+            "Sent 3 failed checks to the agent (2 logs couldn't be read)"
+        );
     }
 
     fn status(state: PrState, mergeable: PrMergeable) -> PrStatus {
