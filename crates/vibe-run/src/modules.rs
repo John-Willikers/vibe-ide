@@ -1150,6 +1150,33 @@ suggest = "Build"
         );
     }
 
+    /// `plugins/unity`: the parameters (and defaults) the Run view's
+    /// "Ask the agent" prompt lists.
+    #[test]
+    fn the_unity_modules_list_their_parameters() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/unity");
+        let p = vibe_plugin::Plugin::load(&dir).unwrap();
+        let m = Modules::with_plugins([&p]);
+        let params = |name: &str| {
+            m.plugin_modules()
+                .iter()
+                .find(|d| d.spec.name == name)
+                .unwrap()
+                .params_with_defaults()
+                .unwrap()
+        };
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(params("unity-play"), [("scene".to_string(), s(""))]);
+        assert_eq!(
+            params("unity-build"),
+            [
+                ("build_target".to_string(), s("auto")),
+                ("output".to_string(), s("auto"))
+            ]
+        );
+        assert_eq!(params("unity-editor"), []);
+    }
+
     /// `plugins/unity`: its suggested targets plan on both host shells.
     #[test]
     fn the_unity_plugin_runs() {

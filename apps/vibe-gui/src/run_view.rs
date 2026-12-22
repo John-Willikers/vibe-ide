@@ -41,17 +41,6 @@ pub enum RunViewEvent {
     Error(String),
 }
 
-/// The prompt **Set up Run** sends when the repo has no profile.
-const SETUP_PROMPT: &str = "Please add a `.vibe/run.toml` to this repo so Vibe IDE's Run button can build and run it. \
-Format: one or more `[[target]]` tables with `name` (only letters, digits, `-`, `_` and `.`; no spaces), optional `module` (\"command\" or \"cargo\"), `run_on` \
-(\"server\": runs in a Docker container on the server, or \"client\": built on the server and the `artifacts` \
-are shipped to my machine and the first one is launched, or \"host\": `build` and `run` run straight on the daemon's machine \
-in the worktree, without a container, for GUI tools; no `image`, `setup` or `ports` then), `image` (Docker image), `setup` (commands baked into \
-the image as root), `build` and `run` (shell commands run in /work, the worktree), `ports` \
-(`[{ port = 3000, path = \"/\", label = \"App\" }]`; servers must listen on 0.0.0.0), `env`, `artifacts`, `args`. \
-The cargo module takes `package`, `bin`, `triple`, `profile`, `features` instead of build/run. Pick what fits \
-this project, then tell me what you chose.";
-
 /// A forwarded port.
 struct Tunnel {
     local: u16,
@@ -656,6 +645,27 @@ impl RunView {
                     .disabled(!connected)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
+            .when(
+                logic::ask_agent(self.profile.as_ref()) == Some(logic::AskAgent::AddTarget),
+                |el| {
+                    el.child(
+                        Button::new("run-add-target")
+                            .small()
+                            .ghost()
+                            .icon(Lucide::Sparkles)
+                            .label("Ask the agent to add a target")
+                            .tooltip(
+                                "Puts what the agent needs to know about Run targets in \
+                                 the chat, for you to say what to run",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &this.profile {
+                                    cx.emit(RunViewEvent::SendToAgent(logic::add_target_prompt(p)))
+                                }
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("run-send-agent")
                     .small()
@@ -706,8 +716,10 @@ impl RunView {
                             .primary()
                             .icon(Lucide::Sparkles)
                             .label("Ask the agent to set it up")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(RunViewEvent::SendToAgent(SETUP_PROMPT.into()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &this.profile {
+                                    cx.emit(RunViewEvent::SendToAgent(logic::setup_prompt(p)))
+                                }
                             })),
                     )
                     .into_any_element(),
