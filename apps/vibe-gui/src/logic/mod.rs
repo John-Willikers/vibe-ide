@@ -5,7 +5,8 @@
 //! files and the file view), [`explorer`] (the lazy directory tree),
 //! [`keymap`] (commands and key bindings), [`fuzzy`] (palette matching),
 //! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets),
-//! [`plan`] (the issue planner: Plan tab and Issues view).
+//! [`plan`] (the issue planner: Plan tab and Issues view), [`usage`] (the
+//! usage meter: pill, limits drop-down and Settings → Usage).
 
 pub mod agents;
 pub mod crawl;
@@ -21,6 +22,7 @@ pub mod run;
 pub mod sessions;
 pub mod setup;
 pub mod updates;
+pub mod usage;
 
 use chrono::{DateTime, Datelike, TimeZone};
 use vibe_proto::ProjectInfo;
