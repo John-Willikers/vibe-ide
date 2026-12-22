@@ -460,14 +460,38 @@ fn home() -> Result<PathBuf> {
     dirs::home_dir().ok_or_else(|| ConfigError::Invalid("cannot determine home directory".into()))
 }
 
-/// Expand a leading `~` or `~/`; other paths are returned unchanged.
+/// Expand a leading `~` or `~/` (also `~\\` on Windows); other paths are
+/// returned unchanged.
 fn expand_tilde(p: &str) -> Result<PathBuf> {
+    let rest = p
+        .strip_prefix("~/")
+        .or_else(|| p.strip_prefix("~\\").filter(|_| cfg!(windows)));
     if p == "~" {
         home()
-    } else if let Some(rest) = p.strip_prefix("~/") {
+    } else if let Some(rest) = rest {
         Ok(home()?.join(rest))
     } else {
         Ok(PathBuf::from(p))
+    }
+}
+
+/// The same defaults on every platform: `~/.vibe` and `~/vibed`, `~` being
+/// `%USERPROFILE%` on Windows.
+#[cfg(test)]
+mod default_dirs_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_live_in_the_home_dir() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(Config::default_state_dir().unwrap(), home.join(".vibe"));
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::parse(tmp.path(), "").unwrap();
+        assert_eq!(config.projects_root, home.join("vibed"));
+        assert_eq!(expand_tilde("~/x").unwrap(), home.join("x"));
+        if cfg!(windows) {
+            assert_eq!(expand_tilde(r"~\x").unwrap(), home.join("x"));
+        }
     }
 }
 
