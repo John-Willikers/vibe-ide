@@ -17,6 +17,7 @@
 //! [`PlanFile`] so both writers apply them the same way.
 
 pub mod body;
+pub mod checklist;
 pub mod publish;
 pub mod store;
 
