@@ -52,6 +52,7 @@ use vibe_proto::{AgentEvent, ChatEvent, ContentBlock, SessionStatus};
 
 use crate::chat::{AcpNotice, ChatRuntime};
 use crate::error::{CoreError, Result};
+use crate::proctree::{self, Signal, Tree};
 use map::{AcpMapper, Mapped};
 
 /// The session's ACP state in its state dir.
@@ -123,7 +124,7 @@ pub struct AcpRuntime {
     exited: Condvar,
     /// Process groups of every agent process started; see
     /// `ChatRuntime::groups`.
-    groups: Mutex<Vec<u32>>,
+    groups: Mutex<Vec<Tree>>,
     /// Permission requests waiting for the user: request id -> answer
     /// (`None`: the turn was cancelled).
     permissions: Mutex<HashMap<String, oneshot::Sender<Option<bool>>>>,
@@ -254,8 +255,9 @@ impl AcpRuntime {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .env("VIBE_SESSION_ID", &self.session_id)
-            .process_group(0)
             .kill_on_drop(false);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for k in crate::agent_env::PARENT_SESSION_ENV {
             cmd.env_remove(k);
         }
@@ -277,8 +279,20 @@ impl AcpRuntime {
                 ))
             })?
         };
-        if let Some(pid) = child.id() {
-            lock(&self.groups).push(pid);
+        #[cfg(unix)]
+        let tree = child
+            .id()
+            .map(|pid| Ok::<_, std::io::Error>(Tree::group(pid)));
+        #[cfg(windows)]
+        let tree = child.raw_handle().map(Tree::job);
+        match tree {
+            Some(Ok(t)) => lock(&self.groups).push(t),
+            Some(Err(e)) => {
+                let mut child = child;
+                let _ = child.start_kill();
+                return Err(e.into());
+            }
+            None => {}
         }
         inner.generation += 1;
         let generation = inner.generation;
@@ -299,7 +313,7 @@ impl AcpRuntime {
                 me.finish(generation, result);
             });
         if let Err(e) = spawned {
-            self.signal_groups(libc::SIGKILL);
+            self.signal_groups(Signal::Kill);
             lock(&self.inner).proc = None;
             self.exited.notify_all();
             self.set_status(SessionStatus::Idle);
@@ -361,7 +375,7 @@ impl AcpRuntime {
         if self.close() {
             self.wait_stopped(Instant::now() + STOP_EOF_GRACE);
         }
-        for sig in [libc::SIGHUP, libc::SIGKILL] {
+        for sig in [Signal::Hangup, Signal::Kill] {
             self.signal_groups(sig);
             if self.wait_all_gone(Instant::now() + STOP_SIGNAL_GRACE) {
                 return Ok(());
@@ -379,13 +393,13 @@ impl AcpRuntime {
     /// Like [`stop`](Self::stop) without waiting (daemon shutdown).
     pub fn hangup(&self) {
         self.close();
-        self.signal_groups(libc::SIGHUP);
+        self.signal_groups(Signal::Hangup);
     }
 
     /// After [`hangup`](Self::hangup): wait up to `deadline`, then SIGKILL.
     pub fn reap(&self, deadline: Instant) {
         if !self.wait_all_gone(deadline) {
-            self.signal_groups(libc::SIGKILL);
+            self.signal_groups(Signal::Kill);
             self.wait_all_gone(Instant::now() + STOP_SIGNAL_GRACE);
         }
     }
@@ -404,8 +418,8 @@ impl AcpRuntime {
         }
     }
 
-    fn signal_groups(&self, sig: libc::c_int) {
-        crate::pty::signal_groups(&mut lock(&self.groups), sig);
+    fn signal_groups(&self, sig: Signal) {
+        proctree::signal(&mut lock(&self.groups), sig);
     }
 
     fn wait_stopped(&self, deadline: Instant) -> bool {
@@ -429,7 +443,7 @@ impl AcpRuntime {
             return false;
         }
         loop {
-            self.signal_groups(0);
+            self.signal_groups(Signal::Probe);
             if lock(&self.groups).is_empty() {
                 return true;
             }
@@ -490,13 +504,13 @@ impl AcpRuntime {
                 match tokio::time::timeout(STOP_EOF_GRACE, child.wait()).await {
                     Ok(Ok(s)) => status = Some(s),
                     _ => {
-                        self.signal_groups(libc::SIGHUP);
+                        self.signal_groups(Signal::Hangup);
                         if let Ok(Ok(s)) =
                             tokio::time::timeout(STOP_SIGNAL_GRACE, child.wait()).await
                         {
                             status = Some(s);
                         } else {
-                            self.signal_groups(libc::SIGKILL);
+                            self.signal_groups(Signal::Kill);
                             status = child.wait().await.ok();
                         }
                     }

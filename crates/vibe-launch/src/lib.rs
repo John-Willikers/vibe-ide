@@ -19,6 +19,11 @@ use std::thread;
 /// logs to it instead of its log file).
 pub const RUN_ENV: &str = "VIBE_RUN";
 
+/// A Job Object that kills its processes when closed (Windows); `vibed`
+/// uses it to stop agents with everything they started.
+#[cfg(windows)]
+pub use windows::Job;
+
 /// Receives output chunks (stdout and stderr interleaved), on reader
 /// threads.
 pub type OnOutput = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -146,8 +151,9 @@ mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
 
     /// A Job Object that kills its processes when closed.
@@ -182,8 +188,14 @@ mod windows {
         }
 
         pub fn assign(&self, child: &Child) -> io::Result<()> {
+            self.assign_handle(child.as_raw_handle())
+        }
+
+        /// Put the process with this (valid, open) handle in the job. Its
+        /// children started from then on join the job too.
+        pub fn assign_handle(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> {
             // SAFETY: both handles are valid for the call.
-            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+            let ok = unsafe { AssignProcessToJobObject(self.0, process as HANDLE) };
             if ok == 0 {
                 Err(io::Error::last_os_error())
             } else {
@@ -191,10 +203,30 @@ mod windows {
             }
         }
 
+        /// Kill every process in the job.
         pub fn terminate(&self) {
             // SAFETY: valid job handle.
             unsafe {
                 TerminateJobObject(self.0, 1);
+            }
+        }
+
+        /// How many processes in the job are still running.
+        pub fn active_processes(&self) -> io::Result<u32> {
+            // SAFETY: `info` is a writable struct of the queried class.
+            unsafe {
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                let ok = QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(info.ActiveProcesses)
             }
         }
     }

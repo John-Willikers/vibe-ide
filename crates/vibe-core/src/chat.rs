@@ -38,6 +38,7 @@ use vibe_agent::chat::{StreamParser, base64_decode, base64_encode, interrupt_lin
 use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, SessionStatus};
 
 use crate::error::{CoreError, Result};
+use crate::proctree::{self, Signal, Tree};
 
 /// Chat log file in the session's state dir.
 pub const CHAT_LOG_FILE: &str = "chat.jsonl";
@@ -143,7 +144,7 @@ pub struct ChatRuntime {
     /// kept after the leader exits so `stop` still kills background jobs
     /// it left behind. Forgotten once `kill(-pgid, 0)` reports ESRCH; see
     /// the PTY's `Proc::groups` for why signalling them is safe.
-    groups: Mutex<Vec<u32>>,
+    groups: Mutex<Vec<Tree>>,
     /// Held while switching views or starting a process, so the PTY agent
     /// and the chat process never run together.
     pub(crate) op: Mutex<()>,
@@ -454,6 +455,7 @@ impl ChatRuntime {
         for (k, v) in &launch.env {
             cmd.env(k, v);
         }
+        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().map_err(|e| {
             CoreError::Io(std::io::Error::new(
@@ -461,6 +463,14 @@ impl ChatRuntime {
                 format!("starting {}: {e}", launch.command.display()),
             ))
         })?;
+        let tree = match Tree::of_child(&child) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        };
         let (stdin, stdout, stderr) = (
             child.stdin.take(),
             child.stdout.take().expect("piped"),
@@ -469,7 +479,7 @@ impl ChatRuntime {
         inner.generation += 1;
         let generation = inner.generation;
         let parser = Arc::new(Mutex::new(StreamParser::new()));
-        lock(&self.groups).push(child.id());
+        lock(&self.groups).push(tree);
         let input = match stdin.map(spawn_writer).transpose() {
             Ok(input) => input,
             Err(e) => {
@@ -524,7 +534,7 @@ impl ChatRuntime {
             .spawn(move || rt.wait_exit(generation, child, out_done, err_done, stderr_buf));
         if let Err(e) = waiter {
             // Can't watch it: don't keep it.
-            self.signal_groups(libc::SIGKILL);
+            self.signal_groups(Signal::Kill);
             lock(&self.inner).proc = None;
             self.exited.notify_all();
             return Err(e.into());
@@ -705,8 +715,8 @@ impl ChatRuntime {
 
     /// Signal every process group this session's chat processes ever
     /// had (and forget the ones that are gone); `0` just probes.
-    fn signal_groups(&self, sig: libc::c_int) {
-        crate::pty::signal_groups(&mut lock(&self.groups), sig);
+    fn signal_groups(&self, sig: Signal) {
+        proctree::signal(&mut lock(&self.groups), sig);
     }
 
     /// Wait until no process runs and no group is left, up to `deadline`.
@@ -715,7 +725,7 @@ impl ChatRuntime {
             return false;
         }
         loop {
-            self.signal_groups(0);
+            self.signal_groups(Signal::Probe);
             if lock(&self.groups).is_empty() {
                 return true;
             }
@@ -768,7 +778,7 @@ impl ChatRuntime {
         if self.close_input() {
             self.wait_stopped(Instant::now() + STOP_EOF_GRACE);
         }
-        for sig in [libc::SIGHUP, libc::SIGKILL] {
+        for sig in [Signal::Hangup, Signal::Kill] {
             self.signal_groups(sig);
             if self.wait_all_gone(Instant::now() + STOP_SIGNAL_GRACE) {
                 return Ok(());
@@ -787,14 +797,14 @@ impl ChatRuntime {
     /// stdin and SIGHUP the process groups.
     pub fn hangup(&self) {
         self.close_input();
-        self.signal_groups(libc::SIGHUP);
+        self.signal_groups(Signal::Hangup);
     }
 
     /// After [`hangup`](Self::hangup): wait up to `deadline`, then SIGKILL
     /// whatever is left.
     pub fn reap(&self, deadline: Instant) {
         if !self.wait_all_gone(deadline) {
-            self.signal_groups(libc::SIGKILL);
+            self.signal_groups(Signal::Kill);
             self.wait_all_gone(Instant::now() + STOP_SIGNAL_GRACE);
         }
     }
@@ -985,6 +995,7 @@ impl ChatLog {
             }
             let mut opts = OpenOptions::new();
             opts.create(true).append(true);
+            #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
             let mut f = opts.open(&self.path)?;
             // Start on a fresh line if the last write was torn.
@@ -1251,6 +1262,7 @@ mod tests {
 
     /// Run by `sh`, not executed: a script just written can't be exec'd
     /// while another test's fork still holds it open (`ETXTBSY`).
+    #[cfg(unix)]
     fn fake(dir: &Path, script: &str) -> ChatLaunch {
         let path = dir.join("fake-claude");
         fs::write(&path, format!("{script}\n")).unwrap();
@@ -1266,15 +1278,18 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn runtime(dir: &Path) -> Arc<ChatRuntime> {
         ChatRuntime::new("s", dir.join("state"), broadcast::channel(16).0)
     }
 
+    #[cfg(unix)]
     fn alive(pid: i32) -> bool {
         // SAFETY: probe only (signal 0).
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_never_waits_on_a_process_that_doesnt_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -1290,6 +1305,7 @@ mod tests {
         assert!(!rt.is_running());
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_kills_background_jobs_that_ignore_hangup() {
         let dir = tempfile::tempdir().unwrap();
@@ -1320,6 +1336,7 @@ mod tests {
         assert!(lock(&rt.groups).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn oversized_lines_are_skipped() {
         let input = b"short\nthis line is far too long\nnext\n";
@@ -1339,6 +1356,7 @@ mod tests {
         assert_eq!(buf, b"0123456789");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rate_limits_are_announced_not_logged() {
         let dir = tempfile::tempdir().unwrap();
@@ -1399,6 +1417,7 @@ mod tests {
     }
 
     /// Waits up to 5 s for the runtime's status to become `want`.
+    #[cfg(unix)]
     fn wait_status(rt: &ChatRuntime, want: SessionStatus) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while rt.status() != want {
@@ -1407,10 +1426,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     const INIT: &str = r#"{"type":"system","subtype":"init","model":"m"}"#;
+    #[cfg(unix)]
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false}"#;
+    #[cfg(unix)]
     const TASK_DONE: &str = r#"{"type":"system","subtype":"task_notification"}"#;
 
+    #[cfg(unix)]
     #[test]
     fn a_turn_claude_starts_itself_is_working() {
         // A background task finishing makes Claude start a turn with no
@@ -1430,6 +1453,7 @@ mod tests {
         rt.stop().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_message_sent_during_a_turn_claude_started_gets_its_own_turn() {
         // The self-started turn's result must not use up the message's
@@ -1456,10 +1480,14 @@ mod tests {
         rt.stop().unwrap();
     }
 
+    #[cfg(unix)]
     const AGENTS_1: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent"}]}"#;
+    #[cfg(unix)]
     const AGENTS_0: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#;
+    #[cfg(unix)]
     const SHELL_1: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}]}"#;
 
+    #[cfg(unix)]
     #[test]
     fn background_agents_keep_the_session_working_after_the_turn() {
         // A swarm: the turn launches background agents and ends; they keep
@@ -1491,6 +1519,7 @@ mod tests {
         rt.stop().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn background_shells_dont_keep_the_session_working() {
         let dir = tempfile::tempdir().unwrap();
@@ -1504,6 +1533,7 @@ mod tests {
         rt.stop().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn hooks_cant_override_stream_status() {
         let dir = tempfile::tempdir().unwrap();

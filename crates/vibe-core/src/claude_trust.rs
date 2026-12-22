@@ -40,25 +40,37 @@ const ATTEMPTS: usize = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Claude Code's global config file: `$CLAUDE_CONFIG_DIR/.claude.json`,
-/// else `$HOME/.claude.json`.
+/// else `$HOME/.claude.json` (`%USERPROFILE%` on Windows).
 pub fn default_config_file() -> Option<PathBuf> {
     let nonempty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     if let Some(dir) = nonempty("CLAUDE_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join(".claude.json"));
     }
-    nonempty("HOME").map(|h| PathBuf::from(h).join(".claude.json"))
+    nonempty(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(|h| PathBuf::from(h).join(".claude.json"))
 }
 
 /// The keys `dir` is stored under: as given and, if different, canonical.
+/// On Windows: as given and with `/` separators (Claude's own spelling),
+/// since `canonicalize` returns `\\?\` paths no one else uses.
 fn keys(dir: &Path) -> Vec<String> {
     let mut keys = vec![dir.to_string_lossy().into_owned()];
-    if let Ok(c) = fs::canonicalize(dir) {
-        let c = c.to_string_lossy().into_owned();
-        if !keys.contains(&c) {
-            keys.push(c);
+    let mut add = |k: String| {
+        if !keys.contains(&k) {
+            keys.push(k);
         }
+    };
+    if cfg!(windows) {
+        add(keys_slashed(&dir.to_string_lossy()));
+    } else if let Ok(c) = fs::canonicalize(dir) {
+        add(c.to_string_lossy().into_owned());
     }
     keys
+}
+
+/// A Windows path with `/` separators.
+fn keys_slashed(path: &str) -> String {
+    path.replace('\\', "/")
 }
 
 fn trusted_in(v: &Value, key: &str) -> bool {
@@ -199,8 +211,11 @@ mod tests {
   "alpha": "ünïcode"
 }"#;
         fs::write(&file, original).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        }
         trust(&file, &[PathBuf::from("/repo"), PathBuf::from("/new")]).unwrap();
 
         let text = fs::read_to_string(&file).unwrap();
@@ -224,10 +239,14 @@ mod tests {
         assert_eq!(v["projects"]["/other"][TRUST_KEY], false);
         assert!(is_trusted(&file, Path::new("/repo")));
         assert!(!is_trusted(&file, Path::new("/other")));
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
         // No temp files left behind.
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 
@@ -236,6 +255,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         trust(&file, &[PathBuf::from("/repo")]).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn windows_keys_use_forward_slashes_too() {
+        assert_eq!(keys_slashed(r"C:\Users\me\repo"), "C:/Users/me/repo");
+        assert_eq!(keys_slashed("/home/u"), "/home/u");
     }
 
     #[test]
@@ -257,6 +282,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_config_is_updated_in_place() {
         let tmp = tempfile::tempdir().unwrap();
