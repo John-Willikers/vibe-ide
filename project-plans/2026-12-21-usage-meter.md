@@ -56,13 +56,14 @@
 |---|---|---|
 | M.1 | 🧩 `rate_limit_event` → `LineInfo.rate_limit` (vibe-agent) + tests | ✅ |
 | M.2 | 🛰️ vibed limits store: per-account snapshot, watch channel, `limits.json`, overage ledger | ✅ |
-| M.3 | 📜 vibed usage scanner: Claude jsonl reader, dedup, offsets, hourly buckets, price table, config | ⬜ |
-| M.4 | 📡 Protocol 14: `UsageLimits`, `GetUsageHistory`/`UsageHistory`, transport + codec tests | 🟡 (types + limits push ✅; history handler pending) |
-| M.5 | 🚦 GUI pill + drop-down (bars, resets, pace, overage, sessions working) + 90%/overage notifications | ⬜ |
-| M.6 | 📊 GUI Settings → Usage (range, tiles, chart, breakdowns, plan price) | ⬜ |
-| M.7 | ✅ Full test pass, clippy/fmt, screenshots, PR installer on the user's PC | ⬜ |
+| M.3 | 📜 vibed usage scanner: Claude jsonl reader, dedup, offsets, hourly buckets, price table, config | ✅ |
+| M.4 | 📡 Protocol 14: `UsageLimits`, `GetUsageHistory`/`UsageHistory`, transport + codec tests | ✅ |
+| M.5 | 🚦 GUI pill + drop-down (bars, resets, pace, overage, sessions working) + 90%/overage notifications | ✅ |
+| M.6 | 📊 GUI Settings → Usage (range, tiles, chart, breakdowns, plan price) | ✅ |
+| M.7 | ✅ Full test pass, clippy/fmt, screenshots, PR installer on the user's PC | 🟡 (tests + server smoke ✅; installer run on the PC is yours) |
 
 ## 🔎 Progress checks
+- 2026-12-21 22:47 CST (branch `vibe/222370f3`): ✅ usage meter feature-complete. Tasks 7–12 committed (`825e6af` GUI logic, `c35150d` scanner, `3a0d756` history handler, `0a95cd8` ntfy alerts, `fb8dba1` pill + drop-down, `96c531e` Settings → Usage, plus `scripts/usage-shot.sh`). `cargo fmt`/clippy clean; `cargo test --workspace`: 64 suites, 1157 passed, 0 failed (run with `VIBE_HOOK_*` unset — inside a Vibe session those leak into `hooked_agents_get_settings_env…`). Real smoke on the server (release): first scan of 560 MB `~/.claude/projects` 1.0 s, rescan 1.8 ms; Dec 21 UTC totals match an independent hand-sum exactly (5,704 messages, every token kind). Deviation: dedup adds per-kind deltas, because early streamed copies of a message carry a partial `output_tokens`. Known gap: a message scanned before its overage span reaches the ledger stays non-overage. Next: merge from the Vibe IDE Merge panel and try the PR installer on the PC.
 - 2026-12-21 17:40 CST: 🔀 merged master (file edits, dictation tidy, server setup; protocol 16) into this branch. Our usage messages now come after master's, and the protocol is **17**. Full workspace tests, clippy and fmt are green. Also fixed (`9a9c5af`): a session showed Idle while Claude worked on a turn it started itself after a background task.
 - 2026-12-21 16:45 CST: 🛰️ Tasks 2–5 done and reviewed. Claude's rate-limit events are parsed (empty or junk events are ignored, readings capped), the chat runtime announces them, and vibed keeps a per-account limits store (`limits.json`, overage ledger, 3 h of samples that reset with the window) and pushes `UsageLimits` to every client on connect and on change. Now on Tasks 6+7 (price table + transcript scanner).
 - 2026-12-21 15:45 CST: 🧱 Task 1 (protocol 14 types) done, spec + quality reviewed; TokenCounts math made saturating. Now on Tasks 2+3 (parse `rate_limit_event`, chat notice).
