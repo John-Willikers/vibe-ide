@@ -63,6 +63,8 @@ pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 /// Flags that run Claude Code headless for the conversation view, before
 /// the agent's own (resume) arguments, then [`chat_permission_args`].
+/// Those in [`OPTIONAL_CHAT_ARGS`] are left out for a Claude Code too old
+/// to know them (it would exit with "unknown option").
 pub const CHAT_ARGS: [&str; 9] = [
     "-p",
     "--input-format",
@@ -74,6 +76,8 @@ pub const CHAT_ARGS: [&str; 9] = [
     "--replay-user-messages",
     "--forward-subagent-text",
 ];
+/// Newer [`CHAT_ARGS`]: passed only when the agent's `--help` lists them.
+pub const OPTIONAL_CHAT_ARGS: [&str; 1] = ["--forward-subagent-text"];
 /// The MCP server (`vibed permission-mcp`) answering the chat view's
 /// permission prompts; Claude names its tool `mcp__vibe-ide__approve`.
 pub const PERMISSION_SERVER: &str = "vibe-ide";
@@ -1901,8 +1905,15 @@ impl SessionManager {
             .and_then(|h| h.command.first())
             .map(String::as_str);
         let permission_args = chat_permission_args(vibed);
+        let base: Vec<String> = CHAT_ARGS
+            .iter()
+            .filter(|a| {
+                !OPTIONAL_CHAT_ARGS.contains(a) || crate::agent_env::supports_flag(&command, a)
+            })
+            .map(|a| a.to_string())
+            .collect();
         let chat_args = |resume: bool| {
-            let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
+            let mut args = base.clone();
             args.extend(permission_args.iter().cloned());
             args.extend(spec.render_args(&r.id, resume, &r.extra_args));
             args.extend(hook_args.iter().cloned());

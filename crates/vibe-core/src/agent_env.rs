@@ -146,9 +146,52 @@ pub fn login_shell_path(timeout: Duration) -> Option<OsString> {
     parse_shell_output(&output)
 }
 
+/// How long `<program> --help` may take (see [`supports_flag`]).
+pub const HELP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether `program --help` lists `flag`. Asked once per binary (path,
+/// size and mtime: an update asks again). When the help can't be read the
+/// answer is yes, so a working agent never loses a flag over a hiccup.
+pub fn supports_flag(program: &Path, flag: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+    static HELP: OnceLock<Mutex<HashMap<Key, Option<String>>>> = OnceLock::new();
+    let meta = std::fs::metadata(program).ok();
+    let key = (
+        program.to_path_buf(),
+        meta.as_ref().map_or(0, |m| m.len()),
+        meta.and_then(|m| m.modified().ok()),
+    );
+    let cache = HELP.get_or_init(Default::default);
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let help = cached.unwrap_or_else(|| {
+        let help = run_with_timeout(Command::new(program).arg("--help"), HELP_TIMEOUT)
+            .map(|out| String::from_utf8_lossy(&out).into_owned());
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, help.clone());
+        help
+    });
+    help.is_none_or(|h| help_lists(&h, flag))
+}
+
+/// Whether help text `help` lists `flag` as an option (not as part of a
+/// longer one).
+fn help_lists(help: &str, flag: &str) -> bool {
+    help.match_indices(flag).any(|(i, _)| {
+        let after = help[i + flag.len()..].chars().next();
+        !matches!(after, Some(c) if c.is_alphanumeric() || c == '-')
+    })
+}
+
 /// Runs `cmd` with stdin closed and stderr discarded; its stdout if it
 /// exits successfully within `timeout`.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -434,6 +477,38 @@ mod tests {
         assert_eq!(parse_shell_output(b"/usr/bin:relative/bin"), None);
         assert_eq!(parse_shell_output(b""), None);
         assert_eq!(parse_shell_output(b"\xff\xfe"), None);
+    }
+
+    #[test]
+    fn help_lists_whole_flags_only() {
+        let help = "  --verbose   more\n  --forward-subagent-text   Forward subagent text\n";
+        assert!(help_lists(help, "--forward-subagent-text"));
+        assert!(help_lists(help, "--verbose"));
+        assert!(!help_lists(help, "--forward-subagent"));
+        assert!(!help_lists(help, "--replay-user-messages"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supports_flag_asks_the_program_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent");
+        let count = dir.path().join("count");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho x >> {}\necho '  --new-flag  yes'\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(supports_flag(&exe, "--new-flag"));
+        assert!(!supports_flag(&exe, "--other-flag"));
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+        // Help that can't be read: keep the flag.
+        assert!(supports_flag(&dir.path().join("missing"), "--other-flag"));
     }
 
     #[test]
