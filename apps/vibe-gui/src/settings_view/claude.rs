@@ -52,6 +52,7 @@ pub struct ClaudePane {
     /// The model picker, rebuilt when its entries change.
     model_select: Option<Entity<SelectState<Vec<SharedString>>>>,
     model_items: Vec<String>,
+    model_sub: Option<Subscription>,
     /// The free-text model field ("Other…").
     custom_model: Option<Entity<InputState>>,
     custom_open: bool,
@@ -204,7 +205,7 @@ impl SettingsView {
         );
         self.claude.model_select = Some(state.clone());
         self.claude.model_items = items;
-        self.claude.subs.push(sub);
+        self.claude.model_sub = Some(sub);
         state
     }
 
