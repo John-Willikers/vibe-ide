@@ -29,5 +29,7 @@ pub use chat::{AcpNotice, ChatNotice};
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use projects::ProjectManager;
-pub use sessions::{Attachment, CreateOpts, FilesSummary, HookSetup, MergeState, SessionManager};
+pub use sessions::{
+    Attachment, CreateOpts, FilesSummary, HookSetup, MergeState, SessionManager, new_session_id,
+};
 pub use socket::{prepare_socket_path, socket_path};

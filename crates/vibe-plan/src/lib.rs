@@ -16,6 +16,8 @@
 //! The draft rules (ids, "dirty" after a publish, reparenting) live on
 //! [`PlanFile`] so both writers apply them the same way.
 
+pub mod body;
+pub mod publish;
 pub mod store;
 
 pub use store::{PlanFile, PlanStore, ThreadStore, blank_draft, now};

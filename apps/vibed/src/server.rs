@@ -575,6 +575,12 @@ impl Server {
             let runs = Arc::clone(&state.runs);
             tokio::task::spawn_blocking(move || runs.startup());
         }
+        {
+            // Spikes an earlier daemon left marked running (their agents
+            // died with it).
+            let plans = state.plans.clone();
+            tokio::task::spawn_blocking(move || crate::plans::startup(&plans));
+        }
         let watch_task = watch_events.map(|rx| {
             // Bridge the watcher's std channel into tokio. The thread ends
             // when the watcher (owned by `state`) is dropped.

@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Visual check of the issue planner (Plan tab and Issues view) under Xvfb,
+# against a throwaway daemon, the fake `claude` (scripts/fake-claude-stream.py)
+# and a fake `gh` that is never logged in. Nothing talks to GitHub.
+#
+# usage: scripts/plan-shot.sh [OUT_DIR]        (default: ./shots/plan)
+#
+# Steps: open the demo project, switch the header to Plan, drop two ideas
+# in the inbox, "Plan it" on one (a Plan thread starts; the fake answers
+# in its chat). The fake can't call the planner tools, so the thread's
+# drafts and spikes are seeded by writing its plan.json (an epic with two
+# children, a published note changed since, a proposed spike and a done
+# one), then the thread is re-selected (GetPlan). Then a draft is opened
+# in the editor, the Issues view shows a seeded issues cache (an epic with
+# children, a blocked issue), Start… on the epic asks one session or one
+# per child, "one session" starts it (its tab shows #N), and Refresh hits
+# the fake gh (GitHub unavailable: the cached copy stays).
+#
+# Env: PLAN_SHOT_WAIT (seconds per step, default 2), PLAN_SHOT_KEEP=1 keeps
+#      the temp dir (logs), PLAN_SHOT_HOLD=N idles N seconds once the Plan
+#      tab is open (prints DISPLAY and the window id, for calibrating
+#      coordinates), FAKE_CLAUDE_PACE scales the fake's delays.
+#      Binaries come from $CARGO_TARGET_DIR (default ./target).
+set -euo pipefail
+# The throwaway daemon never polls GitHub for app updates.
+export VIBED_UPDATES=off
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/xvfb.sh
+. "$ROOT/scripts/xvfb.sh"
+OUT=$(realpath -m "${1:-$ROOT/shots/plan}")
+WAIT=${PLAN_SHOT_WAIT:-2}
+W=1600
+H=1000
+
+for tool in Xvfb xdotool import git python3; do
+  command -v "$tool" >/dev/null || { echo "plan-shot: $tool is required" >&2; exit 1; }
+done
+
+echo "plan-shot: building vibed + vibe-gui"
+(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui)
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
+
+# Short temp path: the daemon socket must fit in sun_path.
+TMP=$(mktemp -d /tmp/vps.XXXXXX)
+STATE="$TMP/state"
+PROJECTS="$TMP/home/vibed"
+mkdir -p "$STATE" "$PROJECTS" "$OUT" "$TMP/bin"
+
+XVFB_PID=""
+DAEMON_PID=""
+GUI_PID=""
+cleanup() {
+  set +e
+  [ -n "$GUI_PID" ] && kill "$GUI_PID" 2>/dev/null && wait "$GUI_PID" 2>/dev/null
+  [ -n "$DAEMON_PID" ] && kill -TERM "$DAEMON_PID" 2>/dev/null && wait "$DAEMON_PID" 2>/dev/null
+  [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null && wait "$XVFB_PID" 2>/dev/null
+  if [ "${PLAN_SHOT_KEEP:-0}" = 1 ]; then
+    echo "plan-shot: kept $TMP"
+  else
+    rm -rf "$TMP"
+  fi
+}
+trap cleanup EXIT
+
+# Isolate everything the daemon, git, gh and the GUI settings could touch.
+export HOME="$TMP/home"
+export XDG_CONFIG_HOME="$TMP/home/.config"
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME=vibe GIT_AUTHOR_EMAIL=vibe@example.com
+export GIT_COMMITTER_NAME=vibe GIT_COMMITTER_EMAIL=vibe@example.com
+unset XDG_RUNTIME_DIR GH_TOKEN GITHUB_TOKEN GH_HOST OPENAI_API_KEY VIBE_STT_API_KEY
+# No login shell: its PATH would come first and could hold a real gh.
+export SHELL=/bin/false
+export PATH="$TMP/bin:$PATH"
+export RUST_LOG=${RUST_LOG:-warn}
+export FAKE_CLAUDE_STATE="$TMP"
+
+# ---- a gh that is never logged in --------------------------------------------
+cat >"$TMP/bin/gh" <<EOF
+#!/bin/sh
+echo "gh \$*" >>"$TMP/gh.log"
+echo "To get started with GitHub CLI, please run:  gh auth login" >&2
+exit 4
+EOF
+chmod +x "$TMP/bin/gh"
+
+# ---- the project (a GitHub-looking origin that is never reached) -----------------
+REPO="$PROJECTS/demo"
+mkdir -p "$REPO/src"
+git -C "$REPO" init -q -b master
+printf '# demo\n\nA settings screen.\n' >"$REPO/README.md"
+printf 'pub fn theme() -> &'"'"'static str {\n    "light"\n}\n' >"$REPO/src/settings.rs"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "initial"
+git -C "$REPO" remote add origin https://github.com/example/demo.git
+
+cat >"$STATE/config.toml" <<EOF
+projects_root = "$PROJECTS"
+default_agent = "claude"
+auto_title = false
+trust_projects = false
+
+[agents.claude]
+command = "$ROOT/scripts/fake-claude-stream.py"
+args = ["--session-id", "{session_id}"]
+resume_args = ["--resume", "{session_id}"]
+EOF
+
+start_xvfb "$W" "$H" "$TMP" "${PLAN_SHOT_DISPLAY:-}" || exit 1
+echo "plan-shot: Xvfb on $DISPLAY"
+
+"$BIN/vibed" serve --state-dir "$STATE" >"$TMP/vibed.log" 2>&1 </dev/null &
+DAEMON_PID=$!
+for _ in $(seq 100); do [ -S "$STATE/vibed.sock" ] && break; sleep 0.1; done
+[ -S "$STATE/vibed.sock" ] || { echo "plan-shot: daemon did not start" >&2; cat "$TMP/vibed.log" >&2; exit 1; }
+
+"$BIN/vibe-gui" --state-dir "$STATE" --vibed "$BIN/vibed" >"$TMP/gui.log" 2>&1 </dev/null &
+GUI_PID=$!
+
+WID=""
+for _ in $(seq 150); do
+  WID=$(xdotool search --name '^Vibe IDE$' 2>/dev/null | head -1 || true)
+  [ -n "$WID" ] && break
+  sleep 0.2
+done
+[ -n "$WID" ] || { echo "plan-shot: no window" >&2; cat "$TMP/gui.log" >&2; exit 1; }
+xdotool windowmove "$WID" 0 0 windowsize "$WID" "$W" "$H"
+sleep "$WAIT"
+
+shot() {
+  xdotool mousemove --window "$WID" "${PARK_X:-1590}" "${PARK_Y:-990}"
+  sleep 0.6
+  import -window root "$OUT/$1"
+  echo "plan-shot: $OUT/$1"
+}
+click() { # x y (window coordinates)
+  xdotool mousemove --window "$WID" "$1" "$2" sleep 0.2 click 1
+}
+
+# Coordinates (1600x1000). The workspace header is at y 66; its
+# Sessions | Plan | Issues switch follows the project name.
+HEADER_Y=66
+PLAN_X=${PLAN_X:-410}
+ISSUES_X=${ISSUES_X:-480}
+INBOX_X=${INBOX_X:-140}     # the inbox's idea box
+INBOX_Y=${INBOX_Y:-150}
+
+# The throwaway HOME has no Claude login: Server setup opens once the
+# readiness check is back; close it (again after opening the project: the
+# spot is an empty part of the session tab row there).
+sleep 3
+click 1552 97
+sleep 1
+click 360 285               # the demo card
+sleep 3
+click 1552 97
+sleep "$WAIT"
+shot 00-workspace.png
+
+click "$PLAN_X" $HEADER_Y   # Plan
+sleep "$WAIT"
+if [ -n "${PLAN_SHOT_HOLD:-}" ]; then
+  shot hold.png
+  echo "plan-shot: holding; DISPLAY=$DISPLAY WID=$WID TMP=$TMP"
+  sleep "$PLAN_SHOT_HOLD"
+  exit 0
+fi
+
+# Two ideas into the inbox.
+click "$INBOX_X" "$INBOX_Y"
+xdotool type --delay 15 "Export runs as CSV"
+xdotool key Return
+sleep 1
+xdotool type --delay 15 "Dark mode for the settings screen"
+xdotool key Return
+sleep "$WAIT"
+shot 01-inbox.png
+
+# "Plan it" on the newest idea (the first row): a Plan thread starts.
+threads() { { find "$STATE/plans" -path '*/threads/*' -name plan.json 2>/dev/null || true; } | wc -l; }
+click "${PLAN_IT_X:-196}" "${PLAN_IT_Y:-188}"
+for _ in $(seq 50); do [ "$(threads)" -gt 0 ] && break; sleep 0.2; done
+[ "$(threads)" -gt 0 ] || { echo "plan-shot: no Plan thread" >&2; tail -20 "$TMP/vibed.log" >&2; exit 1; }
+sleep 4                     # the fake answers in the chat
+PLAN_JSON=$(find "$STATE/plans" -path '*/threads/*' -name plan.json | head -1)
+PROJECT_DIR=$(dirname "$(dirname "$(dirname "$PLAN_JSON")")")
+PROJECT_ID=$(basename "$PROJECT_DIR")
+
+# ---- seed the thread's drafts and spikes, and the issues cache ------------------
+NOW=$(date +%s)
+python3 - "$PLAN_JSON" "$NOW" <<'PY'
+import json, os, sys
+path, now = sys.argv[1], int(sys.argv[2])
+def draft(id, title, size, order, parent=None, labels=(), blocked=(), number=None, dirty=False, body=""):
+    return {"id": id, "parent": parent, "size": size, "title": title, "body": body,
+            "labels": list(labels), "blocked_by": list(blocked), "order": order,
+            "issue_number": number,
+            "issue_url": f"https://github.com/example/demo/issues/{number}" if number else None,
+            "dirty": dirty, "updated_at": now}
+plan = {
+    "drafts": [
+        draft("d1", "Dark mode for the settings screen", "Epic", 0, labels=["epic"],
+              body="## Goal\nA dark theme for Settings.\n\n## Why\nThe white screen at night."),
+        draft("d2", "Theme tokens for the settings widgets", "Feature", 0, parent="d1",
+              labels=["enhancement"],
+              body="## Why\nColors are hard-coded.\n\n## Approach\n`src/settings.rs`: read the theme.\n\n## Tasks\n- [ ] tokens\n- [ ] wire them\n\n## Done when\nNo literal colors left."),
+        draft("d3", "Dark / light toggle in Settings", "Feature", 1, parent="d1",
+              labels=["enhancement", "ui"], blocked=["d2"]),
+        draft("d4", "Settings flickers when the theme changes", "Note", 1,
+              labels=["bug"], number=12, dirty=True),
+    ],
+    "spikes": [
+        {"id": "s1", "goal": "Can the widgets read theme tokens at runtime?",
+         "plan": "Patch two widgets to read a token map; measure redraw cost.",
+         "draft_id": "d2", "time_limit_minutes": 20, "status": "Proposed",
+         "session_id": None, "branch": None, "findings": None, "files": [],
+         "created_at": now},
+        {"id": "s0", "goal": "Does the flicker come from the font cache?",
+         "plan": "Log cache misses while toggling.", "draft_id": "d4",
+         "time_limit_minutes": 15, "status": "Done", "session_id": None,
+         "branch": "spike/abcd1234-s0",
+         "findings": "**Yes.** The font cache is cleared on every theme change, so the first frame draws without glyphs.\n\n- keep the cache across theme changes\n- only invalidate colors",
+         "files": ["cache-misses.log"], "created_at": now - 600},
+    ],
+    "publishing": False, "error": None, "rev": 50, "next_draft": 5, "next_spike": 2,
+}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(plan, f, indent=2)
+os.replace(tmp, path)
+PY
+python3 - "$PROJECT_DIR/issues.json" "$PROJECT_ID" "$NOW" <<'PY'
+import json, sys
+path, project, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def issue(n, title, labels=(), parent=None, children=(), blocked=()):
+    return {"number": n, "title": title, "body": "", "url": f"https://github.com/example/demo/issues/{n}",
+            "open": True, "labels": list(labels), "parent": parent, "children": list(children),
+            "blocked_by": list(blocked), "plan_thread": None, "sessions": [],
+            "updated_at": "2026-12-22T07:00:00Z"}
+issues = [
+    issue(20, "Dark mode for the settings screen", ["epic"], children=[21, 22]),
+    issue(21, "Theme tokens for the settings widgets", ["enhancement"], parent=20),
+    issue(22, "Dark / light toggle in Settings", ["enhancement", "ui"], parent=20, blocked=[21]),
+    issue(12, "Settings flickers when the theme changes", ["bug"]),
+    issue(9, "Export runs as CSV", ["enhancement"]),
+]
+json.dump({"project_id": project, "issues": issues, "fetched_at": now - 3 * 3600,
+           "error": None, "unavailable": None}, open(path, "w"), indent=2)
+PY
+
+# Re-select the thread (GetPlan picks the seeded drafts up).
+click "${THREAD_X:-120}" "${THREAD_Y:-260}"
+sleep "$WAIT"
+shot 02-plan.png
+
+# A draft in the editor (the first child of the epic).
+click "${DRAFT_X:-1400}" "${DRAFT_Y:-328}"
+sleep "$WAIT"
+shot 03-draft-editor.png
+
+# The Issues view (the seeded cache).
+click "$ISSUES_X" $HEADER_Y
+sleep "$WAIT"
+shot 04-issues.png
+
+# Start… on the epic: one session, or one per child.
+click "${EPIC_START_X:-1553}" "${EPIC_START_Y:-161}"
+sleep 1
+shot 05-epic-choice.png
+click "${ONE_X:-800}" "${ONE_Y:-536}"   # One session for the whole epic
+sleep 5
+shot 06-issue-session.png
+
+# Refresh: the fake gh isn't logged in (the cached copy stays).
+click "$ISSUES_X" $HEADER_Y
+sleep 1
+click "${REFRESH_X:-1542}" "${REFRESH_Y:-110}"
+sleep "$WAIT"
+shot 07-issues-refresh.png
+
+echo "plan-shot: gh calls:"
+cat "$TMP/gh.log" 2>/dev/null || true
+if ! kill -0 "$GUI_PID" 2>/dev/null; then
+  echo "plan-shot: vibe-gui exited early" >&2
+  cat "$TMP/gui.log" >&2
+  exit 1
+fi
+grep -iE 'panic|error' "$TMP/gui.log" | grep -vE 'xinput|portal|SystemUIFont|zbus' >&2 || true
+echo "plan-shot: done"

@@ -62,6 +62,7 @@ use vibe_proto::{
 use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
 use crate::merge;
+use crate::plans;
 use crate::server::{Push, State, error_code};
 use crate::updates::ClientBuild;
 
@@ -131,6 +132,12 @@ impl From<DiffError> for Fail {
 
 impl From<crate::merge::MergeFail> for Fail {
     fn from(e: crate::merge::MergeFail) -> Self {
+        Self::new(e.code, e.message)
+    }
+}
+
+impl From<crate::plans::PlanFail> for Fail {
+    fn from(e: crate::plans::PlanFail) -> Self {
         Self::new(e.code, e.message)
     }
 }
@@ -1007,6 +1014,75 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let (ok, message, sync) = merge::sync_base(state, &project_id, op)?;
             ServerMsg::BaseSynced { ok, message, sync }
         }
+        ClientMsg::ListInbox { project_id } => {
+            let ideas = plans::list_inbox(state, &project_id)?;
+            ServerMsg::Inbox { project_id, ideas }
+        }
+        ClientMsg::AddIdea { project_id, text } => {
+            let ideas = plans::add_idea(state, &project_id, &text)?;
+            ServerMsg::Inbox { project_id, ideas }
+        }
+        ClientMsg::DeleteIdea {
+            project_id,
+            idea_id,
+        } => {
+            let ideas = plans::delete_idea(state, &project_id, &idea_id)?;
+            ServerMsg::Inbox { project_id, ideas }
+        }
+        ClientMsg::StartPlanThread {
+            project_id,
+            idea_id,
+            prompt,
+        } => ServerMsg::SessionCreated(plans::start_thread(state, &project_id, idea_id, prompt)?),
+        ClientMsg::GetPlan { thread_id } => {
+            ServerMsg::Plan(Box::new(plans::get_plan(state, &thread_id)?))
+        }
+        ClientMsg::SaveDraft { thread_id, draft } => {
+            ServerMsg::Plan(Box::new(plans::save_draft(state, &thread_id, draft)?))
+        }
+        ClientMsg::DeleteDraft {
+            thread_id,
+            draft_id,
+        } => ServerMsg::Plan(Box::new(plans::delete_draft(state, &thread_id, &draft_id)?)),
+        ClientMsg::PublishDrafts {
+            thread_id,
+            draft_ids,
+        } => ServerMsg::Plan(Box::new(plans::publish(state, &thread_id, draft_ids)?)),
+        ClientMsg::DecideSpike {
+            thread_id,
+            spike_id,
+            approve,
+        } => ServerMsg::Plan(Box::new(plans::decide_spike(
+            state, &thread_id, &spike_id, approve,
+        )?)),
+        ClientMsg::StopSpike {
+            thread_id,
+            spike_id,
+        } => ServerMsg::Plan(Box::new(plans::stop_spike(state, &thread_id, &spike_id)?)),
+        ClientMsg::CleanupSpikes { thread_id } => {
+            ServerMsg::Plan(Box::new(plans::cleanup_spikes(state, &thread_id)?))
+        }
+        ClientMsg::ListIssues {
+            project_id,
+            refresh,
+        } => {
+            state.projects.path_of(&project_id)?;
+            ServerMsg::Issues(Box::new(crate::issues::list_issues(
+                state,
+                &project_id,
+                refresh,
+            )))
+        }
+        ClientMsg::StartIssueSession {
+            project_id,
+            issue_number,
+            mode,
+        } => ServerMsg::Sessions(plans::start_issue_sessions(
+            state,
+            &project_id,
+            issue_number,
+            mode,
+        )?),
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

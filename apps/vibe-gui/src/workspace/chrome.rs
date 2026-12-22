@@ -20,13 +20,16 @@ use crate::logic::keymap::Command;
 use crate::session_view::status_dot;
 
 use super::center::ActiveTab;
-use super::{SessionAction, Workspace, WorkspaceEvent, mono};
+use super::{MainMode, SessionAction, Workspace, WorkspaceEvent, mono};
 use crate::diff_view::{DiffTarget, tone_color};
 
 impl Workspace {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let session = self.selected_session();
+        // The session's controls only while the session is shown.
+        let session = self
+            .selected_session()
+            .filter(|_| self.mode == MainMode::Sessions);
         h_flex()
             .flex_shrink_0()
             .h(px(44.))
@@ -76,7 +79,8 @@ impl Workspace {
                                     .truncate()
                                     .child(self.project.name.clone()),
                             ),
-                    ),
+                    )
+                    .child(self.render_mode_switch(cx)),
             )
             .when_some(session, |el, s| {
                 let tone = logic::sessions::status_tone(&s.status);
@@ -271,7 +275,8 @@ impl Workspace {
             .overflow_x_scroll();
         let weak = cx.entity().downgrade();
         for (ix, s) in self.sessions.iter().enumerate() {
-            let selected = self.selected.as_deref() == Some(s.id.as_str());
+            let selected =
+                self.mode == MainMode::Sessions && self.selected.as_deref() == Some(s.id.as_str());
             row = row.child(self.render_session_tab(ix, s, selected, weak.clone(), cx));
         }
         if !self.sessions_loaded {
@@ -327,11 +332,19 @@ impl Workspace {
         let theme = cx.theme();
         let tone = logic::sessions::status_tone(&s.status);
         let label = self.numbers.label(s);
-        let tooltip: SharedString = format!(
-            "⎇ {}  ·  {}",
-            s.branch,
-            logic::sessions::status_label(&s.status)
-        )
+        let issues = logic::plan::issue_refs(&s.issues);
+        let tooltip: SharedString = match &issues {
+            Some(refs) => format!(
+                "⎇ {}  ·  {}  ·  works on {refs}",
+                s.branch,
+                logic::sessions::status_label(&s.status)
+            ),
+            None => format!(
+                "⎇ {}  ·  {}",
+                s.branch,
+                logic::sessions::status_label(&s.status)
+            ),
+        }
         .into();
         let group: SharedString = format!("session-tab-{ix}").into();
         let id_select = s.id.clone();
@@ -366,6 +379,16 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, _, cx| this.select_session(id_select.clone(), cx)))
             .child(status_dot(tone, cx))
             .child(div().min_w_0().truncate().child(label))
+            .when_some(issues, |el, refs| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_family(mono())
+                        .text_color(theme.muted_foreground)
+                        .child(refs),
+                )
+            })
             .when_some(logic::agents::tab_badge(&s.agent), |el, agent| {
                 el.child(
                     div()

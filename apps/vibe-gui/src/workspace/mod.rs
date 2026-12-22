@@ -18,8 +18,10 @@
 //! is split by area: [`sessions`] (create / restart / stop / end requests),
 //! [`explorer`] (`ListDir` trees and refreshes), [`center`] (the session
 //! panel, a file view, a diff or an image, see [`crate::diff_view`]),
-//! [`dialogs`], [`chrome`] (header and tab rows) and [`merge`] (the
-//! "Ready to merge" panel and the archived-sessions list).
+//! [`dialogs`], [`chrome`] (header and tab rows), [`merge`] (the
+//! "Ready to merge" panel and the archived-sessions list) and [`planner`]
+//! (the header's Sessions | Plan | Issues switch, see [`crate::plan_view`]:
+//! Plan threads and spikes are sessions too, but never session tabs).
 
 mod center;
 mod chrome;
@@ -28,6 +30,7 @@ mod dialogs;
 mod editor;
 mod explorer;
 mod merge;
+mod planner;
 mod sessions;
 mod sync;
 
@@ -54,6 +57,7 @@ use crate::logic::agents::{self, Attention};
 use crate::logic::explorer::ExplorerTree;
 use crate::logic::sessions::{SessionNumbers, UpdateClock};
 use crate::logic::{self, Debounce, Generation};
+use crate::plan_view::{IssuesView, PlanView};
 use crate::session_view::{SessionView, SessionViewEvent};
 use crate::terminal::TerminalRouter;
 
@@ -61,6 +65,7 @@ use center::Center;
 pub use commands::{FileIndex, SelectedAction, SessionEntry};
 use dialogs::Dialog;
 use merge::MergePanel;
+pub use planner::MainMode;
 use sessions::SessionAction;
 
 /// Delay before the second `ListSessions` after a reconnect.
@@ -74,6 +79,8 @@ pub(crate) use crate::fonts::mono;
 pub enum WorkspaceEvent {
     /// Back to the project list.
     Back,
+    /// Open Settings at this section (e.g. Accounts to connect GitHub).
+    OpenSettings(crate::settings_view::Section),
 }
 
 pub struct Workspace {
@@ -142,6 +149,12 @@ pub struct Workspace {
     sync_busy: Option<sync::SyncBusy>,
     /// The explorer asked once already (it doesn't ask again by itself).
     sync_asked: bool,
+    /// What the main area shows: sessions, the Plan tab or Issues.
+    mode: MainMode,
+    /// The project's Plan threads and spikes (no tabs), creation order.
+    planners: Vec<SessionInfo>,
+    plan: Entity<PlanView>,
+    issues: Entity<IssuesView>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -172,6 +185,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let welcome = backend.welcome().clone();
+        let plan =
+            cx.new(|cx| PlanView::new(Some(backend.clone()), project.id.clone(), window, cx));
+        cx.subscribe(&plan, |this, _, ev, cx| this.on_plan_event(ev, cx))
+            .detach();
+        let issues = cx.new(|_| IssuesView::new(Some(backend.clone()), project.id.clone()));
+        cx.subscribe(&issues, |this, _, ev, cx| this.on_issues_event(ev, cx))
+            .detach();
         let mut ws = Self {
             window: window.window_handle(),
             host: welcome.host.clone(),
@@ -212,6 +232,10 @@ impl Workspace {
             base_sync: None,
             sync_busy: None,
             sync_asked: false,
+            mode: MainMode::Sessions,
+            planners: Vec::new(),
+            plan,
+            issues,
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -241,6 +265,10 @@ impl Workspace {
         // Requests of the old connection are dropped; reopen to retry.
         self.merge_panel = None;
         let reconnected = backend.is_some();
+        self.plan
+            .update(cx, |p, cx| p.set_backend(backend.clone(), cx));
+        self.issues
+            .update(cx, |v, cx| v.set_backend(backend.clone(), cx));
         self.backend = backend;
         // Terminals re-attach from their last offsets (the app moves the
         // shared router to the new connection); chats re-sync.
@@ -306,6 +334,9 @@ impl Workspace {
     /// PTY output for one channel (one batch): to its session's terminal.
     /// Unsolicited daemon messages routed here by the app.
     pub fn on_server_msgs(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
+        // Inbox, plans, issues and the planner chats.
+        self.plan.update(cx, |p, cx| p.on_server_msgs(msgs, cx));
+        self.issues.update(cx, |v, cx| v.on_server_msgs(msgs, cx));
         for msg in msgs {
             match msg {
                 ServerMsg::SessionUpdated(info) => {
@@ -342,21 +373,37 @@ impl Workspace {
     }
 
     fn replace_sessions(&mut self, all: Vec<SessionInfo>, source: Source, cx: &mut Context<Self>) {
-        let next = match source {
+        let (next, planners) = match source {
             Source::Push => {
                 for s in all.iter().filter(|s| s.project_id == self.project.id) {
                     self.clock.mark(&s.id);
                 }
-                logic::sessions::tab_sessions(all, &self.project.id)
+                (
+                    logic::sessions::tab_sessions(all.clone(), &self.project.id),
+                    logic::plan::planner_sessions(all, &self.project.id),
+                )
             }
-            Source::Reply(stamp) => logic::sessions::merge_reply_list(
-                &self.sessions,
-                all,
-                &self.project.id,
-                &self.clock,
-                stamp,
+            Source::Reply(stamp) => (
+                logic::sessions::merge_reply_list(
+                    &self.sessions,
+                    all.clone(),
+                    &self.project.id,
+                    &self.clock,
+                    stamp,
+                ),
+                logic::sessions::merge_reply_planners(
+                    &self.planners,
+                    all,
+                    &self.project.id,
+                    &self.clock,
+                    stamp,
+                ),
             ),
         };
+        if planners != self.planners {
+            self.planners = planners;
+            self.sync_planners(cx);
+        }
         let gone: Vec<String> = self
             .sessions
             .iter()
@@ -403,6 +450,16 @@ impl Workspace {
             return;
         }
         self.clock.mark(&info.id);
+        if !logic::plan::is_code_session(&info) {
+            // A Plan thread or spike: the Plan tab's, never a tab.
+            if info.status == SessionStatus::Ended {
+                self.clock.forget(&info.id);
+            }
+            if logic::plan::apply_planner_update(&mut self.planners, info, &self.project.id) {
+                self.sync_planners(cx);
+            }
+            return;
+        }
         let id = info.id.clone();
         let ended = info.status == SessionStatus::Ended;
         let files_moved =
@@ -561,6 +618,7 @@ impl Workspace {
         }
         self.forward_files(cx);
         self.schedule_refresh(cx);
+        self.sync_issue_labels(cx);
         cx.notify();
     }
 
@@ -575,6 +633,7 @@ impl Workspace {
         }
         self.selected = Some(id);
         self.center = Center::Session;
+        self.mode = MainMode::Sessions;
         self.ensure_explorer(cx);
         cx.notify();
     }
@@ -710,6 +769,17 @@ impl Render for Workspace {
         let archived = self.render_archived_dropdown(cx);
         let dialog = self.render_dialog(cx);
         let theme = cx.theme();
+        if let Some(planner) = self.render_planner_body() {
+            // Plan / Issues take the whole area below the header (its
+            // Sessions | Plan | Issues switch goes back).
+            return v_flex()
+                .size_full()
+                .relative()
+                .child(header)
+                .child(div().flex_1().min_h_0().child(planner))
+                .children(archived)
+                .children(dialog);
+        }
         let main = v_flex()
             .size_full()
             .bg(theme.background)

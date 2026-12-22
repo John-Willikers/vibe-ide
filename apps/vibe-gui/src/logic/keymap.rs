@@ -147,6 +147,10 @@ commands! {
     ExplorerFollowSession = "Explorer: follow the selected session", "View", App, "", "", true;
     ToggleVoice = "Start / stop voice input", "Chat", Chat, "ctrl-shift-space", "ctrl-shift-space", false;
     SwitchTheme = "Theme: Switch…", "General", App, "", "", true;
+    /// The project's Plan tab (issue planner); again: back to the sessions.
+    ShowPlan = "Plan: open the Plan tab", "View", App, "", "", true;
+    /// The project's open GitHub issues.
+    ShowIssues = "Issues: open the issue list", "View", App, "", "", true;
 }
 
 /// Category display order.

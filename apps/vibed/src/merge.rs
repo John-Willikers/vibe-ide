@@ -54,7 +54,7 @@ use vibe_git::{CliGit, GitBackend, GitError, NETWORK_TIMEOUT, output_with_timeou
 use vibe_proto::{
     ArchivedSession, BaseSync, ChangedFile, DirCount, ErrorCode, LARGE_FILE_BYTES, LargeFile,
     MANY_UNCOMMITTED, MergePreview, MergeResult, MergeStrategy, PrCheck, PrMergeMethod,
-    PrMergeable, PrState, PrStatus, SessionInfo, SyncOp,
+    PrMergeable, PrState, PrStatus, SessionInfo, SessionKind, SyncOp,
 };
 
 use crate::server::State;
@@ -153,6 +153,12 @@ struct Ctx {
 
 fn ctx(state: &State, session_id: &str) -> Result<Ctx> {
     let info = state.sessions.get(session_id)?;
+    if let Some(what) = not_code(&info.kind) {
+        return Err(MergeFail::new(
+            ErrorCode::InvalidRequest,
+            format!("session {session_id} is {what}: it is never merged"),
+        ));
+    }
     let base = state.sessions.base(session_id)?;
     let repo = state.sessions.project_path(session_id)?;
     let worktree = PathBuf::from(&info.worktree_path);
@@ -168,6 +174,42 @@ fn ctx(state: &State, session_id: &str) -> Result<Ctx> {
         worktree,
         repo,
     })
+}
+
+/// What a session that isn't for code is ("a Plan thread"...); `None`
+/// for code sessions, the only ones merged.
+fn not_code(kind: &SessionKind) -> Option<&'static str> {
+    match kind {
+        SessionKind::Code => None,
+        SessionKind::Plan => Some("a Plan thread"),
+        SessionKind::Spike { .. } => Some("a throwaway spike"),
+    }
+}
+
+/// `body` with a `Closes #N` line for each of the session's `issues`
+/// (see `crate::issues::closes_trailer`) not already in it, after a blank
+/// line: GitHub closes them once the merge (or PR) lands on the default
+/// branch.
+pub(crate) fn with_closes(body: &str, issues: &[u64]) -> String {
+    let missing: Vec<u64> = issues
+        .iter()
+        .copied()
+        .filter(|n| {
+            !body
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case(&format!("closes #{n}")))
+        })
+        .collect();
+    let trailer = crate::issues::closes_trailer(&missing);
+    if trailer.is_empty() {
+        return body.to_string();
+    }
+    let body = body.trim_end();
+    if body.is_empty() {
+        format!("{trailer}\n")
+    } else {
+        format!("{body}\n\n{trailer}\n")
+    }
 }
 
 /// What the worktree has checked out right now.
@@ -367,7 +409,10 @@ fn merge_local(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeR
         Some(b) => format!("branch '{b}'"),
         None => format!("commit '{}'", head.short()),
     };
-    let merge_message = format!("{}\n\nMerge {what} into {}", message.trim_end(), c.base);
+    let merge_message = with_closes(
+        &format!("{}\n\nMerge {what} into {}", message.trim_end(), c.base),
+        &c.info.issues,
+    );
     let before = git.rev_parse(&c.repo, &c.base)?;
     match git.merge_into(&c.repo, &c.base, head.merge_ref(), &merge_message) {
         Ok(()) => {}
@@ -486,7 +531,7 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         format!("--base={}", c.base),
         format!("--head={branch}"),
         format!("--title={title}"),
-        format!("--body={body}"),
+        format!("--body={}", with_closes(body, &c.info.issues)),
     ];
     let out = match run_gh(state, &gh, &c.worktree, &args) {
         Ok(out) => out,
@@ -1198,6 +1243,22 @@ mod tests {
         assert_eq!(c.len(), 2, "root files aren't counted");
         let many: Vec<String> = (0..15).map(|i| format!("d{i:02}/f")).collect();
         assert_eq!(dir_counts(&many).len(), 10);
+    }
+
+    #[test]
+    fn closes_trailers() {
+        assert_eq!(with_closes("T\n\nbody\n", &[]), "T\n\nbody\n");
+        assert_eq!(
+            with_closes("T\n\nbody\n", &[12]),
+            "T\n\nbody\n\nCloses #12\n"
+        );
+        assert_eq!(with_closes("T", &[3, 4]), "T\n\nCloses #3\nCloses #4\n");
+        // Already there (the user wrote it): not twice.
+        assert_eq!(
+            with_closes("Fix\n\ncloses #3\n", &[3, 4]),
+            "Fix\n\ncloses #3\n\nCloses #4\n"
+        );
+        assert_eq!(with_closes("", &[7]), "Closes #7\n");
     }
 
     #[test]

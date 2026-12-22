@@ -1,0 +1,885 @@
+//! The issue planner's rules (Plan tab and Issues view), GUI-free.
+//!
+//! - which sessions are Plan threads and spikes (never session tabs);
+//! - the inbox list;
+//! - the draft tree (epics with their children) and which publish
+//!   buttons show;
+//! - spike labels and cleanup;
+//! - the issue tree (epics expandable with their children) and the
+//!   Start session choice;
+//! - small labels: sizes, `#N` lists, the issue list's age.
+
+use std::collections::HashSet;
+
+use vibe_proto::{
+    DraftSize, InboxIdea, IssueDraft, IssueInfo, SessionInfo, SessionKind, SessionStatus, Spike,
+    SpikeStatus,
+};
+
+use super::sessions::sort_sessions;
+
+// ---- sessions ---------------------------------------------------------------
+
+/// True for a normal coding session: the only kind with a session tab,
+/// the merge panel and attention toasts.
+pub fn is_code_session(s: &SessionInfo) -> bool {
+    s.kind == SessionKind::Code
+}
+
+/// The project's Plan threads, newest first (ended ones dropped).
+pub fn plan_threads<'a>(all: &'a [SessionInfo], project_id: &str) -> Vec<&'a SessionInfo> {
+    let mut v: Vec<&SessionInfo> = all
+        .iter()
+        .filter(|s| {
+            s.project_id == project_id
+                && s.kind == SessionKind::Plan
+                && s.status != SessionStatus::Ended
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    v
+}
+
+/// The spike sessions of Plan thread `thread_id`, oldest first.
+pub fn thread_spikes<'a>(all: &'a [SessionInfo], thread_id: &str) -> Vec<&'a SessionInfo> {
+    let mut out: Vec<&SessionInfo> = all
+        .iter()
+        .filter(|s| {
+            s.status != SessionStatus::Ended
+                && matches!(&s.kind, SessionKind::Spike { thread_id: t, .. } if t == thread_id)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// A Plan thread's name in the thread list.
+pub fn thread_label(s: &SessionInfo) -> String {
+    match s.title.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => "New plan".into(),
+    }
+}
+
+/// Keep `list` (planner sessions of `project_id`, creation order) in step
+/// with one pushed session: like [`super::sessions::apply_update`] for
+/// the sessions that are not tabs. Returns whether it changed.
+pub fn apply_planner_update(
+    list: &mut Vec<SessionInfo>,
+    info: SessionInfo,
+    project_id: &str,
+) -> bool {
+    if info.project_id != project_id || is_code_session(&info) {
+        return false;
+    }
+    let pos = list.iter().position(|s| s.id == info.id);
+    match (pos, info.status == SessionStatus::Ended) {
+        (Some(i), true) => {
+            list.remove(i);
+            true
+        }
+        (None, true) => false,
+        (Some(i), false) => {
+            if list[i] == info {
+                return false;
+            }
+            list[i] = info;
+            sort_sessions(list);
+            true
+        }
+        (None, false) => {
+            list.push(info);
+            sort_sessions(list);
+            true
+        }
+    }
+}
+
+/// The project's planner sessions (Plan threads and spikes) out of a full
+/// session list, creation order, ended ones dropped.
+pub fn planner_sessions(all: Vec<SessionInfo>, project_id: &str) -> Vec<SessionInfo> {
+    let mut v: Vec<SessionInfo> = all
+        .into_iter()
+        .filter(|s| {
+            s.project_id == project_id && !is_code_session(s) && s.status != SessionStatus::Ended
+        })
+        .collect();
+    sort_sessions(&mut v);
+    v
+}
+
+// ---- inbox ------------------------------------------------------------------
+
+/// Ideas still waiting in the inbox (not picked up by a thread), newest
+/// first.
+pub fn waiting_ideas(ideas: &[InboxIdea]) -> Vec<&InboxIdea> {
+    let mut v: Vec<&InboxIdea> = ideas.iter().filter(|i| i.thread_id.is_none()).collect();
+    v.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    v
+}
+
+/// The idea typed in the inbox box, or `None` when there's nothing to add.
+pub fn idea_text(input: &str) -> Option<String> {
+    let t = input.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+// ---- drafts -----------------------------------------------------------------
+
+/// One row of the draft panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRow<'a> {
+    pub draft: &'a IssueDraft,
+    /// 0 for a top-level draft, 1 for an epic's child, ...
+    pub depth: usize,
+}
+
+fn sibling_order(a: &IssueDraft, b: &IssueDraft) -> std::cmp::Ordering {
+    a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id))
+}
+
+/// The drafts as a tree, flattened in display order: top-level drafts
+/// (no parent, or a parent that isn't there) by `order`, each followed by
+/// its children (by `order`), recursively. Every draft appears once, even
+/// with a parent cycle.
+pub fn draft_tree(drafts: &[IssueDraft]) -> Vec<DraftRow<'_>> {
+    let known: HashSet<&str> = drafts.iter().map(|d| d.id.as_str()).collect();
+    let mut roots: Vec<&IssueDraft> = drafts
+        .iter()
+        .filter(|d| {
+            d.parent
+                .as_deref()
+                .is_none_or(|p| !known.contains(p) || p == d.id)
+        })
+        .collect();
+    roots.sort_by(|a, b| sibling_order(a, b));
+    let mut out = Vec::with_capacity(drafts.len());
+    let mut seen: HashSet<&str> = HashSet::new();
+    fn walk<'a>(
+        d: &'a IssueDraft,
+        depth: usize,
+        drafts: &'a [IssueDraft],
+        seen: &mut HashSet<&'a str>,
+        out: &mut Vec<DraftRow<'a>>,
+    ) {
+        if !seen.insert(d.id.as_str()) {
+            return;
+        }
+        out.push(DraftRow { draft: d, depth });
+        let mut kids: Vec<&IssueDraft> = drafts
+            .iter()
+            .filter(|c| c.parent.as_deref() == Some(d.id.as_str()) && c.id != d.id)
+            .collect();
+        kids.sort_by(|a, b| sibling_order(a, b));
+        for k in kids {
+            walk(k, depth + 1, drafts, seen, out);
+        }
+    }
+    for r in roots {
+        walk(r, 0, drafts, &mut seen, &mut out);
+    }
+    // A parent cycle (a → b → a) has no root: show what's left flat.
+    let mut rest: Vec<&IssueDraft> = drafts
+        .iter()
+        .filter(|d| !seen.contains(d.id.as_str()))
+        .collect();
+    rest.sort_by(|a, b| sibling_order(a, b));
+    for d in rest {
+        walk(d, 0, drafts, &mut seen, &mut out);
+    }
+    out
+}
+
+/// `id` and every draft under it.
+pub fn subtree<'a>(drafts: &'a [IssueDraft], id: &str) -> Vec<&'a IssueDraft> {
+    let mut out: Vec<&IssueDraft> = Vec::new();
+    let mut queue: Vec<&str> = vec![id];
+    let mut seen: HashSet<&str> = HashSet::new();
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if let Some(d) = drafts.iter().find(|d| d.id == cur) {
+            out.push(d);
+        }
+        queue.extend(
+            drafts
+                .iter()
+                .filter(|d| d.parent.as_deref() == Some(cur))
+                .map(|d| d.id.as_str()),
+        );
+    }
+    out
+}
+
+/// The button on a top-level draft (or epic) row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    /// Something in it isn't on GitHub yet.
+    Publish,
+    /// All of it is published, and something changed since.
+    PushChanges,
+}
+
+/// What the draft panel offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishButtons {
+    /// Per top-level draft id.
+    pub rows: Vec<(String, RowAction)>,
+    /// "Publish all": something isn't published yet.
+    pub publish_all: bool,
+    /// "Push changes": published drafts that changed since, by id.
+    pub push_changes: Vec<String>,
+}
+
+/// Which publish buttons show for these drafts.
+pub fn publish_buttons(drafts: &[IssueDraft]) -> PublishButtons {
+    let mut b = PublishButtons::default();
+    for row in draft_tree(drafts).into_iter().filter(|r| r.depth == 0) {
+        let tree = subtree(drafts, &row.draft.id);
+        let action = if tree.iter().any(|d| d.issue_number.is_none()) {
+            Some(RowAction::Publish)
+        } else if tree.iter().any(|d| d.dirty) {
+            Some(RowAction::PushChanges)
+        } else {
+            None
+        };
+        if let Some(a) = action {
+            b.rows.push((row.draft.id.clone(), a));
+        }
+    }
+    b.publish_all = drafts.iter().any(|d| d.issue_number.is_none());
+    b.push_changes = drafts
+        .iter()
+        .filter(|d| d.issue_number.is_some() && d.dirty)
+        .map(|d| d.id.clone())
+        .collect();
+    b
+}
+
+/// Why publishing can't be clicked right now (shown as its tooltip), or
+/// `None` when it can.
+pub fn publish_blocked(
+    connected: bool,
+    publishing: bool,
+    unavailable: Option<&str>,
+) -> Option<String> {
+    if !connected {
+        Some("Not connected to vibed.".into())
+    } else if let Some(why) = unavailable {
+        Some(format!("GitHub isn't available: {why}"))
+    } else if publishing {
+        Some("Publishing…".into())
+    } else {
+        None
+    }
+}
+
+/// "Note" / "Feature" / "Epic".
+pub fn size_label(size: DraftSize) -> &'static str {
+    match size {
+        DraftSize::Note => "Note",
+        DraftSize::Feature => "Feature",
+        DraftSize::Epic => "Epic",
+    }
+}
+
+/// Labels typed as "bug, ui  ,bug" → `["bug", "ui"]` (trimmed, empty and
+/// repeated ones dropped, order kept).
+pub fn parse_labels(input: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in input.split(',').map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.iter().any(|o| o == l) {
+            out.push(l.to_string());
+        }
+    }
+    out
+}
+
+/// "Blocked by" refs as shown: a draft id becomes its issue `#N` once
+/// published, else the draft's title; `#N` refs stay.
+pub fn blocked_by_labels(draft: &IssueDraft, drafts: &[IssueDraft]) -> Vec<String> {
+    draft
+        .blocked_by
+        .iter()
+        .map(|r| match drafts.iter().find(|d| &d.id == r) {
+            Some(d) => match d.issue_number {
+                Some(n) => format!("#{n}"),
+                None => d.title.clone(),
+            },
+            None => r.clone(),
+        })
+        .collect()
+}
+
+// ---- spikes -----------------------------------------------------------------
+
+/// A spike's status as a short label.
+pub fn spike_status_label(status: &SpikeStatus) -> String {
+    match status {
+        SpikeStatus::Proposed => "waiting for your go".into(),
+        SpikeStatus::Rejected => "rejected".into(),
+        SpikeStatus::Running => "running".into(),
+        SpikeStatus::Done => "done".into(),
+        SpikeStatus::Stopped => "stopped".into(),
+        SpikeStatus::Failed { message } => format!("failed: {message}"),
+    }
+}
+
+/// "Clean up spike branches" shows while any spike still has a branch.
+pub fn can_clean_up_spikes(spikes: &[Spike]) -> bool {
+    spikes.iter().any(|s| s.branch.is_some())
+}
+
+/// Spikes in display order: waiting ones first (they need an answer),
+/// then running, then the rest; oldest first within each.
+pub fn ordered_spikes(spikes: &[Spike]) -> Vec<&Spike> {
+    let rank = |s: &Spike| match s.status {
+        SpikeStatus::Proposed => 0,
+        SpikeStatus::Running => 1,
+        _ => 2,
+    };
+    let mut v: Vec<&Spike> = spikes.iter().collect();
+    v.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    v
+}
+
+// ---- issues -----------------------------------------------------------------
+
+/// An epic: labelled `epic`, or with sub-issues.
+pub fn is_epic(issue: &IssueInfo) -> bool {
+    !issue.children.is_empty() || issue.labels.iter().any(|l| l.eq_ignore_ascii_case("epic"))
+}
+
+/// One row of the Issues view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRow<'a> {
+    pub issue: &'a IssueInfo,
+    pub depth: usize,
+    pub epic: bool,
+    /// Open children shown under it (an epic's count, collapsed or not).
+    pub children: usize,
+    /// Its children are hidden.
+    pub collapsed: bool,
+}
+
+/// The open issues as a tree, flattened: top-level issues (no parent, or
+/// a parent that isn't listed) newest first; under each expanded epic its
+/// open children in GitHub's order (then any others naming it as parent,
+/// by number). `collapsed`: epics whose children are hidden.
+pub fn issue_rows<'a>(issues: &'a [IssueInfo], collapsed: &HashSet<u64>) -> Vec<IssueRow<'a>> {
+    let open: Vec<&IssueInfo> = issues.iter().filter(|i| i.open).collect();
+    let listed: HashSet<u64> = open.iter().map(|i| i.number).collect();
+    let mut roots: Vec<&IssueInfo> = open
+        .iter()
+        .copied()
+        .filter(|i| {
+            i.parent
+                .is_none_or(|p| !listed.contains(&p) || p == i.number)
+        })
+        .collect();
+    roots.sort_by_key(|i| std::cmp::Reverse(i.number));
+    let mut out = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    fn kids<'a>(of: &IssueInfo, open: &[&'a IssueInfo]) -> Vec<&'a IssueInfo> {
+        let mut v: Vec<&IssueInfo> = of
+            .children
+            .iter()
+            .filter_map(|n| open.iter().copied().find(|i| i.number == *n))
+            .collect();
+        let mut extra: Vec<&IssueInfo> = open
+            .iter()
+            .copied()
+            .filter(|i| i.parent == Some(of.number) && !of.children.contains(&i.number))
+            .collect();
+        extra.sort_by_key(|i| i.number);
+        v.extend(extra);
+        v.retain(|i| i.number != of.number);
+        v
+    }
+    fn walk<'a>(
+        i: &'a IssueInfo,
+        depth: usize,
+        open: &[&'a IssueInfo],
+        collapsed: &HashSet<u64>,
+        seen: &mut HashSet<u64>,
+        out: &mut Vec<IssueRow<'a>>,
+    ) {
+        if !seen.insert(i.number) {
+            return;
+        }
+        let children = kids(i, open);
+        let folded = collapsed.contains(&i.number);
+        out.push(IssueRow {
+            issue: i,
+            depth,
+            epic: is_epic(i),
+            children: children.len(),
+            collapsed: folded,
+        });
+        if !folded {
+            for c in children {
+                walk(c, depth + 1, open, collapsed, seen, out);
+            }
+        } else {
+            // Hidden, but not shown again elsewhere.
+            for c in children {
+                seen.insert(c.number);
+            }
+        }
+    }
+    for r in roots {
+        walk(r, 0, &open, collapsed, &mut seen, &mut out);
+    }
+    // Parent cycles: whatever is left, flat.
+    for i in open.iter().copied() {
+        if !seen.contains(&i.number) {
+            walk(i, 0, &open, collapsed, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+/// Start session on an epic with open children asks: one session for
+/// the whole epic, or one per child. Other issues just start.
+pub fn start_needs_choice(issue: &IssueInfo, issues: &[IssueInfo]) -> bool {
+    is_epic(issue)
+        && issues.iter().any(|i| {
+            i.open && (issue.children.contains(&i.number) || i.parent == Some(issue.number))
+        })
+}
+
+/// "#12" / "#12 #13" / "#12 +2", for a session tab; `None` without
+/// issues.
+pub fn issue_refs(numbers: &[u64]) -> Option<String> {
+    match numbers {
+        [] => None,
+        [a] => Some(format!("#{a}")),
+        [a, b] => Some(format!("#{a} #{b}")),
+        [a, rest @ ..] => Some(format!("#{a} +{}", rest.len())),
+    }
+}
+
+/// "This merge closes #12" / "This merge closes #12, #13 and #14".
+pub fn closes_line(numbers: &[u64]) -> Option<String> {
+    let refs: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    let list = match refs.as_slice() {
+        [] => return None,
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    };
+    Some(format!("This merge closes {list}"))
+}
+
+/// The Issues view's freshness line: "never fetched", "fetched just now",
+/// "fetched 5m ago", ... (see [`super::relative_time_in`]).
+pub fn fetched_label_in<Tz: chrono::TimeZone>(fetched_at: i64, now: i64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if fetched_at <= 0 {
+        return "never fetched".into();
+    }
+    let rel = super::relative_time_in(fetched_at, now, tz);
+    if rel.ends_with("ago") || rel == "just now" {
+        format!("fetched {rel}")
+    } else {
+        format!("fetched on {rel}")
+    }
+}
+
+/// [`fetched_label_in`] in the local time zone, now.
+pub fn fetched_label(fetched_at: i64) -> String {
+    fetched_label_in(fetched_at, chrono::Utc::now().timestamp(), &chrono::Local)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::super::sessions::tests::session;
+    use super::*;
+
+    fn kind(id: &str, project: &str, created: i64, kind: SessionKind) -> SessionInfo {
+        let mut s = session(id, project, created);
+        s.kind = kind;
+        s
+    }
+
+    fn spike_kind(thread: &str) -> SessionKind {
+        SessionKind::Spike {
+            thread_id: thread.into(),
+            spike_id: "s".into(),
+        }
+    }
+
+    fn ids<'a>(v: impl IntoIterator<Item = &'a SessionInfo>) -> Vec<&'a str> {
+        v.into_iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn only_code_sessions_are_tabs() {
+        assert!(is_code_session(&session("a", "p", 1)));
+        assert!(!is_code_session(&kind("b", "p", 1, SessionKind::Plan)));
+        assert!(!is_code_session(&kind("c", "p", 1, spike_kind("b"))));
+        let all = vec![
+            session("a", "p", 1),
+            kind("b", "p", 2, SessionKind::Plan),
+            kind("c", "p", 3, spike_kind("b")),
+        ];
+        assert_eq!(
+            ids(&super::super::sessions::tab_sessions(all.clone(), "p")),
+            ["a"]
+        );
+        assert_eq!(ids(&planner_sessions(all, "p")), ["b", "c"]);
+    }
+
+    #[test]
+    fn threads_newest_first_and_spikes_per_thread() {
+        let mut ended = kind("e", "p", 9, SessionKind::Plan);
+        ended.status = SessionStatus::Ended;
+        let all = vec![
+            kind("t1", "p", 1, SessionKind::Plan),
+            kind("t2", "p", 5, SessionKind::Plan),
+            kind("x", "other", 7, SessionKind::Plan),
+            ended,
+            kind("s2", "p", 8, spike_kind("t1")),
+            kind("s1", "p", 6, spike_kind("t1")),
+            kind("s3", "p", 6, spike_kind("t2")),
+            session("code", "p", 3),
+        ];
+        assert_eq!(ids(plan_threads(&all, "p")), ["t2", "t1"]);
+        assert_eq!(ids(thread_spikes(&all, "t1")), ["s1", "s2"]);
+        assert_eq!(ids(thread_spikes(&all, "t2")), ["s3"]);
+        assert!(thread_spikes(&all, "none").is_empty());
+    }
+
+    #[test]
+    fn planner_updates_ignore_code_sessions() {
+        let mut list = Vec::new();
+        assert!(!apply_planner_update(&mut list, session("a", "p", 1), "p"));
+        assert!(apply_planner_update(
+            &mut list,
+            kind("t", "p", 2, SessionKind::Plan),
+            "p"
+        ));
+        assert!(!apply_planner_update(
+            &mut list,
+            kind("o", "q", 2, SessionKind::Plan),
+            "p"
+        ));
+        let mut t = kind("t", "p", 2, SessionKind::Plan);
+        t.title = Some("Dark mode".into());
+        assert!(apply_planner_update(&mut list, t.clone(), "p"));
+        assert!(!apply_planner_update(&mut list, t.clone(), "p"));
+        assert_eq!(thread_label(&list[0]), "Dark mode");
+        t.status = SessionStatus::Ended;
+        assert!(apply_planner_update(&mut list, t, "p"));
+        assert!(list.is_empty());
+        assert_eq!(
+            thread_label(&kind("n", "p", 1, SessionKind::Plan)),
+            "New plan"
+        );
+    }
+
+    #[test]
+    fn inbox_shows_waiting_ideas_newest_first() {
+        let idea = |id: &str, at: i64, thread: Option<&str>| InboxIdea {
+            id: id.into(),
+            text: id.into(),
+            created_at: at,
+            thread_id: thread.map(Into::into),
+        };
+        let ideas = vec![
+            idea("a", 1, None),
+            idea("b", 3, Some("t")),
+            idea("c", 2, None),
+        ];
+        let ids: Vec<&str> = waiting_ideas(&ideas)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c", "a"]);
+        assert_eq!(idea_text("  dark mode "), Some("dark mode".into()));
+        assert_eq!(idea_text("   "), None);
+    }
+
+    fn draft(id: &str, parent: Option<&str>, order: u32) -> IssueDraft {
+        IssueDraft {
+            id: id.into(),
+            parent: parent.map(Into::into),
+            size: DraftSize::Feature,
+            title: format!("title {id}"),
+            body: String::new(),
+            labels: vec![],
+            blocked_by: vec![],
+            order,
+            issue_number: None,
+            issue_url: None,
+            dirty: false,
+            updated_at: 0,
+        }
+    }
+
+    fn tree_ids(drafts: &[IssueDraft]) -> Vec<(String, usize)> {
+        draft_tree(drafts)
+            .into_iter()
+            .map(|r| (r.draft.id.clone(), r.depth))
+            .collect()
+    }
+
+    #[test]
+    fn draft_tree_nests_children_in_order() {
+        let drafts = vec![
+            draft("c2", Some("e"), 2),
+            draft("n", None, 2),
+            draft("e", None, 1),
+            draft("c1", Some("e"), 1),
+            draft("orphan", Some("gone"), 0),
+        ];
+        let t = tree_ids(&drafts);
+        let want: Vec<(String, usize)> = [("orphan", 0), ("e", 0), ("c1", 1), ("c2", 1), ("n", 0)]
+            .iter()
+            .map(|(i, d)| (i.to_string(), *d))
+            .collect();
+        assert_eq!(t, want);
+    }
+
+    #[test]
+    fn draft_tree_survives_cycles() {
+        let drafts = vec![
+            draft("a", Some("b"), 0),
+            draft("b", Some("a"), 1),
+            draft("s", Some("s"), 2),
+        ];
+        let t = tree_ids(&drafts);
+        assert_eq!(t.len(), 3, "every draft once: {t:?}");
+        assert!(t.contains(&("s".to_string(), 0)));
+    }
+
+    #[test]
+    fn publish_buttons_follow_what_is_published() {
+        // Nothing published: Publish per top-level row and Publish all.
+        let mut drafts = vec![
+            draft("e", None, 0),
+            draft("c", Some("e"), 0),
+            draft("n", None, 1),
+        ];
+        let b = publish_buttons(&drafts);
+        assert_eq!(
+            b.rows,
+            vec![
+                ("e".to_string(), RowAction::Publish),
+                ("n".to_string(), RowAction::Publish)
+            ]
+        );
+        assert!(b.publish_all);
+        assert!(b.push_changes.is_empty());
+
+        // The epic is out but a child isn't: the epic still offers Publish.
+        drafts[0].issue_number = Some(10);
+        drafts[2].issue_number = Some(12);
+        let b = publish_buttons(&drafts);
+        assert_eq!(b.rows, vec![("e".to_string(), RowAction::Publish)]);
+        assert!(b.publish_all);
+
+        // All out; then the child changes: Push changes.
+        drafts[1].issue_number = Some(11);
+        let b = publish_buttons(&drafts);
+        assert!(b.rows.is_empty());
+        assert!(!b.publish_all);
+        drafts[1].dirty = true;
+        let b = publish_buttons(&drafts);
+        assert_eq!(b.rows, vec![("e".to_string(), RowAction::PushChanges)]);
+        assert_eq!(b.push_changes, vec!["c".to_string()]);
+
+        // A dirty unpublished draft is just unpublished.
+        let mut d = draft("x", None, 0);
+        d.dirty = true;
+        let b = publish_buttons(&[d]);
+        assert!(b.push_changes.is_empty());
+        assert!(b.publish_all);
+    }
+
+    #[test]
+    fn publish_blocked_reasons() {
+        assert_eq!(publish_blocked(true, false, None), None);
+        assert!(
+            publish_blocked(false, false, None)
+                .unwrap()
+                .contains("Not connected")
+        );
+        assert_eq!(
+            publish_blocked(true, false, Some("gh is not logged in")).as_deref(),
+            Some("GitHub isn't available: gh is not logged in")
+        );
+        assert_eq!(
+            publish_blocked(true, true, None).as_deref(),
+            Some("Publishing…")
+        );
+    }
+
+    #[test]
+    fn labels_and_refs() {
+        assert_eq!(parse_labels("bug, ui  ,bug,, "), ["bug", "ui"]);
+        assert!(parse_labels("  ").is_empty());
+        assert_eq!(size_label(DraftSize::Epic), "Epic");
+        let mut a = draft("a", None, 0);
+        a.issue_number = Some(4);
+        let mut b = draft("b", None, 1);
+        b.blocked_by = vec!["a".into(), "c".into(), "#9".into(), "zz".into()];
+        let c = draft("c", None, 2);
+        let all = vec![a, b.clone(), c];
+        assert_eq!(blocked_by_labels(&b, &all), ["#4", "title c", "#9", "zz"]);
+    }
+
+    fn spike(id: &str, status: SpikeStatus, at: i64) -> Spike {
+        Spike {
+            id: id.into(),
+            goal: String::new(),
+            plan: String::new(),
+            draft_id: None,
+            time_limit_minutes: 30,
+            status,
+            session_id: None,
+            branch: None,
+            findings: None,
+            files: vec![],
+            created_at: at,
+        }
+    }
+
+    #[test]
+    fn spikes_order_and_cleanup() {
+        let mut spikes = vec![
+            spike("done", SpikeStatus::Done, 1),
+            spike("run", SpikeStatus::Running, 2),
+            spike("ask", SpikeStatus::Proposed, 3),
+        ];
+        let order: Vec<&str> = ordered_spikes(&spikes)
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(order, ["ask", "run", "done"]);
+        assert!(!can_clean_up_spikes(&spikes));
+        spikes[0].branch = Some("spike/t-1".into());
+        assert!(can_clean_up_spikes(&spikes));
+        assert_eq!(
+            spike_status_label(&SpikeStatus::Failed {
+                message: "boom".into()
+            }),
+            "failed: boom"
+        );
+    }
+
+    fn issue(number: u64, parent: Option<u64>, children: &[u64]) -> IssueInfo {
+        IssueInfo {
+            number,
+            title: format!("issue {number}"),
+            body: String::new(),
+            url: format!("https://github.com/o/r/issues/{number}"),
+            open: true,
+            labels: vec![],
+            parent,
+            children: children.to_vec(),
+            blocked_by: vec![],
+            plan_thread: None,
+            sessions: vec![],
+            updated_at: String::new(),
+        }
+    }
+
+    fn rows(issues: &[IssueInfo], collapsed: &HashSet<u64>) -> Vec<(u64, usize)> {
+        issue_rows(issues, collapsed)
+            .into_iter()
+            .map(|r| (r.issue.number, r.depth))
+            .collect()
+    }
+
+    #[test]
+    fn issue_tree_nests_open_children_under_epics() {
+        let mut closed = issue(4, Some(1), &[]);
+        closed.open = false;
+        let issues = vec![
+            issue(1, None, &[3, 2, 4]),
+            issue(2, Some(1), &[]),
+            issue(3, Some(1), &[]),
+            closed,
+            issue(5, None, &[]),
+            issue(6, Some(1), &[]),  // parent says so, not in the list yet
+            issue(7, Some(99), &[]), // parent not open/listed: top level
+        ];
+        assert_eq!(
+            rows(&issues, &HashSet::new()),
+            [(7, 0), (5, 0), (1, 0), (3, 1), (2, 1), (6, 1)]
+        );
+        let r = issue_rows(&issues, &HashSet::new());
+        let epic = r.iter().find(|r| r.issue.number == 1).unwrap();
+        assert!(epic.epic);
+        assert_eq!(epic.children, 3);
+        // Collapsed: the children are hidden (and not shown elsewhere).
+        let folded: HashSet<u64> = [1].into();
+        assert_eq!(rows(&issues, &folded), [(7, 0), (5, 0), (1, 0)]);
+        assert!(issue_rows(&issues, &folded)[2].collapsed);
+    }
+
+    #[test]
+    fn epic_detection_and_start_choice() {
+        let mut labelled = issue(8, None, &[]);
+        labelled.labels = vec!["Epic".into()];
+        assert!(is_epic(&labelled));
+        assert!(!is_epic(&issue(9, None, &[])));
+        let issues = vec![
+            issue(1, None, &[2]),
+            issue(2, Some(1), &[]),
+            labelled.clone(),
+        ];
+        assert!(start_needs_choice(&issues[0], &issues));
+        assert!(!start_needs_choice(&issues[1], &issues));
+        // An epic without open children: just one session.
+        assert!(!start_needs_choice(&labelled, &issues));
+    }
+
+    #[test]
+    fn issue_labels() {
+        assert_eq!(issue_refs(&[]), None);
+        assert_eq!(issue_refs(&[12]).as_deref(), Some("#12"));
+        assert_eq!(issue_refs(&[12, 13]).as_deref(), Some("#12 #13"));
+        assert_eq!(issue_refs(&[21, 22, 20]).as_deref(), Some("#21 +2"));
+        assert_eq!(closes_line(&[]), None);
+        assert_eq!(closes_line(&[12]).as_deref(), Some("This merge closes #12"));
+        assert_eq!(
+            closes_line(&[12, 13, 14]).as_deref(),
+            Some("This merge closes #12, #13 and #14")
+        );
+    }
+
+    #[test]
+    fn fetched_labels() {
+        const NOW: i64 = 1_766_300_000;
+        assert_eq!(fetched_label_in(0, NOW, &Utc), "never fetched");
+        assert_eq!(fetched_label_in(NOW - 10, NOW, &Utc), "fetched just now");
+        assert_eq!(fetched_label_in(NOW - 300, NOW, &Utc), "fetched 5m ago");
+        assert_eq!(
+            fetched_label_in(1_762_171_200, NOW, &Utc),
+            "fetched on Nov 3"
+        );
+    }
+}

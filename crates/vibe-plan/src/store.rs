@@ -160,10 +160,10 @@ impl PlanStore {
         match fs::read_dir(&dir) {
             Ok(entries) => {
                 for e in entries.flatten() {
-                    if e.path().is_dir() {
-                        if let Some(name) = e.file_name().to_str() {
-                            out.push(name.to_string());
-                        }
+                    if e.path().is_dir()
+                        && let Some(name) = e.file_name().to_str()
+                    {
+                        out.push(name.to_string());
                     }
                 }
             }
@@ -397,10 +397,10 @@ impl PlanFile {
         if goal.trim().is_empty() {
             return Err(PlanError::Invalid("a spike needs a goal".into()));
         }
-        if let Some(d) = &draft_id {
-            if self.draft(d).is_none() {
-                return Err(PlanError::NoDraft(d.clone()));
-            }
+        if let Some(d) = &draft_id
+            && self.draft(d).is_none()
+        {
+            return Err(PlanError::NoDraft(d.clone()));
         }
         self.next_spike += 1;
         let id = format!("s{}", self.next_spike);

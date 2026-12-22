@@ -110,6 +110,12 @@ pub struct CreateOpts {
     pub issues: Vec<u64>,
     /// The worktree's branch; `vibe/<id8>` when `None`.
     pub branch: Option<String>,
+    /// The session's id, chosen by the caller (a UUID not in use), for
+    /// callers that must know it before the agent first starts (e.g. to
+    /// put it in `extra_args`); a fresh one when `None`.
+    pub id: Option<String>,
+    /// The session's title from the start (persisted).
+    pub title: Option<String>,
 }
 
 impl Default for CreateOpts {
@@ -124,8 +130,15 @@ impl Default for CreateOpts {
             kind: SessionKind::Code,
             issues: Vec::new(),
             branch: None,
+            id: None,
+            title: None,
         }
     }
+}
+
+/// A fresh session id (a v4 UUID), for [`CreateOpts::id`].
+pub fn new_session_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 /// One entry in `sessions.json`.
@@ -655,8 +668,8 @@ impl SessionManager {
             .ok_or_else(|| CoreError::UnknownAgent(name.to_string()))
     }
 
-    /// New worktree on branch `vibe/<first 8 hex of id>` from `opts.base`,
-    /// with the agent started in it.
+    /// New worktree on branch `vibe/<first 8 hex of id>` (or
+    /// `opts.branch`) from `opts.base`, with the agent started in it.
     pub fn create(&self, project_id: &str, opts: CreateOpts) -> Result<SessionInfo> {
         let table = self.agent_table();
         // The session's own, else the project's (if it still exists), else
@@ -681,7 +694,19 @@ impl SessionManager {
         let chat_only = opts.kind != SessionKind::Code;
         let repo = self.projects.path_of(project_id)?;
 
-        let id = Uuid::new_v4().to_string();
+        let id = match opts.id.clone() {
+            Some(id) => {
+                let parsed = Uuid::parse_str(&id)
+                    .map_err(|_| CoreError::Invalid(format!("not a session id: {id:?}")))?;
+                // Canonical (lowercase, hyphenated): it names folders.
+                let id = parsed.hyphenated().to_string();
+                if self.lock().contains_key(&id) {
+                    return Err(CoreError::AlreadyExists(format!("session {id}")));
+                }
+                id
+            }
+            None => Uuid::new_v4().to_string(),
+        };
         let rt = if acp || chat_only {
             // No PTY process: the agent talks ACP, or runs headless.
             idle_runtime(&id, self.ring_capacity)?
@@ -723,7 +748,7 @@ impl SessionManager {
             agent,
             extra_args: opts.extra_args,
             created_at: now(),
-            title: None,
+            title: opts.title.clone().filter(|t| !t.trim().is_empty()),
             pr_url: None,
             pr_number: None,
             merged_at: None,
@@ -780,12 +805,13 @@ impl SessionManager {
             return Err(e);
         }
         drop(map);
-        if chat_only && !acp {
-            if let Some(p) = opts.prompt.filter(|p| !p.trim().is_empty()) {
-                // A failure is in the chat log already; the session stays.
-                if let Err(e) = self.chat_send(&id, vec![ContentBlock::Text(p)]) {
-                    eprintln!("vibe-core: first message of {id}: {e}");
-                }
+        if chat_only
+            && !acp
+            && let Some(p) = opts.prompt.filter(|p| !p.trim().is_empty())
+        {
+            // A failure is in the chat log already; the session stays.
+            if let Err(e) = self.chat_send(&id, vec![ContentBlock::Text(p)]) {
+                eprintln!("vibe-core: first message of {id}: {e}");
             }
         }
         Ok(info(&session))

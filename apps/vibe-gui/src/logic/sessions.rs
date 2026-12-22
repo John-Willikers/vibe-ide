@@ -60,22 +60,28 @@ pub fn sort_sessions(sessions: &mut [SessionInfo]) {
     });
 }
 
-/// The project's sessions as tabs: this project only, not ended, by
-/// creation order.
+/// The project's sessions as tabs: this project only, coding sessions
+/// only (Plan threads and spikes live in the Plan tab, see
+/// [`super::plan`]), not ended, by creation order.
 pub fn tab_sessions(all: Vec<SessionInfo>, project_id: &str) -> Vec<SessionInfo> {
     let mut v: Vec<_> = all
         .into_iter()
-        .filter(|s| s.project_id == project_id && s.status != SessionStatus::Ended)
+        .filter(|s| {
+            s.project_id == project_id
+                && s.status != SessionStatus::Ended
+                && super::plan::is_code_session(s)
+        })
         .collect();
     sort_sessions(&mut v);
     v
 }
 
-/// Apply a `SessionUpdated` push to the tab list: other projects are
-/// ignored, ended sessions removed, others inserted or replaced (keeping
-/// creation order). Returns whether the list changed.
+/// Apply a `SessionUpdated` push to the tab list: other projects and
+/// non-coding sessions are ignored, ended sessions removed, others
+/// inserted or replaced (keeping creation order). Returns whether the
+/// list changed.
 pub fn apply_update(list: &mut Vec<SessionInfo>, info: SessionInfo, project_id: &str) -> bool {
-    if info.project_id != project_id {
+    if info.project_id != project_id || !super::plan::is_code_session(&info) {
         return false;
     }
     let pos = list.iter().position(|s| s.id == info.id);
@@ -178,7 +184,34 @@ pub fn merge_reply_list(
     clock: &UpdateClock,
     stamp: u64,
 ) -> Vec<SessionInfo> {
-    let mut out: Vec<SessionInfo> = tab_sessions(reply, project_id)
+    merge_reply(current, tab_sessions(reply, project_id), clock, stamp)
+}
+
+/// [`merge_reply_list`] for the project's planner sessions (Plan threads
+/// and spikes, see [`super::plan`]).
+pub fn merge_reply_planners(
+    current: &[SessionInfo],
+    reply: Vec<SessionInfo>,
+    project_id: &str,
+    clock: &UpdateClock,
+    stamp: u64,
+) -> Vec<SessionInfo> {
+    merge_reply(
+        current,
+        super::plan::planner_sessions(reply, project_id),
+        clock,
+        stamp,
+    )
+}
+
+/// `reply` (already filtered to the list's sessions) over `current`.
+fn merge_reply(
+    current: &[SessionInfo],
+    reply: Vec<SessionInfo>,
+    clock: &UpdateClock,
+    stamp: u64,
+) -> Vec<SessionInfo> {
+    let mut out: Vec<SessionInfo> = reply
         .into_iter()
         .filter_map(|s| {
             if clock.is_stale(&s.id, stamp) {
@@ -336,6 +369,12 @@ pub(crate) mod tests {
         assert!(!apply_update(&mut list, b, "p"), "same info: no change");
 
         assert!(!apply_update(&mut list, session("z", "other", 0), "p"));
+        let mut plan = session("t", "p", 2);
+        plan.kind = vibe_proto::SessionKind::Plan;
+        assert!(
+            !apply_update(&mut list, plan, "p"),
+            "Plan threads are no tabs"
+        );
 
         let mut a = session("a", "p", 1);
         a.status = SessionStatus::Ended;

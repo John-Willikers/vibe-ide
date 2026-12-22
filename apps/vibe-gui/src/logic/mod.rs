@@ -4,7 +4,8 @@
 //! utilities. Submodules: [`sessions`] (session tabs), [`files`] (changed
 //! files and the file view), [`explorer`] (the lazy directory tree),
 //! [`keymap`] (commands and key bindings), [`fuzzy`] (palette matching),
-//! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets).
+//! [`crawl`] (the file finder's index), [`editor`] (file edits and snippets),
+//! [`plan`] (the issue planner: Plan tab and Issues view).
 
 pub mod agents;
 pub mod crawl;
@@ -15,6 +16,7 @@ pub mod fuzzy;
 pub mod hosts;
 pub mod keymap;
 pub mod merge;
+pub mod plan;
 pub mod run;
 pub mod sessions;
 pub mod setup;
