@@ -99,9 +99,63 @@ fn default_config_launches_claude_skipping_permissions() {
     assert_eq!(c.default_agent, "claude");
     let args = c.agents["claude"].render_args("SID", false, &[]);
     assert_eq!(c.agents["claude"].command, "claude");
-    assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
+    // The flag comes from `[claude]`, not the agent's args.
+    assert!(c.claude.skip_permissions);
+    assert_eq!(c.claude.model, None);
+    assert_eq!(c.claude.session_args(), ["--dangerously-skip-permissions"]);
+    assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
     let i = args.iter().position(|a| a == "--session-id").unwrap();
     assert_eq!(args[i + 1], "SID");
+}
+
+#[test]
+fn claude_table_sets_permissions_and_model() {
+    let c = Config::parse(
+        Path::new("/s"),
+        "[claude]\nskip_permissions = false\nmodel = \"claude-opus-5-5[1m]\"\n",
+    )
+    .unwrap();
+    assert!(!c.claude.skip_permissions);
+    assert_eq!(c.claude.model.as_deref(), Some("claude-opus-5-5[1m]"));
+    assert_eq!(
+        c.claude.session_args(),
+        ["--model", "claude-opus-5-5[1m]"]
+    );
+    // A blank model is Claude's default; a bad one is refused.
+    let c = Config::parse(Path::new("/s"), "[claude]\nmodel = \" \"\n").unwrap();
+    assert_eq!(c.claude.model, None);
+    assert!(Config::parse(Path::new("/s"), "[claude]\nmodel = \"a b\"\n").is_err());
+}
+
+#[test]
+fn old_claude_args_with_the_flag_keep_working_without_doubling_it() {
+    let text = r#"
+        [agents.claude]
+        args = ["--dangerously-skip-permissions", "--session-id", "{session_id}", "--verbose"]
+        resume_args = ["--dangerously-skip-permissions", "--resume", "{session_id}"]
+    "#;
+    let c = Config::parse(Path::new("/s"), text).unwrap();
+    assert!(c.claude.skip_permissions);
+    let spec = &c.agents["claude"];
+    assert_eq!(spec.args, ["--session-id", "{session_id}", "--verbose"]);
+    assert_eq!(spec.resume_args, ["--resume", "{session_id}"]);
+    // An explicit `[claude]` wins over what the args said.
+    let c = Config::parse(
+        Path::new("/s"),
+        &format!("{text}\n[claude]\nskip_permissions = false\n"),
+    )
+    .unwrap();
+    assert!(!c.claude.skip_permissions);
+}
+
+#[test]
+fn old_claude_args_without_the_flag_mean_ask() {
+    let text = "[agents.claude]\nargs = [\"--session-id\", \"{session_id}\"]\n";
+    let c = Config::parse(Path::new("/s"), text).unwrap();
+    assert!(!c.claude.skip_permissions);
+    // Overriding only the command says nothing about permissions.
+    let c = Config::parse(Path::new("/s"), "[agents.claude]\ncommand = \"/opt/claude\"\n").unwrap();
+    assert!(c.claude.skip_permissions);
 }
 
 #[test]

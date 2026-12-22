@@ -1068,3 +1068,83 @@ async fn a_queued_message_gets_its_turn_before_the_switch() {
     drop(c);
     daemon.shutdown().await;
 }
+
+/// Make the fake agent a `claude`-protocol agent, so `[claude]` applies.
+fn claude_protocol(dirs: &Dirs) {
+    let path = dirs.state().join("config.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("protocol = \"claude\"\n");
+    std::fs::write(path, text).unwrap();
+}
+
+async fn claude_settings(c: &Client, msg: ClientMsg) -> (bool, Option<String>, Vec<String>) {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::ClaudeSettings {
+            skip_permissions,
+            model,
+            models,
+        } => (skip_permissions, model, models),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Settings → Claude: the switch and the model become flags of new
+/// sessions (console and chat), are kept in `config.toml`, and survive a
+/// daemon restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_settings_become_session_flags_and_persist() {
+    let dirs = Dirs::new();
+    claude_protocol(&dirs);
+    let daemon = Daemon::start(&dirs).await;
+    let c = Client::connect_unix(&daemon.sock).await.unwrap();
+    c.handshake().await.unwrap();
+    let (skip, model, models) = claude_settings(&c, ClientMsg::GetClaudeSettings).await;
+    assert!(skip);
+    assert_eq!(model, None);
+    assert!(models.contains(&"opus".to_string()), "{models:?}");
+    // A bad model is refused.
+    let bad = c
+        .request(ClientMsg::SaveClaudeSettings {
+            skip_permissions: false,
+            model: Some("--evil".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), Some(ErrorCode::InvalidRequest));
+    let (skip, model, _) = claude_settings(
+        &c,
+        ClientMsg::SaveClaudeSettings {
+            skip_permissions: false,
+            model: Some(" opus ".into()),
+        },
+    )
+    .await;
+    assert!(!skip);
+    assert_eq!(model.as_deref(), Some("opus"));
+    let toml = std::fs::read_to_string(dirs.state().join("config.toml")).unwrap();
+    assert!(toml.contains("[claude]"), "{toml}");
+    assert!(toml.contains("skip_permissions = false"), "{toml}");
+    drop(c);
+    daemon.shutdown().await;
+
+    // After a restart: still set, and a new session runs with them.
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon).await;
+    let (skip, model, _) = claude_settings(&c, ClientMsg::GetClaudeSettings).await;
+    assert!(!skip);
+    assert_eq!(model.as_deref(), Some("opus"));
+    w.output("CONSOLE:").await;
+    let argv = dirs.argv();
+    assert!(argv[0].contains("--model opus"), "{argv:?}");
+    assert!(!argv[0].contains("--dangerously-skip-permissions"), "{argv:?}");
+    // The chat process too.
+    switch(&c, &info.id, ViewMode::Chat).await;
+    send(&c, &info.id, text("ping")).await.unwrap();
+    w.turn(1).await;
+    let argv = dirs.argv();
+    let chat = argv.iter().find(|a| a.contains(" -p ") || a.starts_with("-p ")).unwrap();
+    assert!(chat.contains("--model opus"), "{chat}");
+    assert!(!chat.contains("--dangerously-skip-permissions"), "{chat}");
+    drop(c);
+    daemon.shutdown().await;
+}

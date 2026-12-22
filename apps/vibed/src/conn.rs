@@ -1144,6 +1144,12 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 .map_err(|e| Fail::new(ErrorCode::Io, e))?;
             ServerMsg::Ok
         }
+        ClientMsg::GetClaudeSettings => crate::agents::claude_settings(state),
+        ClientMsg::SaveClaudeSettings {
+            skip_permissions,
+            model,
+        } => crate::agents::save_claude_settings(state, skip_permissions, model)
+            .map_err(Fail::from)?,
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

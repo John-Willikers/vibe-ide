@@ -13,6 +13,6 @@ pub mod error;
 pub mod socket;
 
 pub use agents::{AgentProtocol, HookFlavor};
-pub use config::Config;
+pub use config::{ClaudeConfig, Config};
 pub use error::{ConfigError, Result};
 pub use socket::{prepare_hook_socket_path, prepare_socket_path, socket_path};

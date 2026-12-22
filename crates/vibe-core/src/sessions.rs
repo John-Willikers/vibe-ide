@@ -364,6 +364,8 @@ struct AgentTable {
     agents: BTreeMap<String, AgentSpec>,
     default_agent: String,
     acp_auto_approve: bool,
+    /// `[claude]`: permission and model flags of Claude code sessions.
+    claude: vibe_config::ClaudeConfig,
 }
 
 impl AgentTable {
@@ -372,6 +374,7 @@ impl AgentTable {
             agents: config.agents.clone(),
             default_agent: config.default_agent.clone(),
             acp_auto_approve: config.acp_auto_approve,
+            claude: config.claude.clone(),
         }
     }
 }
@@ -611,13 +614,19 @@ impl SessionManager {
         self.agent_table().agents
     }
 
+    /// `[claude]`: how code sessions run Claude Code.
+    pub fn claude_options(&self) -> vibe_config::ClaudeConfig {
+        self.agent_table().claude
+    }
+
     /// The agent sessions use when neither they nor their project name one.
     pub fn default_agent(&self) -> String {
         self.agent_table().default_agent
     }
 
-    /// Take the agents, default agent and ACP settings of `config` (after
-    /// `config.toml` was edited). Applies to agents started from now on.
+    /// Take the agents, default agent, ACP and `[claude]` settings of
+    /// `config` (after `config.toml` was edited). Applies to agents started
+    /// from now on.
     pub fn set_agents(&self, config: &FullConfig) {
         *self.agents.write().unwrap_or_else(|e| e.into_inner()) = AgentTable::of(config);
     }
@@ -1398,6 +1407,17 @@ impl SessionManager {
             env.push((ENV_SESSION_ID.to_string(), r.id.clone()));
             env.push((ENV_HOOK_TOKEN.to_string(), t.clone()));
             token = Some(t);
+        }
+        // `[claude]`: a code session's permission and model flags. Plan
+        // threads and spikes keep skipping permissions (their chat can't
+        // ask; their tools are limited by their own `extra_args`) and run
+        // Claude's default model.
+        if spec.protocol == AgentProtocol::Claude {
+            if r.kind == SessionKind::Code {
+                args.extend(self.agent_table().claude.session_args());
+            } else {
+                args.push(vibe_config::config::SKIP_PERMISSIONS_FLAG.into());
+            }
         }
         // On resume and in the chat process too: the agent must keep to
         // the session's branch.

@@ -589,6 +589,69 @@ pub enum ClientMsg {
         run_id: u64,
         op: ActionOp,
     },
+    // ---- Claude page (protocol 22) ----
+    /// The daemon's `[claude]` options. Replies [`ServerMsg::ClaudeSettings`].
+    GetClaudeSettings,
+    /// Set `[claude]` in `config.toml` (comments kept): whether code
+    /// sessions pass `--dangerously-skip-permissions`, and their `--model`
+    /// (`None`: Claude's default). Applies to sessions started from now
+    /// on. Replies [`ServerMsg::ClaudeSettings`]; `InvalidRequest` for a
+    /// bad model name.
+    SaveClaudeSettings {
+        skip_permissions: bool,
+        model: Option<String>,
+    },
+    /// Claude's instruction and memory files the IDE may edit: the global
+    /// `~/.claude/CLAUDE.md`, and per project its `CLAUDE.md` and its
+    /// auto-memory folder (`~/.claude/projects/<slug>/memory/*.md`).
+    /// Replies [`ServerMsg::Memory`].
+    ListMemory,
+    /// Read one of [`ClientMsg::ListMemory`]'s files (by its `path`).
+    /// Replies [`ServerMsg::MemoryFile`]; `NotFound` if it doesn't exist,
+    /// `InvalidRequest` for a path outside those files.
+    ReadMemory {
+        path: String,
+    },
+    /// Write a memory file. `expected_sha` is the sha256 (lowercase hex)
+    /// of what the client read: the write is refused with `Conflict` when
+    /// the file changed since. `None` creates a new file (`AlreadyExists`
+    /// if it exists). Replies [`ServerMsg::MemoryFile`] with the new sha.
+    WriteMemory {
+        path: String,
+        text: String,
+        expected_sha: Option<String>,
+    },
+    /// Delete a memory file; a memory in an auto-memory folder also loses
+    /// its line in that folder's `MEMORY.md`. Replies [`ServerMsg::Memory`].
+    DeleteMemory {
+        path: String,
+    },
+    /// The user-scope MCP servers (`mcpServers` of `~/.claude.json`).
+    /// With `health`, the daemon also runs `claude mcp list` (slow: it
+    /// connects to every server) for their status. Replies
+    /// [`ServerMsg::McpServers`].
+    ListMcpServers {
+        health: bool,
+    },
+    /// `claude mcp add-json --scope user <name> <json>`. Replies
+    /// [`ServerMsg::McpServers`]; `InvalidRequest` for a bad name or a
+    /// missing command / URL, `Conflict` if Claude refused it.
+    AddMcpServer {
+        server: McpServerSpec,
+    },
+    /// `claude mcp remove --scope user <name>`. Replies
+    /// [`ServerMsg::McpServers`].
+    RemoveMcpServer {
+        name: String,
+    },
+    /// Open a setup terminal running interactive `claude` (with its normal
+    /// permission prompts) asked to install the MCP server of the GitHub
+    /// repository `url` and register it with `claude mcp add --scope
+    /// user`. Replies [`ServerMsg::ToolStarted`]; its exit is pushed as
+    /// [`ServerMsg::ToolUpdated`] (then list the servers again).
+    InstallMcpFromGitHub {
+        url: String,
+    },
 }
 
 /// What [`ClientMsg::ActionControl`] does to a run.
@@ -793,6 +856,113 @@ pub enum ServerMsg {
         job_id: u64,
         text: String,
     },
+    // ---- Claude page (protocol 22) ----
+    /// Reply to [`ClientMsg::GetClaudeSettings`] / `SaveClaudeSettings`.
+    ClaudeSettings {
+        skip_permissions: bool,
+        model: Option<String>,
+        /// Suggestions for the model picker (aliases, then full ids); any
+        /// other name may be typed.
+        models: Vec<String>,
+    },
+    /// Reply to [`ClientMsg::ListMemory`] and `DeleteMemory`.
+    Memory(Box<MemoryList>),
+    /// Reply to [`ClientMsg::ReadMemory`] and `WriteMemory`.
+    MemoryFile {
+        path: String,
+        text: String,
+        /// sha256 (lowercase hex) of `text`, for the next `WriteMemory`.
+        sha: String,
+    },
+    /// Reply to the MCP server requests.
+    McpServers(Box<McpList>),
+}
+
+/// Claude's instruction and memory files, grouped (global first, then one
+/// group per project). See [`ClientMsg::ListMemory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryList {
+    pub groups: Vec<MemoryGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryGroup {
+    /// `Global`, or the project's name.
+    pub label: String,
+    /// `None` for the global group.
+    pub project_id: Option<String>,
+    /// The auto-memory folder (`~/.claude/projects/<slug>/memory`), where
+    /// new memories go; `None` for the global group.
+    pub memory_dir: Option<String>,
+    pub files: Vec<MemoryFileInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFileInfo {
+    /// Absolute path on the server; what the memory requests take.
+    pub path: String,
+    pub kind: MemoryKind,
+    /// The frontmatter `name` (memories), else the file name.
+    pub name: String,
+    /// The frontmatter `description`; empty if none.
+    pub description: String,
+    /// `false` for a `CLAUDE.md` that could be created.
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryKind {
+    /// A `CLAUDE.md` (global or a project's).
+    Instructions,
+    /// An auto-memory folder's `MEMORY.md`.
+    Index,
+    /// One memory file in an auto-memory folder.
+    Memory,
+}
+
+/// The user-scope MCP servers. See [`ClientMsg::ListMcpServers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpList {
+    pub servers: Vec<McpServerInfo>,
+    /// `claude mcp list` ran: [`McpServerInfo::health`] is filled in.
+    pub health_checked: bool,
+    /// Reading `~/.claude.json` or running `claude` failed.
+    pub error: Option<String>,
+}
+
+/// One MCP server as configured (secret values left out).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    pub name: String,
+    /// `stdio`, `http` or `sse`.
+    pub transport: String,
+    /// stdio: the command; empty otherwise.
+    pub command: String,
+    pub args: Vec<String>,
+    /// http / sse: the URL; empty for stdio.
+    pub url: String,
+    /// Names of its environment variables (values are not sent).
+    pub env: Vec<String>,
+    /// Names of its HTTP headers (values are not sent).
+    pub headers: Vec<String>,
+    /// `claude mcp list`'s status (`✓ Connected`, `✗ Failed to
+    /// connect`...); `None` when not checked or not listed.
+    pub health: Option<String>,
+    /// Whether that status is good.
+    pub healthy: Option<bool>,
+}
+
+/// A server to add with [`ClientMsg::AddMcpServer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    pub name: String,
+    /// `stdio`, `http` or `sse`.
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub env: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
 }
 
 /// One GitHub Actions workflow run. Statuses and conclusions are GitHub's,

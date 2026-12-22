@@ -14,8 +14,12 @@
 //! ```toml
 //! default_agent = "claude"
 //!
+//! [claude]                         # how Claude Code sessions run
+//! skip_permissions = true          # pass --dangerously-skip-permissions
+//! model = "opus"                   # --model for new sessions
+//!
 //! [agents.claude]                  # override fields of the built-in
-//! args = ["--dangerously-skip-permissions", "--session-id", "{session_id}"]
+//! args = ["--session-id", "{session_id}"]
 //!
 //! [agents.aider]                   # a new agent: `command` is required
 //! command = "aider"
@@ -124,8 +128,9 @@ pub enum HookFlavor {
 }
 
 impl AgentSpec {
-    /// Claude Code, always in "yolo" mode, with a session id we choose so a
-    /// later restart can `--resume` the same conversation.
+    /// Claude Code with a session id we choose so a later restart can
+    /// `--resume` the same conversation. Whether it skips permissions, and
+    /// its model, come from `[claude]` ([`crate::config::ClaudeConfig`]).
     pub fn claude() -> Self {
         let s = |v: &str| v.to_string();
         Self {
@@ -133,16 +138,8 @@ impl AgentSpec {
             command: s("claude"),
             protocol: AgentProtocol::Claude,
             acp_args: Vec::new(),
-            args: vec![
-                s("--dangerously-skip-permissions"),
-                s("--session-id"),
-                s(SESSION_ID_PLACEHOLDER),
-            ],
-            resume_args: vec![
-                s("--dangerously-skip-permissions"),
-                s("--resume"),
-                s(SESSION_ID_PLACEHOLDER),
-            ],
+            args: vec![s("--session-id"), s(SESSION_ID_PLACEHOLDER)],
+            resume_args: vec![s("--resume"), s(SESSION_ID_PLACEHOLDER)],
             hooks: HookFlavor::Claude,
             session_prompt: true,
         }
@@ -318,28 +315,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_fresh_args_skip_permissions_with_session_id() {
+    fn claude_fresh_args_with_session_id() {
         let args = AgentSpec::claude().render_args("abc-123", false, &[]);
-        assert_eq!(
-            args,
-            ["--dangerously-skip-permissions", "--session-id", "abc-123"]
-        );
+        assert_eq!(args, ["--session-id", "abc-123"]);
     }
 
     #[test]
     fn claude_resume_args() {
         let args = AgentSpec::claude().render_args("abc-123", true, &[]);
-        assert_eq!(
-            args,
-            ["--dangerously-skip-permissions", "--resume", "abc-123"]
-        );
+        assert_eq!(args, ["--resume", "abc-123"]);
     }
 
     #[test]
     fn extra_args_are_appended_verbatim() {
         let extra = vec!["--settings".to_string(), "{session_id}.json".to_string()];
         let args = AgentSpec::claude().render_args("s1", false, &extra);
-        assert_eq!(&args[3..], ["--settings", "{session_id}.json"]);
+        assert_eq!(&args[2..], ["--settings", "{session_id}.json"]);
     }
 
     #[test]
