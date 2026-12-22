@@ -33,6 +33,7 @@ pub mod plan_mcp;
 mod plan_prompts;
 mod plans;
 mod platform;
+pub mod run_launch;
 mod runs;
 pub mod server;
 pub mod session_mcp;

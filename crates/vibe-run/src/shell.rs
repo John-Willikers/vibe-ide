@@ -1,4 +1,4 @@
-//! POSIX shell quoting for the scripts [`crate::docker`] writes.
+//! POSIX shell quoting for the commands run by the container's `sh -c`.
 
 /// `s` as one POSIX shell word: unchanged when it is plainly safe,
 /// single-quoted otherwise (`'` written as `'\''`).

@@ -151,12 +151,13 @@ pub const HELP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether `program --help` lists `flag`. Asked once per binary (path,
 /// size and mtime: an update asks again). When the help can't be read the
-/// answer is yes, so a working agent never loses a flag over a hiccup.
+/// answer is yes, so a working agent never loses a flag over a hiccup, and
+/// it is asked again next time.
 pub fn supports_flag(program: &Path, flag: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     type Key = (PathBuf, u64, Option<std::time::SystemTime>);
-    static HELP: OnceLock<Mutex<HashMap<Key, Option<String>>>> = OnceLock::new();
+    static HELP: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
     let meta = std::fs::metadata(program).ok();
     let key = (
         program.to_path_buf(),
@@ -169,14 +170,14 @@ pub fn supports_flag(program: &Path, flag: &str) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
-    let help = cached.unwrap_or_else(|| {
+    let help = cached.or_else(|| {
         let help = run_with_timeout(Command::new(program).arg("--help"), HELP_TIMEOUT)
-            .map(|out| String::from_utf8_lossy(&out).into_owned());
+            .map(|out| String::from_utf8_lossy(&out).into_owned())?;
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, help.clone());
-        help
+        Some(help)
     });
     help.is_none_or(|h| help_lists(&h, flag))
 }
@@ -504,9 +505,21 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A script just written can fail to exec while another test's fork
+        // still holds it open (ETXTBSY); that is not cached, so retry.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supports_flag(&exe, "--other-flag") {
+            assert!(Instant::now() < deadline, "--help never answered");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let asked = std::fs::read_to_string(&count).unwrap().lines().count();
+        // Cached from now on.
         assert!(supports_flag(&exe, "--new-flag"));
         assert!(!supports_flag(&exe, "--other-flag"));
-        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().lines().count(),
+            asked
+        );
         // Help that can't be read: keep the flag.
         assert!(supports_flag(&dir.path().join("missing"), "--other-flag"));
     }

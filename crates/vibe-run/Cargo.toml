@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Run profiles (.vibe/run.toml), runner modules and the Docker sandbox script for vibed's Run button"
+description = "Run profiles (.vibe/run.toml), runner modules and the Docker sandbox launch for vibed's Run button"
 
 [dependencies]
 serde.workspace = true

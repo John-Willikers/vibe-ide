@@ -315,7 +315,8 @@ fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
         Some(live) if Path::new(live).is_file() => PathBuf::from(live),
         _ => exe.clone(),
     };
-    (exe.file_name()? == "vibed").then_some(exe)
+    // `vibed`, or `vibed.exe` on Windows.
+    (exe.file_stem()? == "vibed").then_some(exe)
 }
 
 /// The hook command for `exe`: `[exe, "hook"]`, and the plan tool server
@@ -426,6 +427,7 @@ impl Server {
             Arc::clone(sessions.runs()),
             updates.clone(),
         );
+        runs.set_launcher(default_hook_exe());
         let config_plans_root = config.state_dir.join("plans");
         let session_plans = crate::session_plan::SessionPlans::new(
             Arc::new(crate::session_plan::ServerGh {
@@ -484,6 +486,14 @@ impl Server {
         self.state
             .sessions
             .set_hooks(vibed.map(|exe| hook_setup(exe, socket, &daemon_socket)));
+        self
+    }
+
+    /// The `vibed` executable run terminals run as `<it> run-launch`
+    /// (default: this process, when it is `vibed`); `None`: runs can't
+    /// start. Tests hosting the daemon pass the built `vibed`.
+    pub fn with_run_launcher(self, vibed: Option<PathBuf>) -> Self {
+        self.state.runs.set_launcher(vibed);
         self
     }
 
