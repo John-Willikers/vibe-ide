@@ -120,10 +120,12 @@ impl Telemetry {
     }
 
     /// Mark `id`'s Standby check as running; false if it already was.
+    #[cfg(not(windows))]
     pub fn start_standby_watch(&self, id: &str) -> bool {
         lock(&self.standby).insert(id.to_string())
     }
 
+    #[cfg(not(windows))]
     pub fn end_standby_watch(&self, id: &str) {
         lock(&self.standby).remove(id);
     }
@@ -131,6 +133,7 @@ impl Telemetry {
     /// The liveness check saw `alive` background shells under `sid`'s
     /// agent: lower its Standby count, or move it to Idle at 0. Under the
     /// session's telemetry lock, so it doesn't interleave with a hook.
+    #[cfg(not(windows))]
     pub fn observe_live_shells(&self, state: &State, sid: &str, alive: u32) {
         let Some(tel) = lock(&self.sessions).get(sid).cloned() else {
             return;
@@ -209,11 +212,13 @@ async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::Receiver<J
             .await
             .ok()
             .flatten();
-        let standby = state
+        // Not on Windows: see `crate::shells`.
+        #[cfg(not(windows))]
+        if state
             .sessions
             .get(&sid)
-            .is_ok_and(|s| matches!(s.status, vibe_proto::SessionStatus::Standby { .. }));
-        if standby {
+            .is_ok_and(|s| matches!(s.status, vibe_proto::SessionStatus::Standby { .. }))
+        {
             crate::shells::watch(&state, &sid);
         }
         if let Some(prompt) = fallback {

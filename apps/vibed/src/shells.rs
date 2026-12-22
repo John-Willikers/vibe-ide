@@ -15,9 +15,9 @@
 //! MCP servers, their `sh -c` wrappers and hooks never look like that. In
 //! Standby the turn is over, so every such child is a background shell.
 //!
-//! Not on Windows: there the PowerShell tool starts its shells through WMI,
-//! outside claude's tree, and a walk would count them as gone. Hooks alone
-//! drive Standby there.
+//! Not on Windows (the module isn't built there): the PowerShell tool
+//! starts its shells through WMI, outside claude's tree, and a walk would
+//! count them as gone. Hooks alone drive Standby there.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,7 +97,6 @@ pub(crate) fn count_shells(procs: &[Proc], agent: u32) -> Option<u32> {
 }
 
 /// The process table, with command lines (blocking).
-#[cfg(not(windows))]
 fn processes() -> Vec<Proc> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
@@ -125,7 +124,7 @@ fn processes() -> Vec<Proc> {
 /// Check `sid` every [`CHECK_EVERY`] while it stays in Standby (at most
 /// one watcher per session).
 pub(crate) fn watch(state: &Arc<State>, sid: &str) {
-    if cfg!(windows) || !state.telemetry.start_standby_watch(sid) {
+    if !state.telemetry.start_standby_watch(sid) {
         return;
     }
     let state = Arc::clone(state);
@@ -160,14 +159,7 @@ fn check(state: &State, sid: &str) -> bool {
     let Ok(Some(pid)) = state.sessions.terminal_agent_pid(sid) else {
         return false;
     };
-    #[cfg(not(windows))]
-    let alive = count_shells(&processes(), pid);
-    #[cfg(windows)]
-    let alive: Option<u32> = {
-        let _ = pid;
-        None
-    };
-    let Some(alive) = alive else {
+    let Some(alive) = count_shells(&processes(), pid) else {
         return in_standby(state);
     };
     state.telemetry.observe_live_shells(state, sid, alive);
