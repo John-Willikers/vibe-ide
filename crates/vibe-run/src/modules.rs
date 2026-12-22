@@ -492,6 +492,19 @@ impl DeclarativeModule {
         }
         Ok(keys)
     }
+
+    /// [`DeclarativeModule::params`] with their defaults (`defaults`): a
+    /// key without one must be set by the target.
+    pub fn params_with_defaults(&self) -> Result<Vec<(String, Option<String>)>, String> {
+        Ok(self
+            .params()?
+            .into_iter()
+            .map(|k| {
+                let d = self.spec.defaults.get(&k).cloned();
+                (k, d)
+            })
+            .collect())
+    }
 }
 
 impl Module for DeclarativeModule {

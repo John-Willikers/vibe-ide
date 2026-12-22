@@ -1206,6 +1206,25 @@ fn server_samples() -> Vec<ServerMsg> {
         detected: true,
         error: None,
         disabled: Some("docker not found".into()),
+        modules: vec![
+            RunModuleInfo {
+                name: "cargo".into(),
+                describe: "Build a Rust package with cargo".into(),
+                run_on: RunPlace::Server,
+                plugin: None,
+                params: vec![],
+            },
+            RunModuleInfo {
+                name: "unity-play".into(),
+                describe: "Enter Play mode".into(),
+                run_on: RunPlace::Host,
+                plugin: Some("unity".into()),
+                params: vec![
+                    ("scene".into(), Some(String::new())),
+                    ("speed".into(), None),
+                ],
+            },
+        ],
     })));
     let run = RunInfo {
         id: "run-abc".into(),
@@ -1851,8 +1870,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_29() {
-    assert_eq!(PROTOCOL_VERSION, 29);
+fn protocol_version_is_30() {
+    assert_eq!(PROTOCOL_VERSION, 30);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

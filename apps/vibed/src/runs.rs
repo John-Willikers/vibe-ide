@@ -53,8 +53,8 @@ use vibe_config::config::RunConfig;
 use vibe_core::agent_env;
 use vibe_core::tools::{ToolSpec, ToolTerminals};
 use vibe_proto::{
-    ErrorCode, RunArtifact, RunInfo, RunPhase, RunPlace, RunPort, RunProfileInfo, RunTargetInfo,
-    SessionStatus, ToolTerminal, UPDATE_CHUNK,
+    ErrorCode, RunArtifact, RunInfo, RunModuleInfo, RunPhase, RunPlace, RunPort, RunProfileInfo,
+    RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
 };
 use vibe_run::docker::{self, CACHE_SUBDIRS, OWNER_LABEL, Sandbox};
 use vibe_run::{
@@ -279,11 +279,13 @@ impl Runs {
             detected: false,
             error: None,
             disabled: self.opts.disabled.clone(),
+            modules: Vec::new(),
         };
         let docker = self.docker();
-        let found = self
-            .modules(worktree)
-            .and_then(|m| Self::targets(worktree, &m).map(|t| (m, t)));
+        let found = self.modules(worktree).and_then(|m| {
+            out.modules = module_infos(&m);
+            Self::targets(worktree, &m).map(|t| (m, t))
+        });
         let (modules, (targets, detected)) = match found {
             Ok(f) => f,
             Err(e) => {
@@ -986,6 +988,30 @@ fn host_path(container: &str, worktree: &Path, cache: &Path) -> Option<PathBuf> 
     } else {
         rel(CACHE_DIR).map(|r| cache.join(r))
     }
+}
+
+/// What [`RunProfileInfo::modules`] says about `modules`.
+fn module_infos(modules: &Modules) -> Vec<RunModuleInfo> {
+    modules
+        .all()
+        .into_iter()
+        .map(|m| {
+            let plugin = modules
+                .plugin_modules()
+                .iter()
+                .find(|p| p.spec.name == m.name());
+            RunModuleInfo {
+                name: m.name().to_string(),
+                describe: m.describe().to_string(),
+                run_on: place(m.run_on()),
+                plugin: plugin.map(|p| p.plugin.clone()),
+                // A broken template fails the module's targets with the reason.
+                params: plugin
+                    .and_then(|p| p.params_with_defaults().ok())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 fn place(r: RunOn) -> RunPlace {

@@ -1936,6 +1936,25 @@ pub struct RunProfileInfo {
     pub error: Option<String>,
     /// Runs are turned off on this server (no Docker, or `[run]` off).
     pub disabled: Option<String>,
+    /// The modules targets can use here: the built-in ones, then those of
+    /// the plugins the project enables (empty when they couldn't be read).
+    pub modules: Vec<RunModuleInfo>,
+}
+
+/// A Run module a target can name in `module` (see [`RunProfileInfo`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunModuleInfo {
+    pub name: String,
+    /// One line about what it does.
+    pub describe: String,
+    /// Where its targets run unless they say otherwise.
+    pub run_on: RunPlace,
+    /// The plugin that brings it (`None`: built in).
+    pub plugin: Option<String>,
+    /// A plugin module's parameters (each `{target.<key>}` its commands
+    /// use) and their defaults; a key without one must be set. Empty for
+    /// the built-in modules.
+    pub params: Vec<(String, Option<String>)>,
 }
 
 /// Where a run is.

@@ -336,3 +336,53 @@ async fn an_enabled_plugin_suggests_its_run_module() {
     read_log_until(&c, &mut ev, &run.id, "plugin-says-there").await;
     d.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_profile_lists_the_modules_of_enabled_plugins() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    let plugin = d.plugins().join("hello");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "schema = 1\nname = \"hello\"\nversion = \"0.1.0\"\n\n\
+         [[run_module]]\nname = \"hello-host\"\ndescribe = \"Say hello on this machine\"\n\
+         run_on = \"host\"\nrun = \"echo {target.greeting} {target.who}\"\n\
+         defaults = { greeting = \"hi\" }\n",
+    )
+    .unwrap();
+
+    // Not enabled: only the built-in modules, without parameters.
+    let p = profile(&c, &sid).await;
+    let names: Vec<_> = p.modules.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["command", "cargo"], "{p:?}");
+    assert!(
+        p.modules
+            .iter()
+            .all(|m| m.plugin.is_none() && m.params.is_empty())
+    );
+
+    std::fs::create_dir_all(wt.join(".vibe")).unwrap();
+    std::fs::write(wt.join(".vibe/plugins.toml"), "enabled = [\"hello\"]\n").unwrap();
+    // Listed even when the profile itself is broken.
+    write_profile(&wt, "[[target]]\nname = \"bad name\"\n");
+    let p = profile(&c, &sid).await;
+    assert!(p.error.is_some(), "{p:?}");
+    let m = p
+        .modules
+        .iter()
+        .find(|m| m.name == "hello-host")
+        .unwrap_or_else(|| panic!("{p:?}"));
+    assert_eq!(m.plugin.as_deref(), Some("hello"));
+    assert_eq!(m.run_on, RunPlace::Host);
+    assert_eq!(m.describe, "Say hello on this machine");
+    assert_eq!(
+        m.params,
+        [
+            ("greeting".to_string(), Some("hi".to_string())),
+            ("who".to_string(), None)
+        ]
+    );
+    d.shutdown().await;
+}
