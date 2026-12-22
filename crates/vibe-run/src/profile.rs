@@ -238,6 +238,166 @@ pub fn load(worktree: &Path) -> Result<Option<Profile>, ProfileError> {
     }
 }
 
+/// The header [`render`] puts above the targets.
+pub const RENDER_HEADER: &str = "\
+# What Vibe IDE's Run button can build and run in this repo: one
+# [[target]] table per target. Keys: name, module (\"command\", \"cargo\", or a
+# plugin's module), run_on (\"server\", \"client\" or \"host\"), image, setup,
+# build, run, ports, env, artifacts, args; the cargo module takes package,
+# bin, triple, profile and features; a plugin module takes its own
+# parameters (see docs/plugins.md, \"[[run_module]]\").
+#
+# Add a target by copying a table and giving it a new name, e.g. one per
+# scene for a Unity project:
+#
+#   [[target]]
+#   name = \"play-menu\"
+#   module = \"unity-play\"
+#   scene = \"Assets/Scenes/Menu.unity\"
+#
+# Commit this file with the project.
+";
+
+/// `.vibe/run.toml` text for `targets`: [`RENDER_HEADER`], then one
+/// `[[target]]` table each, with only the keys that are set (plugin
+/// parameters from [`Target::extra`] last). [`parse`] gives the targets
+/// back.
+pub fn render(targets: &[Target]) -> String {
+    let mut out = String::from(RENDER_HEADER);
+    for t in targets {
+        out.push_str("\n[[target]]\n");
+        let mut lines: Vec<(String, String)> = Vec::new();
+        let mut kv = |key: &str, v: String| lines.push((render_key(key), v));
+        let value = |v: &str| toml::Value::String(v.to_string());
+        let s = |v: &str| inline(&value(v));
+        let strings =
+            |v: &[String]| inline(&toml::Value::Array(v.iter().map(|x| value(x)).collect()));
+        kv("name", s(&t.name));
+        if let Some(m) = &t.module {
+            kv("module", s(m));
+        }
+        if let Some(r) = t.run_on {
+            kv(
+                "run_on",
+                s(match r {
+                    RunOn::Server => "server",
+                    RunOn::Client => "client",
+                    RunOn::Host => "host",
+                }),
+            );
+        }
+        for (key, v) in [("image", &t.image), ("dockerfile", &t.dockerfile)] {
+            if let Some(v) = v {
+                kv(key, s(v));
+            }
+        }
+        if !t.setup.is_empty() {
+            kv("setup", strings(&t.setup));
+        }
+        for (key, v) in [("build", &t.build), ("run", &t.run)] {
+            if let Some(v) = v {
+                kv(key, s(v));
+            }
+        }
+        if !t.ports.is_empty() {
+            // By hand, to keep `port` first.
+            let ports: Vec<String> = t
+                .ports
+                .iter()
+                .map(|p| {
+                    let mut kvs = vec![format!("port = {}", p.port)];
+                    if p.path != "/" {
+                        kvs.push(format!("path = {}", s(&p.path)));
+                    }
+                    if let Some(l) = &p.label {
+                        kvs.push(format!("label = {}", s(l)));
+                    }
+                    format!("{{ {} }}", kvs.join(", "))
+                })
+                .collect();
+            kv("ports", format!("[{}]", ports.join(", ")));
+        }
+        if !t.env.is_empty() {
+            let env = t.env.iter().map(|(k, v)| (k.clone(), value(v))).collect();
+            kv("env", inline(&toml::Value::Table(env)));
+        }
+        if !t.artifacts.is_empty() {
+            kv("artifacts", strings(&t.artifacts));
+        }
+        if !t.args.is_empty() {
+            kv("args", strings(&t.args));
+        }
+        for (key, v) in [
+            ("package", &t.package),
+            ("bin", &t.bin),
+            ("triple", &t.triple),
+            ("profile", &t.profile),
+        ] {
+            if let Some(v) = v {
+                kv(key, s(v));
+            }
+        }
+        if !t.features.is_empty() {
+            kv("features", strings(&t.features));
+        }
+        for (key, v) in &t.extra {
+            kv(key, inline(v));
+        }
+        for (k, v) in lines {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+    }
+    out
+}
+
+/// Write `worktree/.vibe/run.toml` with [`render`]`(targets)`, only when
+/// there is none: an existing file is never touched (the error is then
+/// `AlreadyExists`).
+pub fn create(worktree: &Path, targets: &[Target]) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = worktree.join(PROFILE_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    f.write_all(render(targets).as_bytes())
+}
+
+/// A bare key when it can be one, else a quoted one.
+fn render_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if bare {
+        key.to_string()
+    } else {
+        toml::Value::String(key.to_string()).to_string()
+    }
+}
+
+/// A value on one line: inline tables, keys quoted when they must be.
+fn inline(v: &toml::Value) -> String {
+    match v {
+        toml::Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(inline).collect();
+            format!("[{}]", items.join(", "))
+        }
+        toml::Value::Table(t) if t.is_empty() => "{}".into(),
+        toml::Value::Table(t) => {
+            let items: Vec<String> = t
+                .iter()
+                .map(|(k, v)| format!("{} = {}", render_key(k), inline(v)))
+                .collect();
+            format!("{{ {} }}", items.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +487,25 @@ mod tests {
     }
 
     #[test]
+    fn create_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = vec![Target {
+            name: "x".into(),
+            run: Some("true".into()),
+            ..Target::default()
+        }];
+        create(dir.path(), &t).unwrap();
+        assert_eq!(load(dir.path()).unwrap().unwrap().targets, t);
+        std::fs::write(dir.path().join(PROFILE_PATH), "# mine\n").unwrap();
+        let e = create(dir.path(), &t).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(PROFILE_PATH)).unwrap(),
+            "# mine\n"
+        );
+    }
+
+    #[test]
     fn load_reads_the_worktree_profile() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load(dir.path()).unwrap(), None);
@@ -337,5 +516,117 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load(dir.path()).unwrap().unwrap().targets[0].name, "x");
+    }
+
+    fn round_trips(targets: Vec<Target>) -> String {
+        let text = render(&targets);
+        assert_eq!(parse(&text).unwrap().targets, targets, "{text}");
+        text
+    }
+
+    #[test]
+    fn render_round_trips_plain_targets() {
+        let text = round_trips(vec![Target {
+            name: "web".into(),
+            image: Some("node:22".into()),
+            setup: vec!["apt-get install -y \"jq\"".into()],
+            build: Some("npm ci".into()),
+            run: Some("npm run dev -- --host 0.0.0.0".into()),
+            ports: vec![
+                PortSpec {
+                    port: 5173,
+                    path: "/".into(),
+                    label: Some("App".into()),
+                },
+                PortSpec {
+                    port: 8080,
+                    path: "/admin".into(),
+                    label: None,
+                },
+            ],
+            env: [("NODE_ENV".to_string(), "development".to_string())].into(),
+            ..Target::default()
+        }]);
+        assert!(text.starts_with(RENDER_HEADER));
+        assert!(text.contains("docs/plugins.md"));
+        assert!(
+            text.contains("\n[[target]]\nname = \"web\"\nimage = \"node:22\"\n"),
+            "{text}"
+        );
+        // Only what is set.
+        let body = &text[RENDER_HEADER.len()..];
+        assert!(!body.contains("module"), "{body}");
+        assert!(!body.contains("artifacts"), "{body}");
+        assert!(!body.contains("path = \"/\""), "{body}");
+        assert!(
+            body.contains(
+                "ports = [{ port = 5173, label = \"App\" }, { port = 8080, path = \"/admin\" }]"
+            ),
+            "{body}"
+        );
+        // Nothing at all is still a file that parses.
+        round_trips(Vec::new());
+    }
+
+    #[test]
+    fn render_round_trips_cargo_and_client_targets() {
+        round_trips(vec![
+            Target {
+                name: "api".into(),
+                module: Some("cargo".into()),
+                package: Some("api".into()),
+                ..Target::default()
+            },
+            Target {
+                name: "gui-windows".into(),
+                module: Some("cargo".into()),
+                run_on: Some(RunOn::Client),
+                package: Some("vibe-gui".into()),
+                bin: Some("vibe".into()),
+                triple: Some("x86_64-pc-windows-gnu".into()),
+                profile: Some("release".into()),
+                features: vec!["a".into(), "b".into()],
+                artifacts: vec!["target/x/vibe.exe".into()],
+                args: vec!["--flag".into(), "two words".into()],
+                dockerfile: Some("docker/Dockerfile".into()),
+                ..Target::default()
+            },
+        ]);
+    }
+
+    #[test]
+    fn render_round_trips_plugin_module_parameters() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "scene".to_string(),
+            toml::Value::String("Assets/Scenes/Main.unity".into()),
+        );
+        extra.insert("count".to_string(), toml::Value::Integer(3));
+        extra.insert("fast".to_string(), toml::Value::Boolean(true));
+        extra.insert(
+            "levels".to_string(),
+            toml::Value::Array(vec![toml::Value::String("a".into())]),
+        );
+        let mut opts = toml::Table::new();
+        opts.insert("odd key".into(), toml::Value::String("x".into()));
+        extra.insert("opts".to_string(), toml::Value::Table(opts));
+        let text = round_trips(vec![
+            Target {
+                name: "editor".into(),
+                module: Some("unity-editor".into()),
+                ..Target::default()
+            },
+            Target {
+                name: "play-main".into(),
+                module: Some("unity-play".into()),
+                run_on: Some(RunOn::Host),
+                extra,
+                ..Target::default()
+            },
+        ]);
+        assert!(
+            text.contains("scene = \"Assets/Scenes/Main.unity\"\n"),
+            "{text}"
+        );
     }
 }

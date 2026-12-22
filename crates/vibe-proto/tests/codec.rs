@@ -411,6 +411,9 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::GetRunProfile {
             session_id: "s1".into(),
         },
+        ClientMsg::SaveRunProfile {
+            session_id: "s1".into(),
+        },
         ClientMsg::StartRun {
             session_id: "s1".into(),
             target: "web".into(),
@@ -1450,7 +1453,16 @@ fn server_samples() -> Vec<ServerMsg> {
             error: None,
         }],
         plugins_dir: "/s/plugins".into(),
+        wrote_run_profile: None,
     };
+    v.push(ServerMsg::Plugins(Box::new(PluginList {
+        wrote_run_profile: Some(WroteRunProfile {
+            project_id: "p".into(),
+            plugins: vec!["unity".into()],
+            targets: vec!["editor".into(), "play".into()],
+        }),
+        ..plugins.clone()
+    })));
     v.push(ServerMsg::Plugins(Box::new(plugins.clone())));
     v.push(ServerMsg::PluginsChanged(Box::new(plugins)));
     v

@@ -1008,6 +1008,21 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 main.as_deref(),
             )))
         }
+        ClientMsg::SaveRunProfile { session_id } => {
+            let info = sessions.get(&session_id)?;
+            // Saves what the Run view shows, main checkout's plugins included.
+            let main = sessions.project_path(&session_id).ok();
+            ServerMsg::RunProfile(Box::new(
+                state
+                    .runs
+                    .save_profile(
+                        &session_id,
+                        std::path::Path::new(&info.worktree_path),
+                        main.as_deref(),
+                    )
+                    .map_err(|(code, m)| Fail::new(code, m))?,
+            ))
+        }
         ClientMsg::StartRun { session_id, target } => {
             let info = sessions.get(&session_id)?;
             let main = sessions.project_path(&session_id).ok();

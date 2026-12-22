@@ -2,14 +2,15 @@
 //! installs `examples/plugins/hello` from a local git repository (and from
 //! a folder), reports it, suggests it for a project with a `hello.txt`,
 //! enables it there (`.vibe/plugins.toml` in the main checkout, an ordinary
-//! uncommitted change), updates and removes it, pushing `PluginsChanged`
+//! uncommitted change, with a `.vibe/run.toml` of the targets it suggests
+//! when there is none), updates and removes it, pushing `PluginsChanged`
 //! to the other clients each time.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use vibe_proto::{ClientMsg, ErrorCode, PluginList, ServerMsg};
+use vibe_proto::{ClientMsg, ErrorCode, PluginList, ServerMsg, WroteRunProfile};
 use vibe_transport::{Client, ClientEvent, Events};
 
 const T: Duration = Duration::from_secs(60);
@@ -183,7 +184,8 @@ async fn install_enable_update_and_remove_a_plugin() {
     // The project has a hello.txt: the hint.
     assert_eq!(list.projects[0].suggested, vec!["hello".to_string()]);
 
-    // Enable it for the project: `.vibe/plugins.toml` in its checkout.
+    // Enable it for the project: `.vibe/plugins.toml` in its checkout,
+    // and `.vibe/run.toml` with the targets it suggests (there was none).
     let list = plugins(
         &c,
         ClientMsg::SetProjectPlugins {
@@ -192,7 +194,29 @@ async fn install_enable_update_and_remove_a_plugin() {
         },
     )
     .await;
-    assert_eq!(pushed(&mut ev).await, list);
+    assert_eq!(
+        list.wrote_run_profile,
+        Some(WroteRunProfile {
+            project_id: project.id.clone(),
+            plugins: vec!["hello".into()],
+            targets: vec!["hello".into(), "hello-host".into()],
+        })
+    );
+    // Only the reply says so.
+    assert_eq!(
+        pushed(&mut ev).await,
+        PluginList {
+            wrote_run_profile: None,
+            ..list.clone()
+        }
+    );
+    let run_toml = checkout.join(".vibe/run.toml");
+    let written = vibe_run::load(&checkout)
+        .unwrap()
+        .expect("run.toml written");
+    let names: Vec<_> = written.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["hello", "hello-host"]);
+    assert_eq!(written.targets[0].module.as_deref(), Some("hello-print"));
     assert_eq!(list.projects[0].enabled, vec!["hello".to_string()]);
     assert!(list.projects[0].suggested.is_empty());
     assert_eq!(
@@ -204,6 +228,25 @@ async fn install_enable_update_and_remove_a_plugin() {
         &["status", "--porcelain", "--untracked-files=all"],
     );
     assert!(status.contains(".vibe/plugins.toml"), "{status}");
+    assert!(status.contains(".vibe/run.toml"), "{status}");
+
+    // Written once: the user's edits stay when the plugin is turned off
+    // and on again.
+    let mine = "[[target]]\nname = \"mine\"\nrun = \"true\"\n";
+    std::fs::write(&run_toml, mine).unwrap();
+    for enabled in [vec![], vec!["hello".to_string()]] {
+        let list = plugins(
+            &c,
+            ClientMsg::SetProjectPlugins {
+                project_id: project.id.clone(),
+                enabled,
+            },
+        )
+        .await;
+        pushed(&mut ev).await;
+        assert_eq!(list.wrote_run_profile, None);
+        assert_eq!(std::fs::read_to_string(&run_toml).unwrap(), mine);
+    }
 
     // The same name from somewhere else is refused; the copy stays.
     assert_eq!(
@@ -290,6 +333,47 @@ async fn install_enable_update_and_remove_a_plugin() {
     .await;
     assert_eq!(list.plugins[0].name, "hello");
     assert_eq!(list.plugins[0].commit, None);
+
+    // A plugin without suggested targets writes no `.vibe/run.toml`.
+    let quiet = tmp.path().join("quiet");
+    std::fs::create_dir_all(&quiet).unwrap();
+    std::fs::write(
+        quiet.join("plugin.toml"),
+        "schema = 1\nname = \"quiet\"\nversion = \"0.1.0\"\ndescription = \"no targets\"\n",
+    )
+    .unwrap();
+    plugins(
+        &c,
+        ClientMsg::InstallPlugin {
+            source: quiet.to_string_lossy().into_owned(),
+        },
+    )
+    .await;
+    let other = match c
+        .request(ClientMsg::CreateProject {
+            name: "other".into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ProjectOpened(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let other_checkout = PathBuf::from(&other.path);
+    let list = plugins(
+        &c,
+        ClientMsg::SetProjectPlugins {
+            project_id: other.id.clone(),
+            enabled: vec!["quiet".into()],
+        },
+    )
+    .await;
+    assert_eq!(list.wrote_run_profile, None);
+    assert_eq!(
+        vibe_plugin::enabled_for(&other_checkout).unwrap(),
+        vec!["quiet".to_string()]
+    );
+    assert!(!other_checkout.join(".vibe/run.toml").exists());
 
     drop((c, watcher));
     let _ = stop.send(());

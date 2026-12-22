@@ -3,8 +3,10 @@
 //! (`InstallPlugin`), updated from where they came from (`UpdatePlugin`),
 //! removed with a confirmation (`RemovePlugin`); load errors inline. Below,
 //! every project with a switch per plugin (`SetProjectPlugins`: writes the
-//! project's `.vibe/plugins.toml`, a change to commit), and a hint when a
-//! plugin's `[detect]` matches a project that doesn't enable it yet.
+//! project's `.vibe/plugins.toml`, a change to commit, and, the first time
+//! a plugin with Run targets is enabled, its `.vibe/run.toml`: a notice
+//! says so), and a hint when a plugin's `[detect]` matches a project that
+//! doesn't enable it yet.
 //!
 //! Every client hears about changes (`PluginsChanged`), so two windows on
 //! one server stay in step. Follows [`super::claude_mcp`].
@@ -21,7 +23,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, PluginInfo, PluginList, ProjectPlugins, ServerMsg};
+use vibe_proto::{ClientMsg, PluginInfo, PluginList, ProjectPlugins, ServerMsg, WroteRunProfile};
 
 use super::SettingsView;
 use crate::backend::error_text;
@@ -38,6 +40,9 @@ pub struct PluginsPane {
     /// An install went through: empty the source field on the next render.
     clear_source: bool,
     confirm_remove: Option<String>,
+    /// The last `SetProjectPlugins` also wrote the project's
+    /// `.vibe/run.toml`.
+    wrote_run_profile: Option<WroteRunProfile>,
 }
 
 impl PluginsPane {
@@ -47,6 +52,7 @@ impl PluginsPane {
         self.busy = None;
         self.error = None;
         self.confirm_remove = None;
+        self.wrote_run_profile = None;
     }
 }
 
@@ -67,6 +73,7 @@ impl SettingsView {
         };
         let installing = matches!(msg, ClientMsg::InstallPlugin { .. });
         let removing = matches!(msg, ClientMsg::RemovePlugin { .. });
+        let setting = matches!(msg, ClientMsg::SetProjectPlugins { .. });
         self.plugins.busy = busy;
         let fut = b.request(msg);
         cx.spawn(async move |this, cx| {
@@ -76,8 +83,11 @@ impl SettingsView {
                 p.loading = false;
                 p.busy = None;
                 match reply {
-                    Ok(ServerMsg::Plugins(list)) => {
+                    Ok(ServerMsg::Plugins(mut list)) => {
                         p.error = None;
+                        if setting {
+                            p.wrote_run_profile = list.wrote_run_profile.take();
+                        }
                         p.list = Some(*list);
                         if removing {
                             p.confirm_remove = None;
@@ -387,6 +397,12 @@ impl SettingsView {
                     ),
             );
         }
+        let wrote = self
+            .plugins
+            .wrote_run_profile
+            .as_ref()
+            .filter(|w| w.project_id == project.project_id)
+            .map(logic::wrote_run_profile_text);
         let nothing = installed.iter().all(|p| p.error.is_some())
             && logic::missing(project, installed).is_empty();
         v_flex()
@@ -406,6 +422,38 @@ impl SettingsView {
                 )))
             })
             .when(!project.suggested.is_empty(), |el| el.child(hints))
+            .when_some(wrote, |el, text| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.success.opacity(0.08))
+                        .child(
+                            Icon::new(Lucide::FileCheck)
+                                .xsmall()
+                                .text_color(theme.success),
+                        )
+                        .child(div().flex_1().text_xs().child(text))
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "plugin-wrote-run-{}",
+                                project.project_id
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::X)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.plugins.wrote_run_profile = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+            })
             .when(nothing, |el| {
                 el.child(
                     div()

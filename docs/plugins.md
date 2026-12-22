@@ -113,6 +113,24 @@ installed plugin's `[detect]` matches a project that doesn't enable it yet,
 the page asks: *"This looks like a Unity project: enable the Unity
 plugin?"*.
 
+**A starting `.vibe/run.toml`.** When the plugin you switch on has Run
+modules with a [`suggest`](#run_module) and the main checkout has no
+`.vibe/run.toml` yet, the same switch writes one there too, with every
+target the project would be offered (the plugins' suggestions, plus a Rust
+binary or an npm `dev`/`start` script the project has). The page says so
+(*"Also wrote .vibe/run.toml with 6 Unity targets (editor, play, build,
+tests, pipeline, git-setup); commit both files."*). Commit it next to
+`.vibe/plugins.toml`: sessions created after that see the targets as the
+project's own, and you (or the agent) add more by copying a `[[target]]`
+table, e.g. one per scene. An existing `.vibe/run.toml` is never touched
+(not overwritten, not merged into), and switching a plugin off leaves it
+alone.
+
+Sessions that started before the file was committed still show the
+targets as suggestions. Their Run view then has **Save as .vibe/run.toml**,
+which writes the same file into that session's worktree (a change in its
+diff), unless one is already there.
+
 ## `plugin.toml`
 
 ```toml
@@ -285,7 +303,7 @@ available in projects that enable the plugin.
 | `image`    | Container image (default `debian:bookworm`). Not allowed with `run_on = "host"`. |
 | `build`, `run` | Command templates; at least one is set. The build runs first, then the program. Each is one command line, or one per shell: `run = { unix = "...", windows = "..." }` (see below). |
 | `defaults` | Values for `{target.<key>}` placeholders a target doesn't set: `defaults = { scene = "Assets/Scenes/Main.unity" }`. |
-| `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. |
+| `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. Enabling the plugin in Settings writes these targets into a new `.vibe/run.toml` (see [Enabling plugins for a project](#enabling-plugins-for-a-project)), so they become the project's own once committed. |
 
 **Templates.** `build` and `run` are shell command lines with placeholders:
 
@@ -458,7 +476,8 @@ and read the Console, Play mode and tests.
 
 **`[[run_module]]`**, all `run_on = "host"` (offered when Vibe IDE is
 connected to a daemon on the same computer). Projects without a
-`.vibe/run.toml` get the suggested targets:
+`.vibe/run.toml` get the suggested targets, and enabling the plugin writes
+them into a new `.vibe/run.toml` to commit:
 
 | Target | Module | Runs |
 |---|---|---|

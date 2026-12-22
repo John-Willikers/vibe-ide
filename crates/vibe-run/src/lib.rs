@@ -29,7 +29,7 @@ mod shell;
 pub mod template;
 
 pub use modules::{Modules, PlanContext, PlanError, RunPlan, plan};
-pub use profile::{PortSpec, Profile, ProfileError, RunOn, Target, load, parse};
+pub use profile::{PortSpec, Profile, ProfileError, RunOn, Target, load, parse, render};
 pub use shell::{Shell, quote};
 
 /// Where a repo keeps its run profile, relative to the worktree root.

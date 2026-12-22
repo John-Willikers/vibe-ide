@@ -426,6 +426,15 @@ pub enum ClientMsg {
     GetRunProfile {
         session_id: String,
     },
+    /// Write the suggested targets the session's profile shows (it has no
+    /// `.vibe/run.toml`) into its worktree as `.vibe/run.toml`, an
+    /// ordinary change in the session's diff. Replies
+    /// [`ServerMsg::RunProfile`] with the fresh profile; `Conflict` when
+    /// the worktree has a `.vibe/run.toml` already or nothing is
+    /// suggested.
+    SaveRunProfile {
+        session_id: String,
+    },
     /// Build and run `target` of the session's profile, replacing the
     /// session's current run. Replies [`ServerMsg::RunUpdated`]; attach to
     /// [`RunInfo::id`] for the live log. Changes are pushed.
@@ -735,8 +744,11 @@ pub enum ClientMsg {
     },
     /// Write the project's `.vibe/plugins.toml` in its main checkout (an
     /// ordinary change the user commits) with `enabled`, in that order.
-    /// Replies [`ServerMsg::Plugins`] (also pushed); `InvalidRequest` for
-    /// a bad plugin name.
+    /// When newly enabled plugins suggest Run targets and the checkout has
+    /// no `.vibe/run.toml`, the suggestions are written there too
+    /// ([`PluginList::wrote_run_profile`]); an existing one is never
+    /// touched. Replies [`ServerMsg::Plugins`] (also pushed);
+    /// `InvalidRequest` for a bad plugin name.
     SetProjectPlugins {
         project_id: String,
         enabled: Vec<String>,
@@ -1015,6 +1027,21 @@ pub struct PluginList {
     pub projects: Vec<ProjectPlugins>,
     /// Where plugins are installed on the host.
     pub plugins_dir: String,
+    /// In the reply to [`ClientMsg::SetProjectPlugins`] (never in the
+    /// push): it also wrote the project's `.vibe/run.toml`.
+    #[serde(default)]
+    pub wrote_run_profile: Option<WroteRunProfile>,
+}
+
+/// `.vibe/run.toml` written by [`ClientMsg::SetProjectPlugins`] from the
+/// suggested targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WroteRunProfile {
+    pub project_id: String,
+    /// The newly enabled plugins whose modules suggested targets.
+    pub plugins: Vec<String>,
+    /// The targets written, in the file's order.
+    pub targets: Vec<String>,
 }
 
 /// One installed plugin folder.
