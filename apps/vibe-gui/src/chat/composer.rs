@@ -461,9 +461,10 @@ impl Composer {
                         .unwrap_or_else(|| "file".into());
                     let read = match std::fs::metadata(&p) {
                         Ok(m) if m.is_dir() => Err(format!("{name} is a folder")),
-                        Ok(m) if m.len() > attach::MAX_UPLOAD as u64 => Err(format!(
-                            "{name} is too large ({}; the limit is 8 MB)",
-                            crate::logic::files::size_label(m.len())
+                        Ok(m) if m.len() > attach::MAX_ATTACHMENT as u64 => Err(format!(
+                            "{name} is too large ({}; the limit is {} MB)",
+                            crate::logic::files::size_label(m.len()),
+                            attach::MAX_ATTACHMENT >> 20
                         )),
                         Ok(_) => std::fs::read(&p).map_err(|e| format!("{name}: {e}")),
                         Err(e) => Err(format!("{name}: {e}")),
