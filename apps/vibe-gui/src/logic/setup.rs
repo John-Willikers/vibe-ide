@@ -49,6 +49,7 @@ pub fn action_label(action: SetupAction, item: &ReadinessItem) -> &'static str {
         SetupAction::InstallGit => "Install Git for Windows",
         SetupAction::InstallGitHubCli => "Install GitHub CLI",
         SetupAction::InstallDocker => "Install Docker Desktop",
+        SetupAction::InstallPluginRequirement => "Install",
     }
 }
 
@@ -87,7 +88,42 @@ pub fn action_hint(action: SetupAction) -> &'static str {
         SetupAction::InstallDocker => {
             "Runs `winget install Docker.DockerDesktop` in a terminal (it may ask to sign out or restart)."
         }
+        SetupAction::InstallPluginRequirement => {
+            "Runs the plugin's install command for the server's OS in a terminal on the server."
+        }
     }
+}
+
+/// The built-in readiness items, then each plugin's requirements under
+/// its name.
+pub type Grouped<'a> = (
+    Vec<&'a ReadinessItem>,
+    Vec<(&'a str, Vec<&'a ReadinessItem>)>,
+);
+
+/// The readiness items split for the Setup view: the built-in ones, then
+/// each plugin's requirements under its name, in the daemon's order.
+pub fn grouped(items: &[ReadinessItem]) -> Grouped<'_> {
+    let mut builtin = Vec::new();
+    let mut groups: Vec<(&str, Vec<&ReadinessItem>)> = Vec::new();
+    for item in items {
+        match item.group.as_deref() {
+            None => builtin.push(item),
+            Some(g) => match groups.iter_mut().find(|(name, _)| *name == g) {
+                Some((_, list)) => list.push(item),
+                None => groups.push((g, vec![item])),
+            },
+        }
+    }
+    (builtin, groups)
+}
+
+/// The plugin and requirement id of a plugin requirement's item (its id
+/// is `<plugin>/<requirement>`).
+pub fn plugin_requirement(item: &ReadinessItem) -> Option<(String, String)> {
+    let plugin = item.group.as_deref()?;
+    let req = item.id.strip_prefix(plugin)?.strip_prefix('/')?;
+    Some((plugin.to_string(), req.to_string()))
 }
 
 /// A setup terminal's command for its header: `$ ` and the first line
@@ -113,7 +149,42 @@ mod tests {
             state,
             detail: String::new(),
             actions: vec![],
+            group: None,
+            link: None,
         }
+    }
+
+    fn plugin_item(plugin: &str, req: &str) -> ReadinessItem {
+        ReadinessItem {
+            group: Some(plugin.into()),
+            ..item(&format!("{plugin}/{req}"), ReadinessState::Missing)
+        }
+    }
+
+    #[test]
+    fn plugin_requirements_group_after_the_builtins() {
+        let items = vec![
+            item("git", ReadinessState::Ok),
+            plugin_item("unity", "hub"),
+            item("node", ReadinessState::Optional),
+            plugin_item("hello", "git"),
+            plugin_item("unity", "editor"),
+        ];
+        let (builtin, groups) = grouped(&items);
+        let ids = |v: &[&ReadinessItem]| v.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&builtin), ["git", "node"]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "unity");
+        assert_eq!(ids(&groups[0].1), ["unity/hub", "unity/editor"]);
+        assert_eq!(groups[1].0, "hello");
+
+        assert_eq!(
+            plugin_requirement(&items[1]),
+            Some(("unity".into(), "hub".into()))
+        );
+        assert_eq!(plugin_requirement(&items[0]), None);
+        // A missing plugin requirement lights the pill too.
+        assert_eq!(attention_count(&readiness(items)), 3);
     }
 
     fn readiness(items: Vec<ReadinessItem>) -> Readiness {

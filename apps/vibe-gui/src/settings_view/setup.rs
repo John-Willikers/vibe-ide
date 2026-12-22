@@ -102,100 +102,161 @@ impl SettingsView {
                         .on_click(move |_, _, cx| center.update(cx, |c, cx| c.refresh(true, cx)))
                 });
 
-        let mut list = v_flex()
-            .mt_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden();
         let items: Vec<ReadinessItem> = c.readiness().map(|r| r.items.clone()).unwrap_or_default();
-        if items.is_empty() {
-            list = list.child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .when(checking, |el| el.child(Spinner::new().xsmall()))
-                    .child(if connected {
-                        "Looking at what's installed…"
-                    } else {
-                        "Not connected."
-                    }),
-            );
-        }
-        for (ix, item) in items.iter().enumerate() {
-            let (icon, color) = state_look(item.state, cx);
-            let mut buttons = h_flex().gap_1p5().flex_shrink_0();
-            for (ai, action) in item.actions.iter().copied().enumerate() {
-                let label = logic::action_label(action, item);
-                let primary = logic::is_primary(ai, item);
-                let running_this = busy == Some(action)
-                    || (action == SetupAction::ConnectGitHub
-                        && c.connector_busy("github", "github.com"));
-                let needs_terminal = !matches!(
-                    action,
-                    SetupAction::ConnectGitHub
-                        | SetupAction::ShareGitHubWithGit
-                        | SetupAction::SetGitIdentity
-                );
-                let center = center.clone();
-                let detail = item.detail.clone();
-                let ok = item.state == ReadinessState::Ok;
-                buttons = buttons.child(
-                    Button::new(("setup-action", ix * 8 + ai))
-                        .when(primary, |b| b.primary())
-                        .when(!primary, |b| b.outline())
-                        .small()
-                        .label(label)
-                        .tooltip(logic::action_hint(action))
-                        .loading(running_this)
-                        .disabled(!connected || busy.is_some() || (needs_terminal && tool_running))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if action == SetupAction::SetGitIdentity {
-                                this.open_identity(ok.then_some(detail.as_str()), window, cx);
-                            } else if action == SetupAction::ConnectGitHub {
-                                // The login (its code, link and progress)
-                                // lives on the Accounts page: go there.
-                                this.show(Section::Accounts, cx);
-                                center.update(cx, |c, cx| c.run(action, cx));
-                            } else {
-                                center.update(cx, |c, cx| c.run(action, cx));
-                            }
-                        })),
+        // The built-in items, then a card per plugin with its requirements.
+        // `ix` stays the item's index in `items` (unique button ids).
+        let (builtin, groups) = logic::grouped(&items);
+        let index_of = |it: &ReadinessItem| {
+            items
+                .iter()
+                .position(|x| std::ptr::eq(x, it))
+                .unwrap_or_default()
+        };
+        let sections = std::iter::once((None, builtin))
+            .chain(groups.into_iter().map(|(name, list)| (Some(name), list)));
+        let mut cards: Vec<AnyElement> = Vec::new();
+        for (group, rows) in sections {
+            if let Some(name) = &group {
+                cards.push(
+                    h_flex()
+                        .mt_5()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(Lucide::Puzzle)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{name} plugin")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("needs these on the server"),
+                        )
+                        .into_any_element(),
                 );
             }
-            list = list.child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .when(ix > 0, |el| el.border_t_1().border_color(theme.border))
-                    .child(Icon::new(icon).small().text_color(color))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(item.title.clone()),
+            let mut list = v_flex()
+                .mt_3()
+                .when(group.is_some(), |el| el.mt_2())
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .overflow_hidden();
+            if group.is_none() && items.is_empty() {
+                list = list.child(
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .when(checking, |el| el.child(Spinner::new().xsmall()))
+                        .child(if connected {
+                            "Looking at what's installed…"
+                        } else {
+                            "Not connected."
+                        }),
+                );
+            }
+            for (row, item) in rows.into_iter().enumerate() {
+                let ix = index_of(item);
+                let (icon, color) = state_look(item.state, cx);
+                let mut buttons = h_flex().gap_1p5().flex_shrink_0();
+                for (ai, action) in item.actions.iter().copied().enumerate() {
+                    let label = logic::action_label(action, item);
+                    let primary = logic::is_primary(ai, item);
+                    let running_this = c.busy_on(action, &item.id)
+                        || (action == SetupAction::ConnectGitHub
+                            && c.connector_busy("github", "github.com"));
+                    let needs_terminal = !matches!(
+                        action,
+                        SetupAction::ConnectGitHub
+                            | SetupAction::ShareGitHubWithGit
+                            | SetupAction::SetGitIdentity
+                    );
+                    let center = center.clone();
+                    let detail = item.detail.clone();
+                    let ok = item.state == ReadinessState::Ok;
+                    let this_item = item.clone();
+                    buttons = buttons.child(
+                        Button::new(("setup-action", ix * 8 + ai))
+                            .when(primary, |b| b.primary())
+                            .when(!primary, |b| b.outline())
+                            .small()
+                            .label(label)
+                            .tooltip(logic::action_hint(action))
+                            .loading(running_this)
+                            .disabled(
+                                !connected || busy.is_some() || (needs_terminal && tool_running),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(item.detail.clone()),
-                            ),
-                    )
-                    .child(buttons),
-            );
-            if item.id == "git-identity" && self.setup_form.identity_open {
-                list = list.child(self.render_identity_form(cx));
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if action == SetupAction::SetGitIdentity {
+                                    this.open_identity(ok.then_some(detail.as_str()), window, cx);
+                                } else if action == SetupAction::ConnectGitHub {
+                                    // The login (its code, link and progress)
+                                    // lives on the Accounts page: go there.
+                                    this.show(Section::Accounts, cx);
+                                    center.update(cx, |c, cx| c.run(action, cx));
+                                } else if action == SetupAction::InstallPluginRequirement {
+                                    center
+                                        .update(cx, |c, cx| c.install_requirement(&this_item, cx));
+                                } else {
+                                    center.update(cx, |c, cx| c.run(action, cx));
+                                }
+                            })),
+                    );
+                }
+                // No installer for this OS: the plugin's page says how.
+                if let Some(url) = item.link.clone() {
+                    buttons = buttons.child(
+                        Button::new(("setup-link", ix))
+                            .outline()
+                            .small()
+                            .icon(Lucide::ExternalLink)
+                            .label("How to install")
+                            .tooltip(url.clone())
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    );
+                }
+                list = list.child(
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_3()
+                        .when(row > 0, |el| el.border_t_1().border_color(theme.border))
+                        .child(Icon::new(icon).small().text_color(color))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(item.detail.clone()),
+                                ),
+                        )
+                        .child(buttons),
+                );
+                if item.id == "git-identity" && self.setup_form.identity_open {
+                    list = list.child(self.render_identity_form(cx));
+                }
             }
+            cards.push(list.into_any_element());
         }
 
         let error = c.error().map(|e| {
@@ -221,7 +282,7 @@ impl SettingsView {
         v_flex()
             .child(header)
             .children(error)
-            .child(list)
+            .children(cards)
             .children(terminal)
             .into_any_element()
     }

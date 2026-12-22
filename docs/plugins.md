@@ -174,6 +174,24 @@ checks each one and offers its install command in a setup terminal.
 
 Exactly one of `check`, `path` and `any_of` is set.
 
+How Settings → Server setup uses them:
+
+- Only plugins that **at least one project enables** are checked. Their
+  requirements show below the built-in items, one card per plugin, and are
+  checked again whenever a plugin is installed, updated, removed, enabled
+  or disabled.
+- A `check` command's program is looked up on the agent `PATH` (with
+  `PATHEXT` on Windows, so `unityhub` finds `unityhub.exe`); a program
+  written as a path (`./scripts/check.sh`) is relative to the plugin's
+  folder. It runs in the plugin's folder, and the first line it prints
+  (stdout, else stderr) is shown, usually its version.
+- A `path` starting with `~/` is in the home folder; a relative one is in
+  the plugin's folder.
+- **Install** runs `install.<os>` as a setup terminal on the server: with
+  `sh -c` on Linux and macOS, PowerShell (`-Command`) on Windows, in the
+  plugin's folder, with `VIBE_PLUGIN_DIR` set to it. When it exits the
+  requirement is checked again and turns green if it is now met.
+
 ### `claude_plugin`
 
 A folder in the Claude Code plugin format (a `.claude-plugin/plugin.json`
