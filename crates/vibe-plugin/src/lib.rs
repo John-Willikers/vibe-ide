@@ -10,7 +10,9 @@
 //! - [`PluginSet::scan`] loads every plugin under `<state_dir>/plugins/`,
 //!   keeping broken ones next to their error.
 //! - [`enabled_for`] reads a project's committed [`PROJECT_PLUGINS_PATH`]
-//!   (`.vibe/plugins.toml`): the plugins that project turns on.
+//!   (`.vibe/plugins.toml`): the plugins that project turns on;
+//!   [`plugins_root`] picks a session worktree's own file or else the main
+//!   checkout's.
 //!
 //! Everything here is plain file reading, so the crate builds and behaves
 //! the same on Linux, macOS and Windows.
@@ -25,7 +27,7 @@ pub use manifest::{
     AgentPreset, Check, CheckSpec, Detect, Install, Manifest, Plugin, Requirement, RunModule,
     RunOn, Template, is_valid_name, is_valid_param, is_valid_target_name,
 };
-pub use project::{enabled_for, parse_enabled};
+pub use project::{enabled_for, parse_enabled, plugins_root};
 pub use set::{BrokenPlugin, Enabled, PluginSet};
 
 /// The manifest at the root of a plugin folder.

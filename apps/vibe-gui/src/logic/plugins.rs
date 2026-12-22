@@ -1,7 +1,7 @@
 //! Settings → Plugins: the pure parts (toggles, the "enable it?" hint,
 //! labels).
 
-use vibe_proto::{PluginInfo, ProjectPlugins};
+use vibe_proto::{PluginInfo, ProjectPlugins, WroteRunProfile};
 
 /// A project's enabled list with `name` turned on or off (order kept, a
 /// newly enabled plugin goes last).
@@ -71,6 +71,24 @@ pub fn source_label(p: &PluginInfo) -> String {
     }
 }
 
+/// The notice after enabling a plugin also wrote `.vibe/run.toml`: "Also
+/// wrote .vibe/run.toml with 6 Unity targets (editor, play, ...); commit
+/// both files."
+pub fn wrote_run_profile_text(w: &WroteRunProfile) -> String {
+    let by: Vec<String> = w.plugins.iter().map(|p| display_name(p)).collect();
+    let n = w.targets.len();
+    let noun = if n == 1 { "target" } else { "targets" };
+    let by = match by.as_slice() {
+        [] => String::new(),
+        [one] => format!("{one} "),
+        [rest @ .., last] => format!("{} and {last} ", rest.join(", ")),
+    };
+    format!(
+        "Also wrote .vibe/run.toml with {n} {by}{noun} ({}); commit both files.",
+        w.targets.join(", ")
+    )
+}
+
 /// A source the daemon could take: not empty. The daemon checks the rest
 /// (and says why).
 pub fn source_ok(source: &str) -> bool {
@@ -100,6 +118,28 @@ mod tests {
             "This looks like a Unity project: enable the Unity plugin?"
         );
         assert_eq!(display_name("godot-4"), "Godot 4");
+    }
+
+    #[test]
+    fn run_profile_notice_reads_well() {
+        let w = WroteRunProfile {
+            project_id: "p".into(),
+            plugins: s(&["unity"]),
+            targets: s(&["editor", "play", "build", "tests", "pipeline", "git-setup"]),
+        };
+        assert_eq!(
+            wrote_run_profile_text(&w),
+            "Also wrote .vibe/run.toml with 6 Unity targets (editor, play, build, tests, pipeline, git-setup); commit both files."
+        );
+        let w = WroteRunProfile {
+            plugins: s(&["a", "b-c", "d"]),
+            targets: s(&["x"]),
+            ..w
+        };
+        assert_eq!(
+            wrote_run_profile_text(&w),
+            "Also wrote .vibe/run.toml with 1 A, B C and D target (x); commit both files."
+        );
     }
 
     #[test]

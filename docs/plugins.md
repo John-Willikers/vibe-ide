@@ -106,10 +106,30 @@ errors.
 
 **Settings → Plugins → Projects** has a switch per installed plugin for
 every project; it writes `.vibe/plugins.toml` in the project's main
-checkout, which then shows up as an ordinary change to commit. When an
+checkout, which then shows up as an ordinary change to commit. Session
+worktrees without a `.vibe/plugins.toml` of their own use the main
+checkout's until then (see "How sessions get it" below). When an
 installed plugin's `[detect]` matches a project that doesn't enable it yet,
 the page asks: *"This looks like a Unity project: enable the Unity
 plugin?"*.
+
+**A starting `.vibe/run.toml`.** When the plugin you switch on has Run
+modules with a [`suggest`](#run_module) and the main checkout has no
+`.vibe/run.toml` yet, the same switch writes one there too, with every
+target the project would be offered (the plugins' suggestions, plus a Rust
+binary or an npm `dev`/`start` script the project has). The page says so
+(*"Also wrote .vibe/run.toml with 6 Unity targets (editor, play, build,
+tests, pipeline, git-setup); commit both files."*). Commit it next to
+`.vibe/plugins.toml`: sessions created after that see the targets as the
+project's own, and you (or the agent) add more by copying a `[[target]]`
+table, e.g. one per scene. An existing `.vibe/run.toml` is never touched
+(not overwritten, not merged into), and switching a plugin off leaves it
+alone.
+
+Sessions that started before the file was committed still show the
+targets as suggestions. Their Run view then has **Save as .vibe/run.toml**,
+which writes the same file into that session's worktree (a change in its
+diff), unless one is already there.
 
 ## `plugin.toml`
 
@@ -241,9 +261,15 @@ How sessions get it:
   `--plugin-dir <state_dir>/plugins/<name>/<claude_plugin>` for each enabled
   plugin that has one. Sessions in other projects, and non-Claude agents,
   get nothing. It sits next to the user's own MCP servers (no
-  `--strict-mcp-config`). Since the list is read from the worktree, enabling
-  a plugin applies to sessions created after `.vibe/plugins.toml` is
-  committed on their base branch.
+  `--strict-mcp-config`). When the worktree has no `.vibe/plugins.toml`
+  of its own (an open session, or one branched before the file was
+  committed), the project's main checkout's file is used instead, which
+  is where Settings → Plugins writes it. So enabling a plugin applies to a
+  Claude session at its next start (resumed or new) without committing
+  anything, and to the Run view right away (the profile is read on every
+  request; its notes name the plugins taken from the main checkout). A
+  worktree that has its own file always wins, so committing it makes the
+  set part of the branch.
 - Plan threads and spikes run with `--strict-mcp-config`, under which
   Claude skips a plugin's MCP servers. For them, the plugin's servers (from
   `.mcp.json`, or `mcpServers` in `.claude-plugin/plugin.json`) are passed
@@ -277,7 +303,7 @@ available in projects that enable the plugin.
 | `image`    | Container image (default `debian:bookworm`). Not allowed with `run_on = "host"`. |
 | `build`, `run` | Command templates; at least one is set. The build runs first, then the program. Each is one command line, or one per shell: `run = { unix = "...", windows = "..." }` (see below). |
 | `defaults` | Values for `{target.<key>}` placeholders a target doesn't set: `defaults = { scene = "Assets/Scenes/Main.unity" }`. |
-| `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. |
+| `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. Enabling the plugin in Settings writes these targets into a new `.vibe/run.toml` (see [Enabling plugins for a project](#enabling-plugins-for-a-project)), so they become the project's own once committed. |
 
 **Templates.** `build` and `run` are shell command lines with placeholders:
 
@@ -450,16 +476,35 @@ and read the Console, Play mode and tests.
 
 **`[[run_module]]`**, all `run_on = "host"` (offered when Vibe IDE is
 connected to a daemon on the same computer). Projects without a
-`.vibe/run.toml` get the suggested targets:
+`.vibe/run.toml` get the suggested targets, and enabling the plugin writes
+them into a new `.vibe/run.toml` to commit:
 
 | Target | Module | Runs |
 |---|---|---|
-| `editor` | `unity-editor` | `unity.sh open` / `unity.ps1 open`: checks the project's Editor version is installed, starts that Editor on the worktree, and waits until it's ready (`unity wait ready`, when the project has the Pipeline package) |
-| `play` | `unity-play` | `unity command --project-path {worktree} editor.playmode start` in the open Editor |
+| `editor` | `unity-editor` | `unity.sh open` / `unity.ps1 open`: checks the project's Editor version is installed, starts that Editor on the worktree, and waits until it's ready (`unity wait ready`, when the project has the Pipeline package; without it, a warning pointing to the `pipeline` target) |
+| `play` | `unity-play` | `unity.sh play` / `unity.ps1 play {worktree} {target.scene}`: in the open Editor, opens `scene` (if set) and enters Play mode. `scene` defaults to `""`, the scene already open |
 | `build` | `unity-build` | `unity build {worktree} --target <build_target> --output <output>`; `auto` (the default) is this OS's desktop player into `Builds/<target>/<productName>` |
 | `tests` | `unity-test` | `unity test {worktree} --mode EditMode --output Logs/test-results.xml` (`mode`, `results` are parameters); the results print in the run's log |
 | `git-setup` | `unity-git-setup` | adds what's missing from Unity's `.gitignore` and the Git LFS rules (`.gitattributes`), and `git lfs install --local` |
-| (not suggested) | `unity-pipeline` | `unity pipeline install --project-path {worktree}`: adds `com.unity.pipeline` (needs `unity auth login` first) |
+| `pipeline` | `unity-pipeline` | `unity pipeline install --project-path {worktree}`: adds `com.unity.pipeline` (needs `unity auth login` first) |
+
+**`play` and the Pipeline package.** `play` drives the running Editor
+through the Pipeline package's commands (`unity command --project-path
+<worktree> ...`, from `com.unity.pipeline` 1.2's command reference): it
+checks the scene path first (relative, under `Assets/`, ending in
+`.unity`, no `..` or `\`, the file exists in the worktree; anything else
+is refused before `unity` runs, since the path comes from the
+repository), then fails unless `Packages/manifest.json` lists
+`com.unity.pipeline`, then asks `editor status` (no answer: "run the
+editor target first"). With a scene it runs `editor.playmode stop` (a
+scene can't be opened in Play mode; it succeeds in Edit mode too),
+`unity wait ready`, and `scene open --path <scene>`, which refuses to
+replace a scene with unsaved changes (the helper passes neither `--save`
+nor `--discard`: save in the Editor and run again); then `editor.playmode
+start`. Projects not made with `unity projects create` (Unity Hub's New
+project, older projects) lack the Pipeline package, which is why
+`pipeline` is suggested too: `editor` warns and `play` fails, both
+saying to run it.
 
 The Editor launch is the reason for [per-shell commands](#run_module): it
 needs PowerShell on Windows and `sh` elsewhere. It is also why `editor`
@@ -474,12 +519,16 @@ works in it; `build` and `tests` start their own batch-mode Editor, which
 Unity refuses while the project is open in another one: close the Editor
 first, or ask Claude to run the tests in the open Editor (`test` tool).
 
-Other targets are plain `.vibe/run.toml` entries using the modules:
+Other targets are plain `.vibe/run.toml` entries using the modules, such
+as one Play target per scene (the `unity-project` skill shows Claude the
+modules, their parameters and these examples, so "add a Play target for my
+AI sandbox scene" gets a valid target):
 
 ```toml
 [[target]]
-name = "pipeline"
-module = "unity-pipeline"
+name = "play-ai-sandbox"
+module = "unity-play"
+scene = "Assets/Scenes/AISandbox.unity"
 
 [[target]]
 name = "playmode-tests"
@@ -533,12 +582,22 @@ installed), `unity install <version> -c <changeset>`, `unity build --target
 --output`, `unity test --mode --output` (exit 8 when tests fail), `unity
 command editor.playmode start`, `unity wait ready`, `unity pipeline
 install`, the winget ids `Unity.CLI` and `Unity.UnityHub`, and the Homebrew
-casks `unity-cli` and `unity-hub`.
+casks `unity-cli` and `unity-hub`. From the Pipeline package's command
+reference (`docs.unity3d.com/Packages/com.unity.pipeline@1.2`, December
+2026): `scene open --path` (path relative to `Assets/`, prefix and
+`.unity` optional; blocked in Play mode; refuses unsaved changes without
+`--save`/`--discard`), `editor.playmode stop` and `start` (both succeed
+when already in that mode), `editor status`, and the `unity command
+<group> <name> --<arg> <value>` form.
 
 Not verified (this was written on a Linux server with no Unity):
 
 - `unity.ps1` hasn't run anywhere yet (no PowerShell here); `unity.sh` is
   tested against a fake `unity` (`crates/vibe-plugin/tests/unity_scripts.rs`).
+- `play` with a scene against a real Editor: that `unity wait ready`
+  returns once `editor.playmode stop` has left Play mode (if it returns
+  early, `scene open` fails with "blocked in Play mode": run `play` again),
+  and that `editor status` fails fast when no Editor has the worktree open.
 - The exact output of `unity editors path`: the helpers take the first line
   that names an existing path, then fall back to the Hub's default folders
   (`C:\Program Files\Unity\Hub\Editor\<version>`,
@@ -585,8 +644,15 @@ local mode ("This computer"):
    Assets/Scenes/Main.unity and add it to the build settings". Watch the
    Editor change; check Claude used the `mcp__plugin_vibe-unity_unity__*`
    tools, didn't hand-edit the `.unity` file, and the Console has no errors.
-8. ▶ Run → **play**: the Editor enters Play mode and the cube spins. Leave
-   Play mode in the Editor.
+8. ▶ Run → **play**: the Editor enters Play mode on the open scene and the
+   cube spins. Then ask Claude: "make a second scene, Assets/Scenes/Two.unity,
+   and add a Play target for it"; check its target uses `module =
+   "unity-play"` with `scene = "Assets/Scenes/Two.unity"`. Run it while the
+   first scene plays: Play mode stops, Two opens, and Play mode starts
+   again. Leave Play mode in the Editor. On a project without the Pipeline
+   package (made in Unity Hub), **editor** warns and **play** says to run
+   **pipeline**; after running **pipeline** (and reopening the Editor if it
+   asks), both work.
 9. Close the Editor (save the scene), then ▶ Run → **build**: a player is
    built into `Builds\StandaloneWindows64\MyGame.exe`; run it.
 10. ▶ Run → **tests** (Editor closed): runs the EditMode tests and prints

@@ -6,13 +6,16 @@
 #                                        projects in $env:VIBE_PROJECTS name installed?
 #   unity.ps1 install                    Setup: install the missing ones
 #   unity.ps1 open <project>             Run: open the project in its Editor
+#   unity.ps1 play <project> [scene]     Run: open <scene> (if given) in the
+#                                        running Editor, then enter Play mode
 #   unity.ps1 build <project> <target> <output>
 #                                        Run: build a player ("auto": Windows 64-bit)
 #   unity.ps1 git-setup <project>        Run: Unity .gitignore + Git LFS rules
+# $Target is build's player target, or play's scene (empty: the open one).
 param(
     [Parameter(Position = 0)][string]$Command,
     [Parameter(Position = 1)][string]$Project,
-    [Parameter(Position = 2)][string]$Target = 'auto',
+    [Parameter(Position = 2)][string]$Target = '',
     [Parameter(Position = 3)][string]$Output = 'auto'
 )
 
@@ -156,6 +159,10 @@ function Test-Pipeline([string]$Path) {
     return [bool](Select-String -LiteralPath $manifest -SimpleMatch '"com.unity.pipeline"' -Quiet)
 }
 
+# Without the Pipeline package, the Editor has no server for `unity
+# command` (and `unity mcp`) to reach.
+$NoPipeline = "This project doesn't have the Unity Pipeline package, so Play and Claude's Unity tools can't reach the Editor: run the pipeline target (needs ``unity auth login``)"
+
 function Invoke-Open {
     if (-not $Project) { Fail 'usage: unity.ps1 open <project>' }
     Assert-Cli
@@ -198,11 +205,73 @@ function Invoke-Open {
             Write-Output "The Editor didn't report ready (still importing?). Check its window."
         }
     } else {
-        Write-Output 'The Editor is starting. Note: this project has no Unity Pipeline package'
-        Write-Output "(com.unity.pipeline), which Claude's Unity tools and the play target need."
-        Write-Output 'Add it with a target using module = "unity-pipeline", or ask Claude.'
+        Write-Output 'The Editor is starting.'
+        Write-Output "Warning: $NoPipeline"
     }
     exit 0
+}
+
+# Fails unless $Scene is a scene path the play target may open: relative,
+# under Assets/, ending in .unity, no `..`, no backslash, no line break
+# (Unity's asset paths use `/`), and the file exists in $Path.
+function Assert-Scene([string]$Path, [string]$Scene) {
+    if (-not ($Scene -clike 'Assets/*.unity')) {
+        Fail "The scene must be a path under Assets/ ending in .unity, like Assets/Scenes/Main.unity (got: $Scene)."
+    }
+    if ($Scene.Contains('\') -or $Scene.Contains("`n") -or $Scene.Contains("`r")) {
+        Fail "The scene path must use / and fit on one line (got: $Scene)."
+    }
+    foreach ($part in $Scene.Split('/')) {
+        if ($part -eq '' -or $part -eq '.' -or $part -eq '..') {
+            Fail "The scene path must not contain '..', '.' or empty parts (got: $Scene)."
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Path $Scene) -PathType Leaf)) {
+        Fail "No scene $Scene in $Path."
+    }
+}
+
+# Play mode in the Editor that has the project open, through the Unity
+# Pipeline package's commands (`unity command`), after opening the scene
+# ($Target) when one is given (empty: the scene already open).
+#
+# Confirmed in the Pipeline package's command reference (com.unity.pipeline
+# 1.2, docs.unity3d.com/Packages/com.unity.pipeline@1.2/manual/commands/):
+# - `scene open --path <path>` opens a scene (the path relative to the
+#   project's Assets/; the Assets/ prefix and .unity are optional). It is
+#   blocked in Play mode, and refuses to replace a scene with unsaved
+#   changes unless --save or --discard is given: neither is passed, so the
+#   user's changes are never saved or dropped behind their back.
+# - `editor.playmode stop` succeeds in Edit mode too ("Already in edit
+#   mode."), and `editor.playmode start` in Play mode ("Already in play
+#   mode.").
+# - `editor status` answers when an Editor with the Pipeline server has the
+#   project open, and fails otherwise.
+# Not yet run against a real Editor (see docs/plugins.md).
+function Invoke-Play {
+    if (-not $Project) { Fail 'usage: unity.ps1 play <project> [scene]' }
+    $scene = $Target
+    if ($scene) { Assert-Scene $Project $scene }
+    if (-not (Test-Pipeline $Project)) { Fail "$NoPipeline." }
+    Assert-Cli
+    & unity command --project-path $Project editor status *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Fail "No Unity Editor has $Project open (or its Pipeline server is off): run the editor target first."
+    }
+    if ($scene) {
+        # A scene can't be opened in Play mode: leave it first.
+        & unity command --project-path $Project editor.playmode stop
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & unity wait ready --project-path $Project --timeout 120 *> $null
+        Write-Output "Opening $scene"
+        & unity command --project-path $Project scene open --path $scene
+        if ($LASTEXITCODE -ne 0) {
+            Fail "Couldn't open $scene (see above). If the open scene has unsaved changes, save or revert them in the Editor, then run this again."
+        }
+    }
+    Write-Output 'Entering Play mode'
+    & unity command --project-path $Project editor.playmode start
+    exit $LASTEXITCODE
 }
 
 # The project's product name (Player settings), for the default output.
@@ -292,7 +361,8 @@ switch ($Command) {
     'check' { Invoke-Check }
     'install' { Invoke-Install }
     'open' { Invoke-Open }
+    'play' { Invoke-Play }
     'build' { Invoke-Build }
     'git-setup' { Invoke-GitSetup }
-    default { Fail 'usage: unity.ps1 check|install|open <project>|build <project> <target> <output>|git-setup <project>' }
+    default { Fail 'usage: unity.ps1 check|install|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>' }
 }

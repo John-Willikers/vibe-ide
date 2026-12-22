@@ -41,17 +41,6 @@ pub enum RunViewEvent {
     Error(String),
 }
 
-/// The prompt **Set up Run** sends when the repo has no profile.
-const SETUP_PROMPT: &str = "Please add a `.vibe/run.toml` to this repo so Vibe IDE's Run button can build and run it. \
-Format: one or more `[[target]]` tables with `name` (only letters, digits, `-`, `_` and `.`; no spaces), optional `module` (\"command\" or \"cargo\"), `run_on` \
-(\"server\": runs in a Docker container on the server, or \"client\": built on the server and the `artifacts` \
-are shipped to my machine and the first one is launched, or \"host\": `build` and `run` run straight on the daemon's machine \
-in the worktree, without a container, for GUI tools; no `image`, `setup` or `ports` then), `image` (Docker image), `setup` (commands baked into \
-the image as root), `build` and `run` (shell commands run in /work, the worktree), `ports` \
-(`[{ port = 3000, path = \"/\", label = \"App\" }]`; servers must listen on 0.0.0.0), `env`, `artifacts`, `args`. \
-The cargo module takes `package`, `bin`, `triple`, `profile`, `features` instead of build/run. Pick what fits \
-this project, then tell me what you chose.";
-
 /// A forwarded port.
 struct Tunnel {
     local: u16,
@@ -80,6 +69,8 @@ pub struct RunView {
     /// By the run's host port.
     tunnels: HashMap<u16, Tunnel>,
     starting: bool,
+    /// **Save as .vibe/run.toml** is waiting for the daemon.
+    saving: bool,
     /// A client run: show the server's build log instead of the program's
     /// output.
     show_build_log: bool,
@@ -105,6 +96,7 @@ impl RunView {
             launch_task: None,
             tunnels: HashMap::new(),
             starting: false,
+            saving: false,
             show_build_log: false,
         };
         v.refresh(cx);
@@ -248,6 +240,46 @@ impl RunView {
                     }
                     Ok(_) => {}
                     Err(e) => cx.emit(RunViewEvent::Error(format!("Run: {}", error_text(&e)))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// **Save as .vibe/run.toml**: the daemon writes the suggested targets
+    /// into the session's worktree (a change in its diff) and replies with
+    /// the profile, now the repo's own.
+    pub fn save_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.router.backend() else {
+            cx.emit(RunViewEvent::Error("Not connected to vibed.".into()));
+            return;
+        };
+        self.saving = true;
+        let fut = b.request(ClientMsg::SaveRunProfile {
+            session_id: self.session_id.clone(),
+        });
+        let local = b.ssh_host().is_none();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving = false;
+                match reply {
+                    Ok(ServerMsg::RunProfile(mut p)) => {
+                        logic::gate_host_targets(&mut p, local);
+                        this.selected = logic::pick_target(&p, this.selected.as_deref());
+                        this.profile = Some(*p);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        cx.emit(RunViewEvent::Error(format!(
+                            "Save .vibe/run.toml: {}",
+                            error_text(&e)
+                        )));
+                        // Someone wrote one meanwhile: show it.
+                        this.refresh(cx);
+                    }
                 }
                 cx.notify();
             });
@@ -656,6 +688,27 @@ impl RunView {
                     .disabled(!connected)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
+            .when(
+                logic::ask_agent(self.profile.as_ref()) == Some(logic::AskAgent::AddTarget),
+                |el| {
+                    el.child(
+                        Button::new("run-add-target")
+                            .small()
+                            .ghost()
+                            .icon(Lucide::Sparkles)
+                            .label("Ask the agent to add a target")
+                            .tooltip(
+                                "Puts what the agent needs to know about Run targets in \
+                                 the chat, for you to say what to run",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &this.profile {
+                                    cx.emit(RunViewEvent::SendToAgent(logic::add_target_prompt(p)))
+                                }
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("run-send-agent")
                     .small()
@@ -706,22 +759,43 @@ impl RunView {
                             .primary()
                             .icon(Lucide::Sparkles)
                             .label("Ask the agent to set it up")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(RunViewEvent::SendToAgent(SETUP_PROMPT.into()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &this.profile {
+                                    cx.emit(RunViewEvent::SendToAgent(logic::setup_prompt(p)))
+                                }
                             })),
                     )
                     .into_any_element(),
                 );
             } else if p.detected {
+                let connected = self.router.backend().is_some();
                 rows.push(
                     note(
                         Lucide::Sparkles,
-                        "Suggested targets (no .vibe/run.toml yet). Commit one to make them yours."
+                        "Suggested targets (no .vibe/run.toml yet). Save them as one and commit it to make them yours."
                             .into(),
                         theme.muted_foreground,
                     )
+                    .when(logic::can_save_profile(p), |el| {
+                        el.child(
+                            Button::new("run-save-profile")
+                                .small()
+                                .outline()
+                                .icon(Lucide::Save)
+                                .label("Save as .vibe/run.toml")
+                                .tooltip("Write these targets into this session's worktree, ready to edit and commit")
+                                .loading(self.saving)
+                                .disabled(!connected || self.saving)
+                                .on_click(cx.listener(|this, _, _, cx| this.save_profile(cx))),
+                        )
+                    })
                     .into_any_element(),
                 );
+            }
+            // Plugins enabled in Settings but not committed on this branch:
+            // the session uses the project's main checkout's list.
+            if let Some(text) = logic::plugins_from_main_note(p) {
+                rows.push(note(Lucide::Puzzle, text, theme.muted_foreground).into_any_element());
             }
         }
         if let Some(run) = &self.run {

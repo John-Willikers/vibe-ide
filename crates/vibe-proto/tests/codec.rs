@@ -412,6 +412,9 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::GetRunProfile {
             session_id: "s1".into(),
         },
+        ClientMsg::SaveRunProfile {
+            session_id: "s1".into(),
+        },
         ClientMsg::StartRun {
             session_id: "s1".into(),
             target: "web".into(),
@@ -1208,6 +1211,26 @@ fn server_samples() -> Vec<ServerMsg> {
         detected: true,
         error: None,
         disabled: Some("docker not found".into()),
+        plugins_from_main: vec!["unity".into()],
+        modules: vec![
+            RunModuleInfo {
+                name: "cargo".into(),
+                describe: "Build a Rust package with cargo".into(),
+                run_on: RunPlace::Server,
+                plugin: None,
+                params: vec![],
+            },
+            RunModuleInfo {
+                name: "unity-play".into(),
+                describe: "Enter Play mode".into(),
+                run_on: RunPlace::Host,
+                plugin: Some("unity".into()),
+                params: vec![
+                    ("scene".into(), Some(String::new())),
+                    ("speed".into(), None),
+                ],
+            },
+        ],
     })));
     let run = RunInfo {
         id: "run-abc".into(),
@@ -1432,7 +1455,16 @@ fn server_samples() -> Vec<ServerMsg> {
             error: None,
         }],
         plugins_dir: "/s/plugins".into(),
+        wrote_run_profile: None,
     };
+    v.push(ServerMsg::Plugins(Box::new(PluginList {
+        wrote_run_profile: Some(WroteRunProfile {
+            project_id: "p".into(),
+            plugins: vec!["unity".into()],
+            targets: vec!["editor".into(), "play".into()],
+        }),
+        ..plugins.clone()
+    })));
     v.push(ServerMsg::Plugins(Box::new(plugins.clone())));
     v.push(ServerMsg::PluginsChanged(Box::new(plugins)));
     v.push(ServerMsg::UnmergedCommits {

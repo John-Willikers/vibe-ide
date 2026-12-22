@@ -430,6 +430,15 @@ pub enum ClientMsg {
     GetRunProfile {
         session_id: String,
     },
+    /// Write the suggested targets the session's profile shows (it has no
+    /// `.vibe/run.toml`) into its worktree as `.vibe/run.toml`, an
+    /// ordinary change in the session's diff. Replies
+    /// [`ServerMsg::RunProfile`] with the fresh profile; `Conflict` when
+    /// the worktree has a `.vibe/run.toml` already or nothing is
+    /// suggested.
+    SaveRunProfile {
+        session_id: String,
+    },
     /// Build and run `target` of the session's profile, replacing the
     /// session's current run. Replies [`ServerMsg::RunUpdated`]; attach to
     /// [`RunInfo::id`] for the live log. Changes are pushed.
@@ -739,8 +748,11 @@ pub enum ClientMsg {
     },
     /// Write the project's `.vibe/plugins.toml` in its main checkout (an
     /// ordinary change the user commits) with `enabled`, in that order.
-    /// Replies [`ServerMsg::Plugins`] (also pushed); `InvalidRequest` for
-    /// a bad plugin name.
+    /// When newly enabled plugins suggest Run targets and the checkout has
+    /// no `.vibe/run.toml`, the suggestions are written there too
+    /// ([`PluginList::wrote_run_profile`]); an existing one is never
+    /// touched. Replies [`ServerMsg::Plugins`] (also pushed);
+    /// `InvalidRequest` for a bad plugin name.
     SetProjectPlugins {
         project_id: String,
         enabled: Vec<String>,
@@ -1032,6 +1044,21 @@ pub struct PluginList {
     pub projects: Vec<ProjectPlugins>,
     /// Where plugins are installed on the host.
     pub plugins_dir: String,
+    /// In the reply to [`ClientMsg::SetProjectPlugins`] (never in the
+    /// push): it also wrote the project's `.vibe/run.toml`.
+    #[serde(default)]
+    pub wrote_run_profile: Option<WroteRunProfile>,
+}
+
+/// `.vibe/run.toml` written by [`ClientMsg::SetProjectPlugins`] from the
+/// suggested targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WroteRunProfile {
+    pub project_id: String,
+    /// The newly enabled plugins whose modules suggested targets.
+    pub plugins: Vec<String>,
+    /// The targets written, in the file's order.
+    pub targets: Vec<String>,
 }
 
 /// One installed plugin folder.
@@ -1953,6 +1980,29 @@ pub struct RunProfileInfo {
     pub error: Option<String>,
     /// Runs are turned off on this server (no Docker, or `[run]` off).
     pub disabled: Option<String>,
+    /// The plugins enabled by the project's main checkout's
+    /// `.vibe/plugins.toml` (Settings → Plugins writes it there), used
+    /// because the worktree has no such file of its own yet.
+    pub plugins_from_main: Vec<String>,
+    /// The modules targets can use here: the built-in ones, then those of
+    /// the plugins the project enables (empty when they couldn't be read).
+    pub modules: Vec<RunModuleInfo>,
+}
+
+/// A Run module a target can name in `module` (see [`RunProfileInfo`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunModuleInfo {
+    pub name: String,
+    /// One line about what it does.
+    pub describe: String,
+    /// Where its targets run unless they say otherwise.
+    pub run_on: RunPlace,
+    /// The plugin that brings it (`None`: built in).
+    pub plugin: Option<String>,
+    /// A plugin module's parameters (each `{target.<key>}` its commands
+    /// use) and their defaults; a key without one must be set. Empty for
+    /// the built-in modules.
+    pub params: Vec<(String, Option<String>)>,
 }
 
 /// Where a run is.

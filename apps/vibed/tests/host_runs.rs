@@ -183,6 +183,26 @@ async fn wait_run(ev: &mut Events, run_id: &str, pred: impl Fn(&RunInfo) -> bool
     .expect("run update in time")
 }
 
+/// The run once it has finished, asked with `ListRuns`: after
+/// [`read_log_until`] its final `RunUpdated` may already have gone by.
+async fn finished(c: &Client, run_id: &str) -> RunInfo {
+    tokio::time::timeout(T, async {
+        loop {
+            let ServerMsg::Runs(runs) = c.request(ClientMsg::ListRuns).await.unwrap() else {
+                panic!("not Runs")
+            };
+            if let Some(r) = runs.into_iter().find(|r| r.id == run_id)
+                && r.phase != RunPhase::Running
+            {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("run finished in time")
+}
+
 /// Attach to the run's log and read until it contains `needle`.
 async fn read_log_until(c: &Client, ev: &mut Events, run_id: &str, needle: &str) -> String {
     let channel = match c
@@ -324,7 +344,7 @@ async fn an_enabled_plugin_suggests_its_run_module() {
 
     let run = start(&c, &sid, "hello").await;
     read_log_until(&c, &mut ev, &run.id, "plugin-says-hi").await;
-    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    let done = finished(&c, &run.id).await;
     assert_eq!(done.phase, RunPhase::Succeeded);
 
     // A profile target with a parameter.
@@ -334,5 +354,112 @@ async fn an_enabled_plugin_suggests_its_run_module() {
     );
     let run = start(&c, &sid, "greet").await;
     read_log_until(&c, &mut ev, &run.id, "plugin-says-there").await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_enabled_in_the_main_checkout_reaches_open_sessions() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    for (name, word) in [("hello", "main"), ("other", "own")] {
+        let plugin = d.plugins().join(name);
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                "schema = 1\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+                 [[run_module]]\nname = \"{name}-host\"\ndescribe = \"Say a word\"\n\
+                 run_on = \"host\"\nrun = \"echo {name}-says-{word}\"\n\
+                 suggest = \"{name}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    assert!(profile(&c, &sid).await.targets.is_empty());
+
+    // Settings → Plugins writes the main checkout's file, uncommitted: the
+    // session already open sees it, without a restart.
+    let main = d.tmp.path().join("projects").join("p");
+    assert!(main.join(".git").exists(), "main checkout at {main:?}");
+    assert!(!wt.join(".vibe").exists());
+    std::fs::create_dir_all(main.join(".vibe")).unwrap();
+    std::fs::write(main.join(".vibe/plugins.toml"), "enabled = [\"hello\"]\n").unwrap();
+    let p = profile(&c, &sid).await;
+    assert!(p.detected);
+    let names: Vec<&str> = p.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["hello"], "{p:?}");
+    assert_eq!(p.plugins_from_main, ["hello"]);
+    let run = start(&c, &sid, "hello").await;
+    read_log_until(&c, &mut ev, &run.id, "hello-says-main").await;
+    let done = finished(&c, &run.id).await;
+    assert_eq!(done.phase, RunPhase::Succeeded);
+
+    // The worktree's own file wins.
+    std::fs::create_dir_all(wt.join(".vibe")).unwrap();
+    std::fs::write(wt.join(".vibe/plugins.toml"), "enabled = [\"other\"]\n").unwrap();
+    let p = profile(&c, &sid).await;
+    let names: Vec<&str> = p.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["other"], "{p:?}");
+    assert!(p.plugins_from_main.is_empty());
+    let refused = c
+        .request(ClientMsg::StartRun {
+            session_id: sid.clone(),
+            target: "hello".into(),
+        })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let run = start(&c, &sid, "other").await;
+    read_log_until(&c, &mut ev, &run.id, "other-says-own").await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_profile_lists_the_modules_of_enabled_plugins() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    let plugin = d.plugins().join("hello");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "schema = 1\nname = \"hello\"\nversion = \"0.1.0\"\n\n\
+         [[run_module]]\nname = \"hello-host\"\ndescribe = \"Say hello on this machine\"\n\
+         run_on = \"host\"\nrun = \"echo {target.greeting} {target.who}\"\n\
+         defaults = { greeting = \"hi\" }\n",
+    )
+    .unwrap();
+
+    // Not enabled: only the built-in modules, without parameters.
+    let p = profile(&c, &sid).await;
+    let names: Vec<_> = p.modules.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["command", "cargo"], "{p:?}");
+    assert!(
+        p.modules
+            .iter()
+            .all(|m| m.plugin.is_none() && m.params.is_empty())
+    );
+
+    std::fs::create_dir_all(wt.join(".vibe")).unwrap();
+    std::fs::write(wt.join(".vibe/plugins.toml"), "enabled = [\"hello\"]\n").unwrap();
+    // Listed even when the profile itself is broken.
+    write_profile(&wt, "[[target]]\nname = \"bad name\"\n");
+    let p = profile(&c, &sid).await;
+    assert!(p.error.is_some(), "{p:?}");
+    let m = p
+        .modules
+        .iter()
+        .find(|m| m.name == "hello-host")
+        .unwrap_or_else(|| panic!("{p:?}"));
+    assert_eq!(m.plugin.as_deref(), Some("hello"));
+    assert_eq!(m.run_on, RunPlace::Host);
+    assert_eq!(m.describe, "Say hello on this machine");
+    assert_eq!(
+        m.params,
+        [
+            ("greeting".to_string(), Some("hi".to_string())),
+            ("who".to_string(), None)
+        ]
+    );
     d.shutdown().await;
 }

@@ -28,7 +28,9 @@
 //! Targets can use the Run modules of the plugins their project enables
 //! (`.vibe/plugins.toml`, plugins installed under `<state_dir>/plugins`),
 //! and projects without a run profile get those plugins' suggested
-//! targets.
+//! targets. A worktree without its own `.vibe/plugins.toml` uses the
+//! project's main checkout's (Settings → Plugins writes it there), so
+//! enabling a plugin applies to open sessions before it is committed.
 //!
 //! Containers and networks carry an owner label (a hash of the state
 //! dir), so a daemon only ever removes its own. They are removed when a run
@@ -53,8 +55,8 @@ use vibe_config::config::RunConfig;
 use vibe_core::agent_env;
 use vibe_core::tools::{ToolSpec, ToolTerminals};
 use vibe_proto::{
-    ErrorCode, RunArtifact, RunInfo, RunPhase, RunPlace, RunPort, RunProfileInfo, RunTargetInfo,
-    SessionStatus, ToolTerminal, UPDATE_CHUNK,
+    ErrorCode, RunArtifact, RunInfo, RunModuleInfo, RunPhase, RunPlace, RunPort, RunProfileInfo,
+    RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
 };
 use vibe_run::docker::{self, CACHE_SUBDIRS, OWNER_LABEL, Sandbox};
 use vibe_run::{
@@ -251,10 +253,12 @@ impl Runs {
 
     /// The Run modules the project at `worktree` can use: the built-in
     /// ones and those of the plugins it enables (blocking: reads the
-    /// plugins folder and the worktree's `.vibe/plugins.toml`).
-    fn modules(&self, worktree: &Path) -> Result<Modules, String> {
+    /// plugins folder and the worktree's `.vibe/plugins.toml`, else the
+    /// one in `main`, the project's main checkout).
+    fn modules(&self, worktree: &Path, main: Option<&Path>) -> Result<Modules, String> {
         let set = vibe_plugin::PluginSet::scan(&self.opts.plugins);
-        let modules = Modules::for_worktree(&set, worktree).map_err(|e| e.to_string())?;
+        let root = vibe_plugin::plugins_root(worktree, main);
+        let modules = Modules::for_worktree(&set, root).map_err(|e| e.to_string())?;
         for note in &modules.shadowed {
             eprintln!("vibed: run modules: {note}");
         }
@@ -271,19 +275,33 @@ impl Runs {
         }
     }
 
-    /// The session's targets (blocking: reads the worktree).
-    pub fn profile(&self, session_id: &str, worktree: &Path) -> RunProfileInfo {
+    /// The session's targets (blocking: reads the worktree). `main` is the
+    /// project's main checkout, whose `.vibe/plugins.toml` applies when the
+    /// worktree has none.
+    pub fn profile(
+        &self,
+        session_id: &str,
+        worktree: &Path,
+        main: Option<&Path>,
+    ) -> RunProfileInfo {
         let mut out = RunProfileInfo {
             session_id: session_id.to_string(),
             targets: Vec::new(),
             detected: false,
             error: None,
             disabled: self.opts.disabled.clone(),
+            plugins_from_main: Vec::new(),
+            modules: Vec::new(),
         };
+        let root = vibe_plugin::plugins_root(worktree, main);
+        if root != worktree {
+            out.plugins_from_main = vibe_plugin::enabled_for(root).unwrap_or_default();
+        }
         let docker = self.docker();
-        let found = self
-            .modules(worktree)
-            .and_then(|m| Self::targets(worktree, &m).map(|t| (m, t)));
+        let found = self.modules(worktree, main).and_then(|m| {
+            out.modules = module_infos(&m);
+            Self::targets(worktree, &m).map(|t| (m, t))
+        });
         let (modules, (targets, detected)) = match found {
             Ok(f) => f,
             Err(e) => {
@@ -331,6 +349,47 @@ impl Runs {
         out
     }
 
+    /// `SaveRunProfile`: write the suggested targets as the worktree's
+    /// `.vibe/run.toml` and return the fresh profile (blocking). Never
+    /// replaces an existing file (`Conflict`).
+    pub fn save_profile(
+        &self,
+        session_id: &str,
+        worktree: &Path,
+        main: Option<&Path>,
+    ) -> Result<RunProfileInfo, Fail> {
+        let exists = || {
+            fail(
+                ErrorCode::Conflict,
+                format!("{} already exists", vibe_run::PROFILE_PATH),
+            )
+        };
+        if worktree.join(vibe_run::PROFILE_PATH).exists() {
+            return Err(exists());
+        }
+        let modules = self
+            .modules(worktree, main)
+            .map_err(|m| fail(ErrorCode::Conflict, m))?;
+        let targets = vibe_run::detect::detect_with(worktree, &modules);
+        if targets.is_empty() {
+            return Err(fail(
+                ErrorCode::Conflict,
+                "nothing to save: no targets are suggested for this repo",
+            ));
+        }
+        vibe_run::profile::create(worktree, &targets).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                exists()
+            } else {
+                fail(
+                    ErrorCode::Io,
+                    format!("{}: {e}", worktree.join(vibe_run::PROFILE_PATH).display()),
+                )
+            }
+        })?;
+        Ok(self.profile(session_id, worktree, main))
+    }
+
     /// Start `target` for the session, replacing its current run
     /// (blocking: stops the old container, writes files, spawns the PTY).
     pub fn start(
@@ -338,6 +397,7 @@ impl Runs {
         session_id: &str,
         project_id: &str,
         worktree: &Path,
+        main: Option<&Path>,
         target: &str,
     ) -> Result<RunInfo, Fail> {
         if let Some(why) = &self.opts.disabled {
@@ -350,7 +410,7 @@ impl Runs {
             )
         })?;
         let modules = self
-            .modules(worktree)
+            .modules(worktree, main)
             .map_err(|m| fail(ErrorCode::InvalidRequest, m))?;
         let (targets, _) =
             Self::targets(worktree, &modules).map_err(|m| fail(ErrorCode::InvalidRequest, m))?;
@@ -986,6 +1046,30 @@ fn host_path(container: &str, worktree: &Path, cache: &Path) -> Option<PathBuf> 
     } else {
         rel(CACHE_DIR).map(|r| cache.join(r))
     }
+}
+
+/// What [`RunProfileInfo::modules`] says about `modules`.
+fn module_infos(modules: &Modules) -> Vec<RunModuleInfo> {
+    modules
+        .all()
+        .into_iter()
+        .map(|m| {
+            let plugin = modules
+                .plugin_modules()
+                .iter()
+                .find(|p| p.spec.name == m.name());
+            RunModuleInfo {
+                name: m.name().to_string(),
+                describe: m.describe().to_string(),
+                run_on: place(m.run_on()),
+                plugin: plugin.map(|p| p.plugin.clone()),
+                // A broken template fails the module's targets with the reason.
+                params: plugin
+                    .and_then(|p| p.params_with_defaults().ok())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 fn place(r: RunOn) -> RunPlace {

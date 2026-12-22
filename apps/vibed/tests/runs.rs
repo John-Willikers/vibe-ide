@@ -278,6 +278,45 @@ async fn profile_lists_targets_or_suggestions() {
     d.shutdown().await;
 }
 
+/// `SaveRunProfile` writes the suggestions into the worktree, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn suggested_targets_are_saved_once() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    let save = || {
+        c.request(ClientMsg::SaveRunProfile {
+            session_id: sid.clone(),
+        })
+    };
+    // Nothing suggested: nothing to save.
+    assert_eq!(save().await.unwrap_err().code(), Some(ErrorCode::Conflict));
+    assert!(!wt.join(".vibe/run.toml").exists());
+
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"scripts": {"dev": "vite"}, "devDependencies": {"vite": "^6"}}"#,
+    )
+    .unwrap();
+    let ServerMsg::RunProfile(p) = save().await.unwrap() else {
+        panic!()
+    };
+    assert!(!p.detected, "{p:?}");
+    assert_eq!(p.targets.len(), 1);
+    assert_eq!(p.targets[0].name, "web");
+    let text = std::fs::read_to_string(wt.join(".vibe/run.toml")).unwrap();
+    assert!(text.contains("name = \"web\""), "{text}");
+
+    // Never over an existing file.
+    std::fs::write(wt.join(".vibe/run.toml"), "# mine\n").unwrap();
+    assert_eq!(save().await.unwrap_err().code(), Some(ErrorCode::Conflict));
+    assert_eq!(
+        std::fs::read_to_string(wt.join(".vibe/run.toml")).unwrap(),
+        "# mine\n"
+    );
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_run_streams_its_log_and_stops() {
     let d = Daemon::start().await;

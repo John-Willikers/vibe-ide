@@ -1558,15 +1558,18 @@ impl SessionManager {
     }
 
     /// `--plugin-dir <dir>` for each Claude Code plugin of the Vibe plugins
-    /// the session's worktree enables (`.vibe/plugins.toml`), on every
-    /// start. Under `--strict-mcp-config` (plan threads, spikes) Claude
+    /// the session's worktree enables (`.vibe/plugins.toml`; when it has
+    /// none, the project's main checkout's, where Settings → Plugins writes
+    /// it), on every start. Under `--strict-mcp-config` (plan threads, spikes) Claude
     /// skips plugin MCP servers, so they are passed with `--mcp-config` as
     /// well. Problems never stop the start: they are logged and become the
     /// session's [`SessionInfo::warnings`] (replaced on every start).
     fn plugin_args(&self, s: &Session, spec: &AgentSpec, command: &Path) -> Vec<String> {
         let r = &s.record;
         let plugins_dir = self.config.state_dir.join(crate::plugins::PLUGINS_DIR);
-        let plugins = crate::plugins::ClaudePlugins::for_worktree(&plugins_dir, &r.worktree_path);
+        let main = self.projects.path_of(&r.project_id).ok();
+        let root = vibe_plugin::plugins_root(&r.worktree_path, main.as_deref());
+        let plugins = crate::plugins::ClaudePlugins::for_worktree(&plugins_dir, root);
         let mut warnings = plugins.warnings.clone();
         let mut args = Vec::new();
         if !plugins.dirs.is_empty() {

@@ -9,13 +9,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Answers `editors path 6000.3.7f1` (installed) and nothing else; logs
-/// every call to `$UNITY_LOG`.
+/// every call to `$UNITY_LOG`. With `$UNITY_NO_EDITOR` set, `unity
+/// command` fails as when no Editor has the project open.
 const FAKE_UNITY: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$UNITY_LOG"
 if [ "$1 $2" = "editors path" ]; then
   [ "$3" = "6000.3.7f1" ] && { echo "/opt/unity/6000.3.7f1"; exit 0; }
   echo "EDITOR_NOT_INSTALLED" >&2
   exit 11
+fi
+if [ "$1" = command ] && [ -n "${UNITY_NO_EDITOR:-}" ]; then
+  echo "No running Unity instance found" >&2
+  exit 1
 fi
 exit 0
 "#;
@@ -64,7 +69,25 @@ impl Fixture {
         p
     }
 
+    /// Adds the Unity Pipeline package to project `p`'s manifest, and a
+    /// scene at `scene` (relative to `p`).
+    fn pipeline_and_scene(&self, p: &Path, scene: &str) {
+        fs::create_dir_all(p.join("Packages")).unwrap();
+        fs::write(
+            p.join("Packages/manifest.json"),
+            "{\n  \"dependencies\": {\n    \"com.unity.pipeline\": \"1.2.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        let s = p.join(scene);
+        fs::create_dir_all(s.parent().unwrap()).unwrap();
+        fs::write(s, "%YAML 1.1\n").unwrap();
+    }
+
     fn run(&self, args: &[&str], projects: &[&Path]) -> Output {
+        self.run_env(args, projects, &[])
+    }
+
+    fn run_env(&self, args: &[&str], projects: &[&Path], env: &[(&str, &str)]) -> Output {
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/unity/scripts/unity.sh");
         let path = format!(
@@ -80,6 +103,8 @@ impl Fixture {
             .env("UNITY_LOG", &self.log)
             .env("VIBE_PROJECTS", joined)
             .env_remove("OS")
+            .env_remove("UNITY_NO_EDITOR")
+            .envs(env.iter().copied())
             .current_dir(&self.root)
             .output()
             .unwrap()
@@ -271,4 +296,167 @@ fn git_setup_adds_what_is_missing_once() {
         stdout(&o).contains(".gitattributes: 0 line(s) added"),
         "{o:?}"
     );
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn play_without_a_scene_only_enters_play_mode() {
+    let f = Fixture::new();
+    let a = f.project("a", "6000.3.7f1", "9b001d489a54");
+    f.pipeline_and_scene(&a, "Assets/Scenes/Main.unity");
+    // The suggested `play` target passes an empty scene.
+    let o = f.run(&["play", a.to_str().unwrap(), ""], &[]);
+    assert!(o.status.success(), "{o:?}");
+    let wt = a.display();
+    assert_eq!(
+        f.calls(),
+        [
+            format!("command --project-path {wt} editor status"),
+            format!("command --project-path {wt} editor.playmode start"),
+        ]
+    );
+    // No scene argument at all is the same.
+    let o = f.run(&["play", a.to_str().unwrap()], &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(f.calls().len(), 4);
+    assert!(!f.calls().iter().any(|c| c.contains("scene open")));
+}
+
+#[test]
+fn play_with_a_scene_opens_it_then_enters_play_mode() {
+    let f = Fixture::new();
+    let a = f.project("my game", "6000.3.7f1", "9b001d489a54");
+    let scene = "Assets/Scenes/AI Sandbox.unity";
+    f.pipeline_and_scene(&a, scene);
+    let o = f.run(&["play", a.to_str().unwrap(), scene], &[]);
+    assert!(o.status.success(), "{o:?}");
+    let wt = a.display();
+    assert_eq!(
+        f.calls(),
+        [
+            format!("command --project-path {wt} editor status"),
+            // Play mode would block opening a scene: stop it first.
+            format!("command --project-path {wt} editor.playmode stop"),
+            format!("wait ready --project-path {wt} --timeout 120"),
+            format!("command --project-path {wt} scene open --path {scene}"),
+            format!("command --project-path {wt} editor.playmode start"),
+        ]
+    );
+    assert!(
+        stdout(&o).contains("Opening Assets/Scenes/AI Sandbox.unity"),
+        "{o:?}"
+    );
+}
+
+/// The scene comes from `.vibe/run.toml` (the repository): only a scene
+/// file of the project reaches `unity`.
+#[test]
+fn play_refuses_a_bad_scene_without_calling_unity() {
+    let f = Fixture::new();
+    let a = f.project("a", "6000.3.7f1", "9b001d489a54");
+    f.pipeline_and_scene(&a, "Assets/Scenes/Main.unity");
+    fs::write(f.root.join("outside.unity"), "").unwrap();
+    let absolute = format!("{}/Assets/Scenes/Main.unity", a.display());
+    for scene in [
+        "../outside.unity",
+        "Assets/../../outside.unity",
+        "Assets/Scenes/../Scenes/Main.unity",
+        "/etc/passwd.unity",
+        &absolute,
+        "Assets/Scenes/Main",
+        "Assets/Scenes/Main.prefab",
+        "Scenes/Main.unity",
+        "Assets\\Scenes\\Main.unity",
+        "Assets//Scenes/Main.unity",
+        "Assets/Scenes/Missing.unity",
+        "--evil.unity",
+    ] {
+        let o = f.run(&["play", a.to_str().unwrap(), scene], &[]);
+        assert!(!o.status.success(), "{scene}: {o:?}");
+        assert!(!stderr(&o).is_empty(), "{scene}: {o:?}");
+    }
+    let o = f.run(
+        &["play", a.to_str().unwrap(), "Assets/Scenes/Missing.unity"],
+        &[],
+    );
+    assert!(
+        stderr(&o).contains("No scene Assets/Scenes/Missing.unity"),
+        "{o:?}"
+    );
+    let o = f.run(&["play", a.to_str().unwrap(), "../outside.unity"], &[]);
+    assert!(stderr(&o).contains("under Assets/"), "{o:?}");
+    assert_eq!(f.calls(), Vec::<String>::new(), "unity was run");
+}
+
+#[test]
+fn play_without_an_editor_says_to_run_the_editor_target() {
+    let f = Fixture::new();
+    let a = f.project("a", "6000.3.7f1", "9b001d489a54");
+    f.pipeline_and_scene(&a, "Assets/Scenes/Main.unity");
+    let o = f.run_env(
+        &["play", a.to_str().unwrap(), "Assets/Scenes/Main.unity"],
+        &[],
+        &[("UNITY_NO_EDITOR", "1")],
+    );
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("run the editor target first"), "{o:?}");
+    assert_eq!(
+        f.calls(),
+        [format!(
+            "command --project-path {} editor status",
+            a.display()
+        )]
+    );
+}
+
+/// Projects not made with `unity projects create` lack
+/// `com.unity.pipeline`: `editor` warns, `play` fails, both pointing to the
+/// pipeline target.
+#[test]
+fn without_the_pipeline_package_open_warns_and_play_fails() {
+    let f = Fixture::new();
+    let a = f.project("a", "6000.3.7f1", "9b001d489a54");
+    fs::create_dir_all(a.join("Packages")).unwrap();
+    fs::write(
+        a.join("Packages/manifest.json"),
+        "{\"dependencies\": {\"com.unity.ugui\": \"2.0.0\"}}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(a.join("Assets/Scenes")).unwrap();
+    fs::write(a.join("Assets/Scenes/Main.unity"), "").unwrap();
+
+    let o = f.run(&["open", a.to_str().unwrap()], &[]);
+    assert!(o.status.success(), "{o:?}");
+    let out = stdout(&o);
+    assert!(
+        out.contains("Warning: This project doesn't have the Unity Pipeline package")
+            && out.contains("run the pipeline target (needs `unity auth login`)"),
+        "{out}"
+    );
+    assert!(!f.calls().iter().any(|c| c.starts_with("wait ready")));
+
+    let before = f.calls().len();
+    for scene in ["", "Assets/Scenes/Main.unity"] {
+        let o = f.run(&["play", a.to_str().unwrap(), scene], &[]);
+        assert!(!o.status.success(), "{o:?}");
+        let err = stderr(&o);
+        assert!(
+            err.contains("doesn't have the Unity Pipeline package")
+                && err.contains("run the pipeline target"),
+            "{err}"
+        );
+    }
+    assert_eq!(f.calls().len(), before, "play ran unity");
+
+    // After the pipeline target: open waits for the Editor, play plays.
+    f.pipeline_and_scene(&a, "Assets/Scenes/Main.unity");
+    let o = f.run(&["open", a.to_str().unwrap()], &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!stdout(&o).contains("Warning"), "{o:?}");
+    assert!(f.calls().iter().any(|c| c.starts_with("wait ready")));
+    let o = f.run(&["play", a.to_str().unwrap(), ""], &[]);
+    assert!(o.status.success(), "{o:?}");
 }
