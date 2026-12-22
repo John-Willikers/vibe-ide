@@ -8,15 +8,18 @@
 # Steps: open the demo project, switch the header to Plan, drop two ideas
 # in the inbox, "Plan it" on one (a Plan thread starts; the fake answers
 # in its chat). The fake can't call the planner tools, so the thread's
-# drafts and spikes are seeded by writing its plan.json (an epic with two
-# children, a published note changed since, a proposed spike and a done
-# one), then the thread is re-selected (GetPlan). Then the epic is opened
-# in read mode (its body rendered, its children in build order, the
+# drafts and spikes are seeded by writing its plan.json (an epic with four
+# children, two of them blocked, a published note changed since, a
+# proposed spike and a done one), then the thread is re-selected
+# (GetPlan). Then the epic is opened in read mode (its body rendered, its children in build order, the
 # blocked one with a ⛓ ① chip), its first child is read by clicking it in
 # that list, and ✎ Edit opens it in the editor. ⤢ Focus then shows that
 # editor in the wide pane, the epic is picked in the focus view's tree
-# (rendered at full width, the chat as a strip below), then its Spikes
-# entry, and Esc goes back to the three columns. The Issues view shows a
+# (rendered at full width, the chat as a strip below). List | Board then
+# shows the epic's children by dependency wave: a card is hovered (its
+# blockers and dependents light up), another is clicked (read in the
+# reader pane), and List again keeps it selected. Then the Spikes entry,
+# and Esc goes back to the three columns. The Issues view shows a
 # seeded issues cache (an epic with children, a blocked issue), Start… on the epic asks one session or one
 # per child, "one session" starts it (its tab shows #N), and Refresh hits
 # the fake gh (GitHub unavailable: the cached copy stays).
@@ -149,6 +152,9 @@ sleep "$WAIT"
 shot() {
   xdotool mousemove --window "$WID" "${PARK_X:-1590}" "${PARK_Y:-990}"
   sleep 0.6
+  shot_here "$1"
+}
+shot_here() { # without parking the mouse first (a hover shot)
   import -window root "$OUT/$1"
   echo "plan-shot: $OUT/$1"
 }
@@ -232,6 +238,11 @@ plan = {
               body="## Why\nColors are hard-coded.\n\n## Approach\n`src/settings.rs`: read the theme.\n\n## Tasks\n- [ ] tokens\n- [ ] wire them\n\n## Done when\nNo literal colors left."),
         draft("d3", "Dark / light toggle in Settings", "Feature", 1, parent="d1",
               labels=["enhancement", "ui"], blocked=["d2"]),
+        draft("d5", "Remember the theme choice", "Feature", 2, parent="d1",
+              blocked=["d3", "#12"],
+              body="## Why\nThe toggle resets on every restart.\n\n## Approach\nStore it in the settings file."),
+        draft("d6", "Screenshots of both themes in the docs", "Note", 3, parent="d1",
+              labels=["docs"], body="Once the tokens land, retake the Settings screenshots."),
         draft("d4", "Settings flickers when the theme changes", "Note", 1,
               labels=["bug"], number=12, dirty=True),
     ],
@@ -248,7 +259,7 @@ plan = {
          "findings": "**Yes.** The font cache is cleared on every theme change, so the first frame draws without glyphs.\n\n- keep the cache across theme changes\n- only invalidate colors",
          "files": ["cache-misses.log"], "created_at": now - 600},
     ],
-    "publishing": False, "error": None, "rev": 50, "next_draft": 5, "next_spike": 2,
+    "publishing": False, "error": None, "rev": 50, "next_draft": 7, "next_spike": 2,
 }
 tmp = path + ".tmp"
 with open(tmp, "w") as f:
@@ -307,8 +318,31 @@ click "${FOCUS_EPIC_X:-420}" "${FOCUS_EPIC_Y:-290}"
 sleep "$WAIT"
 shot 03e-focus-epic.png
 
+# List | Board (the tree's header): the epic's children by dependency
+# wave (tokens and docs, then the toggle, then remembering the choice,
+# which also waits on #12).
+click "${BOARD_X:-417}" "${BOARD_Y:-107}"
+sleep "$WAIT"
+shot 03h-focus-board.png
+
+# Hovering the toggle's card lights up what it waits on (tokens) and what
+# waits on it (remembering the choice). The mouse stays on the card.
+xdotool mousemove --window "$WID" "${HOVER_CARD_X:-590}" "${HOVER_CARD_Y:-260}"
+sleep "$WAIT"
+shot_here 03i-board-hover.png
+
+# Clicking a card reads it in the reader pane.
+click "${READ_CARD_X:-800}" "${READ_CARD_Y:-260}"
+sleep "$WAIT"
+shot 03j-board-read.png
+
+# Back to List: the same draft stays selected.
+click "${LIST_X:-797}" "${LIST_Y:-107}"
+sleep "$WAIT"
+shot 03k-board-list.png
+
 # Spikes (n) at the bottom of the tree: the spike cards in the wide pane.
-click "${FOCUS_SPIKES_X:-340}" "${FOCUS_SPIKES_Y:-458}"
+click "${FOCUS_SPIKES_X:-340}" "${FOCUS_SPIKES_Y:-524}"
 sleep "$WAIT"
 shot 03f-focus-spikes.png
 

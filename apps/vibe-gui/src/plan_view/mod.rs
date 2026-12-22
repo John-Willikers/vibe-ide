@@ -16,11 +16,13 @@
 //! panel (drafts as a tree, the draft editor, publishing, spikes);
 //! [`focus`] is the focus view (⤢), which swaps the chat and the draft
 //! panel for a wide two-pane reader with the chat as a strip below;
+//! [`board`] is its Board layout (an epic's children by dependency wave);
 //! [`issues`] is the Issues view ([`IssuesView`]). The workspace owns
 //! both, feeds them the project's planner sessions (which never get a
 //! session tab, see [`crate::logic::plan`]) and routes daemon pushes here.
 //! Rules live in [`crate::logic::plan`].
 
+mod board;
 mod drafts;
 mod focus;
 mod issues;
@@ -128,6 +130,12 @@ pub struct PlanView {
     focus: bool,
     /// The focus view shows the thread's spikes instead of a draft.
     focus_spikes: bool,
+    /// The focus view's left pane: the draft tree (List) or the board of
+    /// the selected epic (Board). Per view, not persisted.
+    focus_layout: rules::FocusLayout,
+    /// The board card under the mouse (its draft id): its blockers and
+    /// dependents light up.
+    board_hover: Option<String>,
     /// Drafts collapsed in the focus view's tree (the selected thread's).
     collapsed: HashSet<String>,
     /// The focus view's keyboard focus (Esc leaves it).
@@ -185,6 +193,8 @@ impl PlanView {
             reading: None,
             focus: false,
             focus_spikes: false,
+            focus_layout: rules::FocusLayout::List,
+            board_hover: None,
             collapsed: HashSet::new(),
             focus_handle: cx.focus_handle(),
             ending: None,
@@ -478,6 +488,7 @@ impl PlanView {
             self.editor = None;
             self.reading = None;
             self.focus_spikes = false;
+            self.board_hover = None;
             self.collapsed.clear();
         }
         self.selected = Some(id.clone());
