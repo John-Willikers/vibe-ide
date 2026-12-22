@@ -22,6 +22,9 @@ serde.workspace = true
 serde_json.workspace = true
 # Update downloads are checked against GitHub's sha256 (same as vibe-gui's).
 sha2 = "=0.11.3"
+# The system pill's sampler (src/sysstats.rs): same version as the
+# tree's (via zed-scap), without its threads and network/user parts.
+sysinfo = { version = "=0.31.4", default-features = false, features = ["system", "disk"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
