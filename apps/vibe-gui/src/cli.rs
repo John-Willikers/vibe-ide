@@ -49,6 +49,9 @@ pub enum Target {
     /// The daemon on an ssh host (anything `ssh` accepts, e.g. `user@box`
     /// or a `~/.ssh/config` alias).
     Remote { host: String },
+    /// The daemon inside a WSL distro on this (Windows) computer, installed
+    /// at `~/.vibe/bin/vibed` there like on an ssh host.
+    Wsl { distro: String },
 }
 
 impl Target {
@@ -57,6 +60,7 @@ impl Target {
         match self {
             Target::Local { .. } => "local".into(),
             Target::Remote { host } => host.clone(),
+            Target::Wsl { distro } => format!("WSL: {distro}"),
         }
     }
 }
@@ -79,8 +83,8 @@ impl Cli {
 }
 
 /// The `vibed` binary to run locally, in order: the `--vibed` flag; a
-/// `vibed` next to the current executable (`exists` decides); else plain
-/// `vibed`, looked up on PATH when spawned.
+/// `vibed` (`vibed.exe` on Windows) next to the current executable
+/// (`exists` decides); else plain `vibed`, looked up on PATH when spawned.
 pub fn resolve_vibed(
     flag: Option<&Path>,
     current_exe: Option<&Path>,
@@ -91,7 +95,7 @@ pub fn resolve_vibed(
     }
     if let Some(sibling) = current_exe
         .and_then(Path::parent)
-        .map(|dir| dir.join("vibed"))
+        .map(|dir| dir.join(format!("vibed{}", std::env::consts::EXE_SUFFIX)))
         .filter(|p| exists(p))
     {
         return sibling;
@@ -141,6 +145,38 @@ pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
         "--state-dir".into(),
         state_dir.into(),
     ]
+}
+
+/// argv for `vibed --version` (the local daemon's bundled build).
+pub fn local_version_argv(vibed: &Path) -> Vec<OsString> {
+    vec![vibed.into(), "--version".into()]
+}
+
+/// argv for stopping the local daemon of `state_dir` gracefully.
+pub fn local_stop_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
+    vec![
+        vibed.into(),
+        "stop".into(),
+        "--state-dir".into(),
+        state_dir.into(),
+    ]
+}
+
+/// The `sh` script that bridges to the daemon in a WSL distro (`exec`, so
+/// killing the bridge leaves no `sh` behind). `~` expands in `sh`.
+pub fn wsl_attach_script() -> String {
+    let mut script = format!("exec {}", remote_vibed());
+    if is_dev_remote() {
+        script.push_str(&format!(" --state-dir ~/{}", remote_dir()));
+    }
+    script.push_str(" attach");
+    script
+}
+
+/// argv for bridging to the daemon in WSL distro `distro`:
+/// `wsl.exe -d DISTRO --exec sh -c 'exec ~/.vibe/bin/vibed attach'`.
+pub fn wsl_attach_argv(distro: &str) -> Vec<OsString> {
+    crate::bootstrap::WslShell::new(distro).argv(&wsl_attach_script())
 }
 
 /// argv for bridging to a remote daemon over ssh, with
@@ -250,11 +286,12 @@ mod tests {
             resolve_vibed(Some(Path::new("/x/vibed")), Some(exe), |_| true),
             PathBuf::from("/x/vibed")
         );
-        // 2. sibling of the current exe when it exists
-        assert_eq!(
-            resolve_vibed(None, Some(exe), |p| p == Path::new("/opt/vibe/bin/vibed")),
-            PathBuf::from("/opt/vibe/bin/vibed")
-        );
+        // 2. sibling of the current exe when it exists (`vibed.exe` on Windows)
+        let sibling = PathBuf::from(format!(
+            "/opt/vibe/bin/vibed{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert_eq!(resolve_vibed(None, Some(exe), |p| p == sibling), sibling);
         // 3. PATH lookup otherwise
         assert_eq!(
             resolve_vibed(None, Some(exe), |_| false),
@@ -288,6 +325,43 @@ mod tests {
                 "attach"
             ]
             .map(OsString::from)
+        );
+        assert_eq!(
+            local_stop_argv(
+                Path::new("C:/Vibe/vibed.exe"),
+                Path::new("C:/Users/me/.vibe")
+            ),
+            [
+                "C:/Vibe/vibed.exe",
+                "stop",
+                "--state-dir",
+                "C:/Users/me/.vibe"
+            ]
+            .map(OsString::from)
+        );
+        assert_eq!(
+            local_version_argv(Path::new("vibed.exe")),
+            ["vibed.exe", "--version"].map(OsString::from)
+        );
+        assert_eq!(
+            wsl_attach_argv("Ubuntu"),
+            [
+                "wsl.exe",
+                "-d",
+                "Ubuntu",
+                "--exec",
+                "sh",
+                "-c",
+                "exec ~/.vibe/bin/vibed attach"
+            ]
+            .map(OsString::from)
+        );
+        assert_eq!(
+            Target::Wsl {
+                distro: "Ubuntu".into()
+            }
+            .label(),
+            "WSL: Ubuntu"
         );
     }
 }

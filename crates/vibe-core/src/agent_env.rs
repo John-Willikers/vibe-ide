@@ -55,7 +55,9 @@ pub fn resolve_agent_path() -> OsString {
     let local_bin = local_bin_dir();
     let extras: Vec<PathBuf> = common_bin_dirs()
         .into_iter()
-        .filter(|d| d.is_dir() || Some(d) == local_bin.as_ref())
+        // Windows: all of them, so a tool installed later (winget, the
+        // Claude installer) is found without restarting the daemon.
+        .filter(|d| cfg!(windows) || d.is_dir() || Some(d) == local_bin.as_ref())
         .collect();
     merge_paths(login.as_deref(), own.as_deref(), &extras)
 }

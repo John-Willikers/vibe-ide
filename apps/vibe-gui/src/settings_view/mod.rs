@@ -816,7 +816,9 @@ impl SettingsView {
                     .py_3()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("No recent hosts yet. Hosts you connect to over ssh show up here."),
+                    .child(
+                        "No recent hosts yet. Hosts you connect to over ssh (or WSL) show up here.",
+                    ),
             );
         }
         for (ix, host) in s.recent_hosts.iter().enumerate() {
@@ -837,10 +839,10 @@ impl SettingsView {
                             .flex_1()
                             .text_sm()
                             .font_family(crate::workspace::mono())
-                            .child(host.clone()),
+                            .child(crate::settings::HostChoice::from_recent(host).label()),
                     )
                     .when(
-                        s.last_host == Some(crate::settings::HostChoice::Remote(host.clone())),
+                        s.last_host == Some(crate::settings::HostChoice::from_recent(host)),
                         |el| {
                             el.child(
                                 div()

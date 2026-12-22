@@ -279,6 +279,9 @@ impl VibeApp {
     fn choose(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
         let target = match &choice {
             HostChoice::Remote(host) => Target::Remote { host: host.clone() },
+            HostChoice::Wsl(distro) => Target::Wsl {
+                distro: distro.clone(),
+            },
             HostChoice::Local => match vibe_config::Config::default_state_dir() {
                 Ok(state_dir) => Target::Local { state_dir },
                 Err(e) => {
@@ -658,6 +661,7 @@ impl VibeApp {
         let resume = match &self.target {
             Some(Target::Remote { host }) => Some(HostChoice::Remote(host.clone())),
             Some(Target::Local { .. }) => Some(HostChoice::Local),
+            Some(Target::Wsl { distro }) => Some(HostChoice::Wsl(distro.clone())),
             None => None,
         };
         app_settings::change(cx, |s| s.resume_after_update = resume);
@@ -677,6 +681,7 @@ impl VibeApp {
             (Some(w), Some(Target::Remote { host })) if *host != w.host => {
                 format!("{host} · {}", w.host)
             }
+            (Some(w), Some(t @ Target::Wsl { .. })) => format!("{} · {}", t.label(), w.host),
             (Some(w), _) => w.host.clone(),
             (None, Some(t)) => t.label(),
             (None, None) => "not connected".into(),
@@ -949,6 +954,7 @@ impl VibeApp {
                 format!("local daemon · state dir {}", state_dir.display())
             }
             Some(Target::Remote { host }) => format!("ssh {host}"),
+            Some(Target::Wsl { distro }) => format!("wsl -d {distro}"),
             None => String::new(),
         };
         let step = self.progress.clone().unwrap_or_else(|| "Starting…".into());

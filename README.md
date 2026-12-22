@@ -20,7 +20,7 @@ Merging the session closes its issues. Agents are told not to write plan or prog
 
 Downloads are on [Releases](https://github.com/John-Willikers/vibe-ide/releases). The builds aren't signed yet.
 
-- **Windows**: download `VibeIDE-Setup-x.y.z-x86_64.exe` and run it. If SmartScreen says "Windows protected your PC", click **More info → Run anyway**. It installs for your user only (no admin) into `%LOCALAPPDATA%\Programs\Vibe IDE` and adds a Start Menu entry. Launch **Vibe IDE** from the Start Menu and pick your SSH host. Running a newer installer upgrades in place; uninstall from **Settings → Apps**. Prefer no installer? `vibe-ide-x.y.z-windows-x86_64-portable.zip` holds the same files.
+- **Windows**: download `VibeIDE-Setup-x.y.z-x86_64.exe` and run it. If SmartScreen says "Windows protected your PC", click **More info → Run anyway**. It installs for your user only (no admin) into `%LOCALAPPDATA%\Programs\Vibe IDE` and adds a Start Menu entry. Launch **Vibe IDE** from the Start Menu and pick **This computer** (see [Local mode on Windows](#local-mode-on-windows)), a WSL distro, or your SSH host. Running a newer installer upgrades in place; uninstall from **Settings → Apps**. Prefer no installer? `vibe-ide-x.y.z-windows-x86_64-portable.zip` holds the same files.
 - **macOS**: download `vibe-ide-x.y.z-macos-arm64.zip` (Apple Silicon) or `-macos-x86_64.zip` (Intel), unzip, and drag **Vibe IDE.app** to Applications. If Gatekeeper says it's damaged or can't be checked, run `xattr -dr com.apple.quarantine "/Applications/Vibe IDE.app"`.
 - **Linux**: download `vibe-ide-x.y.z-linux-x86_64.tar.gz`, unpack it, and run `./install.sh` inside (installs to `~/.local/share/vibe-ide` with a menu entry and `~/.local/bin/vibe-gui`), or just run `./vibe-gui` from the folder.
 
@@ -40,7 +40,7 @@ The [Release workflow](.github/workflows/release.yml) builds every package (see 
 
 ## Use it with a remote server (any OS, including Windows)
 
-Run `vibe-gui`. The **Connect** screen lists the `Host` entries of your ssh config, the hosts you used recently and (on Linux/macOS) "This computer"; type any other host in the field. Your last choice is preselected, so Enter reconnects to it. **Switch host** in the top bar brings the screen back. To skip it:
+Run `vibe-gui`. The **Connect** screen lists the `Host` entries of your ssh config, the hosts you used recently, "This computer" and (on Windows) your WSL distros; type any other host in the field. Your last choice is preselected, so Enter reconnects to it. **Switch host** in the top bar brings the screen back. To skip it:
 
 ```
 vibe-gui --remote <ssh-host>
@@ -123,9 +123,23 @@ The IDE edits this file itself when you change agents (`SaveAgent` / `DeleteAgen
 
 - **Settings → Claude** manages Claude Code on the server without touching files: the skip-permissions switch and the default model (above), Claude's memory and instructions (the global `~/.claude/CLAUDE.md`, each project's `CLAUDE.md` and its auto-memory folder, edited with a check that nothing changed them meanwhile), and Claude's user-scope MCP servers: add, remove, check their health, or paste a GitHub link and let Claude install the server in a terminal (with its normal permission prompts). Memory and MCP servers are Claude's own files, so changes there apply to Claude everywhere on that host.
 
-## Local mode (Linux and macOS)
+## Local mode
 
 Run `vibe-gui` and pick **This computer** (or pass `--state-dir ~/.vibe` to skip the Connect screen). It starts a local daemon on its own if `vibed` is next to it or on your `PATH`. You can pick a specific one with `--vibed <path>`.
+
+### Local mode on Windows
+
+The installer and the portable zip ship `vibed.exe` next to `vibe-gui.exe`. Picking **This computer** starts it in the background (`vibed.exe attach`, which starts the daemon if none runs), so sessions, worktrees, Claude Code, `gh`, merge/PR and Run all happen on your PC, with no Linux server:
+
+- The daemon keeps its state in `%USERPROFILE%\.vibe` and your projects in `%USERPROFILE%\vibed`, like on Linux. It listens on a named pipe that only your Windows account can open; its log is `%USERPROFILE%\.vibe\vibed.log`.
+- Agents run in ConPTY; stopping one ends everything it started (a Job Object).
+- **Setup** (the Settings page) checks for git, Git Bash (Claude Code for Windows needs it), Claude Code and its login, the GitHub CLI and its login, and, optionally, Docker Desktop for container Run targets. Each missing one has a one-click install in a setup terminal: `winget install Git.Git`, `winget install GitHub.cli`, the official Claude Code installer (`install.ps1`) and `winget install Docker.DockerDesktop`.
+- After an update the GUI checks the running daemon's version and restarts it with the `vibed.exe` it ships (`vibed.exe stop`, then a fresh start); the installer stops it before replacing the file.
+- To stop it by hand: `vibed.exe stop` (in the install folder, `%LOCALAPPDATA%\Programs\Vibe IDE`).
+
+### WSL distros
+
+On Windows with WSL installed, the Connect screen also lists your distros as **WSL: <distro>**. Picking one works like an SSH host: Vibe IDE installs or upgrades `~/.vibe/bin/vibed` inside the distro (from the `vibed-linux-*` files next to it) and runs it there, so you keep a Linux toolchain while staying on your PC. WSL 2 forwards the distro's ports to `localhost`. No WSL yet? Run `wsl --install` in an admin terminal.
 
 The GUI's own settings (last host, recent hosts) live in `gui.json` in the platform config folder: `~/.config/vibe-ide/` on Linux, `~/Library/Application Support/vibe-ide/` on macOS, `%APPDATA%\vibe-ide\` on Windows.
 
@@ -139,7 +153,8 @@ The GUI's own settings (last host, recent hosts) live in `gui.json` in the platf
    ```
    git clone https://github.com/John-Willikers/vibe-ide
    cd vibe-ide
-   cargo build --release -p vibe-gui
+   cargo build --release -p vibe-gui -p vibed
+   target\release\vibe-gui.exe                     # local mode (or pick a host)
    target\release\vibe-gui.exe --remote <ssh-host>
    ```
 
