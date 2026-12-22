@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Headless Vibe IDE daemon: projects, sessions and PTYs over a unix socket"
+description = "Headless Vibe IDE daemon: projects, sessions and PTYs over a unix socket or named pipe"
 
 [lib]
 path = "src/lib.rs"
@@ -13,13 +13,11 @@ path = "src/lib.rs"
 name = "vibed"
 path = "src/main.rs"
 
-# The daemon is unix-only (Linux, macOS); elsewhere the binary is a stub.
-[target.'cfg(unix)'.dependencies]
+[dependencies]
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
-libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Update downloads are checked against GitHub's sha256 (same as vibe-gui's).
@@ -32,6 +30,7 @@ uuid.workspace = true
 vibe-agent.workspace = true
 vibe-connect.workspace = true
 vibe-hook.workspace = true
+vibe-ipc.workspace = true
 vibe-config.workspace = true
 vibe-core.workspace = true
 vibe-diff.workspace = true
@@ -41,7 +40,19 @@ vibe-proto.workspace = true
 vibe-run.workspace = true
 vibe-plan.workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+vibe-launch.workspace = true
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
 postcard.workspace = true
 tempfile.workspace = true
 vibe-transport.workspace = true

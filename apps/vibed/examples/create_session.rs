@@ -1,6 +1,5 @@
 //! Create a project (if missing) and a session from a script, e.g. to set
 //! up screenshots: `create_session SOCKET PROJECT AGENT`. Prints the id.
-#![cfg(unix)]
 
 use vibe_proto::{ClientMsg, ServerMsg};
 use vibe_transport::Client;
@@ -12,7 +11,7 @@ async fn main() -> anyhow::Result<()> {
         args.len() == 4,
         "usage: create_session SOCKET PROJECT AGENT"
     );
-    let c = Client::connect_unix(&args[1]).await?;
+    let c = Client::connect_local(&args[1]).await?;
     c.handshake().await?;
     let _ = c
         .request(ClientMsg::OpenProject {

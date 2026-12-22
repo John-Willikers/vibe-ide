@@ -22,7 +22,6 @@
 //!   issues; their merge closes them (see `crate::merge`).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -643,7 +642,7 @@ pub(crate) fn guard_push(
         &hook,
         format!("#!/bin/sh\necho '{PUSH_REFUSED}' >&2\nexit 1\n"),
     )?;
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    crate::platform::set_mode(&hook, 0o755)?;
     let on = git(
         repo,
         &[
@@ -746,7 +745,7 @@ fn spike_env(gh_dir: &Path, config: &[(String, String)]) -> Vec<(String, Option<
 /// Create `dir` (and its parents) readable by the owner only.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    crate::platform::set_mode(dir, 0o700)
 }
 
 /// Run git in `dir`; its stdout, or an error with its stderr.

@@ -80,10 +80,7 @@ impl Setup {
         let resolve: vibe_connect::github::Resolve =
             Arc::new(move |cmd: &str| agent_env::find_in_path(cmd, &lookup));
         let hub = Hub::new(vec![Arc::new(GitHub::new(resolve, Some(path.clone())))]);
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home = crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let setup = Arc::new(Self {
             hub,
             tools,
@@ -694,6 +691,8 @@ mod tests {
         assert_eq!(parse_claude_status("error: unknown command 'auth'"), None);
     }
 
+    // Runs `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn run_times_out_and_captures() {
         let out = run(

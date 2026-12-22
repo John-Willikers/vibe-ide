@@ -3,7 +3,7 @@
 //! the artifact download and `compare` from files in a temp dir), and
 //! clients checking for and downloading the update through
 //! `vibe-transport`. Nothing here talks to GitHub or touches `~/.vibe`.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

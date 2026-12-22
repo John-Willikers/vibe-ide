@@ -1,9 +1,7 @@
-//! `vibed` binary. The daemon runs on Linux and macOS only; see [`cli`].
+//! `vibed` binary; see [`cli`].
 
-#[cfg(unix)]
 mod cli;
 
-#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     // `vibed hook` runs on every agent tool call: skip clap, tokio and the
     // config entirely and get back to the agent in milliseconds.
@@ -23,10 +21,4 @@ fn main() -> std::process::ExitCode {
         vibed::permission_mcp::run_and_exit();
     }
     cli::main()
-}
-
-#[cfg(not(unix))]
-fn main() -> std::process::ExitCode {
-    eprintln!("vibed: this platform is not supported (the daemon runs on Linux and macOS)");
-    std::process::ExitCode::FAILURE
 }

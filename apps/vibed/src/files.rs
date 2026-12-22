@@ -422,6 +422,8 @@ pub fn sanitize_attachment_name(name: &str) -> String {
 mod tests {
     use super::*;
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn resolve_rejects_escapes() {
         let root = tempfile::tempdir().unwrap();
@@ -481,6 +483,8 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
     }
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn write_file_creates_parents_and_stays_inside() {
         let dir = tempfile::tempdir().unwrap();
@@ -513,6 +517,8 @@ mod tests {
         assert!(write_file(root, "big", &big).is_err());
     }
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn write_file_never_creates_through_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -616,6 +622,8 @@ mod tests {
         assert_eq!(e.code, ErrorCode::NotFound);
     }
 
+    // Symlinks: creating them on Windows needs a privilege.
+    #[cfg(unix)]
     #[test]
     fn edits_stay_inside_the_root() {
         let root = tempfile::tempdir().unwrap();

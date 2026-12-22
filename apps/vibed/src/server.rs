@@ -2,15 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use std::{fs, io};
 
 use anyhow::Context;
-use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 use vibe_agent::Touched;
@@ -19,6 +16,7 @@ use vibe_core::{
     Config, CoreError, HookSetup, ProjectManager, SessionManager, prepare_socket_path,
 };
 use vibe_git::{CliGit, GitError};
+use vibe_ipc::Listener;
 use vibe_proto::{AgentEvent, ChangedFile, ChatEvent, ErrorCode, SessionInfo, SessionStatus};
 
 use crate::conn;
@@ -65,8 +63,6 @@ pub(crate) struct State {
     pub projects: Arc<ProjectManager>,
     pub sessions: Arc<SessionManager>,
     pub host: String,
-    /// Effective uid of the daemon; only peers with the same uid may connect.
-    pub uid: u32,
     /// `SessionUpdated` / `AgentEvent` fan-out to every authenticated
     /// connection.
     pub updates: broadcast::Sender<Push>,
@@ -291,35 +287,17 @@ pub struct Server {
     watch_events: Option<std::sync::mpsc::Receiver<vibe_watch::WatchEvent>>,
     poll_interval: Duration,
     files_refresh: Duration,
-    listener: UnixListener,
+    listener: Listener,
     socket_path: PathBuf,
-    hook_listener: UnixListener,
+    hook_listener: Listener,
     hook_socket_path: PathBuf,
     lock: DaemonLock,
 }
 
-/// Bind a unix socket that only we can use (mode 0600 from the start),
-/// replacing a stale socket file (we hold the daemon lock).
-fn bind_private(path: &Path) -> anyhow::Result<UnixListener> {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("removing {}", path.display()));
-        }
-    }
-    // Create the socket owner-only from the start (no window where it has
-    // umask permissions); the chmod below just makes that explicit. The
-    // umask is process-wide, so restore it right away.
-    // SAFETY: umask has no preconditions and cannot fail.
-    let old_umask = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(old_umask) };
-    let listener = bound.with_context(|| format!("binding {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod {}", path.display()))?;
-    Ok(listener)
+/// Bind an endpoint only we can use (a mode 0600 unix socket, replacing a
+/// stale one: we hold the daemon lock; or a per-user named pipe).
+fn bind_private(path: &Path) -> anyhow::Result<Listener> {
+    Listener::bind(path).with_context(|| format!("binding {}", path.display()))
 }
 
 /// The running `vibed` (for `<vibed> hook`); `None` when this process
@@ -460,9 +438,7 @@ impl Server {
             config,
             projects,
             sessions,
-            host: hostname(),
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            uid: unsafe { libc::geteuid() },
+            host: crate::platform::hostname(),
             updates,
             files: Mutex::new(FilesCache::default()),
             published: Mutex::new(HashMap::new()),
@@ -626,7 +602,7 @@ impl Server {
             watch_events,
             poll_interval,
             files_refresh,
-            listener,
+            mut listener,
             socket_path,
             hook_listener,
             hook_socket_path,
@@ -682,7 +658,7 @@ impl Server {
             tokio::select! {
                 _ = &mut shutdown => break,
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
+                    Ok(stream) => {
                         conns.spawn(conn::handle(Arc::clone(&state), stream));
                     }
                     Err(e) => {
@@ -714,8 +690,8 @@ impl Server {
         let _ = tokio::task::spawn_blocking(move || runs.shutdown()).await;
         let sessions = Arc::clone(&state.sessions);
         let _ = tokio::task::spawn_blocking(move || sessions.shutdown()).await;
-        let _ = fs::remove_file(&socket_path);
-        let _ = fs::remove_file(&hook_socket_path);
+        vibe_ipc::remove_endpoint(&socket_path);
+        vibe_ipc::remove_endpoint(&hook_socket_path);
         drop(lock);
         Ok(())
     }
@@ -1070,18 +1046,6 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
             ErrorCode::Internal
         }
     }
-}
-
-fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: buf is valid for buf.len() bytes; gethostname NUL-terminates
-    // on success when the name fits (we cap at the first NUL either way).
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return "localhost".into();
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 #[cfg(test)]

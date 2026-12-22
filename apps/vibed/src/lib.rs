@@ -3,16 +3,15 @@
 //! The daemon owns projects (folders under the projects root, `~/vibed` by
 //! default) and sessions (a git worktree plus an agent CLI in a PTY), and
 //! serves them to clients over a unix socket ([`socket_path`]: normally
-//! `<state_dir>/vibed.sock`) using the
+//! `<state_dir>/vibed.sock`; a per-user named pipe on Windows) using the
 //! [`vibe_proto`] framing. Remote clients reach the same socket through
 //! `ssh host vibed attach` ([`bridge`]).
 //!
 //! The binary is a thin CLI over [`Server`] and [`bridge::run`]; tests run
 //! the server in-process.
 //!
-//! Platforms: Linux and macOS. The library is empty elsewhere and the
-//! binary only prints that the platform is unsupported.
-#![cfg(unix)]
+//! Platforms: Linux, macOS and Windows (named pipes, ConPTY, Job Objects;
+//! see `vibe-ipc`, `vibe_core::pty` and [`lock`]).
 
 mod actions;
 mod agents;
@@ -33,6 +32,7 @@ mod permissions;
 pub mod plan_mcp;
 mod plan_prompts;
 mod plans;
+mod platform;
 mod runs;
 pub mod server;
 pub mod session_mcp;

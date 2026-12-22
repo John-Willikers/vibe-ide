@@ -4,7 +4,7 @@
 //! Every test gets its own temp dir holding the state dir and the projects
 //! root, so nothing touches the real `~/.vibe` or `~/vibed`. Git is pointed
 //! at an empty global config, as in vibe-core's tests.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;

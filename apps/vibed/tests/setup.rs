@@ -2,7 +2,7 @@
 //! a fake `claude` and a fake `gh`, and a client that checks readiness,
 //! logs in to Claude Code through a setup terminal and connects GitHub
 //! with the device flow. Nothing here talks to Anthropic or GitHub.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

@@ -14,7 +14,6 @@
 //!    for the code word given only in the first message ("mango"): the
 //!    answer must contain it.
 //! 5. Ends the session (worktree removed).
-#![cfg(unix)]
 
 use std::time::{Duration, Instant};
 
@@ -122,7 +121,7 @@ fn text(s: &str) -> Vec<ContentBlock> {
 }
 
 async fn run(sock: &str, project: &str, agent: &str, timeout: Duration) -> anyhow::Result<()> {
-    let c = Client::connect_unix(sock).await?;
+    let c = Client::connect_local(sock).await?;
     let ev = c.events().context("events")?;
     c.handshake().await?;
     c.request(ClientMsg::CreateProject {

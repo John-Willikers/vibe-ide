@@ -10,7 +10,6 @@
 //!    a `PermissionAsk` for Bash must arrive before the file exists, and
 //!    after Allow the file must be there.
 //! 3. Asks for `denied.txt`; Deny, and the file must not appear.
-#![cfg(unix)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -135,7 +134,7 @@ fn text(s: &str) -> Vec<ContentBlock> {
 
 async fn run(sock: &str, project: &str, timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
-    let c = Client::connect_unix(sock).await?;
+    let c = Client::connect_local(sock).await?;
     let mut ev = c.events().expect("events");
     c.handshake().await?;
     c.request(ClientMsg::CreateProject {

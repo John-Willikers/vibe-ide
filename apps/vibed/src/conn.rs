@@ -34,8 +34,10 @@
 //! thread per (connection, session) instead of tokio's blocking pool; a
 //! stuck write leaks that thread but can't stall shutdown.
 //!
-//! Authentication: the peer must run as the daemon's uid (`SO_PEERCRED`).
-//! That is the whole story for the unix socket, so `Hello.token` is ignored.
+//! Authentication: the peer must run as the daemon's uid (`SO_PEERCRED`;
+//! on Windows the pipe's DACL only lets the daemon's user in, see
+//! `vibe-ipc`). That is the whole story for the socket, so `Hello.token`
+//! is ignored.
 //! Remote clients come in through `ssh host vibed attach`, which runs as the
 //! ssh user and is therefore checked the same way.
 
@@ -47,13 +49,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::AsyncReadExt;
-use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use vibe_core::tools::{is_run_id, is_tool_id};
 use vibe_core::{Attachment, CoreError, CreateOpts};
+use vibe_ipc::Stream;
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
     MergeResult, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
@@ -221,26 +223,24 @@ impl Drop for AbortOnDrop {
 }
 
 /// Serve one accepted connection until either side closes.
-pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
-    let peer_uid = stream.peer_cred().map(|c| c.uid());
-    let (rd, wr) = stream.into_split();
+pub(crate) async fn handle(state: Arc<State>, stream: Stream) {
+    let same_user = stream.peer_is_same_user();
+    let (rd, wr) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(OUT_CAPACITY);
     let mut writer = tokio::spawn(write_loop(FramedWrite::new(wr, FrameCodec::new()), rx));
     let out = Out(tx);
     let mut reader = FramedRead::new(rd, FrameCodec::with_max_frame_len(PRE_AUTH_MAX_FRAME));
 
-    let authed = match peer_uid {
-        Ok(uid) if uid == state.uid => handshake(&state, &out, &mut reader).await,
-        Ok(_) => {
-            out.error(
-                None,
-                ErrorCode::Unauthorized,
-                "peer uid does not match the daemon",
-            )
-            .await;
-            false
-        }
-        Err(_) => false,
+    let authed = if same_user {
+        handshake(&state, &out, &mut reader).await
+    } else {
+        out.error(
+            None,
+            ErrorCode::Unauthorized,
+            "peer uid does not match the daemon",
+        )
+        .await;
+        false
     };
 
     if authed {
@@ -312,7 +312,7 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
 async fn handshake(
     state: &State,
     out: &Out,
-    reader: &mut FramedRead<tokio::net::unix::OwnedReadHalf, FrameCodec>,
+    reader: &mut FramedRead<ReadHalf<Stream>, FrameCodec>,
 ) -> bool {
     let (req_id, version) = match reader.next().await {
         None => return false,
@@ -383,7 +383,7 @@ struct Conn {
 type UpdateClient = Arc<std::sync::Mutex<Option<ClientBuild>>>;
 
 impl Conn {
-    async fn run(&mut self, reader: &mut FramedRead<tokio::net::unix::OwnedReadHalf, FrameCodec>) {
+    async fn run(&mut self, reader: &mut FramedRead<ReadHalf<Stream>, FrameCodec>) {
         loop {
             tokio::select! {
                 frame = reader.next() => match frame {
@@ -1585,7 +1585,7 @@ async fn forward_limits(limits: Arc<crate::limits::Limits>, out: Out) {
 }
 
 async fn write_loop(
-    mut sink: FramedWrite<OwnedWriteHalf, FrameCodec>,
+    mut sink: FramedWrite<WriteHalf<Stream>, FrameCodec>,
     mut rx: mpsc::Receiver<Frame>,
 ) {
     while let Some(frame) = rx.recv().await {
@@ -1607,7 +1607,7 @@ async fn write_loop(
 /// Queue one frame; false if the socket is broken. A frame that can't be
 /// encoded (too large) is dropped with a log line; the stream stays intact
 /// because the codec checks sizes before writing anything.
-async fn feed(sink: &mut FramedWrite<OwnedWriteHalf, FrameCodec>, frame: Frame) -> bool {
+async fn feed(sink: &mut FramedWrite<WriteHalf<Stream>, FrameCodec>, frame: Frame) -> bool {
     match sink.feed(frame).await {
         Ok(()) => true,
         Err(ProtoError::Io(_)) => false,

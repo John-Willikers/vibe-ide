@@ -1,7 +1,7 @@
 //! The Run button end to end, against a fake `docker` on the agent `PATH`
 //! (it runs the container's command right in the worktree), so these tests
 //! never need or touch a real Docker.
-#![cfg(unix)] // the daemon is unix-only
+#![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;

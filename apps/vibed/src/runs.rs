@@ -326,8 +326,6 @@ impl Runs {
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(io)?;
         let name = container_name(session_id);
-        // SAFETY: getuid/getgid have no preconditions and cannot fail.
-        let user = unsafe { (libc::getuid(), libc::getgid()) };
         // The worktree's `.git` link stays read-only: the container must not
         // point it at a repo config that runs commands on the host.
         let git = worktree.join(".git");
@@ -345,7 +343,7 @@ impl Runs {
             worktree,
             cache: &cache,
             images: &images,
-            user: Some(user),
+            user: crate::platform::docker_user(),
             cpus: self.opts.cpus.clone(),
             memory: self.opts.memory.clone(),
             ports: &ports,
@@ -918,6 +916,8 @@ mod tests {
         );
     }
 
+    // Container paths are unix paths; the worktree here is one too.
+    #[cfg(unix)]
     #[test]
     fn container_paths_map_to_the_mounts() {
         let (wt, cache) = (Path::new("/w"), Path::new("/c"));

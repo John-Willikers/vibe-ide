@@ -309,8 +309,7 @@ impl Updater {
     fn command(&self, gh: &Path) -> Command {
         let mut cmd = Command::new(gh);
         // Somewhere every gh (a snap one too) may read.
-        let cwd = std::env::var_os("HOME")
-            .map(PathBuf::from)
+        let cwd = crate::platform::home_dir()
             .filter(|h| h.is_dir())
             .unwrap_or_else(|| PathBuf::from("/"));
         cmd.current_dir(cwd)
@@ -432,6 +431,7 @@ impl Updater {
             "api",
             &format!("repos/{}/actions/artifacts/{}/zip", self.opts.repo, a.id),
         ]);
+        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd
             .stdin(Stdio::null())
@@ -439,6 +439,11 @@ impl Updater {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("running gh: {e}"))?;
+        // Its process tree, killed with it (see `kill_group`).
+        #[cfg(windows)]
+        let job = vibe_launch::Job::new()
+            .and_then(|j| j.assign(&child).map(|()| j))
+            .ok();
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let errs = std::thread::spawn(move || {
@@ -480,7 +485,11 @@ impl Updater {
             }
         };
         if copied.is_err() {
-            kill_group(&mut child);
+            kill_group(
+                &mut child,
+                #[cfg(windows)]
+                job.as_ref(),
+            );
         }
         let status = child.wait().map_err(|e| e.to_string())?;
         let stderr = String::from_utf8_lossy(&errs.join().unwrap_or_default()).into_owned();
@@ -681,10 +690,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn kill_group(child: &mut std::process::Child) {
+/// Kill `child` and what it started: its process group (unix) or its job
+/// (Windows).
+fn kill_group(child: &mut std::process::Child, #[cfg(windows)] job: Option<&vibe_launch::Job>) {
+    #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: plain syscall on the process group we created.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.terminate();
     }
     let _ = child.kill();
 }

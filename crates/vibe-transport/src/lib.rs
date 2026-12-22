@@ -1,7 +1,8 @@
 //! Client side of the `vibed` wire protocol.
 //!
 //! A [`Client`] speaks [`vibe_proto`] frames over any byte stream:
-//! - [`Client::connect_unix`] (unix only): the daemon's unix socket.
+//! - [`Client::connect_local`]: the daemon's local endpoint (a unix socket,
+//!   or a named pipe on Windows; see `vibe-ipc`).
 //!   Resolve its path with `vibe_config::prepare_socket_path(state_dir)` (normally
 //!   `~/.vibe/vibed.sock`, but a short fallback path when that would be too
 //!   long for a unix socket); don't build it by hand;
@@ -24,7 +25,7 @@
 //!
 //! ```ignore
 //! let rt = tokio::runtime::Runtime::new()?;
-//! let client = rt.block_on(Client::connect_unix(path))?;
+//! let client = rt.block_on(Client::connect_local(path))?;
 //! // or: let _guard = rt.handle().enter(); let client = Client::new(stream);
 //! ```
 //!
@@ -49,7 +50,6 @@
 
 use std::collections::HashMap;
 use std::io;
-#[cfg(unix)]
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,8 +58,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
 /// Windows `CREATE_NO_WINDOW` process creation flag.
@@ -189,14 +187,19 @@ impl Drop for PendingGuard<'_> {
 }
 
 impl Client {
-    /// Connect to a daemon's unix socket. Get `path` from
-    /// `vibe_config::prepare_socket_path(state_dir)` (the daemon resolves its
-    /// socket the same way). Drain [`events`](Self::events) continuously.
-    /// Unix only.
+    /// Connect to a daemon's local endpoint (unix socket or named pipe).
+    /// Get `path` from `vibe_config::prepare_socket_path(state_dir)` (the
+    /// daemon resolves its endpoint the same way). Drain
+    /// [`events`](Self::events) continuously.
+    pub async fn connect_local(path: impl AsRef<Path>) -> io::Result<Self> {
+        let stream = vibe_ipc::Stream::connect(path.as_ref()).await?;
+        Ok(Self::new(stream))
+    }
+
+    /// [`connect_local`](Self::connect_local), under its unix-era name.
     #[cfg(unix)]
     pub async fn connect_unix(path: impl AsRef<Path>) -> io::Result<Self> {
-        let stream = UnixStream::connect(path).await?;
-        Ok(Self::new(stream))
+        Self::connect_local(path).await
     }
 
     /// Spawn `cmd` and speak the protocol over its stdin/stdout (stderr is

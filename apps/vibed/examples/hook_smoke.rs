@@ -9,7 +9,6 @@
 //! Idle after that, then waits a little for a title. Fails on timeout, or
 //! as soon as Claude's folder-trust prompt shows up: creating the project
 //! must have marked it trusted.
-#![cfg(unix)]
 
 use std::time::{Duration, Instant};
 
@@ -34,7 +33,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(sock: &str, project: &str, prompt: &str, timeout: Duration) -> anyhow::Result<()> {
-    let c = Client::connect_unix(sock).await?;
+    let c = Client::connect_local(sock).await?;
     let mut ev = c.events().expect("events");
     c.handshake().await?;
     match c

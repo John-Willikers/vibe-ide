@@ -39,8 +39,6 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -136,12 +134,33 @@ struct FileStamp {
 
 fn stamp(path: &Path) -> FileStamp {
     match fs::symlink_metadata(path) {
-        Ok(m) => FileStamp {
-            len: m.len(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-            ino: m.ino(),
-        },
+        #[cfg(unix)]
+        Ok(m) => {
+            use std::os::unix::fs::MetadataExt;
+            FileStamp {
+                len: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+                ino: m.ino(),
+            }
+        }
+        // Portable metadata: length, mtime and creation time (no inode).
+        #[cfg(not(unix))]
+        Ok(m) => {
+            let secs = |t: std::io::Result<std::time::SystemTime>| {
+                t.ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| {
+                        (d.as_secs() as i64, i64::from(d.subsec_nanos()))
+                    })
+            };
+            FileStamp {
+                len: m.len(),
+                mtime: secs(m.modified()),
+                ctime: secs(m.created()),
+                ino: 0,
+            }
+        }
         Err(_) => FileStamp::default(),
     }
 }
@@ -219,6 +238,20 @@ fn old_path_of(f: &ChangedFile) -> &str {
     }
 }
 
+/// A symlink target's bytes as git stores them: raw on unix, UTF-8 with
+/// `/` separators on Windows.
+fn link_bytes(target: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        target.to_string_lossy().replace('\\', "/").into_bytes()
+    }
+}
+
 /// Working-tree bytes of a changed file the way git sees it: a symlink is
 /// its target path, a missing file (or a directory, e.g. a submodule) is
 /// empty. Never follows a symlink. `Ok(None)` if over `limit`.
@@ -230,7 +263,7 @@ fn read_working(worktree: &Path, rel: &str, limit: usize) -> io::Result<Option<V
         Err(e) => return Err(e),
     };
     if meta.file_type().is_symlink() {
-        return Ok(Some(fs::read_link(&path)?.as_os_str().as_bytes().to_vec()));
+        return Ok(Some(link_bytes(&fs::read_link(&path)?)));
     }
     if !meta.is_file() {
         return Ok(Some(Vec::new()));
