@@ -116,6 +116,9 @@ pub struct PlanView {
     needs_repo: Option<bool>,
     /// The draft being edited (expanded in the panel).
     editor: Option<DraftEditor>,
+    /// The draft shown in read mode (its id), expanded under its row. Its
+    /// editor, when open, takes the reader's place until Save or Cancel.
+    reading: Option<String>,
     /// "End thread?" being asked.
     ending: Option<EndThreadDialog>,
     /// Requests in flight, by key ("spike:<id>", "draft:<id>",
@@ -166,6 +169,7 @@ impl PlanView {
             unavailable: None,
             needs_repo: None,
             editor: None,
+            reading: None,
             ending: None,
             busy: HashSet::new(),
             _subs: vec![sub],
@@ -258,6 +262,7 @@ impl PlanView {
             self.selected = None;
             self.shown_chat = None;
             self.editor = None;
+            self.reading = None;
         }
         if self
             .shown_chat
@@ -454,6 +459,7 @@ impl PlanView {
     fn select_thread(&mut self, id: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.editor = None;
+            self.reading = None;
         }
         self.selected = Some(id.clone());
         self.show_chat(id.clone(), cx);
@@ -663,6 +669,13 @@ impl PlanView {
             && !state.drafts.iter().any(|d| d.id == e.draft_id)
         {
             self.editor = None;
+        }
+        // So does a read one (the selected thread's).
+        if self.selected.as_deref() == Some(state.thread_id.as_str())
+            && let Some(id) = &self.reading
+            && !state.drafts.iter().any(|d| &d.id == id)
+        {
+            self.reading = None;
         }
         self.plans.insert(state.thread_id.clone(), state);
         cx.notify();
