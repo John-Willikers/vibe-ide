@@ -28,6 +28,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+uuid.workspace = true
 vibe-agent.workspace = true
 vibe-connect.workspace = true
 vibe-hook.workspace = true

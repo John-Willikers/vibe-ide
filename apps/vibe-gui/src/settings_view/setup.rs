@@ -222,7 +222,11 @@ impl SettingsView {
     }
 
     /// The setup terminal card: what runs, the sign-in link, the terminal.
-    fn render_tool(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_tool(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let center = self.setup.clone();
         let c = center.read(cx);
         let slot = c.tool()?;
@@ -279,9 +283,14 @@ impl SettingsView {
                                         .text_xs()
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(crate::workspace::mono())
                                                 .text_color(theme.muted_foreground)
-                                                .child(format!("$ {}", slot.info.command)),
+                                                .child(crate::logic::setup::command_line(
+                                                    &slot.info.command,
+                                                )),
                                         )
                                         .child(div().text_color(status_color).child(status)),
                                 ),

@@ -209,6 +209,33 @@ impl Module for Command {
     }
 }
 
+/// Runs before a cargo target's build (POSIX `sh`, under `set -e`).
+///
+/// Every session of a project builds into the same target dir, and cargo
+/// (1.8x on) names a workspace crate's artifacts by its path *relative to
+/// the workspace*, so sessions' own paths ([`crate::session_work_dir`]) no
+/// longer keep them apart: one `vibe-core` slot serves every session, and
+/// cargo calls it fresh by file mtimes. A session whose files are older
+/// than another session's last build then links that session's crates
+/// (stale code, errors about fields that don't exist on this branch).
+///
+/// So when another session's tree built here last, this one's files are
+/// touched first: cargo rebuilds the workspace crates, while registry
+/// dependencies stay shared. The tree that built last is kept in
+/// `.vibe-run-tree`, and a lock on the target dir keeps two sessions'
+/// builds from interleaving (where `flock` exists). Files listed by git
+/// when it works in the container (a worktree's `.git` points outside it),
+/// else everything but `target` and `.git`.
+pub const CARGO_TREE_GUARD: &str = r#"mkdir -p "$CARGO_TARGET_DIR"
+exec 9>>"$CARGO_TARGET_DIR/.vibe-run.lock"
+if command -v flock >/dev/null 2>&1; then flock 9; fi
+if [ "$(cat "$CARGO_TARGET_DIR/.vibe-run-tree" 2>/dev/null)" != "$PWD" ]; then
+  echo "vibe-run: another session built in $CARGO_TARGET_DIR last; refreshing this tree's mtimes"
+  { git ls-files -z -co --exclude-standard 2>/dev/null || find . -name target -prune -o -name .git -prune -o -type f -print0; } | xargs -0 -r touch -c || true
+  printf '%s
+' "$PWD" > "$CARGO_TARGET_DIR/.vibe-run-tree"
+fi"#;
+
 /// A Rust binary: `cargo build`, then run it on the server or ship it to
 /// the client (cross-compiled with `triple`).
 pub struct Cargo;
@@ -246,8 +273,8 @@ impl Module for Cargo {
         }
         p.build = Some(match &t.build {
             // A `build` given too runs first (codegen, assets...).
-            Some(pre) => format!("{pre}\n{cmd}"),
-            None => cmd,
+            Some(pre) => format!("{CARGO_TREE_GUARD}\n{pre}\n{cmd}"),
+            None => format!("{CARGO_TREE_GUARD}\n{cmd}"),
         });
         let mut setup = Vec::new();
         // A Dockerfile brings its own toolchain.
@@ -342,7 +369,9 @@ mod tests {
         assert!(p.setup.is_empty());
         assert_eq!(
             p.build.as_deref(),
-            Some("cargo build --profile dev -p api --bin api")
+            Some(
+                format!("{CARGO_TREE_GUARD}\ncargo build --profile dev -p api --bin api").as_str()
+            )
         );
         assert_eq!(
             p.run.as_deref(),
@@ -359,11 +388,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            p.build.as_deref(),
+            p.build.as_deref().unwrap().lines().last(),
             Some(
                 "cargo build --profile release -p vibe-gui --bin vibe-gui --target x86_64-pc-windows-gnu"
             )
         );
+        assert!(p.build.as_deref().unwrap().starts_with(CARGO_TREE_GUARD));
         assert!(p.setup[0].contains("mingw-w64"));
         assert_eq!(p.setup[1], "rustup target add x86_64-pc-windows-gnu");
         assert_eq!(

@@ -453,6 +453,39 @@ fn client_samples() -> Vec<ClientMsg> {
             text: "Fix a typo".into(),
             done: true,
         },
+        ClientMsg::GetClaudeSettings,
+        ClientMsg::SaveClaudeSettings {
+            skip_permissions: false,
+            model: Some("opus".into()),
+        },
+        ClientMsg::ListMemory,
+        ClientMsg::ReadMemory {
+            path: "/h/.claude/CLAUDE.md".into(),
+        },
+        ClientMsg::WriteMemory {
+            path: "/h/.claude/CLAUDE.md".into(),
+            text: "- be nice\n".into(),
+            expected_sha: Some("ab".into()),
+        },
+        ClientMsg::DeleteMemory {
+            path: "/h/.claude/projects/-p/memory/x.md".into(),
+        },
+        ClientMsg::ListMcpServers { health: true },
+        ClientMsg::AddMcpServer {
+            server: McpServerSpec {
+                name: "ctx".into(),
+                transport: "http".into(),
+                command: String::new(),
+                args: vec![],
+                url: "https://x.example/mcp".into(),
+                env: vec![("A".into(), "1".into())],
+                headers: vec![("Authorization".into(), "Bearer t".into())],
+            },
+        },
+        ClientMsg::RemoveMcpServer { name: "ctx".into() },
+        ClientMsg::InstallMcpFromGitHub {
+            url: "https://github.com/o/r".into(),
+        },
     ]
 }
 
@@ -1170,6 +1203,45 @@ fn server_samples() -> Vec<ServerMsg> {
     };
     v.push(ServerMsg::SessionPlan(Box::new(plan.clone())));
     v.push(ServerMsg::SessionPlanChanged(Box::new(plan)));
+    v.push(ServerMsg::ClaudeSettings {
+        skip_permissions: true,
+        model: None,
+        models: vec!["opus".into()],
+    });
+    v.push(ServerMsg::Memory(Box::new(MemoryList {
+        groups: vec![MemoryGroup {
+            label: "vibe-ide".into(),
+            project_id: Some("p".into()),
+            memory_dir: Some("/h/.claude/projects/-p/memory".into()),
+            files: vec![MemoryFileInfo {
+                path: "/h/.claude/projects/-p/memory/x.md".into(),
+                kind: MemoryKind::Memory,
+                name: "x".into(),
+                description: "a fact".into(),
+                exists: true,
+            }],
+        }],
+    })));
+    v.push(ServerMsg::MemoryFile {
+        path: "/h/.claude/CLAUDE.md".into(),
+        text: "hi".into(),
+        sha: "ab".into(),
+    });
+    v.push(ServerMsg::McpServers(Box::new(McpList {
+        servers: vec![McpServerInfo {
+            name: "fs".into(),
+            transport: "stdio".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "fs".into()],
+            url: String::new(),
+            env: vec!["TOKEN".into()],
+            headers: vec![],
+            health: Some("✓ Connected".into()),
+            healthy: Some(true),
+        }],
+        health_checked: true,
+        error: None,
+    })));
     v
 }
 
@@ -1588,8 +1660,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_22() {
-    assert_eq!(PROTOCOL_VERSION, 22);
+fn protocol_version_is_23() {
+    assert_eq!(PROTOCOL_VERSION, 23);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

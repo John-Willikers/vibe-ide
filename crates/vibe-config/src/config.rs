@@ -53,6 +53,69 @@ pub struct Config {
     pub usage: UsageConfig,
     /// `[run]`: the Run button's Docker sandboxes.
     pub run: RunConfig,
+    /// `[claude]`: how sessions run Claude Code (permissions, model).
+    pub claude: ClaudeConfig,
+}
+
+/// Claude Code flag that skips every permission prompt. Never written in
+/// an agent's `args`: [`ClaudeConfig::skip_permissions`] decides it.
+pub const SKIP_PERMISSIONS_FLAG: &str = "--dangerously-skip-permissions";
+
+/// `[claude]` in `config.toml`: how Vibe's Claude Code sessions run. These
+/// become flags of every start of an agent with the `claude` protocol in a
+/// code session (console, resume and chat view); Plan threads, spikes,
+/// titles and dictation keep their own fixed flags. Nothing is written to
+/// Claude's own `~/.claude/settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ClaudeConfig {
+    /// Pass `--dangerously-skip-permissions`: Claude runs every tool
+    /// without asking. Default `true` (what Vibe always did).
+    ///
+    /// Security: with this on, nothing stands between the agent and any
+    /// action: shell commands, edits, network access, all as the daemon's
+    /// user and not limited to the worktree. A prompt injection in a file
+    /// or web page the agent reads can therefore run commands on the
+    /// server. Turn it off for repositories you don't trust.
+    pub skip_permissions: bool,
+    /// `--model <model>` for new sessions (an alias like `opus` or a full
+    /// id like `claude-opus-5-5`); none: Claude's own default.
+    pub model: Option<String>,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            skip_permissions: true,
+            model: None,
+        }
+    }
+}
+
+impl ClaudeConfig {
+    /// Claude Code flags for a code session: the permission flag and the
+    /// model.
+    pub fn session_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.skip_permissions {
+            args.push(SKIP_PERMISSIONS_FLAG.to_string());
+        }
+        if let Some(m) = &self.model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        args
+    }
+}
+
+/// A model name for `--model`: 1-100 ASCII letters, digits and `-._[]:/@`
+/// (aliases, full ids like `claude-opus-5-5[1m]`, provider ids).
+pub fn valid_model(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 100
+        && !m.starts_with('-')
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._[]:/@".contains(&b))
 }
 
 /// `[run]` in `config.toml`: sessions' **Run** button builds and runs the
@@ -192,6 +255,15 @@ struct ConfigFile {
     updates: Option<UpdatesConfig>,
     usage: Option<UsageConfig>,
     run: Option<RunConfig>,
+    claude: Option<ClaudeFile>,
+}
+
+/// On-disk `[claude]`: unset keys keep their defaults (and
+/// `skip_permissions` may be inferred, see [`Config::parse`]).
+#[derive(Debug, Default, Deserialize)]
+struct ClaudeFile {
+    skip_permissions: Option<bool>,
+    model: Option<String>,
 }
 
 impl Config {
@@ -208,6 +280,7 @@ impl Config {
             updates: UpdatesConfig::default(),
             usage: UsageConfig::default(),
             run: RunConfig::default(),
+            claude: ClaudeConfig::default(),
         }
     }
 
@@ -243,7 +316,36 @@ impl Config {
             None => home()?.join("vibed"),
         };
         let mut config = Self::for_dirs(projects_root, state_dir.to_path_buf());
+        // Before `[claude] skip_permissions` existed, the flag was one of
+        // `[agents.claude] args`. Those args written without it meant
+        // "ask"; unless the table says otherwise, keep that.
+        let claude_args_without_skip = file
+            .agents
+            .get(agents::DEFAULT_AGENT)
+            .and_then(|o| o.args.as_ref())
+            .is_some_and(|a| !a.iter().any(|x| x == SKIP_PERMISSIONS_FLAG));
         config.agents = agents::merge_agents(file.agents).map_err(ConfigError::Invalid)?;
+        // The flag is rendered from `[claude]`: never twice.
+        for spec in config.agents.values_mut() {
+            if spec.protocol == agents::AgentProtocol::Claude {
+                spec.args.retain(|a| a != SKIP_PERMISSIONS_FLAG);
+                spec.resume_args.retain(|a| a != SKIP_PERMISSIONS_FLAG);
+            }
+        }
+        let claude = file.claude.unwrap_or_default();
+        config.claude.skip_permissions =
+            claude.skip_permissions.unwrap_or(!claude_args_without_skip);
+        if let Some(m) = claude.model {
+            let m = m.trim().to_string();
+            if !m.is_empty() {
+                if !valid_model(&m) {
+                    return Err(ConfigError::Invalid(format!(
+                        "[claude] model {m:?} is not a model name"
+                    )));
+                }
+                config.claude.model = Some(m);
+            }
+        }
         if let Some(name) = file.default_agent {
             config.default_agent = name;
         }

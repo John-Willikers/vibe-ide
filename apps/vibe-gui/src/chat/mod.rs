@@ -9,7 +9,8 @@
 //! - [`logic`]: footer labels, composer decisions, the view switch (pure);
 //! - [`voice`]: voice provider presets and the level meter (pure);
 //! - [`view`]: the [`ChatView`] entity (sync, send, stop, attachments);
-//! - [`render`] / [`composer`]: drawing; [`voice_ui`]: push-to-talk.
+//! - [`render`] / [`composer`]: drawing; [`voice_ui`]: push-to-talk;
+//! - [`permissions`]: Allow / Deny prompts when Claude asks before a tool.
 
 pub mod attach;
 mod composer;
@@ -17,6 +18,7 @@ mod composer;
 pub mod fixture;
 pub mod logic;
 pub mod model;
+pub mod permissions;
 mod render;
 pub mod tools;
 mod view;

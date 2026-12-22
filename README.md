@@ -90,11 +90,20 @@ default_agent = "claude"
 # Answer ACP agents' permission requests "allow" (default true).
 # acp_auto_approve = true
 
+# How Claude Code sessions run (Settings → Claude edits this).
+[claude]
+# Pass --dangerously-skip-permissions (default true). Off: Claude asks
+# before running tools, in the console or as Allow / Deny in the chat view.
+skip_permissions = true
+# --model for new sessions: an alias (opus, sonnet, haiku, fable) or a full
+# id like "claude-opus-5-5"; leave it out for Claude's own default.
+# model = "opus"
+
 # The built-in claude agent; override any field.
 [agents.claude]
 command = "claude"
-args = ["--dangerously-skip-permissions", "--session-id", "{session_id}"]
-resume_args = ["--dangerously-skip-permissions", "--resume", "{session_id}"]
+args = ["--session-id", "{session_id}"]
+resume_args = ["--resume", "{session_id}"]
 hooks = "claude"   # telemetry through `vibed hook`; "none" turns it off
 
 # Any other CLI agent, in the terminal:
@@ -110,7 +119,9 @@ hooks = "claude"   # telemetry through `vibed hook`; "none" turns it off
 # acp_args = ["--acp"]
 ```
 
-The IDE edits this file itself when you change agents (`SaveAgent` / `DeleteAgent` / `SetDefaultAgent` in the protocol), keeping your comments; a project can also have its own default agent.
+The IDE edits this file itself when you change agents (`SaveAgent` / `DeleteAgent` / `SetDefaultAgent` in the protocol) or the Claude settings (`SaveClaudeSettings`), keeping your comments; a project can also have its own default agent. An older config whose `[agents.claude] args` still list `--dangerously-skip-permissions` keeps working (the flag is never passed twice).
+
+- **Settings → Claude** manages Claude Code on the server without touching files: the skip-permissions switch and the default model (above), Claude's memory and instructions (the global `~/.claude/CLAUDE.md`, each project's `CLAUDE.md` and its auto-memory folder, edited with a check that nothing changed them meanwhile), and Claude's user-scope MCP servers: add, remove, check their health, or paste a GitHub link and let Claude install the server in a terminal (with its normal permission prompts). Memory and MCP servers are Claude's own files, so changes there apply to Claude everywhere on that host.
 
 ## Local mode (Linux and macOS)
 

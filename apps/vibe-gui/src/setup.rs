@@ -325,6 +325,14 @@ impl SetupCenter {
         .detach();
     }
 
+    /// Show a setup terminal another request started (e.g. Settings →
+    /// Claude's "Install from GitHub").
+    pub fn adopt_tool(&mut self, info: ToolTerminal, cx: &mut Context<Self>) {
+        self.error = None;
+        self.show_tool(info, cx);
+        cx.notify();
+    }
+
     fn show_tool(&mut self, info: ToolTerminal, cx: &mut Context<Self>) {
         // A push may have overtaken the reply: it is newer.
         let info = match self.early.iter().position(|t| t.id == info.id) {

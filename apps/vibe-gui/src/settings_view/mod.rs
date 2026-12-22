@@ -4,10 +4,14 @@
 //! live; Escape or × closes it.
 //!
 //! Sections: [`Section`]. Keybindings live in [`keys`], the voice form in
-//! [`voice`], the agents placeholder in [`agents`], updates and the
-//! version in [`updates`].
+//! [`voice`], the agents list in [`agents`], the Claude page in [`claude`]
+//! (with [`claude_memory`] and [`claude_mcp`]), updates and the version in
+//! [`updates`].
 
 mod agents;
+mod claude;
+mod claude_mcp;
+mod claude_memory;
 mod keys;
 mod setup;
 mod updates;
@@ -50,12 +54,13 @@ pub enum Section {
     Accounts,
     Keybindings,
     Agents,
+    Claude,
     Usage,
     Updates,
 }
 
 impl Section {
-    pub const ALL: [Section; 12] = [
+    pub const ALL: [Section; 13] = [
         Section::Appearance,
         Section::Terminal,
         Section::Editor,
@@ -66,6 +71,7 @@ impl Section {
         Section::Accounts,
         Section::Keybindings,
         Section::Agents,
+        Section::Claude,
         Section::Usage,
         Section::Updates,
     ];
@@ -82,6 +88,7 @@ impl Section {
             Section::Accounts => "Accounts",
             Section::Keybindings => "Keyboard shortcuts",
             Section::Agents => "Agents",
+            Section::Claude => "Claude",
             Section::Usage => "Usage",
             Section::Updates => "Updates & about",
         }
@@ -99,6 +106,7 @@ impl Section {
             Section::Accounts => Lucide::UserRound,
             Section::Keybindings => Lucide::Keyboard,
             Section::Agents => Lucide::Bot,
+            Section::Claude => Lucide::Sparkles,
             Section::Usage => Lucide::ChartColumn,
             Section::Updates => Lucide::CircleArrowUp,
         }
@@ -122,6 +130,9 @@ impl Section {
             }
             Section::Keybindings => "Click a shortcut, then press the new keys.",
             Section::Agents => "The coding agents sessions can run.",
+            Section::Claude => {
+                "Claude Code on this server: permissions, model, memory and MCP servers."
+            }
             Section::Usage => {
                 "Plan limits, and what your agents' tokens would have cost on the API."
             }
@@ -157,6 +168,8 @@ pub struct SettingsView {
     capture_sub: Option<Subscription>,
     voice: VoiceForm,
     agents: agents::AgentsPane,
+    /// Settings → Claude.
+    claude: claude::ClaudePane,
     updates: Entity<crate::updates::UpdateCenter>,
     /// Plan limits and token history (Usage).
     usage: Entity<crate::usage::UsageCenter>,
@@ -327,6 +340,7 @@ impl SettingsView {
             voice,
             error: None,
             agents: agents::AgentsPane::new(backend),
+            claude: Default::default(),
             updates,
             usage,
             usage_pane,
@@ -961,6 +975,7 @@ impl Render for SettingsView {
             Section::Accounts => self.render_accounts(cx),
             Section::Keybindings => self.render_keybindings(window, cx),
             Section::Agents => self.render_agents(cx),
+            Section::Claude => self.render_claude(window, cx),
             Section::Usage => self.render_usage(cx),
             Section::Updates => self.render_updates(cx),
         };

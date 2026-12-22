@@ -44,6 +44,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 M="$D/conv-$SID"
+env | grep '^VIBE_' > "$D/env-chat"
 if [ "$MODE" = resume ] && [ ! -f "$M" ]; then
   echo "No conversation found with session ID: $SID" >&2
   echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0}'
@@ -1065,6 +1066,264 @@ async fn a_queued_message_gets_its_turn_before_the_switch() {
     assert!(!interrupted(&dirs), "{:?}", dirs.stdin());
     eventually("console restart", || console_starts(&dirs) == 2).await;
 
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// Make the fake agent a `claude`-protocol agent, so `[claude]` applies.
+fn claude_protocol(dirs: &Dirs) {
+    let path = dirs.state().join("config.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("protocol = \"claude\"\n");
+    std::fs::write(path, text).unwrap();
+}
+
+async fn claude_settings(c: &Client, msg: ClientMsg) -> (bool, Option<String>, Vec<String>) {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::ClaudeSettings {
+            skip_permissions,
+            model,
+            models,
+        } => (skip_permissions, model, models),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Settings → Claude: the switch and the model become flags of new
+/// sessions (console and chat), are kept in `config.toml`, and survive a
+/// daemon restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_settings_become_session_flags_and_persist() {
+    let dirs = Dirs::new();
+    claude_protocol(&dirs);
+    let daemon = Daemon::start(&dirs).await;
+    let c = Client::connect_unix(&daemon.sock).await.unwrap();
+    c.handshake().await.unwrap();
+    let (skip, model, models) = claude_settings(&c, ClientMsg::GetClaudeSettings).await;
+    assert!(skip);
+    assert_eq!(model, None);
+    assert!(models.contains(&"opus".to_string()), "{models:?}");
+    // A bad model is refused.
+    let bad = c
+        .request(ClientMsg::SaveClaudeSettings {
+            skip_permissions: false,
+            model: Some("--evil".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), Some(ErrorCode::InvalidRequest));
+    let (skip, model, _) = claude_settings(
+        &c,
+        ClientMsg::SaveClaudeSettings {
+            skip_permissions: false,
+            model: Some(" opus ".into()),
+        },
+    )
+    .await;
+    assert!(!skip);
+    assert_eq!(model.as_deref(), Some("opus"));
+    let toml = std::fs::read_to_string(dirs.state().join("config.toml")).unwrap();
+    assert!(toml.contains("[claude]"), "{toml}");
+    assert!(toml.contains("skip_permissions = false"), "{toml}");
+    drop(c);
+    daemon.shutdown().await;
+
+    // After a restart: still set, and a new session runs with them.
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon).await;
+    let (skip, model, _) = claude_settings(&c, ClientMsg::GetClaudeSettings).await;
+    assert!(!skip);
+    assert_eq!(model.as_deref(), Some("opus"));
+    w.output("CONSOLE:").await;
+    let argv = dirs.argv();
+    assert!(argv[0].contains("--model opus"), "{argv:?}");
+    assert!(
+        !argv[0].contains("--dangerously-skip-permissions"),
+        "{argv:?}"
+    );
+    // The chat process too.
+    switch(&c, &info.id, ViewMode::Chat).await;
+    send(&c, &info.id, text("ping")).await.unwrap();
+    w.turn(1).await;
+    let argv = dirs.argv();
+    let chat = argv
+        .iter()
+        .find(|a| a.contains(" -p ") || a.starts_with("-p "))
+        .unwrap();
+    assert!(chat.contains("--model opus"), "{chat}");
+    assert!(!chat.contains("--dangerously-skip-permissions"), "{chat}");
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// With skip-permissions off, the chat process gets the permission tool,
+/// and a call of `vibed permission-mcp` (with the env Claude gives it)
+/// becomes a `PermissionAsk`; the client's answer goes back to Claude.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_permission_prompts_round_trip_through_the_ide() {
+    use std::io::{BufRead, BufReader, Write};
+    use vibe_proto::AgentEvent;
+
+    let dirs = Dirs::new();
+    claude_protocol(&dirs);
+    let path = dirs.state().join("config.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str("\n[claude]\nskip_permissions = false\n");
+    std::fs::write(&path, toml).unwrap();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon).await;
+    let sid = info.id.clone();
+    switch(&c, &sid, ViewMode::Chat).await;
+    send(&c, &sid, text("ping")).await.unwrap();
+    w.turn(1).await;
+    let argv = dirs.argv();
+    let chat = argv.iter().find(|a| a.starts_with("-p ")).unwrap();
+    assert!(
+        chat.contains("--permission-prompts host --permission-prompt-tool=mcp__vibe-ide__approve --mcp-config="),
+        "{chat}"
+    );
+    assert!(chat.contains("permission-mcp"), "{chat}");
+    assert!(!chat.contains("--dangerously-skip-permissions"), "{chat}");
+
+    // A turn in progress (the fake waits at the gate), as when Claude
+    // asks before a tool.
+    send(&c, &sid, text("gated")).await.unwrap();
+    w.until("working", |s| s.status == SessionStatus::Working)
+        .await;
+
+    // Be Claude: start the tool server with the chat process's env.
+    let env = std::fs::read_to_string(dirs.tmp.path().join("env-chat")).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vibed"));
+    cmd.arg("permission-mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    for line in env.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            cmd.env(k, v);
+        }
+    }
+    let mut mcp = cmd.spawn().unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stdout = mcp.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let call = |id: u32, cmd: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"approve","arguments":{{"tool_name":"Bash","input":{{"command":"{cmd}"}},"tool_use_id":"toolu_{id}"}}}}}}"#
+        )
+    };
+    let ask = async |w: &mut Watch, want: &str| -> String {
+        let deadline = Instant::now() + T;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, w.ev.recv())
+                .await
+                .expect("PermissionAsk")
+            {
+                Some(ClientEvent::Server(ServerMsg::AgentEvent {
+                    session_id,
+                    event:
+                        AgentEvent::PermissionAsk {
+                            request_id,
+                            tool_name,
+                            summary,
+                        },
+                })) if session_id == sid => {
+                    assert_eq!((tool_name.as_str(), summary.as_str()), ("Bash", want));
+                    return request_id;
+                }
+                Some(ClientEvent::Server(ServerMsg::SessionUpdated(s))) if s.id == sid => {
+                    w.last = Some(s);
+                }
+                Some(_) => {}
+                None => panic!("disconnected"),
+            }
+        }
+    };
+    let answer = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+        let line = rx.try_recv().ok()?;
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let text = v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        Some(serde_json::from_str::<serde_json::Value>(&text).unwrap())
+    };
+
+    // Allow.
+    writeln!(stdin, "{}", call(1, "ls")).unwrap();
+    let id = ask(&mut w, "ls").await;
+    w.until("needs input", |s| s.status == SessionStatus::NeedsInput)
+        .await;
+    assert!(answer(&mut rx).is_none(), "nothing before the click");
+    let r = c
+        .request(ClientMsg::PermissionReply {
+            session_id: sid.clone(),
+            request_id: id.clone(),
+            allow: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, ServerMsg::Ok);
+    let mut got = None;
+    let deadline = Instant::now() + T;
+    while got.is_none() {
+        assert!(Instant::now() < deadline, "no answer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        got = answer(&mut rx);
+    }
+    let got = got.unwrap();
+    assert_eq!(got["behavior"], "allow");
+    assert_eq!(got["updatedInput"]["command"], "ls");
+    // A second answer to the same request is refused.
+    let again = c
+        .request(ClientMsg::PermissionReply {
+            session_id: sid.clone(),
+            request_id: id,
+            allow: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(again.code(), Some(ErrorCode::NotFound));
+
+    // Deny.
+    writeln!(stdin, "{}", call(2, "rm -rf /tmp/x")).unwrap();
+    let id = ask(&mut w, "rm -rf /tmp/x").await;
+    c.request(ClientMsg::PermissionReply {
+        session_id: sid.clone(),
+        request_id: id,
+        allow: false,
+    })
+    .await
+    .unwrap();
+    let mut got = None;
+    let deadline = Instant::now() + T;
+    while got.is_none() {
+        assert!(Instant::now() < deadline, "no answer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        got = answer(&mut rx);
+    }
+    let got = got.unwrap();
+    assert_eq!(got["behavior"], "deny");
+    assert!(
+        got["message"]
+            .as_str()
+            .unwrap()
+            .contains("denied Bash in Vibe IDE"),
+        "{got}"
+    );
+
+    w.until("working again", |s| s.status == SessionStatus::Working)
+        .await;
+    std::fs::write(dirs.tmp.path().join("release"), "").unwrap();
+    w.turn(2).await;
+
+    drop(stdin);
+    let _ = mcp.wait();
     drop(c);
     daemon.shutdown().await;
 }

@@ -271,6 +271,11 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
             Arc::clone(&state.limits),
             out.clone(),
         )));
+        // Permission prompts already waiting (later ones are pushed).
+        for (session_id, event) in state.permissions.asks() {
+            out.control(None, ServerMsg::AgentEvent { session_id, event })
+                .await;
+        }
         conn.run(&mut reader).await;
         // Dropping `conn` and `_updates` aborts pumps and request tasks,
         // releasing their queue senders.
@@ -856,7 +861,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             request_id,
             allow,
         } => {
-            sessions.permission_reply(&session_id, &request_id, allow)?;
+            if !state.permissions.reply(&session_id, &request_id, allow) {
+                sessions.permission_reply(&session_id, &request_id, allow)?;
+            }
             ServerMsg::Ok
         }
         ClientMsg::DownloadUpdate { build, offset } => {
@@ -1178,6 +1185,48 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
             ServerMsg::SessionPlan(Box::new(plan))
         }
+        ClientMsg::GetClaudeSettings => crate::agents::claude_settings(state),
+        ClientMsg::SaveClaudeSettings {
+            skip_permissions,
+            model,
+        } => crate::agents::save_claude_settings(state, skip_permissions, model)
+            .map_err(Fail::from)?,
+        ClientMsg::ListMemory => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            ServerMsg::Memory(Box::new(roots.list()))
+        }
+        ClientMsg::ReadMemory { path } => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            let (text, sha) = crate::memory::read(&roots, &path).map_err(Fail::from)?;
+            ServerMsg::MemoryFile { path, text, sha }
+        }
+        ClientMsg::WriteMemory {
+            path,
+            text,
+            expected_sha,
+        } => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            let sha = crate::memory::write(&roots, &path, &text, expected_sha.as_deref())
+                .map_err(Fail::from)?;
+            ServerMsg::MemoryFile { path, text, sha }
+        }
+        ClientMsg::DeleteMemory { path } => {
+            let roots = crate::memory::roots(state).map_err(Fail::from)?;
+            crate::memory::delete(&roots, &path).map_err(Fail::from)?;
+            ServerMsg::Memory(Box::new(roots.list()))
+        }
+        ClientMsg::ListMcpServers { health } => {
+            ServerMsg::McpServers(Box::new(crate::mcp::list(state, health)))
+        }
+        ClientMsg::AddMcpServer { server } => ServerMsg::McpServers(Box::new(
+            crate::mcp::add(state, &server).map_err(Fail::from)?,
+        )),
+        ClientMsg::RemoveMcpServer { name } => ServerMsg::McpServers(Box::new(
+            crate::mcp::remove(state, &name).map_err(Fail::from)?,
+        )),
+        ClientMsg::InstallMcpFromGitHub { url } => ServerMsg::ToolStarted(
+            crate::mcp::install_from_github(state, &url).map_err(Fail::from)?,
+        ),
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

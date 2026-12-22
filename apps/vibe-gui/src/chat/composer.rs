@@ -480,6 +480,7 @@ impl Render for ChatView {
         };
         let working = self.render_working(cx);
         let switch_banner = self.render_switch_banner(cx);
+        let permission_prompts = self.render_permission_prompts(cx);
         let composer = self.render_composer(window, cx);
         let theme = cx.theme();
         v_flex()
@@ -513,6 +514,7 @@ impl Render for ChatView {
             )
             .child(div().flex_1().min_h_0().w_full().child(list))
             .children(working)
+            .child(div().w_full().px_6().children(permission_prompts))
             .children(switch_banner)
             .child(
                 div()

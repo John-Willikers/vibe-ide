@@ -1466,3 +1466,31 @@ fn archive_prefers_the_hook_title_and_merge_bookkeeping_keeps_hook_state() {
     let archived = sm.archived("proj").unwrap();
     assert_eq!(archived[0].title.as_deref(), Some("Hook title"));
 }
+
+/// A Claude-protocol agent in a code session gets `[claude]`'s flags on
+/// every start: the skip flag by default, `--model` once set (and the
+/// skip flag gone once switched off), on resume too.
+#[test]
+fn claude_options_become_flags_on_create_and_resume() {
+    let fx = Fixture::new();
+    let mut spec = sh_agent("cc", r#"printf 'ARGS:%s|\n' "$*"; exec cat"#);
+    spec.args.push("argv0".into());
+    spec.protocol = AgentProtocol::Claude;
+    let sm = manager_with(&fx, vec![spec.clone()]);
+    let info = sm.create("proj", opts("cc")).unwrap();
+    wait_output(&sm, &info.id, "ARGS:--dangerously-skip-permissions|");
+    sm.stop(&info.id).unwrap();
+
+    let mut config = fx.config();
+    config.agents.insert(spec.name.clone(), spec);
+    config.claude.skip_permissions = false;
+    config.claude.model = Some("opus".into());
+    sm.set_agents(&config);
+    assert_eq!(sm.claude_options().model.as_deref(), Some("opus"));
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, "ARGS:--model opus|");
+    assert!(
+        !String::from_utf8_lossy(&full_output(&sm, &info.id))
+            .contains("ARGS:--dangerously-skip-permissions --model"),
+    );
+}

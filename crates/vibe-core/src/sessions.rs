@@ -63,9 +63,8 @@ pub const BASH_SNAPSHOT_LIMIT: usize = 5000;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 /// Flags that run Claude Code headless for the conversation view, before
-/// the agent's own (resume) arguments. `--permission-prompts none`: a
-/// prompt nobody can answer is denied rather than hanging the turn.
-pub const CHAT_ARGS: [&str; 11] = [
+/// the agent's own (resume) arguments, then [`chat_permission_args`].
+pub const CHAT_ARGS: [&str; 9] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -75,9 +74,40 @@ pub const CHAT_ARGS: [&str; 11] = [
     "--include-partial-messages",
     "--replay-user-messages",
     "--forward-subagent-text",
-    "--permission-prompts",
-    "none",
 ];
+/// The MCP server (`vibed permission-mcp`) answering the chat view's
+/// permission prompts; Claude names its tool `mcp__vibe-ide__approve`.
+pub const PERMISSION_SERVER: &str = "vibe-ide";
+/// [`PERMISSION_SERVER`]'s tool, as `--permission-prompt-tool` names it.
+pub const PERMISSION_TOOL: &str = "mcp__vibe-ide__approve";
+
+/// Who answers the chat process's permission prompts. With `vibed`
+/// (the hook command's program) the prompts go to `vibed permission-mcp`,
+/// which asks the IDE (`AgentEvent::PermissionAsk`) and waits for the
+/// answer; without, `--permission-prompts none`: a prompt nobody can
+/// answer is denied rather than hanging the turn. Only matters when
+/// permissions aren't skipped.
+pub fn chat_permission_args(vibed: Option<&str>) -> Vec<String> {
+    let Some(vibed) = vibed else {
+        return vec!["--permission-prompts".into(), "none".into()];
+    };
+    let config = serde_json::json!({
+        "mcpServers": {
+            PERMISSION_SERVER: {
+                "type": "stdio",
+                "command": vibed,
+                "args": ["permission-mcp"],
+            }
+        }
+    });
+    vec![
+        "--permission-prompts".into(),
+        "host".into(),
+        format!("--permission-prompt-tool={PERMISSION_TOOL}"),
+        // One `--flag=value` argument: `--mcp-config` is variadic.
+        format!("--mcp-config={config}"),
+    ]
+}
 /// How long a console agent gets to quit by itself (see [`quit_console`])
 /// before it is hung up when the session switches to the chat view.
 const CONSOLE_QUIT_GRACE: Duration = Duration::from_secs(3);
@@ -364,6 +394,8 @@ struct AgentTable {
     agents: BTreeMap<String, AgentSpec>,
     default_agent: String,
     acp_auto_approve: bool,
+    /// `[claude]`: permission and model flags of Claude code sessions.
+    claude: vibe_config::ClaudeConfig,
 }
 
 impl AgentTable {
@@ -372,6 +404,7 @@ impl AgentTable {
             agents: config.agents.clone(),
             default_agent: config.default_agent.clone(),
             acp_auto_approve: config.acp_auto_approve,
+            claude: config.claude.clone(),
         }
     }
 }
@@ -584,7 +617,7 @@ impl SessionManager {
 
     /// `command` as an absolute path (unless it already contains `/`),
     /// looked up in the agent `PATH`.
-    fn resolve_command(&self, command: &str) -> Result<PathBuf> {
+    pub fn resolve_command(&self, command: &str) -> Result<PathBuf> {
         let own;
         let path = match &self.agent_path {
             Some(p) => p.as_os_str(),
@@ -615,13 +648,19 @@ impl SessionManager {
         self.agent_table().agents
     }
 
+    /// `[claude]`: how code sessions run Claude Code.
+    pub fn claude_options(&self) -> vibe_config::ClaudeConfig {
+        self.agent_table().claude
+    }
+
     /// The agent sessions use when neither they nor their project name one.
     pub fn default_agent(&self) -> String {
         self.agent_table().default_agent
     }
 
-    /// Take the agents, default agent and ACP settings of `config` (after
-    /// `config.toml` was edited). Applies to agents started from now on.
+    /// Take the agents, default agent, ACP and `[claude]` settings of
+    /// `config` (after `config.toml` was edited). Applies to agents started
+    /// from now on.
     pub fn set_agents(&self, config: &FullConfig) {
         *self.agents.write().unwrap_or_else(|e| e.into_inner()) = AgentTable::of(config);
     }
@@ -1403,6 +1442,17 @@ impl SessionManager {
             env.push((ENV_HOOK_TOKEN.to_string(), t.clone()));
             token = Some(t);
         }
+        // `[claude]`: a code session's permission and model flags. Plan
+        // threads and spikes keep skipping permissions (their chat can't
+        // ask; their tools are limited by their own `extra_args`) and run
+        // Claude's default model.
+        if spec.protocol == AgentProtocol::Claude {
+            if r.kind == SessionKind::Code {
+                args.extend(self.agent_table().claude.session_args());
+            } else {
+                args.push(vibe_config::config::SKIP_PERMISSIONS_FLAG.into());
+            }
+        }
         // On resume and in the chat process too: the agent must keep to
         // the session's branch.
         // Plan threads and spikes bring their own prompt (in `extra_args`).
@@ -1839,8 +1889,24 @@ impl SessionManager {
         let command = self.resolve_command(&spec.command)?;
         let r = &s.record;
         let (hook_args, env, env_remove) = self.hook_args(s, &spec)?;
+        // Prompts reach the IDE only for a Claude code session that doesn't
+        // skip permissions and has the hook socket (`permission-mcp` uses
+        // the hook environment to reach the daemon).
+        let hooks = self.hooks();
+        let vibed = hooks
+            .as_ref()
+            .filter(|_| {
+                spec.protocol == AgentProtocol::Claude
+                    && spec.hooks == HookFlavor::Claude
+                    && r.kind == SessionKind::Code
+                    && !self.agent_table().claude.skip_permissions
+            })
+            .and_then(|h| h.command.first())
+            .map(String::as_str);
+        let permission_args = chat_permission_args(vibed);
         let chat_args = |resume: bool| {
             let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
+            args.extend(permission_args.iter().cloned());
             args.extend(spec.render_args(&r.id, resume, &r.extra_args));
             args.extend(hook_args.iter().cloned());
             args

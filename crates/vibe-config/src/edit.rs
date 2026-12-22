@@ -1,4 +1,5 @@
-//! Editing `config.toml` in place: agents and the default agent.
+//! Editing `config.toml` in place: agents, the default agent and the
+//! `[claude]` session options.
 //!
 //! Edits go through `toml_edit`, so comments, ordering and formatting the
 //! user wrote survive. Every edit is validated by parsing the result as a
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::agents::{AgentProtocol, AgentSpec, HookFlavor, builtin_agents};
-use crate::config::Config;
+use crate::config::{ClaudeConfig, Config, valid_model};
 use crate::error::{ConfigError, Result};
 
 /// File name of the daemon config in its state dir.
@@ -116,6 +117,24 @@ pub fn save_agent(text: &str, spec: &AgentSpec) -> Result<String> {
     }
     let builtin = builtin_agents().remove(&spec.name);
     let mut doc = parse(text)?;
+    // `[agents.claude] args` without the skip flag read as "ask" before
+    // `[claude] skip_permissions` existed (see `Config::parse`); args saved
+    // now never have it, so pin the current choice first.
+    if spec.name == crate::agents::DEFAULT_AGENT
+        && builtin.as_ref().is_some_and(|b| b.args != spec.args)
+        && !doc
+            .get("claude")
+            .and_then(Item::as_table_like)
+            .is_some_and(|t| t.contains_key("skip_permissions"))
+        && let Ok(current) = Config::parse(Path::new("/"), text)
+    {
+        let t = claude_table(&mut doc)?;
+        set(
+            t,
+            "skip_permissions",
+            Some(value(current.claude.skip_permissions)),
+        );
+    }
     let agents = agents_table(&mut doc)?;
     if !agents.contains_key(&spec.name) {
         agents.insert(&spec.name, Item::Table(Table::new()));
@@ -185,6 +204,39 @@ pub fn save_agent(text: &str, spec: &AgentSpec) -> Result<String> {
     if builtin.is_some() && t.is_empty() {
         agents.remove(&spec.name);
     }
+    Ok(doc.to_string())
+}
+
+/// The `[claude]` table, created if missing (an inline one is converted).
+fn claude_table(doc: &mut DocumentMut) -> Result<&mut Table> {
+    let root = doc.as_table_mut();
+    if !root.contains_key("claude") {
+        root.insert("claude", Item::Table(Table::new()));
+    }
+    let item = root.get_mut("claude").expect("inserted above");
+    if let Item::Value(toml_edit::Value::InlineTable(inline)) = item {
+        let t = std::mem::take(inline).into_table();
+        *item = Item::Table(t);
+    }
+    item.as_table_mut()
+        .ok_or_else(|| ConfigError::Invalid("config.toml: `claude` is not a table".into()))
+}
+
+/// `config.toml` text with `[claude]` set to `claude`. `skip_permissions`
+/// is always written (so it never depends on the agents' args); `model`
+/// is removed when `None`.
+pub fn save_claude(text: &str, claude: &ClaudeConfig) -> Result<String> {
+    if let Some(m) = &claude.model
+        && !valid_model(m)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "model {m:?}: use letters, digits and - . _ [ ] : / @"
+        )));
+    }
+    let mut doc = parse(text)?;
+    let t = claude_table(&mut doc)?;
+    set(t, "skip_permissions", Some(value(claude.skip_permissions)));
+    set(t, "model", claude.model.as_deref().map(value));
     Ok(doc.to_string())
 }
 
@@ -362,6 +414,54 @@ args = ["--yes"]
             "aider"
         );
         assert!(set_default_agent(COMMENTED, "bad name").is_err());
+    }
+
+    #[test]
+    fn claude_options_saved_with_comments() {
+        let out = save_claude(
+            COMMENTED,
+            &ClaudeConfig {
+                skip_permissions: false,
+                model: Some("opus".into()),
+            },
+        )
+        .unwrap();
+        assert!(out.contains("# The agent I like"), "{out}");
+        let c = Config::parse(Path::new("/s"), &out).unwrap();
+        assert!(!c.claude.skip_permissions);
+        assert_eq!(c.claude.model.as_deref(), Some("opus"));
+        // Back to Claude's default model: the key goes, the switch stays.
+        let out = save_claude(&out, &ClaudeConfig::default()).unwrap();
+        let c = Config::parse(Path::new("/s"), &out).unwrap();
+        assert!(c.claude.skip_permissions);
+        assert_eq!(c.claude.model, None);
+        assert!(!out.contains("model"), "{out}");
+        assert!(out.contains("skip_permissions = true"), "{out}");
+        // Bad model names are refused.
+        for bad in ["", "a b", "--x", "opus;rm"] {
+            let c = ClaudeConfig {
+                skip_permissions: true,
+                model: Some(bad.into()),
+            };
+            assert!(save_claude("", &c).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn editing_claude_args_pins_the_permission_choice() {
+        // Old-style args with the flag: skipping, and still after an edit
+        // of the args (which no longer carry the flag).
+        let old = "[agents.claude]\nargs = [\"--dangerously-skip-permissions\", \"--session-id\", \"{session_id}\"]\n";
+        let mut spec = agents_of(old)["claude"].clone();
+        assert_eq!(spec.args, ["--session-id", "{session_id}"]);
+        spec.args.push("--verbose".into());
+        let out = save_agent(old, &spec).unwrap();
+        let c = Config::parse(Path::new("/s"), &out).unwrap();
+        assert!(c.claude.skip_permissions, "{out}");
+        assert_eq!(c.agents["claude"].args, spec.args);
+        // Saving the built-in args unchanged pins nothing.
+        let out = save_agent("", &AgentSpec::claude()).unwrap();
+        assert_eq!(out.trim(), "");
     }
 
     #[test]

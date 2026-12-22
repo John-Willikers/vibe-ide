@@ -1,6 +1,8 @@
 //! The agent registry over the wire: `ListAgents`, `SaveAgent`,
-//! `DeleteAgent`, `SetDefaultAgent` (edits of `<state>/config.toml`, see
-//! `vibe_config::edit`) and the `AgentInfo`s in `Welcome`.
+//! `DeleteAgent`, `SetDefaultAgent` and the Claude page's
+//! `GetClaudeSettings` / `SaveClaudeSettings` (edits of
+//! `<state>/config.toml`, see `vibe_config::edit`) and the `AgentInfo`s in
+//! `Welcome`.
 //!
 //! Edits are serialized; each one re-reads the file, applies the change
 //! with comments kept, validates the whole config and replaces the file
@@ -107,10 +109,59 @@ fn edit_config(
     state: &State,
     f: impl FnOnce(&str) -> vibe_config::Result<String>,
 ) -> Result<ServerMsg, EditError> {
+    apply_edit(state, f)?;
+    Ok(list(state))
+}
+
+fn apply_edit(
+    state: &State,
+    f: impl FnOnce(&str) -> vibe_config::Result<String>,
+) -> Result<(), EditError> {
     let _guard = state.config_edit.lock().unwrap_or_else(|e| e.into_inner());
     let config = edit::edit_config_file(&state.config.state_dir, f).map_err(config_error)?;
     state.sessions.set_agents(&config);
-    Ok(list(state))
+    Ok(())
+}
+
+/// Suggestions for the Claude page's model picker: Claude Code's aliases,
+/// then current full ids (checked against `claude --help` and the model
+/// list, 2026-12-22). Any other name may be typed.
+pub(crate) const CLAUDE_MODELS: [&str; 9] = [
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+    "claude-opus-5-5",
+    "claude-opus-5-5[1m]",
+    "claude-sonnet-5",
+    "claude-fable-5-1",
+    "claude-haiku-4-5-20251001",
+];
+
+/// `ServerMsg::ClaudeSettings` as things are now.
+pub(crate) fn claude_settings(state: &State) -> ServerMsg {
+    let c = state.sessions.claude_options();
+    ServerMsg::ClaudeSettings {
+        skip_permissions: c.skip_permissions,
+        model: c.model,
+        models: CLAUDE_MODELS.iter().map(|m| m.to_string()).collect(),
+    }
+}
+
+pub(crate) fn save_claude_settings(
+    state: &State,
+    skip_permissions: bool,
+    model: Option<String>,
+) -> Result<ServerMsg, EditError> {
+    let model = model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    let claude = vibe_config::ClaudeConfig {
+        skip_permissions,
+        model,
+    };
+    apply_edit(state, |text| edit::save_claude(text, &claude))?;
+    Ok(claude_settings(state))
 }
 
 pub(crate) fn save(state: &State, spec: AgentConfig) -> Result<ServerMsg, EditError> {

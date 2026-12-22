@@ -122,6 +122,8 @@ pub struct ChatView {
     pub(super) sends: u64,
     /// The session moves to the console when this turn ends (banner).
     pub(super) switch_after_turn: bool,
+    /// Tool calls waiting for Allow / Deny (see [`super::permissions`]).
+    pub(super) permissions: Vec<super::permissions::PendingAsk>,
     /// The session has a console to switch to (not Plan threads, spikes).
     pub(super) has_console: bool,
     pub(super) voice: VoiceUi,
@@ -182,6 +184,7 @@ impl ChatView {
             stop_guard: logic::StopGuard::default(),
             sends: 0,
             switch_after_turn: false,
+            permissions: Vec::new(),
             has_console: true,
             voice: VoiceUi::default(),
             focus: cx.focus_handle(),
