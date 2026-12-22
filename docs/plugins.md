@@ -55,7 +55,9 @@ Open **Settings → Plugins** and paste a source into **Install**:
 copies the source into a dot-folder of `<state_dir>/plugins/`, checks it
 exactly as the loader does, and only then moves it into place as
 `<name>/`. The `.git` folder isn't kept, and where it came from (plus the
-commit) is written to `<name>/.vibe-source`. A plugin that doesn't load is
+commit) is written to `<name>/.vibe-source`. Symlinks in a cloned
+repository are left out, and a `:folder` that leads outside the repository
+is refused; a local folder's symlinks are followed. A plugin that doesn't load is
 refused with its error; installing a plugin whose name is already taken by
 one from another source (or one copied in by hand) is refused too: remove
 that one first. Installing again from the same source replaces it.

@@ -12,6 +12,11 @@
 //! (a fresh shallow clone rather than a `git pull`: it works the same for a
 //! plugin in a subfolder of a repository, and for a force-pushed branch).
 //! The `.git` folder isn't kept: the installed plugin is plain files.
+//! Symlinks in a cloned repository are left out (a link to `/` or
+//! `~/.ssh` must not copy host files in), and a subfolder that resolves
+//! outside the clone is refused; a local folder's links are followed (it
+//! is the user's own). `.vibe/plugins.toml` is only rewritten when it
+//! reads: a broken hand-edited one is left for the user to fix.
 //!
 //! Nothing here runs plugin code; `git` is the only program run.
 
@@ -97,8 +102,19 @@ pub(crate) fn parse_source(source: &str) -> Result<Source, String> {
     if s.is_empty() {
         return Err("give a git URL or a folder on the server".into());
     }
+    let path = match s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        Some(rest) => match crate::platform::home_dir() {
+            Some(home) => home.join(rest),
+            None => return Err("no home folder to expand ~ in".into()),
+        },
+        None => PathBuf::from(s),
+    };
+    // An existing folder first: its name may well contain '#' or '@'.
+    if path.is_absolute() && path.is_dir() {
+        return Ok(Source::Folder(path));
+    }
     if let Some(src) = github_tree(s) {
-        return Ok(src);
+        return src;
     }
     if let Some((url, frag)) = s.split_once('#') {
         if url.is_empty() {
@@ -108,12 +124,10 @@ pub(crate) fn parse_source(source: &str) -> Result<Source, String> {
             Some((r, d)) => (r, Some(d)),
             None => (frag, None),
         };
-        let reference = (!reference.is_empty()).then(|| reference.to_string());
-        if let Some(r) = &reference
-            && (r.starts_with('-') || r.chars().any(char::is_whitespace))
-        {
-            return Err(format!("{r:?} is not a git ref"));
-        }
+        let reference = match reference {
+            "" => None,
+            r => Some(check_ref(r)?),
+        };
         let subdir = match subdir.map(|d| d.trim_matches('/')) {
             Some("") | None => None,
             Some(d) => Some(check_subdir(d)?),
@@ -131,13 +145,6 @@ pub(crate) fn parse_source(source: &str) -> Result<Source, String> {
             subdir: None,
         });
     }
-    let path = match s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        Some(rest) => match crate::platform::home_dir() {
-            Some(home) => home.join(rest),
-            None => return Err("no home folder to expand ~ in".into()),
-        },
-        None => PathBuf::from(s),
-    };
     if !path.is_absolute() {
         return Err(format!(
             "{s:?} is neither a git URL nor an absolute folder path on the server"
@@ -156,8 +163,9 @@ fn looks_like_git_url(s: &str) -> bool {
 }
 
 /// `https://github.com/<owner>/<repo>/tree/<ref>[/<path>]` (a plugin's
-/// homepage link). The ref is taken to be one path segment.
-fn github_tree(s: &str) -> Option<Source> {
+/// homepage link). The ref is taken to be one path segment. `None`: not
+/// such a link; an error for a bad ref or folder.
+fn github_tree(s: &str) -> Option<Result<Source, String>> {
     let rest = s
         .strip_prefix("https://github.com/")
         .or_else(|| s.strip_prefix("http://github.com/"))?;
@@ -168,12 +176,25 @@ fn github_tree(s: &str) -> Option<Source> {
         return None;
     }
     let repo = repo.trim_end_matches(".git");
-    let subdir = parts.next().and_then(|d| check_subdir(d).ok());
-    Some(Source::Git {
-        url: format!("https://github.com/{owner}/{repo}.git"),
-        reference: Some(reference.to_string()),
-        subdir,
-    })
+    Some((|| {
+        let reference = check_ref(reference)?;
+        let subdir = parts.next().map(check_subdir).transpose()?;
+        Ok(Source::Git {
+            url: format!("https://github.com/{owner}/{repo}.git"),
+            reference: Some(reference),
+            subdir,
+        })
+    })())
+}
+
+/// A ref git won't read as an option: no leading `-`, no whitespace.
+fn check_ref(r: &str) -> Result<String, String> {
+    if r.is_empty() || r.starts_with('-') || r.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        Err(format!("{r:?} is not a git ref"))
+    } else {
+        Ok(r.to_string())
+    }
 }
 
 /// A relative path inside the repository: no `..`, not absolute.
@@ -225,13 +246,21 @@ impl Git {
     /// Run git with `args`; its trimmed stdout, or why it failed.
     fn run(&self, cwd: Option<&Path>, args: &[&OsStr]) -> Result<String, String> {
         let mut cmd = Command::new(&self.program);
-        cmd.args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never")
-            .env("NO_COLOR", "1")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+        // A plugin URL comes from the user's clipboard: no `ext::` transport
+        // (it runs a command), no submodules pulled in behind its back.
+        cmd.args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "submodule.recurse=false",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("NO_COLOR", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
@@ -311,9 +340,21 @@ fn make_writable(dir: &Path) {
     }
 }
 
+/// How [`copy_tree`] treats symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Links {
+    /// Copy what they point to: a folder on the host is the user's own
+    /// (handy for a plugin linking shared files while it's written).
+    Follow,
+    /// Leave them out: a cloned repository is someone else's, and a link
+    /// in it (`x -> /`, `x -> ~/.ssh`) must not copy host files into the
+    /// plugin.
+    Skip,
+}
+
 /// Copy the folder `from` to `to` (created), leaving out `.git` and
-/// [`SOURCE_FILE`]. Symlinks are followed.
-fn copy_tree(from: &Path, to: &Path, depth: usize) -> std::io::Result<()> {
+/// [`SOURCE_FILE`]; symlinks are followed or left out as `links` says.
+fn copy_tree(from: &Path, to: &Path, links: Links, depth: usize) -> std::io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(std::io::Error::other(format!(
             "{}: folders nested too deep (a symlink loop?)",
@@ -328,12 +369,21 @@ fn copy_tree(from: &Path, to: &Path, depth: usize) -> std::io::Result<()> {
             continue;
         }
         let src = entry.path();
-        let meta = std::fs::metadata(&src)?;
+        let meta = match links {
+            Links::Follow => std::fs::metadata(&src)?,
+            Links::Skip => {
+                let m = std::fs::symlink_metadata(&src)?;
+                if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) {
+                    continue;
+                }
+                m
+            }
+        };
         if meta.is_dir() {
             if name == ".git" {
                 continue;
             }
-            copy_tree(&src, &to.join(&name), depth + 1)?;
+            copy_tree(&src, &to.join(&name), links, depth + 1)?;
         } else {
             std::fs::copy(&src, to.join(&name))?;
         }
@@ -358,7 +408,7 @@ fn fetch(git: &Git, plugins_dir: &Path, source: &str) -> Result<Fetched, Plugins
     let dir = scratch.0.join("plugin");
     let commit = match &parsed {
         Source::Folder(from) => {
-            copy_tree(from, &dir, 0)
+            copy_tree(from, &dir, Links::Follow, 0)
                 .map_err(|e| bad(format!("copying {}: {e}", from.display())))?;
             None
         }
@@ -377,13 +427,27 @@ fn fetch(git: &Git, plugins_dir: &Path, source: &str) -> Result<Fetched, Plugins
                 Some(d) => repo.join(d),
                 None => repo.clone(),
             };
-            if !root.is_dir() {
-                return Err(bad(format!(
+            let missing = || {
+                bad(format!(
                     "{url} has no folder {:?}",
+                    subdir.as_deref().unwrap_or_default()
+                ))
+            };
+            // The subfolder (or a folder on its way) may be a symlink out
+            // of the clone: resolve it and insist it stays inside.
+            let (Ok(real_root), Ok(real_repo)) = (root.canonicalize(), repo.canonicalize()) else {
+                return Err(missing());
+            };
+            if !real_root.starts_with(&real_repo) {
+                return Err(bad(format!(
+                    "{:?} in {url} leads outside the repository",
                     subdir.as_deref().unwrap_or_default()
                 )));
             }
-            copy_tree(&root, &dir, 0).map_err(io)?;
+            if !real_root.is_dir() {
+                return Err(missing());
+            }
+            copy_tree(&real_root, &dir, Links::Skip, 0).map_err(io)?;
             let _ = remove_tree(&repo);
             commit
         }
@@ -599,6 +663,14 @@ pub(crate) fn write_project(worktree: &Path, enabled: &[String]) -> Result<(), P
         }
     }
     let path = worktree.join(vibe_plugin::PROJECT_PLUGINS_PATH);
+    // A file that doesn't read (edited by hand) is the user's to fix: never
+    // overwrite it.
+    if let Err(e) = vibe_plugin::enabled_for(worktree) {
+        return Err((
+            ErrorCode::Conflict,
+            format!("{e}; fix or delete the file first"),
+        ));
+    }
     if names.is_empty() && !path.exists() {
         return Ok(());
     }
@@ -828,6 +900,18 @@ mod tests {
         );
         assert!(parse_source("https://x/r#main:../up").is_err());
         assert!(parse_source("https://x/r#--upload-pack=x").is_err());
+        // GitHub links get the same checks.
+        assert!(parse_source("https://github.com/o/r/tree/--upload-pack=x/p").is_err());
+        assert!(parse_source("https://github.com/o/r/tree/main/../x").is_err());
+        assert!(parse_source("https://github.com/o/r/tree/main/a/../../x").is_err());
+        assert_eq!(
+            parse_source("https://github.com/o/r/tree/main").unwrap(),
+            Source::Git {
+                url: "https://github.com/o/r.git".into(),
+                reference: Some("main".into()),
+                subdir: None,
+            }
+        );
         assert!(parse_source("relative/folder").is_err());
         assert!(parse_source("").is_err());
         let tmp = tempfile::tempdir().unwrap();
@@ -836,6 +920,64 @@ mod tests {
             Source::Folder(tmp.path().to_path_buf())
         );
         assert!(parse_source(&tmp.path().join("nope").to_string_lossy()).is_err());
+        // An existing folder wins over the '#' and '@' syntax.
+        let odd = tmp.path().join("me@host:x#main");
+        std::fs::create_dir_all(&odd).unwrap();
+        assert_eq!(
+            parse_source(&odd.to_string_lossy()).unwrap(),
+            Source::Folder(odd.clone())
+        );
+    }
+
+    /// A cloned repository's symlinks never bring host files into the
+    /// plugin, and a subfolder that is a link out of the clone is refused.
+    #[cfg(unix)]
+    #[test]
+    fn git_symlinks_out_of_the_clone_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("id_rsa"), "KEY").unwrap();
+
+        let repo = tmp.path().join("repo");
+        let plugin = repo.join("plugins/hello");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.toml"), HELLO).unwrap();
+        symlink("/", plugin.join("root")).unwrap();
+        symlink(&secret, plugin.join("ssh")).unwrap();
+        symlink(secret.join("id_rsa"), plugin.join("key")).unwrap();
+        symlink("plugin.toml", plugin.join("inside-link")).unwrap();
+        // A whole "plugin" folder that is a link out of the repository.
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("plugin.toml"), HELLO).unwrap();
+        std::fs::write(outside.join("stolen"), "x").unwrap();
+        symlink(&outside, repo.join("escape")).unwrap();
+        sh_git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        sh_git(&repo, &["add", "."]);
+        sh_git(&repo, &["commit", "--quiet", "-m", "links"]);
+
+        let plugins = tmp.path().join("plugins");
+        let source = format!("{}#main:plugins/hello", file_url(&repo));
+        install_in(&git(), &plugins, &source).unwrap();
+        let dir = plugins.join("hello");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![SOURCE_FILE.to_string(), "plugin.toml".into()]);
+
+        let (code, msg) = install_in(
+            &git(),
+            &plugins,
+            &format!("{}#main:escape", file_url(&repo)),
+        )
+        .unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidRequest);
+        assert!(msg.contains("outside the repository"), "{msg}");
+        assert!(!plugins.join("hello/stolen").exists());
     }
 
     #[test]
@@ -1021,6 +1163,15 @@ mod tests {
         assert_eq!(
             write_project(wt, &["../x".into()]).unwrap_err().0,
             ErrorCode::InvalidRequest
+        );
+
+        // A broken hand-edited file is left alone.
+        std::fs::write(&path, "enabled = [\"a\"\nmine = 1\n").unwrap();
+        let (code, msg) = write_project(wt, &["hello".into()]).unwrap_err();
+        assert_eq!(code, ErrorCode::Conflict, "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "enabled = [\"a\"\nmine = 1\n"
         );
     }
 

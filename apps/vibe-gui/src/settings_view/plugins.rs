@@ -300,7 +300,8 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let busy = self.plugins.busy.as_deref() == Some(project.project_id.as_str());
-        let any_busy = self.plugins.busy.is_some();
+        // A .vibe/plugins.toml that doesn't read is left for the user to fix.
+        let any_busy = self.plugins.busy.is_some() || project.error.is_some();
         let mut toggles = v_flex().gap_1();
         for (pix, p) in installed.iter().filter(|p| p.error.is_none()).enumerate() {
             let on = project.enabled.contains(&p.name);
@@ -400,7 +401,9 @@ impl SettingsView {
                     .child(project.name.clone()),
             )
             .when_some(project.error.clone(), |el, e| {
-                el.child(div().text_xs().text_color(theme.danger).child(e))
+                el.child(div().text_xs().text_color(theme.danger).child(format!(
+                    "{e} Fix or delete the file to change plugins here."
+                )))
             })
             .when(!project.suggested.is_empty(), |el| el.child(hints))
             .when(nothing, |el| {
