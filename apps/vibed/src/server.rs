@@ -394,6 +394,13 @@ impl Server {
         })
         .await??;
 
+        // The plugins shipped next to this vibed (e.g. Unity), installed
+        // once; projects still enable them themselves.
+        {
+            let dir = config.state_dir.join(crate::plugins::PLUGINS_DIR);
+            let _ = tokio::task::spawn_blocking(move || crate::plugins::seed_bundled(&dir)).await;
+        }
+
         let (updates, _) = broadcast::channel(UPDATES_CAPACITY);
         let (watcher, watch_events) = match vibe_watch::Watcher::new(WATCH_DEBOUNCE) {
             Ok((w, rx)) => (Some(w), Some(rx)),

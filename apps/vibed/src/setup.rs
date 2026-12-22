@@ -1658,7 +1658,7 @@ check = ["sh", "-c", "basename \"$VIBE_PLUGIN_DIR\""]
         assert_eq!(names, ["alpha", "gamma"]);
         // Each with the projects enabling it.
         assert_eq!(enabled[0].1, [a.clone(), b.clone()]);
-        assert_eq!(enabled[1].1, [a.clone()]);
+        assert_eq!(enabled[1].1, std::slice::from_ref(&a));
         let joined = projects_env(&enabled[0].1);
         assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), [a, b]);
     }

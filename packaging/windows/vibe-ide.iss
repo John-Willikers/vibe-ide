@@ -2,8 +2,8 @@
 ; Built by packaging/windows/package.sh, which passes:
 ;   /DAppVersion=0.1.0   the version (from Cargo)
 ;   /DStageDir=<dir>     a folder holding vibe-gui.exe, vibed.exe,
-;                        vibed-linux-x86_64, vibed-linux-aarch64 and
-;                        README.txt
+;                        vibed-linux-x86_64, vibed-linux-aarch64,
+;                        README.txt and plugins\
 ;   /DOutDir=<dir>       where VibeIDE-Setup-<version>-x86_64.exe goes
 ;
 ; Per-user install (no admin) into %LOCALAPPDATA%\Programs\Vibe IDE.
@@ -65,6 +65,13 @@ Source: "{#StageDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsource
 Source: "{#StageDir}\vibed-linux-x86_64"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\vibed-linux-aarch64"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
+; First-party plugins (Unity): vibed installs them from here on first start,
+; and updates its copy when an upgrade brings a new version.
+Source: "{#StageDir}\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+; An upgrade replaces the bundled plugins whole (no files left from the old one).
+Type: filesandordirs; Name: "{app}\plugins"
 
 [Icons]
 Name: "{userprograms}\Vibe IDE"; Filename: "{app}\vibe-gui.exe"; WorkingDir: "{app}"

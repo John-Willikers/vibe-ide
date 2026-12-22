@@ -635,6 +635,128 @@ pub(crate) fn remove_in(plugins_dir: &Path, name: &str) -> Result<(), PluginsErr
     Ok(())
 }
 
+/// The plugins shipped with Vibe IDE (`plugins/` in the repository): a
+/// `plugins` folder next to the `vibed` executable (Windows installer,
+/// portable zip, Linux tarball), or `Contents/Resources/plugins` in the
+/// macOS app.
+pub(crate) fn bundled_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [
+        dir.join(PLUGINS_DIR),
+        dir.join("..").join("Resources").join(PLUGINS_DIR),
+    ]
+    .into_iter()
+    .find(|d| d.is_dir())
+}
+
+/// In the plugins folder: the bundled plugins already installed once, one
+/// name per line (a plain file, which [`PluginSet::scan`] skips).
+const BUNDLED_FILE: &str = ".bundled";
+
+/// Install the bundled plugins of `bundled` into `plugins_dir`, as if the
+/// user installed each from its folder: a plugin the first time this
+/// daemon sees it (removing it later keeps it removed), and again when a
+/// copy installed from the bundle has another version than the bundle
+/// (Vibe IDE was upgraded). Installing doesn't enable anything: projects
+/// still opt in. Returns what it did, one line each.
+pub(crate) fn seed_bundled_in(git: &Git, plugins_dir: &Path, bundled: &Path) -> Vec<String> {
+    let mut done = Vec::new();
+    let Ok(entries) = std::fs::read_dir(bundled) else {
+        return done;
+    };
+    let record = plugins_dir.join(BUNDLED_FILE);
+    let mut seen: Vec<String> = std::fs::read_to_string(&record)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let seen_before = seen.clone();
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        // No `..` (macOS: `Contents/MacOS/../Resources`), and no `\\?\`
+        // (Windows canonical paths) in the source Settings shows.
+        let dir = match dir.canonicalize() {
+            Ok(c) => match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+                Some(s) if !s.starts_with("UNC\\") => PathBuf::from(s),
+                _ => c,
+            },
+            Err(_) => dir,
+        };
+        let plugin = match Plugin::load(&dir) {
+            Ok(p) => p,
+            Err(e) => {
+                done.push(format!("bundled plugin {} is broken: {e}", dir.display()));
+                continue;
+            }
+        };
+        let name = plugin.name().to_string();
+        let source = dir.to_string_lossy().into_owned();
+        let target = plugins_dir.join(&name);
+        let result = if target.exists() {
+            let ours = read_source(&target).is_some_and(|r| r.source == source);
+            let version = Plugin::load(&target).ok().map(|p| p.manifest.version);
+            if ours && version.as_deref() != Some(plugin.manifest.version.as_str()) {
+                update_in(git, plugins_dir, &name).map(|()| {
+                    format!(
+                        "updated bundled plugin {name} to {}",
+                        plugin.manifest.version
+                    )
+                })
+            } else {
+                Ok(String::new())
+            }
+        } else if !seen.contains(&name) {
+            std::fs::create_dir_all(plugins_dir)
+                .map_err(|e| (ErrorCode::Io, e.to_string()))
+                .and_then(|()| install_in(git, plugins_dir, &source))
+                .map(|_| {
+                    format!(
+                        "installed bundled plugin {name} {}",
+                        plugin.manifest.version
+                    )
+                })
+        } else {
+            Ok(String::new())
+        };
+        match result {
+            Ok(line) if !line.is_empty() => done.push(line),
+            Ok(_) => {}
+            Err((_, e)) => done.push(format!("bundled plugin {name}: {e}")),
+        }
+        if !seen.contains(&name) {
+            seen.push(name);
+        }
+    }
+    if seen != seen_before {
+        let _ = std::fs::write(&record, seen.join("\n") + "\n");
+    }
+    done
+}
+
+/// [`seed_bundled_in`] for the daemon's plugins folder, at start (no
+/// clients yet, so nothing to push).
+pub(crate) fn seed_bundled(plugins_dir: &Path) {
+    let Some(bundled) = bundled_dir() else {
+        return;
+    };
+    // Folder sources only: git isn't run.
+    let git = Git {
+        program: PathBuf::from("git"),
+        path: None,
+    };
+    for line in seed_bundled_in(&git, plugins_dir, &bundled) {
+        eprintln!("vibed: {line}");
+    }
+}
+
 /// The text of a project's `.vibe/plugins.toml` enabling `enabled`.
 pub(crate) fn project_file_text(enabled: &[String]) -> String {
     let names: Vec<String> = enabled.iter().map(|n| format!("{n:?}")).collect();
@@ -1196,5 +1318,92 @@ mod tests {
         let p = project_plugins(&set, "p", "proj", &wt);
         assert!(p.suggested.is_empty());
         assert_eq!(p.enabled, vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn bundled_plugins_install_once_and_follow_upgrades() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled = tmp.path().join("bundled");
+        let src = bundled.join("hello");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), HELLO).unwrap();
+        std::fs::create_dir_all(bundled.join("broken")).unwrap();
+        let plugins = tmp.path().join("state/plugins");
+
+        // First start: installed (from the bundle's folder).
+        let done = seed_bundled_in(&git(), &plugins, &bundled);
+        assert!(
+            done.iter()
+                .any(|l| l == "installed bundled plugin hello 0.1.0"),
+            "{done:?}"
+        );
+        assert!(done.iter().any(|l| l.contains("broken")), "{done:?}");
+        let set = PluginSet::scan(&plugins);
+        assert_eq!(set.plugins.len(), 1, "{set:?}");
+        assert!(
+            set.broken.is_empty(),
+            "the record file isn't a plugin: {set:?}"
+        );
+        let source = src.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(read_source(&plugins.join("hello")).unwrap().source, source);
+
+        // Same version: nothing to do.
+        assert!(
+            seed_bundled_in(&git(), &plugins, &bundled)
+                .iter()
+                .all(|l| l.contains("broken"))
+        );
+
+        // An upgrade ships a new version: the copy follows.
+        std::fs::write(src.join("plugin.toml"), HELLO.replace("0.1.0", "0.2.0")).unwrap();
+        let done = seed_bundled_in(&git(), &plugins, &bundled);
+        assert!(
+            done.iter()
+                .any(|l| l == "updated bundled plugin hello to 0.2.0"),
+            "{done:?}"
+        );
+        assert_eq!(
+            PluginSet::scan(&plugins).plugins[0].manifest.version,
+            "0.2.0"
+        );
+
+        // Removed by the user: stays removed.
+        remove_in(&plugins, "hello").unwrap();
+        seed_bundled_in(&git(), &plugins, &bundled);
+        assert!(!plugins.join("hello").exists());
+
+        // A plugin of that name from elsewhere is left alone.
+        let other = tmp.path().join("other-state/plugins");
+        let mine = tmp.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("plugin.toml"), HELLO.replace("0.1.0", "9.0.0")).unwrap();
+        install_in(&git(), &other, &mine.to_string_lossy()).unwrap();
+        seed_bundled_in(&git(), &other, &bundled);
+        assert_eq!(PluginSet::scan(&other).plugins[0].manifest.version, "9.0.0");
+    }
+
+    /// `plugins/unity` installs like any folder (what the installers ship).
+    #[test]
+    fn the_unity_plugin_installs_from_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let plugins = tmp.path().join("plugins");
+        let done = seed_bundled_in(&git(), &plugins, &repo_plugins);
+        assert!(
+            done.iter()
+                .any(|l| l.starts_with("installed bundled plugin unity ")),
+            "{done:?}"
+        );
+        let set = PluginSet::scan(&plugins);
+        assert!(set.broken.is_empty(), "{set:?}");
+        let unity = set.get("unity").unwrap();
+        assert!(unity.dir.join("scripts/unity.ps1").is_file());
+        assert!(
+            unity
+                .claude_plugin_dir()
+                .unwrap()
+                .join(".mcp.json")
+                .is_file()
+        );
     }
 }

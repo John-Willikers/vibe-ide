@@ -25,6 +25,8 @@ cp "$linux/vibed-linux-x86_64" "$stage/vibed"
 cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$stage/"
 cp "$root/packaging/README.txt" "$root/packaging/linux/vibe-ide.desktop" "$root/packaging/linux/install.sh" "$stage/"
 cp "$root/assets/icon/png/vibe-ide-256.png" "$stage/vibe-ide.png"
+# First-party plugins (Unity): vibed installs them from here on first start.
+cp -R "$root/plugins" "$stage/plugins"
 chmod 755 "$stage"/vibe-gui "$stage"/vibed* "$stage/install.sh"
 chmod 644 "$stage"/*.so 2>/dev/null || true
 chmod 644 "$stage"/README.txt "$stage"/vibe-ide.desktop "$stage"/vibe-ide.png

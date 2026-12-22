@@ -27,6 +27,8 @@ done
 cp "$linux/vibed-linux-x86_64" "$linux/vibed-linux-aarch64" "$stage/"
 # Notepad wants CRLF.
 sed 's/$/\r/' "$root/packaging/README.txt" > "$stage/README.txt"
+# First-party plugins (Unity): vibed installs them from here on first start.
+cp -R "$root/plugins" "$stage/plugins"
 
 (cd "$dist/stage" && 7z a -tzip "$dist/$name-portable.zip" "$name" >/dev/null)
 
