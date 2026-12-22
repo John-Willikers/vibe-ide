@@ -179,6 +179,11 @@ struct Proc {
     /// `result` first).
     held: Vec<ChatEvent>,
     next_request: u64,
+    /// Between a turn's `system/init` and its `result`.
+    in_turn: bool,
+    /// Background agents running (they outlive the turn that launched
+    /// them): the session stays Working until they are done.
+    background_agents: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -211,8 +216,9 @@ impl ChatRuntime {
         })
     }
 
-    /// `Working` while a turn runs, else `Idle` (also with no process:
-    /// the next message starts one).
+    /// `Working` while a turn runs or background agents it launched still
+    /// do, else `Idle` (also with no process: the next message starts
+    /// one).
     pub fn status(&self) -> SessionStatus {
         lock(&self.inner).status.clone()
     }
@@ -477,6 +483,8 @@ impl ChatRuntime {
             stopping: false,
             held: Vec::new(),
             next_request: 0,
+            in_turn: false,
+            background_agents: 0,
         });
         inner.launch = Some(launch.clone());
         drop(inner);
@@ -557,6 +565,8 @@ impl ChatRuntime {
             // A turn starting after the previous result: a queued message's,
             // or one Claude started itself.
             let queued_turn;
+            // Nothing runs any more: no turn, no background agent.
+            let all_done;
             {
                 let mut guard = lock(&self.inner);
                 let inner = &mut *guard;
@@ -573,7 +583,20 @@ impl ChatRuntime {
                     }
                     proc.init_seen = true;
                     proc.pending.clear();
+                    proc.in_turn = true;
                 }
+                if info.result {
+                    proc.in_turn = false;
+                }
+                let agents_before = proc.background_agents;
+                if let Some(n) = info.background_agents {
+                    proc.background_agents = n;
+                }
+                // Done when the turn ends with no agent left, or the last
+                // agent finishes after it ended.
+                all_done = !proc.in_turn
+                    && proc.background_agents == 0
+                    && (info.result || agents_before > 0);
                 if !proc.init_seen {
                     proc.held.append(&mut emit);
                     continue;
@@ -588,7 +611,7 @@ impl ChatRuntime {
             if let Err(e) = self.record(emit) {
                 eprintln!("vibe-core: chat log of {}: {e}", self.session_id);
             }
-            if info.result {
+            if all_done {
                 self.set_status(SessionStatus::Idle);
             } else if queued_turn {
                 self.set_status(SessionStatus::Working);
@@ -1424,6 +1447,54 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         wait_status(&rt, SessionStatus::Working);
         assert_eq!(lock(&rt.inner).unanswered, 1);
+        rt.stop().unwrap();
+    }
+
+    const AGENTS_1: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent"}]}"#;
+    const AGENTS_0: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#;
+    const SHELL_1: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}]}"#;
+
+    #[test]
+    fn background_agents_keep_the_session_working_after_the_turn() {
+        // A swarm: the turn launches background agents and ends; they keep
+        // working, and the session with them, until the last one is done.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let script = format!(
+            "read -r l\necho '{INIT}'\necho '{AGENTS_1}'\necho '{RESULT}'\nread -r l\necho '{AGENTS_0}'\nwhile read -r l; do :; done"
+        );
+        rt.start(&fake(dir.path(), &script)).unwrap();
+        rt.send("swarm").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&rt.inner).last_result.is_none() {
+            assert!(Instant::now() < deadline, "no result");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(rt.status(), SessionStatus::Working);
+        assert!(rt.turn_active());
+        // The fake reports the agents done on its next line.
+        lock(&rt.inner)
+            .proc
+            .as_ref()
+            .and_then(|p| p.input.clone())
+            .unwrap()
+            .try_send("go\n".into())
+            .unwrap();
+        wait_status(&rt, SessionStatus::Idle);
+        rt.stop().unwrap();
+    }
+
+    #[test]
+    fn background_shells_dont_keep_the_session_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let script = format!(
+            "read -r l\necho '{INIT}'\necho '{SHELL_1}'\necho '{RESULT}'\nwhile read -r l; do :; done"
+        );
+        rt.start(&fake(dir.path(), &script)).unwrap();
+        rt.send("serve").unwrap();
+        wait_status(&rt, SessionStatus::Idle);
         rt.stop().unwrap();
     }
 

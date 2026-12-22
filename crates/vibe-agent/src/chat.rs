@@ -20,6 +20,9 @@
 //! `error_during_execution`, without `message_stop`; the process keeps
 //! serving. A `rate_limit_event` (the account's plan limits, after a
 //! request) is no chat event: it comes back as [`LineInfo::rate_limit`].
+//! Background agents outlive the turn that launched them: each change to
+//! the set running comes as `system/background_tasks_changed` with the
+//! whole list ([`LineInfo::background_agents`]).
 
 use std::collections::HashSet;
 
@@ -55,6 +58,9 @@ pub struct LineInfo {
     pub result: bool,
     /// `rate_limit_event`: the account's plan limits.
     pub rate_limit: Option<RateLimit>,
+    /// `system/background_tasks_changed`: how many background agents run
+    /// now (shells such as a dev server don't count).
+    pub background_agents: Option<usize>,
 }
 
 /// A `rate_limit_event`: the account's plan limits after a request.
@@ -177,6 +183,21 @@ impl StreamParser {
             Some("compact_boundary") => out.push(ChatEvent::Status {
                 text: "Conversation compacted".into(),
             }),
+            // The whole list of background tasks, after any change. Agents
+            // (`local_agent`, and the like) keep working after the turn
+            // that launched them ends.
+            Some("background_tasks_changed") => {
+                let tasks = v.get("tasks").and_then(Value::as_array);
+                info.background_agents = Some(tasks.map_or(0, |t| {
+                    t.iter()
+                        .filter(|t| {
+                            t.get("task_type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|k| k.contains("agent") || k.contains("workflow"))
+                        })
+                        .count()
+                }));
+            }
             _ => {}
         }
     }
@@ -1030,6 +1051,21 @@ mod tests {
                 resets_at: Some(5)
             }]
         );
+    }
+
+    #[test]
+    fn background_tasks_changed_counts_agents() {
+        // Claude Code 2.1.280, a background agent and a background shell.
+        let mut p = StreamParser::new();
+        let line = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a6279f69323e29958","task_type":"local_agent","description":"Background test agent"},{"task_id":"b1","task_type":"local_bash","description":"npm run dev"}],"uuid":"u","session_id":"s"}"#;
+        let (events, info) = p.feed(line);
+        assert!(events.is_empty());
+        assert_eq!(info.background_agents, Some(1));
+        let done = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"u","session_id":"s"}"#;
+        assert_eq!(p.feed(done).1.background_agents, Some(0));
+        // Other lines leave the count alone.
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"a1","task_type":"local_agent"}"#;
+        assert_eq!(p.feed(started).1.background_agents, None);
     }
 
     #[test]
