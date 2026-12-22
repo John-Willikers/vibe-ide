@@ -36,13 +36,12 @@ pub const SESSION_WORK_ROOT: &str = "/s";
 
 /// Where a session's commands run: its worktree under a path of its own.
 ///
-/// Every session of a project shares the cache's cargo target dir, and
-/// cargo decides a local crate is fresh by its *path* and file mtimes. Had
-/// every session built from `/work`, a session whose files are older than
-/// another session's last build would reuse that session's artifacts
-/// (stale code, baffling compile errors). A per-session path gives each
-/// session's workspace crates their own artifacts, while registry
-/// dependencies stay shared.
+/// Every session of a project shares the cache's cargo target dir. Newer
+/// cargo names workspace crates' artifacts by their path relative to the
+/// workspace, so this path alone no longer keeps sessions' crates apart;
+/// it identifies the tree that built last for
+/// [`crate::modules::CARGO_TREE_GUARD`], which makes cargo rebuild them
+/// when another session built in between.
 pub fn session_work_dir(session_id: &str) -> String {
     format!("{SESSION_WORK_ROOT}/{session_id}")
 }
