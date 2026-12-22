@@ -417,6 +417,9 @@ impl Workspace {
             return;
         }
         self.check_attention(&id, before.as_ref(), cx);
+        if files_moved {
+            self.merge_panel_session_changed(&id, cx);
+        }
         if ended {
             self.clock.forget(&id);
             self.forget_session(&id, cx);

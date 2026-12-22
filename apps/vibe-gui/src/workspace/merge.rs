@@ -104,6 +104,8 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| p.session_id == session_id)
         {
+            // Already open: look again (there may be new work).
+            self.load_merge_preview(cx);
             return;
         }
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
@@ -131,6 +133,19 @@ impl Workspace {
         });
         self.load_merge_preview(cx);
         cx.notify();
+    }
+
+    /// The session's files changed: if the panel shows it as merged, look
+    /// again; new work makes it mergeable again.
+    pub(super) fn merge_panel_session_changed(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let stale = self
+            .merge_panel
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id && p.merged() && !p.busy && !p.ending);
+        if stale {
+            log::info!("merge panel: session {session_id} changed after its merge; re-checking");
+            self.load_merge_preview(cx);
+        }
     }
 
     pub(super) fn close_merge_panel(&mut self, cx: &mut Context<Self>) {
@@ -203,9 +218,23 @@ impl Workspace {
             self.known_prs
                 .insert(preview.session_id.clone(), url.clone());
         }
+        log::info!(
+            "merge preview {}: {} ahead, {} uncommitted, merged {}, new since merge {}, clean {}",
+            preview.branch,
+            preview.ahead_commits,
+            preview.uncommitted_files,
+            preview.merged,
+            preview.merged_before,
+            preview.clean
+        );
         let Some(p) = self.panel_mut(id) else { return };
         p.loading = false;
         p.error = None;
+        // Shown as merged, but there's new work: back to the form.
+        if p.merged() && !preview.merged && !preview.nothing_to_merge {
+            p.stage = Stage::Form;
+            p.conflicts.clear();
+        }
         p.strategy = rules::initial_strategy(&preview);
         let body = preview.suggested_body.clone();
         let existing_pr = preview.pr_url.clone();
