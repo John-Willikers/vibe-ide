@@ -353,6 +353,11 @@ impl Runtime {
         lock(&self.proc).running.is_some()
     }
 
+    /// The running agent's pid (`None` while none runs, or once it exited).
+    pub fn agent_pid(&self) -> Option<u32> {
+        lock(&self.proc).running.as_ref().and_then(|r| r.pid)
+    }
+
     /// Set the status a running agent reported (through its hooks). Ignored
     /// while no process runs, so a late hook can't hide an exit. True if
     /// the status changed.

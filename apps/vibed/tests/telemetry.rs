@@ -7,7 +7,8 @@
 //! `--settings` file the daemon passed it (so that path is tested too),
 //! prints `READY`, then executes one line of PTY input at a time: a JSON
 //! line is piped into the hook, `sh:<cmd>` runs a shell command in the
-//! worktree. Run as `<agent> -p ...` (the title fallback) it checks the
+//! worktree, `bg:<script>` starts `sh -c <script>` in the background (as
+//! Claude Code starts a background Bash shell). Run as `<agent> -p ...` (the title fallback) it checks the
 //! hardening flags, reads the prompt from stdin and prints a title.
 #![cfg(unix)]
 
@@ -47,6 +48,7 @@ echo "READY:$HOOK:$VIBE_SESSION_ID"
 while IFS= read -r line; do
   case "$line" in
     sh:*) sh -c "${line#sh:}" ;;
+    bg:*) sh -c "${line#bg:}" & ;;
     *) printf '%s' "$line" | $HOOK ;;
   esac
   echo "DONE"
@@ -706,6 +708,79 @@ async fn overlapping_bash_is_uncertain() {
         panic!("expected Sessions");
     };
     assert_eq!(list[0].title, None);
+    drop(c);
+    daemon.shutdown().await;
+}
+
+async fn status_now(c: &Client, sid: &str) -> SessionStatus {
+    let ServerMsg::Sessions(list) = c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Sessions");
+    };
+    list.into_iter().find(|s| s.id == sid).unwrap().status
+}
+
+/// A turn that ends with a background shell running is Standby; when the
+/// shell exits and no further hook comes, the daemon's liveness check
+/// moves the session to Idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standby_ends_when_the_background_shell_exits_without_a_hook() {
+    let dirs = Dirs::new(false);
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon, "fake").await;
+    let sid = info.id.clone();
+    let wt = PathBuf::from(&info.worktree_path);
+    let tr = dirs.transcript();
+    w.output("READY:").await;
+    // Claude Code's wrapper script shape (`eval '<cmd>' && pwd -P >| …-cwd`),
+    // running until `stop` exists.
+    let stop = dirs.tmp.path().join("stop");
+    let cwd_file = dirs.tmp.path().join("claude-t1-cwd");
+    send_line(
+        &c,
+        &sid,
+        &format!(
+            "bg:eval 'while [ ! -e {} ]; do sleep 0.1; done' < /dev/null && pwd -P >| {}",
+            stop.display(),
+            cwd_file.display()
+        ),
+    )
+    .await;
+    send_line(
+        &c,
+        &sid,
+        &hook(
+            "UserPromptSubmit",
+            &wt,
+            &tr,
+            json!({"prompt": "run the dev server"}),
+            None,
+        ),
+    )
+    .await;
+    w.until("working", |s| s.status == SessionStatus::Working)
+        .await;
+    let tasks = json!({"background_tasks": [
+        {"id": "b1", "type": "shell", "status": "running", "command": "npm run dev"}
+    ]});
+    send_line(&c, &sid, &hook("Stop", &wt, &tr, tasks, None)).await;
+    w.until("standby", |s| {
+        s.status == SessionStatus::Standby { shells: 1 }
+    })
+    .await;
+    // A liveness check sees the shell running: still Standby.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        status_now(&c, &sid).await,
+        SessionStatus::Standby { shells: 1 }
+    );
+    // The shell exits; Claude sends nothing.
+    std::fs::write(&stop, "").unwrap();
+    w.until("idle", |s| s.status == SessionStatus::Idle).await;
+    assert!(cwd_file.exists(), "the shell ran to its end");
     drop(c);
     daemon.shutdown().await;
 }

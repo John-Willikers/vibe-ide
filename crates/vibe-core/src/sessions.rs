@@ -1350,6 +1350,13 @@ impl SessionManager {
         })
     }
 
+    /// The pid of the session's terminal agent, while one runs (`None` in
+    /// the chat view: its runtime reports background shells itself).
+    pub fn terminal_agent_pid(&self, session_id: &str) -> Result<Option<u32>> {
+        let s = self.session(session_id)?;
+        Ok(if s.chat_view() { None } else { s.rt.agent_pid() })
+    }
+
     /// Set (and persist) the session's title. True if it changed.
     pub fn set_title(&self, session_id: &str, title: &str) -> Result<bool> {
         let s = self.session(session_id)?;
