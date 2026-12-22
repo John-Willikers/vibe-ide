@@ -1245,6 +1245,20 @@ suggest = "Build"
         for name in ["pipeline", "git-setup"] {
             plan(by(name), Shell::Cmd, wt);
         }
+
+        // The `unity-project` skill's run.toml example is valid: Claude
+        // copies it.
+        let skill =
+            std::fs::read_to_string(dir.join("claude/skills/unity-project/SKILL.md")).unwrap();
+        let section = &skill[skill.find("## Run targets").unwrap()..];
+        let start = section.find("```toml\n").unwrap() + "```toml\n".len();
+        let example = &section[start..start + section[start..].find("```").unwrap()];
+        let targets = parse(example).unwrap().targets;
+        assert!(targets.len() >= 6, "{example}");
+        for t in &targets {
+            plan(t, Shell::Posix, "/home/me/My Game");
+            plan(t, Shell::Cmd, wt);
+        }
     }
 
     #[test]
