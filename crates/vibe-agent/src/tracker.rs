@@ -23,6 +23,9 @@
 //!   (except Claude's idle reminder while already Idle); `Stop` and
 //!   `SessionStart` -> Idle (a session started with a prompt goes Working
 //!   right after, on that prompt's `UserPromptSubmit`).
+//!   Background agents outlive the turn that launched them: a main `Stop`
+//!   while some still run (its `background_tasks`) keeps the session
+//!   Working, until the `SubagentStop` of the last one ([`Tracker::next_status`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -105,6 +108,12 @@ pub struct Tracker {
     /// Bash calls in flight, by `tool_use_id`.
     bash: BTreeMap<String, BashRun>,
     touched: BTreeMap<String, Touched>,
+    /// Background agents still running, as of the last main `Stop` (less
+    /// the ones stopped since).
+    background: BTreeSet<String>,
+    /// The main agent's turn is over (its `Stop`, and no prompt or main
+    /// tool call since).
+    main_done: bool,
 }
 
 /// Map a hook to the session status it implies, if any.
@@ -147,6 +156,55 @@ impl Tracker {
             editing: BTreeMap::new(),
             bash: BTreeMap::new(),
             touched,
+            background: BTreeSet::new(),
+            main_done: false,
+        }
+    }
+
+    /// The status `hook` moves a session in `current` to, if it changes:
+    /// [`next_status`], except while background agents outlive the main
+    /// turn (see [`apply`](Self::apply), which must have seen `hook`).
+    pub fn next_status(&self, current: &SessionStatus, hook: &Hook) -> Option<SessionStatus> {
+        let swarming = self.main_done && !self.background.is_empty();
+        match hook.kind {
+            HookKind::Stop if hook.agent.is_main() && swarming => {
+                (*current != SessionStatus::Working).then_some(SessionStatus::Working)
+            }
+            // The last background agent is done, after the main turn.
+            HookKind::SubagentStop
+                if self.main_done
+                    && self.background.is_empty()
+                    && *current == SessionStatus::Working =>
+            {
+                Some(SessionStatus::Idle)
+            }
+            // Claude's idle reminder: the main agent waits, the swarm doesn't.
+            HookKind::Notification
+                if swarming && hook.notification_type.as_deref() == Some("idle_prompt") =>
+            {
+                None
+            }
+            _ => next_status(current, hook),
+        }
+    }
+
+    /// Follow the main turn and the background agents outliving it.
+    fn track_background(&mut self, hook: &Hook) {
+        match hook.kind {
+            HookKind::SessionStart => {
+                self.background.clear();
+                self.main_done = true;
+            }
+            HookKind::Stop if hook.agent.is_main() => {
+                self.background = hook.background_agents.clone().unwrap_or_default();
+                self.main_done = true;
+            }
+            HookKind::SubagentStop => {
+                self.background.remove(&hook.agent.id);
+            }
+            HookKind::UserPromptSubmit => self.main_done = false,
+            HookKind::PreToolUse if hook.agent.is_main() => self.main_done = false,
+            _ => {}
         }
     }
 
@@ -188,6 +246,7 @@ impl Tracker {
     /// [`snapshot_need`](Self::snapshot_need) asked for (`None` if it
     /// couldn't be read: that Bash run is then not attributed).
     pub fn apply(&mut self, hook: &Hook, snapshot: Option<BashSnapshot>) -> Outcome {
+        self.track_background(hook);
         let mut out = Outcome::default();
         let id = hook.tool_use_id.clone().unwrap_or_default();
         let agent = hook.agent.clone();
@@ -394,6 +453,113 @@ mod tests {
 
     fn snap(entries: &[(&str, u64)]) -> Snapshot {
         entries.iter().map(|(p, s)| (p.to_string(), *s)).collect()
+    }
+
+    /// Apply `h` and move `status` as the daemon does.
+    fn step(t: &mut Tracker, status: &mut SessionStatus, h: Hook) {
+        t.apply(&h, None);
+        if let Some(next) = t.next_status(status, &h) {
+            *status = next;
+        }
+    }
+
+    /// A main `Stop` with these background tasks (Claude Code 2.1.280).
+    fn stop_with(tasks: Value) -> Hook {
+        hook(
+            json!({"hook_event_name": "Stop", "background_tasks": tasks}),
+            None,
+        )
+    }
+
+    #[test]
+    fn background_agents_keep_the_session_working_after_the_turn() {
+        use SessionStatus::*;
+        let mut t = tracker();
+        let mut st = Idle;
+        step(
+            &mut t,
+            &mut st,
+            hook(
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "swarm"}),
+                None,
+            ),
+        );
+        step(&mut t, &mut st, pre("Agent", "t1", None, None));
+        step(
+            &mut t,
+            &mut st,
+            hook(json!({"hook_event_name": "SubagentStart"}), Some("a1")),
+        );
+        step(
+            &mut t,
+            &mut st,
+            hook(json!({"hook_event_name": "SubagentStart"}), Some("a2")),
+        );
+        // The turn ends while both agents (and a dev server) run.
+        let running = |id: &str| json!({"id": id, "type": "subagent", "status": "running"});
+        step(
+            &mut t,
+            &mut st,
+            stop_with(
+                json!([running("a1"), running("a2"), {"id": "b1", "type": "shell", "status": "running"}]),
+            ),
+        );
+        assert_eq!(st, Working);
+        // Claude's idle reminder doesn't ask for input while they work.
+        let idle = hook(
+            json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"}),
+            None,
+        );
+        step(&mut t, &mut st, idle.clone());
+        assert_eq!(st, Working);
+        step(&mut t, &mut st, pre("Bash", "t2", None, Some("a1")));
+        step(
+            &mut t,
+            &mut st,
+            hook(json!({"hook_event_name": "SubagentStop"}), Some("a1")),
+        );
+        assert_eq!(st, Working);
+        step(
+            &mut t,
+            &mut st,
+            hook(json!({"hook_event_name": "SubagentStop"}), Some("a2")),
+        );
+        assert_eq!(st, Idle);
+        // With nothing left in the background, the reminder is ignored as before.
+        step(&mut t, &mut st, idle);
+        assert_eq!(st, Idle);
+    }
+
+    #[test]
+    fn a_stop_with_no_background_agents_is_idle() {
+        use SessionStatus::*;
+        let mut t = tracker();
+        let mut st = Working;
+        // A foreground agent stopping mid-turn changes nothing.
+        step(&mut t, &mut st, pre("Agent", "t1", None, None));
+        step(
+            &mut t,
+            &mut st,
+            hook(json!({"hook_event_name": "SubagentStop"}), Some("a1")),
+        );
+        assert_eq!(st, Working);
+        step(
+            &mut t,
+            &mut st,
+            stop_with(json!([{"id": "b1", "type": "shell", "status": "running"}])),
+        );
+        assert_eq!(st, Idle);
+        // A turn Claude starts once agents are done ends Idle too, and an
+        // older list doesn't linger.
+        step(
+            &mut t,
+            &mut st,
+            stop_with(json!([{"id": "a1", "type": "subagent", "status": "running"}])),
+        );
+        assert_eq!(st, Working);
+        step(&mut t, &mut st, pre("Read", "t2", None, None));
+        step(&mut t, &mut st, stop_with(json!([])));
+        assert_eq!(st, Idle);
     }
 
     fn tracker() -> Tracker {

@@ -7,6 +7,7 @@
 //! `agent_type`; the main agent's carry neither (verified with Claude Code
 //! 2.1.280, see the foundation plan's spike results).
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -82,6 +83,28 @@ pub struct Hook {
     pub message: Option<String>,
     /// Claude's own session id (equals ours for sessions we started).
     pub claude_session_id: Option<String>,
+    /// `Stop` / `SubagentStop`: ids of the background agents still running
+    /// (`background_tasks`; shells such as a dev server left out). `None`
+    /// when the payload has no list.
+    pub background_agents: Option<BTreeSet<String>>,
+}
+
+/// Running agent tasks of a `background_tasks` list (Claude Code 2.1.280:
+/// `{"id", "type": "subagent", "status": "running", ...}`).
+fn background_agents(payload: &Value) -> Option<BTreeSet<String>> {
+    let tasks = payload.get("background_tasks")?.as_array()?;
+    Some(
+        tasks
+            .iter()
+            .filter(|t| {
+                t.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.contains("agent") || k.contains("workflow"))
+                    && t.get("status").and_then(Value::as_str) == Some("running")
+            })
+            .filter_map(|t| str_field(t, "id"))
+            .collect(),
+    )
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -139,6 +162,7 @@ impl Hook {
                 .or_else(|| str_field(payload, "type")),
             message: str_field(payload, "message"),
             claude_session_id: str_field(payload, "session_id"),
+            background_agents: background_agents(payload),
         })
     }
 
