@@ -17,12 +17,13 @@
 //! `{"session_id": "...", "token": "...", "payload": <stdin JSON>}`. The
 //! daemon answers `ok\n` once it has handled the record, then closes.
 //!
-//! Only std: this runs on every tool call, so it must start fast. `vibed`
+//! Only std (plus `vibe-ipc`'s blocking client): this runs on every tool call, so it must start fast. `vibed`
 //! calls [`run_and_exit`] first thing in `main`, before clap, tokio or the
 //! config. It is a subcommand of `vibed` (not its own binary) so that
 //! wherever `vibed` is installed or uploaded, the hook is too.
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -62,10 +63,7 @@ fn run() {
         return;
     };
     let record = encode(&session, &token, &payload);
-    #[cfg(unix)]
-    send(std::path::PathBuf::from(sock), &record);
-    #[cfg(not(unix))]
-    let _ = (sock, record);
+    send(Path::new(&sock), &record);
 }
 
 /// Stdin, or `None` if it is empty, unreadable or over [`MAX_PAYLOAD`]
@@ -120,16 +118,9 @@ fn json_string(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
-#[cfg(unix)]
-fn send(sock: std::path::PathBuf, record: &[u8]) {
-    use std::os::unix::net::UnixStream;
-    // std has no connect timeout for unix sockets: connect on a helper
-    // thread (a full backlog would block) and stop waiting after the limit.
-    let (tx, rx) = mpsc::channel();
-    let _ = thread::Builder::new().spawn(move || {
-        let _ = tx.send(UnixStream::connect(sock));
-    });
-    let Ok(Ok(mut stream)) = rx.recv_timeout(CONNECT_TIMEOUT) else {
+/// Write `record` to the hook socket at `sock` and wait for the ack.
+fn send(sock: &Path, record: &[u8]) {
+    let Ok(mut stream) = vibe_ipc::blocking::Stream::connect_timeout(sock, CONNECT_TIMEOUT) else {
         return;
     };
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -137,7 +128,7 @@ fn send(sock: std::path::PathBuf, record: &[u8]) {
     if stream.write_all(record).is_err() {
         return;
     }
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.shutdown_write();
     let mut ack = [0u8; 16];
     let _ = stream.read(&mut ack);
 }
