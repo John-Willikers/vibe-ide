@@ -30,9 +30,11 @@ use vibe_proto::{AgentRef, ClientMsg, FileScope, ServerMsg};
 
 use crate::backend::error_text;
 use crate::badges;
+use crate::diff_view::tone_color;
 use crate::logic::agents;
 use crate::logic::editor as edit;
-use crate::logic::explorer::{self as tree_logic, EditSlot, ExplorerTree, Row, Toggle};
+use crate::logic::explorer::{self as tree_logic, EditSlot, ExplorerTree, GitMarks, Row, Toggle};
+use crate::logic::files::FileTone;
 
 use super::Workspace;
 use super::dialogs::{DeleteDialog, Dialog};
@@ -528,7 +530,7 @@ impl Workspace {
         let root_loading = tree.is_none_or(|t| !t.is_loaded("") && t.is_loading(""));
         let root_error = tree.and_then(|t| t.root_error()).map(str::to_string);
         let open_path = self.open_path_in(&scope, cx);
-        // Telemetry for the selected session's worktree.
+        // Telemetry and git status for the shown session's worktree.
         let shown = match &scope {
             FileScope::Session { session_id } => self.sessions.iter().find(|s| &s.id == session_id),
             FileScope::Project { .. } => None,
@@ -537,6 +539,7 @@ impl Workspace {
             (FileScope::Session { .. }, Some(s)) => RowMarks {
                 agents: agents::by_path(&s.files),
                 editing: s.editing.iter().cloned().collect(),
+                git: GitMarks::new(&s.files),
             },
             _ => RowMarks::default(),
         });
@@ -650,6 +653,10 @@ impl Workspace {
                 active: theme.list_active,
                 danger: theme.danger,
                 editing: theme.warning,
+                added: tone_color(FileTone::Added, cx),
+                modified: tone_color(FileTone::Modified, cx),
+                deleted: tone_color(FileTone::Deleted, cx),
+                renamed: tone_color(FileTone::Renamed, cx),
             };
             let master = matches!(scope, FileScope::Project { .. });
             let slot = edit_slot.as_ref().map(|(s, ..)| *s);
@@ -981,6 +988,22 @@ struct RowColors {
     active: Hsla,
     danger: Hsla,
     editing: Hsla,
+    /// Git status tones (as [`tone_color`]).
+    added: Hsla,
+    modified: Hsla,
+    deleted: Hsla,
+    renamed: Hsla,
+}
+
+impl RowColors {
+    fn tone(&self, tone: FileTone) -> Hsla {
+        match tone {
+            FileTone::Added | FileTone::Untracked => self.added,
+            FileTone::Modified => self.modified,
+            FileTone::Deleted => self.deleted,
+            FileTone::Renamed => self.renamed,
+        }
+    }
 }
 
 /// Hook telemetry shown on explorer rows.
@@ -990,6 +1013,8 @@ struct RowMarks {
     agents: BTreeMap<String, (Vec<AgentRef>, bool)>,
     /// Files an agent is writing right now.
     editing: BTreeSet<String>,
+    /// What the session changed against its base.
+    git: GitMarks,
 }
 
 impl RowMarks {
@@ -1018,6 +1043,8 @@ fn render_row(
 ) -> AnyElement {
     let editing = marks.editing(&row.path, row.is_dir);
     let touched = (!row.is_dir).then(|| marks.agents.get(&row.path)).flatten();
+    let git = marks.git.get(&row.path, row.is_dir);
+    let name_color = git.map_or(c.fg, |(_, tone)| c.tone(tone));
     let indent = 8. + 14. * row.depth as f32;
     let active = open_path == Some(row.path.as_str());
     let chevron = if row.is_dir {
@@ -1066,7 +1093,14 @@ fn render_row(
         } else {
             c.muted.opacity(0.8)
         }))
-        .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(name_color)
+                .child(row.name.clone()),
+        )
         .when(editing, |el| {
             el.child(badges::editing_dot(("explorer-editing", ix), c.editing))
         })
@@ -1079,6 +1113,21 @@ fn render_row(
             ))
         })
         .when(row.loading, |el| el.child(Spinner::new().xsmall()))
+        // VS Code style: the status letter of a file, a dot on a folder.
+        .when_some(git, |el, (letter, tone)| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(10.))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.tone(tone))
+                    .child(match letter {
+                        Some(l) => SharedString::from(l.to_string()),
+                        None => SharedString::new_static("\u{25CF}"),
+                    }),
+            )
+        })
         .when_some(row.error.clone(), |el, e| {
             el.child(
                 div()
@@ -1102,6 +1151,7 @@ mod tests {
         let marks = RowMarks {
             agents: BTreeMap::new(),
             editing: ["src/a/b.rs".to_string(), "top.txt".to_string()].into(),
+            git: GitMarks::default(),
         };
         assert!(marks.editing("src", true));
         assert!(marks.editing("src/a", true));

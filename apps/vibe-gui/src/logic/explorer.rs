@@ -9,7 +9,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use vibe_proto::DirEntry;
+use vibe_proto::{ChangedFile, DirEntry};
+
+use super::files::{self, FileTone};
 
 /// One visible row of the explorer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,9 +294,111 @@ pub fn edit_slot(rows: &[Row], dir: Option<&str>, rename: Option<&str>) -> Optio
     })
 }
 
+/// Git status of explorer rows, VS Code style: a changed file gets its
+/// status letter and color; a folder takes the color of the most notable
+/// change below it (deleted files included, though they have no row).
+#[derive(Debug, Default)]
+pub struct GitMarks {
+    files: HashMap<String, (char, FileTone)>,
+    dirs: HashMap<String, FileTone>,
+}
+
+/// Which tone a folder shows when the files below it differ: an edit of
+/// existing code stands out over new files.
+fn tone_rank(tone: FileTone) -> u8 {
+    match tone {
+        FileTone::Modified => 4,
+        FileTone::Deleted => 3,
+        FileTone::Renamed => 2,
+        FileTone::Added => 1,
+        FileTone::Untracked => 0,
+    }
+}
+
+impl GitMarks {
+    pub fn new(changed: &[ChangedFile]) -> Self {
+        let mut marks = Self::default();
+        for f in changed {
+            let (letter, tone) = files::file_status(&f.status);
+            let path = f.path.trim_end_matches('/');
+            marks.files.insert(path.to_string(), (letter, tone));
+            let mut dir = path;
+            while let Some((parent, _)) = dir.rsplit_once('/') {
+                dir = parent;
+                let slot = marks.dirs.entry(dir.to_string()).or_insert(tone);
+                if tone_rank(tone) > tone_rank(*slot) {
+                    *slot = tone;
+                }
+            }
+        }
+        marks
+    }
+
+    /// Status letter and tone of the row at `path`, if it has changes
+    /// (a folder: below it; no letter).
+    pub fn get(&self, path: &str, is_dir: bool) -> Option<(Option<char>, FileTone)> {
+        if is_dir {
+            self.dirs.get(path).map(|t| (None, *t))
+        } else {
+            self.files.get(path).map(|(l, t)| (Some(*l), *t))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibe_proto::FileStatus;
+
+    fn changed(path: &str, status: FileStatus) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            status,
+            additions: 0,
+            deletions: 0,
+            agents: vec![],
+            uncertain: false,
+            stamp: 0,
+        }
+    }
+
+    #[test]
+    fn git_marks_color_files_and_their_folders() {
+        let m = GitMarks::new(&[
+            changed("src/ui/new.rs", FileStatus::Untracked),
+            changed("src/ui/old.rs", FileStatus::Modified),
+            changed("src/net/gone.rs", FileStatus::Deleted),
+            changed("docs/a.md", FileStatus::Added),
+            changed(
+                "top.txt",
+                FileStatus::Renamed {
+                    from: "t.txt".into(),
+                },
+            ),
+        ]);
+        assert_eq!(
+            m.get("src/ui/new.rs", false),
+            Some((Some('U'), FileTone::Untracked))
+        );
+        assert_eq!(
+            m.get("src/ui/old.rs", false),
+            Some((Some('M'), FileTone::Modified))
+        );
+        assert_eq!(
+            m.get("top.txt", false),
+            Some((Some('R'), FileTone::Renamed))
+        );
+        // folders: the most notable change below them, no letter
+        assert_eq!(m.get("src/ui", true), Some((None, FileTone::Modified)));
+        assert_eq!(m.get("src/net", true), Some((None, FileTone::Deleted)));
+        assert_eq!(m.get("src", true), Some((None, FileTone::Modified)));
+        assert_eq!(m.get("docs", true), Some((None, FileTone::Added)));
+        // unchanged, or the wrong kind of row
+        assert_eq!(m.get("src/ui/lib.rs", false), None);
+        assert_eq!(m.get("src", false), None);
+        assert_eq!(m.get("top.txt", true), None);
+        assert_eq!(m.get("sr", true), None);
+    }
 
     fn d(name: &str) -> DirEntry {
         DirEntry {

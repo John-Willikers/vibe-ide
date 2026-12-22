@@ -535,7 +535,11 @@ impl Workspace {
                             .text_color(tone_color(tone, cx))
                             .child(letter.to_string()),
                     )
-                    .child(div().text_color(theme.foreground).child(name.to_string()))
+                    .child(
+                        div()
+                            .text_color(tone_color(tone, cx))
+                            .child(name.to_string()),
+                    )
                     .when(editing, |el| {
                         el.child(badges::editing_dot(("file-tab-editing", ix), theme.warning))
                     })

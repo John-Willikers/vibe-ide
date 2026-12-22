@@ -15,7 +15,9 @@
 //!   path and lines) to the selected session.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, KeyDownEvent, MouseButton, SharedString, Window, div, px};
+use gpui::{
+    AnyElement, App, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, Window, div, px,
+};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
     button::{Button, ButtonVariants},
@@ -28,7 +30,7 @@ use gpui_component::{
 use vibe_proto::{ClientMsg, ErrorCode, FileScope, ServerMsg, ViewMode};
 
 use crate::backend::error_text;
-use crate::diff_view::ImageSource;
+use crate::diff_view::{ImageSource, tone_color};
 use crate::logic::editor as edit;
 use crate::logic::files::{self, Preview};
 
@@ -933,6 +935,16 @@ impl Workspace {
                     if self.selected.as_deref() == Some(session_id.as_str()));
             let (k_open, k_close, k_middle) = (fv.key.clone(), fv.key.clone(), fv.key.clone());
             let group: SharedString = format!("open-tab-{ix}").into();
+            // Git status in its session, as in the explorer.
+            let git = match &fv.key.scope {
+                FileScope::Session { session_id } => self
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == session_id)
+                    .and_then(|s| s.files.iter().find(|f| f.path == fv.key.path))
+                    .map(|f| files::file_status(&f.status)),
+                FileScope::Project { .. } => None,
+            };
             let badge = if master {
                 Some(format!("🏠 {}", self.master_label()))
             } else if other_session {
@@ -977,7 +989,20 @@ impl Workspace {
                             .xsmall()
                             .text_color(theme.muted_foreground),
                     )
-                    .child(edit::file_name(&fv.key.path).to_string())
+                    .child(
+                        div()
+                            .when_some(git, |el, (_, tone)| el.text_color(tone_color(tone, cx)))
+                            .child(edit::file_name(&fv.key.path).to_string()),
+                    )
+                    .when_some(git, |el, (letter, tone)| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tone_color(tone, cx))
+                                .child(letter.to_string()),
+                        )
+                    })
                     .when_some(badge, |el, b| {
                         el.child(div().text_xs().text_color(theme.muted_foreground).child(b))
                     })
