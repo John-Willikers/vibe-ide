@@ -1145,7 +1145,10 @@ suggest = "Build"
         let m = Modules::with_plugins([&p]);
         let suggested = m.suggested();
         let names: Vec<_> = suggested.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["editor", "play", "build", "tests", "git-setup"]);
+        assert_eq!(
+            names,
+            ["editor", "play", "build", "tests", "pipeline", "git-setup"]
+        );
         let pd = p.dir.to_string_lossy().into_owned();
         let plan = |t: &Target, shell: Shell, wt: &str| {
             let cx = PlanContext {
@@ -1167,9 +1170,28 @@ suggest = "Build"
                 crate::quote(&pd)
             )
         );
+        // The suggested `play` has no scene: the helper gets an empty one
+        // (the scene already open).
         assert_eq!(
             plan(by("play"), Shell::Posix, wt),
-            "unity command --project-path '/home/me/My Game' editor.playmode start"
+            format!(
+                "sh {}/scripts/unity.sh play '/home/me/My Game' ''",
+                crate::quote(&pd)
+            )
+        );
+        let scene = "[[target]]\nname = \"play-ai-sandbox\"\nmodule = \"unity-play\"\n\
+                     scene = \"Assets/Scenes/AI Sandbox.unity\"\n";
+        let scene = &parse(scene).unwrap().targets[0];
+        assert_eq!(
+            plan(scene, Shell::Posix, wt),
+            format!(
+                "sh {}/scripts/unity.sh play '/home/me/My Game' 'Assets/Scenes/AI Sandbox.unity'",
+                crate::quote(&pd)
+            )
+        );
+        assert_eq!(
+            plan(by("pipeline"), Shell::Posix, wt),
+            "unity pipeline install --project-path '/home/me/My Game'"
         );
         assert_eq!(
             plan(by("build"), Shell::Posix, wt),
@@ -1207,7 +1229,20 @@ suggest = "Build"
             plan(t, Shell::Cmd, wt),
             r#"unity test "C:\Users\Me\My Game" --mode PlayMode --output Logs/test-results.xml"#
         );
-        for name in ["play", "git-setup"] {
+        let play = plan(by("play"), Shell::Cmd, wt);
+        assert!(
+            play.starts_with("powershell -NoProfile -ExecutionPolicy Bypass -File ")
+                && play.ends_with(r#"\scripts\unity.ps1 play "C:\Users\Me\My Game" """#),
+            "{play}"
+        );
+        let play = plan(scene, Shell::Cmd, wt);
+        assert!(
+            play.ends_with(
+                r#"\scripts\unity.ps1 play "C:\Users\Me\My Game" "Assets/Scenes/AI Sandbox.unity""#
+            ),
+            "{play}"
+        );
+        for name in ["pipeline", "git-setup"] {
             plan(by(name), Shell::Cmd, wt);
         }
     }

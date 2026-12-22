@@ -6,6 +6,8 @@
 #                                       projects in $VIBE_PROJECTS name installed?
 #   unity.sh install                    Setup: install the missing ones
 #   unity.sh open <project>             Run: open the project in its Editor
+#   unity.sh play <project> [scene]     Run: open <scene> (if given) in the
+#                                       running Editor, then enter Play mode
 #   unity.sh build <project> <target> <output>
 #                                       Run: build a player ("auto": this OS)
 #   unity.sh git-setup <project>        Run: Unity .gitignore + Git LFS rules
@@ -141,6 +143,10 @@ has_pipeline() {
   grep -q '"com.unity.pipeline"' "$1/Packages/manifest.json" 2>/dev/null
 }
 
+# Without the Pipeline package, the Editor has no server for `unity
+# command` (and `unity mcp`) to reach.
+no_pipeline="This project doesn't have the Unity Pipeline package, so Play and Claude's Unity tools can't reach the Editor: run the pipeline target (needs \`unity auth login\`)"
+
 cmd_open() {
   p=${1:?usage: unity.sh open <project>}
   need_cli
@@ -189,10 +195,66 @@ cmd_open() {
       say "The Editor didn't report ready (still importing?). Check its window."
     fi
   else
-    say "The Editor is starting. Note: this project has no Unity Pipeline package"
-    say "(com.unity.pipeline), which Claude's Unity tools and the play target need."
-    say "Add it with a target using module = \"unity-pipeline\", or ask Claude."
+    say "The Editor is starting."
+    say "Warning: $no_pipeline"
   fi
+}
+
+# Is $1 a scene path the play target may open: relative, under Assets/,
+# ending in .unity, no `..`, no backslash, no line break? (Unity's asset
+# paths use `/`.) The file must exist in the project ($2) too.
+check_scene() {
+  case $1 in
+    Assets/*.unity) ;;
+    *) die "The scene must be a path under Assets/ ending in .unity, like Assets/Scenes/Main.unity (got: $1)." ;;
+  esac
+  case $1 in
+    *\\*|*'
+'*) die "The scene path must use / and fit on one line (got: $1)." ;;
+  esac
+  case /$1/ in
+    */../*|*/./*|*//*) die "The scene path must not contain '..', '.' or empty parts (got: $1)." ;;
+  esac
+  [ -f "$2/$1" ] || die "No scene $1 in $2."
+}
+
+# Play mode in the Editor that has the project open, through the Unity
+# Pipeline package's commands (`unity command`), after opening <scene>
+# when one is given (empty: the scene already open).
+#
+# Confirmed in the Pipeline package's command reference (com.unity.pipeline
+# 1.2, docs.unity3d.com/Packages/com.unity.pipeline@1.2/manual/commands/):
+# - `scene open --path <path>` opens a scene (the path relative to the
+#   project's Assets/; the Assets/ prefix and .unity are optional). It is
+#   blocked in Play mode, and refuses to replace a scene with unsaved changes
+#   unless --save or --discard is given: we pass neither, so the user's
+#   changes are never saved or dropped behind their back.
+# - `editor.playmode stop` succeeds in Edit mode too ("Already in edit
+#   mode."), `editor.playmode start` too in Play mode ("Already in play
+#   mode.").
+# - `editor status` answers when an Editor with the Pipeline server has the
+#   project open, and fails otherwise.
+# Not yet run against a real Editor (see docs/plugins.md).
+cmd_play() {
+  p=${1:?usage: unity.sh play <project> [scene]}
+  scene=${2:-}
+  [ -z "$scene" ] || check_scene "$scene" "$p"
+  has_pipeline "$p" || die "$no_pipeline."
+  need_cli
+  if ! unity command --project-path "$p" editor status >/dev/null 2>&1; then
+    die "No Unity Editor has $p open (or its Pipeline server is off): run the editor target first."
+  fi
+  if [ -n "$scene" ]; then
+    # A scene can't be opened in Play mode: leave it first.
+    unity command --project-path "$p" editor.playmode stop || exit 1
+    unity wait ready --project-path "$p" --timeout 120 >/dev/null 2>&1 || true
+    say "Opening $scene"
+    if ! unity command --project-path "$p" scene open --path "$scene"; then
+      die "Couldn't open $scene (see above). If the open scene has unsaved changes, save or revert them in the Editor, then run this again."
+    fi
+  fi
+  say "Entering Play mode"
+  exec unity command --project-path "$p" editor.playmode start
 }
 
 # The project's product name (Player settings), for the default output.
@@ -267,7 +329,8 @@ case "${1:-}" in
   check) cmd_check ;;
   install) cmd_install ;;
   open) shift; cmd_open "$@" ;;
+  play) shift; cmd_play "$@" ;;
   build) shift; cmd_build "$@" ;;
   git-setup) shift; cmd_git_setup "$@" ;;
-  *) die "usage: unity.sh check|install|open <project>|build <project> <target> <output>|git-setup <project>" ;;
+  *) die "usage: unity.sh check|install|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>" ;;
 esac
