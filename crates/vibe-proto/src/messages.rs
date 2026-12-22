@@ -127,7 +127,8 @@ pub enum ClientMsg {
         view: ViewMode,
     },
     /// Answer an [`AgentEvent::PermissionAsk`] (ACP sessions when the
-    /// daemon's `acp_auto_approve` is off). Replies `Ok`; `NotFound` if
+    /// daemon's `acp_auto_approve` is off; Claude chat-view sessions when
+    /// `[claude] skip_permissions` is off). Replies `Ok`; `NotFound` if
     /// that request isn't waiting.
     PermissionReply {
         session_id: String,
@@ -1897,6 +1898,13 @@ pub enum AgentEvent {
     Notification {
         kind: String,
         message: String,
+    },
+    /// A [`AgentEvent::PermissionAsk`] was answered (by any client) or
+    /// given up on (timed out, the agent stopped): clients drop its prompt.
+    /// Protocol 22; Claude chat-view sessions only.
+    PermissionResolved {
+        request_id: String,
+        allow: bool,
     },
 }
 

@@ -232,6 +232,11 @@ async fn handle_conn(state: Arc<State>, mut stream: UnixStream) {
     let Some((sid, payload)) = parse_record(&state, &record) else {
         return;
     };
+    if crate::permissions::is_request(&payload) {
+        // Held until a client answers (not a telemetry hook).
+        crate::permissions::ask(state, sid, payload, stream).await;
+        return;
+    }
     let (snapshot_taken, wait) = if is_bash_pre(&payload) {
         let (tx, rx) = oneshot::channel();
         (Some(tx), Some(rx))

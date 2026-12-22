@@ -102,6 +102,9 @@ pub(crate) struct State {
     /// Claude Code's user-scope files the Claude page edits (see
     /// `crate::memory` and `crate::mcp`).
     pub claude_paths: Mutex<ClaudePaths>,
+    /// Claude chat-view permission prompts waiting for an answer (see
+    /// `crate::permissions`).
+    pub permissions: crate::permissions::Permissions,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -452,6 +455,7 @@ impl Server {
             pricing,
             runs,
             plans: vibe_plan::PlanStore::new(config_plans_root),
+            permissions: Default::default(),
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),

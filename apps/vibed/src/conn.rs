@@ -271,6 +271,11 @@ pub(crate) async fn handle(state: Arc<State>, stream: UnixStream) {
             Arc::clone(&state.limits),
             out.clone(),
         )));
+        // Permission prompts already waiting (later ones are pushed).
+        for (session_id, event) in state.permissions.asks() {
+            out.control(None, ServerMsg::AgentEvent { session_id, event })
+                .await;
+        }
         conn.run(&mut reader).await;
         // Dropping `conn` and `_updates` aborts pumps and request tasks,
         // releasing their queue senders.
@@ -855,7 +860,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             request_id,
             allow,
         } => {
-            sessions.permission_reply(&session_id, &request_id, allow)?;
+            if !state.permissions.reply(&session_id, &request_id, allow) {
+                sessions.permission_reply(&session_id, &request_id, allow)?;
+            }
             ServerMsg::Ok
         }
         ClientMsg::DownloadUpdate { build, offset } => {

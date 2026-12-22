@@ -63,9 +63,8 @@ pub const BASH_SNAPSHOT_LIMIT: usize = 5000;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 /// Flags that run Claude Code headless for the conversation view, before
-/// the agent's own (resume) arguments. `--permission-prompts none`: a
-/// prompt nobody can answer is denied rather than hanging the turn.
-pub const CHAT_ARGS: [&str; 11] = [
+/// the agent's own (resume) arguments, then [`chat_permission_args`].
+pub const CHAT_ARGS: [&str; 9] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -75,9 +74,40 @@ pub const CHAT_ARGS: [&str; 11] = [
     "--include-partial-messages",
     "--replay-user-messages",
     "--forward-subagent-text",
-    "--permission-prompts",
-    "none",
 ];
+/// The MCP server (`vibed permission-mcp`) answering the chat view's
+/// permission prompts; Claude names its tool `mcp__vibe-ide__approve`.
+pub const PERMISSION_SERVER: &str = "vibe-ide";
+/// [`PERMISSION_SERVER`]'s tool, as `--permission-prompt-tool` names it.
+pub const PERMISSION_TOOL: &str = "mcp__vibe-ide__approve";
+
+/// Who answers the chat process's permission prompts. With `vibed`
+/// (the hook command's program) the prompts go to `vibed permission-mcp`,
+/// which asks the IDE (`AgentEvent::PermissionAsk`) and waits for the
+/// answer; without, `--permission-prompts none`: a prompt nobody can
+/// answer is denied rather than hanging the turn. Only matters when
+/// permissions aren't skipped.
+pub fn chat_permission_args(vibed: Option<&str>) -> Vec<String> {
+    let Some(vibed) = vibed else {
+        return vec!["--permission-prompts".into(), "none".into()];
+    };
+    let config = serde_json::json!({
+        "mcpServers": {
+            PERMISSION_SERVER: {
+                "type": "stdio",
+                "command": vibed,
+                "args": ["permission-mcp"],
+            }
+        }
+    });
+    vec![
+        "--permission-prompts".into(),
+        "host".into(),
+        format!("--permission-prompt-tool={PERMISSION_TOOL}"),
+        // One `--flag=value` argument: `--mcp-config` is variadic.
+        format!("--mcp-config={config}"),
+    ]
+}
 /// How long a console agent gets to quit by itself (see [`quit_console`])
 /// before it is hung up when the session switches to the chat view.
 const CONSOLE_QUIT_GRACE: Duration = Duration::from_secs(3);
@@ -1817,8 +1847,24 @@ impl SessionManager {
         let command = self.resolve_command(&spec.command)?;
         let r = &s.record;
         let (hook_args, env, env_remove) = self.hook_args(s, &spec)?;
+        // Prompts reach the IDE only for a Claude code session that doesn't
+        // skip permissions and has the hook socket (`permission-mcp` uses
+        // the hook environment to reach the daemon).
+        let hooks = self.hooks();
+        let vibed = hooks
+            .as_ref()
+            .filter(|_| {
+                spec.protocol == AgentProtocol::Claude
+                    && spec.hooks == HookFlavor::Claude
+                    && r.kind == SessionKind::Code
+                    && !self.agent_table().claude.skip_permissions
+            })
+            .and_then(|h| h.command.first())
+            .map(String::as_str);
+        let permission_args = chat_permission_args(vibed);
         let chat_args = |resume: bool| {
             let mut args: Vec<String> = CHAT_ARGS.iter().map(|a| a.to_string()).collect();
+            args.extend(permission_args.iter().cloned());
             args.extend(spec.render_args(&r.id, resume, &r.extra_args));
             args.extend(hook_args.iter().cloned());
             args
