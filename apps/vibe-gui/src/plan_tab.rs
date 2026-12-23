@@ -4,13 +4,18 @@
 //! "Found along the way" list, an overall progress bar, the task up next,
 //! and a "not synced" badge on changes GitHub hasn't accepted yet.
 //!
+//! In an Epic session each sub-issue's header shows where it stands
+//! (Waiting, Building, In review, Merged ✓; see [`rules::stage`]): its
+//! worker ticks its boxes, and it only counts as done once the
+//! coordinator merged it. A merged sub-issue's card is collapsed.
+//!
 //! The daemon builds the plan from the issues (`GetSessionPlan`) and
 //! pushes every change (`SessionPlanChanged`): a box the agent ticks
 //! flips here at once, with a short highlight. While the tab is open the
 //! issues are re-read from GitHub every
 //! [`REFRESH_EVERY`](rules::REFRESH_EVERY). Editing happens on GitHub.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
@@ -31,7 +36,7 @@ use vibe_proto::{ClientMsg, PlanIssue, PlanTask, ServerMsg, SessionPlan};
 
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
-use crate::logic::session_plan::{self as rules, List, TaskKey};
+use crate::logic::session_plan::{self as rules, List, Stage, TaskKey};
 
 pub struct PlanTabView {
     backend: Option<Backend>,
@@ -45,6 +50,8 @@ pub struct PlanTabView {
     /// highlight).
     flashes: HashMap<TaskKey, u64>,
     flash_seq: u64,
+    /// Merged sub-issues the user opened (they start collapsed).
+    expanded: HashSet<u64>,
 }
 
 impl PlanTabView {
@@ -59,6 +66,7 @@ impl PlanTabView {
             poll: None,
             flashes: HashMap::new(),
             flash_seq: 0,
+            expanded: HashSet::new(),
         };
         me.restart(cx);
         me
@@ -163,9 +171,10 @@ impl PlanTabView {
 
     fn render_header(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (done, total) = self.plan.as_ref().map_or((0, 0), SessionPlan::progress);
+        let (done, total) = self.plan.as_ref().map_or((0, 0), rules::plan_progress);
         let fraction = rules::fraction(done, total);
-        let complete = total > 0 && done == total;
+        let complete = self.plan.as_ref().is_some_and(rules::complete);
+        let merged = self.plan.as_ref().and_then(rules::merged);
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -191,6 +200,14 @@ impl PlanTabView {
                     .text_color(theme.muted_foreground)
                     .child(rules::progress_label(done, total)),
             )
+            .when_some(merged, |el, (m, n)| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(rules::merged_label(m, n)),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -229,10 +246,14 @@ impl PlanTabView {
         i: &PlanIssue,
         next: Option<TaskKey>,
         nested: bool,
+        stage: Option<Stage>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let (done, total) = rules::issue_progress(i);
+        let merged = stage == Some(Stage::Merged);
+        let collapsed = merged && !self.expanded.contains(&i.number);
+        let number = i.number;
         let unsynced = rules::unsynced(i);
         let url = i.url.clone();
         let (state, state_color) = if i.open {
@@ -258,8 +279,31 @@ impl PlanTabView {
                             .px_3()
                             .py_2()
                             .gap_2()
-                            .border_b_1()
+                            .when(!collapsed, |el| el.border_b_1())
                             .border_color(theme.border)
+                            .when(merged, |el| {
+                                el.child(
+                                    Button::new(("plan-expand", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(if collapsed {
+                                            Lucide::ChevronRight
+                                        } else {
+                                            Lucide::ChevronDown
+                                        }))
+                                        .tooltip(if collapsed {
+                                            "Show its tasks"
+                                        } else {
+                                            "Hide its tasks"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded.remove(&number) {
+                                                this.expanded.insert(number);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .font_family(crate::fonts::mono())
@@ -298,6 +342,7 @@ impl PlanTabView {
                                         .child(format!("{done}/{total}")),
                                 )
                             })
+                            .when_some(stage, |el, stage| el.child(stage_pill(ix, stage, cx)))
                             .child(pill(state, state_color))
                             .when(!url.is_empty(), |el| {
                                 el.child(
@@ -314,7 +359,21 @@ impl PlanTabView {
                                 )
                             }),
                     )
-                    .child(self.render_lists(ix, i, next, cx)),
+                    .when_some(i.stage_note.clone().filter(|_| merged), |el, note| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(!collapsed, |el| el.border_b_1())
+                                .border_color(theme.border)
+                                .child(note),
+                        )
+                    })
+                    .when(!collapsed, |el| {
+                        el.child(self.render_lists(ix, i, next, cx))
+                    }),
             );
         if let Some(e) = &i.sync_error {
             card = card.child(
@@ -456,6 +515,31 @@ impl PlanTabView {
     }
 }
 
+/// A sub-issue's stage: a spinner while its worker builds it or the
+/// coordinator reviews it.
+fn stage_pill(ix: usize, stage: Stage, cx: &Context<PlanTabView>) -> AnyElement {
+    let theme = cx.theme();
+    let (color, tip) = match stage {
+        Stage::Waiting => (theme.muted_foreground, "No worker has started on it yet."),
+        Stage::Building => (theme.info, "Its worker is building it."),
+        Stage::InReview => (
+            theme.warning,
+            "Every task is ticked: the coordinator is reviewing and merging it.",
+        ),
+        Stage::Merged => (theme.success, "Merged into this session's branch."),
+    };
+    h_flex()
+        .id(("plan-stage", ix))
+        .flex_shrink_0()
+        .gap_1()
+        .when(stage.active(), |el| {
+            el.child(Spinner::new().xsmall().color(color))
+        })
+        .child(pill(stage.label(), color))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .into_any_element()
+}
+
 /// A small rounded label.
 fn pill(text: &'static str, color: Hsla) -> gpui::Div {
     div()
@@ -520,7 +604,8 @@ impl Render for PlanTabView {
                     let nested = i
                         .parent
                         .is_some_and(|p| plan.items.iter().any(|o| o.number == p));
-                    body = body.child(self.render_issue(ix, i, next, nested, cx));
+                    let stage = rules::stage(plan, i);
+                    body = body.child(self.render_issue(ix, i, next, nested, stage, cx));
                 }
             }
         }

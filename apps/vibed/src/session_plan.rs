@@ -26,10 +26,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use vibe_connect::issues::RemoteIssue;
 use vibe_plan::checklist::{self, Item, List};
-use serde::{Deserialize, Serialize};
 use vibe_proto::{IssueStage, PlanIssue, PlanTask, PlanTaskRef, SessionInfo, SessionPlan};
 
 use crate::server::Push;

@@ -1,11 +1,12 @@
 //! The Plan tab's rules (a session's live plan, see
 //! [`crate::workspace`]'s Plan tab): progress, the task "up next", which
-//! boxes flipped between two copies of the plan, and how often to re-read
-//! the issues from GitHub.
+//! boxes flipped between two copies of the plan, how often to re-read
+//! the issues from GitHub, and where an Epic session's sub-issues stand
+//! (a sub-issue is done once merged, not once its boxes are ticked).
 
 use std::time::Duration;
 
-use vibe_proto::{PlanIssue, PlanTask, SessionPlan};
+use vibe_proto::{IssueStage, PlanIssue, PlanTask, SessionPlan};
 
 /// While the tab is open, the issues are re-read from GitHub this often
 /// (so edits made on github.com show up).
@@ -26,6 +27,98 @@ pub struct TaskKey {
     pub issue: u64,
     pub list: List,
     pub index: usize,
+}
+
+/// Where a sub-issue of an Epic session stands, as the tab shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// No worker on it yet.
+    Waiting,
+    /// Its worker is on it.
+    Building,
+    /// Every task ticked, not merged yet: the coordinator is reviewing.
+    InReview,
+    /// Merged into the session: complete.
+    Merged,
+}
+
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Waiting => "Waiting",
+            Stage::Building => "Building",
+            Stage::InReview => "In review",
+            Stage::Merged => "Merged ✓",
+        }
+    }
+
+    /// Work is going on (the pill spins).
+    pub fn active(self) -> bool {
+        matches!(self, Stage::Building | Stage::InReview)
+    }
+}
+
+/// `i` is a sub-issue of an epic in `plan`.
+fn is_sub_issue(plan: &SessionPlan, i: &PlanIssue) -> bool {
+    i.parent
+        .is_some_and(|p| plan.items.iter().any(|o| o.number == p))
+}
+
+/// The stage of `i` when it is a sub-issue of an Epic session (`None`
+/// otherwise). Ticked boxes alone never make it merged: all ticked is
+/// "in review"; some ticked is "building" even if the coordinator didn't
+/// say it started one.
+pub fn stage(plan: &SessionPlan, i: &PlanIssue) -> Option<Stage> {
+    if !plan.epic || !is_sub_issue(plan, i) {
+        return None;
+    }
+    let (done, total) = issue_progress(i);
+    Some(match i.stage {
+        IssueStage::Merged => Stage::Merged,
+        _ if total > 0 && done == total => Stage::InReview,
+        IssueStage::Building => Stage::Building,
+        IssueStage::Waiting if done > 0 => Stage::Building,
+        IssueStage::Waiting => Stage::Waiting,
+    })
+}
+
+/// `(merged, sub-issues)` of an Epic session; `None` for other plans.
+pub fn merged(plan: &SessionPlan) -> Option<(usize, usize)> {
+    plan.epic.then(|| {
+        plan.items
+            .iter()
+            .filter_map(|i| stage(plan, i))
+            .fold((0, 0), |(m, n), s| {
+                (m + usize::from(s == Stage::Merged), n + 1)
+            })
+    })
+}
+
+/// `(done, total)` of the whole plan: a merged sub-issue counts as
+/// complete (all its tasks done, ticked or not).
+pub fn plan_progress(plan: &SessionPlan) -> (usize, usize) {
+    plan.items.iter().fold((0, 0), |(d, t), i| {
+        let (done, total) = issue_progress(i);
+        let done = if stage(plan, i) == Some(Stage::Merged) {
+            total
+        } else {
+            done
+        };
+        (d + done, t + total)
+    })
+}
+
+/// The plan is finished: every task done and, in an Epic session, every
+/// sub-issue merged (one in review isn't).
+pub fn complete(plan: &SessionPlan) -> bool {
+    let (done, total) = plan_progress(plan);
+    let all_merged = merged(plan).is_none_or(|(m, n)| m == n);
+    total > 0 && done == total && all_merged
+}
+
+/// `2 / 3 merged`.
+pub fn merged_label(merged: usize, total: usize) -> String {
+    format!("{merged} / {total} merged")
 }
 
 /// `(done, total)` of one issue's tasks and found tasks.
@@ -51,18 +144,21 @@ pub fn fraction(done: usize, total: usize) -> f32 {
 }
 
 /// The first task not done, in plan order (an open issue's tasks before
-/// its found tasks; closed issues are skipped).
+/// its found tasks; closed issues and merged sub-issues are skipped).
 pub fn up_next(plan: &SessionPlan) -> Option<TaskKey> {
-    plan.items.iter().filter(|i| i.open).find_map(|i| {
-        let first = |list: List, tasks: &[PlanTask]| {
-            tasks.iter().position(|t| !t.done).map(|index| TaskKey {
-                issue: i.number,
-                list,
-                index,
-            })
-        };
-        first(List::Tasks, &i.tasks).or_else(|| first(List::Found, &i.found))
-    })
+    plan.items
+        .iter()
+        .filter(|i| i.open && stage(plan, i) != Some(Stage::Merged))
+        .find_map(|i| {
+            let first = |list: List, tasks: &[PlanTask]| {
+                tasks.iter().position(|t| !t.done).map(|index| TaskKey {
+                    issue: i.number,
+                    list,
+                    index,
+                })
+            };
+            first(List::Tasks, &i.tasks).or_else(|| first(List::Found, &i.found))
+        })
 }
 
 /// Tasks whose box changed from `old` to `new` (ticked, unticked, or a
@@ -126,6 +222,8 @@ mod tests {
             tasks,
             found,
             sync_error: None,
+            stage: IssueStage::Waiting,
+            stage_note: None,
         }
     }
 
@@ -135,7 +233,101 @@ mod tests {
             items,
             updated_at: 1,
             error: None,
+            epic: false,
         }
+    }
+
+    /// Epic #10 (one task) with sub-issues #11, #12, #13, #14.
+    fn epic_plan() -> SessionPlan {
+        let sub = |n: u64, tasks: Vec<PlanTask>, stage: IssueStage| PlanIssue {
+            parent: Some(10),
+            stage,
+            ..issue(n, true, tasks, vec![])
+        };
+        SessionPlan {
+            epic: true,
+            ..plan(vec![
+                issue(10, true, vec![task("docs", false)], vec![]),
+                // Merged with a box left unticked.
+                sub(
+                    11,
+                    vec![task("a", true), task("b", false)],
+                    IssueStage::Merged,
+                ),
+                // Every box ticked, not merged.
+                sub(12, vec![task("c", true)], IssueStage::Building),
+                sub(
+                    13,
+                    vec![task("d", true), task("e", false)],
+                    IssueStage::Waiting,
+                ),
+                sub(14, vec![task("f", false)], IssueStage::Waiting),
+            ])
+        }
+    }
+
+    #[test]
+    fn a_sub_issue_is_done_once_merged_not_once_ticked() {
+        let p = epic_plan();
+        let stages: Vec<Option<Stage>> = p.items.iter().map(|i| stage(&p, i)).collect();
+        assert_eq!(
+            stages,
+            [
+                None,
+                Some(Stage::Merged),
+                Some(Stage::InReview),
+                Some(Stage::Building),
+                Some(Stage::Waiting),
+            ]
+        );
+        // All ticked but not merged: in review, not done.
+        assert_eq!(Stage::InReview.label(), "In review");
+        assert!(Stage::InReview.active() && !Stage::Merged.active());
+        assert_eq!(merged(&p), Some((1, 4)));
+        // #11 counts whole: 1 (epic) + 2 + 1 + 2 + 1 = 7 tasks, 2 + 1 + 1 done.
+        assert_eq!(plan_progress(&p), (4, 7));
+        assert_eq!(p.progress(), (3, 7));
+        assert!(!complete(&p));
+        // Up next skips the merged sub-issue's unticked box.
+        assert_eq!(
+            up_next(&p),
+            Some(TaskKey {
+                issue: 10,
+                list: List::Tasks,
+                index: 0
+            })
+        );
+        let mut later = p.clone();
+        later.items[0].tasks[0].done = true;
+        assert_eq!(up_next(&later).map(|k| k.issue), Some(13));
+
+        // Everything ticked: still not complete until every sub-issue is
+        // merged.
+        let mut ticked = p.clone();
+        for i in &mut ticked.items {
+            for t in &mut i.tasks {
+                t.done = true;
+            }
+        }
+        assert_eq!(plan_progress(&ticked), (7, 7));
+        assert!(!complete(&ticked));
+        for i in &mut ticked.items[1..] {
+            i.stage = IssueStage::Merged;
+        }
+        assert!(complete(&ticked));
+        assert_eq!(merged_label(4, 4), "4 / 4 merged");
+    }
+
+    #[test]
+    fn other_sessions_have_no_stages() {
+        let mut p = epic_plan();
+        p.epic = false;
+        assert!(p.items.iter().all(|i| stage(&p, i).is_none()));
+        assert_eq!(merged(&p), None);
+        assert_eq!(plan_progress(&p), p.progress());
+        let one = plan(vec![issue(1, true, vec![task("a", true)], vec![])]);
+        assert!(complete(&one));
+        assert!(!complete(&plan(vec![])));
     }
 
     #[test]

@@ -295,7 +295,12 @@ async fn session_plans_end_to_end() {
 async fn epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues() {
     let dirs = Dirs::new();
     dirs.issue(10, "Epic", None, "## Tasks\n- [ ] Docs\n");
-    dirs.issue(11, "Parser", Some(10), "## Tasks\n- [ ] Parse\n- [ ] Test\n");
+    dirs.issue(
+        11,
+        "Parser",
+        Some(10),
+        "## Tasks\n- [ ] Parse\n- [ ] Test\n",
+    );
     let sid = issue_session(&dirs, vec![11, 10]).await;
     // Marked Epic, as StartIssueSession does (the daemon keeps it there).
     std::fs::write(
@@ -348,7 +353,10 @@ async fn epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues(
                 ("complete_task", json!({"issue": 11, "task": 2})),
                 ("complete_task", json!({"issue": 10, "task": 1})),
                 ("start_issue", json!({"issue": 11})),
-                ("complete_issue", json!({"issue": 11, "note": "Reviewer: LGTM"})),
+                (
+                    "complete_issue",
+                    json!({"issue": 11, "note": "Reviewer: LGTM"}),
+                ),
                 ("complete_issue", json!({"issue": 10})),
             ],
         )
@@ -365,7 +373,10 @@ async fn epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues(
     assert_eq!(replies[3]["isError"], false, "{}", replies[3]);
     assert_eq!(replies[4]["isError"], true, "the epic isn't merged by hand");
     let merged = pushed(&mut ev, |p| p.items[1].stage == IssueStage::Merged).await;
-    assert_eq!(merged.items[1].stage_note.as_deref(), Some("Reviewer: LGTM"));
+    assert_eq!(
+        merged.items[1].stage_note.as_deref(),
+        Some("Reviewer: LGTM")
+    );
     // The refused tick never happened.
     assert!(!merged.items[1].tasks[1].done);
     assert!(merged.items[0].tasks[0].done);

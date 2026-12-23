@@ -43,7 +43,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn run_and_exit() -> ! {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let server = match parse_args(&args) {
-        Ok((socket, session, role)) => Server::with_role(Box::new(Daemon { socket, session }), role),
+        Ok((socket, session, role)) => {
+            Server::with_role(Box::new(Daemon { socket, session }), role)
+        }
         Err(e) => {
             eprintln!("vibed session-mcp: {e}");
             eprintln!(
@@ -449,7 +451,10 @@ pub fn tools(role: Role) -> Vec<Value> {
         all[1]["description"] = "Tick a task of the epic itself (not of a sub-issue: workers tick those) on GitHub, as soon as it is really done. done=false unticks it.".into();
     }
     all.into_iter()
-        .filter(|t| role.tools().contains(&t["name"].as_str().unwrap_or_default()))
+        .filter(|t| {
+            role.tools()
+                .contains(&t["name"].as_str().unwrap_or_default())
+        })
         .collect()
 }
 
