@@ -18,6 +18,8 @@
 //! ```
 
 mod capture;
+#[cfg(feature = "cloud")]
+pub mod cloud;
 mod config;
 mod cpal_source;
 pub mod dsp;
@@ -39,9 +41,9 @@ pub use capture::{
 #[cfg(feature = "local-whisper")]
 pub use config::live_whisper_transcriber;
 pub use config::{
-    FinalPass, LiveEngine, OPENAI_KEY_ENV, VIBE_KEY_ENV, VoiceConfig, VoiceProvider,
-    live_whisper_model, local_language, local_model_file, resolve_api_key, transcriber,
-    transcriber_with_cancel,
+    CloudConfig, FinalPass, LiveEngine, OPENAI_KEY_ENV, OPENROUTER_KEY_ENV, VIBE_KEY_ENV,
+    VoiceConfig, VoiceProvider, live_whisper_model, local_language, local_model_file,
+    resolve_api_key, transcriber, transcriber_with_cancel,
 };
 pub use cpal_source::{CpalSource, InputDevice, list_input_devices};
 pub use error::{Result, VoiceError, silent_input_hint};
