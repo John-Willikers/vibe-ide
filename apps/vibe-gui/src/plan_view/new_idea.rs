@@ -80,6 +80,7 @@ impl PlanView {
                     min_rows: 6,
                     max_rows: 14,
                     attach_button: true,
+                    sketch_button: true,
                     mic: true,
                     // Add idea is in the footer.
                     send_button: false,

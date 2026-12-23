@@ -12,7 +12,8 @@
 //! - [`composer`]: the reusable [`Composer`] (textarea, attachments, mic,
 //!   Send), with [`voice_ui`] (push-to-talk) on it;
 //! - [`render`] / [`frame`]: the chat view's drawing;
-//! - [`permissions`]: Allow / Deny prompts when Claude asks before a tool.
+//! - [`permissions`]: Allow / Deny prompts when Claude asks before a tool;
+//! - [`sketch`]: the composer's sketch pad (drawings sent as PNGs).
 
 pub mod attach;
 pub mod composer;
@@ -23,6 +24,7 @@ pub mod logic;
 pub mod model;
 pub mod permissions;
 mod render;
+pub mod sketch;
 pub mod tools;
 mod view;
 pub mod voice;

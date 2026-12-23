@@ -1,5 +1,6 @@
 //! The composer: a reusable entity with the textarea, attachment chips
-//! (paste, drop, the 📎 dialog), the mic (dictation, see
+//! (paste, drop, the 📎 dialog, the 🎨 sketch pad, see [`super::sketch`]),
+//! the mic (dictation, see
 //! [`super::voice_ui`]) and Send. It knows nothing about sessions: its
 //! owner decides what a submit means ([`ComposerEvent::Submit`]), tells it
 //! how things stand ([`ComposerStatus`]) and may draw buttons of its own
@@ -15,7 +16,7 @@ use std::time::Instant;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image,
-    ImageFormat, SharedString, Subscription, Window, div, img, px,
+    ImageFormat, SharedString, Subscription, Window, anchored, deferred, div, img, point, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -30,6 +31,7 @@ use super::ToggleVoice;
 use super::attach::{self, Plan};
 use super::logic::{self, EnterAction};
 use super::render::file_chip;
+use super::sketch::{Scene, SketchEvent, SketchPad};
 use super::voice;
 use super::voice_ui::{VoiceState, VoiceUi};
 use crate::backend::Backend;
@@ -79,6 +81,8 @@ pub struct ComposerOptions {
     pub max_rows: usize,
     /// The 📎 button.
     pub attach_button: bool,
+    /// The 🎨 button (the sketch pad; a drawing attaches as a PNG).
+    pub sketch_button: bool,
     /// The mic (and its voice-settings chevron).
     pub mic: bool,
     /// The Send button.
@@ -96,6 +100,7 @@ impl Default for ComposerOptions {
             min_rows: 1,
             max_rows: 12,
             attach_button: true,
+            sketch_button: true,
             mic: true,
             send_button: true,
             accept_drops: true,
@@ -149,6 +154,11 @@ pub struct Composer {
     pub(super) backend: Option<Backend>,
     pub(super) tidy_context: Option<TidyContext>,
     trailing: Option<Trailing>,
+    /// The sketch pad, while open.
+    sketch: Option<(Entity<SketchPad>, Subscription)>,
+    /// The drawing of a pad closed without attaching (reopens with it).
+    sketch_draft: Scene,
+    sketches: usize,
     pub(super) focus: FocusHandle,
     pub(super) focus_pending: bool,
     /// Last time the composer was drawn (a hidden one stops recording).
@@ -180,6 +190,9 @@ impl Composer {
             backend: None,
             tidy_context: None,
             trailing: None,
+            sketch: None,
+            sketch_draft: Scene::default(),
+            sketches: 0,
             focus: cx.focus_handle(),
             focus_pending: false,
             drawn_at: Instant::now(),
@@ -510,6 +523,45 @@ impl Composer {
         .detach();
     }
 
+    // ---- sketch -------------------------------------------------------------
+
+    /// The 🎨 button: open the sketch pad over the window.
+    pub fn open_sketch(&mut self, cx: &mut Context<Self>) {
+        if self.sketch.is_some() {
+            return;
+        }
+        let scene = std::mem::take(&mut self.sketch_draft);
+        let pad = cx.new(|cx| SketchPad::new(scene, cx));
+        let sub = cx.subscribe(&pad, |this, _, ev: &SketchEvent, cx| match ev {
+            SketchEvent::Attach(png) => {
+                this.sketch = None;
+                this.sketches += 1;
+                let name = format!("sketch-{}.png", this.sketches);
+                this.add_attachment(name, png.clone(), cx);
+            }
+            SketchEvent::Cancel(scene) => {
+                this.sketch = None;
+                this.sketch_draft = scene.clone();
+                this.focus_pending = true;
+                cx.notify();
+            }
+            SketchEvent::Error(e) => this.error(e.clone(), cx),
+        });
+        self.sketch = Some((pad, sub));
+        cx.notify();
+    }
+
+    /// Open the pad on `scene` (screenshots).
+    #[doc(hidden)]
+    pub fn preview_sketch(&mut self, scene: Scene, cx: &mut Context<Self>) {
+        self.sketch_draft = scene;
+        self.open_sketch(cx);
+    }
+
+    pub fn sketch_open(&self) -> bool {
+        self.sketch.is_some()
+    }
+
     /// Files dropped (on the composer, or on its owner's area).
     pub fn on_drop_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         self.attach_paths(paths.paths().to_vec(), cx);
@@ -748,6 +800,17 @@ impl Render for Composer {
                         .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
                 )
             })
+            .when(self.options.sketch_button, |el| {
+                el.child(
+                    Button::new("sketch")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::Palette)
+                        .tooltip("Sketch something (shapes, arrows, text)")
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_sketch(cx))),
+                )
+            })
             .children(mic)
             .child(div().flex_1())
             .children(trailing)
@@ -816,5 +879,14 @@ impl Render for Composer {
                     .child(actions),
             )
             .children(voice_prompt.or(hint))
+            .children(self.sketch.as_ref().map(|(pad, _)| {
+                // Over the whole window, whatever box the composer sits in.
+                deferred(
+                    anchored()
+                        .position(point(px(0.), px(0.)))
+                        .child(pad.clone()),
+                )
+                .with_priority(10)
+            }))
     }
 }
