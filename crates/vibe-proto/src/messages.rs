@@ -2408,6 +2408,13 @@ pub enum AgentEvent {
     },
     SubagentStop {
         agent: AgentRef,
+        /// It outlived the main turn that launched it (a background agent):
+        /// Claude wakes the main agent up next. Protocol 32.
+        #[serde(default)]
+        background: bool,
+        /// Background agents still running after this one.
+        #[serde(default)]
+        still_running: u32,
     },
     TitleChanged {
         title: String,

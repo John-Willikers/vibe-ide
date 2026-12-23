@@ -164,6 +164,9 @@ pub struct Workspace {
 /// replaces the older).
 struct AttentionToast;
 
+/// Id type of the background sub-agent toasts (one per session).
+struct SubagentToast;
+
 /// Where a `SessionInfo` came from.
 #[derive(Debug, Clone, Copy)]
 enum Source {
@@ -372,6 +375,17 @@ impl Workspace {
                 } => {
                     self.notices.insert(session_id.clone(), message.clone());
                 }
+                // A background sub-agent finished; foreground ones finish
+                // inside a turn and don't toast.
+                ServerMsg::AgentEvent {
+                    session_id,
+                    event:
+                        AgentEvent::SubagentStop {
+                            agent,
+                            background: true,
+                            still_running,
+                        },
+                } => self.subagent_done(session_id, &agent.kind, *still_running, cx),
                 ServerMsg::AgentEvent {
                     session_id,
                     event:
@@ -556,14 +570,47 @@ impl Workspace {
         if !wanted {
             return;
         }
-        let request_attention = prefs.request_attention;
         let label = self.numbers.label(s);
         let text = agents::attention_text(&label, why, self.notices.get(id).map(String::as_str));
-        let visible = self.selected.as_deref() == Some(id);
         let kind = match why {
             Attention::Done => NotificationType::Success,
             Attention::NeedsInput => NotificationType::Warning,
         };
+        self.session_toast::<AttentionToast>(id, text, kind, prefs.request_attention, cx);
+    }
+
+    /// A background sub-agent of session `id` finished: an Info toast,
+    /// under the rules of [`Self::check_attention`]'s "is done" one.
+    fn subagent_done(&mut self, id: &str, kind: &str, still_running: u32, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let prefs = crate::app_settings::get(cx).sessions.clone();
+        if !prefs.notify_done {
+            return;
+        }
+        let text = agents::subagent_done_text(&self.numbers.label(s), kind, still_running);
+        self.session_toast::<SubagentToast>(
+            id,
+            text,
+            NotificationType::Info,
+            prefs.request_attention,
+            cx,
+        );
+    }
+
+    /// Toast about session `id` (one per session and `T`), unless the user
+    /// is looking at it; also an OS notification when the window isn't
+    /// focused.
+    fn session_toast<T: 'static>(
+        &self,
+        id: &str,
+        text: String,
+        kind: NotificationType,
+        request_attention: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.selected.as_deref() == Some(id);
         let key = SharedString::from(id.to_string());
         let handle = self.window;
         cx.defer(move |cx| {
@@ -575,7 +622,7 @@ impl Workspace {
                 let mut n = Notification::new()
                     .message(text)
                     .with_type(kind)
-                    .id1::<AttentionToast>(key);
+                    .id1::<T>(key);
                 if !focused {
                     n = n.in_app_and_system();
                     if request_attention {

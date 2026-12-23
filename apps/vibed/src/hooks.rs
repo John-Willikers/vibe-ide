@@ -47,6 +47,10 @@ pub const SNAPSHOT_ACK_WAIT: Duration = Duration::from_millis(800);
 pub const QUEUE_CAPACITY: usize = 256;
 /// How long the `claude -p` title request may run.
 pub const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a session stays Working after its last background agent
+/// stopped, waiting for Claude's `<task-notification>` turn, before it is
+/// settled anyway (see [`vibe_agent::Tracker::settle_background`]).
+pub const WAKE_WAIT: Duration = Duration::from_secs(60);
 
 /// Hook state of every session that sent hooks since the daemon started.
 #[derive(Default)]
@@ -62,6 +66,8 @@ pub(crate) struct Telemetry {
     transcript_root: Mutex<Option<PathBuf>>,
     /// Sessions whose Standby liveness check runs (see `crate::shells`).
     standby: Mutex<HashSet<String>>,
+    /// [`WAKE_WAIT`], shorter in tests.
+    wake_wait: Mutex<Option<Duration>>,
 }
 
 struct SessionTelemetry {
@@ -105,6 +111,35 @@ impl Telemetry {
 
     pub fn set_transcript_root(&self, root: Option<PathBuf>) {
         *lock(&self.transcript_root) = root;
+    }
+
+    pub fn set_wake_wait(&self, wait: Duration) {
+        *lock(&self.wake_wait) = Some(wait);
+    }
+
+    fn wake_wait(&self) -> Duration {
+        lock(&self.wake_wait).unwrap_or(WAKE_WAIT)
+    }
+
+    /// No `<task-notification>` turn came after `sid`'s last background
+    /// agent stopped (`generation`): settle it (Idle, or Standby while
+    /// shells run). Under the session's telemetry lock, like a hook.
+    fn settle_background(&self, state: &State, sid: &str, generation: u64) {
+        let Some(tel) = lock(&self.sessions).get(sid).cloned() else {
+            return;
+        };
+        let mut t = lock(&tel);
+        let Ok(current) = state.sessions.get(sid).map(|info| info.status) else {
+            return;
+        };
+        let changed = t
+            .tracker
+            .settle_background(&current, generation)
+            .is_some_and(|next| state.sessions.set_agent_status(sid, next).unwrap_or(false));
+        drop(t);
+        if changed {
+            state.publish(sid);
+        }
     }
 
     pub fn editing(&self, id: &str) -> Vec<String> {
@@ -208,10 +243,23 @@ async fn session_worker(state: Arc<State>, sid: String, mut rx: mpsc::Receiver<J
     while let Some(job) = rx.recv().await {
         let st = Arc::clone(&state);
         let id = sid.clone();
-        let fallback = tokio::task::spawn_blocking(move || process(&st, &id, job))
+        let Processed {
+            title_prompt: fallback,
+            settle_later,
+        } = tokio::task::spawn_blocking(move || process(&st, &id, job))
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_default();
+        if let Some(generation) = settle_later {
+            let (st, id) = (Arc::clone(&state), sid.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(st.telemetry.wake_wait()).await;
+                tokio::task::spawn_blocking(move || {
+                    st.telemetry.settle_background(&st, &id, generation)
+                })
+                .await
+                .ok();
+            });
+        }
         // Not on Windows: see `crate::shells`.
         #[cfg(not(windows))]
         if state
@@ -338,13 +386,16 @@ fn parse_record(state: &State, record: &[u8]) -> Option<(String, Value)> {
 
 /// Apply one hook (blocking, on the session's worker): the issue
 /// planner's (see `crate::plans::on_hook`), attribution, status, events,
-/// title. Returns the first prompt when the `claude -p`
-/// title fallback should run now.
-fn process(state: &State, sid: &str, mut job: Job) -> Option<String> {
+/// title.
+fn process(state: &State, sid: &str, mut job: Job) -> Processed {
     // Plan threads and spikes: planner tool calls push the thread's state.
     crate::plans::on_hook(state, sid, &job.payload);
-    let hook = Hook::parse(&job.payload)?;
-    let tel = state.telemetry.session(state, sid)?;
+    let Some(hook) = Hook::parse(&job.payload) else {
+        return Processed::default();
+    };
+    let Some(tel) = state.telemetry.session(state, sid) else {
+        return Processed::default();
+    };
     let need = lock(&tel).tracker.snapshot_need(&hook);
     let snapshot = match need {
         SnapshotNeed::None => None,
@@ -385,7 +436,20 @@ fn process(state: &State, sid: &str, mut job: Job) -> Option<String> {
         state.publish(sid);
     }
     let turn_done = hook.kind == HookKind::Stop && hook.agent.is_main();
-    update_title(state, sid, &tel, hook.transcript_path.as_deref(), turn_done)
+    Processed {
+        title_prompt: update_title(state, sid, &tel, hook.transcript_path.as_deref(), turn_done),
+        settle_later: out.settle_later,
+    }
+}
+
+/// What [`process`] leaves to the session's worker.
+#[derive(Default)]
+struct Processed {
+    /// The first prompt, when the `claude -p` title fallback should run now.
+    title_prompt: Option<String>,
+    /// Settle the session after [`WAKE_WAIT`] unless the main agent wakes
+    /// up ([`vibe_agent::Outcome::settle_later`]).
+    settle_later: Option<u64>,
 }
 
 /// Title from the transcript (read outside the session's lock). Returns

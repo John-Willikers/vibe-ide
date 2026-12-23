@@ -48,7 +48,7 @@ pub mod updates;
 mod usage;
 
 pub use conn::PRE_AUTH_MAX_FRAME;
-pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT};
+pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT, WAKE_WAIT};
 pub use lock::{DaemonLock, LOCK_FILE, LockError, Stopped};
 pub use server::{HOOK_SUBCOMMAND, Server};
 /// `vibed --version` prints `vibed <VERSION> (protocol <N>)`; the GUI's

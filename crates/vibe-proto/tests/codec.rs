@@ -596,6 +596,13 @@ fn server_samples() -> Vec<ServerMsg> {
         },
         AgentEvent::SubagentStop {
             agent: agent("sub-1"),
+            background: false,
+            still_running: 0,
+        },
+        AgentEvent::SubagentStop {
+            agent: agent("epic-worker-1"),
+            background: true,
+            still_running: 2,
         },
         AgentEvent::TitleChanged {
             title: "New title".into(),
