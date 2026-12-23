@@ -25,7 +25,11 @@
 //!   right after, on that prompt's `UserPromptSubmit`).
 //!   Background agents outlive the turn that launched them: a main `Stop`
 //!   while some still run (its `background_tasks`) keeps the session
-//!   Working, until the `SubagentStop` of the last one ([`Tracker::next_status`]).
+//!   Working. The `SubagentStop` of the last one keeps it Working too:
+//!   Claude Code then wakes the main agent with a `<task-notification>`
+//!   prompt, and that turn's `Stop` is the real end ([`Tracker::next_status`]).
+//!   If no such prompt comes (the main agent was killed), the daemon
+//!   settles the session after a while ([`Tracker::settle_background`]).
 //!   Background *shells* (a dev server, a watcher) don't keep it Working:
 //!   a main `Stop` with no agents left but some shells (its
 //!   `background_tasks` of type `shell`) goes to Standby, and a later
@@ -86,6 +90,11 @@ pub struct Outcome {
     pub touched_changed: bool,
     /// The set of "editing now" paths changed.
     pub editing_changed: bool,
+    /// The last background agent stopped after the main turn: the session
+    /// stays Working until Claude's follow-up turn. If nothing of the main
+    /// agent comes by a while, call
+    /// [`Tracker::settle_background`] with this.
+    pub settle_later: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +135,12 @@ pub struct Tracker {
     /// The main agent's turn is over (its `Stop`, and no prompt or main
     /// tool call since).
     main_done: bool,
+    /// The last hook was the `SubagentStop` of a background agent.
+    background_stopped: bool,
+    /// The last background agent stopped and the main agent hasn't woken
+    /// up since: the generation [`Tracker::settle_background`] checks.
+    awaiting_wake: Option<u64>,
+    wake_generation: u64,
 }
 
 /// Map a hook to the session status it implies, if any.
@@ -172,6 +187,9 @@ impl Tracker {
             shells: BTreeSet::new(),
             shells_alive: None,
             main_done: false,
+            background_stopped: false,
+            awaiting_wake: None,
+            wake_generation: 0,
         }
     }
 
@@ -179,19 +197,16 @@ impl Tracker {
     /// [`next_status`], except while background agents outlive the main
     /// turn (see [`apply`](Self::apply), which must have seen `hook`).
     pub fn next_status(&self, current: &SessionStatus, hook: &Hook) -> Option<SessionStatus> {
-        let swarming = self.main_done && !self.background.is_empty();
+        let swarming =
+            self.main_done && (!self.background.is_empty() || self.awaiting_wake.is_some());
         let changed = |next: SessionStatus| (next != *current).then_some(next);
         match hook.kind {
             HookKind::Stop if hook.agent.is_main() && swarming => changed(SessionStatus::Working),
             HookKind::Stop if hook.agent.is_main() => changed(self.rest_status()),
-            // The last background agent is done, after the main turn.
-            HookKind::SubagentStop
-                if self.main_done
-                    && self.background.is_empty()
-                    && *current == SessionStatus::Working =>
-            {
-                Some(self.rest_status())
-            }
+            // A background agent is done, even the last one: Claude wakes
+            // the main agent up next (a `<task-notification>` prompt), and
+            // that turn's `Stop` settles the session.
+            HookKind::SubagentStop if self.background_stopped => None,
             // A shell list that changed while only shells run.
             HookKind::SubagentStop if matches!(current, SessionStatus::Standby { .. }) => {
                 changed(self.rest_status())
@@ -239,8 +254,31 @@ impl Tracker {
         (next != *current).then_some(next)
     }
 
+    /// No `<task-notification>` turn came after the last background agent
+    /// stopped ([`Outcome::settle_later`] = `generation`): a session still
+    /// Working moves to Idle (Standby while shells run). Returns that
+    /// status, if it changes; `None` when the main agent woke up meanwhile.
+    pub fn settle_background(
+        &mut self,
+        current: &SessionStatus,
+        generation: u64,
+    ) -> Option<SessionStatus> {
+        if self.awaiting_wake != Some(generation) {
+            return None;
+        }
+        self.awaiting_wake = None;
+        let next = self.rest_status();
+        (*current == SessionStatus::Working && next != *current).then_some(next)
+    }
+
     /// Follow the main turn and the background agents outliving it.
     fn track_background(&mut self, hook: &Hook) {
+        self.background_stopped = false;
+        let main_hook = hook.agent.is_main()
+            && !matches!(hook.kind, HookKind::Notification | HookKind::Other(_));
+        if main_hook || hook.kind == HookKind::UserPromptSubmit {
+            self.awaiting_wake = None;
+        }
         match hook.kind {
             HookKind::SessionStart => {
                 self.background.clear();
@@ -255,7 +293,7 @@ impl Tracker {
                 self.main_done = true;
             }
             HookKind::SubagentStop => {
-                self.background.remove(&hook.agent.id);
+                self.background_stopped = self.background.remove(&hook.agent.id);
                 if let Some(shells) = &hook.background_shells {
                     self.shells = shells.clone();
                     self.shells_alive = None;
@@ -307,6 +345,11 @@ impl Tracker {
     pub fn apply(&mut self, hook: &Hook, snapshot: Option<BashSnapshot>) -> Outcome {
         self.track_background(hook);
         let mut out = Outcome::default();
+        if self.background_stopped && self.main_done && self.background.is_empty() {
+            self.wake_generation += 1;
+            self.awaiting_wake = Some(self.wake_generation);
+            out.settle_later = Some(self.wake_generation);
+        }
         let id = hook.tool_use_id.clone().unwrap_or_default();
         let agent = hook.agent.clone();
         match hook.kind {
@@ -394,7 +437,11 @@ impl Tracker {
                 });
             }
             HookKind::SubagentStart => out.events.push(AgentEvent::SubagentStart { agent }),
-            HookKind::SubagentStop => out.events.push(AgentEvent::SubagentStop { agent }),
+            HookKind::SubagentStop => out.events.push(AgentEvent::SubagentStop {
+                agent,
+                background: self.background_stopped,
+                still_running: u32::try_from(self.background.len()).unwrap_or(u32::MAX),
+            }),
             HookKind::Stop => out.events.push(AgentEvent::TurnDone),
             HookKind::Notification => out.events.push(AgentEvent::Notification {
                 kind: hook.notification_type.clone().unwrap_or_default(),
@@ -578,16 +625,103 @@ mod tests {
             hook(json!({"hook_event_name": "SubagentStop"}), Some("a1")),
         );
         assert_eq!(st, Working);
+        let out = t.apply(
+            &hook(json!({"hook_event_name": "SubagentStop"}), Some("a2")),
+            None,
+        );
+        assert_eq!(
+            out.events,
+            vec![AgentEvent::SubagentStop {
+                agent: sub("a2"),
+                background: true,
+                still_running: 0,
+            }]
+        );
+        assert!(out.settle_later.is_some());
+        // The last one is done too: still Working, Claude wakes up next.
+        assert_eq!(
+            t.next_status(&st, &hook(json!({"hook_event_name": "SubagentStop"}), Some("a2"))),
+            None
+        );
+        // Its `<task-notification>` turn ends with the dev server running:
+        // Standby, not Idle.
         step(
             &mut t,
             &mut st,
-            hook(json!({"hook_event_name": "SubagentStop"}), Some("a2")),
+            hook(
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "<task-notification>"}),
+                None,
+            ),
         );
-        // The dev server still runs: Standby, not Idle.
+        assert_eq!(st, Working);
+        step(&mut t, &mut st, stop_with(json!([shell("b1")])));
         assert_eq!(st, Standby { shells: 1 });
         // With no agents left, the reminder is ignored as in Idle.
         step(&mut t, &mut st, idle);
         assert_eq!(st, Standby { shells: 1 });
+        // The fallback finds the main agent woke up: nothing to settle.
+        assert_eq!(t.settle_background(&Working, out.settle_later.unwrap()), None);
+    }
+
+    #[test]
+    fn a_stop_of_a_foreground_agent_is_not_background() {
+        let mut t = tracker();
+        t.apply(&pre("Agent", "t1", None, None), None);
+        let out = t.apply(
+            &hook(json!({"hook_event_name": "SubagentStop"}), Some("a1")),
+            None,
+        );
+        assert_eq!(
+            out.events,
+            vec![AgentEvent::SubagentStop {
+                agent: sub("a1"),
+                background: false,
+                still_running: 0,
+            }]
+        );
+        assert_eq!(out.settle_later, None);
+    }
+
+    #[test]
+    fn background_agents_count_down_and_settle_without_a_wake_up() {
+        use SessionStatus::*;
+        let mut t = tracker();
+        let mut st = Working;
+        let running = |id: &str| json!({"id": id, "type": "subagent", "status": "running"});
+        step(
+            &mut t,
+            &mut st,
+            stop_with(json!([running("a1"), running("a2")])),
+        );
+        assert_eq!(st, Working);
+        let stop = |id: &str| hook(json!({"hook_event_name": "SubagentStop"}), Some(id));
+        let out = t.apply(&stop("a1"), None);
+        assert!(matches!(
+            out.events[..],
+            [AgentEvent::SubagentStop { background: true, still_running: 1, .. }]
+        ));
+        assert_eq!(out.settle_later, None);
+        let out = t.apply(&stop("a2"), None);
+        let last = out.settle_later.unwrap();
+        assert_eq!(t.next_status(&st, &stop("a2")), None);
+        // An older generation doesn't settle; the current one does, once.
+        assert_eq!(t.settle_background(&st, last - 1), None);
+        // Claude's idle reminder doesn't wake it up.
+        step(
+            &mut t,
+            &mut st,
+            hook(
+                json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"}),
+                None,
+            ),
+        );
+        assert_eq!(t.settle_background(&st, last), Some(Idle));
+        assert_eq!(t.settle_background(&st, last), None);
+        // Nor does it touch a session that moved on (asks for input).
+        let mut t = tracker();
+        t.apply(&stop_with(json!([running("a1")])), None);
+        let last = t.apply(&stop("a1"), None).settle_later.unwrap();
+        assert_eq!(t.settle_background(&NeedsInput, last), None);
     }
 
     #[test]
@@ -681,6 +815,17 @@ mod tests {
             &mut st,
             hook(json!({"hook_event_name": "SubagentStop"}), Some("a1")),
         );
+        // Working until Claude's follow-up turn (or the fallback).
+        assert_eq!(st, Working);
+        step(
+            &mut t,
+            &mut st,
+            hook(
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "<task-notification>"}),
+                None,
+            ),
+        );
+        step(&mut t, &mut st, stop_with(json!([shell("b1")])));
         assert_eq!(st, Standby { shells: 1 });
         // A SubagentStop listing no shells: Idle.
         step(

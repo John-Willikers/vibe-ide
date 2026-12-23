@@ -534,7 +534,7 @@ async fn hooks_drive_attribution_status_events_and_titles() {
     .await;
     w.event(
         "marker",
-        |e| matches!(e, AgentEvent::SubagentStop { agent } if agent.id == "marker"),
+        |e| matches!(e, AgentEvent::SubagentStop { agent, .. } if agent.id == "marker"),
     )
     .await;
     assert!(

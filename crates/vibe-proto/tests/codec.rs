@@ -584,6 +584,13 @@ fn server_samples() -> Vec<ServerMsg> {
         },
         AgentEvent::SubagentStop {
             agent: agent("sub-1"),
+            background: false,
+            still_running: 0,
+        },
+        AgentEvent::SubagentStop {
+            agent: agent("epic-worker-1"),
+            background: true,
+            still_running: 2,
         },
         AgentEvent::TitleChanged {
             title: "New title".into(),
@@ -1902,8 +1909,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_31() {
-    assert_eq!(PROTOCOL_VERSION, 31);
+fn protocol_version_is_32() {
+    assert_eq!(PROTOCOL_VERSION, 32);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
