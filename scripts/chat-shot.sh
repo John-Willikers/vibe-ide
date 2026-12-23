@@ -297,6 +297,7 @@ preview expanded 11-preview-expanded.png
 preview attach 12-preview-attachments.png
 preview recording 13-preview-recording.png
 VIBE_MODELS_DIR="$TMP/no-models" preview model-download 14-preview-model-download.png
+preview cleanup 15-preview-cleanup.png
 
 # ---- part 3: the real claude (opt-in) ------------------------------------------
 if [ "${CHAT_SHOT_REAL:-0}" = 1 ]; then

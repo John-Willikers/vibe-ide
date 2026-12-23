@@ -12,7 +12,8 @@
 //! with the local `CHAT_PREVIEW_MODEL`, stops after
 //! `CHAT_PREVIEW_STOP_AFTER` seconds and transcribes), `transcribing` /
 //! `slow` / `loading` (a step that never ends: its timer runs),
-//! `downloading` (a model download in progress), `voice-error`.
+//! `downloading` (a model download in progress), `voice-error`,
+//! `cleanup` (a cloud dictation just landed: the Clean up button).
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
@@ -48,7 +49,7 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
     match scene {
         "empty" => return,
         "streaming" | "attach" | "recording" | "model-download" | "dictate" | "transcribing"
-        | "loading" | "downloading" | "voice-error" | "slow" => {
+        | "loading" | "downloading" | "voice-error" | "slow" | "cleanup" => {
             events.extend(fixture::second_turn_streaming())
         }
         _ => {}
@@ -110,6 +111,12 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
             );
             c.preview_voice_download(kind, window, cx);
         }
+        "cleanup" => c.preview_dictated(
+            "Next: ",
+            "hey cloud can you rename the helper in the work tree and open a PR",
+            window,
+            cx,
+        ),
         "voice-error" => {
             c.preview_draft("Also rename the helper to", window, cx);
             c.preview_voice_error("Voice: Loading the speech model timed out after 60 s", cx);
