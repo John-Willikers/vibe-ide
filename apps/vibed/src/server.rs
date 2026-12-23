@@ -564,6 +564,14 @@ impl Server {
         &self.hook_socket_path
     }
 
+    /// Change how long a session waits for Claude's follow-up turn after
+    /// its last background agent stopped (default [`hooks::WAKE_WAIT`]).
+    /// Mostly for tests.
+    pub fn with_wake_wait(self, wait: Duration) -> Self {
+        self.state.telemetry.set_wake_wait(wait);
+        self
+    }
+
     /// Change how often sessions are polled for `SessionUpdated` (default
     /// [`POLL_INTERVAL`]). Mostly for tests.
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {

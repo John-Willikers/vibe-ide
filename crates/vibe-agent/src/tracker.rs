@@ -640,7 +640,10 @@ mod tests {
         assert!(out.settle_later.is_some());
         // The last one is done too: still Working, Claude wakes up next.
         assert_eq!(
-            t.next_status(&st, &hook(json!({"hook_event_name": "SubagentStop"}), Some("a2"))),
+            t.next_status(
+                &st,
+                &hook(json!({"hook_event_name": "SubagentStop"}), Some("a2"))
+            ),
             None
         );
         // Its `<task-notification>` turn ends with the dev server running:
@@ -660,7 +663,10 @@ mod tests {
         step(&mut t, &mut st, idle);
         assert_eq!(st, Standby { shells: 1 });
         // The fallback finds the main agent woke up: nothing to settle.
-        assert_eq!(t.settle_background(&Working, out.settle_later.unwrap()), None);
+        assert_eq!(
+            t.settle_background(&Working, out.settle_later.unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -698,7 +704,11 @@ mod tests {
         let out = t.apply(&stop("a1"), None);
         assert!(matches!(
             out.events[..],
-            [AgentEvent::SubagentStop { background: true, still_running: 1, .. }]
+            [AgentEvent::SubagentStop {
+                background: true,
+                still_running: 1,
+                ..
+            }]
         ));
         assert_eq!(out.settle_later, None);
         let out = t.apply(&stop("a2"), None);
