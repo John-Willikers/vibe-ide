@@ -10,6 +10,12 @@
 //! the mic back to idle, never a spinner without end. Each transition is
 //! logged at info level.
 //!
+//! The cloud engine ([`LiveEngine::Cloud`]) streams to a hosted model whose
+//! live text is the final text: stop leaves it in the composer at once (no
+//! final pass, no automatic clean-up), and a Clean up button tidies that
+//! dictation with Claude only when asked ([`super::dictated`] tracks where
+//! it is). If the session fails, the recording goes through Whisper here.
+//!
 //! Local Whisper needs its model on disk: when it is missing the composer
 //! downloads it ([`crate::model_downloads`], asking first for large ones),
 //! keeps the recording meanwhile, and transcribes it once the model is
@@ -39,7 +45,8 @@ use vibe_voice::{LevelMeter, Recorder, Recording, Segment, Transcriber, VoiceErr
 use vibe_proto::{ClientMsg, ServerMsg};
 
 use super::composer::Composer;
-use super::voice_live::{self, FeedNews, StreamFeed};
+use super::dictated::Dictated;
+use super::voice_live::{self, CloudFeed, FeedNews, StreamFeed};
 use crate::model_downloads::{self, ModelStatus};
 use vibe_voice::models::{self, StreamingModel};
 use vibe_voice::{FinalPass, LiveEngine};
@@ -86,6 +93,8 @@ pub enum VoiceState {
         region: GhostRegion,
         /// Kept as plain text if the final step fails.
         fallback: String,
+        /// A cloud session's recording: transcribed here if it fails.
+        retry: Option<Arc<Recording>>,
     },
     /// Claude (on the server) cleaning up the final text, shown as ghost
     /// text in `region` meanwhile; `raw` is kept if that fails.
@@ -93,6 +102,10 @@ pub enum VoiceState {
         region: GhostRegion,
         raw: String,
         started: Instant,
+        /// Clean up was clicked on text already in the composer: it stays
+        /// editable (so one Undo restores what was heard) and only the
+        /// region changes.
+        on_demand: bool,
         _task: Task<()>,
     },
     /// Loading the model and/or transcribing `audio`.
@@ -148,7 +161,10 @@ impl VoiceState {
             Self::Recording { live: Some(_), .. }
                 | Self::Stopping { live: Some(_), .. }
                 | Self::FinalPass { .. }
-                | Self::Tidying { .. }
+                | Self::Tidying {
+                    on_demand: false,
+                    ..
+                }
         )
     }
 }
@@ -175,6 +191,8 @@ enum LiveMode {
     Whisper(Box<WhisperLive>),
     /// A streaming recognizer fed continuously.
     Streaming(StreamFeed),
+    /// A cloud session: its live text is the final text.
+    Cloud(CloudFeed),
 }
 
 impl LiveMode {
@@ -182,6 +200,7 @@ impl LiveMode {
         match self {
             Self::Whisper(_) => "whisper",
             Self::Streaming(_) => "streaming",
+            Self::Cloud(_) => "cloud",
         }
     }
 
@@ -190,6 +209,7 @@ impl LiveMode {
         match self {
             Self::Whisper(w) => w.dict.ghost().to_string(),
             Self::Streaming(f) => f.text(),
+            Self::Cloud(f) => f.text(),
         }
     }
 
@@ -198,6 +218,7 @@ impl LiveMode {
         match self {
             Self::Whisper(w) => w.stt.is_none(),
             Self::Streaming(f) => !f.ready(),
+            Self::Cloud(f) => !f.ready(),
         }
     }
 }
@@ -268,6 +289,11 @@ pub struct VoiceUi {
     pub(super) commit_ghost: Option<(GhostRegion, String)>,
     /// Send was pressed while tidying: send once the clean text is in.
     pub(super) send_after_tidy: bool,
+    /// The last cloud dictation, while it can be cleaned up.
+    pub(super) dictated: Option<Dictated>,
+    /// Drop the textarea's decorations at the next render (a cancelled
+    /// Clean up).
+    pub(super) clear_decorations: bool,
     /// While recording: the input is all zeros (OS privacy block, mute).
     pub silent_input: bool,
     /// The local model is in memory (no "Loading" while recording).
@@ -376,11 +402,13 @@ impl Composer {
         self.voice.error = None;
         self.voice.notice = None;
         self.voice.silent_input = false;
+        self.voice.dictated = None;
         let cfg = crate::app_settings::get(cx).voice.clone();
         self.voice.token += 1;
         log::info!("voice ui: mic pressed ({:?})", cfg.provider);
-        // No model yet: get it before recording anything.
-        if let Some(kind) = cfg.missing_model() {
+        // No model yet: get it before recording anything (the cloud
+        // engine needs none; its fallback gets one if it must).
+        if let Some(kind) = cfg.missing_model().filter(|_| !cfg.cloud_live()) {
             log::info!("voice ui: the {kind} model is not downloaded");
             if kind.is_large() {
                 // A big download: ask first.
@@ -495,7 +523,7 @@ impl Composer {
                     let meter = recorder.meter();
                     let cfg = crate::app_settings::get(cx).voice.clone();
                     let local = vibe_voice::local_model_file(&cfg.provider).is_some();
-                    let live = (local && cfg.live_enabled()).then(|| {
+                    let live = (cfg.cloud_live() || (local && cfg.live_enabled())).then(|| {
                         let region = GhostRegion {
                             start: self.composer_cursor(window, cx),
                             len: 0,
@@ -508,7 +536,8 @@ impl Composer {
                     );
                     // Load the local model while the user talks (it is
                     // the final pass's).
-                    let preload = (local && !self.voice.model_ready).then(|| preload_model(cfg));
+                    let preload = (local && !self.voice.model_ready && !cfg.cloud_live())
+                        .then(|| preload_model(cfg));
                     self.set_state(VoiceState::Recording {
                         recorder,
                         meter,
@@ -611,6 +640,7 @@ impl Composer {
                 mut job,
                 mut region,
                 fallback,
+                retry,
             } => match job.poll() {
                 Progress::Running {
                     step, step_elapsed, ..
@@ -620,6 +650,7 @@ impl Composer {
                         job,
                         region,
                         fallback,
+                        retry,
                     };
                     true
                 }
@@ -633,6 +664,15 @@ impl Composer {
                         self.voice.notice = Some("Didn't catch that: no speech recognized.".into());
                     }
                     self.finish_text(region, text, window, cx)
+                }
+                Progress::Done(Err(e))
+                    if retry.is_some() && !matches!(e, VoiceError::Cancelled) =>
+                {
+                    // The cloud session broke at the end: Whisper here.
+                    self.voice.notice = Some(cloud_fallback_notice(&e.to_string()).into());
+                    self.ghost_apply(&mut region, "", "", window, cx);
+                    self.transcribe(retry.unwrap_or_default(), window, cx);
+                    true
                 }
                 Progress::Done(Err(e)) => {
                     self.ghost_apply(&mut region, &fallback, "", window, cx);
@@ -772,6 +812,9 @@ impl Composer {
             LiveEngine::Whisper => {
                 LiveMode::Whisper(Box::new(self.start_whisper_live(cfg, cancel.clone(), cx)))
             }
+            LiveEngine::Cloud => {
+                LiveMode::Cloud(CloudFeed::start(recorder.tap(), cfg.cloud_options()))
+            }
         };
         LiveRun {
             mode,
@@ -827,6 +870,19 @@ impl Composer {
                 FeedNews::Text(t) => self.ghost_apply(&mut l.region, "", &t, window, cx),
                 FeedNews::Failed(e) => {
                     self.voice.notice = Some(format!("Live text stopped: {e}").into());
+                }
+                FeedNews::Loading | FeedNews::Same => {}
+            },
+            LiveMode::Cloud(feed) => match feed.poll() {
+                FeedNews::Text(t) => self.ghost_apply(&mut l.region, "", &t, window, cx),
+                FeedNews::Failed(e) => {
+                    self.voice.notice = Some(
+                        format!(
+                            "Cloud dictation stopped: {e}. Keep talking: your recording is \
+                             transcribed on this computer when you stop."
+                        )
+                        .into(),
+                    );
                 }
                 FeedNews::Loading | FeedNews::Same => {}
             },
@@ -946,11 +1002,31 @@ impl Composer {
                 job::with_transcriber(cfg, duration, move |stt| stt.transcribe(&audio))
             }
             (LiveMode::Streaming(feed), FinalPass::LiveText) => feed.finish_job(Arc::new(audio)),
+            // The live text is the final text, whatever the final pass says.
+            (LiveMode::Cloud(feed), _) => {
+                let audio = Arc::new(audio);
+                if let Some(why) = feed.failed() {
+                    let mut region = region;
+                    self.voice.notice = Some(cloud_fallback_notice(&why).into());
+                    self.ghost_apply(&mut region, "", "", window, cx);
+                    self.transcribe(audio, window, cx);
+                    return;
+                }
+                let job = feed.finish_job(audio.clone());
+                self.set_state(VoiceState::FinalPass {
+                    job,
+                    region,
+                    fallback,
+                    retry: Some(audio),
+                });
+                return;
+            }
         };
         self.set_state(VoiceState::FinalPass {
             job,
             region,
             fallback,
+            retry: None,
         });
     }
 
@@ -967,6 +1043,19 @@ impl Composer {
         let input = self.ensure_input(window, cx);
         input.update(cx, |i, cx| i.focus(window, cx));
         let cfg = crate::app_settings::get(cx).voice.clone();
+        if cfg.cloud_live() {
+            // The words are final: in at once, nothing runs after stop.
+            // Clean up is offered instead (when it's on and can run).
+            let start = region.start;
+            self.ghost_apply(&mut region, &text, "", window, cx);
+            self.set_state(VoiceState::Idle);
+            if cfg.tidy && self.backend.is_some() && worth_tidying(&text) {
+                let value = input.read(cx).value().to_string();
+                self.voice.dictated = Dictated::new(&value, start..region.start);
+            }
+            self.after_tidy(window, cx);
+            return false;
+        }
         let backend = self.backend.clone().filter(|_| cfg.tidy);
         let Some(b) = backend.filter(|_| worth_tidying(&text)) else {
             self.ghost_apply(&mut region, &text, "", window, cx);
@@ -995,10 +1084,71 @@ impl Composer {
             region,
             raw,
             started: Instant::now(),
+            on_demand: false,
             _task: task,
         });
         cx.notify();
         true
+    }
+
+    /// The Clean up button: the last cloud dictation, as it reads now in
+    /// the composer, goes to Claude; its answer replaces just that text
+    /// (one undo step).
+    pub(super) fn clean_up_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.voice.state, VoiceState::Idle) {
+            return;
+        }
+        let Some(dictated) = self.voice.dictated.take() else {
+            return;
+        };
+        let Some(b) = self.backend.clone() else {
+            return;
+        };
+        let input = self.ensure_input(window, cx);
+        let value = input.read(cx).value().to_string();
+        let Some(range) = dictated.range_in(&value) else {
+            log::info!("voice ui: clean up: the dictation can't be found any more");
+            self.voice.notice = Some("Clean up: the dictated text can't be found any more.".into());
+            cx.notify();
+            return;
+        };
+        let raw = value[range.clone()].to_string();
+        let cfg = crate::app_settings::get(cx).voice.clone();
+        let fut = b.request(ClientMsg::TidyDictation {
+            text: raw.clone(),
+            vocabulary: cfg.vocabulary_words().map(str::to_string).collect(),
+            context: self.tidy_context(cx),
+            model: cfg.tidy_model.clone().unwrap_or_default(),
+        });
+        self.voice.token += 1;
+        self.voice.error = None;
+        self.voice.notice = None;
+        let token = self.voice.token;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let r = fut.await;
+            let _ = this.update_in(cx, |this, window, cx| this.on_tidied(token, r, window, cx));
+        });
+        log::info!(
+            "voice ui: cleaning up {} dictated chars with Claude",
+            raw.chars().count()
+        );
+        // Greyed meanwhile (decoration only: the text isn't touched).
+        let style = ghost_style(cx);
+        input.update(cx, |i, cx| {
+            i.set_decorations(vec![TextDecoration::new(range.clone(), style)], cx)
+        });
+        self.set_state(VoiceState::Tidying {
+            region: GhostRegion {
+                start: range.start,
+                len: range.len(),
+            },
+            raw,
+            started: Instant::now(),
+            on_demand: true,
+            _task: task,
+        });
+        self.ensure_ticking(window, cx);
+        cx.notify();
     }
 
     /// Claude's clean-up came back: its text replaces the ghost, or on any
@@ -1017,6 +1167,7 @@ impl Composer {
             mut region,
             raw,
             started,
+            on_demand,
             ..
         } = std::mem::take(&mut self.voice.state)
         else {
@@ -1045,12 +1196,49 @@ impl Composer {
                 self.voice.notice = Some(
                     format!("Kept your words as heard: Claude couldn't tidy them ({why}).").into(),
                 );
-                raw
+                raw.clone()
             }
         };
+        if on_demand {
+            self.replace_dictated(region, &raw, &text, window, cx);
+            self.set_state(VoiceState::Idle);
+            self.after_tidy(window, cx);
+            cx.notify();
+            return;
+        }
         self.ghost_apply(&mut region, &text, "", window, cx);
         self.set_state(VoiceState::Idle);
         self.after_tidy(window, cx);
+        cx.notify();
+    }
+
+    /// Clean up's answer `text` replaces `region` (which held `raw`), as
+    /// one edit Undo reverts. Left alone if the user changed it meanwhile.
+    fn replace_dictated(
+        &mut self,
+        region: GhostRegion,
+        raw: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.ensure_input(window, cx);
+        let range = region.start..region.start + region.len;
+        let unchanged = input.read(cx).value().get(range.clone()) == Some(raw);
+        input.update(cx, |i, cx| {
+            i.set_decorations(Vec::new(), cx);
+            if unchanged && text != raw {
+                i.set_selected_range(range, cx);
+                i.replace(text.trim().to_string(), window, cx);
+            }
+        });
+        if !unchanged {
+            log::info!("voice ui: clean up dropped: the text was edited meanwhile");
+            self.voice.notice =
+                Some("Clean up skipped: the dictated text changed while Claude worked.".into());
+        } else if text != raw {
+            self.voice.notice = Some("Cleaned up \u{b7} Ctrl+Z puts back what was heard.".into());
+        }
         cx.notify();
     }
 
@@ -1119,6 +1307,11 @@ impl Composer {
         }
         if let Some((mut region, text)) = self.voice.commit_ghost.take() {
             self.ghost_apply(&mut region, &text, "", window, cx);
+        }
+        if std::mem::take(&mut self.voice.clear_decorations)
+            && let Some(i) = &self.input
+        {
+            i.update(cx, |i, cx| i.set_decorations(Vec::new(), cx));
         }
     }
 
@@ -1279,6 +1472,17 @@ impl Composer {
                         vibe_voice::silent_input_hint()
                     )
                     .into()
+                } else if let Some(LiveMode::Cloud(feed)) = live.as_ref().map(|l| &l.mode)
+                    && let Some(why) = feed.failed()
+                {
+                    format!(
+                        "Recording \u{b7} cloud dictation unavailable ({why}); transcribed here when you stop"
+                    )
+                    .into()
+                } else if matches!(live.as_ref().map(|l| &l.mode), Some(LiveMode::Cloud(_)))
+                    && live.as_ref().is_some_and(|l| l.mode.loading())
+                {
+                    "Connecting to cloud dictation\u{2026} keep talking, nothing is lost".into()
                 } else if live.as_ref().is_some_and(|l| l.mode.loading()) {
                     "Loading the live-text model\u{2026} your words appear once it's ready".into()
                 } else if live.is_some() {
@@ -1326,9 +1530,24 @@ impl Composer {
                             .into_any_element(),
                     );
                 }
+                let clean_up = self.voice.dictated.is_some().then(|| {
+                    Button::new("voice-clean-up")
+                        .outline()
+                        .xsmall()
+                        .icon(gpui_kit_assets::IconName::Sparkles)
+                        .label("Clean up")
+                        .tooltip("Claude fixes misheard words and punctuation in what you just dictated (Ctrl+Z undoes it)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clean_up_dictation(window, cx)
+                        }))
+                });
+                if self.voice.notice.is_none() {
+                    return clean_up.map(|b| row.child(b).into_any_element());
+                }
                 let notice = self.voice.notice.clone()?;
                 Some(
-                    row.child(div().child(notice))
+                    row.children(clean_up)
+                        .child(div().child(notice))
                         .child(
                             Button::new("voice-notice-dismiss")
                                 .ghost()
@@ -1409,6 +1628,9 @@ impl Composer {
             }
             VoiceState::Transcribing { job, .. } => job.cancel(),
             // Dropping the task drops the request; the words stay as heard.
+            VoiceState::Tidying {
+                on_demand: true, ..
+            } => self.voice.clear_decorations = true,
             VoiceState::Tidying { region, raw, .. } => {
                 self.voice.commit_ghost = Some((region, raw));
             }
@@ -1429,6 +1651,11 @@ fn spinner(cx: &Context<Composer>) -> impl IntoElement {
             gpui::Animation::new(Duration::from_millis(900)).repeat(),
             |icon, delta| icon.transform(gpui::Transformation::rotate(gpui::percentage(delta))),
         )
+}
+
+/// The note when a cloud dictation falls back to Whisper here.
+fn cloud_fallback_notice(why: &str) -> String {
+    format!("Cloud dictation failed ({why}); transcribed on this computer instead.")
 }
 
 /// Loads the local model in the background (it stays cached), bounded
