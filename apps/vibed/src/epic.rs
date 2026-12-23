@@ -20,13 +20,12 @@
 //! [`IssueSessionMode::Epic`]: vibe_proto::IssueSessionMode::Epic
 
 use serde_json::{Value, json};
-use vibe_config::agents::SESSION_MCP_SERVER;
 use vibe_proto::IssueInfo;
 
 use crate::issues::{clip, issue_intro, title_of};
 
 /// Name of an `epic-worker`'s own plan tool server. It can't be
-/// [`SESSION_MCP_SERVER`]: a sub-agent's inline server of the same name as
+/// [`SESSION_MCP_SERVER`](vibe_config::agents::SESSION_MCP_SERVER): a sub-agent's inline server of the same name as
 /// one of the main session's is shadowed by it.
 pub(crate) const SESSION_MCP_WORKER_SERVER: &str = "vibe-session-worker";
 /// The coordinator's plan tool server arguments
@@ -250,6 +249,7 @@ fn worker_brief(child: &IssueInfo, epic: &IssueInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibe_config::agents::SESSION_MCP_SERVER;
 
     #[test]
     fn agents_define_an_isolated_background_worker_and_a_reviewer() {
