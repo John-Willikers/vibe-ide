@@ -49,9 +49,11 @@ coordinator's branch, which already holds the work of the sub-issues yours depen
 - Implement the issue, following its approach and tasks (check them against the code first: \
 it may have moved on). Keep to its scope, add the tests it calls for, and run the project's \
 checks and tests.
-- Commit your work on your branch (as many commits as you like) and leave the worktree clean.
-- Tick each of your issue's tasks with complete_task (the vibe-session tools; get_plan lists \
-their numbers) as soon as it is really done. Record small side work with add_found_task.
+- Work task by task, in order: implement one task, test it, commit it, tick it with \
+complete_task (the vibe-session-worker tools; get_plan lists the task numbers), then start the \
+next. The user watches your ticks live in the Plan tab, so tick each one the moment it is \
+committed: ticking several tasks together at the end is wrong. Record small side work with \
+add_found_task. Leave the worktree clean.
 - Never merge, rebase onto other branches, push, open pull requests or close issues: the \
 coordinator reviews your branch and merges it.
 - Don't ask questions: nobody will answer. Make sensible choices and say what they were.
@@ -185,7 +187,7 @@ pub(crate) fn coordinator_prompt(
          session's branch (`git branch --show-current`).\n\
          2. Start a wave: an `epic-worker` sub-agent for every sub-issue not yet merged or \
          skipped whose `blocked-by` sub-issues are all merged into this session's branch, \
-         each given its worker brief. Workers run in the background, each in its own worktree \
+         each given its worker brief. Call start_issue(N) as you start each one. Workers run in the background, each in its own worktree \
          branched from this branch's HEAD when it starts, so never start a sub-issue before \
          its blockers are merged. While workers run, wait for their results; don't poll.\n\
          3. When a worker finishes, read its branch and commit from the end of its report. \
@@ -199,7 +201,9 @@ pub(crate) fn coordinator_prompt(
          5. Approved: from this worktree, `git merge --no-ff <worker branch> -m \"Merge #N: \
          <title>\"`, then run the project's checks and tests. If they fail, make the small \
          integration fix they need and commit it, or undo the merge (`git reset --hard \
-         ORIG_HEAD`). A sub-issue whose merge can't be made to pass is stuck.\n\
+         ORIG_HEAD`). A sub-issue whose merge can't be made to pass is stuck. Once the \
+         merge passes, call complete_issue(N, note) right away (the note: one line, e.g. the \
+         reviewer's notes): that, not its ticked tasks, makes it complete in the Plan tab.\n\
          6. Clean up each worker once you're done with it (merged or stuck): `git worktree \
          remove --force <its worktree>` (under `.claude/worktrees/` of the main checkout; \
          `git worktree list` shows it) and `git branch -D <its branch>`. Nothing else removes \
@@ -216,8 +220,10 @@ pub(crate) fn coordinator_prompt(
          fixes that make a merge pass the tests.\n\
          - Stay on this session's branch. Don't push, open pull requests, close issues or \
          merge into the default branch: merging this session closes {} on GitHub.\n\
-         - Workers tick their sub-issue's tasks with complete_task. Tick the epic's own tasks \
-         (#{n}) yourself as they're done, and record side work with add_found_task.\n\
+         - Workers tick their sub-issue's tasks, one at a time as they go. Never tick a \
+         sub-issue's tasks yourself, not even after a merge (complete_task refuses them): \
+         call complete_issue once it is merged. Tick the epic's own tasks (#{n}) with \
+         complete_task as they're done, and record side work with add_found_task.\n\
          - Don't write plan or progress Markdown files: the issues are the plan.",
         closes.join(", ")
     ));
@@ -232,9 +238,9 @@ fn worker_brief(child: &IssueInfo, epic: &IssueInfo) -> String {
         "\n\nIt is a sub-issue of epic {epic}; other sub-issues are separate work, built by \
          other workers. Implement it on your worktree's branch, following the issue's approach \
          and tasks (check them against the code first: it may have moved on). Keep to its \
-         scope, add the tests it calls for, and commit as you go. Tick #{n}'s tasks with \
-         complete_task as soon as each is really done. Don't merge, push or close issues: the \
-         coordinator reviews and merges your branch.",
+         scope, add the tests it calls for. Go task by task: implement, commit, tick it with \
+         complete_task(issue: {n}, task), then the next; never tick several at the end. \
+         Don't merge, push or close issues: the coordinator reviews and merges your branch.",
         epic = title_of(epic),
         n = child.number,
     ));
@@ -278,7 +284,10 @@ mod tests {
             assert!(tools.contains(&t), "{t}");
         }
         assert!(!tools.iter().any(|t| t.starts_with("mcp__vibe-session__")));
-        assert!(w["prompt"].as_str().unwrap().contains("git rev-parse HEAD"));
+        let prompt = w["prompt"].as_str().unwrap();
+        assert!(prompt.contains("git rev-parse HEAD"));
+        assert!(prompt.contains("vibe-session-worker tools"));
+        assert!(prompt.contains("ticking several tasks together at the end is wrong"));
         let r = &v["epic-reviewer"];
         assert!(r.get("isolation").is_none());
         assert!(r.get("background").is_none());

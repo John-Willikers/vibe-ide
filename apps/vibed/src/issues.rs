@@ -760,6 +760,10 @@ mod tests {
         assert!(p.prompt.contains("closes #11, #13, #12, #10 on GitHub"));
         assert!(p.prompt.contains("git branch -D"));
         assert!(p.prompt.contains("stuck"));
+        assert!(p.prompt.contains("Call start_issue(N)"));
+        assert!(p.prompt.contains("call complete_issue(N, note) right away"));
+        assert!(p.prompt.contains("Never tick a sub-issue's tasks yourself"));
+        assert!(p.prompt.contains("complete_task(issue: 13, task), then the next"));
         assert!(p.epic);
         // Not an epic (or an epic with no open children): a plain session.
         let one = plans_for(&epic(), 11, IssueSessionMode::Epic, &|_| None).unwrap();
