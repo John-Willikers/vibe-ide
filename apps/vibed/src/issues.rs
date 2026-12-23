@@ -252,8 +252,10 @@ pub(crate) struct IssueSessionPlan {
     pub prompt: String,
     /// Issues the session's merge closes.
     pub issues: Vec<u64>,
-    /// Appended to the agent's arguments (an Epic session's `--agents`).
-    pub extra_args: Vec<String>,
+    /// An Epic session: a coordinator with `epic-worker`s (its
+    /// `--agents` arguments are made once its id is known, see
+    /// `crate::plans::start_issue_sessions`).
+    pub epic: bool,
 }
 
 /// The sessions to start for issue `number` (several for an epic with
@@ -299,7 +301,7 @@ fn plans_for(
                 title: title_of(c),
                 prompt: session_prompt(c, Some(issue), &[], summary(c)),
                 issues: vec![c.number],
-                extra_args: Vec::new(),
+                epic: false,
             })
             .collect());
     }
@@ -311,14 +313,14 @@ fn plans_for(
             title: title_of(issue),
             prompt: crate::epic::coordinator_prompt(issue, &ordered, summary(issue)),
             issues: closes,
-            extra_args: crate::epic::agents_args(),
+            epic: true,
         }]);
     }
     Ok(vec![IssueSessionPlan {
         title: title_of(issue),
         prompt: session_prompt(issue, parent, &ordered, summary(issue)),
         issues: closes,
-        extra_args: Vec::new(),
+        epic: false,
     }])
 }
 
@@ -758,21 +760,18 @@ mod tests {
         assert!(p.prompt.contains("closes #11, #13, #12, #10 on GitHub"));
         assert!(p.prompt.contains("git branch -D"));
         assert!(p.prompt.contains("stuck"));
-        assert_eq!(p.extra_args[0], "--agents");
-        let agents: serde_json::Value = serde_json::from_str(&p.extra_args[1]).unwrap();
-        assert_eq!(agents["epic-worker"]["isolation"], "worktree");
-        assert!(agents["epic-reviewer"].is_object());
+        assert!(p.epic);
         // Not an epic (or an epic with no open children): a plain session.
         let one = plans_for(&epic(), 11, IssueSessionMode::Epic, &|_| None).unwrap();
         assert_eq!(
             one,
             plans_for(&epic(), 11, IssueSessionMode::Single, &|_| None).unwrap()
         );
-        assert!(one[0].extra_args.is_empty());
-        // Other modes pass no extra arguments.
+        assert!(!one[0].epic);
+        // Other modes make no Epic session.
         for mode in [IssueSessionMode::Single, IssueSessionMode::PerChild] {
             let plans = plans_for(&epic(), 10, mode, &|_| None).unwrap();
-            assert!(plans.iter().all(|p| p.extra_args.is_empty()), "{mode:?}");
+            assert!(plans.iter().all(|p| !p.epic), "{mode:?}");
         }
     }
 

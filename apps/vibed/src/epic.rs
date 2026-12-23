@@ -6,6 +6,13 @@
 //! it, and the coordinator merges it into the session branch, in waves
 //! that respect `blocked_by`. The user merges the session once.
 //!
+//! The Plan tab follows the work live: each worker ticks its sub-issue's
+//! tasks through its own plan tool server ([`SESSION_MCP_WORKER_SERVER`],
+//! `--role worker`, defined inline in `--agents`), and the coordinator's
+//! server (`--role coordinator`) refuses those ticks; it marks a
+//! sub-issue started and, once merged, complete (see
+//! [`crate::session_mcp`]).
+//!
 //! Workers' worktrees are `<main checkout>/.claude/worktrees/agent-<id>`
 //! (Claude Code's layout), so starting an Epic session keeps that folder
 //! out of the repository's `git status` ([`WORKTREES_EXCLUDE`]).
@@ -17,6 +24,14 @@ use vibe_config::agents::SESSION_MCP_SERVER;
 use vibe_proto::IssueInfo;
 
 use crate::issues::{clip, issue_intro, title_of};
+
+/// Name of an `epic-worker`'s own plan tool server. It can't be
+/// [`SESSION_MCP_SERVER`]: a sub-agent's inline server of the same name as
+/// one of the main session's is shadowed by it.
+pub(crate) const SESSION_MCP_WORKER_SERVER: &str = "vibe-session-worker";
+/// The coordinator's plan tool server arguments
+/// (`CreateOpts::session_mcp_args`).
+pub(crate) const COORDINATOR_MCP_ARGS: [&str; 2] = ["--role", "coordinator"];
 
 /// The `.git/info/exclude` entry for the workers' worktrees.
 pub(crate) const WORKTREES_EXCLUDE: &str = "/.claude/worktrees/";
@@ -63,9 +78,26 @@ Answer with `APPROVE` on the first line, then any short notes; or with `CHANGES 
 the first line, then a numbered list of the changes that must be made (each concrete: file, \
 what's wrong, what to do). Nits that don't block the merge go in notes, not in the list.";
 
+/// The `epic-worker`'s inline plan tool server: the session's own
+/// (`session_mcp`: program and arguments, as `HookSetup::session_mcp`)
+/// for `session_id`, with `--role worker`.
+pub(crate) fn worker_server(session_mcp: &[String], session_id: &str) -> Option<Value> {
+    let (command, rest) = session_mcp.split_first()?;
+    let mut args = rest.to_vec();
+    args.extend(["--session".into(), session_id.into()]);
+    args.extend(["--role".into(), "worker".into()]);
+    Some(json!({"type": "stdio", "command": command, "args": args}))
+}
+
 /// The `--agents` JSON defining `epic-worker` and `epic-reviewer`.
-pub(crate) fn agents_json() -> Value {
-    let mcp = |tool: &str| format!("mcp__{SESSION_MCP_SERVER}__{tool}");
+/// `worker_server`: the worker's plan tool server ([`worker_server`]),
+/// none when the daemon has no session-mcp set up.
+pub(crate) fn agents_json(worker_server: Option<Value>) -> Value {
+    let mcp = |tool: &str| format!("mcp__{SESSION_MCP_WORKER_SERVER}__{tool}");
+    let servers: Vec<Value> = worker_server
+        .into_iter()
+        .map(|s| json!({ SESSION_MCP_WORKER_SERVER: s }))
+        .collect();
     json!({
         "epic-worker": {
             "description": "Implements one sub-issue of the epic in its own git worktree, \
@@ -73,11 +105,13 @@ pub(crate) fn agents_json() -> Value {
             "prompt": WORKER_PROMPT,
             "isolation": "worktree",
             "background": true,
+            // The allowlist also keeps the coordinator's own plan tools
+            // (inherited otherwise) away from workers.
             "tools": [
                 "Bash", "Read", "Write", "Edit", "Glob", "Grep",
                 mcp("complete_task"), mcp("add_found_task"), mcp("get_plan"),
             ],
-            "mcpServers": [SESSION_MCP_SERVER],
+            "mcpServers": servers,
         },
         "epic-reviewer": {
             "description": "Read-only reviewer of one worker branch against its sub-issue. \
@@ -88,9 +122,14 @@ pub(crate) fn agents_json() -> Value {
     })
 }
 
-/// The coordinator session's extra agent arguments: `--agents <json>`.
-pub(crate) fn agents_args() -> Vec<String> {
-    vec!["--agents".into(), agents_json().to_string()]
+/// The coordinator session's extra agent arguments: `--agents <json>`
+/// (see [`agents_json`]), and the workers' plan tools allowed.
+pub(crate) fn agents_args(worker_server: Option<Value>) -> Vec<String> {
+    vec![
+        "--agents".into(),
+        agents_json(worker_server).to_string(),
+        format!("--allowedTools=mcp__{SESSION_MCP_WORKER_SERVER}"),
+    ]
 }
 
 /// The coordinator's first prompt: the epic, each open child (`children`,
@@ -208,29 +247,47 @@ mod tests {
 
     #[test]
     fn agents_define_an_isolated_background_worker_and_a_reviewer() {
-        let v = agents_json();
+        let cmd: Vec<String> = ["/x/vibed", "session-mcp", "--socket", "/d.sock"]
+            .map(String::from)
+            .into();
+        let server = worker_server(&cmd, "s1");
+        let v = agents_json(server.clone());
         let w = &v["epic-worker"];
         assert_eq!(w["isolation"], "worktree");
         assert_eq!(w["background"], true);
-        assert_eq!(w["mcpServers"], json!(["vibe-session"]));
+        // Its own server, by its own name, an array of one object.
+        assert_eq!(
+            w["mcpServers"],
+            json!([{"vibe-session-worker": {
+                "type": "stdio",
+                "command": "/x/vibed",
+                "args": ["session-mcp", "--socket", "/d.sock", "--session", "s1", "--role", "worker"],
+            }}])
+        );
+        assert_ne!(SESSION_MCP_WORKER_SERVER, SESSION_MCP_SERVER);
+        assert_eq!(COORDINATOR_MCP_ARGS, ["--role", "coordinator"]);
+        assert_eq!(agents_json(None)["epic-worker"]["mcpServers"], json!([]));
+        assert_eq!(worker_server(&[], "s1"), None);
         let tools: Vec<&str> = w["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t.as_str().unwrap())
             .collect();
-        for t in ["Bash", "Edit", "mcp__vibe-session__complete_task"] {
+        for t in ["Bash", "Edit", "mcp__vibe-session-worker__complete_task"] {
             assert!(tools.contains(&t), "{t}");
         }
+        assert!(!tools.iter().any(|t| t.starts_with("mcp__vibe-session__")));
         assert!(w["prompt"].as_str().unwrap().contains("git rev-parse HEAD"));
         let r = &v["epic-reviewer"];
         assert!(r.get("isolation").is_none());
         assert!(r.get("background").is_none());
         assert_eq!(r["tools"], json!(["Read", "Glob", "Grep", "Bash"]));
         assert!(r["prompt"].as_str().unwrap().contains("CHANGES REQUIRED"));
-        let args = agents_args();
+        let args = agents_args(server);
         assert_eq!(args[0], "--agents");
         let parsed: Value = serde_json::from_str(&args[1]).unwrap();
         assert_eq!(parsed, v);
+        assert_eq!(args[2], "--allowedTools=mcp__vibe-session-worker");
     }
 }

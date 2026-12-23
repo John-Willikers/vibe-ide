@@ -153,6 +153,10 @@ pub struct CreateOpts {
     /// variable, `None` removes it from the inherited environment. Set
     /// after the hook variables, so it can't replace those.
     pub env: Vec<(String, Option<String>)>,
+    /// Appended to the arguments of the session's plan tool server
+    /// ([`HookSetup::session_mcp`]) on every start (persisted), e.g. an
+    /// Epic session's `--role coordinator`.
+    pub session_mcp_args: Vec<String>,
 }
 
 impl Default for CreateOpts {
@@ -170,6 +174,7 @@ impl Default for CreateOpts {
             id: None,
             title: None,
             env: Vec::new(),
+            session_mcp_args: Vec::new(),
         }
     }
 }
@@ -261,6 +266,9 @@ struct SessionRecord {
     /// The agent's own environment ([`CreateOpts::env`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     env: Vec<(String, Option<String>)>,
+    /// [`CreateOpts::session_mcp_args`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    session_mcp_args: Vec<String>,
 }
 
 fn code_kind() -> SessionKind {
@@ -847,6 +855,7 @@ impl SessionManager {
             kind: opts.kind.clone(),
             issues: opts.issues.clone(),
             env: opts.env.clone(),
+            session_mcp_args: opts.session_mcp_args.clone(),
         };
         if spec.hooks == HookFlavor::Claude {
             self.trust_worktree(&repo, &worktree);
@@ -1611,6 +1620,7 @@ impl SessionManager {
         let (command, rest) = hooks.session_mcp.split_first()?;
         let mut args = rest.to_vec();
         args.extend(["--session".to_string(), r.id.clone()]);
+        args.extend(r.session_mcp_args.iter().cloned());
         let config = serde_json::json!({
             "mcpServers": {
                 vibe_config::agents::SESSION_MCP_SERVER: {

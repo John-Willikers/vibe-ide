@@ -970,7 +970,7 @@ pub(crate) fn start_issue_sessions(
     // An Epic session's workers get worktrees under the main checkout's
     // `.claude/worktrees/`: keep them out of its `git status`.
     if mode == IssueSessionMode::Epic
-        && plans.iter().any(|p| !p.extra_args.is_empty())
+        && plans.iter().any(|p| p.epic)
         && let Err(e) = vibe_core::git_exclude(
             &dir,
             crate::epic::WORKTREES_EXCLUDE,
@@ -981,15 +981,29 @@ pub(crate) fn start_issue_sessions(
     }
     let mut created = Vec::new();
     for p in plans {
-        let opts = CreateOpts {
+        let mut opts = CreateOpts {
             prompt: Some(p.prompt),
             issues: p.issues,
             title: Some(p.title),
-            extra_args: p.extra_args,
             ..CreateOpts::default()
         };
+        if p.epic {
+            // The workers' plan tool server names the session: pick its id.
+            let id = vibe_core::new_session_id();
+            let session_mcp = state.sessions.hooks().map(|h| h.session_mcp);
+            let worker = session_mcp
+                .as_deref()
+                .and_then(|cmd| crate::epic::worker_server(cmd, &id));
+            opts.extra_args = crate::epic::agents_args(worker);
+            opts.session_mcp_args = crate::epic::COORDINATOR_MCP_ARGS.map(String::from).into();
+            opts.id = Some(id);
+        }
+        let epic = p.epic;
         match state.sessions.create(project_id, opts) {
             Ok(info) => {
+                if epic {
+                    state.session_plans.mark_epic(&info.id);
+                }
                 state.publish(&info.id);
                 created.push(state.with_cached_files(info));
             }

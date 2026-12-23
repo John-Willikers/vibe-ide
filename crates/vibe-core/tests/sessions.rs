@@ -1505,6 +1505,42 @@ fn issue_sessions_get_the_plan_tool_server_on_every_start() {
 }
 
 #[test]
+fn an_epic_sessions_plan_tool_server_gets_its_role_on_every_start() {
+    let fx = Fixture::new();
+    let hooks = HookSetup {
+        command: vec!["/x/vibed".into(), "hook".into()],
+        socket: "/run/h.sock".into(),
+        session_mcp: vec!["/x/vibed".into(), "session-mcp".into()],
+    };
+    let sm = fx.manager().with_hooks(hooks.clone());
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                issues: vec![12, 10],
+                session_mcp_args: vec!["--role".into(), "coordinator".into()],
+                ..opts("hooked")
+            },
+        )
+        .unwrap();
+    let want = format!(
+        r#""args":["session-mcp","--session","{}","--role","coordinator"]"#,
+        info.id
+    );
+    wait_output(&sm, &info.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    assert!(out.contains(&want), "{out}");
+    // Persisted: a restarted manager starts it the same way.
+    sm.stop(&info.id).unwrap();
+    drop(sm);
+    let sm = fx.manager().with_hooks(hooks);
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, "HOOKED:");
+    let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
+    assert!(out.contains(&want), "{out}");
+}
+
+#[test]
 fn archive_prefers_the_hook_title_and_merge_bookkeeping_keeps_hook_state() {
     let fx = Fixture::new();
     let sm = fx.manager().with_hooks(HookSetup {
