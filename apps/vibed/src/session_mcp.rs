@@ -7,8 +7,14 @@
 //! `crate::session_plan`) and pushes each change to the clients.
 //!
 //! ```text
-//! vibed session-mcp --socket <vibed.sock> --session <id>
+//! vibed session-mcp --socket <vibed.sock> --session <id> [--role coordinator|worker]
 //! ```
+//!
+//! In an Epic session ([`crate::epic`]) the coordinator's server runs with
+//! `--role coordinator`: it can't tick a sub-issue's tasks (its workers
+//! do, each through its own `--role worker` server) and instead marks a
+//! sub-issue started (`start_issue`) and merged (`complete_issue`).
+//! Without `--role` the tools are a worker's.
 //!
 //! The MCP side (handshake, `isError` results) is the planner tool
 //! server's (see [`crate::plan_mcp`]).
@@ -22,11 +28,12 @@ use bytes::BytesMut;
 use serde_json::{Value, json};
 use tokio_util::codec::{Decoder, Encoder};
 use vibe_proto::{
-    ClientMsg, Envelope, Frame, FrameCodec, GLOBAL_CHANNEL, Message, PROTOCOL_VERSION, PlanTask,
-    PlanTaskRef, ServerMsg, SessionPlan,
+    ClientMsg, Envelope, Frame, FrameCodec, GLOBAL_CHANNEL, IssueStage, Message, PROTOCOL_VERSION,
+    PlanTask, PlanTaskRef, ServerMsg, SessionPlan,
 };
 
 use crate::plan_mcp::{LATEST, SUPPORTED, error, ok};
+use crate::session_plan::is_sub_issue;
 
 /// How long one request to the daemon may take (a refresh reads every
 /// issue from GitHub).
@@ -36,10 +43,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn run_and_exit() -> ! {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let server = match parse_args(&args) {
-        Ok((socket, session)) => Server::new(Box::new(Daemon { socket, session })),
+        Ok((socket, session, role)) => Server::with_role(Box::new(Daemon { socket, session }), role),
         Err(e) => {
             eprintln!("vibed session-mcp: {e}");
-            eprintln!("usage: vibed session-mcp --socket <path> --session <id>");
+            eprintln!(
+                "usage: vibed session-mcp --socket <path> --session <id> [--role coordinator|worker]"
+            );
             std::process::exit(2);
         }
     };
@@ -59,20 +68,56 @@ pub fn run_and_exit() -> ! {
     std::process::exit(0);
 }
 
-/// `(socket, session)` from `--socket <path> --session <id>`.
-fn parse_args(args: &[String]) -> Result<(PathBuf, String), String> {
-    let (mut socket, mut session) = (None, None);
+/// Whose tools the server offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Role {
+    /// A session's own agent, or an Epic session's worker: ticks tasks.
+    #[default]
+    Worker,
+    /// An Epic session's coordinator: ticks only the epic's own tasks,
+    /// and marks sub-issues started and merged.
+    Coordinator,
+}
+
+impl Role {
+    /// The tools of this role, in `tools/list` order.
+    pub fn tools(self) -> &'static [&'static str] {
+        match self {
+            Role::Worker => &["get_plan", "complete_task", "add_found_task"],
+            Role::Coordinator => &[
+                "get_plan",
+                "complete_task",
+                "add_found_task",
+                "start_issue",
+                "complete_issue",
+            ],
+        }
+    }
+}
+
+/// `(socket, session, role)` from `--socket <path> --session <id>
+/// [--role coordinator|worker]`.
+fn parse_args(args: &[String]) -> Result<(PathBuf, String, Role), String> {
+    let (mut socket, mut session, mut role) = (None, None, Role::default());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--socket" => socket = it.next().cloned(),
             "--session" => session = it.next().cloned(),
+            "--role" => {
+                role = match it.next().map(String::as_str) {
+                    Some("coordinator") => Role::Coordinator,
+                    Some("worker") => Role::Worker,
+                    other => return Err(format!("--role is coordinator or worker, not {other:?}")),
+                }
+            }
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
     Ok((
         PathBuf::from(socket.ok_or("--socket is required")?),
         session.ok_or("--session is required")?,
+        role,
     ))
 }
 
@@ -81,6 +126,12 @@ pub trait PlanApi {
     fn get(&self, refresh: bool) -> Result<SessionPlan, String>;
     fn set_task(&self, issue: u64, task: PlanTaskRef, done: bool) -> Result<SessionPlan, String>;
     fn add_found(&self, issue: u64, text: &str, done: bool) -> Result<SessionPlan, String>;
+    fn set_stage(
+        &self,
+        issue: u64,
+        stage: IssueStage,
+        note: Option<String>,
+    ) -> Result<SessionPlan, String>;
 }
 
 /// [`PlanApi`] over the daemon's socket: one connection per call.
@@ -121,6 +172,20 @@ impl PlanApi for Daemon {
             issue,
             text: text.to_string(),
             done,
+        })
+    }
+
+    fn set_stage(
+        &self,
+        issue: u64,
+        stage: IssueStage,
+        note: Option<String>,
+    ) -> Result<SessionPlan, String> {
+        self.plan(ClientMsg::SetIssueStage {
+            session_id: self.session.clone(),
+            issue,
+            stage,
+            note,
         })
     }
 }
@@ -219,11 +284,20 @@ impl Conn {
 /// One session's tool server.
 pub struct Server {
     api: Box<dyn PlanApi>,
+    role: Role,
 }
+
+/// What the coordinator is told when it ticks a sub-issue's task.
+pub const SUB_ISSUE_REFUSED: &str =
+    "workers tick sub-issue tasks; call complete_issue after merging it";
 
 impl Server {
     pub fn new(api: Box<dyn PlanApi>) -> Self {
-        Self { api }
+        Self::with_role(api, Role::default())
+    }
+
+    pub fn with_role(api: Box<dyn PlanApi>, role: Role) -> Self {
+        Self { api, role }
     }
 
     /// Answer one JSON-RPC line; `None` for notifications (and replies).
@@ -259,19 +333,22 @@ impl Server {
                             "title": "Vibe IDE session plan",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": "This session's plan is the task lists of its GitHub issues. Call get_plan first, tick each task with complete_task as soon as it is really done, and record small side work with add_found_task. Don't write plan or progress files.",
+                        "instructions": match self.role {
+                            Role::Worker => "This session's plan is the task lists of its GitHub issues. Call get_plan first, tick each task with complete_task as soon as it is really done, and record small side work with add_found_task. Don't write plan or progress files.",
+                            Role::Coordinator => "This Epic session's plan is the task lists of its GitHub issues. Workers tick their sub-issue's tasks; you never do. Call start_issue when you start a sub-issue's worker and complete_issue right after its branch is merged and passes the checks. Tick the epic's own tasks with complete_task, and record side work with add_found_task. Don't write plan or progress files.",
+                        },
                     }),
                 )
             }
             "ping" => ok(id, json!({})),
-            "tools/list" => ok(id, json!({"tools": tools()})),
+            "tools/list" => ok(id, json!({"tools": tools(self.role)})),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let args = match &params["arguments"] {
                     Value::Null => json!({}),
                     v => v.clone(),
                 };
-                if !TOOLS.contains(&name) {
+                if !self.role.tools().contains(&name) {
                     return Some(error(id, -32602, &format!("unknown tool {name:?}")));
                 }
                 let (text, is_error) = match self.call(name, &args) {
@@ -292,6 +369,9 @@ impl Server {
         if !args.is_object() {
             return Err("arguments must be an object".into());
         }
+        if !self.role.tools().contains(&name) {
+            return Err(format!("unknown tool {name:?}"));
+        }
         match name {
             "get_plan" => {
                 let refresh = args["refresh"].as_bool().unwrap_or(false);
@@ -301,6 +381,16 @@ impl Server {
                 let issue = issue_arg(args)?;
                 let task = task_arg(&args["task"])?;
                 let done = bool_arg(args, "done", true)?;
+                if self.role == Role::Coordinator {
+                    let plan = self.api.get(false)?;
+                    if plan
+                        .items
+                        .iter()
+                        .any(|i| i.number == issue && is_sub_issue(&plan, i))
+                    {
+                        return Err(format!("#{issue} is a sub-issue: {SUB_ISSUE_REFUSED}."));
+                    }
+                }
                 let plan = self.api.set_task(issue, task.clone(), done)?;
                 let what = if done { "Ticked" } else { "Unticked" };
                 Ok(format!(
@@ -325,15 +415,45 @@ impl Server {
                     progress(&plan)
                 ))
             }
+            "start_issue" => {
+                let issue = issue_arg(args)?;
+                let plan = self.api.set_stage(issue, IssueStage::Building, None)?;
+                Ok(format!(
+                    "#{issue} is building. Its worker ticks its tasks; call complete_issue once \
+                     you've merged its branch. {}",
+                    progress(&plan)
+                ))
+            }
+            "complete_issue" => {
+                let issue = issue_arg(args)?;
+                let note = match &args["note"] {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => return Err("note must be a string".into()),
+                };
+                let plan = self.api.set_stage(issue, IssueStage::Merged, note)?;
+                Ok(format!(
+                    "#{issue} is merged: complete in the plan. {}",
+                    progress(&plan)
+                ))
+            }
             other => Err(format!("unknown tool {other:?}")),
         }
     }
 }
 
-const TOOLS: [&str; 3] = ["get_plan", "complete_task", "add_found_task"];
+/// The tool definitions for `tools/list`, for `role`.
+pub fn tools(role: Role) -> Vec<Value> {
+    let mut all = definitions();
+    if role == Role::Coordinator {
+        all[1]["description"] = "Tick a task of the epic itself (not of a sub-issue: workers tick those) on GitHub, as soon as it is really done. done=false unticks it.".into();
+    }
+    all.into_iter()
+        .filter(|t| role.tools().contains(&t["name"].as_str().unwrap_or_default()))
+        .collect()
+}
 
-/// The tool definitions for `tools/list`.
-pub fn tools() -> Vec<Value> {
+fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "get_plan",
@@ -375,6 +495,33 @@ pub fn tools() -> Vec<Value> {
                     "done": {"type": "boolean", "description": "Already done. Default false."}
                 },
                 "required": ["issue", "text"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": "start_issue",
+            "title": "Start a sub-issue",
+            "description": "Mark a sub-issue of the epic as building in the Plan tab. Call it when you start the sub-issue's epic-worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "integer", "description": "The sub-issue's number."}
+                },
+                "required": ["issue"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": "complete_issue",
+            "title": "Complete a merged sub-issue",
+            "description": "Mark a sub-issue of the epic as merged, complete in the Plan tab. Call it right after you merged its worker's branch into this session's branch and the checks passed; never before. Until then the sub-issue shows as building or in review, even with every task ticked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "integer", "description": "The sub-issue's number."},
+                    "note": {"type": "string", "description": "One line for the Plan tab, e.g. the reviewer's notes."}
+                },
+                "required": ["issue"],
                 "additionalProperties": false
             },
         }),
@@ -481,7 +628,16 @@ pub fn render(plan: &SessionPlan) -> String {
             .parent
             .map(|p| format!(", sub-issue of #{p}"))
             .unwrap_or_default();
-        out.push_str(&format!("\n#{} {} ({state}{parent})\n", i.number, i.title));
+        let stage = match i.stage {
+            _ if !plan.epic || !is_sub_issue(plan, i) => "",
+            IssueStage::Waiting => ", not started",
+            IssueStage::Building => ", building",
+            IssueStage::Merged => ", merged",
+        };
+        out.push_str(&format!(
+            "\n#{} {} ({state}{parent}{stage})\n",
+            i.number, i.title
+        ));
         if let Some(e) = &i.sync_error {
             out.push_str(&format!("  ! {e}\n"));
         }
@@ -553,6 +709,23 @@ mod tests {
                 .push(format!("add {issue} {text} {done}"));
             Ok(self.plan.clone())
         }
+
+        fn set_stage(
+            &self,
+            issue: u64,
+            stage: IssueStage,
+            note: Option<String>,
+        ) -> Result<SessionPlan, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("stage {issue} {stage:?} {note:?}"));
+            let mut plan = self.plan.clone();
+            if let Some(i) = plan.items.iter_mut().find(|i| i.number == issue) {
+                i.stage = stage;
+            }
+            Ok(plan)
+        }
     }
 
     fn task(text: &str, done: bool, depth: u32) -> PlanTask {
@@ -583,12 +756,120 @@ mod tests {
                         ..task("Fix a typo", false, 0)
                     }],
                     sync_error: None,
+                    stage: IssueStage::Waiting,
+                    stage_note: None,
                 }],
                 updated_at: 1,
                 error: None,
+                epic: false,
             },
             calls: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// An Epic session's plan: epic #10 (one task), then sub-issue #12.
+    fn epic_fake() -> &'static Fake {
+        let mut plan = fake().plan.clone();
+        plan.epic = true;
+        plan.items.insert(
+            0,
+            PlanIssue {
+                number: 10,
+                title: "Theming".into(),
+                parent: None,
+                tasks: vec![task("Docs", false, 0)],
+                found: vec![],
+                ..plan.items[0].clone()
+            },
+        );
+        Box::leak(Box::new(Fake {
+            plan,
+            calls: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn listed(s: &Server) -> Vec<String> {
+        let r = s
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .unwrap();
+        r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn each_role_lists_its_own_tools() {
+        let worker = Server::with_role(Box::new(fake()), Role::Worker);
+        assert_eq!(
+            listed(&worker),
+            ["get_plan", "complete_task", "add_found_task"]
+        );
+        assert_eq!(listed(&Server::new(Box::new(fake()))), listed(&worker));
+        let coordinator = Server::with_role(Box::new(epic_fake()), Role::Coordinator);
+        assert_eq!(
+            listed(&coordinator),
+            [
+                "get_plan",
+                "complete_task",
+                "add_found_task",
+                "start_issue",
+                "complete_issue"
+            ]
+        );
+        // A worker can't call the coordinator's tools.
+        let e = worker
+            .call("complete_issue", &json!({"issue": 12}))
+            .unwrap_err();
+        assert!(e.contains("unknown tool"), "{e}");
+        let r = worker
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"start_issue","arguments":{"issue":12}}}"#)
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn the_coordinator_ticks_only_the_epic_and_completes_merged_sub_issues() {
+        let f = epic_fake();
+        let s = Server::with_role(Box::new(f), Role::Coordinator);
+        let e = s
+            .call("complete_task", &json!({"issue": 12, "task": 1}))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "#12 is a sub-issue: workers tick sub-issue tasks; call complete_issue after merging it."
+        );
+        s.call("complete_task", &json!({"issue": 10, "task": 1}))
+            .unwrap();
+        let r = s.call("start_issue", &json!({"issue": 12})).unwrap();
+        assert!(r.starts_with("#12 is building."), "{r}");
+        let r = s
+            .call("complete_issue", &json!({"issue": "#12", "note": "LGTM"}))
+            .unwrap();
+        assert!(r.starts_with("#12 is merged"), "{r}");
+        assert!(
+            s.call("complete_issue", &json!({"issue": 12, "note": 3}))
+                .is_err()
+        );
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            [
+                "get false",
+                "get false",
+                "set 10 Task(0) true",
+                "stage 12 Building None",
+                "stage 12 Merged Some(\"LGTM\")",
+            ]
+        );
+        // get_plan shows each sub-issue's stage.
+        let text = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            text.contains("#12 Dark mode (open, sub-issue of #10, not started)"),
+            "{text}"
+        );
+        assert!(text.contains("#10 Theming (open)\n"), "{text}");
     }
 
     #[test]
@@ -701,7 +982,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, TOOLS);
+        assert_eq!(names, Role::Worker.tools());
         let r = s
             .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"complete_task","arguments":{"issue":99,"task":1}}}"#)
             .unwrap();
@@ -725,8 +1006,22 @@ mod tests {
                 "--session".into(),
                 "abc".into()
             ]),
-            Ok((PathBuf::from("/s"), "abc".to_string()))
+            Ok((PathBuf::from("/s"), "abc".to_string(), Role::Worker))
         );
+        let with_role = |r: &str| {
+            parse_args(&[
+                "--socket".into(),
+                "/s".into(),
+                "--session".into(),
+                "abc".into(),
+                "--role".into(),
+                r.into(),
+            ])
+            .map(|a| a.2)
+        };
+        assert_eq!(with_role("coordinator"), Ok(Role::Coordinator));
+        assert_eq!(with_role("worker"), Ok(Role::Worker));
+        assert!(with_role("boss").is_err());
         assert!(parse_args(&["--session".into(), "abc".into()]).is_err());
         assert!(parse_args(&["--bogus".into()]).is_err());
     }
