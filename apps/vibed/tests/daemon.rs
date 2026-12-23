@@ -1141,6 +1141,7 @@ async fn end_session_can_keep_a_branch_with_unmerged_commits() {
             session_id: info.id.clone(),
             base: "master".into(),
             count: 3,
+            ticks: 0,
         }
     );
     let tip = git_out(wt, &["rev-parse", "HEAD"]);

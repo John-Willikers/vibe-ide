@@ -745,7 +745,12 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let _merging = state.merging.session(&session_id)?;
             // Its container has the worktree mounted.
             state.runs.end_session(&session_id);
-            let (_, notes) = sessions.end_with_notes(&session_id, cleanup, keep_branch)?;
+            // Its commits are deleted: the tasks it ticked aren't done.
+            let discard = cleanup && !keep_branch && !sessions.is_merged(&session_id)?;
+            let (_, mut notes) = sessions.end_with_notes(&session_id, cleanup, keep_branch)?;
+            if discard {
+                notes.extend(state.session_plans.undo_ticks(&session_id).1);
+            }
             state.session_plans.forget(&session_id);
             if notes.is_empty() {
                 ServerMsg::Ok
@@ -811,6 +816,11 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::UnmergedCommits { session_id } => ServerMsg::UnmergedCommits {
             base: sessions.base(&session_id)?,
             count: sessions.unmerged_commits(&session_id)?,
+            // Undone only when ending deletes its work.
+            ticks: match sessions.is_merged(&session_id)? {
+                true => 0,
+                false => state.session_plans.ticks_of(&session_id),
+            },
             session_id,
         },
         ClientMsg::MergePreview { session_id } => {

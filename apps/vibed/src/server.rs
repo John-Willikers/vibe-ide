@@ -461,6 +461,7 @@ impl Server {
                 sessions: Arc::clone(&sessions),
             }),
             updates.clone(),
+            config.state_dir.join("session-ticks.json"),
         );
         let sysstats = crate::sysstats::SysStats::new(Box::new(crate::sysstats::ServerSource {
             sessions: Arc::clone(&sessions),

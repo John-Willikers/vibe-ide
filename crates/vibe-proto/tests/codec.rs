@@ -1483,6 +1483,7 @@ fn server_samples() -> Vec<ServerMsg> {
         session_id: sid(),
         base: "master".into(),
         count: 4,
+        ticks: 12,
     });
     v
 }

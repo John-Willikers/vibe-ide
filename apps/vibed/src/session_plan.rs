@@ -15,11 +15,18 @@
 //! Issues are re-read from GitHub when a client asks with `refresh` (the
 //! Plan tab does on opening and every few minutes) or the copy is older
 //! than [`STALE`]. Blocking (`gh` calls): run from `handle_blocking`.
+//!
+//! The ticks each session makes are kept (in the state dir, so a restart
+//! doesn't lose them): a session ended with its work thrown away has them
+//! undone ([`SessionPlans::undo_ticks`]). A tick is the session's until
+//! anyone sets that task again.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use vibe_connect::issues::RemoteIssue;
 use vibe_plan::checklist::{self, Item, List};
@@ -54,6 +61,8 @@ pub(crate) struct SessionPlans {
     gh: Arc<dyn PlanGh>,
     updates: broadcast::Sender<Push>,
     retry: Vec<Duration>,
+    /// Where [`Inner::ticks`] is kept.
+    ticks_file: PathBuf,
     inner: Mutex<Inner>,
 }
 
@@ -61,6 +70,24 @@ pub(crate) struct SessionPlans {
 struct Inner {
     sessions: HashMap<String, Tracked>,
     issues: HashMap<Key, IssueState>,
+    /// The tasks each session ticked, by session id.
+    ticks: HashMap<String, Vec<Tick>>,
+}
+
+/// A task a session ticked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Tick {
+    project_id: String,
+    issue: u64,
+    /// In "Found along the way" (else in the task list).
+    found: bool,
+    text: String,
+}
+
+impl Tick {
+    fn list(&self) -> List {
+        if self.found { List::Found } else { List::Tasks }
+    }
 }
 
 /// `(project_id, issue number)`.
@@ -123,20 +150,34 @@ impl From<&SessionInfo> for SessionRef {
 }
 
 impl SessionPlans {
-    pub(crate) fn new(gh: Arc<dyn PlanGh>, updates: broadcast::Sender<Push>) -> Arc<Self> {
-        Self::with_retry(gh, updates, RETRY.to_vec())
+    /// The sessions' ticks are kept in `ticks_file`.
+    pub(crate) fn new(
+        gh: Arc<dyn PlanGh>,
+        updates: broadcast::Sender<Push>,
+        ticks_file: PathBuf,
+    ) -> Arc<Self> {
+        Self::with_retry(gh, updates, RETRY.to_vec(), ticks_file)
     }
 
     pub(crate) fn with_retry(
         gh: Arc<dyn PlanGh>,
         updates: broadcast::Sender<Push>,
         retry: Vec<Duration>,
+        ticks_file: PathBuf,
     ) -> Arc<Self> {
+        let ticks = std::fs::read(&ticks_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Arc::new(Self {
             gh,
             updates,
             retry,
-            inner: Mutex::new(Inner::default()),
+            ticks_file,
+            inner: Mutex::new(Inner {
+                ticks,
+                ..Inner::default()
+            }),
         })
     }
 
@@ -203,16 +244,7 @@ impl SessionPlans {
                 Some(i) if Some(i.version) != version => {}
                 Some(i) => i.remote = r,
                 None => {
-                    inner.issues.insert(
-                        key,
-                        IssueState {
-                            remote: r,
-                            pending: VecDeque::new(),
-                            writing: false,
-                            error: None,
-                            version: 0,
-                        },
-                    );
+                    inner.issues.insert(key, IssueState::new(r));
                 }
             }
         }
@@ -287,20 +319,159 @@ impl SessionPlans {
         };
         let (body, _) = pending_body(state);
         let op = op(&body)?;
-        state.pending.push_back(op);
+        let was_done = is_done(&body, &op);
+        state.pending.push_back(op.clone());
         let start = !state.writing;
         state.writing = true;
+        self.note_tick(&mut inner, s, issue, &op, was_done);
         self.push_issue(&mut inner, &key);
         let plan = self.publish(&mut inner, &s.id, false);
         drop(inner);
         if start {
-            let me = Arc::clone(self);
-            std::thread::Builder::new()
-                .name(format!("plan-write-{issue}"))
-                .spawn(move || me.write_loop(key))
-                .map_err(|e| format!("Couldn't start writing to GitHub: {e}"))?;
+            self.start_writer(key)?;
         }
         Ok(plan)
+    }
+
+    /// Run the issue's writer thread.
+    fn start_writer(self: &Arc<Self>, key: Key) -> Result<(), String> {
+        let me = Arc::clone(self);
+        std::thread::Builder::new()
+            .name(format!("plan-write-{}", key.1))
+            .spawn(move || me.write_loop(key))
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't start writing to GitHub: {e}"))
+    }
+
+    /// Keep track of who ticked what: setting a task takes it out of every
+    /// other session's ticks, and a tick that changed it (it wasn't done)
+    /// is `s`'s (as is one it ticked before and ticks again).
+    fn note_tick(&self, inner: &mut Inner, s: &SessionRef, issue: u64, op: &Op, was_done: bool) {
+        let (list, text, done) = match op {
+            Op::Set {
+                list, text, done, ..
+            } => (*list, text, *done),
+            Op::Add { text, done } => (List::Found, text, *done),
+        };
+        let tick = Tick {
+            project_id: s.project_id.clone(),
+            issue,
+            found: list == List::Found,
+            text: text.clone(),
+        };
+        let (mut changed, mut mine) = (false, false);
+        for (id, ticks) in inner.ticks.iter_mut() {
+            let n = ticks.len();
+            ticks.retain(|t| *t != tick);
+            changed |= ticks.len() != n;
+            mine |= ticks.len() != n && *id == s.id;
+        }
+        inner.ticks.retain(|_, t| !t.is_empty());
+        if done && (!was_done || mine) {
+            inner.ticks.entry(s.id.clone()).or_default().push(tick);
+            changed = true;
+        }
+        if changed {
+            self.save_ticks(inner);
+        }
+    }
+
+    fn save_ticks(&self, inner: &Inner) {
+        let json = serde_json::to_vec_pretty(&inner.ticks).expect("plain data");
+        if let Err(e) = vibe_config::edit::write_atomic(&self.ticks_file, &json) {
+            eprintln!(
+                "vibed: couldn't save the sessions' ticks to {}: {e}",
+                self.ticks_file.display()
+            );
+        }
+    }
+
+    /// How many tasks the session ticked (and nobody set since).
+    pub(crate) fn ticks_of(&self, session_id: &str) -> u32 {
+        self.lock()
+            .ticks
+            .get(session_id)
+            .map_or(0, |t| t.len() as u32)
+    }
+
+    /// Untick the tasks the session ticked (its work was thrown away),
+    /// through the issues' writers: applied to the body on GitHub then, so
+    /// edits made there meanwhile are kept. Its ticks are then forgotten.
+    /// Returns how many were unticked, and a note for each issue that
+    /// couldn't be read.
+    pub(crate) fn undo_ticks(self: &Arc<Self>, session_id: &str) -> (usize, Vec<String>) {
+        let ticks = {
+            let mut inner = self.lock();
+            let ticks = inner.ticks.remove(session_id).unwrap_or_default();
+            if !ticks.is_empty() {
+                self.save_ticks(&inner);
+            }
+            ticks
+        };
+        let mut by_issue: Vec<(Key, Vec<Tick>)> = Vec::new();
+        for t in ticks {
+            let key = (t.project_id.clone(), t.issue);
+            match by_issue.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, ts)) => ts.push(t),
+                None => by_issue.push((key, vec![t])),
+            }
+        }
+        let (mut unticked, mut notes) = (0, Vec::new());
+        for (key, ticks) in by_issue {
+            // Not read since the daemon started.
+            if !self.lock().issues.contains_key(&key) {
+                match self.gh.get_issue(&key.0, key.1) {
+                    Ok(r) => {
+                        self.lock()
+                            .issues
+                            .entry(key.clone())
+                            .or_insert_with(|| IssueState::new(r));
+                    }
+                    Err(e) => {
+                        let what = match ticks.len() {
+                            1 => "task".to_string(),
+                            n => format!("{n} tasks"),
+                        };
+                        notes.push(format!("Couldn't untick its {what} on #{}: {e}", key.1));
+                        continue;
+                    }
+                }
+            }
+            let mut inner = self.lock();
+            let state = inner.issues.get_mut(&key).expect("read above");
+            let mut queued = 0;
+            for t in ticks {
+                let (body, _) = pending_body(state);
+                let list = t.list();
+                let found = checklist::parse(&body)
+                    .list(list)
+                    .iter()
+                    .position(|i| i.text == t.text && i.done);
+                // Gone, or unticked already.
+                let Some(index) = found else {
+                    continue;
+                };
+                state.pending.push_back(Op::Set {
+                    list,
+                    index,
+                    text: t.text,
+                    done: false,
+                });
+                queued += 1;
+            }
+            if queued == 0 {
+                continue;
+            }
+            unticked += queued;
+            let start = !state.writing;
+            state.writing = true;
+            self.push_issue(&mut inner, &key);
+            drop(inner);
+            if start && let Err(e) = self.start_writer(key) {
+                notes.push(e);
+            }
+        }
+        (unticked, notes)
     }
 
     /// Write the issue's pending changes to GitHub, oldest first, until
@@ -416,9 +587,43 @@ impl SessionPlans {
         plan
     }
 
-    /// Stop tracking a session (it ended).
+    /// Stop tracking a session (it ended), and its ticks.
     pub(crate) fn forget(&self, session_id: &str) {
-        self.lock().sessions.remove(session_id);
+        let mut inner = self.lock();
+        inner.sessions.remove(session_id);
+        if inner.ticks.remove(session_id).is_some() {
+            self.save_ticks(&inner);
+        }
+    }
+}
+
+impl IssueState {
+    fn new(remote: RemoteIssue) -> Self {
+        Self {
+            remote,
+            pending: VecDeque::new(),
+            writing: false,
+            error: None,
+            version: 0,
+        }
+    }
+}
+
+/// The item `op` sets is done in `body` (`false` when it isn't there).
+fn is_done(body: &str, op: &Op) -> bool {
+    let parsed = checklist::parse(body);
+    match op {
+        Op::Set {
+            list, index, text, ..
+        } => {
+            let items = parsed.list(*list);
+            items
+                .get(*index)
+                .filter(|i| &i.text == text)
+                .or_else(|| items.iter().find(|i| &i.text == text))
+                .is_some_and(|i| i.done)
+        }
+        Op::Add { text, .. } => parsed.found.iter().any(|i| &i.text == text && i.done),
     }
 }
 
@@ -735,13 +940,22 @@ esac
     fn plans(fake: &Arc<Fake>) -> (Arc<SessionPlans>, broadcast::Receiver<Push>) {
         let (tx, rx) = broadcast::channel(64);
         let gh: Arc<dyn PlanGh> = Arc::clone(fake) as Arc<dyn PlanGh>;
-        let p = SessionPlans::with_retry(gh, tx, vec![Duration::from_millis(50); 3]);
+        let p = SessionPlans::with_retry(
+            gh,
+            tx,
+            vec![Duration::from_millis(50); 3],
+            fake.dir.path().join("ticks.json"),
+        );
         (p, rx)
     }
 
     fn session(issues: &[u64]) -> SessionRef {
+        named("s1", issues)
+    }
+
+    fn named(id: &str, issues: &[u64]) -> SessionRef {
         SessionRef {
-            id: "s1".into(),
+            id: id.into(),
             project_id: "p".into(),
             issues: issues.to_vec(),
         }
@@ -946,5 +1160,77 @@ esac
         let plan = p.get(&s, true);
         assert!(plan.error.as_ref().unwrap().contains("Couldn't read #12"));
         assert_eq!(plan.items.len(), 1);
+    }
+
+    #[test]
+    fn a_discarded_sessions_ticks_are_undone() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, mut rx) = plans(&fake);
+        let (a, b) = (named("a", &[12]), named("b", &[12]));
+        p.get(&b, false);
+        // A ticks One and Two (Two twice), and adds a done found task.
+        p.set_task(&a, 12, &PlanTaskRef::Task(0), true).unwrap();
+        p.set_task(&a, 12, &PlanTaskRef::Task(2), true).unwrap();
+        p.set_task(&a, 12, &PlanTaskRef::Task(2), true).unwrap();
+        p.add_found(&a, 12, "Fix the typo", true).unwrap();
+        assert_eq!(p.ticks_of("a"), 3);
+        // B unticks Two and ticks it again: B's now.
+        p.set_task(&b, 12, &PlanTaskRef::Task(2), false).unwrap();
+        p.set_task(&b, 12, &PlanTaskRef::Task(2), true).unwrap();
+        assert_eq!((p.ticks_of("a"), p.ticks_of("b")), (2, 1));
+        pushed(&mut rx, |p| {
+            p.session_id == "b"
+                && p.items[0].tasks.iter().all(|t| t.synced)
+                && p.items[0].found.first().is_some_and(|t| t.synced)
+        });
+        // Someone edits the issue on GitHub meanwhile.
+        let body = fake.body(12).replace("## Why\nx", "## Why\nedited");
+        fake.issue(12, "Child", None, &body);
+
+        // The daemon restarts before A ends: its ticks were kept.
+        let (p, mut rx) = plans(&fake);
+        p.get(&b, false);
+        assert_eq!(p.ticks_of("a"), 2);
+        let (n, notes) = p.undo_ticks("a");
+        assert_eq!((n, notes), (2, Vec::<String>::new()));
+        p.forget("a");
+        let plan = pushed(&mut rx, |p| {
+            p.session_id == "b"
+                && p.items[0].tasks.iter().all(|t| t.synced)
+                && p.items[0].found.iter().all(|t| t.synced)
+                && !p.items[0].tasks[0].done
+        });
+        let i = &plan.items[0];
+        assert_eq!(
+            texts(&i.tasks),
+            [("One", false), ("One a", false), ("Two", true)]
+        );
+        assert_eq!(texts(&i.found), [("Fix the typo", false)]);
+        let body = fake.body(12);
+        assert!(body.starts_with("## Why\nedited\n"), "{body}");
+        assert!(
+            body.contains("- [ ] One\n") && body.contains("- [x] Two\n"),
+            "{body}"
+        );
+        assert_eq!((p.ticks_of("a"), p.ticks_of("b")), (0, 1));
+        // Nothing left to undo.
+        assert_eq!(p.undo_ticks("a").0, 0);
+    }
+
+    #[test]
+    fn a_session_unticking_its_own_tick_has_nothing_to_undo() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, _rx) = plans(&fake);
+        let a = named("a", &[12]);
+        p.set_task(&a, 12, &PlanTaskRef::Task(0), true).unwrap();
+        p.set_task(&a, 12, &PlanTaskRef::Task(0), false).unwrap();
+        assert_eq!(p.ticks_of("a"), 0);
+        p.set_task(&a, 12, &PlanTaskRef::Task(1), true).unwrap();
+        // Ending it after a merge just forgets them.
+        p.forget("a");
+        assert_eq!(p.ticks_of("a"), 0);
+        assert_eq!(plans(&fake).0.ticks_of("a"), 0);
     }
 }
