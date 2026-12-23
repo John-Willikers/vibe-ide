@@ -114,6 +114,8 @@ pub(super) struct EndSessionDialog {
     /// The base and the count of commits on the branch not on it; `None`
     /// before the answer, or when the check failed.
     pub(super) unmerged: Option<(String, u32)>,
+    /// Task ticks on GitHub that ending (deleting its work) undoes.
+    pub(super) ticks: u32,
     pub(super) busy: bool,
     pub(super) error: Option<SharedString>,
 }
@@ -305,6 +307,7 @@ impl Workspace {
             session_id,
             checking: check.is_some(),
             unmerged: None,
+            ticks: 0,
             busy: false,
             error: None,
         }));
@@ -327,8 +330,11 @@ impl Workspace {
                 }
                 d.checking = false;
                 match reply {
-                    Ok(ServerMsg::UnmergedCommits { base, count, .. }) => {
-                        d.unmerged = Some((base, count))
+                    Ok(ServerMsg::UnmergedCommits {
+                        base, count, ticks, ..
+                    }) => {
+                        d.unmerged = Some((base, count));
+                        d.ticks = ticks;
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -412,6 +418,7 @@ impl Workspace {
                     .as_ref()
                     .and_then(|(base, n)| merge_rules::end_unmerged_warning(base, *n));
                 let has_unmerged = warning.is_some();
+                let unticks = merge_rules::end_untick_note(d.ticks, has_unmerged);
                 modal::card(
                     460.,
                     format!("End {}?", d.label),
@@ -429,6 +436,14 @@ impl Workspace {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(cx.theme().danger)
                             .child(w),
+                    )
+                })
+                .when_some(unticks, |el, n| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(n),
                     )
                 })
                 .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
