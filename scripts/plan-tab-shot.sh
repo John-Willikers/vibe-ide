@@ -5,7 +5,8 @@
 # usage: scripts/plan-tab-shot.sh [OUT_DIR]     (default: ./shots/plan-tab)
 #
 # Shots: the epic (dark and light), the flip highlight a moment after a
-# task ticks, a GitHub read error, and issues without task lists.
+# task ticks, a GitHub read error, issues without task lists, and an Epic
+# session's sub-issue stages.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -55,3 +56,4 @@ shot epic light 3 02-epic-light.png
 shot flip dark 1.6 03-flip-highlight.png
 shot error dark 3 04-error.png
 shot empty dark 3 05-no-task-list.png
+shot stages dark 3 06-epic-stages.png

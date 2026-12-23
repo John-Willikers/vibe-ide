@@ -4,7 +4,9 @@
 //! `PLAN_PREVIEW_SCENE` picks what to show: `epic` (an epic with three
 //! sub-issues part done, a found task and a change not synced yet),
 //! `flip` (the same, then a task ticks after a second: the highlight),
-//! `error` (GitHub couldn't be read), `empty` (issues without task lists).
+//! `error` (GitHub couldn't be read), `empty` (issues without task lists),
+//! `stages` (an Epic session: one sub-issue merged, one in review, one
+//! waiting).
 //! `PLAN_PREVIEW_THEME=light` for the light theme.
 
 use std::time::Duration;
@@ -13,7 +15,7 @@ use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::{ActiveTheme, Root, Theme, ThemeMode};
 use vibe_gui::plan_tab::PlanTabView;
-use vibe_proto::{PlanIssue, PlanTask, SessionPlan};
+use vibe_proto::{IssueStage, PlanIssue, PlanTask, SessionPlan};
 
 struct Preview {
     plan: Entity<PlanTabView>,
@@ -48,6 +50,8 @@ fn issue(number: u64, title: &str, parent: Option<u64>, tasks: Vec<PlanTask>) ->
         tasks,
         found: Vec::new(),
         sync_error: None,
+        stage: IssueStage::Waiting,
+        stage_note: None,
     }
 }
 
@@ -127,7 +131,35 @@ fn epic() -> SessionPlan {
         ],
         updated_at: 1,
         error: None,
+        epic: false,
     }
+}
+
+/// [`epic`] as an Epic session: #22 merged, #19 with every box ticked
+/// (in review), #20 waiting for its worker.
+fn stages() -> SessionPlan {
+    let mut plan = epic();
+    plan.epic = true;
+    for i in &mut plan.items {
+        match i.number {
+            19 => {
+                i.stage = IssueStage::Building;
+                i.sync_error = None;
+                for t in i.tasks.iter_mut().chain(&mut i.found) {
+                    t.done = true;
+                    t.synced = true;
+                }
+            }
+            22 => {
+                i.open = true;
+                i.stage = IssueStage::Merged;
+                i.stage_note =
+                    Some("Reviewer: approve; the README wording could be tighter.".into());
+            }
+            _ => {}
+        }
+    }
+    plan
 }
 
 fn scene(name: &str) -> SessionPlan {
@@ -140,6 +172,7 @@ fn scene(name: &str) -> SessionPlan {
             items: vec![issue(7, "Fix the typo in the footer", None, Vec::new())],
             ..epic()
         },
+        "stages" => stages(),
         _ => epic(),
     }
 }

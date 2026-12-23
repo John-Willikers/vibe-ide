@@ -1255,6 +1255,19 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
             ServerMsg::SessionPlan(Box::new(plan))
         }
+        ClientMsg::SetIssueStage {
+            session_id,
+            issue,
+            stage,
+            note,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            let plan = state
+                .session_plans
+                .set_stage(&(&s).into(), issue, stage, note)
+                .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            ServerMsg::SessionPlan(Box::new(plan))
+        }
         ClientMsg::GetClaudeSettings => crate::agents::claude_settings(state),
         ClientMsg::SaveClaudeSettings {
             skip_permissions,

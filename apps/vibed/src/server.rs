@@ -461,6 +461,7 @@ impl Server {
                 sessions: Arc::clone(&sessions),
             }),
             updates.clone(),
+            Some(config.state_dir.join(crate::session_plan::STAGES_FILE)),
         );
         let sysstats = crate::sysstats::SysStats::new(Box::new(crate::sysstats::ServerSource {
             sessions: Arc::clone(&sessions),

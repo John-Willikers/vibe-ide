@@ -777,6 +777,18 @@ pub enum ClientMsg {
     UnmergedCommits {
         session_id: String,
     },
+    // ---- Epic sub-issue stages (protocol 32) ----
+    /// Set where a sub-issue of an Epic session stands ([`IssueStage`]):
+    /// `Building` when the coordinator starts its worker, `Merged` once it
+    /// merged the worker's branch (`note`: a line for the Plan tab, e.g.
+    /// the reviewer's). Session state, not written to GitHub. Pushed as
+    /// [`ServerMsg::SessionPlanChanged`]; replies [`ServerMsg::SessionPlan`].
+    SetIssueStage {
+        session_id: String,
+        issue: u64,
+        stage: IssueStage,
+        note: Option<String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1234,6 +1246,10 @@ pub struct SessionPlan {
     pub updated_at: i64,
     /// The last read from GitHub failed (the items are the last copy).
     pub error: Option<String>,
+    /// An Epic session (protocol 32): its sub-issues have a
+    /// [`PlanIssue::stage`] set by the coordinator.
+    #[serde(default)]
+    pub epic: bool,
 }
 
 /// One issue of a [`SessionPlan`].
@@ -1253,6 +1269,27 @@ pub struct PlanIssue {
     pub found: Vec<PlanTask>,
     /// Why the last write to GitHub failed (it is being retried).
     pub sync_error: Option<String>,
+    /// Where it stands in an Epic session (protocol 32; always `Waiting`
+    /// elsewhere). Session state: GitHub closes it only when the session
+    /// is merged.
+    #[serde(default)]
+    pub stage: IssueStage,
+    /// A line from the coordinator about its stage (e.g. at the merge).
+    #[serde(default)]
+    pub stage_note: Option<String>,
+}
+
+/// Where a sub-issue of an Epic session stands (see
+/// [`ClientMsg::SetIssueStage`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IssueStage {
+    /// No worker started on it yet.
+    #[default]
+    Waiting,
+    /// A worker is on it (or the coordinator is reviewing its branch).
+    Building,
+    /// The coordinator merged its worker's branch into the session.
+    Merged,
 }
 
 /// One `- [ ]` line.
