@@ -141,9 +141,16 @@ struct Daemon {
 
 impl Daemon {
     async fn start(dirs: &Dirs) -> Self {
+        Self::start_waking(dirs, vibed::WAKE_WAIT).await
+    }
+
+    /// With `wake_wait` instead of the daemon's 60 s wait for Claude's
+    /// follow-up turn after a background agent.
+    async fn start_waking(dirs: &Dirs, wake_wait: Duration) -> Self {
         let server = vibed::Server::bind(&dirs.state())
             .await
             .unwrap()
+            .with_wake_wait(wake_wait)
             .with_poll_interval(Duration::from_millis(200))
             .with_hook_exe(Some(PathBuf::from(env!("CARGO_BIN_EXE_vibed"))))
             .with_claude_config(Some(dirs.claude_json()))
@@ -534,7 +541,7 @@ async fn hooks_drive_attribution_status_events_and_titles() {
     .await;
     w.event(
         "marker",
-        |e| matches!(e, AgentEvent::SubagentStop { agent } if agent.id == "marker"),
+        |e| matches!(e, AgentEvent::SubagentStop { agent, .. } if agent.id == "marker"),
     )
     .await;
     assert!(
@@ -782,6 +789,101 @@ async fn standby_ends_when_the_background_shell_exits_without_a_hook() {
     std::fs::write(&stop, "").unwrap();
     w.until("idle", |s| s.status == SessionStatus::Idle).await;
     assert!(cwd_file.exists(), "the shell ran to its end");
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// The `<task-notification>` prompt Claude Code wakes the main agent with.
+fn task_notification() -> Value {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/hooks/task-notification-prompt.json"
+    ))
+    .unwrap();
+    json!({"prompt": fixture["prompt"]})
+}
+
+/// Start a turn that ends with background agent `a1` running.
+async fn turn_with_background_agent(c: &Client, w: &mut Watch, sid: &str, wt: &Path, tr: &Path) {
+    w.output("READY:").await;
+    send_line(
+        c,
+        sid,
+        &hook("UserPromptSubmit", wt, tr, json!({"prompt": "work"}), None),
+    )
+    .await;
+    w.until("working", |s| s.status == SessionStatus::Working)
+        .await;
+    send_line(
+        c,
+        sid,
+        &hook("SubagentStart", wt, tr, json!({}), Some("a1")),
+    )
+    .await;
+    let tasks = json!({"background_tasks": [
+        {"id": "a1", "type": "subagent", "status": "running"}
+    ]});
+    send_line(c, sid, &hook("Stop", wt, tr, tasks, None)).await;
+    w.event("TurnDone", |e| *e == AgentEvent::TurnDone).await;
+    send_line(c, sid, &hook("SubagentStop", wt, tr, json!({}), Some("a1"))).await;
+    let stop = w
+        .event("SubagentStop", |e| {
+            matches!(e, AgentEvent::SubagentStop { .. })
+        })
+        .await;
+    assert_eq!(
+        stop,
+        AgentEvent::SubagentStop {
+            agent: sub("a1"),
+            background: true,
+            still_running: 0,
+        }
+    );
+}
+
+/// The last background agent stopping isn't the end of the session:
+/// Claude wakes the main agent up, and that turn's Stop is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_agent_stopping_keeps_the_session_working() {
+    let dirs = Dirs::new(false);
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut w, info) = setup(&daemon, "fake").await;
+    let sid = info.id.clone();
+    let wt = PathBuf::from(&info.worktree_path);
+    let tr = dirs.transcript();
+    turn_with_background_agent(&c, &mut w, &sid, &wt, &tr).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status_now(&c, &sid).await, SessionStatus::Working);
+    // Claude's follow-up turn ends: Idle, well before the 60 s fallback.
+    let started = Instant::now();
+    send_line(
+        &c,
+        &sid,
+        &hook("UserPromptSubmit", &wt, &tr, task_notification(), None),
+    )
+    .await;
+    send_line(&c, &sid, &hook("Stop", &wt, &tr, json!({}), None)).await;
+    w.until("idle", |s| s.status == SessionStatus::Idle).await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// No follow-up turn ever comes (the main agent was killed): the session
+/// is settled once the wait is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_agent_with_no_wake_up_settles_after_the_wait() {
+    let dirs = Dirs::new(false);
+    let daemon = Daemon::start_waking(&dirs, Duration::from_secs(2)).await;
+    let (c, mut w, info) = setup(&daemon, "fake").await;
+    let sid = info.id.clone();
+    let wt = PathBuf::from(&info.worktree_path);
+    let tr = dirs.transcript();
+    turn_with_background_agent(&c, &mut w, &sid, &wt, &tr).await;
+    let stopped = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status_now(&c, &sid).await, SessionStatus::Working);
+    w.until("idle", |s| s.status == SessionStatus::Idle).await;
+    assert!(stopped.elapsed() >= Duration::from_secs(2));
     drop(c);
     daemon.shutdown().await;
 }

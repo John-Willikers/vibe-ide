@@ -458,6 +458,18 @@ fn client_samples() -> Vec<ClientMsg> {
             text: "Fix a typo".into(),
             done: true,
         },
+        ClientMsg::SetIssueStage {
+            session_id: "s".into(),
+            issue: 12,
+            stage: IssueStage::Merged,
+            note: Some("Reviewer: tidy".into()),
+        },
+        ClientMsg::SetIssueStage {
+            session_id: "s".into(),
+            issue: 13,
+            stage: IssueStage::Building,
+            note: None,
+        },
         ClientMsg::GetClaudeSettings,
         ClientMsg::SaveClaudeSettings {
             skip_permissions: false,
@@ -584,6 +596,13 @@ fn server_samples() -> Vec<ServerMsg> {
         },
         AgentEvent::SubagentStop {
             agent: agent("sub-1"),
+            background: false,
+            still_running: 0,
+        },
+        AgentEvent::SubagentStop {
+            agent: agent("epic-worker-1"),
+            background: true,
+            still_running: 2,
         },
         AgentEvent::TitleChanged {
             title: "New title".into(),
@@ -1294,9 +1313,12 @@ fn server_samples() -> Vec<ServerMsg> {
             }],
             found: Vec::new(),
             sync_error: Some("offline".into()),
+            stage: IssueStage::Merged,
+            stage_note: Some("merged".into()),
         }],
         updated_at: 1_700_000_000,
         error: None,
+        epic: true,
     };
     v.push(ServerMsg::SessionPlan(Box::new(plan.clone())));
     v.push(ServerMsg::SessionPlanChanged(Box::new(plan)));
@@ -1903,8 +1925,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_31() {
-    assert_eq!(PROTOCOL_VERSION, 31);
+fn protocol_version_is_33() {
+    assert_eq!(PROTOCOL_VERSION, 33);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

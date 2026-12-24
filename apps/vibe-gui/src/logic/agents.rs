@@ -127,6 +127,20 @@ pub fn attention_text(label: &str, why: Attention, message: Option<&str>) -> Str
     }
 }
 
+/// Toast text for a background sub-agent of session `label` that finished
+/// (`kind`: its agent type, like `epic-worker`), with `still_running`
+/// others left. The session itself goes on: Claude picks up its result.
+pub fn subagent_done_text(label: &str, kind: &str, still_running: u32) -> String {
+    let kind = match kind.trim() {
+        "" => "a sub-agent",
+        k => k,
+    };
+    match still_running {
+        0 => format!("{label}: {kind} finished"),
+        n => format!("{label}: {kind} finished, {n} still running"),
+    }
+}
+
 /// The agent Claude Code sessions run by default; other agents get a name
 /// badge on their session tab.
 pub const CLAUDE: &str = "claude";
@@ -385,6 +399,18 @@ mod tests {
         assert_eq!(
             attention_text("Fix parser", Attention::NeedsInput, Some(" ")),
             "Fix parser needs your input"
+        );
+        assert_eq!(
+            subagent_done_text("AI math helper", "epic-worker", 2),
+            "AI math helper: epic-worker finished, 2 still running"
+        );
+        assert_eq!(
+            subagent_done_text("Session 3", "epic-worker", 0),
+            "Session 3: epic-worker finished"
+        );
+        assert_eq!(
+            subagent_done_text("Session 3", "", 0),
+            "Session 3: a sub-agent finished"
         );
     }
 

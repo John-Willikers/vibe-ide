@@ -16,13 +16,18 @@
 //! Plan tab does on opening and every few minutes) or the copy is older
 //! than [`STALE`]. Blocking (`gh` calls): run from `handle_blocking`.
 //!
-//! The ticks each session makes are kept (in the state dir, so a restart
-//! doesn't lose them): a session ended with its work thrown away has them
-//! undone ([`SessionPlans::undo_ticks`]). A tick is the session's until
-//! anyone sets that task again.
+//! The ticks each session makes are kept (in [`TICKS_FILE`], so a
+//! restart doesn't lose them): a session ended with its work thrown away
+//! has them undone ([`SessionPlans::undo_ticks`]). A tick is the session's
+//! until anyone sets that task again.
+//!
+//! An Epic session's plan also says where each sub-issue stands
+//! ([`IssueStage`]: the coordinator sets `Building` and `Merged`). That is
+//! session state, not GitHub's (a sub-issue closes only when the session
+//! is merged), kept in [`STAGES_FILE`] until the session ends.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -30,13 +35,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use vibe_connect::issues::RemoteIssue;
 use vibe_plan::checklist::{self, Item, List};
-use vibe_proto::{PlanIssue, PlanTask, PlanTaskRef, SessionInfo, SessionPlan};
+use vibe_proto::{IssueStage, PlanIssue, PlanTask, PlanTaskRef, SessionInfo, SessionPlan};
 
 use crate::server::Push;
 
 /// A copy of the issues older than this is read again before it is
 /// served.
 pub(crate) const STALE: Duration = Duration::from_secs(60);
+/// The Epic sessions' sub-issue stages, in the state dir.
+pub(crate) const STAGES_FILE: &str = "session-stages.json";
+/// The tasks each session ticked, in the state dir.
+pub(crate) const TICKS_FILE: &str = "session-ticks.json";
 /// Waits between attempts to write a change to GitHub; then it is
 /// dropped.
 pub(crate) const RETRY: [Duration; 6] = [
@@ -61,8 +70,10 @@ pub(crate) struct SessionPlans {
     gh: Arc<dyn PlanGh>,
     updates: broadcast::Sender<Push>,
     retry: Vec<Duration>,
-    /// Where [`Inner::ticks`] is kept.
-    ticks_file: PathBuf,
+    /// Where [`Inner::epics`] is saved (`None`: kept in memory only).
+    store: Option<PathBuf>,
+    /// Where [`Inner::ticks`] is saved: [`TICKS_FILE`] next to `store`.
+    ticks_file: Option<PathBuf>,
     inner: Mutex<Inner>,
 }
 
@@ -70,6 +81,8 @@ pub(crate) struct SessionPlans {
 struct Inner {
     sessions: HashMap<String, Tracked>,
     issues: HashMap<Key, IssueState>,
+    /// The Epic sessions, by id.
+    epics: BTreeMap<String, Epic>,
     /// The tasks each session ticked, by session id.
     ticks: HashMap<String, Vec<Tick>>,
 }
@@ -88,6 +101,20 @@ impl Tick {
     fn list(&self) -> List {
         if self.found { List::Found } else { List::Tasks }
     }
+}
+
+/// An Epic session's sub-issue stages (those still `Waiting` left out).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Epic {
+    #[serde(default)]
+    stages: BTreeMap<u64, Stage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stage {
+    stage: IssueStage,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 /// `(project_id, issue number)`.
@@ -150,31 +177,37 @@ impl From<&SessionInfo> for SessionRef {
 }
 
 impl SessionPlans {
-    /// The sessions' ticks are kept in `ticks_file`.
+    /// `store`: the file the Epic sessions' stages are kept in (loaded
+    /// now); the sessions' ticks are kept next to it ([`TICKS_FILE`]).
     pub(crate) fn new(
         gh: Arc<dyn PlanGh>,
         updates: broadcast::Sender<Push>,
-        ticks_file: PathBuf,
+        store: Option<PathBuf>,
     ) -> Arc<Self> {
-        Self::with_retry(gh, updates, RETRY.to_vec(), ticks_file)
+        Self::with_retry(gh, updates, RETRY.to_vec(), store)
     }
 
     pub(crate) fn with_retry(
         gh: Arc<dyn PlanGh>,
         updates: broadcast::Sender<Push>,
         retry: Vec<Duration>,
-        ticks_file: PathBuf,
+        store: Option<PathBuf>,
     ) -> Arc<Self> {
-        let ticks = std::fs::read(&ticks_file)
-            .ok()
+        let epics = store.as_deref().map(load_epics).unwrap_or_default();
+        let ticks_file = store.as_ref().map(|p| p.with_file_name(TICKS_FILE));
+        let ticks = ticks_file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Arc::new(Self {
             gh,
             updates,
             retry,
+            store,
             ticks_file,
             inner: Mutex::new(Inner {
+                epics,
                 ticks,
                 ..Inner::default()
             }),
@@ -377,12 +410,10 @@ impl SessionPlans {
     }
 
     fn save_ticks(&self, inner: &Inner) {
+        let Some(path) = &self.ticks_file else { return };
         let json = serde_json::to_vec_pretty(&inner.ticks).expect("plain data");
-        if let Err(e) = vibe_config::edit::write_atomic(&self.ticks_file, &json) {
-            eprintln!(
-                "vibed: couldn't save the sessions' ticks to {}: {e}",
-                self.ticks_file.display()
-            );
+        if let Err(e) = vibe_config::edit::write_atomic(path, &json) {
+            eprintln!("vibed: saving {}: {e}", path.display());
         }
     }
 
@@ -569,10 +600,12 @@ impl SessionPlans {
         let Some(t) = inner.sessions.get(session_id) else {
             return empty(session_id);
         };
-        let mut plan = build(session_id, t, &inner.issues);
+        let mut plan = build(session_id, t, &inner.issues, inner.epics.get(session_id));
         let t = inner.sessions.get_mut(session_id).expect("just read");
         let changed = match &t.last {
-            Some(last) => last.items != plan.items || last.error != plan.error,
+            Some(last) => {
+                last.items != plan.items || last.error != plan.error || last.epic != plan.epic
+            }
             None => true,
         };
         if changed {
@@ -593,6 +626,70 @@ impl SessionPlans {
         inner.sessions.remove(session_id);
         if inner.ticks.remove(session_id).is_some() {
             self.save_ticks(&inner);
+        }
+        if inner.epics.remove(session_id).is_some() {
+            self.save(&inner);
+        }
+    }
+
+    /// Make `session_id` an Epic session: its plan shows sub-issue stages.
+    pub(crate) fn mark_epic(&self, session_id: &str) {
+        let mut inner = self.lock();
+        inner.epics.entry(session_id.to_string()).or_default();
+        self.save(&inner);
+    }
+
+    /// Set where sub-issue `issue` of an Epic session stands; pushed.
+    pub(crate) fn set_stage(
+        &self,
+        s: &SessionRef,
+        issue: u64,
+        stage: IssueStage,
+        note: Option<String>,
+    ) -> Result<SessionPlan, String> {
+        if !self.lock().epics.contains_key(&s.id) {
+            return Err("Only an Epic session's sub-issues have stages.".into());
+        }
+        if !s.issues.contains(&issue) {
+            return Err(format!(
+                "#{issue} isn't one of this session's issues ({}).",
+                numbers(&s.issues)
+            ));
+        }
+        let plan = self.get(s, false);
+        let sub = plan
+            .items
+            .iter()
+            .find(|i| i.number == issue)
+            .is_some_and(|i| is_sub_issue(&plan, i));
+        if !sub {
+            return Err(format!(
+                "#{issue} isn't a sub-issue of this session's epic: it completes when the \
+                 session is merged."
+            ));
+        }
+        let note = note
+            .map(|n| checklist::one_line(&n))
+            .filter(|n| !n.is_empty());
+        let mut inner = self.lock();
+        let epic = inner.epics.entry(s.id.clone()).or_default();
+        if stage == IssueStage::Waiting && note.is_none() {
+            epic.stages.remove(&issue);
+        } else {
+            epic.stages.insert(issue, Stage { stage, note });
+        }
+        self.save(&inner);
+        Ok(self.publish(&mut inner, &s.id, true))
+    }
+
+    /// Write the Epic sessions' stages to [`Self::store`] (errors logged).
+    fn save(&self, inner: &Inner) {
+        let Some(path) = &self.store else { return };
+        let saved = serde_json::to_vec_pretty(&inner.epics)
+            .map_err(|e| e.to_string())
+            .and_then(|b| vibe_config::edit::write_atomic(path, &b).map_err(|e| e.to_string()));
+        if let Err(e) = saved {
+            eprintln!("vibed: saving {}: {e}", path.display());
         }
     }
 }
@@ -627,6 +724,24 @@ fn is_done(body: &str, op: &Op) -> bool {
     }
 }
 
+/// The saved Epic sessions' stages (none when the file is missing or
+/// unreadable).
+fn load_epics(path: &Path) -> BTreeMap<String, Epic> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            eprintln!("vibed: reading {}: {e}", path.display());
+            BTreeMap::new()
+        }),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// `i` is a sub-issue of an epic in `plan`.
+pub(crate) fn is_sub_issue(plan: &SessionPlan, i: &PlanIssue) -> bool {
+    i.parent
+        .is_some_and(|p| plan.items.iter().any(|o| o.number == p))
+}
+
 /// Why a write didn't happen.
 enum Failed {
     /// GitHub couldn't be reached or refused: retried.
@@ -643,13 +758,19 @@ fn empty(session_id: &str) -> SessionPlan {
         items: Vec::new(),
         updated_at: 0,
         error: None,
+        epic: false,
     }
 }
 
 /// The plan from what is known: an epic first (an issue that is another
 /// one's parent), then the rest in the session's order (the order the
 /// session was started with: blockers first).
-fn build(session_id: &str, t: &Tracked, issues: &HashMap<Key, IssueState>) -> SessionPlan {
+fn build(
+    session_id: &str,
+    t: &Tracked,
+    issues: &HashMap<Key, IssueState>,
+    epic: Option<&Epic>,
+) -> SessionPlan {
     let known: Vec<&IssueState> = t
         .issues
         .iter()
@@ -663,11 +784,21 @@ fn build(session_id: &str, t: &Tracked, issues: &HashMap<Key, IssueState>) -> Se
     let (mut items, rest): (Vec<&IssueState>, Vec<&IssueState>) =
         known.iter().partition(|i| is_parent(i));
     items.extend(rest);
+    let mut items: Vec<PlanIssue> = items.into_iter().map(view).collect();
+    if let Some(epic) = epic {
+        for i in &mut items {
+            if let Some(s) = epic.stages.get(&i.number) {
+                i.stage = s.stage;
+                i.stage_note = s.note.clone();
+            }
+        }
+    }
     SessionPlan {
         session_id: session_id.to_string(),
-        items: items.into_iter().map(view).collect(),
+        items,
         updated_at: 0,
         error: t.error.clone(),
+        epic: epic.is_some(),
     }
 }
 
@@ -698,6 +829,8 @@ fn view(state: &IssueState) -> PlanIssue {
         tasks: tasks(List::Tasks, &list.tasks),
         found: tasks(List::Found, &list.found),
         sync_error: state.error.clone(),
+        stage: IssueStage::Waiting,
+        stage_note: None,
     }
 }
 
@@ -940,12 +1073,17 @@ esac
     fn plans(fake: &Arc<Fake>) -> (Arc<SessionPlans>, broadcast::Receiver<Push>) {
         let (tx, rx) = broadcast::channel(64);
         let gh: Arc<dyn PlanGh> = Arc::clone(fake) as Arc<dyn PlanGh>;
-        let p = SessionPlans::with_retry(
-            gh,
-            tx,
-            vec![Duration::from_millis(50); 3],
-            fake.dir.path().join("ticks.json"),
-        );
+        let p = SessionPlans::with_retry(gh, tx, vec![Duration::from_millis(50); 3], None);
+        (p, rx)
+    }
+
+    /// [`plans`], keeping its state in the fake's dir (as the daemon does in
+    /// the state dir).
+    fn kept(fake: &Arc<Fake>) -> (Arc<SessionPlans>, broadcast::Receiver<Push>) {
+        let (tx, rx) = broadcast::channel(64);
+        let gh: Arc<dyn PlanGh> = Arc::clone(fake) as Arc<dyn PlanGh>;
+        let store = fake.dir.path().join(STAGES_FILE);
+        let p = SessionPlans::with_retry(gh, tx, vec![Duration::from_millis(50); 3], Some(store));
         (p, rx)
     }
 
@@ -1138,6 +1276,47 @@ esac
     }
 
     #[test]
+    fn epic_sub_issue_stages_are_pushed_and_kept_until_the_session_ends() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(10, "Epic", None, "- [ ] e");
+        fake.issue(11, "One", Some(10), "- [x] a");
+        let store = fake.dir.path().join(STAGES_FILE);
+        let (tx, mut rx) = broadcast::channel(64);
+        let gh: Arc<dyn PlanGh> = Arc::clone(&fake) as Arc<dyn PlanGh>;
+        let p = SessionPlans::with_retry(gh.clone(), tx.clone(), vec![], Some(store.clone()));
+        let s = session(&[11, 10]);
+        // Not an Epic session (yet): no stages.
+        let plan = p.get(&s, false);
+        assert!(!plan.epic);
+        assert!(p.set_stage(&s, 11, IssueStage::Merged, None).is_err());
+
+        p.mark_epic("s1");
+        let plan = p.set_stage(&s, 11, IssueStage::Building, None).unwrap();
+        assert!(plan.epic);
+        assert_eq!(plan.items[1].stage, IssueStage::Building);
+        assert_eq!(plan.items[0].stage, IssueStage::Waiting);
+        pushed(&mut rx, |p| p.items[1].stage == IssueStage::Building);
+        p.set_stage(&s, 11, IssueStage::Merged, Some("LGTM\nnits".into()))
+            .unwrap();
+        let merged = pushed(&mut rx, |p| p.items[1].stage == IssueStage::Merged);
+        assert_eq!(merged.items[1].stage_note.as_deref(), Some("LGTM nits"));
+        // The epic itself, and issues of other sessions, have no stage.
+        let e = p.set_stage(&s, 10, IssueStage::Merged, None).unwrap_err();
+        assert!(e.contains("isn't a sub-issue"), "{e}");
+        assert!(p.set_stage(&s, 12, IssueStage::Merged, None).is_err());
+
+        // A restarted daemon still knows them.
+        let again = SessionPlans::with_retry(gh.clone(), tx.clone(), vec![], Some(store.clone()));
+        let plan = again.get(&s, false);
+        assert!(plan.epic);
+        assert_eq!(plan.items[1].stage, IssueStage::Merged);
+        // Until the session ends.
+        again.forget("s1");
+        let last = SessionPlans::with_retry(gh, tx, vec![], Some(store));
+        assert!(!last.get(&s, false).epic);
+    }
+
+    #[test]
     fn refresh_reads_edits_made_on_github() {
         let fake = Arc::new(Fake::new());
         fake.issue(12, "Child", None, BODY);
@@ -1166,7 +1345,7 @@ esac
     fn a_discarded_sessions_ticks_are_undone() {
         let fake = Arc::new(Fake::new());
         fake.issue(12, "Child", None, BODY);
-        let (p, mut rx) = plans(&fake);
+        let (p, mut rx) = kept(&fake);
         let (a, b) = (named("a", &[12]), named("b", &[12]));
         p.get(&b, false);
         // A ticks One and Two (Two twice), and adds a done found task.
@@ -1189,7 +1368,7 @@ esac
         fake.issue(12, "Child", None, &body);
 
         // The daemon restarts before A ends: its ticks were kept.
-        let (p, mut rx) = plans(&fake);
+        let (p, mut rx) = kept(&fake);
         p.get(&b, false);
         assert_eq!(p.ticks_of("a"), 2);
         let (n, notes) = p.undo_ticks("a");
@@ -1222,7 +1401,7 @@ esac
     fn a_session_unticking_its_own_tick_has_nothing_to_undo() {
         let fake = Arc::new(Fake::new());
         fake.issue(12, "Child", None, BODY);
-        let (p, _rx) = plans(&fake);
+        let (p, _rx) = kept(&fake);
         let a = named("a", &[12]);
         p.set_task(&a, 12, &PlanTaskRef::Task(0), true).unwrap();
         p.set_task(&a, 12, &PlanTaskRef::Task(0), false).unwrap();
@@ -1231,6 +1410,6 @@ esac
         // Ending it after a merge just forgets them.
         p.forget("a");
         assert_eq!(p.ticks_of("a"), 0);
-        assert_eq!(plans(&fake).0.ticks_of("a"), 0);
+        assert_eq!(kept(&fake).0.ticks_of("a"), 0);
     }
 }

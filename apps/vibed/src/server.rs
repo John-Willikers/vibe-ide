@@ -461,7 +461,7 @@ impl Server {
                 sessions: Arc::clone(&sessions),
             }),
             updates.clone(),
-            config.state_dir.join("session-ticks.json"),
+            Some(config.state_dir.join(crate::session_plan::STAGES_FILE)),
         );
         let sysstats = crate::sysstats::SysStats::new(Box::new(crate::sysstats::ServerSource {
             sessions: Arc::clone(&sessions),
@@ -563,6 +563,14 @@ impl Server {
     /// The socket `vibe-hook` connects to.
     pub fn hook_socket_path(&self) -> &Path {
         &self.hook_socket_path
+    }
+
+    /// Change how long a session waits for Claude's follow-up turn after
+    /// its last background agent stopped (default [`hooks::WAKE_WAIT`]).
+    /// Mostly for tests.
+    pub fn with_wake_wait(self, wait: Duration) -> Self {
+        self.state.telemetry.set_wake_wait(wait);
+        self
     }
 
     /// Change how often sessions are polled for `SessionUpdated` (default

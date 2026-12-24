@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, ServerMsg, SessionPlan};
+use vibe_proto::{ClientMsg, IssueStage, ServerMsg, SessionPlan};
 use vibe_transport::{Client, ClientEvent, Events};
 
 const T: Duration = Duration::from_secs(20);
@@ -65,8 +65,8 @@ impl Dirs {
         };
         write_exe(d.bin().join("gh"), FAKE_GH);
         write_exe(d.tmp.path().join("agent"), FAKE_AGENT);
-        // SAFETY: set before any thread of ours reads the environment (one
-        // test in this file).
+        // SAFETY: the only test in this file runs its scenarios one after
+        // the other.
         unsafe {
             std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
@@ -203,10 +203,16 @@ fn git(dir: &Path, args: &[&str]) {
 /// Talk MCP to `vibed session-mcp` for `session`: the replies to `calls`
 /// (tool name, arguments), after the handshake.
 fn mcp(sock: &Path, session: &str, calls: &[(&str, Value)]) -> Vec<Value> {
+    mcp_as(sock, session, &[], calls)
+}
+
+/// [`mcp`] with extra server arguments (`--role ...`).
+fn mcp_as(sock: &Path, session: &str, extra: &[&str], calls: &[(&str, Value)]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vibed"))
         .args(["session-mcp", "--socket"])
         .arg(sock)
         .args(["--session", session])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -243,7 +249,142 @@ fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
 }
 
+/// A project `p` with an `origin` on the fake GitHub, and a code session
+/// on `issues` made the way StartIssueSession makes it; its id.
+async fn issue_session(dirs: &Dirs, issues: Vec<u64>) -> String {
+    let daemon = Daemon::start(dirs).await;
+    let (c, _ev) = daemon.client().await;
+    let r = c
+        .request(ClientMsg::CreateProject { name: "p".into() })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::ProjectOpened(_)), "{r:?}");
+    drop(c);
+    daemon.shutdown().await;
+    let project = dirs.tmp.path().join("projects/p");
+    git(
+        &project,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let config = vibe_core::Config::load(&dirs.state()).unwrap();
+    let git_be = Arc::new(vibe_git::CliGit);
+    let projects =
+        Arc::new(vibe_core::ProjectManager::new(config.clone(), git_be.clone()).unwrap());
+    let sessions = vibe_core::SessionManager::new(config, projects, git_be).unwrap();
+    let info = sessions
+        .create(
+            "p",
+            vibe_core::CreateOpts {
+                issues,
+                ..vibe_core::CreateOpts::default()
+            },
+        )
+        .unwrap();
+    sessions.shutdown();
+    info.id
+}
+
+// One test: each scenario puts its own fake `gh` first on the process's
+// `PATH`.
 #[tokio::test(flavor = "multi_thread")]
+async fn session_plans_end_to_end() {
+    an_issue_sessions_plan_is_read_ticked_and_written_back().await;
+    epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues().await;
+}
+
+async fn epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues() {
+    let dirs = Dirs::new();
+    dirs.issue(10, "Epic", None, "## Tasks\n- [ ] Docs\n");
+    dirs.issue(
+        11,
+        "Parser",
+        Some(10),
+        "## Tasks\n- [ ] Parse\n- [ ] Test\n",
+    );
+    let sid = issue_session(&dirs, vec![11, 10]).await;
+    // Marked Epic, as StartIssueSession does (the daemon keeps it there).
+    std::fs::write(
+        dirs.state().join("session-stages.json"),
+        json!({ &sid: {"stages": {}} }).to_string(),
+    )
+    .unwrap();
+
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut ev) = daemon.client().await;
+    // The open Plan tab's one read; it refreshes only every few minutes.
+    let plan = match c
+        .request(ClientMsg::GetSessionPlan {
+            session_id: sid.clone(),
+            refresh: true,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::SessionPlan(p) => *p,
+        other => panic!("{other:?}"),
+    };
+    assert!(plan.epic);
+    assert_eq!(plan.items[1].stage, IssueStage::Waiting);
+
+    // A worker's tick, through its own server, is pushed at once.
+    let (sock, id) = (daemon.sock.clone(), sid.clone());
+    let worker = tokio::task::spawn_blocking(move || {
+        mcp_as(
+            &sock,
+            &id,
+            &["--role", "worker"],
+            &[("complete_task", json!({"issue": 11, "task": 1}))],
+        )
+    });
+    let live = pushed(&mut ev, |p| p.items[1].tasks[0].done).await;
+    assert!(!live.items[1].tasks[1].done);
+    let replies = worker.await.unwrap();
+    assert_eq!(replies[0]["isError"], false, "{}", replies[0]);
+
+    // The coordinator can't tick the sub-issue, only the epic, and
+    // completes the sub-issue once merged.
+    let (sock, id) = (daemon.sock.clone(), sid.clone());
+    let replies = tokio::task::spawn_blocking(move || {
+        mcp_as(
+            &sock,
+            &id,
+            &["--role", "coordinator"],
+            &[
+                ("complete_task", json!({"issue": 11, "task": 2})),
+                ("complete_task", json!({"issue": 10, "task": 1})),
+                ("start_issue", json!({"issue": 11})),
+                (
+                    "complete_issue",
+                    json!({"issue": 11, "note": "Reviewer: LGTM"}),
+                ),
+                ("complete_issue", json!({"issue": 10})),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(replies[0]["isError"], true);
+    assert_eq!(
+        text(&replies[0]),
+        "#11 is a sub-issue: workers tick sub-issue tasks; call complete_issue after merging it."
+    );
+    assert_eq!(replies[1]["isError"], false, "{}", replies[1]);
+    assert_eq!(replies[2]["isError"], false, "{}", replies[2]);
+    assert_eq!(replies[3]["isError"], false, "{}", replies[3]);
+    assert_eq!(replies[4]["isError"], true, "the epic isn't merged by hand");
+    let merged = pushed(&mut ev, |p| p.items[1].stage == IssueStage::Merged).await;
+    assert_eq!(
+        merged.items[1].stage_note.as_deref(),
+        Some("Reviewer: LGTM")
+    );
+    // The refused tick never happened.
+    assert!(!merged.items[1].tasks[1].done);
+    assert!(merged.items[0].tasks[0].done);
+    drop(c);
+    daemon.shutdown().await;
+    assert!(!dirs.body(11).contains("- [x] Test"));
+}
+
 async fn an_issue_sessions_plan_is_read_ticked_and_written_back() {
     let dirs = Dirs::new();
     dirs.issue(
