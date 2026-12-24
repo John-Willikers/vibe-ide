@@ -759,7 +759,6 @@ impl PlanGh for ServerGh {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use vibe_connect::issues::GhIssues;
@@ -807,8 +806,7 @@ esac
 "#,
             dir = dir.display()
         );
-        fs::write(&gh, script).unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::write_script(&gh, &script);
         gh
     }
 
