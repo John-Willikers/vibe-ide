@@ -125,9 +125,61 @@ fn in_use(e: &io::Error) -> bool {
 /// Mark every dir in `dirs` trusted in `file` (see the module docs). Ok
 /// once a re-read shows all of them trusted.
 pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
+    let keys: Vec<String> = dirs.iter().flat_map(|d| keys(d)).collect();
+    update(
+        file,
+        &format!("mark {} trusted", keys.join(", ")),
+        |v| keys.iter().all(|k| trusted_in(v, k)),
+        |projects| {
+            for k in &keys {
+                let entry = projects
+                    .entry(k.clone())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
+                entry
+                    .as_object_mut()
+                    .expect("just made an object")
+                    .insert(TRUST_KEY.into(), Value::Bool(true));
+            }
+        },
+    )
+}
+
+/// Remove from `file` every project entry whose key `stale` picks (e.g.
+/// folders vibed trusted for a while and has since deleted), the same
+/// careful way [`trust`] writes. Ok once a re-read shows none left; a
+/// missing file has none.
+pub fn forget(file: &Path, stale: impl Fn(&str) -> bool) -> io::Result<()> {
+    let any_stale = |v: &Value| {
+        v.get("projects")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.keys().any(|k| stale(k)))
+    };
+    if !resolve_links(file).exists() {
+        return Ok(());
+    }
+    update(
+        file,
+        "forget folders",
+        |v| !any_stale(v),
+        |projects| projects.retain(|k, _| !stale(k)),
+    )
+}
+
+/// Read `file` (following links), and unless `done` already holds, change
+/// its `projects` object with `apply` and write it back (see the module
+/// docs), until a re-read shows `done`. `what` names the change in errors.
+fn update(
+    file: &Path,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+    mut apply: impl FnMut(&mut Map<String, Value>),
+) -> io::Result<()> {
     // Write where a symlinked config really lives, not over the link.
     let target = resolve_links(file);
-    let keys: Vec<String> = dirs.iter().flat_map(|d| keys(d)).collect();
+    let reread = || -> Option<Value> { serde_json::from_slice(&fs::read(&target).ok()?).ok() };
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(RETRY_DELAY);
@@ -147,7 +199,7 @@ pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
             Err(e) if in_use(&e) => continue,
             Err(e) => return Err(e),
         };
-        if keys.iter().all(|k| trusted_in(&v, k)) {
+        if done(&v) {
             return Ok(());
         }
         let Some(root) = v.as_object_mut() else {
@@ -162,19 +214,7 @@ pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
         if !projects.is_object() {
             *projects = Value::Object(Map::new());
         }
-        let projects = projects.as_object_mut().expect("just made an object");
-        for k in &keys {
-            let entry = projects
-                .entry(k.clone())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !entry.is_object() {
-                *entry = Value::Object(Map::new());
-            }
-            entry
-                .as_object_mut()
-                .expect("just made an object")
-                .insert(TRUST_KEY.into(), Value::Bool(true));
-        }
+        apply(projects.as_object_mut().expect("just made an object"));
         let mut bytes = serde_json::to_vec_pretty(&v).map_err(io::Error::other)?;
         bytes.push(b'\n');
         let dir = target.parent().unwrap_or(Path::new("."));
@@ -195,14 +235,13 @@ pub fn trust(file: &Path, dirs: &[PathBuf]) -> io::Result<()> {
             Err(e) => return Err(e.error),
         }
         // A concurrent writer may still have renamed its own copy over ours.
-        if keys.iter().all(|k| is_trusted(&target, Path::new(k))) {
+        if reread().is_some_and(|v| done(&v)) {
             return Ok(());
         }
     }
     Err(io::Error::other(format!(
-        "{} kept changing; could not mark {} trusted",
-        target.display(),
-        keys.join(", ")
+        "{} kept changing; could not {what}",
+        target.display()
     )))
 }
 
@@ -267,6 +306,27 @@ mod tests {
         let mtime = fs::metadata(&file).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(20));
         trust(&file, &[PathBuf::from("/repo")]).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn forget_removes_only_the_picked_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".claude.json");
+        forget(&file, |_| true).unwrap();
+        assert!(!file.exists());
+        fs::write(
+            &file,
+            r#"{"a": 1, "projects": {"/s/1": {"x": 1}, "/repo": {"y": 2}, "/s/2": {}}}"#,
+        )
+        .unwrap();
+        forget(&file, |k| k.starts_with("/s/")).unwrap();
+        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(v, json!({"a": 1, "projects": {"/repo": {"y": 2}}}));
+        // Nothing to forget: the file isn't rewritten.
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        forget(&file, |k| k.starts_with("/s/")).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
     }
 

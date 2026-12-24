@@ -609,12 +609,58 @@ impl SessionManager {
 
     /// Claude Code's config file to record folder trust in (normally
     /// [`crate::claude_trust::default_config_file`]); `None` (the default)
-    /// never touches it. Only used when `trust_projects` is on.
+    /// never touches it. Only used when `trust_projects` is on. Forgets
+    /// the folders of sessions that ended while vibed wasn't watching
+    /// ([`forget_ended_session_dirs`](Self::forget_ended_session_dirs)).
     pub fn set_claude_config(&self, file: Option<PathBuf>) {
         *self
             .claude_config
             .write()
             .unwrap_or_else(|e| e.into_inner()) = file;
+        self.forget_ended_session_dirs();
+    }
+
+    /// Remove from Claude's config the trust given to the private
+    /// directories (`<state_dir>/sessions/<id>`, see
+    /// [`FIRST_PROMPT_FILE`]) of sessions that no longer exist, so no
+    /// trusted folder outlives its session. Failures are logged.
+    pub fn forget_ended_session_dirs(&self) {
+        let Some(file) = self.claude_config() else {
+            return;
+        };
+        // Claude may spell a key with either separator (and, on Windows,
+        // any case); compare them all as `/`-separated.
+        let norm = |p: &str| {
+            let p = p.replace('\\', "/");
+            let p = p.trim_end_matches('/');
+            if cfg!(windows) {
+                p.to_lowercase()
+            } else {
+                p.to_string()
+            }
+        };
+        let root = self.config.state_dir.join(SESSION_DIRS);
+        let mut prefixes = vec![norm(&root.to_string_lossy())];
+        if !cfg!(windows)
+            && let Ok(c) = fs::canonicalize(&root)
+        {
+            prefixes.push(norm(&c.to_string_lossy()));
+        }
+        let live: Vec<String> = self.lock().keys().map(|id| norm(id)).collect();
+        let ended = |key: &str| {
+            let key = norm(key);
+            prefixes.iter().any(|p| {
+                key.strip_prefix(p.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .and_then(|rest| rest.split('/').next())
+                    .is_some_and(|id| !live.iter().any(|l| l == id))
+            })
+        };
+        if let Err(e) = crate::claude_trust::forget(&file, ended) {
+            eprintln!(
+                "vibed: could not forget ended sessions' folders in Claude Code's config: {e}"
+            );
+        }
     }
 
     fn claude_config(&self) -> Option<PathBuf> {
@@ -642,7 +688,9 @@ impl SessionManager {
 
     /// A new worktree of a project whose root Claude already trusts is
     /// trusted too (Claude normally resolves a worktree to its main repo;
-    /// this is the fallback). Failures are logged, never fatal.
+    /// this is the fallback), and so is a session's private directory when
+    /// the agent is given it with `--add-dir`. Failures are logged, never
+    /// fatal.
     fn trust_worktree(&self, repo: &Path, worktree: &Path) {
         let Some(file) = self.claude_config() else {
             return;
@@ -1352,6 +1400,7 @@ impl SessionManager {
             return Err(e);
         }
         drop(map);
+        self.forget_ended_session_dirs();
         let archived = ArchiveRecord {
             id: r.id.clone(),
             project_id: r.project_id.clone(),
@@ -1501,6 +1550,11 @@ impl SessionManager {
                 let path = dir.join(FIRST_PROMPT_FILE);
                 fs::write(&path, &prompt)?;
                 if spec.protocol == AgentProtocol::Claude {
+                    // Trusted like the worktree, so Claude doesn't stop to
+                    // ask; forgotten when the session ends.
+                    if let Ok(repo) = self.projects.path_of(&r.project_id) {
+                        self.trust_worktree(&repo, &dir);
+                    }
                     // One `--flag=value` argument: `--add-dir` is variadic.
                     // Lets it read the file without a permission prompt.
                     args.push(format!("--add-dir={}", dir.display()));

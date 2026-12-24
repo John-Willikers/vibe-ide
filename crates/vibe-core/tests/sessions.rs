@@ -1271,6 +1271,51 @@ fn long_prompt_goes_in_a_file() {
     assert!(!out.contains("xxxxxxxxxx"), "{out}");
 }
 
+/// Claude gets the long prompt's folder with `--add-dir`, trusted (when
+/// its project is) so it doesn't stop to ask; the trust goes when the
+/// session ends, and an ended session's left over from before is swept
+/// when the Claude config is set.
+#[test]
+fn long_prompt_folder_is_trusted_until_the_session_ends() {
+    use vibe_core::claude_trust::is_trusted;
+    let fx = Fixture::new();
+    let mut claude = test_agents()
+        .into_iter()
+        .find(|a| a.name == "argv")
+        .unwrap();
+    claude.name = "claude-argv".into();
+    claude.protocol = AgentProtocol::Claude;
+    let sm = manager_with(&fx, vec![claude]);
+    let file = fx.root.path().join(".claude.json");
+    let dead = sm.session_dir("dead-session");
+    let project = fx.project_path().to_string_lossy().into_owned();
+    let seed = serde_json::json!({"projects": {
+        project.clone(): {"hasTrustDialogAccepted": true},
+        dead.to_string_lossy(): {"hasTrustDialogAccepted": true},
+    }});
+    std::fs::write(&file, seed.to_string()).unwrap();
+    sm.set_claude_config(Some(file.clone()));
+    assert!(!is_trusted(&file, &dead));
+    assert!(is_trusted(&file, Path::new(&project)));
+
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                prompt: Some("y".repeat(vibe_core::sessions::MAX_ARG_PROMPT + 1)),
+                ..opts("claude-argv")
+            },
+        )
+        .unwrap()
+        .id;
+    let dir = sm.session_dir(&sid);
+    wait_output(&sm, &sid, &format!("--add-dir={} ", dir.display()));
+    assert!(is_trusted(&file, &dir));
+    sm.end(&sid, true).unwrap();
+    assert!(!is_trusted(&file, &dir));
+    assert!(is_trusted(&file, Path::new(&project)));
+}
+
 /// A `session_prompt` agent gets `--append-system-prompt <text>` naming
 /// its branch and base, before the `--` prompt, on resume too.
 #[test]
