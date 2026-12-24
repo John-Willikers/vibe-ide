@@ -678,8 +678,16 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The form differs from the saved settings (the composer uses the
+    /// saved ones).
+    fn voice_unsaved(&self, cx: &App) -> bool {
+        let base = crate::app_settings::get(cx).voice.clone();
+        self.voice.config(&base, cx) != base
+    }
+
     /// Cloud: key (or its variable), model, endpoint and the Test button.
     fn render_cloud(&self, cx: &mut Context<Self>) -> AnyElement {
+        let unsaved = self.voice_unsaved(cx);
         let p = &self.voice;
         let theme = cx.theme();
         let label = |t: &'static str| {
@@ -753,6 +761,13 @@ impl SettingsView {
                     .text_color(theme.success)
                     .child(Icon::new(IconName::Check).xsmall())
                     .child(m.clone())
+                    .when(unsaved, |el| {
+                        el.child(
+                            div()
+                                .text_color(theme.warning)
+                                .child("Not saved yet: Save voice settings to dictate with it."),
+                        )
+                    })
                     .into_any_element(),
             ),
             CloudTest::Failed(m) => Some(
@@ -855,6 +870,7 @@ impl SettingsView {
     }
 
     pub(super) fn render_voice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let unsaved = self.voice_unsaved(cx);
         let p = &self.voice;
         let cloud = p.live_engine == LiveEngine::Cloud;
         let models_list = (p.kind == ProviderKind::Local).then(|| self.render_models(cx));
@@ -1004,7 +1020,17 @@ impl SettingsView {
                         .label("Save voice settings")
                         .on_click(cx.listener(|this, _, _, cx| this.save_voice(cx))),
                 )
-                .when(p.saved, |el| {
+                .when(unsaved, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .child("Unsaved changes: the mic uses the saved settings"),
+                    )
+                })
+                .when(p.saved && !unsaved, |el| {
                     el.child(
                         h_flex()
                             .gap_1()
