@@ -22,7 +22,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InputEditsEvent, InputEvent, Textarea, TextareaState},
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -278,6 +278,22 @@ impl Composer {
             },
         );
         self._subs.push(sub);
+        // The last cloud dictation follows the edits (its Clean up button).
+        let edits = cx.subscribe(&input, |this, _, ev: &InputEditsEvent, cx| {
+            let Some(d) = this.voice.dictated.as_mut() else {
+                return;
+            };
+            for (e, after) in ev.edits() {
+                if !d.on_edit(e.start_byte, e.old_end_byte, e.new_end_byte, || {
+                    after.to_string()
+                }) {
+                    this.voice.dictated = None;
+                    cx.notify();
+                    break;
+                }
+            }
+        });
+        self._subs.push(edits);
         self.input = Some(input.clone());
         input
     }
@@ -312,6 +328,7 @@ impl Composer {
             i.set_value(text.to_string(), window, cx);
             i.set_selected_range(text.len()..text.len(), cx);
         });
+        self.voice.dictated = None;
         cx.notify();
     }
 
@@ -337,6 +354,9 @@ impl Composer {
             raw,
             attachments: self.attachments.clone(),
         });
+        // Sent: the Clean up button goes.
+        self.voice.dictated = None;
+        cx.notify();
     }
 
     /// After a submit went through: clear the draft if it is still `raw`
@@ -353,6 +373,8 @@ impl Composer {
         {
             i.update(cx, |i, cx| i.set_value("", window, cx));
         }
+        // Sent: nothing left to clean up.
+        self.voice.dictated = None;
         self.attachments.retain(|a| !sent.contains(&a.id));
         cx.emit(ComposerEvent::Changed);
         cx.notify();
@@ -363,6 +385,7 @@ impl Composer {
         if let Some(i) = &self.input {
             i.update(cx, |i, cx| i.set_value("", window, cx));
         }
+        self.voice.dictated = None;
         self.attachments.clear();
         cx.emit(ComposerEvent::Changed);
         cx.notify();

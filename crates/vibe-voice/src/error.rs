@@ -75,6 +75,10 @@ pub enum VoiceError {
         message: String,
     },
 
+    /// Cloud live dictation failed (connecting, the key, the session).
+    #[error("cloud dictation: {0}")]
+    Cloud(String),
+
     /// Local (whisper.cpp) transcription failed.
     #[error("local transcription failed: {0}")]
     Local(String),

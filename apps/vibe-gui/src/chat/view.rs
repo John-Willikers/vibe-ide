@@ -878,6 +878,23 @@ impl ChatView {
         });
     }
 
+    /// Screenshots: a cloud dictation just landed after `before` (the
+    /// composer offers Clean up).
+    pub fn preview_dictated(
+        &mut self,
+        before: &str,
+        dictated: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = format!("{before}{dictated}");
+        self.composer.update(cx, |c, cx| {
+            c.set_text(&text, window, cx);
+            c.voice.dictated = super::dictated::Dictated::new(&text, before.len()..text.len());
+            cx.notify();
+        });
+    }
+
     pub fn preview_scroll_top(&mut self, cx: &mut Context<Self>) {
         self.scroller.update(cx, |s, cx| {
             s.scroll_to_item(0, cx);

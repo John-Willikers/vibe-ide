@@ -2,9 +2,14 @@
 //! from the chat composer's card; the mic's dropdown opens this section).
 //! Local Whisper is the default: pick a model, download or delete it here
 //! (downloads are app-wide, [`crate::model_downloads`]).
+//!
+//! The live engine comes first: Cloud (OpenRouter's Realtime API: the live
+//! words are the final words, Clean up on demand) or one of the local
+//! engines. With Cloud the provider below is the fallback when a session
+//! fails.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Task, Window, div};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -14,9 +19,10 @@ use gpui_component::{
     switch::Switch,
     v_flex,
 };
+use vibe_voice::cloud::CLOUD_MODELS;
 use vibe_voice::models::StreamingModel;
 use vibe_voice::models::{self, ModelKind};
-use vibe_voice::{FinalPass, LiveEngine, VoiceConfig, VoiceProvider};
+use vibe_voice::{CloudConfig, FinalPass, LiveEngine, VoiceConfig, VoiceProvider};
 
 use super::SettingsView;
 use crate::chat::logic;
@@ -37,6 +43,16 @@ pub fn split_vocabulary(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The cloud Test button's state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CloudTest {
+    #[default]
+    Idle,
+    Running,
+    Passed(String),
+    Failed(String),
 }
 
 /// The voice form's fields.
@@ -61,6 +77,13 @@ pub struct VoiceForm {
     pub tidy_model: Option<String>,
     /// Words to expect, comma-separated.
     pub vocabulary: Entity<InputState>,
+    /// Cloud live dictation: endpoint, model and key.
+    pub cloud_url: Entity<InputState>,
+    pub cloud_model: String,
+    pub cloud_key_env: Entity<InputState>,
+    pub cloud_key: Entity<InputState>,
+    pub cloud_test: CloudTest,
+    _cloud_test_task: Option<Task<()>>,
     /// A large model was clicked: asking before choosing it.
     pub confirm_large: Option<ModelKind>,
     /// Saved since the last edit (shows "Saved").
@@ -128,6 +151,24 @@ impl VoiceForm {
                 "e.g. vibed, Tauri, Hytale, Sam Willikers",
                 false,
             ),
+            cloud_url: field(
+                cfg.cloud.base_url.clone(),
+                vibe_voice::cloud::OPENROUTER_REALTIME_URL,
+                false,
+            ),
+            cloud_model: cfg.cloud.effective_model(),
+            cloud_key_env: field(
+                cfg.cloud.api_key_env.clone().unwrap_or_default(),
+                "default: OPENROUTER_API_KEY",
+                false,
+            ),
+            cloud_key: field(
+                cfg.cloud.api_key.clone().unwrap_or_default(),
+                "sk-or-…  (stored in plain text)",
+                true,
+            ),
+            cloud_test: CloudTest::Idle,
+            _cloud_test_task: None,
             confirm_large: None,
             saved: false,
         }
@@ -145,6 +186,17 @@ impl VoiceForm {
         cfg.tidy = self.tidy;
         cfg.tidy_model = self.tidy_model.clone();
         cfg.vocabulary = split_vocabulary(&self.vocabulary.read(cx).value());
+        cfg.cloud = CloudConfig {
+            base_url: opt(text(&self.cloud_url))
+                .unwrap_or_else(|| vibe_voice::cloud::OPENROUTER_REALTIME_URL.into()),
+            model: if self.cloud_model.trim().is_empty() {
+                vibe_voice::cloud::DEFAULT_CLOUD_MODEL.into()
+            } else {
+                self.cloud_model.trim().to_string()
+            },
+            api_key_env: opt(text(&self.cloud_key_env)),
+            api_key: opt(text(&self.cloud_key)),
+        };
         cfg.provider = match self.kind {
             ProviderKind::Local => VoiceProvider::Local {
                 model: self.local_model,
@@ -453,38 +505,8 @@ impl SettingsView {
                     )),
             )
             .when(on, |el| {
-                el.child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(div().w(gpui::px(90.)).text_xs().child("Live text"))
-                        .child(
-                            choice(
-                                "voice-engine-streaming",
-                                "Streaming (fast)",
-                                p.live_engine == LiveEngine::Streaming,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.voice.live_engine = LiveEngine::Streaming;
-                                this.voice.saved = false;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            choice(
-                                "voice-engine-whisper",
-                                "Whisper (slower)",
-                                p.live_engine == LiveEngine::Whisper,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.voice.live_engine = LiveEngine::Whisper;
-                                this.voice.saved = false;
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .when(p.live_engine == LiveEngine::Streaming, |el| {
-                    el.child(div().pl(gpui::px(94.)).child(engine_state))
+                el.when(p.live_engine == LiveEngine::Streaming, |el| {
+                    el.child(engine_state)
                 })
                 .child(
                     h_flex()
@@ -532,6 +554,18 @@ impl SettingsView {
                 .label(text)
                 .selected(selected)
         };
+        let cloud = p.live_engine == LiveEngine::Cloud;
+        let what: &'static str = if cloud {
+            "After a dictation, a Clean up button sits under the message box: click it \
+             and Claude on the server fixes misheard words, punctuation and filler in just \
+             that text, using the conversation as context. Nothing runs unless you click it; \
+             Ctrl+Z puts back what was heard."
+        } else {
+            "When you finish talking, Claude on the server fixes misheard words \
+             (\u{201c}cloud\u{201d} \u{2192} Claude), punctuation and filler, using \
+             the conversation as context. Your words stay greyed until it's done \
+             (a few seconds); if it fails they're kept as heard."
+        };
         v_flex()
             .gap_2()
             .child(
@@ -546,12 +580,7 @@ impl SettingsView {
                                 cx.notify();
                             })),
                     )
-                    .child(note(
-                        "When you finish talking, Claude on the server fixes misheard words \
-                         (\u{201c}cloud\u{201d} \u{2192} Claude), punctuation and filler, using \
-                         the conversation as context. Your words stay greyed until it's done \
-                         (a few seconds); if it fails they're kept as heard.",
-                    )),
+                    .child(note(what)),
             )
             .when(p.tidy, |el| {
                 el.child(
@@ -581,6 +610,249 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn choose_engine(&mut self, engine: LiveEngine, cx: &mut Context<Self>) {
+        self.voice.live_engine = engine;
+        if engine != LiveEngine::Cloud && self.voice.live == Some(false) {
+            // Picking a local engine means wanting live text.
+            self.voice.live = None;
+        }
+        self.voice.saved = false;
+        cx.notify();
+    }
+
+    /// The live engine: Cloud or one of the local ones.
+    fn render_engine(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.voice;
+        let choice = |id: &'static str, text: &'static str, engine: LiveEngine| {
+            Button::new(id)
+                .small()
+                .outline()
+                .label(text)
+                .selected(p.live_engine == engine)
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_engine(engine, cx)))
+        };
+        let theme = cx.theme();
+        let note = match p.live_engine {
+            LiveEngine::Cloud => {
+                "Streams your voice to a hosted model (OpenRouter): the words written while you \
+                 talk are the final words, so stop leaves the text ready to send. Needs an \
+                 OpenRouter key and an internet connection; costs a little per minute."
+            }
+            LiveEngine::Streaming => {
+                "A small model on this computer writes the words as you talk; the provider \
+                 below makes the final text."
+            }
+            LiveEngine::Whisper => {
+                "Whisper on this computer about once a second (slower live text); the \
+                 provider below makes the final text."
+            }
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(choice(
+                        "voice-engine-cloud",
+                        "Cloud (OpenRouter)",
+                        LiveEngine::Cloud,
+                    ))
+                    .child(choice(
+                        "voice-engine-streaming",
+                        "Local streaming",
+                        LiveEngine::Streaming,
+                    ))
+                    .child(choice(
+                        "voice-engine-whisper",
+                        "Local Whisper",
+                        LiveEngine::Whisper,
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(note),
+            )
+            .into_any_element()
+    }
+
+    /// The form differs from the saved settings (the composer uses the
+    /// saved ones).
+    fn voice_unsaved(&self, cx: &App) -> bool {
+        let base = crate::app_settings::get(cx).voice.clone();
+        self.voice.config(&base, cx) != base
+    }
+
+    /// Cloud: key (or its variable), model, endpoint and the Test button.
+    fn render_cloud(&self, cx: &mut Context<Self>) -> AnyElement {
+        let unsaved = self.voice_unsaved(cx);
+        let p = &self.voice;
+        let theme = cx.theme();
+        let label = |t: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(t)
+        };
+        let mut models = h_flex().gap_1().flex_wrap();
+        let mut known = false;
+        for (id, text, endpoint) in CLOUD_MODELS.iter().copied() {
+            known |= p.cloud_model == id;
+            models = models.child(
+                Button::new(SharedString::from(format!("voice-cloud-model-{id}")))
+                    .small()
+                    .outline()
+                    .label(text)
+                    .selected(p.cloud_model == id)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.voice.cloud_model = id.to_string();
+                        // Each model has its endpoint: switch when it's
+                        // one of the known ones (a custom URL stays).
+                        let url = this.voice.cloud_url.read(cx).value().trim().to_string();
+                        let known_url =
+                            url.is_empty() || CLOUD_MODELS.iter().any(|(_, _, e)| *e == url);
+                        if known_url && url != endpoint {
+                            this.voice
+                                .cloud_url
+                                .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+                        }
+                        this.voice.cloud_test = CloudTest::Idle;
+                        this.voice.saved = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        if !known && !p.cloud_model.trim().is_empty() {
+            models = models.child(
+                Button::new("voice-cloud-model-custom")
+                    .small()
+                    .outline()
+                    .label(SharedString::from(p.cloud_model.clone()))
+                    .selected(true),
+            );
+        }
+        let key_set = !p.cloud_key.read(cx).value().trim().is_empty();
+        let env_var = {
+            let v = p.cloud_key_env.read(cx).value().trim().to_string();
+            if v.is_empty() {
+                vibe_voice::OPENROUTER_KEY_ENV.to_string()
+            } else {
+                v
+            }
+        };
+        let found_in_env = !key_set && std::env::var(&env_var).is_ok_and(|v| !v.trim().is_empty());
+        let theme = cx.theme();
+        let status: Option<AnyElement> = match &p.cloud_test {
+            CloudTest::Idle => None,
+            CloudTest::Running => Some(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Testing: opening a session and streaming 1 s of silence\u{2026}")
+                    .into_any_element(),
+            ),
+            CloudTest::Passed(m) => Some(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.success)
+                    .child(Icon::new(IconName::Check).xsmall())
+                    .child(m.clone())
+                    .when(unsaved, |el| {
+                        el.child(
+                            div()
+                                .text_color(theme.warning)
+                                .child("Not saved yet: Save voice settings to dictate with it."),
+                        )
+                    })
+                    .into_any_element(),
+            ),
+            CloudTest::Failed(m) => Some(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                    .child(div().max_w(gpui::px(480.)).child(m.clone()))
+                    .into_any_element(),
+            ),
+        };
+        let note = |t: String| div().text_xs().text_color(theme.muted_foreground).child(t);
+        v_flex()
+            .gap_2()
+            .pl_2()
+            .border_l_2()
+            .border_color(theme.border)
+            .child(label("API key (OpenRouter, or the service's own)"))
+            .child(Input::new(&p.cloud_key).small())
+            .when(key_set, |el| {
+                el.child(note(
+                    "Saved in plain text in gui.json; an environment variable is safer.".into(),
+                ))
+            })
+            .child(label("…or the environment variable holding it"))
+            .child(Input::new(&p.cloud_key_env).small())
+            .when(found_in_env, |el| {
+                el.child(note(format!("{env_var} is set on this computer.")))
+            })
+            .child(label("Model"))
+            .child(models)
+            .child(label("Endpoint"))
+            .child(Input::new(&p.cloud_url).small())
+            .child(note(
+                "Set by the model: OpenRouter's Realtime API for the Scribe models (an \
+                 OpenRouter key), AssemblyAI's own endpoint for AssemblyAI (an AssemblyAI key)."
+                    .into(),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("voice-cloud-test")
+                            .outline()
+                            .small()
+                            .label("Test")
+                            .disabled(p.cloud_test == CloudTest::Running)
+                            .on_click(cx.listener(|this, _, _, cx| this.test_cloud(cx))),
+                    )
+                    .children(status),
+            )
+            .into_any_element()
+    }
+
+    /// The Test button: a short session with the form's settings.
+    fn test_cloud(&mut self, cx: &mut Context<Self>) {
+        let base = crate::app_settings::get(cx).voice.clone();
+        let cfg = self.voice.config(&base, cx);
+        let opts = match cfg.cloud_options() {
+            Ok(o) => o,
+            Err(e) => {
+                self.voice.cloud_test = CloudTest::Failed(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.voice.cloud_test = CloudTest::Running;
+        let job = cx.background_executor().spawn(async move {
+            vibe_voice::cloud::test_session(&opts, std::time::Duration::from_secs(1))
+        });
+        self.voice._cloud_test_task = Some(cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                log::info!("settings: cloud dictation test: {r:?}");
+                this.voice.cloud_test = match r {
+                    Ok(m) => CloudTest::Passed(m),
+                    Err(e) => CloudTest::Failed(e.to_string()),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn save_voice(&mut self, cx: &mut Context<Self>) {
         let base = crate::app_settings::get(cx).voice.clone();
         let cfg = self.voice.config(&base, cx);
@@ -598,9 +870,13 @@ impl SettingsView {
     }
 
     pub(super) fn render_voice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let unsaved = self.voice_unsaved(cx);
         let p = &self.voice;
+        let cloud = p.live_engine == LiveEngine::Cloud;
         let models_list = (p.kind == ProviderKind::Local).then(|| self.render_models(cx));
-        let live_settings = (p.kind == ProviderKind::Local).then(|| self.render_live(cx));
+        let live_settings = (p.kind == ProviderKind::Local && !cloud).then(|| self.render_live(cx));
+        let engine = self.render_engine(cx);
+        let cloud_form = cloud.then(|| self.render_cloud(cx));
         let tidy = self.render_tidy(cx);
         let theme = cx.theme();
         let label = |t: &'static str| {
@@ -641,7 +917,14 @@ impl SettingsView {
         let mut form = v_flex()
             .gap_2()
             .max_w(gpui::px(520.))
-            .child(label("Provider"))
+            .child(label("Live engine"))
+            .child(engine)
+            .children(cloud_form)
+            .child(label(if cloud {
+                "Fallback provider (if a cloud session fails)"
+            } else {
+                "Provider"
+            }))
             .child(providers);
         if local {
             let dir = models::models_dir().ok();
@@ -712,39 +995,53 @@ impl SettingsView {
         if let Some(live) = live_settings {
             form = form.child(label("Live transcription")).child(live);
         }
-        form.child(label("Tidy with Claude"))
-            .child(tidy)
-            .child(label("Words to expect (comma-separated)"))
-            .child(Input::new(&p.vocabulary).small())
-            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "Names and jargon you say often, so Claude spells them right when \
-                         it tidies your words.",
-            ))
-            .child(label("Language (blank: auto-detect)"))
-            .child(Input::new(&p.language).small())
-            .child(
-                h_flex()
-                    .pt_2()
-                    .gap_3()
-                    .child(
-                        Button::new("voice-settings-save")
-                            .primary()
-                            .small()
-                            .label("Save voice settings")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_voice(cx))),
+        form.child(label(if cloud {
+            "Show a Clean up button"
+        } else {
+            "Tidy with Claude"
+        }))
+        .child(tidy)
+        .child(label("Words to expect (comma-separated)"))
+        .child(Input::new(&p.vocabulary).small())
+        .child(div().text_xs().text_color(theme.muted_foreground).child(
+            "Names and jargon you say often, so they're spelled right: Claude uses \
+                         them when it tidies your words (and the AssemblyAI model listens for them).",
+        ))
+        .child(label("Language (blank: auto-detect)"))
+        .child(Input::new(&p.language).small())
+        .child(
+            h_flex()
+                .pt_2()
+                .gap_3()
+                .child(
+                    Button::new("voice-settings-save")
+                        .primary()
+                        .small()
+                        .label("Save voice settings")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_voice(cx))),
+                )
+                .when(unsaved, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .child("Unsaved changes: the mic uses the saved settings"),
                     )
-                    .when(p.saved, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(theme.success)
-                                .child(Icon::new(IconName::Check).xsmall())
-                                .child("Saved"),
-                        )
-                    }),
-            )
-            .into_any_element()
+                })
+                .when(p.saved && !unsaved, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.success)
+                            .child(Icon::new(IconName::Check).xsmall())
+                            .child("Saved"),
+                    )
+                }),
+        )
+        .into_any_element()
     }
 }
 

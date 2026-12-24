@@ -16,6 +16,13 @@ pub const VIBE_KEY_ENV: &str = "VIBE_STT_API_KEY";
 /// Checked last, and only when the base URL is OpenAI's (so an OpenAI key is
 /// never sent to another service).
 pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
+/// Checked last, and only when the base URL is OpenRouter's.
+pub const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
+/// Cloud live dictation's default endpoint: OpenRouter's Realtime API.
+pub const DEFAULT_CLOUD_URL: &str = "wss://openrouter.ai/api/alpha/realtime";
+/// Cloud live dictation's default model.
+/// (ElevenLabs Scribe: OpenRouter's realtime speech-to-text models.)
+pub const DEFAULT_CLOUD_MODEL: &str = "elevenlabs/scribe-v3-live";
 
 /// Voice input settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +59,86 @@ pub struct VoiceConfig {
     /// Whisper prompt: with one, whisper heard "you" in a plain tone.)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub vocabulary: Vec<String>,
+    /// The cloud live engine's service ([`LiveEngine::Cloud`]).
+    #[serde(default)]
+    pub cloud: CloudConfig,
+}
+
+/// Where cloud live dictation streams to: OpenRouter's Realtime API by
+/// default; `base_url` can point at AssemblyAI directly
+/// (`wss://streaming.assemblyai.com/v3/ws`, with an AssemblyAI key).
+/// The key follows the rules of [`VoiceProvider::Api`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudConfig {
+    pub base_url: String,
+    pub model: String,
+    /// Name of an environment variable holding the key (checked first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// The key itself (stored in plain text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_CLOUD_URL.into(),
+            model: DEFAULT_CLOUD_MODEL.into(),
+            api_key_env: None,
+            api_key: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for CloudConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl CloudConfig {
+    /// The key: `api_key_env`, the inline key, `VIBE_STT_API_KEY`, and
+    /// (for openrouter.ai only) `OPENROUTER_API_KEY`.
+    pub fn api_key(&self) -> Option<String> {
+        self.api_key_with(|name| std::env::var(name).ok())
+    }
+
+    fn api_key_with(&self, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+        resolve_api_key_with(
+            &self.base_url,
+            self.api_key_env.as_deref(),
+            self.api_key.as_deref(),
+            env,
+        )
+    }
+
+    /// The model to use: [`Self::model`], except that an AssemblyAI model
+    /// on OpenRouter (an earlier default it doesn't serve) is the default.
+    pub fn effective_model(&self) -> String {
+        let m = self.model.trim();
+        let openrouter = host_of(&self.base_url).ends_with("openrouter.ai");
+        if m.is_empty() || (openrouter && m.starts_with("assemblyai/")) {
+            DEFAULT_CLOUD_MODEL.into()
+        } else {
+            m.to_string()
+        }
+    }
+
+    /// The variable to name when no key is found.
+    pub fn key_var(&self) -> String {
+        match self.api_key_env.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ if host_of(&self.base_url).ends_with("openrouter.ai") => OPENROUTER_KEY_ENV.into(),
+            _ => VIBE_KEY_ENV.into(),
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -70,6 +157,7 @@ impl Default for VoiceConfig {
             tidy: true,
             tidy_model: None,
             vocabulary: Vec::new(),
+            cloud: CloudConfig::default(),
         }
     }
 }
@@ -83,6 +171,9 @@ pub enum LiveEngine {
     Streaming,
     /// Whisper passes about once a second (tiny.en, fast mode).
     Whisper,
+    /// A hosted real-time model ([`CloudConfig`]): its live text is the
+    /// final text (no final pass, no automatic clean-up).
+    Cloud,
 }
 
 /// The text a live dictation ends with.
@@ -195,10 +286,50 @@ impl VoiceConfig {
 
     /// Whether live transcription runs (see [`Self::live`]).
     pub fn live_enabled(&self) -> bool {
+        if self.live_engine == LiveEngine::Cloud {
+            return true;
+        }
         match &self.provider {
             VoiceProvider::Api { .. } => false,
             VoiceProvider::Local { .. } => self.live.unwrap_or(true),
         }
+    }
+
+    /// Live dictation runs in the cloud ([`LiveEngine::Cloud`]).
+    pub fn cloud_live(&self) -> bool {
+        self.live_engine == LiveEngine::Cloud
+    }
+
+    /// The cloud session's options: the key (or [`VoiceError::MissingApiKey`])
+    /// and the vocabulary as key terms.
+    #[cfg(feature = "cloud")]
+    pub fn cloud_options(&self) -> Result<crate::cloud::CloudOptions> {
+        self.cloud_options_with(|name| std::env::var(name).ok())
+    }
+
+    #[cfg(feature = "cloud")]
+    fn cloud_options_with(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::cloud::CloudOptions> {
+        let c = &self.cloud;
+        if c.base_url.trim().is_empty() {
+            return Err(VoiceError::Config(
+                "the cloud dictation URL is empty".into(),
+            ));
+        }
+        let key = c.api_key_with(env);
+        let local = matches!(host_of(&c.base_url).as_str(), "localhost" | "127.0.0.1");
+        if key.is_none() && !local {
+            return Err(VoiceError::MissingApiKey(c.key_var()));
+        }
+        Ok(crate::cloud::CloudOptions {
+            url: c.base_url.trim().to_string(),
+            model: c.effective_model(),
+            api_key: key,
+            sample_rate: crate::SAMPLE_RATE,
+            keyterms: self.vocabulary_words().map(str::to_string).collect(),
+        })
     }
 
     /// The local model is a large one (slow on CPU): a large managed model,
@@ -350,7 +481,8 @@ impl std::fmt::Debug for VoiceProvider {
 
 /// Resolves the API key for `base_url`, first non-empty of: the variable
 /// named by `api_key_env`, the inline `api_key`, `VIBE_STT_API_KEY`, and
-/// (for `api.openai.com` only) `OPENAI_API_KEY`.
+/// (for `api.openai.com` only) `OPENAI_API_KEY`, (for openrouter.ai only)
+/// `OPENROUTER_API_KEY`.
 pub fn resolve_api_key(
     base_url: &str,
     api_key_env: Option<&str>,
@@ -367,12 +499,19 @@ fn resolve_api_key_with(
     api_key: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let openai = host_of(base_url) == "api.openai.com";
+    let host = host_of(base_url);
+    let openai = host == "api.openai.com";
+    let openrouter = host == "openrouter.ai" || host.ends_with(".openrouter.ai");
     [
         api_key_env.and_then(&env),
         api_key.map(str::to_string),
         env(VIBE_KEY_ENV),
         if openai { env(OPENAI_KEY_ENV) } else { None },
+        if openrouter {
+            env(OPENROUTER_KEY_ENV)
+        } else {
+            None
+        },
     ]
     .into_iter()
     .flatten()
@@ -385,7 +524,7 @@ fn host_of(base_url: &str) -> String {
         .split("://")
         .nth(1)
         .unwrap_or(base_url)
-        .split(['/', ':'])
+        .split(['/', ':', '?'])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase()
@@ -524,6 +663,12 @@ mod tests {
             tidy: false,
             tidy_model: Some("haiku".into()),
             vocabulary: vec!["Vibe IDE".into()],
+            cloud: CloudConfig {
+                base_url: "wss://streaming.assemblyai.com/v3/ws".into(),
+                model: "m".into(),
+                api_key_env: Some("AAI_KEY".into()),
+                api_key: None,
+            },
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"kind\":\"api\""), "{json}");
@@ -649,6 +794,122 @@ mod tests {
             !json.contains("vocabulary") && !json.contains("tidy_model"),
             "{json}"
         );
+    }
+
+    #[test]
+    fn cloud_settings_round_trip_and_old_settings_get_defaults() {
+        let cfg = VoiceConfig {
+            live_engine: LiveEngine::Cloud,
+            cloud: CloudConfig {
+                api_key: Some("sk-or".into()),
+                ..CloudConfig::default()
+            },
+            ..VoiceConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""live_engine":"cloud""#), "{json}");
+        assert_eq!(serde_json::from_str::<VoiceConfig>(&json).unwrap(), cfg);
+        let text = toml::to_string(&cfg).unwrap();
+        assert_eq!(toml::from_str::<VoiceConfig>(&text).unwrap(), cfg);
+
+        // Settings from before the cloud engine.
+        let old: VoiceConfig = serde_json::from_str(
+            r#"{"provider":{"kind":"local","model":"base.en"},"live_engine":"streaming"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.cloud, CloudConfig::default());
+        assert_eq!(old.cloud.base_url, DEFAULT_CLOUD_URL);
+        assert_eq!(old.cloud.model, DEFAULT_CLOUD_MODEL);
+        assert!(!old.cloud_live());
+        // A partial cloud section keeps the other defaults.
+        let partial: VoiceConfig =
+            serde_json::from_str(r#"{"cloud":{"api_key_env":"MY_OR"}}"#).unwrap();
+        assert_eq!(partial.cloud.base_url, DEFAULT_CLOUD_URL);
+        assert_eq!(partial.cloud.api_key_env.as_deref(), Some("MY_OR"));
+        assert!(!format!("{:?}", cfg.cloud).contains("sk-or"));
+    }
+
+    #[test]
+    fn cloud_is_live_whatever_the_provider() {
+        let cfg = VoiceConfig {
+            provider: VoiceProvider::openai(),
+            live: Some(false),
+            live_engine: LiveEngine::Cloud,
+            ..VoiceConfig::default()
+        };
+        assert!(cfg.live_enabled() && cfg.cloud_live());
+    }
+
+    #[test]
+    fn openrouter_key_only_for_openrouter() {
+        let env = |name: &str| (name == OPENROUTER_KEY_ENV).then(|| "sk-or".to_string());
+        let or = CloudConfig::default();
+        assert_eq!(or.api_key_with(env).as_deref(), Some("sk-or"));
+        assert_eq!(or.key_var(), OPENROUTER_KEY_ENV);
+        let direct = CloudConfig {
+            base_url: "wss://streaming.assemblyai.com/v3/ws".into(),
+            ..CloudConfig::default()
+        };
+        assert_eq!(direct.api_key_with(env), None, "never sent elsewhere");
+        assert_eq!(direct.key_var(), VIBE_KEY_ENV);
+        // Nor to OpenAI's transcription API.
+        assert_eq!(
+            resolve_api_key_with("https://api.openai.com/v1", None, None, env),
+            None
+        );
+        // The usual order still holds: a named variable, then the inline key.
+        let named = CloudConfig {
+            api_key_env: Some("MINE".into()),
+            api_key: Some("inline".into()),
+            ..CloudConfig::default()
+        };
+        let both = |n: &str| match n {
+            "MINE" => Some("mine".to_string()),
+            OPENROUTER_KEY_ENV => Some("sk-or".to_string()),
+            _ => None,
+        };
+        assert_eq!(named.api_key_with(both).as_deref(), Some("mine"));
+        assert_eq!(named.api_key_with(no_env).as_deref(), Some("inline"));
+        assert_eq!(named.key_var(), "MINE");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn cloud_options_need_a_key_and_carry_the_vocabulary() {
+        let cfg = VoiceConfig {
+            live_engine: LiveEngine::Cloud,
+            vocabulary: vec!["Claude".into(), " ".into(), "vibed".into()],
+            ..VoiceConfig::default()
+        };
+        let err = cfg.cloud_options_with(no_env).unwrap_err();
+        assert!(err.to_string().contains(OPENROUTER_KEY_ENV), "{err}");
+        let env = |name: &str| (name == OPENROUTER_KEY_ENV).then(|| " sk-or ".to_string());
+        let o = cfg.cloud_options_with(env).unwrap();
+        assert_eq!(o.api_key.as_deref(), Some("sk-or"));
+        assert_eq!(o.keyterms, ["Claude", "vibed"]);
+        assert_eq!(o.sample_rate, crate::SAMPLE_RATE);
+        assert_eq!(o.model, DEFAULT_CLOUD_MODEL);
+        // The earlier default (AssemblyAI) isn't on OpenRouter.
+        let mut old = cfg.clone();
+        old.cloud.model = "assemblyai/assemblyai-stt-3-7-realtime".into();
+        assert_eq!(
+            old.cloud_options_with(env).unwrap().model,
+            DEFAULT_CLOUD_MODEL
+        );
+        old.cloud.base_url = "wss://streaming.assemblyai.com/v3/ws".into();
+        assert_eq!(
+            old.cloud.effective_model(),
+            "assemblyai/assemblyai-stt-3-7-realtime"
+        );
+        // A local test server needs no key.
+        let local = VoiceConfig {
+            cloud: CloudConfig {
+                base_url: "ws://127.0.0.1:9000".into(),
+                ..CloudConfig::default()
+            },
+            ..cfg
+        };
+        assert!(local.cloud_options_with(no_env).is_ok());
     }
 
     #[test]

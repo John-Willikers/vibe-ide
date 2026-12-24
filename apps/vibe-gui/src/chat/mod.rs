@@ -17,6 +17,7 @@
 
 pub mod attach;
 pub mod composer;
+mod dictated;
 #[doc(hidden)]
 pub mod fixture;
 mod frame;
