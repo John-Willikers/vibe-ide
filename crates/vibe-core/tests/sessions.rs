@@ -1236,6 +1236,41 @@ fn prompt_follows_separator_and_is_not_resent_on_restart() {
     wait_output(&sm, &sid, &format!("ARGS:resume {sid} --settings x.json|"));
 }
 
+/// A first prompt too long for a command line (Windows caps one at 32,767
+/// characters) goes in the session's directory, and the agent is told to
+/// read it.
+#[test]
+fn long_prompt_goes_in_a_file() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let long = format!("--{}", "x".repeat(vibe_core::sessions::MAX_ARG_PROMPT));
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                prompt: Some(long.clone()),
+                ..opts("argv")
+            },
+        )
+        .unwrap()
+        .id;
+    let file = sm
+        .session_dir(&sid)
+        .join(vibe_core::sessions::FIRST_PROMPT_FILE);
+    wait_output(
+        &sm,
+        &sid,
+        &format!("{}. Read the whole file", file.display()),
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), long);
+    let out = String::from_utf8_lossy(&full_output(&sm, &sid)).into_owned();
+    assert!(
+        out.contains(&format!("ARGS:fresh {sid} -- Your instructions")),
+        "{out}"
+    );
+    assert!(!out.contains("xxxxxxxxxx"), "{out}");
+}
+
 /// A `session_prompt` agent gets `--append-system-prompt <text>` naming
 /// its branch and base, before the `--` prompt, on resume too.
 #[test]

@@ -53,6 +53,15 @@ pub const ARCHIVE_MAX: usize = 1000;
 /// Per-session files (`sessions/<id>/settings.json`) under the state dir.
 const SESSION_DIRS: &str = "sessions";
 const HOOK_SETTINGS_FILE: &str = "settings.json";
+/// Where a first prompt too long for the command line goes, in the
+/// session's private directory (see [`MAX_ARG_PROMPT`]).
+pub const FIRST_PROMPT_FILE: &str = "first-prompt.md";
+/// Longest first prompt passed as an argument (bytes). Windows caps a
+/// whole command line at 32,767 characters, quoting included, and an Epic
+/// coordinator's prompt (every sub-issue's brief) goes well past it, so a
+/// longer prompt is written to [`FIRST_PROMPT_FILE`] and the agent is told
+/// to read it.
+pub const MAX_ARG_PROMPT: usize = 8_000;
 /// Environment variables `vibe-hook` reads.
 pub const ENV_HOOK_SOCK: &str = "VIBE_HOOK_SOCK";
 pub const ENV_HOOK_TOKEN: &str = "VIBE_HOOK_TOKEN";
@@ -131,8 +140,9 @@ pub struct CreateOpts {
     pub extra_args: Vec<String>,
     /// Initial prompt, passed once as the last positional argument after a
     /// `--` separator (so a prompt starting with `-` can't be parsed as an
-    /// agent flag). Not persisted: a restart resumes the conversation
-    /// instead of sending the prompt again.
+    /// agent flag); one longer than [`MAX_ARG_PROMPT`] goes in a file the
+    /// agent is told to read. Not persisted: a restart resumes the
+    /// conversation instead of sending the prompt again.
     pub prompt: Option<String>,
     pub cols: u16,
     pub rows: u16,
@@ -1485,6 +1495,25 @@ impl SessionManager {
         let (hook_args, env, env_remove) = self.hook_args(s, spec, command)?;
         args.extend(hook_args);
         if let Some(prompt) = prompt {
+            let prompt = if prompt.len() > MAX_ARG_PROMPT {
+                let dir = self.session_dir(&r.id);
+                fs::create_dir_all(&dir)?;
+                let path = dir.join(FIRST_PROMPT_FILE);
+                fs::write(&path, &prompt)?;
+                if spec.protocol == AgentProtocol::Claude {
+                    // One `--flag=value` argument: `--add-dir` is variadic.
+                    // Lets it read the file without a permission prompt.
+                    args.push(format!("--add-dir={}", dir.display()));
+                }
+                format!(
+                    "Your instructions are too long for the command line, so they are in \
+                     {}. Read the whole file now (in several reads if it is long) and \
+                     follow it exactly, as if I had sent it as this message.",
+                    path.display()
+                )
+            } else {
+                prompt
+            };
             args.push("--".to_string());
             args.push(prompt);
         }
