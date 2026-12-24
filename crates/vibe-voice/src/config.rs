@@ -21,7 +21,8 @@ pub const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
 /// Cloud live dictation's default endpoint: OpenRouter's Realtime API.
 pub const DEFAULT_CLOUD_URL: &str = "wss://openrouter.ai/api/alpha/realtime";
 /// Cloud live dictation's default model.
-pub const DEFAULT_CLOUD_MODEL: &str = "assemblyai/assemblyai-stt-3-7-realtime";
+/// (ElevenLabs Scribe: OpenRouter's realtime speech-to-text models.)
+pub const DEFAULT_CLOUD_MODEL: &str = "elevenlabs/scribe-v3-live";
 
 /// Voice input settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +117,18 @@ impl CloudConfig {
             self.api_key.as_deref(),
             env,
         )
+    }
+
+    /// The model to use: [`Self::model`], except that an AssemblyAI model
+    /// on OpenRouter (an earlier default it doesn't serve) is the default.
+    pub fn effective_model(&self) -> String {
+        let m = self.model.trim();
+        let openrouter = host_of(&self.base_url).ends_with("openrouter.ai");
+        if m.is_empty() || (openrouter && m.starts_with("assemblyai/")) {
+            DEFAULT_CLOUD_MODEL.into()
+        } else {
+            m.to_string()
+        }
     }
 
     /// The variable to name when no key is found.
@@ -312,7 +325,7 @@ impl VoiceConfig {
         }
         Ok(crate::cloud::CloudOptions {
             url: c.base_url.trim().to_string(),
-            model: c.model.trim().to_string(),
+            model: c.effective_model(),
             api_key: key,
             sample_rate: crate::SAMPLE_RATE,
             keyterms: self.vocabulary_words().map(str::to_string).collect(),
@@ -875,6 +888,19 @@ mod tests {
         assert_eq!(o.api_key.as_deref(), Some("sk-or"));
         assert_eq!(o.keyterms, ["Claude", "vibed"]);
         assert_eq!(o.sample_rate, crate::SAMPLE_RATE);
+        assert_eq!(o.model, DEFAULT_CLOUD_MODEL);
+        // The earlier default (AssemblyAI) isn't on OpenRouter.
+        let mut old = cfg.clone();
+        old.cloud.model = "assemblyai/assemblyai-stt-3-7-realtime".into();
+        assert_eq!(
+            old.cloud_options_with(env).unwrap().model,
+            DEFAULT_CLOUD_MODEL
+        );
+        old.cloud.base_url = "wss://streaming.assemblyai.com/v3/ws".into();
+        assert_eq!(
+            old.cloud.effective_model(),
+            "assemblyai/assemblyai-stt-3-7-realtime"
+        );
         // A local test server needs no key.
         let local = VoiceConfig {
             cloud: CloudConfig {

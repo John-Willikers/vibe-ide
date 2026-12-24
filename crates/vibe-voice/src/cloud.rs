@@ -2,10 +2,25 @@
 //! hosted real-time speech-to-text model, whose live text is the final
 //! text (no second pass).
 //!
-//! The client speaks AssemblyAI's v3 streaming protocol: OpenRouter's
-//! Realtime API (alpha) passes it through unchanged for the AssemblyAI
-//! models, and the same code talks to `wss://streaming.assemblyai.com/v3/ws`
-//! directly (with an AssemblyAI key) when the base URL points there.
+//! Two native protocols ([`Protocol`], chosen by the model):
+//!
+//! **ElevenLabs Scribe** (the default): the speech-to-text models
+//! OpenRouter's Realtime API (alpha) serves, `elevenlabs/scribe-v3-live`
+//! and `elevenlabs/scribe-v2-realtime`, passed through in ElevenLabs' own
+//! protocol (also `wss://api.elevenlabs.io/v1/speech-to-text/realtime`
+//! directly, with an ElevenLabs key).
+//!
+//! - Session parameters go in the query string: `audio_format=pcm_16000`,
+//!   `commit_strategy=vad` (the service ends a segment at each pause).
+//!   OpenRouter refuses `keyterms`, so the vocabulary isn't sent (Clean
+//!   up uses it).
+//! - Audio goes out as JSON `input_audio_chunk` frames (base64 PCM).
+//! - `partial_transcript` is the segment in progress, `committed_transcript`
+//!   a finished one. At the end a chunk with `commit: true` asks for the
+//!   last segment.
+//!
+//! **AssemblyAI v3 streaming**: `wss://streaming.assemblyai.com/v3/ws`
+//! with an AssemblyAI key (OpenRouter has no AssemblyAI realtime model).
 //!
 //! - Session parameters go in the query string: `sample_rate`,
 //!   `encoding=pcm_s16le`, `format_turns=true` (punctuation and capitals)
@@ -39,16 +54,51 @@ use crate::recording::SAMPLE_RATE;
 pub const OPENROUTER_REALTIME_URL: &str = crate::config::DEFAULT_CLOUD_URL;
 /// AssemblyAI's own streaming endpoint (an AssemblyAI key, not OpenRouter's).
 pub const ASSEMBLYAI_STREAMING_URL: &str = "wss://streaming.assemblyai.com/v3/ws";
-/// The default model: AssemblyAI's streaming model, the best of the
-/// streaming models with accents by AssemblyAI's (vendor) numbers.
+/// ElevenLabs' own realtime endpoint (an ElevenLabs key).
+pub const ELEVENLABS_REALTIME_URL: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
+/// The default model: ElevenLabs Scribe v3 Live, on OpenRouter.
 pub const DEFAULT_CLOUD_MODEL: &str = crate::config::DEFAULT_CLOUD_MODEL;
-/// Models this client can talk to, with a label each. Only AssemblyAI's:
-/// OpenRouter passes each model's native protocol through, and the others
-/// (ElevenLabs Scribe, Inworld) speak protocols of their own.
-pub const CLOUD_MODELS: &[(&str, &str)] = &[(
-    DEFAULT_CLOUD_MODEL,
-    "AssemblyAI Universal Streaming (best with accents)",
-)];
+/// AssemblyAI's streaming model (its own endpoint only).
+pub const ASSEMBLYAI_MODEL: &str = "assemblyai/assemblyai-stt-3-7-realtime";
+/// Models this client can talk to: (id, label, the endpoint it needs).
+pub const CLOUD_MODELS: &[(&str, &str, &str)] = &[
+    (
+        DEFAULT_CLOUD_MODEL,
+        "ElevenLabs Scribe v3 Live",
+        OPENROUTER_REALTIME_URL,
+    ),
+    (
+        "elevenlabs/scribe-v2-realtime",
+        "ElevenLabs Scribe v2 Realtime",
+        OPENROUTER_REALTIME_URL,
+    ),
+    (
+        ASSEMBLYAI_MODEL,
+        "AssemblyAI (own key, not OpenRouter)",
+        ASSEMBLYAI_STREAMING_URL,
+    ),
+];
+
+/// The protocol a session speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// ElevenLabs Scribe realtime.
+    Scribe,
+    /// AssemblyAI v3 streaming.
+    AssemblyAi,
+}
+
+impl Protocol {
+    /// Scribe for ElevenLabs models and endpoints, else AssemblyAI.
+    pub fn of(url: &str, model: &str) -> Self {
+        if model.to_ascii_lowercase().contains("scribe") || host_of(url).ends_with("elevenlabs.io")
+        {
+            Self::Scribe
+        } else {
+            Self::AssemblyAi
+        }
+    }
+}
 
 /// Audio per frame: 50 ms (the service takes 20 to 1000 ms).
 const FRAME: Duration = Duration::from_millis(50);
@@ -86,7 +136,8 @@ pub struct CloudOptions {
     /// another one the samples are resampled to (24 kHz for models that
     /// want it).
     pub sample_rate: u32,
-    /// Words to expect (names, jargon): AssemblyAI's `keyterms_prompt`.
+    /// Words to expect (names, jargon): AssemblyAI's `keyterms_prompt`
+    /// (Scribe on OpenRouter refuses key terms: not sent).
     pub keyterms: Vec<String>,
 }
 
@@ -137,6 +188,18 @@ pub fn session_url(opts: &CloudOptions) -> String {
     let base = opts.url.trim();
     let mut params: Vec<(&str, String)> = Vec::new();
     let model = opts.model.trim();
+    if Protocol::of(base, model) == Protocol::Scribe {
+        if is_openrouter(base) {
+            params.push(("model", model.to_string()));
+        } else if !model.is_empty() {
+            // ElevenLabs directly: `scribe_v3_live` for `elevenlabs/scribe-v3-live`.
+            let name = model.rsplit('/').next().unwrap_or(model).replace('-', "_");
+            params.push(("model_id", name));
+        }
+        params.push(("audio_format", format!("pcm_{}", opts.sample_rate)));
+        params.push(("commit_strategy", "vad".into()));
+        return with_params(base, params);
+    }
     if is_openrouter(base) {
         params.push(("model", model.to_string()));
     } else if !model.is_empty() {
@@ -159,6 +222,10 @@ pub fn session_url(opts: &CloudOptions) -> String {
             serde_json::to_string(&terms).unwrap_or_default(),
         ));
     }
+    with_params(base, params)
+}
+
+fn with_params(base: &str, params: Vec<(&str, String)>) -> String {
     let mut url = base.to_string();
     let mut sep = if base.contains('?') { '&' } else { '?' };
     for (k, v) in params {
@@ -183,14 +250,41 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-/// The `Authorization` value: `Bearer <key>` for OpenRouter, the bare key
-/// for AssemblyAI (its documented form).
-fn auth_value(url: &str, key: &str) -> String {
+/// The key's header: `Authorization: Bearer <key>` for OpenRouter,
+/// `xi-api-key` for ElevenLabs, the bare key for AssemblyAI (its
+/// documented form).
+fn auth_header(url: &str, key: &str) -> (&'static str, String) {
     if is_openrouter(url) {
-        format!("Bearer {key}")
+        ("Authorization", format!("Bearer {key}"))
+    } else if host_of(url).ends_with("elevenlabs.io") {
+        ("xi-api-key", key.to_string())
     } else {
-        key.to_string()
+        ("Authorization", key.to_string())
     }
+}
+
+/// Standard base64 (for Scribe's audio chunks).
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// The text of a session: one entry per turn, each replaced by the
@@ -201,6 +295,14 @@ pub struct Turns {
 }
 
 impl Turns {
+    /// What turn `order` says so far.
+    pub fn get(&self, order: u64) -> Option<&str> {
+        self.turns
+            .binary_search_by_key(&order, |(o, _)| *o)
+            .ok()
+            .map(|i| self.turns[i].1.as_str())
+    }
+
     /// A `Turn` event: its transcript replaces what the turn said so far.
     pub fn apply(&mut self, order: u64, transcript: &str) {
         let t = transcript.trim().to_string();
@@ -337,7 +439,7 @@ fn http_refusal(status: u16, body: &str) -> VoiceError {
         401 => "the API key was rejected",
         402 => "the account's balance is too low",
         403 => "this key has no access to realtime models",
-        404 => "the realtime endpoint was not found (check the base URL)",
+        404 => "the endpoint or the model wasn't found (check the model and the endpoint)",
         400 => "the service refused the session settings (model or parameters)",
         429 => "too many sessions at once; try again in a minute",
         _ => "the service refused the connection",
@@ -423,7 +525,10 @@ impl Resampler {
 /// One dictation's session.
 pub struct CloudStream {
     ws: WebSocket<Conn>,
+    protocol: Protocol,
     turns: Turns,
+    /// Scribe: the segment in progress (committed ones come before it).
+    segment: u64,
     /// Samples (at the session's rate) not sent yet.
     pending: Vec<i16>,
     resampler: Option<Resampler>,
@@ -473,9 +578,10 @@ impl CloudStream {
             .map(str::trim)
             .filter(|k| !k.is_empty())
         {
-            let value = HeaderValue::from_str(&auth_value(&opts.url, key))
+            let (name, value) = auth_header(&opts.url, key);
+            let value = HeaderValue::from_str(&value)
                 .map_err(|_| cloud_err("the API key has characters a header can't carry"))?;
-            req.headers_mut().insert("Authorization", value);
+            req.headers_mut().insert(name, value);
         }
         let uri = req.uri().clone();
         let secure = match uri.scheme_str() {
@@ -532,7 +638,9 @@ impl CloudStream {
         let rate = opts.sample_rate;
         Ok(Self {
             ws,
+            protocol: Protocol::of(&opts.url, &opts.model),
             turns: Turns::default(),
+            segment: 0,
             pending: Vec::new(),
             resampler: (rate != SAMPLE_RATE).then(|| Resampler::new(SAMPLE_RATE, rate)),
             rate,
@@ -582,7 +690,22 @@ impl CloudStream {
         // Pacing ran out of time: the rest goes now.
         self.send_ready(true)?;
         self.terminating = true;
-        if let Err(e) = self.ws.send(Message::text(r#"{"type":"Terminate"}"#)) {
+        let (end, wait) = match self.protocol {
+            Protocol::AssemblyAi => (r#"{"type":"Terminate"}"#.to_string(), FINISH_WAIT),
+            Protocol::Scribe => {
+                // Nothing in progress (a pause ended the last segment):
+                // only audio still in flight can add words.
+                let open = self.turns.get(self.segment).is_some_and(|t| !t.is_empty());
+                (
+                    format!(
+                        r#"{{"message_type":"input_audio_chunk","audio_base_64":"","commit":true,"sample_rate":{}}}"#,
+                        self.rate
+                    ),
+                    if open { FINISH_WAIT } else { FINISH_WAIT / 3 },
+                )
+            }
+        };
+        if let Err(e) = self.ws.send(Message::text(end)) {
             return Err(self.fail(cloud_err(format!("sending the end of the dictation: {e}"))));
         }
         self.ws
@@ -590,11 +713,10 @@ impl CloudStream {
             .tcp()
             .set_read_timeout(Some(FINISH_POLL))
             .ok();
-        self.drain(Some(Instant::now() + FINISH_WAIT))?;
+        self.drain(Some(Instant::now() + wait))?;
         if !self.closed {
-            log::warn!(
-                "voice: cloud session: no Termination within {:.1?}; keeping the text so far",
-                FINISH_WAIT
+            log::info!(
+                "voice: cloud session: no last segment within {wait:.1?}; keeping the text so far"
             );
             self.closed = true;
         }
@@ -655,7 +777,15 @@ impl CloudStream {
         {
             let frame = &self.pending[taken..taken + self.frame];
             let bytes: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
-            if let Err(e) = self.ws.send(Message::binary(bytes)) {
+            let msg = match self.protocol {
+                Protocol::AssemblyAi => Message::binary(bytes),
+                Protocol::Scribe => Message::text(format!(
+                    r#"{{"message_type":"input_audio_chunk","audio_base_64":"{}","commit":false,"sample_rate":{}}}"#,
+                    base64(&bytes),
+                    self.rate
+                )),
+            };
+            if let Err(e) = self.ws.send(msg) {
                 return Err(self.fail(cloud_err(format!("sending audio: {e}"))));
             }
             taken += self.frame;
@@ -725,6 +855,11 @@ impl CloudStream {
             log::debug!("voice: cloud session: not JSON: {text:.200}");
             return Ok(());
         };
+        if self.protocol == Protocol::Scribe
+            && let Some(kind) = v.get("message_type").and_then(|t| t.as_str())
+        {
+            return self.on_scribe(kind, &v);
+        }
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or_default();
         match kind {
             "Begin" => {
@@ -756,6 +891,57 @@ impl CloudStream {
     }
 }
 
+impl CloudStream {
+    fn on_scribe(&mut self, kind: &str, v: &serde_json::Value) -> Result<()> {
+        let text = || v.get("text").and_then(|t| t.as_str()).unwrap_or_default();
+        match kind {
+            "session_started" => {
+                self.begun = true;
+                log::info!(
+                    "voice: cloud session began ({:.2?} after opening)",
+                    self.opened.elapsed()
+                );
+            }
+            "partial_transcript" => self.turns.apply(self.segment, text()),
+            "committed_transcript" => {
+                self.turns.apply(self.segment, text());
+                self.segment += 1;
+                if self.terminating {
+                    // The answer to our commit: the last segment.
+                    self.closed = true;
+                }
+            }
+            k if scribe_error_kind(k) => {
+                let msg = v
+                    .get("error")
+                    .or_else(|| v.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| k.replace('_', " "));
+                return Err(self.fail(cloud_err(format!("the service said: {msg}"))));
+            }
+            // Timestamps, warnings, keyterm answers.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Scribe's error message types (`auth_error`, `quota_exceeded`, ...).
+fn scribe_error_kind(kind: &str) -> bool {
+    [
+        "error",
+        "exceeded",
+        "throttled",
+        "rate_limited",
+        "overflow",
+        "exhausted",
+        "unaccepted",
+    ]
+    .iter()
+    .any(|k| kind.contains(k))
+}
+
 /// An error event's message: AssemblyAI `{"type":"Error","error":"..."}`,
 /// OpenRouter `{"type":"error","error":{"message":"..."}}`.
 fn error_text(v: &serde_json::Value) -> Option<String> {
@@ -781,7 +967,9 @@ impl Drop for CloudStream {
     fn drop(&mut self) {
         // Cancelled: end the session so it stops billing.
         if !self.closed {
-            let _ = self.ws.send(Message::text(r#"{"type":"Terminate"}"#));
+            if self.protocol == Protocol::AssemblyAi {
+                let _ = self.ws.send(Message::text(r#"{"type":"Terminate"}"#));
+            }
             let _ = self.ws.close(None);
             let _ = self.ws.flush();
         }
@@ -840,20 +1028,58 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_url_carries_model_and_params() {
+    fn openrouter_scribe_url() {
         let u = session_url(&opts(OPENROUTER_REALTIME_URL));
         assert_eq!(
             u,
-            "wss://openrouter.ai/api/alpha/realtime?model=assemblyai/assemblyai-stt-3-7-realtime\
-             &sample_rate=16000&encoding=pcm_s16le&format_turns=true\
-             &keyterms_prompt=%5B%22Claude%22%2C%22work%20tree%22%5D"
+            "wss://openrouter.ai/api/alpha/realtime?model=elevenlabs/scribe-v3-live\
+             &audio_format=pcm_16000&commit_strategy=vad"
         );
-        assert_eq!(auth_value(OPENROUTER_REALTIME_URL, "sk"), "Bearer sk");
+        assert_eq!(
+            auth_header(OPENROUTER_REALTIME_URL, "sk"),
+            ("Authorization", "Bearer sk".to_string())
+        );
+        let mut direct = opts(ELEVENLABS_REALTIME_URL);
+        direct.model = "elevenlabs/scribe-v2-realtime".into();
+        assert!(
+            session_url(&direct).starts_with(
+                "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&"
+            ),
+            "{}",
+            session_url(&direct)
+        );
+        assert_eq!(
+            auth_header(ELEVENLABS_REALTIME_URL, "xi"),
+            ("xi-api-key", "xi".to_string())
+        );
+    }
+
+    #[test]
+    fn protocols_by_model() {
+        assert_eq!(
+            Protocol::of(OPENROUTER_REALTIME_URL, DEFAULT_CLOUD_MODEL),
+            Protocol::Scribe
+        );
+        assert_eq!(
+            Protocol::of(ASSEMBLYAI_STREAMING_URL, ASSEMBLYAI_MODEL),
+            Protocol::AssemblyAi
+        );
+        assert_eq!(Protocol::of(ELEVENLABS_REALTIME_URL, ""), Protocol::Scribe);
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(&[0xff, 0xfe, 0x00, 0x01]), "//4AAQ==");
     }
 
     #[test]
     fn assemblyai_direct_gets_its_own_model_name() {
         let mut o = opts(ASSEMBLYAI_STREAMING_URL);
+        o.model = ASSEMBLYAI_MODEL.into();
         o.keyterms.clear();
         o.sample_rate = 24_000;
         assert_eq!(
@@ -861,7 +1087,10 @@ mod tests {
             "wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime\
              &sample_rate=24000&encoding=pcm_s16le&format_turns=true"
         );
-        assert_eq!(auth_value(ASSEMBLYAI_STREAMING_URL, "sk"), "sk");
+        assert_eq!(
+            auth_header(ASSEMBLYAI_STREAMING_URL, "sk"),
+            ("Authorization", "sk".to_string())
+        );
         o.url = "ws://127.0.0.1:9/x?a=1".into();
         o.model = String::new();
         assert!(session_url(&o).starts_with("ws://127.0.0.1:9/x?a=1&sample_rate=24000"));

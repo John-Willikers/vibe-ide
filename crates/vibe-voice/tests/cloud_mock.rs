@@ -285,3 +285,99 @@ fn test_button_session() {
             .terminated
     );
 }
+
+/// A Scribe session: JSON audio chunks in, partial/committed segments out;
+/// the final commit is answered with the last segment.
+fn serve_scribe() -> (String, mpsc::Receiver<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/api/alpha/realtime", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut seen = Seen::default();
+        let mut ws = accept_hdr(stream, |req: &Request, resp: Response| {
+            seen.uri = req.uri().to_string();
+            seen.auth = req
+                .headers()
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_string());
+            Ok(resp)
+        })
+        .unwrap();
+        ws.send(Message::text(
+            r#"{"message_type":"session_started","session_id":"s1","config":{}}"#,
+        ))
+        .unwrap();
+        let script = [
+            (
+                1,
+                r#"{"message_type":"partial_transcript","text":"hey claude"}"#,
+            ),
+            (
+                2,
+                r#"{"message_type":"committed_transcript","text":"Hey Claude, fix the worktree."}"#,
+            ),
+            (
+                3,
+                r#"{"message_type":"partial_transcript","text":"then open"}"#,
+            ),
+        ];
+        let mut next = 0;
+        while let Ok(msg) = ws.read() {
+            let Message::Text(t) = msg else { continue };
+            let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+            assert_eq!(v["message_type"], "input_audio_chunk");
+            assert_eq!(v["sample_rate"], 16000);
+            let audio = v["audio_base_64"].as_str().unwrap();
+            if v["commit"] == true {
+                seen.terminated = true;
+                assert_eq!(audio, "");
+                ws.send(Message::text(
+                    r#"{"message_type":"committed_transcript","text":"Then open a PR."}"#,
+                ))
+                .unwrap();
+                ws.close(None).ok();
+                while ws.read().is_ok() {}
+                break;
+            }
+            // 50 ms of 16-bit audio is 1600 bytes: 2136 base64 characters.
+            seen.frames.push(audio.len());
+            while next < script.len() && script[next].0 <= seen.frames.len() {
+                ws.send(Message::text(script[next].1)).unwrap();
+                next += 1;
+            }
+        }
+        tx.send(seen).ok();
+    });
+    (url, rx)
+}
+
+#[test]
+fn scribe_segments_assemble_into_the_final_text() {
+    let (url, seen) = serve_scribe();
+    let mut o = opts(&url);
+    o.model = "elevenlabs/scribe-v3-live".into();
+    let mut s = CloudStream::connect(&o).unwrap();
+    assert_eq!(push_until(&mut s, "hey claude"), "hey claude");
+    assert_eq!(
+        push_until(&mut s, "Hey Claude, fix the worktree. then open"),
+        "Hey Claude, fix the worktree. then open"
+    );
+    assert!(s.begun());
+    let t = Instant::now();
+    assert_eq!(
+        s.finish().unwrap(),
+        "Hey Claude, fix the worktree. Then open a PR."
+    );
+    assert!(t.elapsed() < FINISH_WAIT, "{:?}", t.elapsed());
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(seen.terminated);
+    assert!(
+        seen.uri
+            .contains("model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=vad"),
+        "{}",
+        seen.uri
+    );
+    assert!(!seen.uri.contains("keyterms"), "{}", seen.uri);
+    assert!(seen.frames.iter().all(|&n| n == 2136), "{:?}", seen.frames);
+}

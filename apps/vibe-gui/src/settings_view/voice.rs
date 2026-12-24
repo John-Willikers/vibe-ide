@@ -156,7 +156,7 @@ impl VoiceForm {
                 vibe_voice::cloud::OPENROUTER_REALTIME_URL,
                 false,
             ),
-            cloud_model: cfg.cloud.model.clone(),
+            cloud_model: cfg.cloud.effective_model(),
             cloud_key_env: field(
                 cfg.cloud.api_key_env.clone().unwrap_or_default(),
                 "default: OPENROUTER_API_KEY",
@@ -691,7 +691,7 @@ impl SettingsView {
         };
         let mut models = h_flex().gap_1().flex_wrap();
         let mut known = false;
-        for (id, text) in CLOUD_MODELS.iter().copied() {
+        for (id, text, endpoint) in CLOUD_MODELS.iter().copied() {
             known |= p.cloud_model == id;
             models = models.child(
                 Button::new(SharedString::from(format!("voice-cloud-model-{id}")))
@@ -699,8 +699,19 @@ impl SettingsView {
                     .outline()
                     .label(text)
                     .selected(p.cloud_model == id)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.voice.cloud_model = id.to_string();
+                        // Each model has its endpoint: switch when it's
+                        // one of the known ones (a custom URL stays).
+                        let url = this.voice.cloud_url.read(cx).value().trim().to_string();
+                        let known_url =
+                            url.is_empty() || CLOUD_MODELS.iter().any(|(_, _, e)| *e == url);
+                        if known_url && url != endpoint {
+                            this.voice
+                                .cloud_url
+                                .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+                        }
+                        this.voice.cloud_test = CloudTest::Idle;
                         this.voice.saved = false;
                         cx.notify();
                     })),
@@ -760,7 +771,7 @@ impl SettingsView {
             .pl_2()
             .border_l_2()
             .border_color(theme.border)
-            .child(label("OpenRouter API key"))
+            .child(label("API key (OpenRouter, or the service's own)"))
             .child(Input::new(&p.cloud_key).small())
             .when(key_set, |el| {
                 el.child(note(
@@ -777,8 +788,8 @@ impl SettingsView {
             .child(label("Endpoint"))
             .child(Input::new(&p.cloud_url).small())
             .child(note(
-                "OpenRouter's Realtime API by default. For AssemblyAI directly, use \
-                 wss://streaming.assemblyai.com/v3/ws with an AssemblyAI key."
+                "Set by the model: OpenRouter's Realtime API for the Scribe models (an \
+                 OpenRouter key), AssemblyAI's own endpoint for AssemblyAI (an AssemblyAI key)."
                     .into(),
             ))
             .child(
@@ -977,8 +988,8 @@ impl SettingsView {
         .child(label("Words to expect (comma-separated)"))
         .child(Input::new(&p.vocabulary).small())
         .child(div().text_xs().text_color(theme.muted_foreground).child(
-            "Names and jargon you say often, so they're spelled right: the cloud \
-                         model listens for them, and Claude uses them when it tidies your words.",
+            "Names and jargon you say often, so they're spelled right: Claude uses \
+                         them when it tidies your words (and the AssemblyAI model listens for them).",
         ))
         .child(label("Language (blank: auto-detect)"))
         .child(Input::new(&p.language).small())
