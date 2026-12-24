@@ -53,6 +53,15 @@ pub const ARCHIVE_MAX: usize = 1000;
 /// Per-session files (`sessions/<id>/settings.json`) under the state dir.
 const SESSION_DIRS: &str = "sessions";
 const HOOK_SETTINGS_FILE: &str = "settings.json";
+/// Where a first prompt too long for the command line goes, in the
+/// session's private directory (see [`MAX_ARG_PROMPT`]).
+pub const FIRST_PROMPT_FILE: &str = "first-prompt.md";
+/// Longest first prompt passed as an argument (bytes). Windows caps a
+/// whole command line at 32,767 characters, quoting included, and an Epic
+/// coordinator's prompt (every sub-issue's brief) goes well past it, so a
+/// longer prompt is written to [`FIRST_PROMPT_FILE`] and the agent is told
+/// to read it.
+pub const MAX_ARG_PROMPT: usize = 8_000;
 /// Environment variables `vibe-hook` reads.
 pub const ENV_HOOK_SOCK: &str = "VIBE_HOOK_SOCK";
 pub const ENV_HOOK_TOKEN: &str = "VIBE_HOOK_TOKEN";
@@ -131,8 +140,9 @@ pub struct CreateOpts {
     pub extra_args: Vec<String>,
     /// Initial prompt, passed once as the last positional argument after a
     /// `--` separator (so a prompt starting with `-` can't be parsed as an
-    /// agent flag). Not persisted: a restart resumes the conversation
-    /// instead of sending the prompt again.
+    /// agent flag); one longer than [`MAX_ARG_PROMPT`] goes in a file the
+    /// agent is told to read. Not persisted: a restart resumes the
+    /// conversation instead of sending the prompt again.
     pub prompt: Option<String>,
     pub cols: u16,
     pub rows: u16,
@@ -157,6 +167,9 @@ pub struct CreateOpts {
     /// ([`HookSetup::session_mcp`]) on every start (persisted), e.g. an
     /// Epic session's `--role coordinator`.
     pub session_mcp_args: Vec<String>,
+    /// A `Code` session starts in the chat view (headless, its prompt the
+    /// first chat message) instead of the console; the user can switch.
+    pub chat: bool,
 }
 
 impl Default for CreateOpts {
@@ -175,6 +188,7 @@ impl Default for CreateOpts {
             title: None,
             env: Vec::new(),
             session_mcp_args: Vec::new(),
+            chat: false,
         }
     }
 }
@@ -599,12 +613,58 @@ impl SessionManager {
 
     /// Claude Code's config file to record folder trust in (normally
     /// [`crate::claude_trust::default_config_file`]); `None` (the default)
-    /// never touches it. Only used when `trust_projects` is on.
+    /// never touches it. Only used when `trust_projects` is on. Forgets
+    /// the folders of sessions that ended while vibed wasn't watching
+    /// ([`forget_ended_session_dirs`](Self::forget_ended_session_dirs)).
     pub fn set_claude_config(&self, file: Option<PathBuf>) {
         *self
             .claude_config
             .write()
             .unwrap_or_else(|e| e.into_inner()) = file;
+        self.forget_ended_session_dirs();
+    }
+
+    /// Remove from Claude's config the trust given to the private
+    /// directories (`<state_dir>/sessions/<id>`, see
+    /// [`FIRST_PROMPT_FILE`]) of sessions that no longer exist, so no
+    /// trusted folder outlives its session. Failures are logged.
+    pub fn forget_ended_session_dirs(&self) {
+        let Some(file) = self.claude_config() else {
+            return;
+        };
+        // Claude may spell a key with either separator (and, on Windows,
+        // any case); compare them all as `/`-separated.
+        let norm = |p: &str| {
+            let p = p.replace('\\', "/");
+            let p = p.trim_end_matches('/');
+            if cfg!(windows) {
+                p.to_lowercase()
+            } else {
+                p.to_string()
+            }
+        };
+        let root = self.config.state_dir.join(SESSION_DIRS);
+        let mut prefixes = vec![norm(&root.to_string_lossy())];
+        if !cfg!(windows)
+            && let Ok(c) = fs::canonicalize(&root)
+        {
+            prefixes.push(norm(&c.to_string_lossy()));
+        }
+        let live: Vec<String> = self.lock().keys().map(|id| norm(id)).collect();
+        let ended = |key: &str| {
+            let key = norm(key);
+            prefixes.iter().any(|p| {
+                key.strip_prefix(p.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .and_then(|rest| rest.split('/').next())
+                    .is_some_and(|id| !live.iter().any(|l| l == id))
+            })
+        };
+        if let Err(e) = crate::claude_trust::forget(&file, ended) {
+            eprintln!(
+                "vibed: could not forget ended sessions' folders in Claude Code's config: {e}"
+            );
+        }
     }
 
     fn claude_config(&self) -> Option<PathBuf> {
@@ -632,7 +692,9 @@ impl SessionManager {
 
     /// A new worktree of a project whose root Claude already trusts is
     /// trusted too (Claude normally resolves a worktree to its main repo;
-    /// this is the fallback). Failures are logged, never fatal.
+    /// this is the fallback), and so is a session's private directory when
+    /// the agent is given it with `--add-dir`. Failures are logged, never
+    /// fatal.
     fn trust_worktree(&self, repo: &Path, worktree: &Path) {
         let Some(file) = self.claude_config() else {
             return;
@@ -783,8 +845,9 @@ impl SessionManager {
             .ok_or_else(|| CoreError::UnknownAgent(agent.clone()))?;
         let command = self.resolve_command(&spec.command)?;
         let acp = spec.protocol == AgentProtocol::Acp;
-        // Plan threads and spikes run headless from the start.
-        let chat_only = opts.kind != SessionKind::Code;
+        // Plan threads and spikes run headless from the start, and so do
+        // code sessions asked to start in the chat view.
+        let chat_only = opts.kind != SessionKind::Code || opts.chat;
         let repo = self.projects.path_of(project_id)?;
 
         let id = match opts.id.clone() {
@@ -849,8 +912,7 @@ impl SessionManager {
             merged_head: None,
             merge_title: None,
             touched: BTreeMap::new(),
-            // Plan threads and spikes are chat-only.
-            chat_view: acp || opts.kind != SessionKind::Code,
+            chat_view: acp || chat_only,
             acp,
             kind: opts.kind.clone(),
             issues: opts.issues.clone(),
@@ -1342,6 +1404,7 @@ impl SessionManager {
             return Err(e);
         }
         drop(map);
+        self.forget_ended_session_dirs();
         let archived = ArchiveRecord {
             id: r.id.clone(),
             project_id: r.project_id.clone(),
@@ -1485,6 +1548,30 @@ impl SessionManager {
         let (hook_args, env, env_remove) = self.hook_args(s, spec, command)?;
         args.extend(hook_args);
         if let Some(prompt) = prompt {
+            let prompt = if prompt.len() > MAX_ARG_PROMPT {
+                let dir = self.session_dir(&r.id);
+                fs::create_dir_all(&dir)?;
+                let path = dir.join(FIRST_PROMPT_FILE);
+                fs::write(&path, &prompt)?;
+                if spec.protocol == AgentProtocol::Claude {
+                    // Trusted like the worktree, so Claude doesn't stop to
+                    // ask; forgotten when the session ends.
+                    if let Ok(repo) = self.projects.path_of(&r.project_id) {
+                        self.trust_worktree(&repo, &dir);
+                    }
+                    // One `--flag=value` argument: `--add-dir` is variadic.
+                    // Lets it read the file without a permission prompt.
+                    args.push(format!("--add-dir={}", dir.display()));
+                }
+                format!(
+                    "Your instructions are too long for the command line, so they are in \
+                     {}. Read the whole file now (in several reads if it is long) and \
+                     follow it exactly, as if I had sent it as this message.",
+                    path.display()
+                )
+            } else {
+                prompt
+            };
             args.push("--".to_string());
             args.push(prompt);
         }

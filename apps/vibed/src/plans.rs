@@ -956,13 +956,15 @@ fn is_planner_tool(name: &str) -> bool {
 // ---- Issues → sessions ----
 
 /// `ClientMsg::StartIssueSession`: one code session per plan of
-/// `crate::issues::issue_session_plans`, each announced. If a later one
-/// fails, the ones already made are returned (the error is logged).
+/// `crate::issues::issue_session_plans`, each announced, in the chat view
+/// when `chat`. If a later one fails, the ones already made are returned
+/// (the error is logged).
 pub(crate) fn start_issue_sessions(
     state: &State,
     project_id: &str,
     number: u64,
     mode: IssueSessionMode,
+    chat: bool,
 ) -> Result<Vec<SessionInfo>> {
     let dir = state.projects.path_of(project_id)?;
     let plans = crate::issues::issue_session_plans(state, project_id, number, mode)
@@ -985,6 +987,7 @@ pub(crate) fn start_issue_sessions(
             prompt: Some(p.prompt),
             issues: p.issues,
             title: Some(p.title),
+            chat,
             ..CreateOpts::default()
         };
         if p.epic {

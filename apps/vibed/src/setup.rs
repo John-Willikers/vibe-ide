@@ -1516,9 +1516,7 @@ check = ["./check.sh"]
 "#,
         );
         let script = p.dir.join("check.sh");
-        std::fs::write(&script, "#!/bin/sh\necho \"in $(basename \"$PWD\")\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::write_script(&script, "#!/bin/sh\necho \"in $(basename \"$PWD\")\"\n");
 
         let items = items_for(&p, tmp.path(), std::env::consts::OS);
         let by = |id: &str| items.iter().find(|i| i.id == format!("demo/{id}")).unwrap();

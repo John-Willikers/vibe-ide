@@ -578,12 +578,14 @@ pub enum ClientMsg {
     /// sub-agents in waves that respect `blocked_by`, has `epic-reviewer`
     /// review each one and merges it into the session branch (a non-epic
     /// falls back to `Single`). Each session's first prompt carries the
-    /// issue, its parent epic and a summary of its Plan thread. Replies
-    /// [`ServerMsg::Sessions`] with the new sessions.
+    /// issue, its parent epic and a summary of its Plan thread. `chat`
+    /// (protocol 33): the sessions start in the chat view instead of the
+    /// console. Replies [`ServerMsg::Sessions`] with the new sessions.
     StartIssueSession {
         project_id: String,
         issue_number: u64,
         mode: IssueSessionMode,
+        chat: bool,
     },
     /// Create a GitHub repository for a project that has no GitHub remote
     /// (`gh repo create --source`): it becomes the project's `origin`, and

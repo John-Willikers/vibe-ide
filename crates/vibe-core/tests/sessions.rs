@@ -1236,6 +1236,108 @@ fn prompt_follows_separator_and_is_not_resent_on_restart() {
     wait_output(&sm, &sid, &format!("ARGS:resume {sid} --settings x.json|"));
 }
 
+/// A first prompt too long for a command line (Windows caps one at 32,767
+/// characters) goes in the session's directory, and the agent is told to
+/// read it.
+#[test]
+fn long_prompt_goes_in_a_file() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let long = format!("--{}", "x".repeat(vibe_core::sessions::MAX_ARG_PROMPT));
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                prompt: Some(long.clone()),
+                ..opts("argv")
+            },
+        )
+        .unwrap()
+        .id;
+    let file = sm
+        .session_dir(&sid)
+        .join(vibe_core::sessions::FIRST_PROMPT_FILE);
+    wait_output(
+        &sm,
+        &sid,
+        &format!("{}. Read the whole file", file.display()),
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), long);
+    let out = String::from_utf8_lossy(&full_output(&sm, &sid)).into_owned();
+    assert!(
+        out.contains(&format!("ARGS:fresh {sid} -- Your instructions")),
+        "{out}"
+    );
+    assert!(!out.contains("xxxxxxxxxx"), "{out}");
+}
+
+/// Claude gets the long prompt's folder with `--add-dir`, trusted (when
+/// its project is) so it doesn't stop to ask; the trust goes when the
+/// session ends, and an ended session's left over from before is swept
+/// when the Claude config is set.
+#[test]
+fn long_prompt_folder_is_trusted_until_the_session_ends() {
+    use vibe_core::claude_trust::is_trusted;
+    let fx = Fixture::new();
+    let mut claude = test_agents()
+        .into_iter()
+        .find(|a| a.name == "argv")
+        .unwrap();
+    claude.name = "claude-argv".into();
+    claude.protocol = AgentProtocol::Claude;
+    let sm = manager_with(&fx, vec![claude]);
+    let file = fx.root.path().join(".claude.json");
+    let dead = sm.session_dir("dead-session");
+    let project = fx.project_path().to_string_lossy().into_owned();
+    let seed = serde_json::json!({"projects": {
+        project.clone(): {"hasTrustDialogAccepted": true},
+        dead.to_string_lossy(): {"hasTrustDialogAccepted": true},
+    }});
+    std::fs::write(&file, seed.to_string()).unwrap();
+    sm.set_claude_config(Some(file.clone()));
+    assert!(!is_trusted(&file, &dead));
+    assert!(is_trusted(&file, Path::new(&project)));
+
+    let sid = sm
+        .create(
+            "proj",
+            CreateOpts {
+                prompt: Some("y".repeat(vibe_core::sessions::MAX_ARG_PROMPT + 1)),
+                ..opts("claude-argv")
+            },
+        )
+        .unwrap()
+        .id;
+    let dir = sm.session_dir(&sid);
+    wait_output(&sm, &sid, &format!("--add-dir={} ", dir.display()));
+    assert!(is_trusted(&file, &dir));
+    sm.end(&sid, true).unwrap();
+    assert!(!is_trusted(&file, &dir));
+    assert!(is_trusted(&file, Path::new(&project)));
+}
+
+/// A code session asked to start in the chat view runs no console agent:
+/// its first message starts the headless one.
+#[test]
+fn code_session_can_start_in_the_chat_view() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                chat: true,
+                ..opts("argv")
+            },
+        )
+        .unwrap();
+    assert_eq!(info.view, ViewMode::Chat);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(full_output(&sm, &info.id).is_empty());
+    let console = sm.create("proj", opts("argv")).unwrap();
+    assert_eq!(console.view, ViewMode::Console);
+}
+
 /// A `session_prompt` agent gets `--append-system-prompt <text>` naming
 /// its branch and base, before the `--` prompt, on resume too.
 #[test]

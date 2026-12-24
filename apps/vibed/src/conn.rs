@@ -1167,11 +1167,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             project_id,
             issue_number,
             mode,
+            chat,
         } => ServerMsg::Sessions(plans::start_issue_sessions(
             state,
             &project_id,
             issue_number,
             mode,
+            chat,
         )?),
         ClientMsg::GetUsageHistory { from_hour, to_hour } => {
             // Reads what's new first: one scan at a time (the store's lock);

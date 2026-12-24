@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, EventEmitter, FontWeight, Render, SharedString, Window, div, px};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     spinner::Spinner,
     v_flex,
@@ -40,8 +40,13 @@ pub enum IssuesViewEvent {
     OpenAccounts,
     /// "Create repo": the workspace's Create repo dialog.
     CreateRepo,
-    /// Start work on an issue (`StartIssueSession`).
-    StartSession { number: u64, mode: IssueSessionMode },
+    /// Start work on an issue (`StartIssueSession`); `chat`: in the chat
+    /// view.
+    StartSession {
+        number: u64,
+        mode: IssueSessionMode,
+        chat: bool,
+    },
 }
 
 pub struct IssuesView {
@@ -63,6 +68,8 @@ pub struct IssuesView {
     starting: Option<u64>,
     /// An epic waiting for "one session or one per child".
     choice: Option<u64>,
+    /// That dialog's "Open in: Console | Chat" (kept for the next epic).
+    open_in_chat: bool,
 }
 
 impl EventEmitter<IssuesViewEvent> for IssuesView {}
@@ -81,6 +88,7 @@ impl IssuesView {
             labels: HashMap::new(),
             starting: None,
             choice: None,
+            open_in_chat: false,
         }
     }
 
@@ -202,9 +210,10 @@ impl IssuesView {
             cx.emit(IssuesViewEvent::Error("Not connected to vibed.".into()));
             return;
         }
-        self.choice = None;
+        // Only the epic dialog offers the chat view.
+        let chat = self.choice.take().is_some() && self.open_in_chat;
         self.starting = Some(number);
-        cx.emit(IssuesViewEvent::StartSession { number, mode });
+        cx.emit(IssuesViewEvent::StartSession { number, mode, chat });
         cx.notify();
     }
 
@@ -563,6 +572,41 @@ impl IssuesView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_with(number, IssueSessionMode::Epic, cx)
                         })),
+                )
+                .child(
+                    h_flex()
+                        .pt_2()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Open in"),
+                        )
+                        .child(
+                            ButtonGroup::new("epic-open-in")
+                                .outline()
+                                .small()
+                                .child(
+                                    Button::new("epic-open-console")
+                                        .icon(Lucide::SquareTerminal)
+                                        .label("Console")
+                                        .tooltip("Claude Code's own terminal UI")
+                                        .selected(!self.open_in_chat),
+                                )
+                                .child(
+                                    Button::new("epic-open-chat")
+                                        .icon(Lucide::MessageSquare)
+                                        .label("Chat")
+                                        .tooltip("Vibe IDE's chat view (you can switch later)")
+                                        .selected(self.open_in_chat),
+                                )
+                                .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                                    this.open_in_chat = clicks.contains(&1);
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
         .child(
