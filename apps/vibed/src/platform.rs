@@ -71,6 +71,29 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
+/// Test helper: write an executable script and wait until it can run.
+/// While we hold it open for writing, another test thread may fork a
+/// child that inherits that fd until it execs; running the script then
+/// fails with ETXTBSY ("Text file busy"). Once a run gets past exec, no
+/// stray copy is left.
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    set_mode(path, 0o755).unwrap();
+    for _ in 0..200 {
+        match std::process::Command::new(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => return,
+        }
+    }
+    panic!("{} stayed busy", path.display());
+}
+
 /// `--user uid:gid` for Docker, so files a container writes in the
 /// worktree belong to us. `None` on Windows: Docker Desktop maps
 /// ownership itself.
