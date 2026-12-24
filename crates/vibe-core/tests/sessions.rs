@@ -1316,6 +1316,28 @@ fn long_prompt_folder_is_trusted_until_the_session_ends() {
     assert!(is_trusted(&file, Path::new(&project)));
 }
 
+/// A code session asked to start in the chat view runs no console agent:
+/// its first message starts the headless one.
+#[test]
+fn code_session_can_start_in_the_chat_view() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                chat: true,
+                ..opts("argv")
+            },
+        )
+        .unwrap();
+    assert_eq!(info.view, ViewMode::Chat);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(full_output(&sm, &info.id).is_empty());
+    let console = sm.create("proj", opts("argv")).unwrap();
+    assert_eq!(console.view, ViewMode::Console);
+}
+
 /// A `session_prompt` agent gets `--append-system-prompt <text>` naming
 /// its branch and base, before the `--` prompt, on resume too.
 #[test]

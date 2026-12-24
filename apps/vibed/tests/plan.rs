@@ -1046,6 +1046,7 @@ async fn merging_an_issue_session_closes_its_issues() {
             project_id: "p".into(),
             issue_number: 12,
             mode: IssueSessionMode::Single,
+            chat: false,
         })
         .await
         .unwrap_err();

@@ -167,6 +167,9 @@ pub struct CreateOpts {
     /// ([`HookSetup::session_mcp`]) on every start (persisted), e.g. an
     /// Epic session's `--role coordinator`.
     pub session_mcp_args: Vec<String>,
+    /// A `Code` session starts in the chat view (headless, its prompt the
+    /// first chat message) instead of the console; the user can switch.
+    pub chat: bool,
 }
 
 impl Default for CreateOpts {
@@ -185,6 +188,7 @@ impl Default for CreateOpts {
             title: None,
             env: Vec::new(),
             session_mcp_args: Vec::new(),
+            chat: false,
         }
     }
 }
@@ -841,8 +845,9 @@ impl SessionManager {
             .ok_or_else(|| CoreError::UnknownAgent(agent.clone()))?;
         let command = self.resolve_command(&spec.command)?;
         let acp = spec.protocol == AgentProtocol::Acp;
-        // Plan threads and spikes run headless from the start.
-        let chat_only = opts.kind != SessionKind::Code;
+        // Plan threads and spikes run headless from the start, and so do
+        // code sessions asked to start in the chat view.
+        let chat_only = opts.kind != SessionKind::Code || opts.chat;
         let repo = self.projects.path_of(project_id)?;
 
         let id = match opts.id.clone() {
@@ -907,8 +912,7 @@ impl SessionManager {
             merged_head: None,
             merge_title: None,
             touched: BTreeMap::new(),
-            // Plan threads and spikes are chat-only.
-            chat_view: acp || opts.kind != SessionKind::Code,
+            chat_view: acp || chat_only,
             acp,
             kind: opts.kind.clone(),
             issues: opts.issues.clone(),

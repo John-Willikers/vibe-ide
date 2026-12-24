@@ -191,8 +191,8 @@ impl Workspace {
             IssuesViewEvent::OpenAccounts => {
                 cx.emit(WorkspaceEvent::OpenSettings(Section::Accounts))
             }
-            IssuesViewEvent::StartSession { number, mode } => {
-                self.start_issue_session(*number, *mode, cx)
+            IssuesViewEvent::StartSession { number, mode, chat } => {
+                self.start_issue_session(*number, *mode, *chat, cx)
             }
             IssuesViewEvent::CreateRepo => self.open_create_repo_dialog(window, cx),
         }
@@ -331,9 +331,15 @@ impl Workspace {
         .detach();
     }
 
-    /// `StartIssueSession`: the new sessions become tabs, and the first
-    /// one is shown.
-    fn start_issue_session(&mut self, number: u64, mode: IssueSessionMode, cx: &mut Context<Self>) {
+    /// `StartIssueSession`: the new sessions become tabs (in the chat view
+    /// when `chat`), and the first one is shown.
+    fn start_issue_session(
+        &mut self,
+        number: u64,
+        mode: IssueSessionMode,
+        chat: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(b) = &self.backend else {
             self.issues.update(cx, |v, cx| {
                 v.start_finished(Some("Not connected to vibed.".into()), cx)
@@ -345,6 +351,7 @@ impl Workspace {
             project_id: self.project.id.clone(),
             issue_number: number,
             mode,
+            chat,
         });
         let token = self.generation.current();
         cx.spawn(async move |this, cx| {

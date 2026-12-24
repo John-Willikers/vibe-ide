@@ -507,11 +507,13 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "p".into(),
             issue_number: 49,
             mode: IssueSessionMode::Epic,
+            chat: true,
         },
         ClientMsg::StartIssueSession {
             project_id: "p".into(),
             issue_number: 10,
             mode: IssueSessionMode::PerChild,
+            chat: false,
         },
         ClientMsg::AddIdea {
             project_id: "p".into(),
@@ -1924,8 +1926,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_32() {
-    assert_eq!(PROTOCOL_VERSION, 32);
+fn protocol_version_is_33() {
+    assert_eq!(PROTOCOL_VERSION, 33);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
