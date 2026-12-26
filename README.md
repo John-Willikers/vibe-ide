@@ -87,6 +87,9 @@ default_agent = "claude"
 # Name untitled Claude sessions after their first turn with a quick
 # `claude -p --model haiku` call (default true).
 # auto_title = true
+# Summarize each finished tool call of the chat view in one line (Haiku,
+# batched, in the background; default true).
+# tool_summaries = true
 # Mark created projects (and added ones you tick) trusted for Claude Code.
 # trust_projects = true
 # Answer ACP agents' permission requests "allow" (default true).

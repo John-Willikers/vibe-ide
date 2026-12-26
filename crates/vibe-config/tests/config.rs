@@ -189,6 +189,20 @@ fn config_rejects_unknown_default_agent_and_commandless_agent() {
 }
 
 #[test]
+fn tool_summaries_default_on_and_can_be_turned_off() {
+    let state = Path::new("/state");
+    let c = Config::parse(state, "").unwrap();
+    assert!(c.tool_summaries);
+    assert!(c.auto_title);
+    let c = Config::parse(state, "tool_summaries = false\n").unwrap();
+    assert!(!c.tool_summaries);
+    // Independent of auto_title.
+    assert!(c.auto_title);
+    let c = Config::parse(state, "auto_title = false\n").unwrap();
+    assert!(c.tool_summaries);
+}
+
+#[test]
 fn updates_section_defaults_and_overrides() {
     let state = Path::new("/state");
     let c = Config::parse(state, "").unwrap();

@@ -2748,6 +2748,13 @@ pub enum ChatEvent {
     Plan {
         entries: Vec<PlanEntry>,
     },
+    /// A one-line summary of a finished tool call's result, written by a
+    /// small model after the call ("41 passed, 2 failed in vibe-core").
+    /// Made once per call and kept in the log; may never come.
+    ToolSummary {
+        tool_use_id: String,
+        text: String,
+    },
 }
 
 /// One step of a [`ChatEvent::Plan`].

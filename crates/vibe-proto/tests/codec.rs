@@ -1016,6 +1016,10 @@ fn server_samples() -> Vec<ServerMsg> {
         ChatEvent::Status {
             text: "retrying".into(),
         },
+        ChatEvent::ToolSummary {
+            tool_use_id: "toolu_1".into(),
+            text: "41 passed, 2 failed in vibe-core".into(),
+        },
         ChatEvent::Plan {
             entries: vec![
                 PlanEntry {
@@ -1927,8 +1931,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_33() {
-    assert_eq!(PROTOCOL_VERSION, 33);
+fn protocol_version_is_34() {
+    assert_eq!(PROTOCOL_VERSION, 34);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

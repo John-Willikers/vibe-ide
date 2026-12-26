@@ -1935,6 +1935,11 @@ impl SessionManager {
         launched
     }
 
+    /// Append events to a session's chat log and announce them.
+    pub fn chat_record(&self, session_id: &str, events: Vec<ChatEvent>) -> Result<()> {
+        self.session(session_id)?.chat.record(events).map(drop)
+    }
+
     /// Send a user message to a chat-view session (starting Claude if
     /// needed). The `UserMessage` is logged before Claude sees it.
     pub fn chat_send(&self, session_id: &str, blocks: Vec<ContentBlock>) -> Result<()> {

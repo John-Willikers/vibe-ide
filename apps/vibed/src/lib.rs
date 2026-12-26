@@ -44,6 +44,7 @@ mod setup;
 #[cfg(not(windows))]
 mod shells;
 mod sysstats;
+mod tool_summaries;
 pub mod updates;
 mod usage;
 

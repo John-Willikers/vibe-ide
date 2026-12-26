@@ -27,6 +27,10 @@ pub struct Config {
     /// the agent CLI for a short one (`claude -p --model haiku ...`, in the
     /// background). Default `true`.
     pub auto_title: bool,
+    /// Have the agent CLI write a one-line summary of each finished tool
+    /// call for the chat view's tool cards (`claude -p --model haiku ...`,
+    /// in batches, in the background). Default `true`.
+    pub tool_summaries: bool,
     /// Mark projects as trusted for Claude Code (`~/.claude.json`) when the
     /// user consents in the IDE: creating a project there, or adding an
     /// existing one with "Trust this folder" ticked. Sessions of a trusted
@@ -248,6 +252,7 @@ struct ConfigFile {
     projects_root: Option<String>,
     default_agent: Option<String>,
     auto_title: Option<bool>,
+    tool_summaries: Option<bool>,
     trust_projects: Option<bool>,
     acp_auto_approve: Option<bool>,
     #[serde(default)]
@@ -275,6 +280,7 @@ impl Config {
             default_agent: agents::DEFAULT_AGENT.to_string(),
             agents: agents::builtin_agents(),
             auto_title: true,
+            tool_summaries: true,
             trust_projects: true,
             acp_auto_approve: true,
             updates: UpdatesConfig::default(),
@@ -351,6 +357,9 @@ impl Config {
         }
         if let Some(auto) = file.auto_title {
             config.auto_title = auto;
+        }
+        if let Some(on) = file.tool_summaries {
+            config.tool_summaries = on;
         }
         if let Some(trust) = file.trust_projects {
             config.trust_projects = trust;
