@@ -488,6 +488,17 @@ fn client_samples() -> Vec<ClientMsg> {
             path: "/h/.claude/projects/-p/memory/x.md".into(),
         },
         ClientMsg::ListMcpServers { health: true },
+        ClientMsg::ListClaudePlugins,
+        ClientMsg::SetClaudePluginEnabled {
+            id: "fmt@market".into(),
+            enabled: false,
+        },
+        ClientMsg::UpdateClaudePlugin {
+            id: "fmt@market".into(),
+        },
+        ClientMsg::UninstallClaudePlugin {
+            id: "fmt@market".into(),
+        },
         ClientMsg::AddMcpServer {
             server: McpServerSpec {
                 name: "ctx".into(),
@@ -1367,6 +1378,23 @@ fn server_samples() -> Vec<ServerMsg> {
         health_checked: true,
         error: None,
     })));
+    v.push(ServerMsg::ClaudePlugins(Box::new(ClaudePluginList {
+        plugins: vec![ClaudePluginInfo {
+            id: "fmt@market".into(),
+            name: "fmt".into(),
+            display_name: "Formatter".into(),
+            description: "Formats code".into(),
+            version: "1.2.0".into(),
+            scope: "user".into(),
+            enabled: true,
+            install_path: "/h/.claude/plugins/cache/market/fmt/1.2.0".into(),
+            errors: vec!["bad hook".into()],
+            notes: vec![],
+            has_user_config: true,
+            mcp_servers: vec!["fmt-server".into()],
+        }],
+        error: None,
+    })));
     v.push(ServerMsg::Inbox {
         project_id: "p".into(),
         ideas: vec![
@@ -1931,8 +1959,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_34() {
-    assert_eq!(PROTOCOL_VERSION, 34);
+fn protocol_version_is_35() {
+    assert_eq!(PROTOCOL_VERSION, 35);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
