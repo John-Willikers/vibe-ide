@@ -129,6 +129,7 @@ impl Dirs {
             r#"projects_root = "{root}"
 default_agent = "fake"
 auto_title = false
+tool_summaries = false
 trust_projects = false
 
 [agents.fake]
