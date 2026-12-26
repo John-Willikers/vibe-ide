@@ -287,22 +287,14 @@ impl VibeApp {
 
     /// The host picker chose `choice`: connect to it.
     fn choose(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
-        let target = match &choice {
-            HostChoice::Remote(host) => Target::Remote { host: host.clone() },
-            HostChoice::Wsl(distro) => Target::Wsl {
-                distro: distro.clone(),
-            },
-            HostChoice::Local => match vibe_config::Config::default_state_dir() {
-                Ok(state_dir) => Target::Local {
-                    state_dir: crate::cli::local_state_dir(state_dir),
-                },
-                Err(e) => {
-                    self.link = Link::Down;
-                    self.screen = Screen::ConnectFailed(format!("{e:#}").into());
-                    cx.notify();
-                    return;
-                }
-            },
+        let target = match crate::cli::target_of(&choice) {
+            Ok(t) => t,
+            Err(e) => {
+                self.link = Link::Down;
+                self.screen = Screen::ConnectFailed(format!("{e:#}").into());
+                cx.notify();
+                return;
+            }
         };
         self.remember(&choice, cx);
         self.target = Some(target);

@@ -13,3 +13,6 @@ serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -128,6 +128,20 @@ pub fn remote_dir() -> String {
         .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string())
 }
 
+/// Where a host picker choice connects to.
+pub fn target_of(choice: &crate::settings::HostChoice) -> anyhow::Result<Target> {
+    use crate::settings::HostChoice;
+    Ok(match choice {
+        HostChoice::Remote(host) => Target::Remote { host: host.clone() },
+        HostChoice::Wsl(distro) => Target::Wsl {
+            distro: distro.clone(),
+        },
+        HostChoice::Local => Target::Local {
+            state_dir: local_state_dir(vibe_config::Config::default_state_dir()?),
+        },
+    })
+}
+
 /// The state dir of "This computer": `default` (`~/.vibe`) normally; for
 /// a development build ([`is_dev_remote`]) the same folder name as on
 /// servers (`~/.vibe-dev`), so it never stops or replaces the installed

@@ -1,7 +1,12 @@
-//! Settings → Claude: the model picker's entries, new memory files, and
-//! the MCP server rows and form.
+//! Settings → Claude: the model picker's entries, new memory files, the
+//! MCP server rows and form, and the Claude Code plugin rows and their
+//! options form.
 
-use vibe_proto::{McpServerInfo, McpServerSpec};
+use std::collections::BTreeMap;
+
+use vibe_proto::{
+    ClaudePluginConfig, ClaudePluginInfo, ClaudePluginOption, McpServerInfo, McpServerSpec,
+};
 
 use super::agents::{join_args, split_args};
 
@@ -207,9 +212,269 @@ pub fn is_github_repo(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A plugin row's title: its display name, its name, or its id without
+/// the marketplace (after the last `@`).
+pub fn plugin_title(p: &ClaudePluginInfo) -> String {
+    let base = match p.id.rsplit_once('@') {
+        Some((b, m)) if !b.is_empty() && !m.is_empty() => b,
+        _ => p.id.as_str(),
+    };
+    [p.display_name.trim(), p.name.trim(), base]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// Only user-scope plugins are changed from Vibe; project, local and
+/// managed ones belong to a repository or an admin.
+pub fn plugin_editable(p: &ClaudePluginInfo) -> bool {
+    p.scope == "user"
+}
+
+/// An option's label: its title, or its key.
+pub fn option_label(o: &ClaudePluginOption) -> &str {
+    let t = o.title.trim();
+    if t.is_empty() { &o.key } else { t }
+}
+
+/// The required options that have no value yet, by label.
+pub fn unset_required(options: &[ClaudePluginOption]) -> Vec<&str> {
+    options
+        .iter()
+        .filter(|o| o.required && !o.configured)
+        .map(option_label)
+        .collect()
+}
+
+/// Why `text` can't be a number option's value (between its `min` and
+/// `max`); `None` when it can, or isn't a number option. Blank passes:
+/// Claude decides whether the option may be empty.
+pub fn check_option(o: &ClaudePluginOption, text: &str) -> Option<String> {
+    let text = text.trim();
+    if o.kind != "number" || text.is_empty() {
+        return None;
+    }
+    let Ok(n) = text.parse::<f64>() else {
+        return Some("Enter a number.".into());
+    };
+    let bound = |b: &Option<String>| b.as_deref().and_then(|b| b.parse::<f64>().ok());
+    let (min, max) = (
+        o.min.as_deref().unwrap_or_default(),
+        o.max.as_deref().unwrap_or_default(),
+    );
+    match (bound(&o.min), bound(&o.max)) {
+        (Some(lo), Some(hi)) if n < lo || n > hi => {
+            Some(format!("Enter a number from {min} to {max}."))
+        }
+        (Some(lo), _) if n < lo => Some(format!("Enter {min} or more.")),
+        (_, Some(hi)) if n > hi => Some(format!("Enter {max} or less.")),
+        _ => None,
+    }
+}
+
+/// What the options form starts with for `o`: its value, except an unset
+/// boolean's switch shows its default (off without one). A secret's input
+/// always starts blank.
+pub fn initial_text(o: &ClaudePluginOption) -> String {
+    if o.sensitive {
+        return String::new();
+    }
+    if o.kind == "boolean" && o.value.is_empty() {
+        return (o.default == "true").to_string();
+    }
+    o.value.clone()
+}
+
+/// What a `ClaudePluginConfig` reply does to the options form.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Close the form.
+    Saved,
+    /// Keep the form as typed, with Claude's message next to `option`.
+    Refused {
+        option: Option<String>,
+        message: String,
+    },
+}
+
+/// The form's outcome of a reply: only the save's own reply has one. A
+/// `GetClaudePluginConfig` reply that lands while a save runs (the load
+/// after the list, say) just refreshes the stored options.
+pub fn save_outcome(is_save: bool, cfg: &ClaudePluginConfig) -> Option<SaveOutcome> {
+    if !is_save {
+        return None;
+    }
+    Some(match &cfg.refused {
+        Some(message) => SaveOutcome::Refused {
+            option: cfg.refused_option.clone(),
+            message: message.clone(),
+        },
+        None => SaveOutcome::Saved,
+    })
+}
+
+/// What the options form saves: the options whose text changed (a
+/// sensitive one only when typed in: blank keeps its stored secret), or
+/// the first option whose text is wrong and why. `texts` are the form's
+/// values, one per option.
+pub fn config_changes(
+    options: &[ClaudePluginOption],
+    texts: &[String],
+) -> Result<BTreeMap<String, String>, (String, String)> {
+    let mut out = BTreeMap::new();
+    for (o, text) in options.iter().zip(texts) {
+        // Values are single lines.
+        let text = text.trim().replace(['\r', '\n'], " ");
+        let changed = if o.sensitive {
+            !text.is_empty()
+        } else {
+            text != initial_text(o)
+        };
+        if !changed {
+            continue;
+        }
+        if let Some(e) = check_option(o, &text) {
+            return Err((o.key.clone(), e));
+        }
+        out.insert(o.key.clone(), text);
+    }
+    Ok(out)
+}
+
+/// Whether an available plugin matches the Browse search: every word of
+/// `query` is in its id, name, marketplace or description (any case).
+pub fn available_matches(p: &vibe_proto::ClaudeAvailablePlugin, query: &str) -> bool {
+    let hay = format!("{} {} {} {}", p.id, p.name, p.marketplace, p.description).to_lowercase();
+    query
+        .split_whitespace()
+        .all(|w| hay.contains(&w.to_lowercase()))
+}
+
+/// `1234` → `1.2k installs`, `1` → `1 install`.
+pub fn installs_text(n: u64) -> String {
+    match n {
+        1 => "1 install".into(),
+        n if n < 1000 => format!("{n} installs"),
+        n if n < 1_000_000 => format!("{:.1}k installs", n as f64 / 1000.0),
+        n => format!("{:.1}M installs", n as f64 / 1_000_000.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opt(key: &str, kind: &str) -> ClaudePluginOption {
+        ClaudePluginOption {
+            key: key.into(),
+            kind: kind.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plugin_options() {
+        let mut token = opt("api_token", "string");
+        token.sensitive = true;
+        token.required = true;
+        token.configured = true;
+        token.title = "API token".into();
+        let mut endpoint = opt("endpoint", "string");
+        endpoint.required = true;
+        endpoint.value = "https://a".into();
+        let mut retries = opt("retries", "number");
+        retries.min = Some("0".into());
+        retries.max = Some("5".into());
+        retries.value = "2".into();
+        let mut verbose = opt("verbose", "boolean");
+        verbose.value = "false".into();
+        let options = vec![token, endpoint, retries, verbose];
+        assert_eq!(option_label(&options[0]), "API token");
+        assert_eq!(option_label(&options[1]), "endpoint");
+        assert_eq!(unset_required(&options), ["endpoint"]);
+
+        let texts = |t: [&str; 4]| t.map(String::from).to_vec();
+        // Nothing changed, and a blank secret keeps the stored one.
+        assert_eq!(
+            config_changes(&options, &texts(["", "https://a", "2", "false"])),
+            Ok(BTreeMap::new())
+        );
+        let got =
+            config_changes(&options, &texts(["sk-new\n", " https://b ", "2", "true"])).unwrap();
+        let want: BTreeMap<String, String> = [
+            ("api_token", "sk-new"),
+            ("endpoint", "https://b"),
+            ("verbose", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            config_changes(&options, &texts(["", "https://a", "9", "false"])),
+            Err(("retries".into(), "Enter a number from 0 to 5.".into()))
+        );
+        assert_eq!(
+            check_option(&options[2], "two"),
+            Some("Enter a number.".into())
+        );
+        assert_eq!(check_option(&options[2], "4.5"), None);
+        assert_eq!(check_option(&options[2], ""), None);
+        let mut low = opt("n", "number");
+        low.min = Some("1".into());
+        assert_eq!(check_option(&low, "0"), Some("Enter 1 or more.".into()));
+        assert_eq!(check_option(&options[1], "abc"), None);
+    }
+
+    #[test]
+    fn untouched_unset_boolean_is_not_saved() {
+        let mut on = opt("format_on_save", "boolean");
+        on.default = "true".into();
+        let off = opt("verbose", "boolean");
+        let options = vec![on, off];
+        assert_eq!(initial_text(&options[0]), "true");
+        assert_eq!(initial_text(&options[1]), "false");
+        let texts = vec!["true".to_string(), "false".to_string()];
+        assert_eq!(config_changes(&options, &texts), Ok(BTreeMap::new()));
+        let flipped = vec!["false".to_string(), "false".to_string()];
+        assert_eq!(
+            config_changes(&options, &flipped)
+                .unwrap()
+                .get("format_on_save"),
+            Some(&"false".to_string())
+        );
+        let mut secret = opt("t", "string");
+        secret.sensitive = true;
+        secret.value = "leak".into();
+        assert_eq!(initial_text(&secret), "");
+    }
+
+    #[test]
+    fn only_the_saves_own_reply_settles_the_form() {
+        let refused = ClaudePluginConfig {
+            id: "x@y".into(),
+            refused: Some("Retries: It takes a number between 0 and 5.".into()),
+            refused_option: Some("retries".into()),
+            ..Default::default()
+        };
+        let fresh = ClaudePluginConfig {
+            id: "x@y".into(),
+            ..Default::default()
+        };
+        // A Get landing mid-save (the load after the list) neither closes
+        // the form nor eats the save's refusal.
+        assert_eq!(save_outcome(false, &fresh), None);
+        assert_eq!(save_outcome(false, &refused), None);
+        assert_eq!(
+            save_outcome(true, &refused),
+            Some(SaveOutcome::Refused {
+                option: Some("retries".into()),
+                message: "Retries: It takes a number between 0 and 5.".into()
+            })
+        );
+        assert_eq!(save_outcome(true, &fresh), Some(SaveOutcome::Saved));
+    }
 
     #[test]
     fn model_picker_entries() {
@@ -331,5 +596,53 @@ mod tests {
         assert!(is_github_repo("github.com/o/r/tree/main"));
         assert!(!is_github_repo("https://github.com/o"));
         assert!(!is_github_repo("https://gitlab.com/o/r"));
+    }
+
+    #[test]
+    fn plugin_rows() {
+        let mut p = ClaudePluginInfo {
+            id: "qaw-core@qawtools-shared".into(),
+            scope: "user".into(),
+            ..Default::default()
+        };
+        assert_eq!(plugin_title(&p), "qaw-core");
+        assert!(plugin_editable(&p));
+        p.name = "core".into();
+        assert_eq!(plugin_title(&p), "core");
+        p.display_name = "QAW Core".into();
+        assert_eq!(plugin_title(&p), "QAW Core");
+        let npm = ClaudePluginInfo {
+            id: "@scope/name@npm".into(),
+            scope: "project".into(),
+            ..Default::default()
+        };
+        assert_eq!(plugin_title(&npm), "@scope/name");
+        assert!(!plugin_editable(&npm));
+        let bare = ClaudePluginInfo {
+            id: "solo".into(),
+            ..Default::default()
+        };
+        assert_eq!(plugin_title(&bare), "solo");
+    }
+
+    #[test]
+    fn browse_search_and_installs() {
+        let p = vibe_proto::ClaudeAvailablePlugin {
+            id: "clangd-lsp@claude-plugins-official".into(),
+            name: "clangd-lsp".into(),
+            marketplace: "claude-plugins-official".into(),
+            description: "C/C++ language server for code intelligence".into(),
+            ..Default::default()
+        };
+        for q in ["", "  ", "CLANGD", "language server", "official lsp"] {
+            assert!(available_matches(&p, q), "{q:?}");
+        }
+        for q in ["rust", "clangd rust"] {
+            assert!(!available_matches(&p, q), "{q:?}");
+        }
+        assert_eq!(installs_text(1), "1 install");
+        assert_eq!(installs_text(999), "999 installs");
+        assert_eq!(installs_text(33_785), "33.8k installs");
+        assert_eq!(installs_text(2_500_000), "2.5M installs");
     }
 }

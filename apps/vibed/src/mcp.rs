@@ -223,7 +223,7 @@ Don't change anything else on this machine beyond what the install needs."
 }
 
 /// The configured `claude` agent's command, resolved on the agent `PATH`.
-fn claude(state: &State) -> Result<PathBuf, McpError> {
+pub(crate) fn claude(state: &State) -> Result<PathBuf, McpError> {
     let command = state
         .sessions
         .agents()
@@ -318,6 +318,21 @@ pub(crate) fn add(state: &State, spec: &McpServerSpec) -> Result<McpList, McpErr
         EDIT_TIMEOUT,
     )?;
     Ok(list(state, false))
+}
+
+/// `claude mcp add-json --scope user <name> <config>` with a server's
+/// config as `~/.claude.json` had it (to put one back).
+pub(crate) fn add_raw(state: &State, name: &str, config: &Value) -> Result<(), McpError> {
+    if !valid_name(name) {
+        return Err((ErrorCode::InvalidRequest, format!("no MCP server {name:?}")));
+    }
+    let config = config.to_string();
+    run_claude(
+        state,
+        &["mcp", "add-json", "--scope", "user", name, &config],
+        EDIT_TIMEOUT,
+    )
+    .map(|_| ())
 }
 
 /// `claude mcp remove --scope user`, then the new list.

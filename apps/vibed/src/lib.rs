@@ -16,6 +16,9 @@
 mod actions;
 mod agents;
 pub mod bridge;
+mod claude_marketplaces;
+mod claude_plugins;
+mod claude_profile;
 mod conn;
 mod dictation;
 mod diff;

@@ -5,13 +5,18 @@
 //!
 //! Sections: [`Section`]. Keybindings live in [`keys`], the voice form in
 //! [`voice`], the agents list in [`agents`], the Claude page in [`claude`]
-//! (with [`claude_memory`] and [`claude_mcp`]), updates and the version in
+//! (with [`claude_memory`], [`claude_mcp`] and [`claude_plugins`]), updates
+//! and the version in
 //! [`updates`], installed plugins and the projects' ones in [`plugins`].
 
 mod agents;
 mod claude;
+mod claude_copy;
+mod claude_marketplaces;
 mod claude_mcp;
 mod claude_memory;
+mod claude_plugins;
+mod claude_profile;
 mod keys;
 mod plugins;
 mod setup;
@@ -136,7 +141,7 @@ impl Section {
             Section::Keybindings => "Click a shortcut, then press the new keys.",
             Section::Agents => "The coding agents sessions can run.",
             Section::Claude => {
-                "Claude Code on this server: permissions, model, memory and MCP servers."
+                "Claude Code on this server: permissions, model, memory, MCP servers and plugins."
             }
             Section::Plugins => {
                 "Support for kinds of projects (game engines, frameworks): install, update, enable per project."

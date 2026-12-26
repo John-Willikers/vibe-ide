@@ -61,6 +61,7 @@ use vibe_proto::{
     MergeResult, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
 };
 
+use crate::claude_marketplaces::MarketVerb;
 use crate::diff::{self, DiffError};
 use crate::files::{self, FileError};
 use crate::merge;
@@ -1322,6 +1323,87 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::InstallMcpFromGitHub { url } => ServerMsg::ToolStarted(
             crate::mcp::install_from_github(state, &url).map_err(Fail::from)?,
         ),
+        ClientMsg::ListClaudePlugins => {
+            ServerMsg::ClaudePlugins(Box::new(crate::claude_plugins::list(state)))
+        }
+        ClientMsg::SetClaudePluginEnabled { id, enabled } => {
+            let verb = if enabled {
+                crate::claude_plugins::Verb::Enable
+            } else {
+                crate::claude_plugins::Verb::Disable
+            };
+            ServerMsg::ClaudePlugins(Box::new(
+                crate::claude_plugins::change(state, &id, verb).map_err(Fail::from)?,
+            ))
+        }
+        ClientMsg::UpdateClaudePlugin { id } => ServerMsg::ClaudePlugins(Box::new(
+            crate::claude_plugins::change(state, &id, crate::claude_plugins::Verb::Update)
+                .map_err(Fail::from)?,
+        )),
+        ClientMsg::UninstallClaudePlugin { id } => ServerMsg::ClaudePlugins(Box::new(
+            crate::claude_plugins::change(state, &id, crate::claude_plugins::Verb::Uninstall)
+                .map_err(Fail::from)?,
+        )),
+        ClientMsg::GetClaudePluginConfig { id } => ServerMsg::ClaudePluginConfig(Box::new(
+            crate::claude_plugins::config(state, &id).map_err(Fail::from)?,
+        )),
+        ClientMsg::SaveClaudePluginConfig { id, values } => ServerMsg::ClaudePluginConfig(
+            Box::new(crate::claude_plugins::save_config(state, &id, &values).map_err(Fail::from)?),
+        ),
+        ClientMsg::ListClaudeMarketplaces => ServerMsg::ClaudeMarketplaces(Box::new(
+            crate::claude_marketplaces::list_marketplaces(state),
+        )),
+        ClientMsg::AddClaudeMarketplace { source } => ServerMsg::ClaudeMarketplaces(Box::new(
+            crate::claude_marketplaces::change_marketplace(state, MarketVerb::Add, &source)
+                .map_err(Fail::from)?,
+        )),
+        ClientMsg::RemoveClaudeMarketplace { name } => ServerMsg::ClaudeMarketplaces(Box::new(
+            crate::claude_marketplaces::change_marketplace(state, MarketVerb::Remove, &name)
+                .map_err(Fail::from)?,
+        )),
+        ClientMsg::UpdateClaudeMarketplace { name } => ServerMsg::ClaudeMarketplaces(Box::new(
+            crate::claude_marketplaces::change_marketplace(state, MarketVerb::Update, &name)
+                .map_err(Fail::from)?,
+        )),
+        ClientMsg::ListAvailableClaudePlugins => ServerMsg::ClaudeAvailablePlugins(Box::new(
+            crate::claude_marketplaces::list_available(state),
+        )),
+        ClientMsg::InstallClaudePlugin { id, accept_command } => {
+            use crate::claude_marketplaces::{Install, install};
+            match install(state, &id, accept_command.as_deref()).map_err(Fail::from)? {
+                Install::Done(list) => ServerMsg::ClaudePlugins(Box::new(list)),
+                Install::NeedsConsent { command, sha256 } => ServerMsg::ClaudePluginNeedsConsent {
+                    id,
+                    command,
+                    sha256,
+                },
+            }
+        }
+        ClientMsg::ExportClaudeProfile {
+            include_secrets,
+            include_instructions,
+        } => ServerMsg::ClaudeProfileExported(Box::new(crate::claude_profile::export(
+            state,
+            include_secrets,
+            include_instructions,
+        ))),
+        ClientMsg::PreviewClaudeProfile { profile } => ServerMsg::ClaudeProfilePreview(Box::new(
+            crate::claude_profile::preview(state, &profile),
+        )),
+        ClientMsg::ApplyClaudeProfile {
+            profile,
+            secrets,
+            selected,
+            instructions_mode,
+            accept_commands,
+        } => ServerMsg::ClaudeProfileApplied(Box::new(crate::claude_profile::apply(
+            state,
+            &profile,
+            &secrets,
+            &selected,
+            instructions_mode,
+            &accept_commands,
+        ))),
         ClientMsg::ListPlugins => ServerMsg::Plugins(Box::new(crate::plugins::list(state))),
         ClientMsg::InstallPlugin { source } => ServerMsg::Plugins(Box::new(
             crate::plugins::install(state, &source).map_err(Fail::from)?,
