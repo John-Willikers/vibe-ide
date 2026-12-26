@@ -602,7 +602,7 @@ impl Module for DeclarativeModule {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| template::expand(s, shell, &value))
                 .transpose()
-                .map_err(&plugin_err)
+                .map_err(plugin_err)
         };
         let mut p = base_plan(
             t,

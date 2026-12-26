@@ -1854,27 +1854,6 @@ impl TokenCounts {
     }
 }
 
-#[cfg(test)]
-mod token_counts_tests {
-    use super::TokenCounts;
-
-    #[test]
-    fn add_and_total_saturate() {
-        let mut t = TokenCounts {
-            input: u64::MAX - 1,
-            output: 5,
-            ..Default::default()
-        };
-        t.add(&TokenCounts {
-            input: 10,
-            output: 1,
-            ..Default::default()
-        });
-        assert_eq!((t.input, t.output), (u64::MAX, 6));
-        assert_eq!(t.total(), u64::MAX);
-    }
-}
-
 /// Machine-readable error categories for [`ServerMsg::Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorCode {
@@ -2805,4 +2784,25 @@ pub struct TurnResult {
     pub num_turns: u32,
     /// The final result text (or error text), at most 16 KiB.
     pub text: String,
+}
+
+#[cfg(test)]
+mod token_counts_tests {
+    use super::TokenCounts;
+
+    #[test]
+    fn add_and_total_saturate() {
+        let mut t = TokenCounts {
+            input: u64::MAX - 1,
+            output: 5,
+            ..Default::default()
+        };
+        t.add(&TokenCounts {
+            input: 10,
+            output: 1,
+            ..Default::default()
+        });
+        assert_eq!((t.input, t.output), (u64::MAX, 6));
+        assert_eq!(t.total(), u64::MAX);
+    }
 }
