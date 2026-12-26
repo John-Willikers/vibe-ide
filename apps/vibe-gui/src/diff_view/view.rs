@@ -171,6 +171,9 @@ pub struct DiffView {
     changed: Vec<ChangedFile>,
     /// "All changes" shows only files this agent touched.
     agent_filter: Option<AgentRef>,
+    /// Follow mode drives this view: each load scrolls to the most
+    /// recently changed hunk.
+    follow: bool,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffView {}
@@ -230,6 +233,7 @@ impl DiffView {
             pending_top: None,
             changed: changed.to_vec(),
             agent_filter: None,
+            follow: false,
         };
         v.fetch(cx);
         v
@@ -247,6 +251,12 @@ impl DiffView {
     pub fn request_focus(&mut self, cx: &mut Context<Self>) {
         self.focus_pending = true;
         cx.notify();
+    }
+
+    /// Follow mode on / off for this view: while on, every load scrolls to
+    /// the hunk that changed (see [`model::newest_hunk`]).
+    pub fn set_follow(&mut self, on: bool) {
+        self.follow = on;
     }
 
     /// Don't take keyboard focus when first drawn (Follow mode opens views
@@ -350,8 +360,15 @@ impl DiffView {
                 this.fetching = false;
                 match reply {
                     Ok(ServerMsg::DiffResult(r)) => {
+                        // Follow compares with what was shown (moved out:
+                        // the rows are rebuilt and scrolled anyway).
+                        let old = (this.follow && matches!(this.load, Load::Ready))
+                            .then(|| std::mem::take(&mut this.files));
                         this.set_files(r.files, mode);
                         this.reapply_expansions(None, cx);
+                        if this.follow {
+                            this.scroll_to_newest_hunk(old.as_deref());
+                        }
                     }
                     Ok(other) => this.fail(format!("unexpected reply: {other:?}")),
                     Err(e) => this.fail(error_text(&e)),
@@ -469,6 +486,26 @@ impl DiffView {
         {
             self.scroll_to_row(i);
         }
+    }
+
+    /// Follow mode: scroll a one-file diff to the hunk that changed since
+    /// `old` (the file as shown before this load), else its first hunk.
+    fn scroll_to_newest_hunk(&mut self, old: Option<&[FileDiff]>) {
+        if self.target == DiffTarget::All {
+            return;
+        }
+        let Some(new) = self.files.first() else {
+            return;
+        };
+        let old = old.and_then(|o| o.iter().find(|f| f.path == new.path));
+        let row = model::newest_hunk(old, new, self.files_mode)
+            .and_then(|ix| {
+                self.rows
+                    .iter()
+                    .position(|r| *r == PaintRow::Row { file: 0, ix })
+            })
+            .unwrap_or(0);
+        self.scroll_to_row(row);
     }
 
     /// Index of the first visible row (a scroll requested but not laid out

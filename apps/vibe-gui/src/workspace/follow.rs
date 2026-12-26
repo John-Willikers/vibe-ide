@@ -15,7 +15,7 @@ use crate::logic::follow::{Follow, FollowState, Step};
 use crate::logic::keymap::Command;
 
 use super::Workspace;
-use super::center::ActiveTab;
+use super::center::{ActiveTab, Center};
 
 impl Workspace {
     /// The selected session's follow state (Off when there is none).
@@ -41,7 +41,25 @@ impl Workspace {
                 self.follow_write(&id, path, cx);
             }
         }
+        self.sync_center_follow(cx);
         cx.notify();
+    }
+
+    /// An open diff scrolls to its newest hunk on every load while Follow
+    /// is on and showing it; not otherwise.
+    pub(super) fn sync_center_follow(&mut self, cx: &mut Context<Self>) {
+        let Center::Diff(v) = &self.center else {
+            return;
+        };
+        let (sid, target) = {
+            let v = v.read(cx);
+            (v.session_id().to_string(), v.target().clone())
+        };
+        let on = self.follow.get(&sid).is_some_and(|f| {
+            f.state() == FollowState::On
+                && matches!(&target, DiffTarget::File(p) if f.current() == Some(p.as_str()))
+        });
+        v.update(cx, |v, _| v.set_follow(on));
     }
 
     /// Session `id` was updated (`prev`: how it looked before, `None` when
@@ -114,6 +132,7 @@ impl Workspace {
     /// Show `path`'s diff without taking keyboard focus.
     fn follow_open(&mut self, path: String, cx: &mut Context<Self>) {
         self.show_diff(DiffTarget::File(path), false, cx);
+        self.sync_center_follow(cx);
     }
 
     /// The session is gone: so is its follow state.
