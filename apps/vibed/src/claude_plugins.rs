@@ -91,7 +91,7 @@ pub(crate) fn parse_list(output: &str) -> Option<Vec<ClaudePluginInfo>> {
         })
         .filter(|p| !p.id.is_empty())
         .collect();
-    out.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    out.sort_by_key(|a| a.id.to_lowercase());
     Some(out)
 }
 

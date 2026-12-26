@@ -2,7 +2,9 @@
 //! folder and `.claude.json`, and a fake `claude` on its agent `PATH` that
 //! keeps one MCP server in that file. Memory files are listed, edited
 //! (with the sha check) and deleted; MCP servers added, listed with their
-//! health, removed; and "Install from GitHub" opens a setup terminal.
+//! health, removed; "Install from GitHub" opens a setup terminal; and
+//! Claude Code plugins are listed, disabled and enabled, with an update's
+//! failure message passed on.
 #![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::os::unix::fs::PermissionsExt;
@@ -13,7 +15,8 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    ClientMsg, ErrorCode, McpList, McpServerSpec, MemoryKind, MemoryList, ServerMsg, SessionStatus,
+    ClaudePluginList, ClientMsg, ErrorCode, McpList, McpServerSpec, MemoryKind, MemoryList,
+    ServerMsg, SessionStatus,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 
@@ -39,6 +42,25 @@ case "$1 $2" in
     echo "Checking MCP server health…"
     echo
     echo "$(cat "$D/last"): npx -y thing - ✔ Connected" ;;
+  "plugin list")
+    [ "$3" = "--json" ] || { echo "text list"; exit 0; }
+    E=true; [ -f "$D/plugin-off" ] && E=false
+    echo "Loading…" >&2
+    printf '[{"id":"fmt@market","version":"1.2.0","scope":"user","enabled":%s,"installPath":"%s/plugin-root","hasUserConfig":false,"mcpServers":{"fmt-lsp":{"command":"x"}}},{"id":"team@corp","version":"0.1.0","scope":"project","enabled":true,"installPath":"","errors":["hooks.json: invalid JSON"]}]\n' "$E" "$D" ;;
+  "plugin disable")
+    if [ -f "$D/plugin-off" ]; then
+      echo '{"command":"disable","outcome":"failure","message":"Plugin \"fmt@market\" is already disabled","failureCode":"already_in_goal_state"}'
+      exit 1
+    fi
+    touch "$D/plugin-off"
+    echo "Disabling $3"
+    echo '{"command":"disable","outcome":"success","message":"Disabled fmt@market"}' ;;
+  "plugin enable")
+    rm -f "$D/plugin-off"
+    echo '{"command":"enable","outcome":"success","message":"Enabled"}' ;;
+  "plugin update")
+    echo '{"command":"update","outcome":"failure","message":"Marketplace corp is unreachable","failureCode":"fetch_failed"}'
+    exit 1 ;;
   *) echo "INSTALLER:$*" ;;
 esac
 "#;
@@ -387,6 +409,96 @@ async fn mcp_servers_added_listed_removed_and_installed() {
         "{argv}"
     );
     assert!(!argv.contains("--dangerously-skip-permissions"), "{argv}");
+    drop(c);
+    f.shutdown().await;
+}
+
+async fn plugins(c: &Client, msg: ClientMsg) -> ClaudePluginList {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::ClaudePlugins(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_plugins_listed_toggled_and_failures_shown() {
+    let f = Fixture::start().await;
+    std::fs::create_dir_all(f.path("plugin-root/.claude-plugin")).unwrap();
+    std::fs::write(
+        f.path("plugin-root/.claude-plugin/plugin.json"),
+        r#"{"name":"fmt","displayName":"Formatter","description":"Formats code"}"#,
+    )
+    .unwrap();
+    let (c, _ev) = f.client().await;
+    let list = plugins(&c, ClientMsg::ListClaudePlugins).await;
+    assert!(list.error.is_none(), "{list:?}");
+    assert_eq!(list.plugins.len(), 2);
+    let fmt = &list.plugins[0];
+    assert_eq!(
+        (fmt.id.as_str(), fmt.version.as_str(), fmt.scope.as_str()),
+        ("fmt@market", "1.2.0", "user")
+    );
+    assert!(fmt.enabled);
+    assert_eq!(fmt.display_name, "Formatter");
+    assert_eq!(fmt.description, "Formats code");
+    assert_eq!(fmt.mcp_servers, ["fmt-lsp"]);
+    let team = &list.plugins[1];
+    assert_eq!(team.scope, "project");
+    assert_eq!(team.errors, ["hooks.json: invalid JSON"]);
+
+    let list = plugins(
+        &c,
+        ClientMsg::SetClaudePluginEnabled {
+            id: "fmt@market".into(),
+            enabled: false,
+        },
+    )
+    .await;
+    assert!(!list.plugins[0].enabled, "{list:?}");
+    assert!(
+        f.argv()
+            .contains("plugin disable fmt@market --scope user --json"),
+        "{}",
+        f.argv()
+    );
+    // Already disabled: still a success.
+    let list = plugins(
+        &c,
+        ClientMsg::SetClaudePluginEnabled {
+            id: "fmt@market".into(),
+            enabled: false,
+        },
+    )
+    .await;
+    assert!(!list.plugins[0].enabled);
+    let list = plugins(
+        &c,
+        ClientMsg::SetClaudePluginEnabled {
+            id: "fmt@market".into(),
+            enabled: true,
+        },
+    )
+    .await;
+    assert!(list.plugins[0].enabled);
+
+    // A failed update carries Claude's message.
+    let err = c
+        .request(ClientMsg::UpdateClaudePlugin {
+            id: "fmt@market".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Conflict));
+    assert!(
+        format!("{err:?}").contains("Marketplace corp is unreachable"),
+        "{err:?}"
+    );
+    // Ids that read as flags never reach claude.
+    assert_eq!(
+        code(&c, ClientMsg::UninstallClaudePlugin { id: "--all".into() }).await,
+        ErrorCode::InvalidRequest
+    );
+    assert!(!f.argv().contains("--all"));
     drop(c);
     f.shutdown().await;
 }
