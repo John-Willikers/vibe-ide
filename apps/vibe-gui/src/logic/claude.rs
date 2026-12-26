@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use vibe_proto::{ClaudePluginInfo, ClaudePluginOption, McpServerInfo, McpServerSpec};
+use vibe_proto::{
+    ClaudePluginConfig, ClaudePluginInfo, ClaudePluginOption, McpServerInfo, McpServerSpec,
+};
 
 use super::agents::{join_args, split_args};
 
@@ -271,6 +273,47 @@ pub fn check_option(o: &ClaudePluginOption, text: &str) -> Option<String> {
     }
 }
 
+/// What the options form starts with for `o`: its value, except an unset
+/// boolean's switch shows its default (off without one). A secret's input
+/// always starts blank.
+pub fn initial_text(o: &ClaudePluginOption) -> String {
+    if o.sensitive {
+        return String::new();
+    }
+    if o.kind == "boolean" && o.value.is_empty() {
+        return (o.default == "true").to_string();
+    }
+    o.value.clone()
+}
+
+/// What a `ClaudePluginConfig` reply does to the options form.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Close the form.
+    Saved,
+    /// Keep the form as typed, with Claude's message next to `option`.
+    Refused {
+        option: Option<String>,
+        message: String,
+    },
+}
+
+/// The form's outcome of a reply: only the save's own reply has one. A
+/// `GetClaudePluginConfig` reply that lands while a save runs (the load
+/// after the list, say) just refreshes the stored options.
+pub fn save_outcome(is_save: bool, cfg: &ClaudePluginConfig) -> Option<SaveOutcome> {
+    if !is_save {
+        return None;
+    }
+    Some(match &cfg.refused {
+        Some(message) => SaveOutcome::Refused {
+            option: cfg.refused_option.clone(),
+            message: message.clone(),
+        },
+        None => SaveOutcome::Saved,
+    })
+}
+
 /// What the options form saves: the options whose text changed (a
 /// sensitive one only when typed in: blank keeps its stored secret), or
 /// the first option whose text is wrong and why. `texts` are the form's
@@ -286,7 +329,7 @@ pub fn config_changes(
         let changed = if o.sensitive {
             !text.is_empty()
         } else {
-            text != o.value
+            text != initial_text(o)
         };
         if !changed {
             continue;
@@ -363,6 +406,55 @@ mod tests {
         low.min = Some("1".into());
         assert_eq!(check_option(&low, "0"), Some("Enter 1 or more.".into()));
         assert_eq!(check_option(&options[1], "abc"), None);
+    }
+
+    #[test]
+    fn untouched_unset_boolean_is_not_saved() {
+        let mut on = opt("format_on_save", "boolean");
+        on.default = "true".into();
+        let off = opt("verbose", "boolean");
+        let options = vec![on, off];
+        assert_eq!(initial_text(&options[0]), "true");
+        assert_eq!(initial_text(&options[1]), "false");
+        let texts = vec!["true".to_string(), "false".to_string()];
+        assert_eq!(config_changes(&options, &texts), Ok(BTreeMap::new()));
+        let flipped = vec!["false".to_string(), "false".to_string()];
+        assert_eq!(
+            config_changes(&options, &flipped)
+                .unwrap()
+                .get("format_on_save"),
+            Some(&"false".to_string())
+        );
+        let mut secret = opt("t", "string");
+        secret.sensitive = true;
+        secret.value = "leak".into();
+        assert_eq!(initial_text(&secret), "");
+    }
+
+    #[test]
+    fn only_the_saves_own_reply_settles_the_form() {
+        let refused = ClaudePluginConfig {
+            id: "x@y".into(),
+            refused: Some("Retries: It takes a number between 0 and 5.".into()),
+            refused_option: Some("retries".into()),
+            ..Default::default()
+        };
+        let fresh = ClaudePluginConfig {
+            id: "x@y".into(),
+            ..Default::default()
+        };
+        // A Get landing mid-save (the load after the list) neither closes
+        // the form nor eats the save's refusal.
+        assert_eq!(save_outcome(false, &fresh), None);
+        assert_eq!(save_outcome(false, &refused), None);
+        assert_eq!(
+            save_outcome(true, &refused),
+            Some(SaveOutcome::Refused {
+                option: Some("retries".into()),
+                message: "Retries: It takes a number between 0 and 5.".into()
+            })
+        );
+        assert_eq!(save_outcome(true, &fresh), Some(SaveOutcome::Saved));
     }
 
     #[test]

@@ -393,11 +393,18 @@ pub(crate) fn parse_saved(stdout: &str, stderr: &str, exit_ok: bool) -> Result<(
     if exit_ok {
         return Ok(());
     }
-    let msg = [stderr.trim(), stdout.trim()]
-        .into_iter()
-        .find(|m| !m.is_empty())
-        .unwrap_or("failed");
-    Err((None, msg.to_string()))
+    Err((None, failure_text(stderr)))
+}
+
+/// A failed `configure`'s message for the GUI: its stderr, never its
+/// stdout, which could carry option values (`inputs`) we couldn't parse.
+fn failure_text(stderr: &str) -> String {
+    let e = stderr.trim();
+    if e.is_empty() {
+        "failed".into()
+    } else {
+        e.to_string()
+    }
 }
 
 /// Shown when `configure` isn't there (Claude Code before 2.1.285).
@@ -436,10 +443,7 @@ pub(crate) fn config(state: &State, id: &str) -> Result<ClaudePluginConfig, McpE
     if outdated(&out.err) {
         return Err((ErrorCode::NotImplemented, OUTDATED_CONFIGURE.into()));
     }
-    let msg = [out.err.trim(), out.out.trim()]
-        .into_iter()
-        .find(|m| !m.is_empty())
-        .unwrap_or("failed");
+    let msg = failure_text(&out.err);
     Err((
         ErrorCode::Conflict,
         format!("claude plugin configure: {msg}"),
@@ -740,6 +744,11 @@ mod tests {
             Err((None, "error: unknown option '--values-stdin'".into()))
         );
         assert_eq!(parse_saved("", "", true), Ok(()));
+        // Stdout never becomes the message: it may hold option values.
+        assert_eq!(
+            parse_saved("{\"inputs\": {\"endpoint\": \"x\"}", "", false),
+            Err((None, "failed".into()))
+        );
     }
 
     #[test]

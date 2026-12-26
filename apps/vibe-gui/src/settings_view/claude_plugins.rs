@@ -89,12 +89,7 @@ impl ConfigForm {
             .iter()
             .map(|o| {
                 if o.kind == "boolean" {
-                    let v = if o.value.is_empty() {
-                        &o.default
-                    } else {
-                        &o.value
-                    };
-                    return Field::Bool(v == "true");
+                    return Field::Bool(logic::initial_text(o) == "true");
                 }
                 if !o.choices.is_empty() {
                     let items: Vec<SharedString> =
@@ -200,9 +195,17 @@ impl SettingsView {
     }
 
     /// Send an options request for plugin `id`; both reply
-    /// `ClaudePluginConfig`. A refused save keeps the form as typed, with
-    /// Claude's message next to the option it names.
-    fn claude_plugin_config_request(&mut self, id: String, msg: ClientMsg, cx: &mut Context<Self>) {
+    /// `ClaudePluginConfig`. Only the save's own reply (`is_save`) settles
+    /// the form: closed once saved; kept as typed when refused, with
+    /// Claude's message next to the option it names. A Get's reply only
+    /// refreshes the stored options, even when it lands mid-save.
+    fn claude_plugin_config_request(
+        &mut self,
+        id: String,
+        msg: ClientMsg,
+        is_save: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(b) = self.agents.backend.clone() else {
             return;
         };
@@ -211,22 +214,25 @@ impl SettingsView {
             let reply = fut.await;
             let _ = this.update(cx, |this, cx| {
                 let p = &mut this.claude.plugins;
-                let form = p.form.as_mut().filter(|f| f.id == id);
-                let saving = form.as_ref().is_some_and(|f| f.saving);
+                // The form that sent this save, if it's still open.
+                let form = p
+                    .form
+                    .as_mut()
+                    .filter(|f| is_save && f.saving && f.id == id);
                 match reply {
                     Ok(ServerMsg::ClaudePluginConfig(cfg)) => {
                         p.config_errors.remove(&id);
-                        match (form, &cfg.refused) {
-                            (Some(f), Some(why)) if saving => {
+                        match (form, logic::save_outcome(is_save, &cfg)) {
+                            (Some(f), Some(logic::SaveOutcome::Refused { option, message })) => {
                                 f.saving = false;
-                                match &cfg.refused_option {
-                                    Some(k) if f.options.iter().any(|o| &o.key == k) => {
-                                        f.field_errors.insert(k.clone(), why.clone().into());
+                                match option {
+                                    Some(k) if f.options.iter().any(|o| o.key == k) => {
+                                        f.field_errors.insert(k, message.into());
                                     }
-                                    _ => f.note = Some(why.clone().into()),
+                                    _ => f.note = Some(message.into()),
                                 }
                             }
-                            _ if saving => {
+                            (Some(_), Some(logic::SaveOutcome::Saved)) => {
                                 p.form = None;
                                 p.open = None;
                             }
@@ -240,13 +246,14 @@ impl SettingsView {
                             Err(e) => error_text(&e).into(),
                         };
                         match form {
-                            Some(f) if saving => {
+                            Some(f) => {
                                 f.saving = false;
                                 f.note = Some(why);
                             }
-                            _ => {
+                            None if !is_save => {
                                 p.config_errors.insert(id.clone(), why);
                             }
+                            None => {}
                         }
                     }
                 }
@@ -259,7 +266,7 @@ impl SettingsView {
 
     fn load_claude_plugin_config(&mut self, id: String, cx: &mut Context<Self>) {
         let msg = ClientMsg::GetClaudePluginConfig { id: id.clone() };
-        self.claude_plugin_config_request(id, msg, cx);
+        self.claude_plugin_config_request(id, msg, false, cx);
     }
 
     /// Open or close plugin `id`'s options form.
@@ -308,7 +315,7 @@ impl SettingsView {
                     id: id.clone(),
                     values,
                 };
-                self.claude_plugin_config_request(id, msg, cx);
+                self.claude_plugin_config_request(id, msg, true, cx);
             }
         }
     }
