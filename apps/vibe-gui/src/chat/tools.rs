@@ -55,7 +55,9 @@ pub fn summarize(name: &str, input_json: &str, worktree: &str) -> ToolSummary {
         agent: None,
         step: String::new(),
     };
-    let description = field("description").map(|d| first_line(&d)).filter(|d| !d.is_empty());
+    let description = field("description")
+        .map(|d| first_line(&d))
+        .filter(|d| !d.is_empty());
     match name {
         "Bash" | "BashOutput" | "KillShell" | "KillBash" => {
             s.kind = ToolKind::Shell;
@@ -147,7 +149,13 @@ const MAX_STEP: usize = 120;
 /// The step line for a call: Claude's own description where it gives one,
 /// else a phrase built from the summary.
 fn step(name: &str, s: &ToolSummary, description: Option<String>, url: Option<String>) -> String {
-    let or_title = |text: String| if text.is_empty() { s.title.clone() } else { text };
+    let or_title = |text: String| {
+        if text.is_empty() {
+            s.title.clone()
+        } else {
+            text
+        }
+    };
     let on = |verb: &str| match s.detail.is_empty() {
         true => s.title.clone(),
         false => format!("{verb} {}", file_name(&s.detail)),
@@ -180,7 +188,10 @@ fn step(name: &str, s: &ToolSummary, description: Option<String>, url: Option<St
 /// The last component of a path (either separator).
 fn file_name(path: &str) -> &str {
     let path = path.trim_end_matches(['/', '\\']);
-    path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(path)
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(path)
 }
 
 /// The host of a URL ("https://x.dev/a" -> "x.dev").
@@ -419,7 +430,10 @@ mod tests {
     fn steps_per_tool_kind() {
         let step = |name: &str, input: &str| summarize(name, input, WT).step;
         assert_eq!(
-            step("Bash", r#"{"command":"cargo test","description":"Run tests"}"#),
+            step(
+                "Bash",
+                r#"{"command":"cargo test","description":"Run tests"}"#
+            ),
             "Run tests"
         );
         assert_eq!(step("Bash", r#"{"command":"ls -la\npwd"}"#), "ls -la …");
@@ -434,26 +448,41 @@ mod tests {
             "Reading main.rs"
         );
         assert_eq!(
-            step("Edit", &format!(r#"{{"file_path":"{WT}/src/ui/chrome.rs"}}"#)),
+            step(
+                "Edit",
+                &format!(r#"{{"file_path":"{WT}/src/ui/chrome.rs"}}"#)
+            ),
             "Editing chrome.rs"
         );
         assert_eq!(
             step("MultiEdit", r#"{"file_path":"C:\\wt\\a.rs"}"#),
             "Editing a.rs"
         );
-        assert_eq!(step("Write", r#"{"file_path":"/etc/hosts"}"#), "Writing hosts");
+        assert_eq!(
+            step("Write", r#"{"file_path":"/etc/hosts"}"#),
+            "Writing hosts"
+        );
         assert_eq!(step("Write", "{}"), "Write");
         assert_eq!(
-            step("Grep", &format!(r#"{{"pattern":"fn main","path":"{WT}/src"}}"#)),
+            step(
+                "Grep",
+                &format!(r#"{{"pattern":"fn main","path":"{WT}/src"}}"#)
+            ),
             "Searching for fn main"
         );
-        assert_eq!(step("Glob", r#"{"pattern":"**/*.rs"}"#), "Searching for **/*.rs");
+        assert_eq!(
+            step("Glob", r#"{"pattern":"**/*.rs"}"#),
+            "Searching for **/*.rs"
+        );
         assert_eq!(
             step("WebSearch", r#"{"query":"gpui list"}"#),
             "Searching the web for gpui list"
         );
         assert_eq!(
-            step("WebFetch", r#"{"url":"https://x.dev/docs?a=1","prompt":"p"}"#),
+            step(
+                "WebFetch",
+                r#"{"url":"https://x.dev/docs?a=1","prompt":"p"}"#
+            ),
             "Fetching x.dev"
         );
         assert_eq!(step("WebFetch", "{}"), "WebFetch");

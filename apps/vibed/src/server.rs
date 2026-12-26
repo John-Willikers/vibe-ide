@@ -664,6 +664,12 @@ impl Server {
             Arc::clone(&state),
             state.sessions.subscribe_chat(),
         ));
+        let summaries_task = state.config.tool_summaries.then(|| {
+            tokio::spawn(crate::tool_summaries::run(
+                Arc::clone(&state),
+                state.sessions.subscribe_chat(),
+            ))
+        });
         let acp_task = state
             .sessions
             .take_acp_notices()
@@ -724,6 +730,9 @@ impl Server {
         drop(listener);
         hook_task.abort();
         chat_task.abort();
+        if let Some(t) = summaries_task {
+            t.abort();
+        }
         if let Some(t) = acp_task {
             t.abort();
         }

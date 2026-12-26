@@ -499,9 +499,10 @@ pub(crate) fn set_title(state: &State, sid: &str, title: &str) {
     }
 }
 
-/// Arguments of the title request: one prompt on stdin, no hooks (ours or
-/// the user's), no tools, no MCP servers, nothing saved.
-const TITLE_ARGS: [&str; 9] = [
+/// Arguments of a one-shot request ([`one_shot_haiku`]): one prompt on
+/// stdin, no hooks (ours or the user's), no tools, no MCP servers, nothing
+/// saved.
+const ONE_SHOT_ARGS: [&str; 9] = [
     "-p",
     "--model",
     "haiku",
@@ -514,24 +515,29 @@ const TITLE_ARGS: [&str; 9] = [
     "",
 ];
 
-/// Ask the agent CLI for a short title (`claude -p --model haiku`, see
-/// [`TITLE_ARGS`]) in an empty private directory (`<state>/title`), in the
-/// background, killed after [`TITLE_TIMEOUT`]. Its answer is used only if
-/// the session still has no title by then.
-async fn generate_title(state: Arc<State>, sid: String, prompt: String) {
-    let st = Arc::clone(&state);
-    let id = sid.clone();
+/// Ask the session's agent CLI one question (`claude -p --model haiku`,
+/// see [`ONE_SHOT_ARGS`]) with `prompt` on stdin, in an empty private
+/// directory `<state>/<dir>`, killed after `timeout`. Its stdout, or
+/// `None` when the agent has no Claude CLI or the request failed or timed
+/// out.
+pub(crate) async fn one_shot_haiku(
+    state: &Arc<State>,
+    sid: &str,
+    dir: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let st = Arc::clone(state);
+    let id = sid.to_string();
     let Ok(Ok(Some(command))) =
         tokio::task::spawn_blocking(move || st.sessions.hook_agent_command(&id)).await
     else {
-        return;
+        return None;
     };
-    let cwd = state.config.state_dir.join("title");
-    if std::fs::create_dir_all(&cwd).is_err() {
-        return;
-    }
+    let cwd = state.config.state_dir.join(dir);
+    std::fs::create_dir_all(&cwd).ok()?;
     let mut cmd = tokio::process::Command::new(command);
-    cmd.args(TITLE_ARGS)
+    cmd.args(ONE_SHOT_ARGS)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -546,20 +552,27 @@ async fn generate_title(state: Arc<State>, sid: String, prompt: String) {
     let run = async {
         let mut child = cmd.spawn().ok()?;
         let mut stdin = child.stdin.take()?;
-        stdin
-            .write_all(title_prompt(&prompt).as_bytes())
-            .await
-            .ok()?;
+        stdin.write_all(prompt.as_bytes()).await.ok()?;
         drop(stdin);
         child.wait_with_output().await.ok()
     };
-    let Ok(Some(output)) = tokio::time::timeout(TITLE_TIMEOUT, run).await else {
+    let output = tokio::time::timeout(timeout, run).await.ok()??;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Ask the agent CLI for a short title ([`one_shot_haiku`] in
+/// `<state>/title`), in the background, killed after [`TITLE_TIMEOUT`].
+/// Its answer is used only if the session still has no title by then.
+async fn generate_title(state: Arc<State>, sid: String, prompt: String) {
+    let Some(out) =
+        one_shot_haiku(&state, &sid, "title", &title_prompt(&prompt), TITLE_TIMEOUT).await
+    else {
         return;
     };
-    if !output.status.success() {
-        return;
-    }
-    let Some(title) = clean_title(&String::from_utf8_lossy(&output.stdout)) else {
+    let Some(title) = clean_title(&out) else {
         return;
     };
     let _ = tokio::task::spawn_blocking(move || {

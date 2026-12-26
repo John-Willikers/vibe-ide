@@ -798,7 +798,10 @@ mod tests {
             summary("t1", "41 passed, 2 failed"),
             summary("t9", "unknown call: ignored"),
         ]);
-        assert_eq!(t.tool("t1").unwrap().summary.as_deref(), Some("41 passed, 2 failed"));
+        assert_eq!(
+            t.tool("t1").unwrap().summary.as_deref(),
+            Some("41 passed, 2 failed")
+        );
         let mut t = t;
         t.apply(summary("t1", "  "));
         assert_eq!(t.tool("t1").unwrap().summary, None);
