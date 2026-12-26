@@ -694,10 +694,29 @@ impl Workspace {
             .max_h(px(420.))
             .overflow_y_scroll()
             .gap_0p5();
+        let mut less_important = false;
         for (ix, f) in tab_files.iter().enumerate() {
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab == Some(&ActiveTab::File(f.path.clone()));
+            // Noise sorts last (unless being written, which pins it first):
+            // it goes under a divider.
+            let noise = files::is_noise(&f.path) && !editing.contains(&f.path);
+            if noise && !less_important {
+                less_important = true;
+                list = list.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .mt_1()
+                        .px_2()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Less important")
+                        .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                );
+            }
             let path = f.path.clone();
             list = list.child(
                 h_flex()
@@ -712,6 +731,7 @@ impl Workspace {
                     .text_xs()
                     .when(active, |el| el.bg(theme.secondary_active))
                     .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .when(noise && !active, |el| el.opacity(NOISE_OPACITY))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.file_tabs_menu = false;
                         this.open_diff(DiffTarget::File(path.clone()), cx)
