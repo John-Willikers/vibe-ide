@@ -1,7 +1,7 @@
-//! Settings → Claude: the model picker's entries, new memory files, and
-//! the MCP server rows and form.
+//! Settings → Claude: the model picker's entries, new memory files, the
+//! MCP server rows and form, and the Claude Code plugin rows.
 
-use vibe_proto::{McpServerInfo, McpServerSpec};
+use vibe_proto::{ClaudePluginInfo, McpServerInfo, McpServerSpec};
 
 use super::agents::{join_args, split_args};
 
@@ -207,6 +207,26 @@ pub fn is_github_repo(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A plugin row's title: its display name, its name, or its id without
+/// the marketplace (after the last `@`).
+pub fn plugin_title(p: &ClaudePluginInfo) -> String {
+    let base = match p.id.rsplit_once('@') {
+        Some((b, m)) if !b.is_empty() && !m.is_empty() => b,
+        _ => p.id.as_str(),
+    };
+    [p.display_name.trim(), p.name.trim(), base]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// Only user-scope plugins are changed from Vibe; project, local and
+/// managed ones belong to a repository or an admin.
+pub fn plugin_editable(p: &ClaudePluginInfo) -> bool {
+    p.scope == "user"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +351,32 @@ mod tests {
         assert!(is_github_repo("github.com/o/r/tree/main"));
         assert!(!is_github_repo("https://github.com/o"));
         assert!(!is_github_repo("https://gitlab.com/o/r"));
+    }
+
+    #[test]
+    fn plugin_rows() {
+        let mut p = ClaudePluginInfo {
+            id: "qaw-core@qawtools-shared".into(),
+            scope: "user".into(),
+            ..Default::default()
+        };
+        assert_eq!(plugin_title(&p), "qaw-core");
+        assert!(plugin_editable(&p));
+        p.name = "core".into();
+        assert_eq!(plugin_title(&p), "core");
+        p.display_name = "QAW Core".into();
+        assert_eq!(plugin_title(&p), "QAW Core");
+        let npm = ClaudePluginInfo {
+            id: "@scope/name@npm".into(),
+            scope: "project".into(),
+            ..Default::default()
+        };
+        assert_eq!(plugin_title(&npm), "@scope/name");
+        assert!(!plugin_editable(&npm));
+        let bare = ClaudePluginInfo {
+            id: "solo".into(),
+            ..Default::default()
+        };
+        assert_eq!(plugin_title(&bare), "solo");
     }
 }
