@@ -15,12 +15,14 @@
 //! `missing_secrets` instead. Nothing here logs a value.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::Value;
 use vibe_proto::{
     CLAUDE_PROFILE_VERSION, ClaudeMarketplace, ClaudePluginInfo, ClaudePluginOption, ClaudeProfile,
-    ClaudeProfileExport, ClaudeProfileMarketplace, ClaudeProfileMcpServer, ClaudeProfilePlugin,
-    ClaudeProfileSecret, ClaudeProfileValue, ClaudeSecretKind, ErrorCode,
+    ClaudeProfileExport, ClaudeProfileItem, ClaudeProfileItemRef, ClaudeProfileKind,
+    ClaudeProfileMarketplace, ClaudeProfileMcpServer, ClaudeProfilePlugin, ClaudeProfilePreview,
+    ClaudeProfileSecret, ClaudeProfileStatus, ClaudeProfileValue, ClaudeSecretKind, ErrorCode,
 };
 
 use crate::mcp::parse_servers;
@@ -299,6 +301,240 @@ pub(crate) fn export(
     }
 }
 
+fn item(kind: ClaudeProfileKind, name: &str) -> ClaudeProfileItemRef {
+    ClaudeProfileItemRef {
+        kind,
+        name: name.to_string(),
+    }
+}
+
+fn row(
+    kind: ClaudeProfileKind,
+    name: &str,
+    status: ClaudeProfileStatus,
+    detail: impl Into<String>,
+) -> ClaudeProfileItem {
+    ClaudeProfileItem {
+        item: item(kind, name),
+        status,
+        detail: detail.into(),
+    }
+}
+
+/// The folder an absolute path names doesn't exist here.
+fn missing_path(p: &str, exists: &dyn Fn(&Path) -> bool) -> bool {
+    let path = Path::new(p);
+    path.is_absolute() && !exists(path)
+}
+
+/// Why a server can't run here, if it can't: a stdio command given by an
+/// absolute path that isn't on this host, or a checkout the "Install
+/// from GitHub" flow made on the other host (`~/mcp-servers/<name>`).
+pub(crate) fn mcp_wont_work(
+    s: &ClaudeProfileMcpServer,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
+    if s.transport != "stdio" {
+        return None;
+    }
+    if missing_path(&s.command, exists) {
+        return Some(format!("{} does not exist on this host", s.command));
+    }
+    let local = s.args.iter().find(|a| {
+        (a.contains("/mcp-servers/") || a.contains("\\mcp-servers\\")) && missing_path(a, exists)
+    });
+    local.map(|a| {
+        format!(
+            "It runs from a local checkout ({a}) that isn't on this host: install it here with \
+             Install from GitHub"
+        )
+    })
+}
+
+/// What differs between a profile server and this host's, by field
+/// (`None`: they're the same). Values are compared only when the profile
+/// carries them, and never shown.
+fn mcp_differences(p: &ClaudeProfileMcpServer, host: &Value) -> Option<String> {
+    let here = parse_servers(host).into_iter().find(|s| s.name == p.name)?;
+    let mut diffs = Vec::new();
+    if here.transport != p.transport {
+        diffs.push(format!("type ({} here)", here.transport));
+    }
+    if here.command != p.command || here.args != p.args {
+        diffs.push("command".to_string());
+    }
+    if here.url != p.url {
+        diffs.push("URL".to_string());
+    }
+    for (field, label, names, values) in [
+        ("env", "environment", &here.env, &p.env),
+        ("headers", "headers", &here.headers, &p.headers),
+    ] {
+        let mut a: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut b: Vec<&str> = values.iter().map(|v| v.name.as_str()).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        let raw = raw_values(host, &p.name, field);
+        let value_differs = values.iter().any(|v| {
+            v.value
+                .as_ref()
+                .is_some_and(|x| raw.get(&v.name) != Some(x))
+        });
+        if a != b {
+            diffs.push(format!("{label} names"));
+        } else if value_differs {
+            diffs.push(format!("{label} values"));
+        }
+    }
+    Some(diffs.join(", "))
+}
+
+/// How a plugin of the profile compares with this host's.
+fn plugin_row(
+    p: &ClaudeProfilePlugin,
+    profile: &ClaudeProfile,
+    host: &Snapshot,
+) -> ClaudeProfileItem {
+    let kind = ClaudeProfileKind::Plugin;
+    let Some(here) = host.plugins.iter().find(|h| h.id == p.id) else {
+        let market = p.id.rsplit_once('@').map(|(_, m)| m).unwrap_or_default();
+        let known = profile.marketplaces.iter().any(|m| m.name == market)
+            || host.marketplaces.iter().any(|m| m.name == market);
+        if !known {
+            return row(
+                kind,
+                &p.id,
+                ClaudeProfileStatus::WontWork,
+                format!("Its marketplace {market:?} is neither in the profile nor on this host"),
+            );
+        }
+        return row(kind, &p.id, ClaudeProfileStatus::New, "");
+    };
+    let mut diffs = Vec::new();
+    if here.enabled != p.enabled {
+        diffs.push(
+            if here.enabled {
+                "enabled here"
+            } else {
+                "disabled here"
+            }
+            .to_string(),
+        );
+    }
+    let opts = host.options.get(&p.id).map(Vec::as_slice).unwrap_or(&[]);
+    let changed: Vec<&str> = p
+        .config
+        .iter()
+        .filter(|(k, v)| {
+            !opts
+                .iter()
+                .any(|o| &o.key == *k && o.configured && !o.sensitive && &o.value == *v)
+        })
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if !changed.is_empty() {
+        diffs.push(format!("options: {}", changed.join(", ")));
+    }
+    if diffs.is_empty() {
+        row(kind, &p.id, ClaudeProfileStatus::Same, "")
+    } else {
+        row(kind, &p.id, ClaudeProfileStatus::Differs, diffs.join("; "))
+    }
+}
+
+/// Whether this host's `CLAUDE.md` already has the profile's text (it is
+/// the same, or an earlier import appended it).
+fn has_instructions(here: &str, profile: &str) -> bool {
+    let want = profile.trim();
+    want.is_empty() || here.trim() == want || here.contains(want)
+}
+
+/// Every item of `profile` against `host`: marketplaces, plugins, MCP
+/// servers, then the instructions. `exists` says whether a path is on
+/// this host.
+pub(crate) fn diff(
+    profile: &ClaudeProfile,
+    host: &Snapshot,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Vec<ClaudeProfileItem> {
+    let mut out = Vec::new();
+    for m in &profile.marketplaces {
+        let kind = ClaudeProfileKind::Marketplace;
+        let status = match host.marketplaces.iter().find(|h| h.name == m.name) {
+            Some(h) if h.location == m.source => row(kind, &m.name, ClaudeProfileStatus::Same, ""),
+            Some(h) => row(
+                kind,
+                &m.name,
+                ClaudeProfileStatus::WontWork,
+                format!(
+                    "This host has another marketplace named {} (from {}); its plugins come from that one",
+                    m.name, h.location
+                ),
+            ),
+            None if missing_path(&m.source, exists) => row(
+                kind,
+                &m.name,
+                ClaudeProfileStatus::WontWork,
+                format!("The folder {} isn't on this host", m.source),
+            ),
+            None => row(kind, &m.name, ClaudeProfileStatus::New, ""),
+        };
+        out.push(status);
+    }
+    for p in &profile.plugins {
+        out.push(plugin_row(p, profile, host));
+    }
+    for s in &profile.mcp_servers {
+        let kind = ClaudeProfileKind::McpServer;
+        out.push(
+            match (
+                mcp_differences(s, &host.claude_json),
+                mcp_wont_work(s, exists),
+            ) {
+                (Some(d), _) if d.is_empty() => row(kind, &s.name, ClaudeProfileStatus::Same, ""),
+                (_, Some(why)) => row(kind, &s.name, ClaudeProfileStatus::WontWork, why),
+                (Some(d), None) => row(
+                    kind,
+                    &s.name,
+                    ClaudeProfileStatus::Differs,
+                    format!("Differs here: {d}. Applying replaces this host's settings for it"),
+                ),
+                (None, None) => row(kind, &s.name, ClaudeProfileStatus::New, ""),
+            },
+        );
+    }
+    if let Some(text) = profile
+        .instructions
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let kind = ClaudeProfileKind::Instructions;
+        out.push(match host.instructions.as_deref() {
+            None => row(kind, "", ClaudeProfileStatus::New, ""),
+            Some(here) if has_instructions(here, text) => {
+                row(kind, "", ClaudeProfileStatus::Same, "")
+            }
+            Some(_) => row(
+                kind,
+                "",
+                ClaudeProfileStatus::Differs,
+                "This host has its own global CLAUDE.md",
+            ),
+        });
+    }
+    out
+}
+
+/// `PreviewClaudeProfile` (blocking).
+pub(crate) fn preview(state: &State, profile: &ClaudeProfile) -> ClaudeProfilePreview {
+    let ids: Vec<String> = profile.plugins.iter().map(|p| p.id.clone()).collect();
+    let host = snapshot(state, Some(&ids));
+    ClaudeProfilePreview {
+        items: diff(profile, &host, &|p: &Path| p.exists()),
+        warnings: host.warnings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +663,151 @@ mod tests {
         ] {
             assert!(!portable_plugin(&plugin(id, scope, true)), "{id} {scope}");
         }
+    }
+
+    fn status_of(
+        items: &[ClaudeProfileItem],
+        kind: ClaudeProfileKind,
+        name: &str,
+    ) -> (ClaudeProfileStatus, String) {
+        let i = items
+            .iter()
+            .find(|i| i.item.kind == kind && i.item.name == name)
+            .unwrap_or_else(|| panic!("{kind:?} {name} in {items:?}"));
+        (i.status, i.detail.clone())
+    }
+
+    /// A profile of `host()` with secrets, then changed item by item.
+    #[test]
+    fn preview_new_same_differs_wont_work() {
+        use ClaudeProfileKind as K;
+        use ClaudeProfileStatus as S;
+        let here = host();
+        let mut p = build(&here, "box", true, true);
+        // Everything as it is here: the same (portable items only).
+        let exists = |_: &Path| true;
+        let items = diff(&p, &here, &exists);
+        assert!(items.iter().all(|i| i.status == S::Same), "{items:?}");
+        assert_eq!(items.len(), 1 + 1 + 2 + 1);
+        assert_eq!(items.last().unwrap().item.kind, K::Instructions);
+
+        p.marketplaces.extend([
+            ClaudeProfileMarketplace {
+                name: "new-market".into(),
+                source: "acme/new".into(),
+                kind: "github".into(),
+            },
+            ClaudeProfileMarketplace {
+                name: "local".into(),
+                source: "/home/them/market".into(),
+                kind: "directory".into(),
+            },
+        ]);
+        p.marketplaces[0].source = "other/market".into();
+        p.plugins[0].enabled = true;
+        p.plugins[0]
+            .config
+            .insert("endpoint".into(), "https://other.example".into());
+        p.plugins.extend([
+            ClaudeProfilePlugin {
+                id: "lint@new-market".into(),
+                enabled: true,
+                config: BTreeMap::new(),
+            },
+            ClaudeProfilePlugin {
+                id: "orphan@nowhere".into(),
+                enabled: true,
+                config: BTreeMap::new(),
+            },
+        ]);
+        p.mcp_servers[0].env[0].value = Some("another".into());
+        p.mcp_servers[1].headers.push(ClaudeProfileValue {
+            name: "X-Team".into(),
+            value: None,
+        });
+        let local = |name: &str, command: &str, args: &[&str]| ClaudeProfileMcpServer {
+            name: name.into(),
+            transport: "stdio".into(),
+            command: command.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        };
+        p.mcp_servers.extend([
+            local("fresh", "npx", &["-y", "fresh"]),
+            local("abs", "/opt/tools/abs-mcp", &[]),
+            local("gh", "node", &["/home/them/mcp-servers/gh/dist/index.js"]),
+        ]);
+        p.instructions = Some("- Something else.\n".into());
+        let exists = |p: &Path| !p.starts_with("/home/them") && !p.starts_with("/opt");
+        let items = diff(&p, &here, &exists);
+
+        assert_eq!(status_of(&items, K::Marketplace, "new-market").0, S::New);
+        let (s, d) = status_of(&items, K::Marketplace, "market");
+        assert_eq!(s, S::WontWork);
+        assert!(d.contains("acme/market"), "{d}");
+        let (s, d) = status_of(&items, K::Marketplace, "local");
+        assert_eq!(s, S::WontWork);
+        assert!(d.contains("/home/them/market"), "{d}");
+
+        let (s, d) = status_of(&items, K::Plugin, "fmt@market");
+        assert_eq!(s, S::Differs);
+        assert_eq!(d, "disabled here; options: endpoint");
+        assert_eq!(status_of(&items, K::Plugin, "lint@new-market").0, S::New);
+        assert_eq!(
+            status_of(&items, K::Plugin, "orphan@nowhere").0,
+            S::WontWork
+        );
+
+        let (s, d) = status_of(&items, K::McpServer, "ctx");
+        assert_eq!(s, S::Differs);
+        assert!(d.contains("environment values"), "{d}");
+        // The values themselves are never shown.
+        assert!(!d.contains("another") && !d.contains("env-s3cret"), "{d}");
+        let (s, d) = status_of(&items, K::McpServer, "web");
+        assert_eq!(s, S::Differs);
+        assert!(d.contains("headers names"), "{d}");
+        assert_eq!(status_of(&items, K::McpServer, "fresh").0, S::New);
+        let (s, d) = status_of(&items, K::McpServer, "abs");
+        assert_eq!(s, S::WontWork);
+        assert!(d.contains("/opt/tools/abs-mcp"), "{d}");
+        let (s, d) = status_of(&items, K::McpServer, "gh");
+        assert_eq!(s, S::WontWork);
+        assert!(d.contains("Install from GitHub"), "{d}");
+
+        assert_eq!(status_of(&items, K::Instructions, "").0, S::Differs);
+        // Already appended once: the same.
+        let appended = Snapshot {
+            instructions: Some("- Be brief.\n\n<!-- from box -->\n- Something else.\n".into()),
+            ..here.clone()
+        };
+        let items = diff(&p, &appended, &exists);
+        assert_eq!(status_of(&items, K::Instructions, "").0, S::Same);
+        // None here: new; none in the profile: no item.
+        let bare = Snapshot {
+            instructions: None,
+            ..here.clone()
+        };
+        assert_eq!(
+            status_of(&diff(&p, &bare, &exists), K::Instructions, "").0,
+            S::New
+        );
+        p.instructions = None;
+        assert!(
+            diff(&p, &here, &exists)
+                .iter()
+                .all(|i| i.item.kind != K::Instructions)
+        );
+    }
+
+    /// Without secrets only names are compared.
+    #[test]
+    fn preview_without_values_compares_names() {
+        let here = host();
+        let p = build(&here, "box", false, false);
+        let items = diff(&p, &here, &|_: &Path| true);
+        assert!(
+            items.iter().all(|i| i.status == ClaudeProfileStatus::Same),
+            "{items:?}"
+        );
     }
 }
