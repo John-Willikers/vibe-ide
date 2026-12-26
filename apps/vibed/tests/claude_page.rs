@@ -4,7 +4,8 @@
 //! (with the sha check) and deleted; MCP servers added, listed with their
 //! health, removed; "Install from GitHub" opens a setup terminal; and
 //! Claude Code plugins are listed, disabled and enabled, with an update's
-//! failure message passed on.
+//! failure message passed on; marketplaces added and removed, and a
+//! plugin installed only after its marketplace command was accepted.
 #![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::os::unix::fs::PermissionsExt;
@@ -15,8 +16,8 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    ClaudePluginList, ClientMsg, ErrorCode, McpList, McpServerSpec, MemoryKind, MemoryList,
-    ServerMsg, SessionStatus,
+    ClaudeMarketplaceList, ClaudePluginList, ClientMsg, ErrorCode, McpList, McpServerSpec,
+    MemoryKind, MemoryList, ServerMsg, SessionStatus,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 
@@ -44,9 +45,39 @@ case "$1 $2" in
     echo "$(cat "$D/last"): npx -y thing - ✔ Connected" ;;
   "plugin list")
     [ "$3" = "--json" ] || { echo "text list"; exit 0; }
+    if [ "$4" = "--available" ]; then
+      printf '{"installed":[],"available":[{"pluginId":"tool@market","name":"tool","marketplaceName":"market","description":"A tool","version":"2.0.0","installCount":7}]}\n'
+      exit 0
+    fi
     E=true; [ -f "$D/plugin-off" ] && E=false
+    T=""; [ -f "$D/installed" ] && T=',{"id":"tool@market","version":"2.0.0","scope":"user","enabled":true,"installPath":"","hasUserConfig":true}'
     echo "Loading…" >&2
-    printf '[{"id":"fmt@market","version":"1.2.0","scope":"user","enabled":%s,"installPath":"%s/plugin-root","hasUserConfig":false,"mcpServers":{"fmt-lsp":{"command":"x"}}},{"id":"team@corp","version":"0.1.0","scope":"project","enabled":true,"installPath":"","errors":["hooks.json: invalid JSON"]}]\n' "$E" "$D" ;;
+    printf '[{"id":"fmt@market","version":"1.2.0","scope":"user","enabled":%s,"installPath":"%s/plugin-root","hasUserConfig":false,"mcpServers":{"fmt-lsp":{"command":"x"}}},{"id":"team@corp","version":"0.1.0","scope":"project","enabled":true,"installPath":"","errors":["hooks.json: invalid JSON"]}%s]\n' "$E" "$D" "$T" ;;
+  "plugin marketplace")
+    # `add` / `remove` / `update` don't take --json (as in Claude Code 2.1.280).
+    case "$*" in *--json*) [ "$3" = list ] || { echo "error: unknown option '--json'" >&2; exit 1; } ;; esac
+    case "$3" in
+      list)
+        X=""; [ -f "$D/market-added" ] && X=',{"name":"extra","source":"github","repo":"acme/extra","installLocation":"/m/extra"}'
+        printf '[{"name":"market","source":"directory","path":"/m/market","installLocation":"/m/market"}%s]\n' "$X" ;;
+      add) touch "$D/market-added"; echo "✔ Successfully added marketplace: extra" ;;
+      remove)
+        [ -f "$D/market-added" ] && [ "$4" = extra ] || { echo "✘ Failed to remove marketplace: Marketplace '$4' not found" >&2; exit 1; }
+        rm "$D/market-added"; echo "✔ Removed marketplace: extra" ;;
+      update) echo "✔ Updated marketplace: $4" ;;
+    esac ;;
+  "plugin install")
+    case "$*" in *" -y"*|*--yes*) echo "never -y" >&2; exit 2 ;; esac
+    SHA=4f2d0c8e9b1a7d3e5f6a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e
+    case "$*" in
+      *"--accept-command $SHA"*)
+        touch "$D/installed"
+        echo '{"command":"install","outcome":"success","plugin":"tool@market","scope":"user","message":"Installed tool@market"}' ;;
+      *)
+        printf '{"command":"install","outcome":"failed","plugin":"tool@market","scope":"user","message":"tool is installed by running a command","shownCommand":{"kind":"command_source","pluginId":"tool@market","command":"npm install -g tool-cli","mode":"copy","catalogRevision":"r1","sha256":"%s"}}\n' "$SHA"
+        echo "✘ Failed to install plugin" >&2
+        exit 1 ;;
+    esac ;;
   "plugin disable")
     if [ -f "$D/plugin-off" ]; then
       echo '{"command":"disable","outcome":"failure","message":"Plugin \"fmt@market\" is already disabled","failureCode":"already_in_goal_state"}'
@@ -499,6 +530,165 @@ async fn claude_plugins_listed_toggled_and_failures_shown() {
         ErrorCode::InvalidRequest
     );
     assert!(!f.argv().contains("--all"));
+    drop(c);
+    f.shutdown().await;
+}
+
+async fn marketplaces(c: &Client, msg: ClientMsg) -> ClaudeMarketplaceList {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::ClaudeMarketplaces(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_marketplaces_added_and_plugins_installed_after_consent() {
+    let f = Fixture::start().await;
+    let (c, _ev) = f.client().await;
+    let list = marketplaces(&c, ClientMsg::ListClaudeMarketplaces).await;
+    assert!(list.error.is_none(), "{list:?}");
+    let names = |l: &ClaudeMarketplaceList| {
+        l.marketplaces
+            .iter()
+            .map(|m| m.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&list), ["market"]);
+    assert_eq!(list.marketplaces[0].location, "/m/market");
+
+    // `add` doesn't take --json here: re-run plainly.
+    let list = marketplaces(
+        &c,
+        ClientMsg::AddClaudeMarketplace {
+            source: " acme/extra ".into(),
+        },
+    )
+    .await;
+    assert_eq!(names(&list), ["extra", "market"]);
+    assert_eq!(list.marketplaces[0].location, "acme/extra");
+    assert!(
+        f.argv()
+            .contains("plugin marketplace add acme/extra --scope user\n"),
+        "{}",
+        f.argv()
+    );
+    marketplaces(
+        &c,
+        ClientMsg::UpdateClaudeMarketplace {
+            name: "extra".into(),
+        },
+    )
+    .await;
+    assert!(f.argv().contains("plugin marketplace update extra\n"));
+    // A failure carries Claude's message without its mark.
+    let err = c
+        .request(ClientMsg::RemoveClaudeMarketplace {
+            name: "nope".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Conflict));
+    assert!(
+        format!("{err:?}").contains("Failed to remove marketplace: Marketplace 'nope' not found"),
+        "{err:?}"
+    );
+    let list = marketplaces(
+        &c,
+        ClientMsg::RemoveClaudeMarketplace {
+            name: "extra".into(),
+        },
+    )
+    .await;
+    assert_eq!(names(&list), ["market"]);
+    assert_eq!(
+        code(
+            &c,
+            ClientMsg::AddClaudeMarketplace {
+                source: "--sparse".into()
+            }
+        )
+        .await,
+        ErrorCode::InvalidRequest
+    );
+
+    let available = match c
+        .request(ClientMsg::ListAvailableClaudePlugins)
+        .await
+        .unwrap()
+    {
+        ServerMsg::ClaudeAvailablePlugins(a) => *a,
+        other => panic!("{other:?}"),
+    };
+    assert!(available.error.is_none(), "{available:?}");
+    assert_eq!(available.plugins.len(), 1);
+    let tool = &available.plugins[0];
+    assert_eq!(
+        (
+            tool.id.as_str(),
+            tool.marketplace.as_str(),
+            tool.install_count
+        ),
+        ("tool@market", "market", Some(7))
+    );
+
+    // The marketplace installs it with a command: nothing runs until the
+    // user accepts that exact command.
+    let (command, sha256) = match c
+        .request(ClientMsg::InstallClaudePlugin {
+            id: "tool@market".into(),
+            accept_command: None,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ClaudePluginNeedsConsent {
+            id,
+            command,
+            sha256,
+        } => {
+            assert_eq!(id, "tool@market");
+            (command, sha256)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(command, "npm install -g tool-cli");
+    assert!(!f.path("installed").exists());
+    assert!(
+        f.argv()
+            .contains("plugin install tool@market --scope user --json\n"),
+        "{}",
+        f.argv()
+    );
+    let list = plugins(
+        &c,
+        ClientMsg::InstallClaudePlugin {
+            id: "tool@market".into(),
+            accept_command: Some(sha256.clone()),
+        },
+    )
+    .await;
+    assert!(
+        f.argv().contains(&format!(
+            "plugin install tool@market --scope user --json --accept-command {sha256}\n"
+        )),
+        "{}",
+        f.argv()
+    );
+    let installed = list.plugins.iter().find(|p| p.id == "tool@market").unwrap();
+    assert!(installed.enabled && installed.has_user_config);
+    // Never -y, and a bad sha never reaches claude.
+    assert!(!f.argv().contains(" -y"), "{}", f.argv());
+    assert_eq!(
+        code(
+            &c,
+            ClientMsg::InstallClaudePlugin {
+                id: "tool@market".into(),
+                accept_command: Some("-y".into()),
+            }
+        )
+        .await,
+        ErrorCode::InvalidRequest
+    );
     drop(c);
     f.shutdown().await;
 }
