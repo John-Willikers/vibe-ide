@@ -128,10 +128,6 @@ pub fn remote_dir() -> String {
         .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string())
 }
 
-/// The state dir of "This computer": `default` (`~/.vibe`) normally; for
-/// a development build ([`is_dev_remote`]) the same folder name as on
-/// servers (`~/.vibe-dev`), so it never stops or replaces the installed
-/// app's local daemon.
 /// Where a host picker choice connects to.
 pub fn target_of(choice: &crate::settings::HostChoice) -> anyhow::Result<Target> {
     use crate::settings::HostChoice;
@@ -146,6 +142,10 @@ pub fn target_of(choice: &crate::settings::HostChoice) -> anyhow::Result<Target>
     })
 }
 
+/// The state dir of "This computer": `default` (`~/.vibe`) normally; for
+/// a development build ([`is_dev_remote`]) the same folder name as on
+/// servers (`~/.vibe-dev`), so it never stops or replaces the installed
+/// app's local daemon.
 pub fn local_state_dir(default: std::path::PathBuf) -> std::path::PathBuf {
     local_state_dir_for(default, &remote_dir())
 }

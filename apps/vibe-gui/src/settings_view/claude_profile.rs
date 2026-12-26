@@ -147,17 +147,46 @@ fn save_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Write the profile file; one with secrets is readable by its owner only.
+/// Write the profile file; one with secrets is created readable by its
+/// owner only (unix), never chmodded after the fact.
 fn write_file(path: &std::path::Path, text: &str, secret: bool) -> std::io::Result<()> {
-    std::fs::write(path, text)?;
+    use std::io::Write;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
     #[cfg(unix)]
     if secret {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        open.mode(0o600);
+        // An existing file keeps its mode with `mode()`: tighten it first.
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = secret;
-    Ok(())
+    open.open(path)?.write_all(text.as_bytes())
+}
+
+/// `dir/name`, or `dir/<stem>-2<suffix>`... when that's taken.
+fn free_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, suffix) = match name.find(".vibe-claude.json") {
+        Some(at) => {
+            let stem = &name[..at];
+            match stem.strip_suffix(".secrets") {
+                Some(s) => (s, &name[s.len()..]),
+                None => (stem, &name[at..]),
+            }
+        }
+        None => (name, ""),
+    };
+    (2..)
+        .map(|n| dir.join(format!("{stem}-{n}{suffix}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
 }
 
 impl SettingsView {
@@ -221,7 +250,7 @@ impl SettingsView {
                                 // portal): the Downloads folder.
                                 Ok(Err(e)) => {
                                     log::warn!("save dialog: {e:#}");
-                                    save_dir().join(&name)
+                                    free_path(&save_dir(), &name)
                                 }
                             };
                             let written = write_file(&path, &text, secret);
@@ -544,7 +573,8 @@ impl SettingsView {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(format!(
-                    "{} → {}. Nothing on {} is removed (unless you choose Replace for CLAUDE.md).",
+                    "{} → {}. Nothing on {} is removed, unless you choose Replace for CLAUDE.md or \
+                     tick a differing MCP server.",
                     i.source, i.target, i.target
                 )),
         );
@@ -967,5 +997,50 @@ impl SettingsView {
             );
         }
         Some(card.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "box-claude.secrets.vibe-claude.json";
+        assert_eq!(free_path(dir.path(), name), dir.path().join(name));
+        std::fs::write(dir.path().join(name), "x").unwrap();
+        let second = free_path(dir.path(), name);
+        assert_eq!(
+            second,
+            dir.path().join("box-claude-2.secrets.vibe-claude.json")
+        );
+        std::fs::write(&second, "x").unwrap();
+        assert_eq!(
+            free_path(dir.path(), name),
+            dir.path().join("box-claude-3.secrets.vibe-claude.json")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.secrets.vibe-claude.json");
+        write_file(&p, "{}", true).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}");
+        // An existing, wider file is tightened too.
+        let q = dir.path().join("b.json");
+        std::fs::write(&q, "old").unwrap();
+        std::fs::set_permissions(&q, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_file(&q, "new", true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&q).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "new");
     }
 }

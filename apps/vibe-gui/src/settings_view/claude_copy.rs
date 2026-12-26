@@ -37,8 +37,9 @@ pub(super) fn copy_targets(
     if local {
         out.push(HostChoice::Local);
     }
-    out.retain(|c| Some(c) != current);
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    // `recent_key` is unique per host (`None` only for this computer).
+    out.retain(|c| Some(c) != current && seen.insert(c.recent_key()));
     out
 }
 
@@ -139,7 +140,8 @@ impl SettingsView {
                 .text_color(theme.muted_foreground)
                 .child(format!(
                     "Sets up Claude on another of your hosts like {}: you review the changes there \
-                     before anything is applied, and nothing there is removed.",
+                     before anything is applied, and nothing there is removed unless you choose Replace \
+                     for CLAUDE.md or tick a differing MCP server.",
                     self.host_label()
                 )),
         );
@@ -210,5 +212,14 @@ mod tests {
         assert_eq!(t.len(), 3);
         assert!(!t.contains(&HostChoice::Local));
         assert!(copy_targets(&[], Some(&HostChoice::Local), true).is_empty());
+        // Repeats anywhere in the list show once.
+        let dup = vec!["a".to_string(), "b".into(), "a".into()];
+        assert_eq!(
+            copy_targets(&dup, None, false),
+            [
+                HostChoice::Remote("a".into()),
+                HostChoice::Remote("b".into())
+            ]
+        );
     }
 }

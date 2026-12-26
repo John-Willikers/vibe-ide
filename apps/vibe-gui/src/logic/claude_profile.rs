@@ -67,15 +67,17 @@ pub fn parse_file(text: &str) -> Result<ClaudeProfile, String> {
     Ok(p)
 }
 
-/// The items ticked at first: everything new or different, except the
-/// instructions when this host has its own (Append / Replace is then an
-/// explicit choice) and what won't work here.
+/// The items ticked at first: everything new, and plugins set up
+/// differently (options and enabled state only add or change). Not what
+/// is already here or won't work here, and not a differing MCP server or
+/// CLAUDE.md: applying those replaces this host's own, so it takes an
+/// explicit tick (Append / Replace for the instructions).
 pub fn default_ticked(items: &[ClaudeProfileItem]) -> BTreeSet<ClaudeProfileItemRef> {
     items
         .iter()
         .filter(|i| match i.status {
             ClaudeProfileStatus::New => true,
-            ClaudeProfileStatus::Differs => i.item.kind != ClaudeProfileKind::Instructions,
+            ClaudeProfileStatus::Differs => i.item.kind == ClaudeProfileKind::Plugin,
             ClaudeProfileStatus::Same | ClaudeProfileStatus::WontWork => false,
         })
         .map(|i| i.item.clone())
@@ -251,10 +253,12 @@ mod tests {
             it(K::Plugin, "a@m", S::Same),
             it(K::Plugin, "b@m", S::Differs),
             it(K::McpServer, "x", S::WontWork),
+            it(K::McpServer, "web", S::Differs),
+            it(K::McpServer, "fresh", S::New),
             it(K::Instructions, "", S::Differs),
         ];
         let t: Vec<_> = default_ticked(&items).into_iter().map(|i| i.name).collect();
-        assert_eq!(t, ["m", "b@m"]);
+        assert_eq!(t, ["m", "b@m", "fresh"]);
         let fresh = [it(K::Instructions, "", S::New)];
         assert_eq!(default_ticked(&fresh).len(), 1);
     }
