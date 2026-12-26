@@ -568,7 +568,7 @@ impl Workspace {
                 .h(px(16.))
                 .bg(theme.border),
         );
-        for (ix, f) in files::sorted_files(&s.files).into_iter().enumerate() {
+        for (ix, f) in self.tab_files(s).into_iter().enumerate() {
             let editing = s.editing.contains(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);

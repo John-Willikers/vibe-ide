@@ -174,6 +174,11 @@ struct SubagentToast;
 #[derive(Debug, Default)]
 struct FileTabs {
     activity: logic::files::ActivityMap,
+    /// The `editing` list the order was made with.
+    editing: Vec<String>,
+    /// Paths in tab order; remade only when the files, their stamps or
+    /// `editing` change, so tabs don't move while nothing does.
+    order: Vec<String>,
 }
 
 /// Where a `SessionInfo` came from.
@@ -720,7 +725,27 @@ impl Workspace {
         for s in &self.sessions {
             let first = !self.file_tabs.contains_key(&s.id);
             let tabs = self.file_tabs.entry(s.id.clone()).or_default();
-            logic::files::record_activity(&mut tabs.activity, &s.files, first, now);
+            let moved = logic::files::record_activity(&mut tabs.activity, &s.files, first, now);
+            if moved || tabs.editing != s.editing || tabs.order.len() != s.files.len() {
+                tabs.editing = s.editing.clone();
+                tabs.order = logic::files::tab_order(&s.files, &s.editing, &tabs.activity)
+                    .into_iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+            }
+        }
+    }
+
+    /// Session `s`'s changed files in tab order.
+    fn tab_files<'a>(&self, s: &'a SessionInfo) -> Vec<&'a vibe_proto::ChangedFile> {
+        match self.file_tabs.get(&s.id) {
+            Some(t) if t.order.len() == s.files.len() => t
+                .order
+                .iter()
+                .filter_map(|p| s.files.iter().find(|f| &f.path == p))
+                .collect(),
+            Some(t) => logic::files::tab_order(&s.files, &s.editing, &t.activity),
+            None => logic::files::tab_order(&s.files, &s.editing, &Default::default()),
         }
     }
 
