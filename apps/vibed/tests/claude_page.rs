@@ -4,7 +4,8 @@
 //! (with the sha check) and deleted; MCP servers added, listed with their
 //! health, removed; "Install from GitHub" opens a setup terminal; and
 //! Claude Code plugins are listed, disabled and enabled, with an update's
-//! failure message passed on.
+//! failure message passed on, and a plugin's options read and saved
+//! (a refusal passed on, a sensitive value written but never read back).
 #![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::os::unix::fs::PermissionsExt;
@@ -15,8 +16,8 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    ClaudePluginList, ClientMsg, ErrorCode, McpList, McpServerSpec, MemoryKind, MemoryList,
-    ServerMsg, SessionStatus,
+    ClaudePluginConfig, ClaudePluginList, ClientMsg, ErrorCode, McpList, McpServerSpec, MemoryKind,
+    MemoryList, ServerMsg, SessionStatus,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 
@@ -61,6 +62,25 @@ case "$1 $2" in
   "plugin update")
     echo '{"command":"update","outcome":"failure","message":"Marketplace corp is unreachable","failureCode":"fetch_failed"}'
     exit 1 ;;
+  "plugin configure")
+    if [ "$4" = "--values-stdin" ]; then
+      IN="$(cat)"
+      printf '%s\n' "$IN" >> "$D/stdin.log"
+      case "$IN" in
+        *'"retries":"9"'*)
+          echo '{"pluginId":"fmt@market","refused":{"option":"retries","message":"Retries: It takes a number between 0 and 5."}}'
+          echo "Failed to save configuration: Retries: It takes a number between 0 and 5." >&2
+          exit 1 ;;
+      esac
+      touch "$D/configured"
+      echo '{"pluginId":"fmt@market","saved":["api_token","endpoint"],"unconfigured":["retries"]}'
+      exit 0
+    fi
+    EP=""; DONE='[]'; LEFT='["api_token","endpoint","retries"]'
+    if [ -f "$D/configured" ]; then
+      EP="https://x.example"; DONE='["api_token","endpoint"]'; LEFT='["retries"]'
+    fi
+    printf '{"pluginId":"fmt@market","schema":{"endpoint":{"type":"string","title":"Endpoint","required":true},"api_token":{"type":"string","title":"API token","required":true,"sensitive":true},"retries":{"type":"number","title":"Retries","min":0,"max":5,"default":2}},"inputs":{"endpoint":"%s","api_token":"","retries":""},"choices":{},"configured":%s,"unconfigured":%s}\n' "$EP" "$DONE" "$LEFT" ;;
   *) echo "INSTALLER:$*" ;;
 esac
 "#;
@@ -499,6 +519,147 @@ async fn claude_plugins_listed_toggled_and_failures_shown() {
         ErrorCode::InvalidRequest
     );
     assert!(!f.argv().contains("--all"));
+    drop(c);
+    f.shutdown().await;
+}
+
+async fn plugin_config(c: &Client, msg: ClientMsg) -> ClaudePluginConfig {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::ClaudePluginConfig(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn values(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_plugin_options_read_saved_and_refused() {
+    let f = Fixture::start().await;
+    let (c, _ev) = f.client().await;
+    let get = || ClientMsg::GetClaudePluginConfig {
+        id: "fmt@market".into(),
+    };
+    let cfg = plugin_config(&c, get()).await;
+    assert_eq!(cfg.id, "fmt@market");
+    assert!(cfg.refused.is_none());
+    let keys: Vec<_> = cfg.options.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(keys, ["endpoint", "api_token", "retries"]);
+    assert!(cfg.options.iter().all(|o| !o.configured));
+    assert!(cfg.options[1].sensitive && cfg.options[1].required);
+    assert!(f.argv().contains("plugin configure fmt@market --json"));
+
+    // Refused: nothing saved, and Claude's message names the option.
+    let cfg = plugin_config(
+        &c,
+        ClientMsg::SaveClaudePluginConfig {
+            id: "fmt@market".into(),
+            values: values(&[("retries", "9")]),
+        },
+    )
+    .await;
+    assert_eq!(cfg.refused_option.as_deref(), Some("retries"));
+    assert_eq!(
+        cfg.refused.as_deref(),
+        Some("Retries: It takes a number between 0 and 5.")
+    );
+    assert!(cfg.options.iter().all(|o| !o.configured));
+
+    // Saved: the values go in on stdin, and the reply is re-read.
+    let cfg = plugin_config(
+        &c,
+        ClientMsg::SaveClaudePluginConfig {
+            id: "fmt@market".into(),
+            values: values(&[
+                ("api_token", "sk-secret"),
+                ("endpoint", "https://x.example"),
+            ]),
+        },
+    )
+    .await;
+    assert!(cfg.refused.is_none(), "{cfg:?}");
+    assert!(
+        f.argv()
+            .contains("plugin configure fmt@market --values-stdin --json")
+    );
+    let stdin = std::fs::read_to_string(f.path("stdin.log")).unwrap();
+    assert!(
+        stdin.contains(r#"{"api_token":"sk-secret","endpoint":"https://x.example"}"#),
+        "{stdin}"
+    );
+    assert_eq!(cfg.options[0].value, "https://x.example");
+    assert!(cfg.options[0].configured && cfg.options[1].configured);
+    // The secret is written, never read back.
+    assert_eq!(cfg.options[1].value, "");
+    assert!(!format!("{cfg:?}").contains("sk-secret"));
+
+    assert_eq!(
+        code(&c, ClientMsg::GetClaudePluginConfig { id: "-x".into() }).await,
+        ErrorCode::InvalidRequest
+    );
+    drop(c);
+    f.shutdown().await;
+}
+
+/// The real thing, by hand: `VIBE_REAL_CLAUDE=<claude 2.1.285+>
+/// VIBE_REAL_PLUGIN=<id> VIBE_REAL_SECRET=<option> cargo test -p vibed
+/// --test claude_page -- --ignored real_claude`, with `CLAUDE_CONFIG_DIR`
+/// set to a throwaway Claude folder where that plugin is installed (its
+/// option `VIBE_REAL_SECRET` sensitive). Saves a secret through the
+/// daemon and checks it's stored but never read back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real Claude Code and a plugin with a sensitive option"]
+async fn real_claude_plugin_secret_is_write_only() {
+    let (Ok(real), Ok(id), Ok(key)) = (
+        std::env::var("VIBE_REAL_CLAUDE"),
+        std::env::var("VIBE_REAL_PLUGIN"),
+        std::env::var("VIBE_REAL_SECRET"),
+    ) else {
+        panic!("set VIBE_REAL_CLAUDE, VIBE_REAL_PLUGIN and VIBE_REAL_SECRET");
+    };
+    let f = Fixture::start().await;
+    std::fs::remove_file(f.path("bin/claude")).unwrap();
+    std::os::unix::fs::symlink(&real, f.path("bin/claude")).unwrap();
+    let (c, _ev) = f.client().await;
+    let get = || ClientMsg::GetClaudePluginConfig { id: id.clone() };
+    let before = plugin_config(&c, get()).await;
+    let opt = before
+        .options
+        .iter()
+        .find(|o| o.key == key)
+        .expect("option");
+    assert!(opt.sensitive, "{opt:?}");
+    let secret = format!("vibe-secret-{}", std::process::id());
+    let saved = plugin_config(
+        &c,
+        ClientMsg::SaveClaudePluginConfig {
+            id: id.clone(),
+            values: values(&[(key.as_str(), secret.as_str())]),
+        },
+    )
+    .await;
+    assert!(saved.refused.is_none(), "{saved:?}");
+    let opt = saved.options.iter().find(|o| o.key == key).unwrap();
+    assert!(opt.configured && opt.value.is_empty(), "{opt:?}");
+    let again = plugin_config(&c, get()).await;
+    for cfg in [&saved, &again] {
+        assert!(!format!("{cfg:?}").contains(&secret), "{cfg:?}");
+    }
+    // A save that leaves it out keeps it.
+    let kept = plugin_config(
+        &c,
+        ClientMsg::SaveClaudePluginConfig {
+            id: id.clone(),
+            values: Default::default(),
+        },
+    )
+    .await;
+    let opt = kept.options.iter().find(|o| o.key == key).unwrap();
+    assert!(opt.configured, "{opt:?}");
     drop(c);
     f.shutdown().await;
 }

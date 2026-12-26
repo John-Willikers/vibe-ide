@@ -820,6 +820,21 @@ pub enum ClientMsg {
     UninstallClaudePlugin {
         id: String,
     },
+    // ---- Claude Code plugin options (protocol 36) ----
+    /// A plugin's `userConfig` options (`claude plugin configure <id>
+    /// --json`; never a sensitive value). Replies
+    /// [`ServerMsg::ClaudePluginConfig`]; `NotImplemented` before Claude
+    /// Code 2.1.285.
+    GetClaudePluginConfig {
+        id: String,
+    },
+    /// Save option values (`--values-stdin`); options left out keep
+    /// theirs. Replies [`ServerMsg::ClaudePluginConfig`], re-read, with
+    /// [`ClaudePluginConfig::refused`] set when Claude refused them.
+    SaveClaudePluginConfig {
+        id: String,
+        values: std::collections::BTreeMap<String, String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1084,6 +1099,8 @@ pub enum ServerMsg {
     },
     /// Reply to the Claude Code plugin requests (protocol 35).
     ClaudePlugins(Box<ClaudePluginList>),
+    /// Reply to the Claude Code plugin option requests (protocol 36).
+    ClaudePluginConfig(Box<ClaudePluginConfig>),
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -1460,6 +1477,46 @@ pub struct ClaudePluginInfo {
     pub has_user_config: bool,
     /// The MCP servers it brings, by name.
     pub mcp_servers: Vec<String>,
+}
+
+/// A plugin's `userConfig` options (protocol 36). See
+/// [`ClientMsg::GetClaudePluginConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePluginConfig {
+    pub id: String,
+    /// In the plugin's order.
+    pub options: Vec<ClaudePluginOption>,
+    /// Why Claude refused the last save; nothing was saved then.
+    pub refused: Option<String>,
+    /// The option it refused, when it named one.
+    pub refused_option: Option<String>,
+}
+
+/// One `userConfig` option, from `claude plugin configure <id> --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePluginOption {
+    pub key: String,
+    /// `string`, `number`, `boolean`, `directory` or `file`.
+    pub kind: String,
+    /// Empty when it has none (show the key).
+    pub title: String,
+    pub description: String,
+    pub required: bool,
+    /// Its default as text; empty when none.
+    pub default: String,
+    /// The values it may take (`options`; `true`/`false` for a boolean).
+    pub choices: Vec<String>,
+    /// Takes a comma-separated list.
+    pub multiple: bool,
+    /// Its value is a secret: write-only, `value` is always empty.
+    pub sensitive: bool,
+    /// A number's bounds, as Claude printed them.
+    pub min: Option<String>,
+    pub max: Option<String>,
+    /// The value now (or what the form starts with), as text.
+    pub value: String,
+    /// It has a stored value.
+    pub configured: bool,
 }
 
 /// A server to add with [`ClientMsg::AddMcpServer`].
