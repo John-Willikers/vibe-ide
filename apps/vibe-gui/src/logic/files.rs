@@ -612,6 +612,196 @@ mod tests {
         }
     }
 
+    fn churned(path: &str, stamp: u64, additions: u32, deletions: u32) -> ChangedFile {
+        ChangedFile {
+            additions,
+            deletions,
+            ..stamped(path, stamp)
+        }
+    }
+
+    #[test]
+    fn file_kinds() {
+        use FileKind::*;
+        for p in [
+            "Cargo.lock",
+            "apps/web/package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "poetry.lock",
+            "go.sum",
+        ] {
+            assert_eq!(file_kind(p), Demoted(Noise::Lockfile), "{p}");
+        }
+        for p in [
+            "src/snapshots/a__b.snap",
+            "x.snap.new",
+            "web/__snapshots__/a.js",
+        ] {
+            assert_eq!(file_kind(p), Demoted(Noise::Snapshot), "{p}");
+        }
+        for p in [
+            "web/app.min.js",
+            "dist/index.js",
+            "target/debug/x.rs",
+            "web/node_modules/a/b.js",
+            "src/api.generated.ts",
+            "app.js.map",
+        ] {
+            assert_eq!(file_kind(p), Demoted(Noise::Generated), "{p}");
+        }
+        for p in ["assets/logo.PNG", "lib.wasm", "font.woff2"] {
+            assert_eq!(file_kind(p), Demoted(Noise::Binary), "{p}");
+        }
+        for p in [
+            "README.md",
+            "docs/guide.rs",
+            "tests/backend.rs",
+            "src/a_test.go",
+            "web/a.test.ts",
+            "test_x.py",
+            "Cargo.toml",
+            "LICENSE",
+        ] {
+            assert_eq!(file_kind(p), Neutral, "{p}");
+        }
+        for p in ["src/main.rs", "web/App.tsx", "x.py", "scripts/run.sh"] {
+            assert_eq!(file_kind(p), Source, "{p}");
+        }
+    }
+
+    #[test]
+    fn lockfile_sinks_below_a_small_source_edit() {
+        let t0 = Instant::now();
+        let files = vec![stamped("src/lib.rs", 1), stamped("Cargo.lock", 1)];
+        let mut act = ActivityMap::new();
+        record_activity(&mut act, &files, true, t0);
+        // A one-line source edit, then a big, newer lockfile bump, twice.
+        let files = vec![
+            churned("src/lib.rs", 2, 1, 0),
+            churned("Cargo.lock", 1, 0, 0),
+        ];
+        record_activity(&mut act, &files, false, t0 + Duration::from_secs(60));
+        let files = vec![
+            churned("src/lib.rs", 2, 1, 0),
+            churned("Cargo.lock", 2, 900, 1200),
+        ];
+        record_activity(&mut act, &files, false, t0 + Duration::from_secs(1200));
+        let files = vec![
+            churned("src/lib.rs", 2, 1, 0),
+            churned("Cargo.lock", 3, 900, 1200),
+        ];
+        let now = t0 + Duration::from_secs(1260);
+        record_activity(&mut act, &files, false, now);
+        assert!(
+            importance(&files[1], act.get("Cargo.lock"), now)
+                < importance(&files[0], act.get("src/lib.rs"), now)
+        );
+        assert_eq!(
+            tab_order(&files, &[], &act, now)
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["src/lib.rs", "Cargo.lock"]
+        );
+    }
+
+    #[test]
+    fn rework_beats_a_single_edit_at_the_same_recency() {
+        let t = Instant::now();
+        let once = FileActivity {
+            stamp: 1,
+            last_changed_at: Some(t),
+            changes: 1,
+        };
+        let six = FileActivity {
+            changes: 6,
+            ..once.clone()
+        };
+        let a = churned("src/a.rs", 1, 10, 2);
+        let b = churned("src/b.rs", 1, 10, 2);
+        let now = t + Duration::from_secs(120);
+        assert!(importance(&a, Some(&six), now) > importance(&b, Some(&once), now));
+        let act: ActivityMap = [
+            ("src/a.rs".to_string(), six),
+            ("src/b.rs".to_string(), once),
+        ]
+        .into_iter()
+        .collect();
+        let files = vec![b, a];
+        assert_eq!(
+            tab_order(&files, &[], &act, now)
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["src/a.rs", "src/b.rs"]
+        );
+    }
+
+    #[test]
+    fn editing_pins_first_even_for_noise() {
+        let t = Instant::now();
+        let files = vec![
+            churned("src/main.rs", 1, 300, 40),
+            churned("Cargo.lock", 1, 2, 2),
+            churned("README.md", 1, 5, 0),
+        ];
+        let mut act = ActivityMap::new();
+        record_activity(&mut act, &[], true, t);
+        record_activity(&mut act, &files, false, t);
+        let order = |editing: &[String]| -> Vec<String> {
+            tab_order(&files, editing, &act, t)
+                .iter()
+                .map(|f| f.path.clone())
+                .collect()
+        };
+        assert_eq!(order(&[]), ["src/main.rs", "README.md", "Cargo.lock"]);
+        assert_eq!(
+            order(&["README.md".into()]),
+            ["README.md", "src/main.rs", "Cargo.lock"]
+        );
+        assert_eq!(
+            order(&["Cargo.lock".into()]),
+            ["Cargo.lock", "src/main.rs", "README.md"]
+        );
+    }
+
+    #[test]
+    fn new_files_get_a_boost() {
+        let a = ChangedFile {
+            status: FileStatus::Added,
+            ..stamped("src/new.rs", 1)
+        };
+        let m = stamped("src/old.rs", 1);
+        let now = Instant::now();
+        assert!(importance(&a, None, now) > importance(&m, None, now));
+    }
+
+    #[test]
+    fn reasons() {
+        let act = |changes| FileActivity {
+            stamp: 1,
+            last_changed_at: None,
+            changes,
+        };
+        assert_eq!(
+            importance_reason(&churned("src/a.rs", 1, 120, 30), Some(&act(6))),
+            "edited 6\u{d7}, +120 \u{2212}30"
+        );
+        assert_eq!(
+            importance_reason(&churned("Cargo.lock", 1, 3, 0), Some(&act(1))),
+            "lockfile \u{b7} edited once, +3"
+        );
+        let added = ChangedFile {
+            status: FileStatus::Untracked,
+            ..stamped("x.rs", 1)
+        };
+        assert_eq!(
+            importance_reason(&added, None),
+            "changed before this view opened, new file"
+        );
+    }
+
     #[test]
     fn clipped_tab_counts() {
         let tabs = [(0.0, 50.0), (52.0, 100.0), (102.0, 150.0), (152.0, 200.0)];
