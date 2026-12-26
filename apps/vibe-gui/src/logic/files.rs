@@ -114,7 +114,7 @@ pub fn tab_order<'a>(
             (
                 f,
                 !editing.contains(&f.path),
-                matches!(file_kind(&f.path), FileKind::Demoted(_)),
+                is_noise(&f.path),
                 importance(f, act, now),
             )
         })
@@ -266,6 +266,11 @@ pub fn file_kind(path: &str) -> FileKind {
     } else {
         FileKind::Neutral
     }
+}
+
+/// Whether `path` is noise: sorted last and dimmed.
+pub fn is_noise(path: &str) -> bool {
+    matches!(file_kind(path), FileKind::Demoted(_))
 }
 
 /// [`importance`] of a change that just happened; it halves every

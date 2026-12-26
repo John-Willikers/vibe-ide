@@ -28,6 +28,9 @@ use super::center::ActiveTab;
 use super::{MainMode, SessionAction, Workspace, WorkspaceEvent, mono};
 use crate::diff_view::{DiffTarget, tone_color};
 
+/// Opacity of a noise tab (lockfile, generated…) that isn't the open one.
+const NOISE_OPACITY: f32 = 0.5;
+
 impl Workspace {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -590,6 +593,8 @@ impl Workspace {
         let hidden = self.clipped_file_tabs(first_file, tab_files.len());
         for (ix, f) in tab_files.iter().enumerate() {
             let editing = s.editing.contains(&f.path);
+            // Lockfiles and generated noise: last in the row, dimmed.
+            let noise = files::is_noise(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab.as_ref() == Some(&ActiveTab::File(f.path.clone()));
@@ -611,6 +616,7 @@ impl Workspace {
                     .text_xs()
                     .when(active, |el| el.bg(theme.secondary_active))
                     .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .when(noise && !active, |el| el.opacity(NOISE_OPACITY))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_diff(DiffTarget::File(path.clone()), cx)
