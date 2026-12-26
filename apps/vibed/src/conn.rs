@@ -1322,6 +1322,27 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::InstallMcpFromGitHub { url } => ServerMsg::ToolStarted(
             crate::mcp::install_from_github(state, &url).map_err(Fail::from)?,
         ),
+        ClientMsg::ListClaudePlugins => {
+            ServerMsg::ClaudePlugins(Box::new(crate::claude_plugins::list(state)))
+        }
+        ClientMsg::SetClaudePluginEnabled { id, enabled } => {
+            let verb = if enabled {
+                crate::claude_plugins::Verb::Enable
+            } else {
+                crate::claude_plugins::Verb::Disable
+            };
+            ServerMsg::ClaudePlugins(Box::new(
+                crate::claude_plugins::change(state, &id, verb).map_err(Fail::from)?,
+            ))
+        }
+        ClientMsg::UpdateClaudePlugin { id } => ServerMsg::ClaudePlugins(Box::new(
+            crate::claude_plugins::change(state, &id, crate::claude_plugins::Verb::Update)
+                .map_err(Fail::from)?,
+        )),
+        ClientMsg::UninstallClaudePlugin { id } => ServerMsg::ClaudePlugins(Box::new(
+            crate::claude_plugins::change(state, &id, crate::claude_plugins::Verb::Uninstall)
+                .map_err(Fail::from)?,
+        )),
         ClientMsg::ListPlugins => ServerMsg::Plugins(Box::new(crate::plugins::list(state))),
         ClientMsg::InstallPlugin { source } => ServerMsg::Plugins(Box::new(
             crate::plugins::install(state, &source).map_err(Fail::from)?,

@@ -795,6 +795,31 @@ pub enum ClientMsg {
         stage: IssueStage,
         note: Option<String>,
     },
+    // ---- Claude Code plugins (protocol 35) ----
+    /// Claude Code's installed plugins (`claude plugin list --json`, run
+    /// from the home folder). Replies [`ServerMsg::ClaudePlugins`]; when
+    /// the command fails or its output can't be read,
+    /// [`ClaudePluginList::error`] says so.
+    ListClaudePlugins,
+    /// `claude plugin enable|disable <id> --scope user`. Replies
+    /// [`ServerMsg::ClaudePlugins`]; `Conflict` with Claude's message if
+    /// it refused.
+    SetClaudePluginEnabled {
+        id: String,
+        enabled: bool,
+    },
+    /// `claude plugin update <id> --scope user`. Replies
+    /// [`ServerMsg::ClaudePlugins`]; `Conflict` with Claude's message if
+    /// it failed.
+    UpdateClaudePlugin {
+        id: String,
+    },
+    /// `claude plugin uninstall <id> --scope user`. Replies
+    /// [`ServerMsg::ClaudePlugins`]; `Conflict` with Claude's message if
+    /// it failed.
+    UninstallClaudePlugin {
+        id: String,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1057,6 +1082,8 @@ pub enum ServerMsg {
         /// (protocol 33).
         ticks: u32,
     },
+    /// Reply to the Claude Code plugin requests (protocol 35).
+    ClaudePlugins(Box<ClaudePluginList>),
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -1395,6 +1422,44 @@ pub struct McpServerInfo {
     pub health: Option<String>,
     /// Whether that status is good.
     pub healthy: Option<bool>,
+}
+
+/// Claude Code's installed plugins. See [`ClientMsg::ListClaudePlugins`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePluginList {
+    /// By id.
+    pub plugins: Vec<ClaudePluginInfo>,
+    /// `claude plugin list --json` failed or printed something else (an
+    /// older Claude Code, for one).
+    pub error: Option<String>,
+}
+
+/// One installed Claude Code plugin, from `claude plugin list --json` and
+/// its `.claude-plugin/plugin.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePluginInfo {
+    /// `<plugin>@<marketplace>`.
+    pub id: String,
+    /// `name` of its `plugin.json`; empty when unknown.
+    pub name: String,
+    /// `displayName` of its `plugin.json`; empty when unknown.
+    pub display_name: String,
+    /// `description` of its `plugin.json`; empty when unknown.
+    pub description: String,
+    pub version: String,
+    /// `user`, `project`, `local` or `managed`. Only `user` plugins are
+    /// edited from Vibe.
+    pub scope: String,
+    pub enabled: bool,
+    pub install_path: String,
+    /// Why it failed to load.
+    pub errors: Vec<String>,
+    /// Warnings about it.
+    pub notes: Vec<String>,
+    /// It has `userConfig` options.
+    pub has_user_config: bool,
+    /// The MCP servers it brings, by name.
+    pub mcp_servers: Vec<String>,
 }
 
 /// A server to add with [`ClientMsg::AddMcpServer`].

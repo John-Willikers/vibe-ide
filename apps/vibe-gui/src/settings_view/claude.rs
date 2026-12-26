@@ -1,5 +1,5 @@
 //! Settings → Claude: how the server runs Claude Code, without editing
-//! files. Three parts:
+//! files. Four parts:
 //!
 //! - **Permissions & model** (Vibe settings, `[claude]` in the daemon's
 //!   `config.toml`, rendered into session flags): skip permission prompts
@@ -8,11 +8,14 @@
 //! - **Memory & instructions** ([`super::claude_memory`]): Claude's own
 //!   `CLAUDE.md` files and auto-memory folders;
 //! - **MCP servers** ([`super::claude_mcp`]): Claude's user-scope MCP
-//!   servers, including "install from a GitHub link".
+//!   servers, including "install from a GitHub link";
+//! - **Plugins** ([`super::claude_plugins`]): Claude Code's installed
+//!   plugins, enabled, disabled, updated or uninstalled through
+//!   `claude plugin`.
 //!
-//! The last two edit Claude's own user-scope files on the server, so they
-//! affect Claude everywhere on that host; the page says so. Built so other
-//! agents (Codex, Gemini...) can get pages of their own next to it.
+//! The last three change Claude's own user-scope setup on the server, so
+//! they affect Claude everywhere on that host; the page says so. Built so
+//! other agents (Codex, Gemini...) can get pages of their own next to it.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px};
@@ -32,6 +35,7 @@ use vibe_proto::{ClientMsg, ServerMsg};
 use super::SettingsView;
 use super::claude_mcp::McpPane;
 use super::claude_memory::MemoryPane;
+use super::claude_plugins::PluginsPane;
 use crate::backend::error_text;
 use crate::logic::claude::{self as logic, ModelChoice};
 
@@ -59,6 +63,7 @@ pub struct ClaudePane {
     subs: Vec<Subscription>,
     pub(super) memory: MemoryPane,
     pub(super) mcp: McpPane,
+    pub(super) plugins: PluginsPane,
 }
 
 /// Shown under the switch while permissions are skipped; from the
@@ -83,6 +88,7 @@ impl SettingsView {
         c.custom_open = false;
         c.memory.reset();
         c.mcp.reset();
+        c.plugins.reset();
     }
 
     fn load_claude_settings(&mut self, cx: &mut Context<Self>) {
@@ -432,6 +438,7 @@ impl SettingsView {
         let options = self.render_claude_options(window, cx);
         let memory = self.render_claude_memory(window, cx);
         let mcp = self.render_claude_mcp(window, cx);
+        let plugins = self.render_claude_plugins(window, cx);
         let theme = cx.theme();
         let error = self.claude.error.clone();
         v_flex()
@@ -445,7 +452,7 @@ impl SettingsView {
                             .text_color(theme.muted_foreground)
                             .child(
                                 "Permissions and the model are Vibe settings (the daemon's config.toml). \
-                                 Memory and MCP servers are Claude's own files on the server.",
+                                 Memory, MCP servers and plugins are Claude's own setup on the server.",
                             ),
                     )
                     .child(
@@ -480,6 +487,7 @@ impl SettingsView {
             ))
             .child(memory)
             .child(mcp)
+            .child(plugins)
             .into_any_element()
     }
 }

@@ -223,7 +223,7 @@ Don't change anything else on this machine beyond what the install needs."
 }
 
 /// The configured `claude` agent's command, resolved on the agent `PATH`.
-fn claude(state: &State) -> Result<PathBuf, McpError> {
+pub(crate) fn claude(state: &State) -> Result<PathBuf, McpError> {
     let command = state
         .sessions
         .agents()

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Visual check of Settings → Claude under Xvfb, against a throwaway daemon
 # whose HOME holds a Claude folder (CLAUDE.md, a project's memories) and a
-# .claude.json with MCP servers; a fake `claude` answers `mcp list`.
+# .claude.json with MCP servers; a fake `claude` answers `mcp list` and
+# `plugin list --json` / `plugin enable|disable` (three plugins: one with
+# load errors and a note, one at project scope).
 #
 # usage: scripts/claude-shot.sh [OUT_DIR]     (default: ./shots/claude)
 #
@@ -105,9 +107,32 @@ cat >"$HOME/.claude.json" <<'EOF'
   "figma": {"type": "http", "url": "https://mcp.figma.com/mcp", "headers": {"Authorization": "Bearer x"}}
 }}
 EOF
-cat >"$TMP/bin/claude" <<'EOF'
+PLUG="$HOME/.claude/plugins/cache/acme-tools"
+mkdir -p "$PLUG/formatter/1.4.0/.claude-plugin" "$PLUG/broken-hooks/0.2.1/.claude-plugin"
+cat >"$PLUG/formatter/1.4.0/.claude-plugin/plugin.json" <<'EOF'
+{"name": "formatter", "displayName": "Code Formatter", "description": "Formats code on save and adds a /format command."}
+EOF
+cat >"$PLUG/broken-hooks/0.2.1/.claude-plugin/plugin.json" <<'EOF'
+{"name": "broken-hooks", "description": "Hooks that run the test suite before every commit."}
+EOF
+cat >"$TMP/bin/claude" <<EOF
 #!/bin/sh
+PLUG="$PLUG"
+STATE="$TMP/plugin-off"
+EOF
+cat >>"$TMP/bin/claude" <<'EOF'
 case "$1 $2" in
+  "plugin list")
+    E=true; [ -f "$STATE" ] && E=false
+    cat <<JSON
+[{"id":"formatter@acme-tools","version":"1.4.0","scope":"user","enabled":$E,"installPath":"$PLUG/formatter/1.4.0","hasUserConfig":true,"mcpServers":{"formatter-lsp":{"command":"node"}}},
+ {"id":"broken-hooks@acme-tools","version":"0.2.1","scope":"user","enabled":false,"installPath":"$PLUG/broken-hooks/0.2.1","errors":["hooks/hooks.json: Unexpected token } in JSON at position 112"],"notes":["Disabled after failing to load"]},
+ {"id":"team-rules@corp","version":"3.0.0","scope":"project","enabled":true,"installPath":""}]
+JSON
+    ;;
+  "plugin disable") touch "$STATE"; echo '{"command":"disable","outcome":"success","message":"Disabled"}' ;;
+  "plugin enable") rm -f "$STATE"; echo '{"command":"enable","outcome":"success","message":"Enabled"}' ;;
+  "plugin update") echo '{"command":"update","outcome":"failure","message":"Marketplace acme-tools is unreachable","failureCode":"fetch_failed"}'; exit 1 ;;
   "mcp list")
     echo "Checking MCP server health…"; echo
     echo "context7: npx -y @upstash/context7-mcp - ✔ Connected"
@@ -189,3 +214,9 @@ sleep 1
 click 916 617               # Check health (after the scroll)
 sleep 3
 shot 03-claude-mcp.png
+scroll_down 20
+sleep 2
+shot 04-claude-plugins.png
+click 1052 764              # Code Formatter's switch: disable it
+sleep "$WAIT"
+shot 05-claude-plugin-disabled.png
