@@ -867,6 +867,37 @@ pub enum ClientMsg {
         id: String,
         accept_command: Option<String>,
     },
+    // ---- Claude setup profiles (protocol 38) ----
+    /// This host's Claude setup as a [`ClaudeProfile`]: user-scope
+    /// marketplaces, plugins (non-sensitive options), MCP servers and,
+    /// when `include_instructions`, the global `CLAUDE.md`. MCP env and
+    /// header values only when `include_secrets`. Replies
+    /// [`ServerMsg::ClaudeProfileExported`].
+    ExportClaudeProfile {
+        include_secrets: bool,
+        include_instructions: bool,
+    },
+    /// How `profile` compares with this host, item by item. Replies
+    /// [`ServerMsg::ClaudeProfilePreview`].
+    PreviewClaudeProfile {
+        profile: Box<ClaudeProfile>,
+    },
+    /// Apply the `selected` items of `profile`: marketplace adds, plugin
+    /// installs, options, enable / disable, MCP servers, then `CLAUDE.md`
+    /// (`instructions_mode` when this host's differs). Never removes
+    /// anything, except this host's `CLAUDE.md` text with
+    /// [`ClaudeInstructionsMode::Replace`]. `secrets` fill (or override)
+    /// secret values; `accept_commands` are the `sha256`s of marketplace
+    /// install commands the user accepted. Replies
+    /// [`ServerMsg::ClaudeProfileApplied`]; items already here are
+    /// skipped, so it can be sent again after a consent.
+    ApplyClaudeProfile {
+        profile: Box<ClaudeProfile>,
+        secrets: Vec<ClaudeProfileSecretValue>,
+        selected: Vec<ClaudeProfileItemRef>,
+        instructions_mode: ClaudeInstructionsMode,
+        accept_commands: Vec<String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1144,6 +1175,12 @@ pub enum ServerMsg {
         command: String,
         sha256: String,
     },
+    /// Reply to [`ClientMsg::ExportClaudeProfile`] (protocol 38).
+    ClaudeProfileExported(Box<ClaudeProfileExport>),
+    /// Reply to [`ClientMsg::PreviewClaudeProfile`] (protocol 38).
+    ClaudeProfilePreview(Box<ClaudeProfilePreview>),
+    /// Reply to [`ClientMsg::ApplyClaudeProfile`] (protocol 38).
+    ClaudeProfileApplied(Box<ClaudeProfileApplied>),
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -1605,6 +1642,230 @@ pub struct ClaudeAvailablePlugin {
     /// Empty when the marketplace doesn't say.
     pub version: String,
     pub install_count: Option<u64>,
+}
+
+/// The [`ClaudeProfile::version`] this build writes.
+pub const CLAUDE_PROFILE_VERSION: u32 = 1;
+
+/// A portable Claude setup (protocol 38): a `*.vibe-claude.json` file
+/// (`*.secrets.vibe-claude.json` when [`Self::includes_secrets`]). Every
+/// field has a default so hand-edited files still read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeProfile {
+    /// [`CLAUDE_PROFILE_VERSION`] when written.
+    pub version: u32,
+    /// Where it came from (the exporting host), for the `CLAUDE.md`
+    /// append marker.
+    pub name: String,
+    pub marketplaces: Vec<ClaudeProfileMarketplace>,
+    pub plugins: Vec<ClaudeProfilePlugin>,
+    pub mcp_servers: Vec<ClaudeProfileMcpServer>,
+    /// The global `CLAUDE.md`'s text; `None` when left out or absent.
+    pub instructions: Option<String>,
+    /// The secrets this file doesn't carry: the importer asks for them.
+    pub missing_secrets: Vec<ClaudeProfileSecret>,
+    /// The MCP servers' env and header values are in it.
+    pub includes_secrets: bool,
+}
+
+/// A marketplace of a [`ClaudeProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeProfileMarketplace {
+    pub name: String,
+    /// What `claude plugin marketplace add` takes: `owner/repo`, a git
+    /// URL, a path...
+    pub source: String,
+    /// `github`, `git`, `directory`... as listed; for display.
+    pub kind: String,
+}
+
+/// A plugin of a [`ClaudeProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeProfilePlugin {
+    /// `<plugin>@<marketplace>`.
+    pub id: String,
+    pub enabled: bool,
+    /// Its configured non-sensitive `userConfig` values, as text.
+    pub config: std::collections::BTreeMap<String, String>,
+}
+
+/// A user-scope MCP server of a [`ClaudeProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeProfileMcpServer {
+    pub name: String,
+    /// `stdio`, `http` or `sse`.
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    /// Its environment variables; values only with secrets.
+    pub env: Vec<ClaudeProfileValue>,
+    /// Its HTTP headers; values only with secrets.
+    pub headers: Vec<ClaudeProfileValue>,
+}
+
+/// A named value that is only carried with secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeProfileValue {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+/// What a secret belongs to.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeSecretKind {
+    /// A plugin's sensitive `userConfig` option (never exported).
+    #[default]
+    PluginOption,
+    /// An MCP server's environment variable.
+    McpEnv,
+    /// An MCP server's HTTP header.
+    McpHeader,
+}
+
+/// A secret a [`ClaudeProfile`] doesn't carry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeProfileSecret {
+    pub kind: ClaudeSecretKind,
+    /// The plugin id or MCP server name.
+    pub owner: String,
+    /// The option key, env var or header name.
+    pub key: String,
+    /// What it is (the option's title and description); may be empty.
+    pub description: String,
+}
+
+/// A secret's value given to [`ClientMsg::ApplyClaudeProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfileSecretValue {
+    pub kind: ClaudeSecretKind,
+    pub owner: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// What [`ClientMsg::ExportClaudeProfile`] built.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfileExport {
+    pub profile: ClaudeProfile,
+    /// What couldn't be read (a plugin's options with an older Claude
+    /// Code...): the profile is still usable without it.
+    pub warnings: Vec<String>,
+}
+
+/// The kind of a profile item.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeProfileKind {
+    #[default]
+    Marketplace,
+    Plugin,
+    McpServer,
+    /// The global `CLAUDE.md` (its name is empty).
+    Instructions,
+}
+
+/// One item of a profile, by kind and name (`id` for plugins).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ClaudeProfileItemRef {
+    pub kind: ClaudeProfileKind,
+    pub name: String,
+}
+
+/// How a profile item compares with the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeProfileStatus {
+    /// Not on this host.
+    #[default]
+    New,
+    /// Already here, the same.
+    Same,
+    /// Here, but set up differently.
+    Differs,
+    /// Can't be set up here (a path that doesn't exist on this host...).
+    WontWork,
+}
+
+/// One row of [`ClaudeProfilePreview`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfileItem {
+    pub item: ClaudeProfileItemRef,
+    pub status: ClaudeProfileStatus,
+    /// What differs, or why it won't work; may be empty.
+    pub detail: String,
+}
+
+/// Reply to [`ClientMsg::PreviewClaudeProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfilePreview {
+    /// Marketplaces, plugins, MCP servers, then the instructions.
+    pub items: Vec<ClaudeProfileItem>,
+    /// What couldn't be read on this host.
+    pub warnings: Vec<String>,
+}
+
+/// What to do with a host `CLAUDE.md` that differs from the profile's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeInstructionsMode {
+    /// Add the profile's text below the host's, under a
+    /// `<!-- from <profile> -->` marker.
+    #[default]
+    Append,
+    /// Replace the host's text with the profile's.
+    Replace,
+}
+
+/// How applying one item went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeProfileOutcome {
+    #[default]
+    Done,
+    /// Already here: nothing to do.
+    Skipped,
+    Failed,
+    /// Its marketplace wants to run a command first (see
+    /// [`ClaudeProfileApplied::needs_consent`]).
+    NeedsConsent,
+}
+
+/// One line of [`ClaudeProfileApplied`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfileResult {
+    pub item: ClaudeProfileItemRef,
+    pub outcome: ClaudeProfileOutcome,
+    pub message: String,
+}
+
+/// A plugin install waiting for the user to accept its marketplace's
+/// command (like [`ServerMsg::ClaudePluginNeedsConsent`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfileConsent {
+    pub id: String,
+    pub command: String,
+    pub sha256: String,
+}
+
+/// Reply to [`ClientMsg::ApplyClaudeProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProfileApplied {
+    /// In the order they ran.
+    pub results: Vec<ClaudeProfileResult>,
+    /// Installs that paused: accept their commands and apply again.
+    pub needs_consent: Vec<ClaudeProfileConsent>,
 }
 
 /// A server to add with [`ClientMsg::AddMcpServer`].
