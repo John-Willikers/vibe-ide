@@ -1462,6 +1462,51 @@ pub struct ClaudePluginInfo {
     pub mcp_servers: Vec<String>,
 }
 
+/// Claude Code's plugin marketplaces (protocol 36). See
+/// [`ClientMsg::ListClaudeMarketplaces`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeMarketplaceList {
+    /// By name.
+    pub marketplaces: Vec<ClaudeMarketplace>,
+    /// `claude plugin marketplace list --json` failed.
+    pub error: Option<String>,
+}
+
+/// One marketplace of `claude plugin marketplace list --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeMarketplace {
+    pub name: String,
+    /// `github`, `git`, `directory`, `url`...
+    pub source: String,
+    /// The repository (`owner/repo`), URL or path it comes from.
+    pub location: String,
+    /// Where Claude keeps its copy.
+    pub install_location: String,
+}
+
+/// The plugins the marketplaces offer that aren't installed (protocol
+/// 36). See [`ClientMsg::ListAvailableClaudePlugins`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeAvailableList {
+    /// By id.
+    pub plugins: Vec<ClaudeAvailablePlugin>,
+    pub error: Option<String>,
+}
+
+/// One entry of `claude plugin list --json --available`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeAvailablePlugin {
+    /// `<plugin>@<marketplace>`, what [`ClientMsg::InstallClaudePlugin`]
+    /// takes.
+    pub id: String,
+    pub name: String,
+    pub marketplace: String,
+    pub description: String,
+    /// Empty when the marketplace doesn't say.
+    pub version: String,
+    pub install_count: Option<u64>,
+}
+
 /// A server to add with [`ClientMsg::AddMcpServer`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSpec {
