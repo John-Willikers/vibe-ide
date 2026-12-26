@@ -135,6 +135,31 @@ impl Workspace {
         self.sync_center_follow(cx);
     }
 
+    /// The user moved the center themselves (to `target`'s diff, or
+    /// elsewhere when `None`): the selected session's Follow pauses unless
+    /// that is the file it shows anyway.
+    pub(super) fn follow_user_moved(
+        &mut self,
+        target: Option<&DiffTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(f) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.follow.get_mut(id))
+        else {
+            return;
+        };
+        let path = match target {
+            Some(DiffTarget::File(p)) => Some(p.as_str()),
+            Some(DiffTarget::All) | None => None,
+        };
+        if f.user_moved(path) {
+            self.sync_center_follow(cx);
+            cx.notify();
+        }
+    }
+
     /// The session is gone: so is its follow state.
     pub(super) fn forget_follow(&mut self, id: &str) {
         self.follow.remove(id);

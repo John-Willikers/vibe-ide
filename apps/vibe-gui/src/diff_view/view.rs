@@ -100,6 +100,9 @@ pub enum DiffViewEvent {
     OpenFile(String),
     /// Switch to this file's own diff tab (from "All changes").
     FocusFile(String),
+    /// The user scrolled a followed view up or down (Follow pauses). Only
+    /// sent while [`DiffView::set_follow`] is on.
+    UserScrolled,
 }
 
 enum Load {
@@ -774,6 +777,10 @@ impl DiffView {
         } else if ev.modifiers.shift {
             d.y
         } else {
+            // A vertical wheel: the list scrolls it (not stopped here).
+            if self.follow && !d.y.is_zero() {
+                cx.emit(DiffViewEvent::UserScrolled);
+            }
             return;
         };
         self.scroll_h(-dx, cx);
@@ -793,6 +800,9 @@ impl DiffView {
         let next = y(-off.y, page, max).clamp(px(0.), max);
         h.set_offset(point(off.x, -next));
         self.pending_top = None;
+        if self.follow {
+            cx.emit(DiffViewEvent::UserScrolled);
+        }
         cx.notify();
     }
 

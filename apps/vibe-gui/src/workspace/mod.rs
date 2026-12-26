@@ -722,6 +722,11 @@ impl Workspace {
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id.as_str()) && !matches!(self.center, Center::Session)
+        {
+            // Back to the console or chat from a diff: Follow pauses.
+            self.follow_user_moved(None, cx);
+        }
         if let Some(v) = self.session_views.get(&id) {
             v.update(cx, |v, cx| v.request_focus(cx));
         }
@@ -791,6 +796,7 @@ impl Workspace {
             return;
         };
         if !matches!(self.center, Center::Session) {
+            self.follow_user_moved(None, cx);
             self.center = Center::Session;
         }
         v.update(cx, |v, cx| {
@@ -820,6 +826,9 @@ impl Workspace {
         else {
             return;
         };
+        if !matches!(self.center, Center::Session) {
+            self.follow_user_moved(None, cx);
+        }
         self.center = Center::Session;
         v.update(cx, |v, cx| {
             if start {

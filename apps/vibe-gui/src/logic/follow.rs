@@ -161,6 +161,21 @@ impl Follow {
         Some(path)
     }
 
+    /// The user went to `target` themselves (a tab click, the explorer,
+    /// back to the console...; `None`: not a file's diff, e.g. a scroll
+    /// or the session panel): On pauses, unless `target` is the file
+    /// Follow is showing anyway. True when that paused it.
+    pub fn user_moved(&mut self, target: Option<&str>) -> bool {
+        if self.state != FollowState::On
+            || target.is_some_and(|t| self.current.as_deref() == Some(t))
+        {
+            return false;
+        }
+        self.state = FollowState::Paused;
+        self.pending = None;
+        true
+    }
+
     /// The file Follow last opened, if any.
     pub fn current(&self) -> Option<&str> {
         self.current.as_deref()
@@ -283,6 +298,35 @@ mod tests {
             Step::Nothing
         );
         assert_eq!(f.on_timer(t + FOLLOW_DEBOUNCE), None);
+    }
+
+    #[test]
+    fn looking_elsewhere_pauses_until_resumed() {
+        let t = Instant::now();
+        let mut f = on();
+        assert_eq!(f.on_write("a.rs".into(), t), Step::Open("a.rs".into()));
+        // Clicking the tab Follow is showing is no move.
+        assert!(!f.user_moved(Some("a.rs")));
+        assert_eq!(f.state(), FollowState::On);
+        // A write queues, then the user clicks another tab: paused, and
+        // the queued write never opens.
+        f.on_write("b.rs".into(), t + Duration::from_millis(10));
+        assert!(f.user_moved(Some("c.rs")));
+        assert_eq!(f.state(), FollowState::Paused);
+        assert_eq!(f.on_timer(t + FOLLOW_DEBOUNCE), None);
+        let later = t + FOLLOW_DEBOUNCE * 2;
+        assert_eq!(f.on_write("d.rs".into(), later), Step::Nothing);
+        assert!(!f.user_moved(None), "already paused");
+        // The toggle resumes; the next write opens, even the old file.
+        assert_eq!(f.toggle(), FollowState::On);
+        assert_eq!(f.on_write("a.rs".into(), later), Step::Open("a.rs".into()));
+        // A scroll (no target) pauses too.
+        assert!(f.user_moved(None));
+        assert_eq!(f.state(), FollowState::Paused);
+        // Off stays off.
+        let mut off = Follow::default();
+        assert!(!off.user_moved(Some("x.rs")));
+        assert_eq!(off.state(), FollowState::Off);
     }
 
     #[test]

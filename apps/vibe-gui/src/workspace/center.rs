@@ -146,7 +146,9 @@ impl Workspace {
 
     /// A file tab: the diff of `target` in the selected session (images:
     /// the before / after viewer).
+    /// The user's pick: pauses Follow (unless it is the file followed).
     pub(super) fn open_diff(&mut self, target: DiffTarget, cx: &mut Context<Self>) {
+        self.follow_user_moved(Some(&target), cx);
         self.show_diff(target, true, cx);
     }
 
@@ -191,6 +193,11 @@ impl Workspace {
             let sid = view.read(cx).session_id().to_string();
             match ev {
                 DiffViewEvent::Close => this.close_file(cx),
+                DiffViewEvent::UserScrolled => {
+                    if this.selected.as_deref() == Some(sid.as_str()) {
+                        this.follow_user_moved(None, cx);
+                    }
+                }
                 DiffViewEvent::FocusFile(path) => {
                     this.open_diff(DiffTarget::File(path.clone()), cx)
                 }
@@ -222,6 +229,7 @@ impl Workspace {
         if s.issues.is_empty() {
             return;
         }
+        self.follow_user_moved(None, cx);
         if let Center::Plan(v) = &self.center
             && v.read(cx).session_id() == s.id
         {
@@ -313,6 +321,7 @@ impl Workspace {
 
     /// Back to the session panel, with keyboard focus in its terminal.
     pub(super) fn close_file(&mut self, cx: &mut Context<Self>) {
+        self.follow_user_moved(None, cx);
         self.center = Center::Session;
         if let Some(v) = self
             .selected
