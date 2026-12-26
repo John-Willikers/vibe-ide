@@ -15,6 +15,7 @@ mod claude_marketplaces;
 mod claude_mcp;
 mod claude_memory;
 mod claude_plugins;
+mod claude_profile;
 mod keys;
 mod plugins;
 mod setup;
