@@ -96,6 +96,29 @@ pub fn record_activity(
     moved
 }
 
+/// The file tab row's order: files being written right now first, then
+/// by when the GUI last saw them change (newest first), then path order
+/// ([`sorted_files`]'s) for ties, such as everything already changed when
+/// the GUI connected.
+pub fn tab_order<'a>(
+    files: &'a [ChangedFile],
+    editing: &[String],
+    activity: &ActivityMap,
+) -> Vec<&'a ChangedFile> {
+    let mut v = sorted_files(files);
+    // Stable: equal keys keep the path order.
+    v.sort_by(|a, b| {
+        let key = |f: &ChangedFile| {
+            (
+                !editing.contains(&f.path),
+                std::cmp::Reverse(activity.get(&f.path).and_then(|x| x.last_changed_at)),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    v
+}
+
 /// `("src/ui", "main.rs")` for `"src/ui/main.rs"`; the dir is `""` at the
 /// root. A trailing slash is ignored.
 pub fn split_path(path: &str) -> (&str, &str) {
@@ -293,6 +316,81 @@ mod tests {
         // `b` is reverted: dropped.
         assert!(record_activity(&mut act, &[stamped("a", 3)], false, t2));
         assert!(!act.contains_key("b"));
+    }
+
+    fn order<'a>(files: &'a [ChangedFile], editing: &[&str], act: &ActivityMap) -> Vec<&'a str> {
+        let editing: Vec<String> = editing.iter().map(|s| s.to_string()).collect();
+        tab_order(files, &editing, act)
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn tab_order_without_activity_is_path_order() {
+        let files = vec![stamped("b.rs", 1), stamped("A.rs", 1), stamped("c.rs", 1)];
+        let mut act = ActivityMap::new();
+        record_activity(&mut act, &files, true, Instant::now());
+        assert_eq!(order(&files, &[], &act), ["A.rs", "b.rs", "c.rs"]);
+        assert_eq!(
+            order(&files, &[], &ActivityMap::new()),
+            ["A.rs", "b.rs", "c.rs"]
+        );
+    }
+
+    #[test]
+    fn tab_order_recent_first_then_path() {
+        let t0 = Instant::now();
+        let files = vec![
+            stamped("a", 1),
+            stamped("b", 1),
+            stamped("c", 1),
+            stamped("d", 1),
+        ];
+        let mut act = ActivityMap::new();
+        record_activity(&mut act, &files, true, t0);
+        let files = vec![
+            stamped("a", 1),
+            stamped("b", 2),
+            stamped("c", 1),
+            stamped("d", 1),
+        ];
+        record_activity(&mut act, &files, false, t0 + Duration::from_secs(1));
+        let files = vec![
+            stamped("a", 1),
+            stamped("b", 2),
+            stamped("c", 1),
+            stamped("d", 2),
+        ];
+        record_activity(&mut act, &files, false, t0 + Duration::from_secs(2));
+        assert_eq!(order(&files, &[], &act), ["d", "b", "a", "c"]);
+    }
+
+    #[test]
+    fn tab_order_editing_first() {
+        let t0 = Instant::now();
+        let files = vec![stamped("a", 1), stamped("b", 1), stamped("c", 1)];
+        let mut act = ActivityMap::new();
+        record_activity(&mut act, &files, true, t0);
+        let files = vec![stamped("a", 1), stamped("b", 1), stamped("c", 2)];
+        record_activity(&mut act, &files, false, t0 + Duration::from_secs(1));
+        // `b` is being written: before the newer `c`.
+        assert_eq!(order(&files, &["b"], &act), ["b", "c", "a"]);
+        // Two being written: recency between them.
+        assert_eq!(order(&files, &["b", "c"], &act), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn tab_order_ties_are_stable() {
+        let t = Instant::now();
+        let files = vec![stamped("z", 1), stamped("m", 1), stamped("a", 1)];
+        let mut act = ActivityMap::new();
+        // All three appear together after the first listing: same time.
+        record_activity(&mut act, &[], true, t);
+        record_activity(&mut act, &files, false, t);
+        for _ in 0..3 {
+            assert_eq!(order(&files, &[], &act), ["a", "m", "z"]);
+        }
     }
 
     #[test]
