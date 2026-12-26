@@ -16,6 +16,8 @@ pub struct ToolSummary {
     pub file: Option<String>,
     /// A sub-agent's type (`Task`/`Agent` calls), for the badge.
     pub agent: Option<String>,
+    /// What the call does, as a step ("Run tests", "Reading main.rs").
+    pub step: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +53,9 @@ pub fn summarize(name: &str, input_json: &str, worktree: &str) -> ToolSummary {
         detail: String::new(),
         file: None,
         agent: None,
+        step: String::new(),
     };
+    let description = field("description").map(|d| first_line(&d)).filter(|d| !d.is_empty());
     match name {
         "Bash" | "BashOutput" | "KillShell" | "KillBash" => {
             s.kind = ToolKind::Shell;
@@ -133,7 +137,58 @@ pub fn summarize(name: &str, input_json: &str, worktree: &str) -> ToolSummary {
         }
     }
     s.detail = clip(&first_line(&s.detail), MAX_DETAIL);
+    s.step = clip(&step(name, &s, description, field("url")), MAX_STEP);
     s
+}
+
+/// Longest step line kept (characters).
+const MAX_STEP: usize = 120;
+
+/// The step line for a call: Claude's own description where it gives one,
+/// else a phrase built from the summary.
+fn step(name: &str, s: &ToolSummary, description: Option<String>, url: Option<String>) -> String {
+    let or_title = |text: String| if text.is_empty() { s.title.clone() } else { text };
+    let on = |verb: &str| match s.detail.is_empty() {
+        true => s.title.clone(),
+        false => format!("{verb} {}", file_name(&s.detail)),
+    };
+    match name {
+        "Bash" | "BashOutput" | "KillShell" | "KillBash" | "Task" | "Agent" => {
+            description.unwrap_or_else(|| or_title(s.detail.clone()))
+        }
+        "Read" => on("Reading"),
+        "Write" => on("Writing"),
+        "Edit" | "MultiEdit" | "NotebookEdit" => on("Editing"),
+        "Grep" | "Glob" => match s.detail.split("  in ").next().unwrap_or_default() {
+            "" => s.title.clone(),
+            pattern => format!("Searching for {pattern}"),
+        },
+        "LS" => on("Listing"),
+        "WebSearch" => match s.detail.is_empty() {
+            true => s.title.clone(),
+            false => format!("Searching the web for {}", s.detail),
+        },
+        "WebFetch" => match url.as_deref().map(host) {
+            Some(h) if !h.is_empty() => format!("Fetching {h}"),
+            _ => s.title.clone(),
+        },
+        "TodoWrite" => "Updating todos".into(),
+        _ => s.title.clone(),
+    }
+}
+
+/// The last component of a path (either separator).
+fn file_name(path: &str) -> &str {
+    let path = path.trim_end_matches(['/', '\\']);
+    path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(path)
+}
+
+/// The host of a URL ("https://x.dev/a" -> "x.dev").
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    host.rsplit_once('@').map_or(host, |(_, h)| h)
 }
 
 /// `path` relative to `root` when inside it (either separator).
@@ -358,6 +413,61 @@ mod tests {
         assert_eq!(truncate_lines("a\nb\nc\n", 2), ("a\nb", true));
         assert_eq!(truncate_lines("a\nb\n", 2), ("a\nb", false));
         assert_eq!(truncate_lines("", 2), ("", false));
+    }
+
+    #[test]
+    fn steps_per_tool_kind() {
+        let step = |name: &str, input: &str| summarize(name, input, WT).step;
+        assert_eq!(
+            step("Bash", r#"{"command":"cargo test","description":"Run tests"}"#),
+            "Run tests"
+        );
+        assert_eq!(step("Bash", r#"{"command":"ls -la\npwd"}"#), "ls -la …");
+        assert_eq!(step("Bash", "{}"), "Bash");
+        assert_eq!(
+            step("Task", r#"{"description":"Find callers","prompt":"p"}"#),
+            "Find callers"
+        );
+        assert_eq!(step("Agent", r#"{"prompt":"Look around"}"#), "Look around");
+        assert_eq!(
+            step("Read", &format!(r#"{{"file_path":"{WT}/src/main.rs"}}"#)),
+            "Reading main.rs"
+        );
+        assert_eq!(
+            step("Edit", &format!(r#"{{"file_path":"{WT}/src/ui/chrome.rs"}}"#)),
+            "Editing chrome.rs"
+        );
+        assert_eq!(
+            step("MultiEdit", r#"{"file_path":"C:\\wt\\a.rs"}"#),
+            "Editing a.rs"
+        );
+        assert_eq!(step("Write", r#"{"file_path":"/etc/hosts"}"#), "Writing hosts");
+        assert_eq!(step("Write", "{}"), "Write");
+        assert_eq!(
+            step("Grep", &format!(r#"{{"pattern":"fn main","path":"{WT}/src"}}"#)),
+            "Searching for fn main"
+        );
+        assert_eq!(step("Glob", r#"{"pattern":"**/*.rs"}"#), "Searching for **/*.rs");
+        assert_eq!(
+            step("WebSearch", r#"{"query":"gpui list"}"#),
+            "Searching the web for gpui list"
+        );
+        assert_eq!(
+            step("WebFetch", r#"{"url":"https://x.dev/docs?a=1","prompt":"p"}"#),
+            "Fetching x.dev"
+        );
+        assert_eq!(step("WebFetch", "{}"), "WebFetch");
+        assert_eq!(step("TodoWrite", r#"{"todos":[]}"#), "Updating todos");
+        assert_eq!(
+            step("mcp__github__create_issue", r#"{"title":"Bug"}"#),
+            "github · create_issue"
+        );
+        assert_eq!(step("Mystery", r#"{"what":"it"}"#), "Mystery");
+        // Cut JSON still has a description.
+        assert_eq!(
+            step("Bash", r#"{"description":"Build it","command":"make al"#),
+            "Build it"
+        );
     }
 
     #[test]

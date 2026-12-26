@@ -65,6 +65,12 @@ fn result(tid: &str, err: bool, out: &str, parent: Option<&str>) -> ChatEvent {
         parent_tool_use_id: parent.map(Into::into),
     }
 }
+fn summary(tid: &str, t: &str) -> ChatEvent {
+    ChatEvent::ToolSummary {
+        tool_use_id: tid.into(),
+        text: t.into(),
+    }
+}
 fn end(id: &str) -> ChatEvent {
     ChatEvent::AssistantEnd { id: id.into() }
 }
@@ -125,6 +131,7 @@ pub fn first_turn() -> Vec<ChatEvent> {
             "running 3 tests\ntest parse_config::includes ... FAILED\ntest parse_config::defaults ... ok\ntest parse_config::env ... ok\n\nfailures:\n\n---- parse_config::includes stdout ----\nthread 'parse_config::includes' panicked at crates/vibe-config/src/lib.rs:212:9:\nassertion `left == right` failed\n  left: \"C:\\\\repo\\\\cfg/base.toml\"\n right: \"C:\\\\repo\\\\cfg\\\\base.toml\"\n\nfailures:\n    parse_config::includes\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored",
             None,
         ),
+        summary("t-bash1", "1 of 3 failed: includes mixes / and \\ in the path"),
         text("m1", "A separator mismatch. Let me have a look at how includes are resolved."),
         tool(
             "m1",
@@ -185,6 +192,12 @@ pub fn first_turn() -> Vec<ChatEvent> {
             num_turns: 7,
             text: String::new(),
         }),
+        // Summaries of the last batch land after the turn; the sub-agent's
+        // Read never got one.
+        summary("t-grep", "Found 1 string-built path in lib.rs:198"),
+        summary("t-task", "Traced include paths to format! at lib.rs:198"),
+        summary("t-edit", "Replaced format! with dir.join(name)"),
+        summary("t-bash2", "All 14 config tests passed"),
     ]
 }
 
@@ -259,6 +272,11 @@ mod tests {
         let task = t.tool("t-task").unwrap();
         assert_eq!(task.children, ["s1"]);
         assert_eq!(t.sub_steps("t-task"), 4);
+        assert_eq!(
+            t.tool("t-bash2").unwrap().summary.as_deref(),
+            Some("All 14 config tests passed")
+        );
+        assert_eq!(t.tool("t-read-sub").unwrap().summary, None);
         assert!(t.is_running());
         assert!(t.tool("t-write").unwrap().is_running());
         assert!(t.message("m2").unwrap().streaming);

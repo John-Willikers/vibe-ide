@@ -460,31 +460,55 @@ impl ChatView {
             (None, false) => (Spinner::new().small().into_any_element(), "Running"),
         };
         let toggle_key = key.clone();
-        let detail: AnyElement = match s.file.clone() {
-            Some(path) => div()
-                .id(SharedString::from(format!("tool-file-{}", call.id)))
-                .min_w_0()
-                .truncate()
-                .font_family(mono())
-                .text_xs()
+        // The step line ("Run tests…" while it runs); the raw command or
+        // path is in its tooltip and in the expanded card.
+        let step: SharedString = if call.is_running() && !s.step.ends_with('…') {
+            format!("{}…", s.step).into()
+        } else {
+            s.step.clone().into()
+        };
+        let tip: SharedString = if s.detail.is_empty() || s.detail == s.step {
+            s.title.clone().into()
+        } else {
+            format!("{}: {}", s.title, s.detail).into()
+        };
+        let step_el = div()
+            .id(SharedString::from(format!("tool-step-{}", call.id)))
+            .min_w_0()
+            .truncate()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .child(step);
+        let step_el: AnyElement = match s.file.clone() {
+            Some(path) => step_el
                 .text_color(theme.link)
-                .cursor_pointer()
                 .hover(|st| st.underline())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(ChatViewEvent::OpenDiff(path.clone()))
                 }))
-                .child(s.detail.clone())
                 .into_any_element(),
-            None => div()
-                .min_w_0()
-                .truncate()
-                .font_family(mono())
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(s.detail.clone())
-                .into_any_element(),
+            None => step_el.into_any_element(),
         };
+        let line = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1p5()
+            .child(step_el)
+            .when_some(call.summary.clone(), |el, summary| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("— {summary}")),
+                )
+            });
         let header =
             h_flex()
                 .id(key.clone())
@@ -508,14 +532,7 @@ impl ChatView {
                     .text_color(theme.muted_foreground),
                 )
                 .child(tool_icon(s.kind).small().text_color(theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(s.title.clone()),
-                )
-                .child(div().flex_1().min_w_0().child(detail))
+                .child(line)
                 .when_some(s.agent.clone(), |el, agent| {
                     el.child(
                         div()

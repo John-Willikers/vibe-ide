@@ -106,6 +106,8 @@ pub struct ToolCall {
     pub result: Option<ToolOutcome>,
     /// The turn ended before a result came (interrupted, or the process died).
     pub abandoned: bool,
+    /// A one-line summary of the result, once the daemon has made one.
+    pub summary: Option<String>,
     /// Sub-agent messages run by this call, in order (Task/Agent).
     pub children: Vec<String>,
     /// Top-level row this call is drawn in.
@@ -353,6 +355,7 @@ impl Transcript {
                         parent: None,
                         result: None,
                         abandoned: false,
+                        summary: None,
                         children: Vec::new(),
                         row,
                     });
@@ -413,6 +416,12 @@ impl Transcript {
                 }
                 _ => self.plan_row = Some(self.push_row(Row::Plan(entries))),
             },
+            ChatEvent::ToolSummary { tool_use_id, text } => {
+                if let Some(t) = self.tools.get_mut(&tool_use_id) {
+                    t.summary = Some(text).filter(|s| !s.trim().is_empty());
+                    self.dirty.insert(t.row);
+                }
+            }
         }
     }
 
@@ -771,6 +780,28 @@ mod tests {
         assert!(!m.streaming);
         assert!(t.tool("t1").unwrap().is_running());
         assert!(t.is_running());
+    }
+
+    #[test]
+    fn tool_summaries_attach_to_their_call() {
+        let summary = |tid: &str, t: &str| ChatEvent::ToolSummary {
+            tool_use_id: tid.into(),
+            text: t.into(),
+        };
+        let t = Transcript::from_events(&[
+            user("u1", "hi"),
+            start("m1", None),
+            tool("m1", "t1", "Bash", None),
+            result("t1", false),
+            end("m1"),
+            turn(None, false),
+            summary("t1", "41 passed, 2 failed"),
+            summary("t9", "unknown call: ignored"),
+        ]);
+        assert_eq!(t.tool("t1").unwrap().summary.as_deref(), Some("41 passed, 2 failed"));
+        let mut t = t;
+        t.apply(summary("t1", "  "));
+        assert_eq!(t.tool("t1").unwrap().summary, None);
     }
 
     #[test]

@@ -1104,7 +1104,7 @@ fn approx_size(e: &ChatEvent) -> usize {
         ChatEvent::ToolResult { content_text, .. } => content_text.len(),
         ChatEvent::TurnResult(r) => r.text.len(),
         ChatEvent::Error { message } => message.len(),
-        ChatEvent::Status { text } => text.len(),
+        ChatEvent::Status { text } | ChatEvent::ToolSummary { text, .. } => text.len(),
         ChatEvent::Plan { entries } => entries.iter().map(|e| e.content.len() + 8).sum(),
         _ => 0,
     }
