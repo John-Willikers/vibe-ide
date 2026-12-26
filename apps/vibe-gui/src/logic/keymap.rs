@@ -145,6 +145,8 @@ commands! {
     NewFolder = "New folder…", "File", App, "", "", true;
     ExplorerShowMaster = "Explorer: show the main checkout (master)", "View", App, "", "", true;
     ExplorerFollowSession = "Explorer: follow the selected session", "View", App, "", "", true;
+    /// Follow mode: the center pane jumps to each file the agent writes.
+    ToggleFollow = "Follow the agent's edits (on / off)", "View", App, "ctrl-alt-f", "cmd-alt-f", true;
     ToggleVoice = "Start / stop voice input", "Chat", Chat, "ctrl-shift-space", "ctrl-shift-space", false;
     SwitchTheme = "Theme: Switch…", "General", App, "", "", true;
     /// The project's Plan tab (issue planner); again: back to the sessions.

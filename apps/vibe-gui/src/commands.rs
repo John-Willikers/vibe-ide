@@ -66,6 +66,8 @@ actions!(
         NewFolder,
         ExplorerShowMaster,
         ExplorerFollowSession,
+        /// Follow mode on / off (or resume) for the selected session.
+        ToggleFollow,
         /// Pick a theme, previewed while moving through the list.
         SwitchTheme,
         /// The project's Plan tab (issue planner).
@@ -118,6 +120,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::NewFolder => Box::new(NewFolder),
         Command::ExplorerShowMaster => Box::new(ExplorerShowMaster),
         Command::ExplorerFollowSession => Box::new(ExplorerFollowSession),
+        Command::ToggleFollow => Box::new(ToggleFollow),
         Command::ToggleVoice => Box::new(crate::chat::ToggleVoice),
         Command::SwitchTheme => Box::new(SwitchTheme),
         Command::ShowPlan => Box::new(ShowPlan),

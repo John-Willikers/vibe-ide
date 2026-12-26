@@ -68,6 +68,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_user_moved(None, cx);
         let source = ImageSource::File {
             scope: scope.clone(),
             path: path.clone(),

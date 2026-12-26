@@ -604,6 +604,102 @@ pub fn path_label(f: &FileDiff) -> String {
     }
 }
 
+/// One hunk of a file in a layout: the row it starts at (its header, or
+/// the first row after a folded block) and its removed and added lines,
+/// in order (the same in both layouts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HunkKey {
+    pub start: usize,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+impl HunkKey {
+    fn changes(&self) -> (&[String], &[String]) {
+        (&self.removed, &self.added)
+    }
+}
+
+/// The hunks of `f` in `mode` that change something, in order.
+pub fn hunk_keys(f: &FileDiff, mode: DiffMode) -> Vec<HunkKey> {
+    #[derive(Default)]
+    struct Acc {
+        out: Vec<HunkKey>,
+        cur: Option<HunkKey>,
+    }
+    impl Acc {
+        fn flush(&mut self) {
+            if let Some(h) = self.cur.take()
+                && !(h.removed.is_empty() && h.added.is_empty())
+            {
+                self.out.push(h);
+            }
+        }
+        /// One row (a split pair: each of its cells) at layout row `ix`.
+        fn row(&mut self, ix: usize, r: &DiffRow) {
+            match r.kind {
+                RowKind::Collapsed { .. } => return self.flush(),
+                RowKind::HunkHeader => self.flush(),
+                _ => {}
+            }
+            let h = self.cur.get_or_insert_with(|| HunkKey {
+                start: ix,
+                removed: Vec::new(),
+                added: Vec::new(),
+            });
+            match r.kind {
+                RowKind::Added => h.added.push(r.text.clone()),
+                RowKind::Removed => h.removed.push(r.text.clone()),
+                _ => {}
+            }
+        }
+    }
+    let mut acc = Acc::default();
+    match mode {
+        DiffMode::Unified => {
+            for (ix, r) in f.rows.iter().enumerate() {
+                acc.row(ix, r);
+            }
+        }
+        DiffMode::SideBySide => {
+            for (ix, r) in f.split.iter().enumerate() {
+                match r {
+                    SplitRow::Full(r) => acc.row(ix, r),
+                    // Old side first, like the unified layout.
+                    SplitRow::Pair { left, right } => {
+                        for r in left.iter().chain(right.iter()) {
+                            acc.row(ix, r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc.flush();
+    acc.out
+}
+
+/// Where Follow mode scrolls a file's diff: the start row (in `new`'s
+/// rows for `mode`) of the first hunk whose changes `old` (the same file
+/// as last loaded) didn't have, i.e. the most recently changed one. Falls
+/// back to the first hunk when there is nothing to compare with or no
+/// hunk is new; `None` without hunks.
+pub fn newest_hunk(old: Option<&FileDiff>, new: &FileDiff, mode: DiffMode) -> Option<usize> {
+    let hunks = hunk_keys(new, mode);
+    let first = hunks.first().map(|h| h.start);
+    let Some(old) = old else { return first };
+    // The old diff may be in the other layout (a layout toggle since).
+    let seen: Vec<HunkKey> = [DiffMode::Unified, DiffMode::SideBySide]
+        .into_iter()
+        .flat_map(|m| hunk_keys(old, m))
+        .collect();
+    hunks
+        .iter()
+        .find(|h| !seen.iter().any(|o| o.changes() == h.changes()))
+        .map(|h| h.start)
+        .or(first)
+}
+
 /// Status badge text.
 pub fn status_label(status: &FileStatus) -> &'static str {
     match status {
@@ -673,6 +769,92 @@ mod tests {
                 PaintRow::Row { file: 0, ix: 1 },
                 PaintRow::Row { file: 0, ix: 2 },
             ]
+        );
+    }
+
+    fn add(n: u32, t: &str) -> DiffRow {
+        row(RowKind::Added, None, Some(n), t)
+    }
+    fn del(o: u32, t: &str) -> DiffRow {
+        row(RowKind::Removed, Some(o), None, t)
+    }
+
+    #[test]
+    fn hunk_keys_split_on_headers_and_folds() {
+        let h2 = row(RowKind::HunkHeader, None, None, "@@ -9,2 +9,2 @@");
+        let f = file(
+            vec![
+                hunk(),
+                ctx(1, 1),
+                del(2, "old"),
+                add(2, "new"),
+                collapsed_row(3, 3, 5),
+                h2,
+                ctx(9, 9),
+                add(10, "more"),
+                // A hunk with no changes left is no hunk.
+                row(RowKind::HunkHeader, None, None, "@@ -20 +20 @@"),
+                ctx(20, 20),
+            ],
+            vec![],
+        );
+        let keys = hunk_keys(&f, DiffMode::Unified);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].start, 0);
+        assert_eq!(keys[0].removed, ["old"]);
+        assert_eq!(keys[0].added, ["new"]);
+        assert_eq!(keys[1].start, 5);
+        assert_eq!(keys[1].added, ["more"]);
+    }
+
+    #[test]
+    fn newest_hunk_is_the_one_that_changed() {
+        let h2 = || row(RowKind::HunkHeader, None, None, "@@ -9,2 +9,2 @@");
+        let before = file(
+            vec![hunk(), del(1, "a"), add(1, "b"), h2(), add(9, "x")],
+            vec![],
+        );
+        let after = file(
+            vec![
+                hunk(),
+                del(1, "a"),
+                add(1, "b"),
+                h2(),
+                add(9, "x"),
+                add(10, "y"),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            newest_hunk(Some(&before), &after, DiffMode::Unified),
+            Some(3),
+            "the second hunk grew"
+        );
+        // Nothing to compare with, or nothing new: the first hunk.
+        assert_eq!(newest_hunk(None, &after, DiffMode::Unified), Some(0));
+        assert_eq!(
+            newest_hunk(Some(&after), &after, DiffMode::Unified),
+            Some(0)
+        );
+        assert_eq!(
+            newest_hunk(None, &file(vec![], vec![]), DiffMode::Unified),
+            None
+        );
+        // The old diff in the other layout still counts.
+        let pair = |l: Option<DiffRow>, r: Option<DiffRow>| SplitRow::Pair { left: l, right: r };
+        let split_after = file(
+            vec![],
+            vec![
+                SplitRow::Full(hunk()),
+                pair(Some(del(1, "a")), Some(add(1, "b"))),
+                SplitRow::Full(h2()),
+                pair(None, Some(add(9, "x"))),
+                pair(None, Some(add(10, "y"))),
+            ],
+        );
+        assert_eq!(
+            newest_hunk(Some(&before), &split_after, DiffMode::SideBySide),
+            Some(2)
         );
     }
 

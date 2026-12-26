@@ -21,7 +21,8 @@
 //! [`dialogs`], [`chrome`] (header and tab rows), [`merge`] (the
 //! "Ready to merge" panel and the archived-sessions list) and [`planner`]
 //! (the header's Sessions | Plan | Issues switch, see [`crate::plan_view`]:
-//! Plan threads and spikes are sessions too, but never session tabs).
+//! Plan threads and spikes are sessions too, but never session tabs);
+//! [`follow`] is Follow mode (the center tracks the file being written).
 
 mod center;
 mod chrome;
@@ -29,6 +30,7 @@ mod commands;
 mod dialogs;
 mod editor;
 mod explorer;
+mod follow;
 mod merge;
 mod planner;
 mod sessions;
@@ -165,6 +167,11 @@ pub struct Workspace {
     issues: Entity<IssuesView>,
     /// The Actions view (polls while shown, or while a run it saw goes).
     actions: Entity<ActionsView>,
+    /// Follow mode per session (see [`follow`]); a session missing here is
+    /// Off. Never persisted: every session starts Off.
+    follow: HashMap<String, logic::follow::Follow>,
+    /// Follow's debounce timer per session.
+    follow_timers: HashMap<String, Task<()>>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -276,6 +283,8 @@ impl Workspace {
             plan,
             issues,
             actions,
+            follow: HashMap::new(),
+            follow_timers: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -505,6 +514,10 @@ impl Workspace {
         }
         let prev_ids = logic::sessions::tab_ids(&prev);
         self.after_sessions_changed(&prev_ids, cx);
+        let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            self.follow_session_changed(prev.iter().find(|p| p.id == id), &id, cx);
+        }
     }
 
     fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
@@ -533,11 +546,8 @@ impl Workspace {
         let files_moved =
             logic::sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
         let prev_ids = logic::sessions::tab_ids(&self.sessions);
-        let before = self
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.status.clone());
+        let prev = self.sessions.iter().find(|s| s.id == id).cloned();
+        let before = prev.as_ref().map(|s| s.status.clone());
         if !logic::sessions::apply_update(&mut self.sessions, info, &self.project.id) {
             return;
         }
@@ -552,6 +562,9 @@ impl Workspace {
             self.mark_dirty(&id);
         }
         self.after_sessions_changed(&prev_ids, cx);
+        if !ended {
+            self.follow_session_changed(prev.as_ref(), &id, cx);
+        }
     }
 
     /// A session went Idle after working, or started waiting for input:
@@ -677,6 +690,7 @@ impl Workspace {
         }
         self.notices.remove(id);
         self.view_switched.remove(id);
+        self.forget_follow(id);
         self.file_tabs.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
@@ -761,6 +775,11 @@ impl Workspace {
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id.as_str()) && !matches!(self.center, Center::Session)
+        {
+            // Back to the console or chat from a diff: Follow pauses.
+            self.follow_user_moved(None, cx);
+        }
         if let Some(v) = self.session_views.get(&id) {
             v.update(cx, |v, cx| v.request_focus(cx));
         }
@@ -831,6 +850,7 @@ impl Workspace {
             return;
         };
         if !matches!(self.center, Center::Session) {
+            self.follow_user_moved(None, cx);
             self.center = Center::Session;
         }
         v.update(cx, |v, cx| {
@@ -860,6 +880,9 @@ impl Workspace {
         else {
             return;
         };
+        if !matches!(self.center, Center::Session) {
+            self.follow_user_moved(None, cx);
+        }
         self.center = Center::Session;
         v.update(cx, |v, cx| {
             if start {
