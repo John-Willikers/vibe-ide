@@ -1,7 +1,10 @@
 //! Header bar and the two tab rows (sessions, changed files).
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, WeakEntity, div, px};
+use gpui::{
+    AnyElement, ClickEvent, Context, FontWeight, ScrollHandle, SharedString, WeakEntity, canvas,
+    div, px,
+};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -443,24 +446,32 @@ impl Workspace {
 
     pub(super) fn render_file_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let mut row = h_flex()
-            .id("file-tabs")
+        // The tabs scroll; the "+N more" chip stays pinned on the right.
+        let bar = h_flex()
             .flex_shrink_0()
             .h(px(32.))
             .w_full()
+            .border_b_1()
+            .border_color(theme.border);
+        let mut row = h_flex()
+            .id("file-tabs")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .px_1()
             .gap_0p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_scroll(&self.file_tabs_scroll);
         let Some(s) = self.selected_session() else {
-            return row
+            return bar
                 .child(
-                    div()
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Changed files appear here once a session is running"),
+                    row.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Changed files appear here once a session is running"),
+                    ),
                 )
                 .into_any_element();
         };
@@ -511,13 +522,15 @@ impl Workspace {
                 );
         }
         if s.files.is_empty() {
-            return row
+            return bar
                 .child(
-                    div()
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("No changes yet"),
+                    row.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("No changes yet"),
+                    ),
                 )
                 .into_any_element();
         }
@@ -568,7 +581,12 @@ impl Workspace {
                 .h(px(16.))
                 .bg(theme.border),
         );
-        for (ix, f) in self.tab_files(s).into_iter().enumerate() {
+        // The row's children before the first file tab (Plan, All, dividers).
+        let first_file = if s.issues.is_empty() { 2 } else { 4 };
+        let tab_files = self.tab_files(s);
+        let tab_files_len = tab_files.len();
+        let hidden = self.clipped_file_tabs(first_file, tab_files.len());
+        for (ix, f) in tab_files.into_iter().enumerate() {
             let editing = s.editing.contains(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
@@ -623,8 +641,67 @@ impl Workspace {
                     }),
             );
         }
-        row.into_any_element()
+        let chip = self.render_more_chip(hidden, cx);
+        // After layout (this frame's, unlike `hidden`'s), recount; a
+        // different count re-renders the row next frame.
+        let handle = self.file_tabs_scroll.clone();
+        let count = tab_files_len;
+        let ws = cx.entity().downgrade();
+        let recount = canvas(
+            move |_, window, _| {
+                if clipped_tabs_of(&handle, first_file, count) != hidden {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = ws.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_0();
+        bar.child(row).child(chip).child(recount).into_any_element()
     }
+
+    /// How many of the `count` file tabs, the row's children from
+    /// `first_file` on, the row's last layout didn't show whole.
+    fn clipped_file_tabs(&self, first_file: usize, count: usize) -> usize {
+        clipped_tabs_of(&self.file_tabs_scroll, first_file, count)
+    }
+
+    /// The chip pinned right of the file tabs: "+N more" when `hidden`
+    /// tabs are clipped, a list icon otherwise.
+    fn render_more_chip(&self, hidden: usize, cx: &mut Context<Self>) -> AnyElement {
+        let label = (hidden > 0).then(|| format!("+{hidden} more"));
+        h_flex()
+            .flex_shrink_0()
+            .px_1()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("file-tabs-more")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::List)
+                    .when_some(label, |b, l| b.label(l))
+                    .tooltip("All changed files"),
+            )
+            .into_any_element()
+    }
+}
+
+/// [`files::clipped_tabs`] for the row behind `handle`, from its last
+/// layout (tabs it hasn't laid out yet count as shown).
+fn clipped_tabs_of(handle: &ScrollHandle, first_file: usize, count: usize) -> usize {
+    let view = handle.bounds();
+    let off = f32::from(handle.offset().x);
+    let left = f32::from(view.left()) - off;
+    let right = f32::from(view.right()) - off;
+    files::clipped_tabs(
+        left,
+        right,
+        (first_file..first_file + count)
+            .filter_map(|ix| handle.bounds_for_item(ix))
+            .map(|b| (f32::from(b.left()), f32::from(b.right()))),
+    )
 }
 
 /// A warning sign in the header when the session's last start had problems

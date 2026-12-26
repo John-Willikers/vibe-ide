@@ -144,6 +144,8 @@ pub struct Workspace {
     /// What the GUI saw of each session's changed files (for the file
     /// tab order); dropped when the session ends.
     file_tabs: HashMap<String, FileTabs>,
+    /// The file tab row's scroll state (for counting clipped tabs).
+    file_tabs_scroll: gpui::ScrollHandle,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -260,6 +262,7 @@ impl Workspace {
             notices: HashMap::new(),
             view_switched: HashMap::new(),
             file_tabs: HashMap::new(),
+            file_tabs_scroll: gpui::ScrollHandle::new(),
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,

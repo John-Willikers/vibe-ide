@@ -119,6 +119,16 @@ pub fn tab_order<'a>(
     v
 }
 
+/// How many tabs, by left and right edge, aren't wholly within the
+/// visible span `[left, right]` of their row (same coordinates).
+pub fn clipped_tabs(left: f32, right: f32, tabs: impl IntoIterator<Item = (f32, f32)>) -> usize {
+    // Sub-pixel rounding at the edges isn't clipping.
+    const SLACK: f32 = 0.5;
+    tabs.into_iter()
+        .filter(|&(l, r)| l < left - SLACK || r > right + SLACK)
+        .count()
+}
+
 /// `("src/ui", "main.rs")` for `"src/ui/main.rs"`; the dir is `""` at the
 /// root. A trailing slash is ignored.
 pub fn split_path(path: &str) -> (&str, &str) {
@@ -391,6 +401,20 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(order(&files, &[], &act), ["a", "m", "z"]);
         }
+    }
+
+    #[test]
+    fn clipped_tab_counts() {
+        let tabs = [(0.0, 50.0), (52.0, 100.0), (102.0, 150.0), (152.0, 200.0)];
+        // All shown.
+        assert_eq!(clipped_tabs(0.0, 200.0, tabs), 0);
+        // The last one cut in half, and one past the end.
+        assert_eq!(clipped_tabs(0.0, 120.0, tabs), 2);
+        // Scrolled right: the first one is cut on the left.
+        assert_eq!(clipped_tabs(20.0, 200.0, tabs), 1);
+        // Rounding at the edge.
+        assert_eq!(clipped_tabs(0.0, 199.7, tabs), 0);
+        assert_eq!(clipped_tabs(0.0, 100.0, std::iter::empty()), 0);
     }
 
     #[test]
