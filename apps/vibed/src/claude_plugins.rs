@@ -12,12 +12,22 @@
 //!
 //! `--json` needs Claude Code 2.1.268 or newer (`hasUserConfig` 2.1.285):
 //! with an older one the list says to update Claude Code.
+//!
+//! A plugin's `userConfig` options (`GetClaudePluginConfig`,
+//! `SaveClaudePluginConfig`) are `claude plugin configure <id> --json`,
+//! which prints `{schema, inputs, choices, configured, unconfigured}` and
+//! never a sensitive value; saving pipes a JSON object of strings to
+//! `--values-stdin --json`, which prints `{saved, unconfigured}` or
+//! `{refused: {option?, message}}`. `configure` needs Claude Code 2.1.285.
 
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::Value;
-use vibe_proto::{ClaudePluginInfo, ClaudePluginList, ErrorCode};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use vibe_proto::{
+    ClaudePluginConfig, ClaudePluginInfo, ClaudePluginList, ClaudePluginOption, ErrorCode,
+};
 
 use crate::mcp::{McpError, claude};
 use crate::server::State;
@@ -273,6 +283,99 @@ pub(crate) fn change(state: &State, id: &str, verb: Verb) -> Result<ClaudePlugin
     Ok(list(state))
 }
 
+/// A JSON object's entries in their order (serde_json's `Map` sorts them).
+struct Ordered(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Ordered, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = m.next_entry::<String, Value>()? {
+                    out.push(entry);
+                }
+                Ok(Ordered(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// `claude plugin configure <id> --json`'s output.
+#[derive(Deserialize)]
+struct Configure {
+    schema: Ordered,
+    #[serde(default)]
+    inputs: Map<String, Value>,
+    #[serde(default)]
+    choices: Map<String, Value>,
+    #[serde(default)]
+    configured: Vec<String>,
+}
+
+/// An option's value as the form's text: lists joined by `, `.
+fn as_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(as_text).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
+    }
+}
+
+/// The options of `claude plugin configure <id> --json`'s output, in the
+/// plugin's order; `None` when it isn't that JSON. A sensitive option's
+/// value is always left empty.
+pub(crate) fn parse_config(output: &str) -> Option<Vec<ClaudePluginOption>> {
+    let c: Configure = serde_json::from_str(output.trim()).ok()?;
+    let list = |v: Option<&Value>| -> Option<Vec<String>> {
+        Some(v?.as_array()?.iter().map(as_text).collect())
+    };
+    let opts = c.schema.0.into_iter().filter(|(_, s)| s.is_object());
+    let opts = opts.map(|(key, s)| {
+        let text = |k: &str| s.get(k).map(as_text).unwrap_or_default();
+        let flag = |k: &str| s.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let bound = |k: &str| s.get(k).filter(|b| b.is_number()).map(Value::to_string);
+        let sensitive = flag("sensitive");
+        let value = match c.inputs.get(&key) {
+            _ if sensitive => String::new(),
+            Some(v) => as_text(v),
+            None => text("default"),
+        };
+        let kind = text("type");
+        ClaudePluginOption {
+            kind: if kind.is_empty() {
+                "string".into()
+            } else {
+                kind
+            },
+            title: text("title"),
+            description: text("description"),
+            required: flag("required"),
+            default: text("default"),
+            choices: list(c.choices.get(&key))
+                .or_else(|| list(s.get("options")))
+                .unwrap_or_default(),
+            multiple: flag("multiple"),
+            sensitive,
+            min: bound("min"),
+            max: bound("max"),
+            value,
+            configured: c.configured.contains(&key),
+            key,
+        }
+    });
+    Some(opts.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +503,96 @@ mod tests {
             parse_result("", "error: unknown option '--json'\n", false),
             Err("error: unknown option '--json'".into())
         );
+    }
+
+    /// Like `claude plugin configure x@y --json` prints (2.1.358) for a
+    /// plugin with every type, after a save of `api_token` and `retries`.
+    const CONFIGURE: &str = r#"{
+  "pluginId": "secretive@vibe-test",
+  "displayName": "secretive",
+  "schema": {
+    "api_token": {"type": "string", "title": "API token", "description": "Your token", "required": true, "sensitive": true},
+    "endpoint": {"type": "string", "title": "Endpoint", "required": true},
+    "mode": {"type": "string", "title": "Mode", "default": "fast", "options": ["fast", "slow"]},
+    "retries": {"type": "number", "title": "Retries", "default": 2, "min": 0, "max": 5.5},
+    "verbose": {"type": "boolean", "title": "Verbose", "default": false},
+    "work_dir": {"type": "directory", "title": "Work folder"},
+    "key_file": {"type": "file", "title": "Key file"},
+    "tags": {"type": "string", "title": "Tags", "multiple": true, "default": ["a", "b"]}
+  },
+  "inputs": {"api_token": "leaked?", "endpoint": "", "mode": "fast", "retries": "3",
+             "verbose": "false", "work_dir": "", "key_file": "", "tags": ""},
+  "choices": {"mode": ["fast", "slow"], "verbose": ["true", "false"]},
+  "configured": ["api_token", "retries"],
+  "unconfigured": ["endpoint", "mode", "verbose", "work_dir", "key_file", "tags"]
+}"#;
+
+    #[test]
+    fn parses_the_options() {
+        let o = parse_config(CONFIGURE).unwrap();
+        let keys: Vec<_> = o.iter().map(|x| x.key.as_str()).collect();
+        // The plugin's order, not sorted.
+        assert_eq!(
+            keys,
+            [
+                "api_token",
+                "endpoint",
+                "mode",
+                "retries",
+                "verbose",
+                "work_dir",
+                "key_file",
+                "tags"
+            ]
+        );
+        let kinds: Vec<_> = o.iter().map(|x| x.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "string",
+                "string",
+                "string",
+                "number",
+                "boolean",
+                "directory",
+                "file",
+                "string"
+            ]
+        );
+        let token = &o[0];
+        assert!(token.sensitive && token.required && token.configured);
+        // A sensitive value never reaches the GUI, even if Claude printed one.
+        assert_eq!(token.value, "");
+        assert_eq!(
+            (token.title.as_str(), token.description.as_str()),
+            ("API token", "Your token")
+        );
+        assert!(o[1].required && !o[1].configured && !o[1].sensitive);
+        assert_eq!(o[2].choices, ["fast", "slow"]);
+        assert_eq!(
+            (o[2].default.as_str(), o[2].value.as_str()),
+            ("fast", "fast")
+        );
+        let n = &o[3];
+        assert_eq!(
+            (n.min.as_deref(), n.max.as_deref()),
+            (Some("0"), Some("5.5"))
+        );
+        assert_eq!((n.default.as_str(), n.value.as_str()), ("2", "3"));
+        assert!(n.configured && !n.required);
+        assert_eq!(o[4].choices, ["true", "false"]);
+        assert_eq!(o[4].default, "false");
+        assert!(o[5].choices.is_empty() && o[5].min.is_none());
+        assert!(o[7].multiple);
+        assert_eq!(o[7].default, "a, b");
+        assert!(
+            parse_config(r#"{"pluginId":"x@y","schema":{}}"#)
+                .unwrap()
+                .is_empty()
+        );
+        // Older Claude Codes have no `configure`.
+        assert!(parse_config("error: unknown command 'configure'").is_none());
+        assert!(parse_config(r#"{"refused":{"message":"x"}}"#).is_none());
     }
 
     #[test]
