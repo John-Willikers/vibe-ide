@@ -21,7 +21,8 @@
 //! [`dialogs`], [`chrome`] (header and tab rows), [`merge`] (the
 //! "Ready to merge" panel and the archived-sessions list) and [`planner`]
 //! (the header's Sessions | Plan | Issues switch, see [`crate::plan_view`]:
-//! Plan threads and spikes are sessions too, but never session tabs).
+//! Plan threads and spikes are sessions too, but never session tabs);
+//! [`follow`] is Follow mode (the center tracks the file being written).
 
 mod center;
 mod chrome;
@@ -29,6 +30,7 @@ mod commands;
 mod dialogs;
 mod editor;
 mod explorer;
+mod follow;
 mod merge;
 mod planner;
 mod sessions;
@@ -141,6 +143,13 @@ pub struct Workspace {
     /// When the user last switched a session's view (Console ⇄ Chat): the
     /// status changes that follow (the old agent stopping) are no news.
     view_switched: HashMap<String, std::time::Instant>,
+    /// What the GUI saw of each session's changed files (for the file
+    /// tab order); dropped when the session ends.
+    file_tabs: HashMap<String, FileTabs>,
+    /// The file tab row's scroll state (for counting clipped tabs).
+    file_tabs_scroll: gpui::ScrollHandle,
+    /// The file tab row's "+N more" list is open.
+    file_tabs_menu: bool,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -158,6 +167,11 @@ pub struct Workspace {
     issues: Entity<IssuesView>,
     /// The Actions view (polls while shown, or while a run it saw goes).
     actions: Entity<ActionsView>,
+    /// Follow mode per session (see [`follow`]); a session missing here is
+    /// Off. Never persisted: every session starts Off.
+    follow: HashMap<String, logic::follow::Follow>,
+    /// Follow's debounce timer per session.
+    follow_timers: HashMap<String, Task<()>>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -166,6 +180,17 @@ struct AttentionToast;
 
 /// Id type of the background sub-agent toasts (one per session).
 struct SubagentToast;
+
+/// A session's file tab row state.
+#[derive(Debug, Default)]
+struct FileTabs {
+    activity: logic::files::ActivityMap,
+    /// The `editing` list the order was made with.
+    editing: Vec<String>,
+    /// Paths in tab order; remade only when the files, their stamps or
+    /// `editing` change, so tabs don't move while nothing does.
+    order: Vec<String>,
+}
 
 /// Where a `SessionInfo` came from.
 #[derive(Debug, Clone, Copy)]
@@ -245,6 +270,9 @@ impl Workspace {
             archived_open: false,
             notices: HashMap::new(),
             view_switched: HashMap::new(),
+            file_tabs: HashMap::new(),
+            file_tabs_scroll: gpui::ScrollHandle::new(),
+            file_tabs_menu: false,
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,
@@ -255,6 +283,8 @@ impl Workspace {
             plan,
             issues,
             actions,
+            follow: HashMap::new(),
+            follow_timers: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -484,6 +514,10 @@ impl Workspace {
         }
         let prev_ids = logic::sessions::tab_ids(&prev);
         self.after_sessions_changed(&prev_ids, cx);
+        let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            self.follow_session_changed(prev.iter().find(|p| p.id == id), &id, cx);
+        }
     }
 
     fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
@@ -512,11 +546,8 @@ impl Workspace {
         let files_moved =
             logic::sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
         let prev_ids = logic::sessions::tab_ids(&self.sessions);
-        let before = self
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.status.clone());
+        let prev = self.sessions.iter().find(|s| s.id == id).cloned();
+        let before = prev.as_ref().map(|s| s.status.clone());
         if !logic::sessions::apply_update(&mut self.sessions, info, &self.project.id) {
             return;
         }
@@ -531,6 +562,9 @@ impl Workspace {
             self.mark_dirty(&id);
         }
         self.after_sessions_changed(&prev_ids, cx);
+        if !ended {
+            self.follow_session_changed(prev.as_ref(), &id, cx);
+        }
     }
 
     /// A session went Idle after working, or started waiting for input:
@@ -656,6 +690,8 @@ impl Workspace {
         }
         self.notices.remove(id);
         self.view_switched.remove(id);
+        self.forget_follow(id);
+        self.file_tabs.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
         };
@@ -684,6 +720,7 @@ impl Workspace {
 
     fn after_sessions_changed(&mut self, prev: &[String], cx: &mut Context<Self>) {
         self.numbers.assign(&self.sessions);
+        self.track_file_activity();
         for s in self.sessions.clone() {
             // Views (and their terminals) exist as soon as the session does.
             let view = self.session_view(&s, cx);
@@ -702,16 +739,62 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Fold the sessions' file lists into their activity records.
+    fn track_file_activity(&mut self) {
+        let now = std::time::Instant::now();
+        for s in &self.sessions {
+            let first = !self.file_tabs.contains_key(&s.id);
+            let tabs = self.file_tabs.entry(s.id.clone()).or_default();
+            let moved = logic::files::record_activity(&mut tabs.activity, &s.files, first, now);
+            if moved || tabs.editing != s.editing || tabs.order.len() != s.files.len() {
+                tabs.editing = s.editing.clone();
+                tabs.order = logic::files::tab_order(&s.files, &s.editing, &tabs.activity, now)
+                    .into_iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+            }
+        }
+    }
+
+    /// Session `s`'s changed files in tab order.
+    fn tab_files<'a>(&self, s: &'a SessionInfo) -> Vec<&'a vibe_proto::ChangedFile> {
+        match self.file_tabs.get(&s.id) {
+            Some(t) if t.order.len() == s.files.len() => t
+                .order
+                .iter()
+                .filter_map(|p| s.files.iter().find(|f| &f.path == p))
+                .collect(),
+            Some(t) => logic::files::tab_order(
+                &s.files,
+                &s.editing,
+                &t.activity,
+                std::time::Instant::now(),
+            ),
+            None => logic::files::tab_order(
+                &s.files,
+                &s.editing,
+                &Default::default(),
+                std::time::Instant::now(),
+            ),
+        }
+    }
+
     fn selected_session(&self) -> Option<&SessionInfo> {
         let id = self.selected.as_deref()?;
         self.sessions.iter().find(|s| s.id == id)
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id.as_str()) && !matches!(self.center, Center::Session)
+        {
+            // Back to the console or chat from a diff: Follow pauses.
+            self.follow_user_moved(None, cx);
+        }
         if let Some(v) = self.session_views.get(&id) {
             v.update(cx, |v, cx| v.request_focus(cx));
         }
         self.selected = Some(id);
+        self.file_tabs_menu = false;
         self.center = Center::Session;
         if self.mode == MainMode::Plan {
             self.plan.update(cx, |p, cx| p.hidden(cx));
@@ -777,6 +860,7 @@ impl Workspace {
             return;
         };
         if !matches!(self.center, Center::Session) {
+            self.follow_user_moved(None, cx);
             self.center = Center::Session;
         }
         v.update(cx, |v, cx| {
@@ -806,6 +890,9 @@ impl Workspace {
         else {
             return;
         };
+        if !matches!(self.center, Center::Session) {
+            self.follow_user_moved(None, cx);
+        }
         self.center = Center::Session;
         v.update(cx, |v, cx| {
             if start {

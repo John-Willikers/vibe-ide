@@ -1,17 +1,22 @@
 //! Header bar and the two tab rows (sessions, changed files).
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, WeakEntity, div, px};
+use gpui::{
+    Anchor, AnyElement, ClickEvent, Context, FontWeight, ScrollHandle, SharedString, WeakEntity,
+    canvas, div, px,
+};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     menu::{ContextMenuExt, PopupMenuItem},
+    popover::Popover,
     spinner::Spinner,
     tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{SessionInfo, ViewMode};
+use vibe_proto::{ChangedFile, SessionInfo, ViewMode};
 
 use crate::badges;
 use crate::logic;
@@ -22,6 +27,9 @@ use crate::session_view::status_dot;
 use super::center::ActiveTab;
 use super::{MainMode, SessionAction, Workspace, WorkspaceEvent, mono};
 use crate::diff_view::{DiffTarget, tone_color};
+
+/// Opacity of a noise tab (lockfile, generated…) that isn't the open one.
+const NOISE_OPACITY: f32 = 0.5;
 
 impl Workspace {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -443,24 +451,32 @@ impl Workspace {
 
     pub(super) fn render_file_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let mut row = h_flex()
-            .id("file-tabs")
+        // The tabs scroll; the "+N more" chip stays pinned on the right.
+        let bar = h_flex()
             .flex_shrink_0()
             .h(px(32.))
             .w_full()
+            .border_b_1()
+            .border_color(theme.border);
+        let mut row = h_flex()
+            .id("file-tabs")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .px_1()
             .gap_0p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_scroll(&self.file_tabs_scroll);
         let Some(s) = self.selected_session() else {
-            return row
+            return bar
                 .child(
-                    div()
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Changed files appear here once a session is running"),
+                    row.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Changed files appear here once a session is running"),
+                    ),
                 )
                 .into_any_element();
         };
@@ -468,6 +484,14 @@ impl Workspace {
             .center_session(cx)
             .filter(|sid| sid == &s.id)
             .and_then(|_| self.active_tab(cx));
+        // Follow mode's eye, pinned on the left (outside the scrolling row,
+        // whose children the "+N more" chip counts by position).
+        let bar = bar.child(
+            div()
+                .flex_shrink_0()
+                .pl_1()
+                .child(self.render_follow_toggle(cx)),
+        );
         // A session started from issues: its live plan, first.
         if !s.issues.is_empty() {
             let active = active_tab == Some(ActiveTab::Plan);
@@ -511,13 +535,15 @@ impl Workspace {
                 );
         }
         if s.files.is_empty() {
-            return row
+            return bar
                 .child(
-                    div()
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("No changes yet"),
+                    row.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("No changes yet"),
+                    ),
                 )
                 .into_any_element();
         }
@@ -568,15 +594,29 @@ impl Workspace {
                 .h(px(16.))
                 .bg(theme.border),
         );
-        for (ix, f) in files::sorted_files(&s.files).into_iter().enumerate() {
+        // The row's children before the first file tab (Plan, All, dividers).
+        let first_file = if s.issues.is_empty() { 2 } else { 4 };
+        let tab_files = self.tab_files(s);
+        let tab_files_len = tab_files.len();
+        let hidden = self.clipped_file_tabs(first_file, tab_files.len());
+        for (ix, f) in tab_files.iter().enumerate() {
             let editing = s.editing.contains(&f.path);
+            // Lockfiles and generated noise: last in the row, dimmed.
+            let noise = files::is_noise(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab.as_ref() == Some(&ActiveTab::File(f.path.clone()));
+            // Where it is, and why it sits where it does.
+            let reason = files::importance_reason(
+                f,
+                self.file_tabs
+                    .get(&s.id)
+                    .and_then(|t| t.activity.get(&f.path)),
+            );
             let tip: SharedString = if dir.is_empty() {
-                f.path.clone().into()
+                format!("{} \u{2014} {reason}", f.path).into()
             } else {
-                format!("{dir}/").into()
+                format!("{dir}/ \u{2014} {reason}").into()
             };
             let path = f.path.clone();
             row = row.child(
@@ -591,6 +631,7 @@ impl Workspace {
                     .text_xs()
                     .when(active, |el| el.bg(theme.secondary_active))
                     .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .when(noise && !active, |el| el.opacity(NOISE_OPACITY))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_diff(DiffTarget::File(path.clone()), cx)
@@ -623,8 +664,179 @@ impl Workspace {
                     }),
             );
         }
-        row.into_any_element()
+        let chip = self.render_more_chip(hidden, &tab_files, &s.editing, active_tab.as_ref(), cx);
+        // After layout (this frame's, unlike `hidden`'s), recount; a
+        // different count re-renders the row next frame.
+        let handle = self.file_tabs_scroll.clone();
+        let count = tab_files_len;
+        let ws = cx.entity().downgrade();
+        let recount = canvas(
+            move |_, window, _| {
+                if clipped_tabs_of(&handle, first_file, count) != hidden {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = ws.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_0();
+        bar.child(row).child(chip).child(recount).into_any_element()
     }
+
+    /// How many of the `count` file tabs, the row's children from
+    /// `first_file` on, the row's last layout didn't show whole.
+    fn clipped_file_tabs(&self, first_file: usize, count: usize) -> usize {
+        clipped_tabs_of(&self.file_tabs_scroll, first_file, count)
+    }
+
+    /// The chip pinned right of the file tabs: "+N more" when `hidden`
+    /// tabs are clipped, a list icon otherwise. It opens a list of every
+    /// changed file, in tab order.
+    fn render_more_chip(
+        &self,
+        hidden: usize,
+        tab_files: &[&ChangedFile],
+        editing: &[String],
+        active_tab: Option<&ActiveTab>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let label = (hidden > 0).then(|| format!("+{hidden} more"));
+        let mut list = v_flex()
+            .id("file-tabs-more-list")
+            .w(px(380.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .gap_0p5();
+        let mut less_important = false;
+        for (ix, f) in tab_files.iter().enumerate() {
+            let (letter, tone) = files::file_status(&f.status);
+            let (dir, name) = files::split_path(&f.path);
+            let active = active_tab == Some(&ActiveTab::File(f.path.clone()));
+            // Noise sorts last (unless being written, which pins it first):
+            // it goes under a divider.
+            let noise = files::is_noise(&f.path) && !editing.contains(&f.path);
+            if noise && !less_important {
+                less_important = true;
+                list = list.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .mt_1()
+                        .px_2()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Less important")
+                        .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                );
+            }
+            let path = f.path.clone();
+            list = list.child(
+                h_flex()
+                    .id(("file-tabs-more-item", ix))
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(24.))
+                    .px_2()
+                    .gap_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| el.bg(theme.secondary_active))
+                    .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .when(noise && !active, |el| el.opacity(NOISE_OPACITY))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.file_tabs_menu = false;
+                        this.open_diff(DiffTarget::File(path.clone()), cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(tone_color(tone, cx))
+                            .child(letter.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(tone_color(tone, cx))
+                            .child(name.to_string()),
+                    )
+                    .when(editing.contains(&f.path), |el| {
+                        el.child(badges::editing_dot(
+                            ("file-tabs-more-editing", ix),
+                            theme.warning,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
+                            .child(dir.to_string()),
+                    )
+                    .when_some(files::churn_label(f.additions, f.deletions), |el, c| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .child(c),
+                        )
+                    }),
+            );
+        }
+        let ws = cx.entity().downgrade();
+        h_flex()
+            .flex_shrink_0()
+            .px_1()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                Popover::new("file-tabs-more-popover")
+                    .anchor(Anchor::TopRight)
+                    .open(self.file_tabs_menu)
+                    .on_open_change(move |open, _, cx| {
+                        let open = *open;
+                        let _ = ws.update(cx, |this, cx| {
+                            this.file_tabs_menu = open;
+                            cx.notify();
+                        });
+                    })
+                    .trigger(
+                        Button::new("file-tabs-more")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::List)
+                            .when_some(label, |b, l| b.label(l))
+                            .tooltip("All changed files"),
+                    )
+                    .p_1()
+                    .child(list),
+            )
+            .into_any_element()
+    }
+}
+
+/// [`files::clipped_tabs`] for the row behind `handle`, from its last
+/// layout (tabs it hasn't laid out yet count as shown).
+fn clipped_tabs_of(handle: &ScrollHandle, first_file: usize, count: usize) -> usize {
+    let view = handle.bounds();
+    let off = f32::from(handle.offset().x);
+    let left = f32::from(view.left()) - off;
+    let right = f32::from(view.right()) - off;
+    files::clipped_tabs(
+        left,
+        right,
+        (first_file..first_file + count)
+            .filter_map(|ix| handle.bounds_for_item(ix))
+            .map(|b| (f32::from(b.left()), f32::from(b.right()))),
+    )
 }
 
 /// A warning sign in the header when the session's last start had problems
