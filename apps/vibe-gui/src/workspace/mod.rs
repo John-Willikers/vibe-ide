@@ -748,7 +748,7 @@ impl Workspace {
             let moved = logic::files::record_activity(&mut tabs.activity, &s.files, first, now);
             if moved || tabs.editing != s.editing || tabs.order.len() != s.files.len() {
                 tabs.editing = s.editing.clone();
-                tabs.order = logic::files::tab_order(&s.files, &s.editing, &tabs.activity)
+                tabs.order = logic::files::tab_order(&s.files, &s.editing, &tabs.activity, now)
                     .into_iter()
                     .map(|f| f.path.clone())
                     .collect();
@@ -764,8 +764,18 @@ impl Workspace {
                 .iter()
                 .filter_map(|p| s.files.iter().find(|f| &f.path == p))
                 .collect(),
-            Some(t) => logic::files::tab_order(&s.files, &s.editing, &t.activity),
-            None => logic::files::tab_order(&s.files, &s.editing, &Default::default()),
+            Some(t) => logic::files::tab_order(
+                &s.files,
+                &s.editing,
+                &t.activity,
+                std::time::Instant::now(),
+            ),
+            None => logic::files::tab_order(
+                &s.files,
+                &s.editing,
+                &Default::default(),
+                std::time::Instant::now(),
+            ),
         }
     }
 

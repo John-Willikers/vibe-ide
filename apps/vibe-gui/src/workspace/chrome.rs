@@ -28,6 +28,9 @@ use super::center::ActiveTab;
 use super::{MainMode, SessionAction, Workspace, WorkspaceEvent, mono};
 use crate::diff_view::{DiffTarget, tone_color};
 
+/// Opacity of a noise tab (lockfile, generated…) that isn't the open one.
+const NOISE_OPACITY: f32 = 0.5;
+
 impl Workspace {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -598,13 +601,22 @@ impl Workspace {
         let hidden = self.clipped_file_tabs(first_file, tab_files.len());
         for (ix, f) in tab_files.iter().enumerate() {
             let editing = s.editing.contains(&f.path);
+            // Lockfiles and generated noise: last in the row, dimmed.
+            let noise = files::is_noise(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab.as_ref() == Some(&ActiveTab::File(f.path.clone()));
+            // Where it is, and why it sits where it does.
+            let reason = files::importance_reason(
+                f,
+                self.file_tabs
+                    .get(&s.id)
+                    .and_then(|t| t.activity.get(&f.path)),
+            );
             let tip: SharedString = if dir.is_empty() {
-                f.path.clone().into()
+                format!("{} \u{2014} {reason}", f.path).into()
             } else {
-                format!("{dir}/").into()
+                format!("{dir}/ \u{2014} {reason}").into()
             };
             let path = f.path.clone();
             row = row.child(
@@ -619,6 +631,7 @@ impl Workspace {
                     .text_xs()
                     .when(active, |el| el.bg(theme.secondary_active))
                     .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .when(noise && !active, |el| el.opacity(NOISE_OPACITY))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_diff(DiffTarget::File(path.clone()), cx)
@@ -696,10 +709,29 @@ impl Workspace {
             .max_h(px(420.))
             .overflow_y_scroll()
             .gap_0p5();
+        let mut less_important = false;
         for (ix, f) in tab_files.iter().enumerate() {
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab == Some(&ActiveTab::File(f.path.clone()));
+            // Noise sorts last (unless being written, which pins it first):
+            // it goes under a divider.
+            let noise = files::is_noise(&f.path) && !editing.contains(&f.path);
+            if noise && !less_important {
+                less_important = true;
+                list = list.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .mt_1()
+                        .px_2()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Less important")
+                        .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                );
+            }
             let path = f.path.clone();
             list = list.child(
                 h_flex()
@@ -714,6 +746,7 @@ impl Workspace {
                     .text_xs()
                     .when(active, |el| el.bg(theme.secondary_active))
                     .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .when(noise && !active, |el| el.opacity(NOISE_OPACITY))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.file_tabs_menu = false;
                         this.open_diff(DiffTarget::File(path.clone()), cx)
