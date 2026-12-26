@@ -1207,6 +1207,30 @@ pub(crate) fn run_with(
     env: &[(&str, &OsStr)],
     timeout: Duration,
 ) -> Result<Output, RunError> {
+    run_full(program, args, path, cwd, env, None, timeout)
+}
+
+/// [`run_in`] with `input` piped to its stdin.
+pub(crate) fn run_input(
+    program: &Path,
+    args: &[&str],
+    path: Option<&OsStr>,
+    cwd: Option<&Path>,
+    input: &[u8],
+    timeout: Duration,
+) -> Option<Output> {
+    run_full(program, args, path, cwd, &[], Some(input), timeout).ok()
+}
+
+fn run_full(
+    program: &Path,
+    args: &[&str],
+    path: Option<&OsStr>,
+    cwd: Option<&Path>,
+    env: &[(&str, &OsStr)],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output, RunError> {
     let mut cmd = Command::new(program);
     if let Some(p) = path {
         cmd.env("PATH", p);
@@ -1215,7 +1239,11 @@ pub(crate) fn run_with(
         cmd.current_dir(d);
     }
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
@@ -1227,6 +1255,14 @@ pub(crate) fn run_with(
         cmd.env_remove(k);
     }
     let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        // From a thread, so a program that answers before reading all of
+        // it can't stall us; dropping it closes the pipe.
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut stdin, &input);
+        });
+    }
     // Readers send chunks (stream 0: stdout, 1: stderr) and `None` at end
     // of file; they're left behind if a pipe never closes.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>)>();
@@ -1306,6 +1342,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_input_pipes_stdin() {
+        let out = run_input(
+            Path::new("/bin/sh"),
+            &["-c", "cat; echo done >&2"],
+            None,
+            None,
+            b"{\"k\":\"v\"}",
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(out.ok);
+        assert_eq!(
+            (out.out.as_str(), out.err.trim()),
+            ("{\"k\":\"v\"}", "done")
+        );
+    }
 
     #[test]
     fn winget_installs_are_unattended_and_exact() {

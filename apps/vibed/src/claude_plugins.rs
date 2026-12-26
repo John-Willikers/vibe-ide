@@ -31,7 +31,7 @@ use vibe_proto::{
 
 use crate::mcp::{McpError, claude};
 use crate::server::State;
-use crate::setup::run_in;
+use crate::setup::{run_in, run_input};
 
 /// `claude plugin list --json` reads every marketplace's cache.
 const LIST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -376,6 +376,113 @@ pub(crate) fn parse_config(output: &str) -> Option<Vec<ClaudePluginOption>> {
     Some(opts.collect())
 }
 
+/// Why a save failed: the option Claude named, if any, and its message.
+pub(crate) type Refusal = (Option<String>, String);
+
+/// What `configure --values-stdin --json` printed: `Ok` once saved,
+/// `Err` with its `refused` option and message (or stderr) otherwise.
+pub(crate) fn parse_saved(stdout: &str, stderr: &str, exit_ok: bool) -> Result<(), Refusal> {
+    let start = stdout.find('{').unwrap_or(0);
+    let result = serde_json::from_str::<Value>(stdout[start..].trim()).ok();
+    if let Some(r) = result.as_ref().and_then(|r| r.get("refused")) {
+        let field = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        let msg = field("message").filter(|m| !m.trim().is_empty());
+        let msg = msg.unwrap_or_else(|| "Claude refused these values".into());
+        return Err((field("option").filter(|o| !o.is_empty()), msg));
+    }
+    if exit_ok {
+        return Ok(());
+    }
+    let msg = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|m| !m.is_empty())
+        .unwrap_or("failed");
+    Err((None, msg.to_string()))
+}
+
+/// Shown when `configure` isn't there (Claude Code before 2.1.285).
+pub(crate) const OUTDATED_CONFIGURE: &str =
+    "Update Claude Code to configure plugins (this needs version 2.1.285 or newer).";
+
+/// What an older Claude Code says to `configure` or `--values-stdin`.
+fn outdated(stderr: &str) -> bool {
+    stderr.contains("unknown command") || stderr.contains("unknown option")
+}
+
+/// A plugin's options now (blocking): `claude plugin configure <id> --json`.
+pub(crate) fn config(state: &State, id: &str) -> Result<ClaudePluginConfig, McpError> {
+    if !valid_id(id) {
+        return Err((ErrorCode::InvalidRequest, format!("no plugin {id:?}")));
+    }
+    let program = claude(state)?;
+    let out = run_in(
+        &program,
+        &["plugin", "configure", id, "--json"],
+        Some(state.setup.path()),
+        Some(state.setup.home()),
+        EDIT_TIMEOUT,
+    )
+    .ok_or_else(|| {
+        let m = "`claude plugin configure` did not finish in time";
+        (ErrorCode::Io, m.to_string())
+    })?;
+    if let Some(options) = parse_config(&out.out) {
+        return Ok(ClaudePluginConfig {
+            id: id.to_string(),
+            options,
+            ..Default::default()
+        });
+    }
+    if outdated(&out.err) {
+        return Err((ErrorCode::NotImplemented, OUTDATED_CONFIGURE.into()));
+    }
+    let msg = [out.err.trim(), out.out.trim()]
+        .into_iter()
+        .find(|m| !m.is_empty())
+        .unwrap_or("failed");
+    Err((
+        ErrorCode::Conflict,
+        format!("claude plugin configure: {msg}"),
+    ))
+}
+
+/// Save `values` (options left out keep theirs) through
+/// `--values-stdin`, then the options re-read. When Claude refuses,
+/// nothing is saved and the reply says why in `refused`.
+pub(crate) fn save_config(
+    state: &State,
+    id: &str,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<ClaudePluginConfig, McpError> {
+    if !valid_id(id) {
+        return Err((ErrorCode::InvalidRequest, format!("no plugin {id:?}")));
+    }
+    let program = claude(state)?;
+    let input = serde_json::to_vec(values).unwrap_or_default();
+    let out = run_input(
+        &program,
+        &["plugin", "configure", id, "--values-stdin", "--json"],
+        Some(state.setup.path()),
+        Some(state.setup.home()),
+        &input,
+        EDIT_TIMEOUT,
+    )
+    .ok_or_else(|| {
+        let m = "`claude plugin configure` did not finish in time";
+        (ErrorCode::Io, m.to_string())
+    })?;
+    let saved = parse_saved(&out.out, &out.err, out.ok);
+    if matches!(saved, Err((None, _))) && outdated(&out.err) {
+        return Err((ErrorCode::NotImplemented, OUTDATED_CONFIGURE.into()));
+    }
+    let mut now = config(state, id)?;
+    if let Err((option, message)) = saved {
+        now.refused = Some(message);
+        now.refused_option = option;
+    }
+    Ok(now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +700,46 @@ mod tests {
         // Older Claude Codes have no `configure`.
         assert!(parse_config("error: unknown command 'configure'").is_none());
         assert!(parse_config(r#"{"refused":{"message":"x"}}"#).is_none());
+    }
+
+    #[test]
+    fn reads_the_save_reply() {
+        let saved = r#"{
+  "pluginId": "x@y",
+  "displayName": "x",
+  "saved": ["api_token", "retries"],
+  "unconfigured": ["mode"]
+}"#;
+        assert_eq!(parse_saved(saved, "", true), Ok(()));
+        let refused = r#"{
+  "pluginId": "x@y",
+  "displayName": "x",
+  "refused": {
+    "option": "retries",
+    "message": "Retries: It takes a number between 0 and 5."
+  }
+}"#;
+        let stderr = "Failed to save configuration: Retries: It takes a number between 0 and 5.\n";
+        assert_eq!(
+            parse_saved(refused, stderr, false),
+            Err((
+                Some("retries".into()),
+                "Retries: It takes a number between 0 and 5.".into()
+            ))
+        );
+        // A refusal about no single option.
+        let unknown =
+            r#"{"pluginId":"x@y","refused":{"message":"This plugin has no option \"nope\"."}}"#;
+        assert_eq!(
+            parse_saved(unknown, "", false),
+            Err((None, "This plugin has no option \"nope\".".into()))
+        );
+        // No JSON: the exit status and stderr.
+        assert_eq!(
+            parse_saved("", "error: unknown option '--values-stdin'\n", false),
+            Err((None, "error: unknown option '--values-stdin'".into()))
+        );
+        assert_eq!(parse_saved("", "", true), Ok(()));
     }
 
     #[test]
