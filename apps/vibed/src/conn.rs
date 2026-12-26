@@ -1379,6 +1379,14 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 },
             }
         }
+        ClientMsg::ExportClaudeProfile {
+            include_secrets,
+            include_instructions,
+        } => ServerMsg::ClaudeProfileExported(Box::new(crate::claude_profile::export(
+            state,
+            include_secrets,
+            include_instructions,
+        ))),
         ClientMsg::ListPlugins => ServerMsg::Plugins(Box::new(crate::plugins::list(state))),
         ClientMsg::InstallPlugin { source } => ServerMsg::Plugins(Box::new(
             crate::plugins::install(state, &source).map_err(Fail::from)?,
