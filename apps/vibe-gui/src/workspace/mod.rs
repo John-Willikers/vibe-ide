@@ -163,6 +163,8 @@ pub struct Workspace {
     /// Follow mode per session (see [`follow`]); a session missing here is
     /// Off. Never persisted: every session starts Off.
     follow: HashMap<String, logic::follow::Follow>,
+    /// Follow's debounce timer per session.
+    follow_timers: HashMap<String, Task<()>>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -261,6 +263,7 @@ impl Workspace {
             issues,
             actions,
             follow: HashMap::new(),
+            follow_timers: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -490,6 +493,10 @@ impl Workspace {
         }
         let prev_ids = logic::sessions::tab_ids(&prev);
         self.after_sessions_changed(&prev_ids, cx);
+        let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            self.follow_session_changed(prev.iter().find(|p| p.id == id), &id, cx);
+        }
     }
 
     fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
@@ -518,11 +525,8 @@ impl Workspace {
         let files_moved =
             logic::sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
         let prev_ids = logic::sessions::tab_ids(&self.sessions);
-        let before = self
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.status.clone());
+        let prev = self.sessions.iter().find(|s| s.id == id).cloned();
+        let before = prev.as_ref().map(|s| s.status.clone());
         if !logic::sessions::apply_update(&mut self.sessions, info, &self.project.id) {
             return;
         }
@@ -537,6 +541,9 @@ impl Workspace {
             self.mark_dirty(&id);
         }
         self.after_sessions_changed(&prev_ids, cx);
+        if !ended {
+            self.follow_session_changed(prev.as_ref(), &id, cx);
+        }
     }
 
     /// A session went Idle after working, or started waiting for input:

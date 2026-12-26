@@ -1,15 +1,21 @@
 //! Follow mode: with it on, the center pane jumps to each file the agent
 //! writes (see [`crate::logic::follow`]). Per session, always Off at first.
 
+use std::time::Instant;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, SharedString, div, px};
 use gpui_component::{ActiveTheme, Icon, Sizable, h_flex, tooltip::Tooltip};
 use gpui_kit_assets::IconName as Lucide;
+use vibe_proto::SessionInfo;
 
-use crate::logic::follow::{Follow, FollowState};
+use crate::diff_view::DiffTarget;
+use crate::logic;
+use crate::logic::follow::{Follow, FollowState, Step};
 use crate::logic::keymap::Command;
 
 use super::Workspace;
+use super::center::ActiveTab;
 
 impl Workspace {
     /// The selected session's follow state (Off when there is none).
@@ -25,13 +31,95 @@ impl Workspace {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        self.follow.entry(id).or_default().toggle();
+        let state = self.follow.entry(id.clone()).or_default().toggle();
+        if state == FollowState::On {
+            // Straight to what the agent is writing right now, if anything.
+            let now = self
+                .selected_session()
+                .and_then(|s| s.editing.last().cloned());
+            if let Some(path) = now {
+                self.follow_write(&id, path, cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// Session `id` was updated (`prev`: how it looked before, `None` when
+    /// new): if Follow is on and it is the selected session, go to the
+    /// file the agent wrote (debounced, see [`Follow::on_write`]).
+    pub(super) fn follow_session_changed(
+        &mut self,
+        prev: Option<&SessionInfo>,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_deref() != Some(id)
+            || self.follow.get(id).map(Follow::state) != Some(FollowState::On)
+        {
+            return;
+        }
+        let Some(next) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        if let Some(path) = logic::follow::latest_write(prev, next) {
+            self.follow_write(id, path, cx);
+        }
+    }
+
+    fn follow_write(&mut self, id: &str, path: String, cx: &mut Context<Self>) {
+        let shown = self
+            .center_session(cx)
+            .filter(|s| s == id)
+            .and(self.active_tab(cx));
+        let Some(f) = self.follow.get_mut(id) else {
+            return;
+        };
+        if let Some(cur) = f.current()
+            && shown != Some(ActiveTab::File(cur.to_string()))
+        {
+            f.lost_view();
+        }
+        match f.on_write(path, Instant::now()) {
+            Step::Nothing => {}
+            Step::Open(path) => self.follow_open(path, cx),
+            Step::Schedule(after) => {
+                let id = id.to_string();
+                let task = cx.spawn({
+                    let id = id.clone();
+                    async move |this, cx| {
+                        cx.background_executor().timer(after).await;
+                        let _ = this.update(cx, |this, cx| this.follow_timer(&id, cx));
+                    }
+                });
+                self.follow_timers.insert(id, task);
+            }
+        }
+    }
+
+    fn follow_timer(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.follow_timers.remove(id);
+        let Some(path) = self
+            .follow
+            .get_mut(id)
+            .and_then(|f| f.on_timer(Instant::now()))
+        else {
+            return;
+        };
+        // Only while it is still the session shown.
+        if self.selected.as_deref() == Some(id) {
+            self.follow_open(path, cx);
+        }
+    }
+
+    /// Show `path`'s diff without taking keyboard focus.
+    fn follow_open(&mut self, path: String, cx: &mut Context<Self>) {
+        self.show_diff(DiffTarget::File(path), false, cx);
     }
 
     /// The session is gone: so is its follow state.
     pub(super) fn forget_follow(&mut self, id: &str) {
         self.follow.remove(id);
+        self.follow_timers.remove(id);
     }
 
     /// Follow mode's eye at the left of the file tab row: dim when Off,

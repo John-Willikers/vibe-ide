@@ -149,6 +149,12 @@ impl ImageView {
         cx.notify();
     }
 
+    /// Don't take keyboard focus when first drawn (Follow mode opens views
+    /// without moving focus off the terminal or the chat composer).
+    pub fn skip_focus(&mut self) {
+        self.focus_pending = false;
+    }
+
     /// Escape closes; in swipe mode ←/→ (and Home/End) move the divider.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;

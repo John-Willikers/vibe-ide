@@ -147,6 +147,12 @@ impl Workspace {
     /// A file tab: the diff of `target` in the selected session (images:
     /// the before / after viewer).
     pub(super) fn open_diff(&mut self, target: DiffTarget, cx: &mut Context<Self>) {
+        self.show_diff(target, true, cx);
+    }
+
+    /// [`Self::open_diff`]; `focus`: the view takes keyboard focus (false
+    /// for Follow mode, which never steals it).
+    pub(super) fn show_diff(&mut self, target: DiffTarget, focus: bool, cx: &mut Context<Self>) {
         let Some(s) = self.selected_session().cloned() else {
             return;
         };
@@ -155,7 +161,9 @@ impl Workspace {
             && v.read(cx).session_id() == s.id
             && v.read(cx).target() == &target
         {
-            v.update(cx, |v, cx| v.request_focus(cx));
+            if focus {
+                v.update(cx, |v, cx| v.request_focus(cx));
+            }
             return;
         }
         if let DiffTarget::File(path) = &target {
@@ -167,12 +175,18 @@ impl Workspace {
                 path: path.clone(),
                 status,
             };
-            if self.open_image(source, &s.files, cx) {
+            if self.show_image(source, &s.files, focus, cx) {
                 return;
             }
         }
         let backend = self.backend.clone();
-        let view = cx.new(|cx| DiffView::new(backend, s.id.clone(), target, &s.files, cx));
+        let view = cx.new(|cx| {
+            let mut v = DiffView::new(backend, s.id.clone(), target, &s.files, cx);
+            if !focus {
+                v.skip_focus();
+            }
+            v
+        });
         cx.subscribe(&view, |this, view, ev: &DiffViewEvent, cx| {
             let sid = view.read(cx).session_id().to_string();
             match ev {
@@ -227,17 +241,36 @@ impl Workspace {
         changed: &[vibe_proto::ChangedFile],
         cx: &mut Context<Self>,
     ) -> bool {
+        self.show_image(source, changed, true, cx)
+    }
+
+    /// [`Self::open_image`]; `focus` as in [`Self::show_diff`].
+    fn show_image(
+        &mut self,
+        source: ImageSource,
+        changed: &[vibe_proto::ChangedFile],
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(kind) = diff_view::image::image_kind(source.path()) else {
             return false;
         };
         if let Center::Image(v) = &self.center
             && same_image(v.read(cx).source(), &source)
         {
-            v.update(cx, |v, cx| v.request_focus(cx));
+            if focus {
+                v.update(cx, |v, cx| v.request_focus(cx));
+            }
             return true;
         }
         let backend = self.backend.clone();
-        let view = cx.new(|cx| ImageView::new(backend, source, kind, changed, cx));
+        let view = cx.new(|cx| {
+            let mut v = ImageView::new(backend, source, kind, changed, cx);
+            if !focus {
+                v.skip_focus();
+            }
+            v
+        });
         cx.subscribe(&view, |this, _, ev: &ImageViewEvent, cx| match ev {
             ImageViewEvent::Close => this.close_file(cx),
         })

@@ -249,6 +249,12 @@ impl DiffView {
         cx.notify();
     }
 
+    /// Don't take keyboard focus when first drawn (Follow mode opens views
+    /// without moving focus off the terminal or the chat composer).
+    pub fn skip_focus(&mut self) {
+        self.focus_pending = false;
+    }
+
     /// New connection (or none). Refetches when connected.
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         self.backend = backend;
