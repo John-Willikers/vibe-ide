@@ -6,6 +6,8 @@
 //! notes. Only user-scope plugins can be changed here; the others belong to
 //! a repository (or an admin) and are shown read-only. A failed change
 //! shows Claude's own message.
+//!
+//! Marketplaces, Browse and installing are in [`super::claude_marketplaces`].
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div};
@@ -26,11 +28,11 @@ use crate::logic::claude as logic;
 
 #[derive(Default)]
 pub struct PluginsPane {
-    list: Option<ClaudePluginList>,
+    pub(super) list: Option<ClaudePluginList>,
     loading: bool,
     /// The plugin a change is running for.
     busy: Option<String>,
-    error: Option<SharedString>,
+    pub(super) error: Option<SharedString>,
     confirm_uninstall: Option<String>,
 }
 
@@ -186,6 +188,18 @@ impl SettingsView {
                     .child(div().flex_1().min_w_0().child(n.clone())),
             );
         }
+        // Just installed from Browse, with userConfig options to set.
+        // TODO(#97): open the configure form from here.
+        if self.claude.marketplaces.needs_options.as_deref() == Some(p.id.as_str()) {
+            info = info.child(
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(Icon::new(Lucide::Info).xsmall())
+                    .child("Installed. This plugin has options to set."),
+            );
+        }
         if !editable {
             info = info.child(
                 div()
@@ -298,9 +312,10 @@ impl SettingsView {
 
     pub(super) fn render_claude_plugins(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let marketplaces = self.render_claude_marketplaces(window, cx);
         let p = &self.claude.plugins;
         if p.list.is_none() && !p.loading && p.error.is_none() {
             self.load_claude_plugins(cx);
@@ -382,7 +397,8 @@ impl SettingsView {
                 .child(list)
                 .child(div().text_xs().text_color(theme.muted_foreground).child(
                     "Changes take effect in new sessions (and in a session when it restarts).",
-                )),
+                ))
+                .child(marketplaces),
             cx,
         )
     }

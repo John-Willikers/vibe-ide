@@ -11,6 +11,7 @@
 
 mod agents;
 mod claude;
+mod claude_marketplaces;
 mod claude_mcp;
 mod claude_memory;
 mod claude_plugins;
