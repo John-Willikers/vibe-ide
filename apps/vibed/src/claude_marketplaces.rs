@@ -457,4 +457,55 @@ mod tests {
             "Failed to remove marketplace: Marketplace 'x' not found"
         );
     }
+
+    const SHA: &str = "4f2d0c8e9b1a7d3e5f6a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e";
+
+    #[test]
+    fn install_results() {
+        // Installed.
+        let ok = "{\"command\":\"install\",\"outcome\":\"success\",\"plugin\":\"x@m\",\"scope\":\"user\",\"message\":\"Installed x@m\"}\n";
+        assert_eq!(parse_install(ok, "", true), Ok(None));
+        // The marketplace wants to run a command: ask the user first.
+        let shown = format!(
+            "{{\"command\":\"install\",\"outcome\":\"failed\",\"plugin\":\"x@m\",\"scope\":\"user\",\"message\":\"x is installed by running a command\",\"failureCode\":\"confirmation_required\",\"shownCommand\":{{\"kind\":\"command_source\",\"pluginId\":\"x@m\",\"command\":\"npm install -g x-cli\",\"mode\":\"copy\",\"catalogRevision\":\"rev:abc\",\"sha256\":\"{SHA}\"}}}}\n"
+        );
+        assert_eq!(
+            parse_install(&shown, "✘ Failed to install", false),
+            Ok(Some(("npm install -g x-cli".into(), SHA.into())))
+        );
+        // A command given as argv.
+        let argv = format!(
+            r#"{{"outcome":"failed","shownCommand":{{"kind":"entry_helper","command":["helper","--token"],"sha256":"{SHA}"}}}}"#
+        );
+        assert_eq!(
+            parse_install(&argv, "", false),
+            Ok(Some(("helper --token".into(), SHA.into())))
+        );
+        // Accepted, but the install failed for another reason: an error,
+        // not the question again.
+        let matched = format!(
+            r#"{{"outcome":"failed","message":"npm exited with 1","failureCode":"command_failed","shownCommand":{{"command":"npm i","sha256":"{SHA}","acceptCommandMatched":true}}}}"#
+        );
+        assert_eq!(
+            parse_install(&matched, "", false),
+            Err("npm exited with 1".into())
+        );
+        // A changed command (the accepted sha no longer matches): ask again.
+        let changed = format!(
+            r#"{{"outcome":"failed","shownCommand":{{"command":"npm i other","sha256":"{SHA}","acceptCommandMatched":false,"previousAcceptance":"changed"}}}}"#
+        );
+        assert_eq!(
+            parse_install(&changed, "", false),
+            Ok(Some(("npm i other".into(), SHA.into())))
+        );
+        // Without a usable sha256 there's nothing to accept.
+        let no_sha = r#"{"outcome":"failed","message":"refused","shownCommand":{"command":"x","sha256":"zz"}}"#;
+        assert_eq!(parse_install(no_sha, "", false), Err("refused".into()));
+        let missing = r#"{"command":"install","outcome":"failed","message":"Plugin \"n\" not found in marketplace \"foo\".","failureCode":"not_found"}"#;
+        assert_eq!(
+            parse_install(missing, "", false),
+            Err("Plugin \"n\" not found in marketplace \"foo\".".into())
+        );
+        assert!(valid_sha(SHA) && !valid_sha("abc") && !valid_sha(&"g".repeat(64)));
+    }
 }
