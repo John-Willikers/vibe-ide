@@ -598,10 +598,17 @@ impl Workspace {
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
             let active = active_tab.as_ref() == Some(&ActiveTab::File(f.path.clone()));
+            // Where it is, and why it sits where it does.
+            let reason = files::importance_reason(
+                f,
+                self.file_tabs
+                    .get(&s.id)
+                    .and_then(|t| t.activity.get(&f.path)),
+            );
             let tip: SharedString = if dir.is_empty() {
-                f.path.clone().into()
+                format!("{} \u{2014} {reason}", f.path).into()
             } else {
-                format!("{dir}/").into()
+                format!("{dir}/ \u{2014} {reason}").into()
             };
             let path = f.path.clone();
             row = row.child(
