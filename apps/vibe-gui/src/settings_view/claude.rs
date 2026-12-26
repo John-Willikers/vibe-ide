@@ -10,7 +10,7 @@
 //! - **MCP servers** ([`super::claude_mcp`]): Claude's user-scope MCP
 //!   servers, including "install from a GitHub link";
 //! - **Plugins** ([`super::claude_plugins`]): Claude Code's installed
-//!   plugins, enabled, disabled, updated or uninstalled through
+//!   plugins, enabled, disabled, configured, updated or uninstalled through
 //!   `claude plugin`.
 //!
 //! The last three change Claude's own user-scope setup on the server, so
