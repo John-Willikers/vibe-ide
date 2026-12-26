@@ -499,6 +499,21 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::UninstallClaudePlugin {
             id: "fmt@market".into(),
         },
+        ClientMsg::ListClaudeMarketplaces,
+        ClientMsg::AddClaudeMarketplace {
+            source: "anthropics/claude-plugins-official".into(),
+        },
+        ClientMsg::RemoveClaudeMarketplace {
+            name: "market".into(),
+        },
+        ClientMsg::UpdateClaudeMarketplace {
+            name: "market".into(),
+        },
+        ClientMsg::ListAvailableClaudePlugins,
+        ClientMsg::InstallClaudePlugin {
+            id: "fmt@market".into(),
+            accept_command: Some("ab".repeat(32)),
+        },
         ClientMsg::AddMcpServer {
             server: McpServerSpec {
                 name: "ctx".into(),
@@ -1395,6 +1410,35 @@ fn server_samples() -> Vec<ServerMsg> {
         }],
         error: None,
     })));
+    v.push(ServerMsg::ClaudeMarketplaces(Box::new(
+        ClaudeMarketplaceList {
+            marketplaces: vec![ClaudeMarketplace {
+                name: "claude-plugins-official".into(),
+                source: "github".into(),
+                location: "anthropics/claude-plugins-official".into(),
+                install_location: "/h/.claude/plugins/marketplaces/claude-plugins-official".into(),
+            }],
+            error: None,
+        },
+    )));
+    v.push(ServerMsg::ClaudeAvailablePlugins(Box::new(
+        ClaudeAvailableList {
+            plugins: vec![ClaudeAvailablePlugin {
+                id: "fmt@market".into(),
+                name: "fmt".into(),
+                marketplace: "market".into(),
+                description: "Formats code".into(),
+                version: String::new(),
+                install_count: Some(42),
+            }],
+            error: Some("partial".into()),
+        },
+    )));
+    v.push(ServerMsg::ClaudePluginNeedsConsent {
+        id: "fmt@market".into(),
+        command: "npm install -g fmt".into(),
+        sha256: "ab".repeat(32),
+    });
     v.push(ServerMsg::Inbox {
         project_id: "p".into(),
         ideas: vec![
@@ -1960,7 +2004,7 @@ fn version_check() {
 
 #[test]
 fn protocol_version_is_35() {
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 36);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

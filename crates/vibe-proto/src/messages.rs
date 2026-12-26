@@ -820,6 +820,38 @@ pub enum ClientMsg {
     UninstallClaudePlugin {
         id: String,
     },
+    // ---- Claude Code plugin marketplaces (protocol 36) ----
+    /// `claude plugin marketplace list --json`. Replies
+    /// [`ServerMsg::ClaudeMarketplaces`].
+    ListClaudeMarketplaces,
+    /// `claude plugin marketplace add <source> --scope user`; `source` is
+    /// `owner/repo`, a git URL or a path. Replies
+    /// [`ServerMsg::ClaudeMarketplaces`]; `Conflict` with Claude's message.
+    AddClaudeMarketplace {
+        source: String,
+    },
+    /// `claude plugin marketplace remove <name>`. Replies
+    /// [`ServerMsg::ClaudeMarketplaces`].
+    RemoveClaudeMarketplace {
+        name: String,
+    },
+    /// `claude plugin marketplace update <name>`. Replies
+    /// [`ServerMsg::ClaudeMarketplaces`].
+    UpdateClaudeMarketplace {
+        name: String,
+    },
+    /// `claude plugin list --json --available`. Replies
+    /// [`ServerMsg::ClaudeAvailablePlugins`].
+    ListAvailableClaudePlugins,
+    /// `claude plugin install <id> --scope user`. Replies
+    /// [`ServerMsg::ClaudePlugins`], or
+    /// [`ServerMsg::ClaudePluginNeedsConsent`] when the marketplace wants
+    /// to run a command first: once the user accepted it, send this again
+    /// with `accept_command` set to its `sha256`. Never runs it otherwise.
+    InstallClaudePlugin {
+        id: String,
+        accept_command: Option<String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1084,6 +1116,17 @@ pub enum ServerMsg {
     },
     /// Reply to the Claude Code plugin requests (protocol 35).
     ClaudePlugins(Box<ClaudePluginList>),
+    /// Reply to the Claude Code marketplace requests (protocol 36).
+    ClaudeMarketplaces(Box<ClaudeMarketplaceList>),
+    /// Reply to [`ClientMsg::ListAvailableClaudePlugins`] (protocol 36).
+    ClaudeAvailablePlugins(Box<ClaudeAvailableList>),
+    /// [`ClientMsg::InstallClaudePlugin`] stopped: the marketplace installs
+    /// `id` by running `command` (protocol 36). Nothing ran.
+    ClaudePluginNeedsConsent {
+        id: String,
+        command: String,
+        sha256: String,
+    },
 }
 
 /// The plugins on the daemon host and what each project enables. See
