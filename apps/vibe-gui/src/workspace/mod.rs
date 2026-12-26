@@ -21,7 +21,8 @@
 //! [`dialogs`], [`chrome`] (header and tab rows), [`merge`] (the
 //! "Ready to merge" panel and the archived-sessions list) and [`planner`]
 //! (the header's Sessions | Plan | Issues switch, see [`crate::plan_view`]:
-//! Plan threads and spikes are sessions too, but never session tabs).
+//! Plan threads and spikes are sessions too, but never session tabs);
+//! [`follow`] is Follow mode (the center tracks the file being written).
 
 mod center;
 mod chrome;
@@ -29,6 +30,7 @@ mod commands;
 mod dialogs;
 mod editor;
 mod explorer;
+mod follow;
 mod merge;
 mod planner;
 mod sessions;
@@ -158,6 +160,9 @@ pub struct Workspace {
     issues: Entity<IssuesView>,
     /// The Actions view (polls while shown, or while a run it saw goes).
     actions: Entity<ActionsView>,
+    /// Follow mode per session (see [`follow`]); a session missing here is
+    /// Off. Never persisted: every session starts Off.
+    follow: HashMap<String, logic::follow::Follow>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -255,6 +260,7 @@ impl Workspace {
             plan,
             issues,
             actions,
+            follow: HashMap::new(),
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -656,6 +662,7 @@ impl Workspace {
         }
         self.notices.remove(id);
         self.view_switched.remove(id);
+        self.forget_follow(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
         };

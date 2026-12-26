@@ -9,7 +9,7 @@
 //! (the Actions view), [`usage`] (the usage meter: pill, limits drop-down
 //! and Settings → Usage), [`session_plan`] (a session's Plan tab), [`claude`]
 //! (Settings → Claude), [`plugins`] (Settings → Plugins), [`sysstats`]
-//! (the system-resources pill).
+//! (the system-resources pill), [`follow`] (Follow mode).
 
 pub mod actions;
 pub mod agents;
@@ -18,6 +18,7 @@ pub mod crawl;
 pub mod editor;
 pub mod explorer;
 pub mod files;
+pub mod follow;
 pub mod fuzzy;
 pub mod hosts;
 pub mod keymap;
