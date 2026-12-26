@@ -23,9 +23,11 @@ use std::time::{Duration, Instant};
 /// Variables a running Claude Code sets for the processes it starts. A
 /// daemon launched from a Claude Code terminal inherits them, and an agent
 /// that sees them believes it is a child session: among other things it
-/// then doesn't save its transcript, so it can't be resumed. Agents never
-/// get them.
-pub const PARENT_SESSION_ENV: [&str; 10] = [
+/// then doesn't save its transcript, so it can't be resumed. Likewise a
+/// daemon started inside a Vibe session must not hand that session's hook
+/// socket and token to its own agents (those get their own, or none).
+/// Agents never get them.
+pub const PARENT_SESSION_ENV: [&str; 12] = [
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID",
@@ -36,6 +38,8 @@ pub const PARENT_SESSION_ENV: [&str; 10] = [
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_SSE_PORT",
     "CLAUDE_PID",
+    "VIBE_HOOK_SOCK",
+    "VIBE_HOOK_TOKEN",
 ];
 
 /// How long the login shell gets to print its `PATH`.
