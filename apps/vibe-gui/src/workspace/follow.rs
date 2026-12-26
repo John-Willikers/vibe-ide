@@ -99,7 +99,6 @@ impl Workspace {
         }
         match f.on_write(path, Instant::now()) {
             Step::Nothing => {}
-            Step::Open(path) => self.follow_open(path, cx),
             Step::Schedule(after) => {
                 let id = id.to_string();
                 let task = cx.spawn({

@@ -53,6 +53,10 @@ impl FollowState {
 /// doesn't flicker, and the last one written wins.
 pub const FOLLOW_DEBOUNCE: Duration = Duration::from_millis(1500);
 
+/// The first write after a quiet spell waits this long for more, so a
+/// quick burst across files makes one switch (to its last file), not two.
+pub const FOLLOW_SETTLE: Duration = Duration::from_millis(500);
+
 /// The file the agent wrote last between two views of a session, if any:
 /// a path that just started being written (new in `editing`) wins over
 /// one whose content stamp moved (a write that finished, or a file that
@@ -86,8 +90,6 @@ pub enum Step {
     /// Nothing (Off, Paused, already shown, or queued behind a timer that
     /// is already running).
     Nothing,
-    /// Open this file's diff now.
-    Open(String),
     /// Start a timer for this long, then call [`Follow::on_timer`].
     Schedule(Duration),
 }
@@ -121,9 +123,9 @@ impl Follow {
         self.state
     }
 
-    /// The agent wrote `path` at `now`. The first write after a quiet
-    /// spell opens at once; later ones within [`FOLLOW_DEBOUNCE`] of the
-    /// last switch wait for one timer, which opens the newest of them.
+    /// The agent wrote `path` at `now`. Writes wait for one timer, which
+    /// opens the newest of them: [`FOLLOW_SETTLE`] after a quiet spell,
+    /// else whatever is left of [`FOLLOW_DEBOUNCE`] since the last switch.
     pub fn on_write(&mut self, path: String, now: Instant) -> Step {
         if self.state != FollowState::On {
             return Step::Nothing;
@@ -136,17 +138,13 @@ impl Follow {
             // Already shown: the diff refreshes itself.
             return Step::Nothing;
         }
-        match self.last_open.map(|t| now.saturating_duration_since(t)) {
-            Some(since) if since < FOLLOW_DEBOUNCE => {
-                self.pending = Some(path);
-                self.scheduled = true;
-                Step::Schedule(FOLLOW_DEBOUNCE - since)
-            }
-            _ => {
-                self.opened(path.clone(), now);
-                Step::Open(path)
-            }
-        }
+        let wait = match self.last_open.map(|t| now.saturating_duration_since(t)) {
+            Some(since) if since < FOLLOW_DEBOUNCE => (FOLLOW_DEBOUNCE - since).max(FOLLOW_SETTLE),
+            _ => FOLLOW_SETTLE,
+        };
+        self.pending = Some(path);
+        self.scheduled = true;
+        Step::Schedule(wait)
     }
 
     /// The timer fired: the newest pending write to open, if still wanted
@@ -253,17 +251,38 @@ mod tests {
         assert_eq!(f.on_timer(t), None);
     }
 
+    /// A write after a quiet spell at `t`: it settles, then opens. Returns
+    /// when it opened.
+    fn open_quiet(f: &mut Follow, path: &str, t: Instant) -> Instant {
+        assert_eq!(f.on_write(path.into(), t), Step::Schedule(FOLLOW_SETTLE));
+        let at = t + FOLLOW_SETTLE;
+        assert_eq!(f.on_timer(at).as_deref(), Some(path));
+        at
+    }
+
     #[test]
-    fn first_write_opens_at_once_then_bursts_land_on_the_last() {
+    fn writes_settle_then_bursts_land_on_the_last() {
         let t = Instant::now();
         let mut f = on();
-        assert_eq!(f.on_write("a.rs".into(), t), Step::Open("a.rs".into()));
+        // A quick burst after a quiet spell: one switch, to its last file.
+        assert_eq!(f.on_write("x.rs".into(), t), Step::Schedule(FOLLOW_SETTLE));
+        assert_eq!(
+            f.on_write("y.rs".into(), t + Duration::from_millis(200)),
+            Step::Nothing
+        );
+        assert_eq!(
+            f.on_write("a.rs".into(), t + Duration::from_millis(400)),
+            Step::Nothing
+        );
+        let t = t + FOLLOW_SETTLE;
+        assert_eq!(f.on_timer(t).as_deref(), Some("a.rs"), "the last wins");
+        assert_eq!(f.on_timer(t), None, "fired once");
         // The same file again: already shown.
         assert_eq!(
             f.on_write("a.rs".into(), t + Duration::from_millis(100)),
             Step::Nothing
         );
-        // A burst across files: one timer, for what's left of the window.
+        // Soon after a switch: one timer, for what's left of the window.
         assert_eq!(
             f.on_write("b.rs".into(), t + Duration::from_millis(500)),
             Step::Schedule(Duration::from_millis(1000))
@@ -276,19 +295,23 @@ mod tests {
             f.on_write("d.rs".into(), t + Duration::from_millis(900)),
             Step::Nothing
         );
-        let fired = t + Duration::from_millis(1500);
+        let fired = t + FOLLOW_DEBOUNCE;
         assert_eq!(f.on_timer(fired).as_deref(), Some("d.rs"), "the last wins");
-        assert_eq!(f.on_timer(fired), None, "fired once");
-        // After a quiet spell the next write opens straight away.
-        let later = fired + FOLLOW_DEBOUNCE;
-        assert_eq!(f.on_write("e.rs".into(), later), Step::Open("e.rs".into()));
+        // Never less than the settle time, even at the window's very end.
+        assert_eq!(
+            f.on_write(
+                "e.rs".into(),
+                fired + FOLLOW_DEBOUNCE - Duration::from_millis(1)
+            ),
+            Step::Schedule(FOLLOW_SETTLE)
+        );
     }
 
     #[test]
     fn a_burst_ending_on_the_shown_file_stays_put() {
         let t = Instant::now();
         let mut f = on();
-        assert_eq!(f.on_write("a.rs".into(), t), Step::Open("a.rs".into()));
+        let t = open_quiet(&mut f, "a.rs", t);
         assert!(matches!(
             f.on_write("b.rs".into(), t + Duration::from_millis(10)),
             Step::Schedule(_)
@@ -304,7 +327,7 @@ mod tests {
     fn looking_elsewhere_pauses_until_resumed() {
         let t = Instant::now();
         let mut f = on();
-        assert_eq!(f.on_write("a.rs".into(), t), Step::Open("a.rs".into()));
+        let t = open_quiet(&mut f, "a.rs", t);
         // Clicking the tab Follow is showing is no move.
         assert!(!f.user_moved(Some("a.rs")));
         assert_eq!(f.state(), FollowState::On);
@@ -319,7 +342,7 @@ mod tests {
         assert!(!f.user_moved(None), "already paused");
         // The toggle resumes; the next write opens, even the old file.
         assert_eq!(f.toggle(), FollowState::On);
-        assert_eq!(f.on_write("a.rs".into(), later), Step::Open("a.rs".into()));
+        open_quiet(&mut f, "a.rs", later);
         // A scroll (no target) pauses too.
         assert!(f.user_moved(None));
         assert_eq!(f.state(), FollowState::Paused);
