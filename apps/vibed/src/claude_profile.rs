@@ -19,10 +19,12 @@ use std::path::Path;
 
 use serde_json::Value;
 use vibe_proto::{
-    CLAUDE_PROFILE_VERSION, ClaudeMarketplace, ClaudePluginInfo, ClaudePluginOption, ClaudeProfile,
+    CLAUDE_PROFILE_VERSION, ClaudeInstructionsMode, ClaudeMarketplace, ClaudePluginInfo,
+    ClaudePluginOption, ClaudeProfile, ClaudeProfileApplied, ClaudeProfileConsent,
     ClaudeProfileExport, ClaudeProfileItem, ClaudeProfileItemRef, ClaudeProfileKind,
-    ClaudeProfileMarketplace, ClaudeProfileMcpServer, ClaudeProfilePlugin, ClaudeProfilePreview,
-    ClaudeProfileSecret, ClaudeProfileStatus, ClaudeProfileValue, ClaudeSecretKind, ErrorCode,
+    ClaudeProfileMarketplace, ClaudeProfileMcpServer, ClaudeProfileOutcome, ClaudeProfilePlugin,
+    ClaudeProfilePreview, ClaudeProfileResult, ClaudeProfileSecret, ClaudeProfileSecretValue,
+    ClaudeProfileStatus, ClaudeProfileValue, ClaudeSecretKind, ErrorCode, McpServerSpec,
 };
 
 use crate::mcp::parse_servers;
@@ -535,6 +537,378 @@ pub(crate) fn preview(state: &State, profile: &ClaudeProfile) -> ClaudeProfilePr
     }
 }
 
+/// The value given for a secret, if any (blank counts as none).
+fn secret<'a>(
+    secrets: &'a [ClaudeProfileSecretValue],
+    kind: ClaudeSecretKind,
+    owner: &str,
+    key: &str,
+) -> Option<&'a str> {
+    secrets
+        .iter()
+        .find(|s| s.kind == kind && s.owner == owner && s.key == key)
+        .map(|s| s.value.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+/// What `configure --values-stdin` gets for a plugin: its profile values
+/// and the sensitive ones the user filled in.
+pub(crate) fn plugin_values(
+    p: &ClaudeProfilePlugin,
+    profile: &ClaudeProfile,
+    secrets: &[ClaudeProfileSecretValue],
+) -> BTreeMap<String, String> {
+    let mut values = p.config.clone();
+    for m in &profile.missing_secrets {
+        if m.kind == ClaudeSecretKind::PluginOption
+            && m.owner == p.id
+            && let Some(v) = secret(secrets, m.kind, &p.id, &m.key)
+        {
+            values.insert(m.key.clone(), v.to_string());
+        }
+    }
+    values
+}
+
+/// The `add-json` spec of a profile server, with the values the user gave
+/// (they win over the file's). `Err` names the values still missing.
+pub(crate) fn mcp_spec(
+    s: &ClaudeProfileMcpServer,
+    secrets: &[ClaudeProfileSecretValue],
+) -> Result<McpServerSpec, String> {
+    let mut missing = Vec::new();
+    let mut fill = |values: &[ClaudeProfileValue], kind: ClaudeSecretKind| {
+        values
+            .iter()
+            .filter_map(|v| {
+                let given = secret(secrets, kind, &s.name, &v.name)
+                    .map(str::to_string)
+                    .or_else(|| v.value.clone());
+                if given.is_none() {
+                    missing.push(v.name.clone());
+                }
+                Some((v.name.clone(), given?))
+            })
+            .collect::<Vec<_>>()
+    };
+    let env = fill(&s.env, ClaudeSecretKind::McpEnv);
+    let headers = fill(&s.headers, ClaudeSecretKind::McpHeader);
+    if !missing.is_empty() {
+        return Err(format!("Fill in {} first", missing.join(", ")));
+    }
+    Ok(McpServerSpec {
+        name: s.name.clone(),
+        transport: s.transport.clone(),
+        command: s.command.clone(),
+        args: s.args.clone(),
+        url: s.url.clone(),
+        env,
+        headers,
+    })
+}
+
+/// The marker an appended profile's text goes under.
+pub(crate) fn append_marker(name: &str) -> String {
+    let clean: String = name
+        .replace("--", "-")
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>') && !c.is_control())
+        .collect();
+    let clean = clean.trim();
+    format!(
+        "<!-- from {} -->",
+        if clean.is_empty() { "profile" } else { clean }
+    )
+}
+
+/// The new `CLAUDE.md`: the profile's text below this host's (under its
+/// marker), or instead of it.
+pub(crate) fn merged_instructions(
+    here: Option<&str>,
+    text: &str,
+    name: &str,
+    mode: ClaudeInstructionsMode,
+) -> String {
+    let mut text = text.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    match (here, mode) {
+        (Some(here), ClaudeInstructionsMode::Append) if !here.trim().is_empty() => {
+            format!("{}\n\n{}\n{text}", here.trim_end(), append_marker(name))
+        }
+        _ => text,
+    }
+}
+
+/// How one plugin is getting on.
+#[derive(Default)]
+struct PluginRun {
+    /// Stop here: failed or waiting for a consent.
+    stopped: Option<(ClaudeProfileOutcome, String)>,
+    done: Vec<&'static str>,
+    /// Enabled on the host now.
+    enabled: bool,
+}
+
+fn result(
+    item: ClaudeProfileItemRef,
+    outcome: ClaudeProfileOutcome,
+    message: impl Into<String>,
+) -> ClaudeProfileResult {
+    ClaudeProfileResult {
+        item,
+        outcome,
+        message: message.into(),
+    }
+}
+
+/// `ApplyClaudeProfile` (blocking): the selected items, in order.
+pub(crate) fn apply(
+    state: &State,
+    profile: &ClaudeProfile,
+    secrets: &[ClaudeProfileSecretValue],
+    selected: &[ClaudeProfileItemRef],
+    mode: ClaudeInstructionsMode,
+    accept_commands: &[String],
+) -> ClaudeProfileApplied {
+    use ClaudeProfileOutcome as O;
+    let ids: Vec<String> = profile.plugins.iter().map(|p| p.id.clone()).collect();
+    let host = snapshot(state, Some(&ids));
+    let rows = diff(profile, &host, &|p: &Path| p.exists());
+    let status = |kind: ClaudeProfileKind, name: &str| {
+        rows.iter()
+            .find(|r| r.item.kind == kind && r.item.name == name)
+            .map(|r| r.status)
+            .unwrap_or_default()
+    };
+    let picked = |kind: ClaudeProfileKind, name: &str| selected.contains(&item(kind, name));
+    let mut out = ClaudeProfileApplied::default();
+
+    // 1. Marketplaces.
+    for m in &profile.marketplaces {
+        let kind = ClaudeProfileKind::Marketplace;
+        if !picked(kind, &m.name) {
+            continue;
+        }
+        let r = if status(kind, &m.name) == ClaudeProfileStatus::Same {
+            result(item(kind, &m.name), O::Skipped, "Already here")
+        } else {
+            match crate::claude_marketplaces::change_marketplace(
+                state,
+                crate::claude_marketplaces::MarketVerb::Add,
+                &m.source,
+            ) {
+                Ok(_) => result(
+                    item(kind, &m.name),
+                    O::Done,
+                    format!("Added from {}", m.source),
+                ),
+                Err((_, e)) => result(item(kind, &m.name), O::Failed, e),
+            }
+        };
+        out.results.push(r);
+    }
+
+    // 2.-4. Plugins: installs, then options, then enable / disable.
+    let kind = ClaudeProfileKind::Plugin;
+    let plugins: Vec<&ClaudeProfilePlugin> = profile
+        .plugins
+        .iter()
+        .filter(|p| picked(kind, &p.id) && status(kind, &p.id) != ClaudeProfileStatus::Same)
+        .collect();
+    let mut runs: BTreeMap<&str, PluginRun> = BTreeMap::new();
+    for p in &plugins {
+        let mut run = PluginRun::default();
+        match host.plugins.iter().find(|h| h.id == p.id) {
+            Some(h) => run.enabled = h.enabled,
+            None => {
+                use crate::claude_marketplaces::{Install, install};
+                let first = install(state, &p.id, None);
+                let again = match &first {
+                    Ok(Install::NeedsConsent { sha256, .. })
+                        if accept_commands.contains(sha256) =>
+                    {
+                        Some(install(state, &p.id, Some(sha256)))
+                    }
+                    _ => None,
+                };
+                match again.unwrap_or(first) {
+                    Ok(Install::Done(_)) => {
+                        run.enabled = true;
+                        run.done.push("installed");
+                    }
+                    Ok(Install::NeedsConsent { command, sha256 }) => {
+                        out.needs_consent.push(ClaudeProfileConsent {
+                            id: p.id.clone(),
+                            command: command.clone(),
+                            sha256,
+                        });
+                        run.stopped = Some((
+                            O::NeedsConsent,
+                            format!("Its marketplace installs it by running: {command}"),
+                        ));
+                    }
+                    Err((_, e)) => run.stopped = Some((O::Failed, e)),
+                }
+            }
+        }
+        runs.insert(&p.id, run);
+    }
+    for p in &plugins {
+        let run = runs.get_mut(p.id.as_str()).expect("run");
+        let values = plugin_values(p, profile, secrets);
+        if run.stopped.is_some() || values.is_empty() {
+            continue;
+        }
+        match crate::claude_plugins::save_config(state, &p.id, &values) {
+            Ok(c) if c.refused.is_none() => run.done.push("options set"),
+            Ok(c) => {
+                let why = c.refused.unwrap_or_default();
+                run.stopped = Some((O::Failed, format!("Options refused: {why}")));
+            }
+            Err((_, e)) => run.stopped = Some((O::Failed, format!("Options not set: {e}"))),
+        }
+    }
+    for p in &plugins {
+        let run = runs.get_mut(p.id.as_str()).expect("run");
+        if run.stopped.is_some() || run.enabled == p.enabled {
+            continue;
+        }
+        let (verb, word) = if p.enabled {
+            (crate::claude_plugins::Verb::Enable, "enabled")
+        } else {
+            (crate::claude_plugins::Verb::Disable, "disabled")
+        };
+        match crate::claude_plugins::change(state, &p.id, verb) {
+            Ok(_) => run.done.push(word),
+            Err((_, e)) => run.stopped = Some((O::Failed, e)),
+        }
+    }
+    for p in &profile.plugins {
+        if !picked(kind, &p.id) {
+            continue;
+        }
+        let r = match runs.remove(p.id.as_str()) {
+            None => result(item(kind, &p.id), O::Skipped, "Already here"),
+            Some(PluginRun {
+                stopped: Some((o, m)),
+                done,
+                ..
+            }) => {
+                let m = if done.is_empty() {
+                    m
+                } else {
+                    format!("{}; {m}", capitalized(&done.join(", ")))
+                };
+                result(item(kind, &p.id), o, m)
+            }
+            Some(PluginRun { done, .. }) if done.is_empty() => {
+                result(item(kind, &p.id), O::Skipped, "Nothing to change")
+            }
+            Some(PluginRun { done, .. }) => {
+                result(item(kind, &p.id), O::Done, capitalized(&done.join(", ")))
+            }
+        };
+        out.results.push(r);
+    }
+
+    // 5. MCP servers.
+    for s in &profile.mcp_servers {
+        let kind = ClaudeProfileKind::McpServer;
+        if !picked(kind, &s.name) {
+            continue;
+        }
+        let at = item(kind, &s.name);
+        let st = status(kind, &s.name);
+        let r = match mcp_spec(s, secrets) {
+            _ if st == ClaudeProfileStatus::Same => result(at, O::Skipped, "Already here"),
+            Err(e) => result(at, O::Failed, e),
+            Ok(spec) => {
+                let old = host
+                    .claude_json
+                    .get("mcpServers")
+                    .and_then(|m| m.get(&s.name))
+                    .cloned();
+                match replace_mcp(state, &spec, old.as_ref()) {
+                    Ok(()) if old.is_some() => result(at, O::Done, "Updated"),
+                    Ok(()) => result(at, O::Done, "Added"),
+                    Err(e) => result(at, O::Failed, e),
+                }
+            }
+        };
+        out.results.push(r);
+    }
+
+    // 6. The global CLAUDE.md.
+    let kind = ClaudeProfileKind::Instructions;
+    if let Some(text) = profile
+        .instructions
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        && picked(kind, "")
+    {
+        let at = item(kind, "");
+        let r = if status(kind, "") == ClaudeProfileStatus::Same {
+            result(at, O::Skipped, "Already here")
+        } else {
+            match write_instructions(state, text, &profile.name, mode) {
+                Ok(m) => result(at, O::Done, m),
+                Err(e) => result(at, O::Failed, e),
+            }
+        };
+        out.results.push(r);
+    }
+    out
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// Add `spec`; a server of that name is replaced, and put back as it
+/// was if the new one is refused.
+fn replace_mcp(state: &State, spec: &McpServerSpec, old: Option<&Value>) -> Result<(), String> {
+    crate::mcp::server_json(spec)?;
+    if old.is_some() {
+        crate::mcp::remove(state, &spec.name).map_err(|(_, e)| e)?;
+    }
+    match crate::mcp::add(state, spec) {
+        Ok(_) => Ok(()),
+        Err((_, e)) => {
+            if let Some(old) = old
+                && let Err((_, again)) = crate::mcp::add_raw(state, &spec.name, old)
+            {
+                return Err(format!(
+                    "{e} (and putting the old one back failed: {again})"
+                ));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Write the global `CLAUDE.md` through the memory allow-list.
+fn write_instructions(
+    state: &State,
+    text: &str,
+    name: &str,
+    mode: ClaudeInstructionsMode,
+) -> Result<String, String> {
+    let roots = crate::memory::roots(state).map_err(|(_, e)| e)?;
+    let (path, here, sha) = read_instructions(state).map_err(|(_, e)| e)?;
+    let new = merged_instructions(here.as_deref(), text, name, mode);
+    crate::memory::write(&roots, &path, &new, sha.as_deref()).map_err(|(_, e)| e)?;
+    Ok(match (here, mode) {
+        (None, _) => "Written".into(),
+        (Some(_), ClaudeInstructionsMode::Append) => "Appended below this host's".into(),
+        (Some(_), ClaudeInstructionsMode::Replace) => "Replaced this host's".into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +1183,92 @@ mod tests {
             items.iter().all(|i| i.status == ClaudeProfileStatus::Same),
             "{items:?}"
         );
+    }
+
+    fn given(
+        kind: ClaudeSecretKind,
+        owner: &str,
+        key: &str,
+        value: &str,
+    ) -> ClaudeProfileSecretValue {
+        ClaudeProfileSecretValue {
+            kind,
+            owner: owner.into(),
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn values_for_apply() {
+        let p = build(&host(), "box", false, false);
+        let secrets = [
+            given(
+                ClaudeSecretKind::PluginOption,
+                "fmt@market",
+                "api_token",
+                "tok",
+            ),
+            given(ClaudeSecretKind::PluginOption, "other@m", "api_token", "no"),
+            given(ClaudeSecretKind::McpEnv, "ctx", "TOKEN", "t1"),
+        ];
+        let v = plugin_values(&p.plugins[0], &p, &secrets);
+        assert_eq!(
+            v,
+            [
+                ("api_token".to_string(), "tok".to_string()),
+                ("endpoint".to_string(), "https://x.example".to_string())
+            ]
+            .into()
+        );
+        // A blank secret is left out.
+        let blank = [given(
+            ClaudeSecretKind::PluginOption,
+            "fmt@market",
+            "api_token",
+            "",
+        )];
+        assert!(!plugin_values(&p.plugins[0], &p, &blank).contains_key("api_token"));
+
+        let ctx = mcp_spec(&p.mcp_servers[0], &secrets).unwrap();
+        assert_eq!(ctx.env, [("TOKEN".to_string(), "t1".to_string())]);
+        assert_eq!(ctx.args, ["-y", "ctx"]);
+        // The web server's header is still missing.
+        assert_eq!(
+            mcp_spec(&p.mcp_servers[1], &secrets).unwrap_err(),
+            "Fill in Authorization first"
+        );
+        // With secrets, the file's values, unless the user changed them.
+        let p = build(&host(), "box", true, false);
+        let web = mcp_spec(&p.mcp_servers[1], &[]).unwrap();
+        assert_eq!(
+            web.headers,
+            [("Authorization".to_string(), "Bearer hdr-s3cret".to_string())]
+        );
+        let ctx = mcp_spec(&p.mcp_servers[0], &secrets).unwrap();
+        assert_eq!(ctx.env, [("TOKEN".to_string(), "t1".to_string())]);
+    }
+
+    #[test]
+    fn instructions_append_or_replace() {
+        use ClaudeInstructionsMode::{Append, Replace};
+        assert_eq!(
+            merged_instructions(Some("- Mine.\n\n"), "- Theirs.", "box", Append),
+            "- Mine.\n\n<!-- from box -->\n- Theirs.\n"
+        );
+        assert_eq!(
+            merged_instructions(Some("- Mine.\n"), "- Theirs.\n", "box", Replace),
+            "- Theirs.\n"
+        );
+        assert_eq!(
+            merged_instructions(None, "- Theirs.\n", "box", Append),
+            "- Theirs.\n"
+        );
+        assert_eq!(
+            merged_instructions(Some("  \n"), "- T\n", "box", Append),
+            "- T\n"
+        );
+        assert_eq!(append_marker("a-->b<x>"), "<!-- from a-bx -->");
+        assert_eq!(append_marker(""), "<!-- from profile -->");
     }
 }

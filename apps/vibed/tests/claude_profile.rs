@@ -13,14 +13,18 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClaudeProfileExport, ClaudeSecretKind, ClientMsg, ServerMsg};
+use vibe_proto::{
+    ClaudeInstructionsMode, ClaudeProfile, ClaudeProfileApplied, ClaudeProfileExport,
+    ClaudeProfileItemRef, ClaudeProfileKind, ClaudeProfileOutcome, ClaudeProfilePreview,
+    ClaudeProfileSecretValue, ClaudeProfileStatus, ClaudeSecretKind, ClientMsg, ServerMsg,
+};
 use vibe_transport::{Client, Events};
 
 const T: Duration = Duration::from_secs(30);
 
 /// A stateful `claude`, all in `$D`:
 /// - `markets`: `name|kind|location` lines; `plugin marketplace add SRC`
-///   adds `basename(SRC)|github|SRC`;
+///   adds `basename(SRC, .git)|github|SRC`;
 /// - `plugins`: `id enabled` lines; `install` needs the marketplace, and
 ///   `tool@market` needs `--accept-command <SHA>`;
 /// - `cfg/<id>`: the inputs saved by `configure --values-stdin`
@@ -55,7 +59,7 @@ case "$1 $2" in
         done < "$D/markets"
         printf ']\n' ;;
       add)
-        N="$(basename "$4")"
+        N="$(basename "$4" .git)"
         grep -q "^$N|" "$D/markets" && { echo "✘ Marketplace '$N' is already installed" >&2; exit 1; }
         echo "$N|github|$4" >> "$D/markets"
         echo '{"command":"marketplace add","outcome":"success","message":"Added"}' ;;
@@ -321,6 +325,309 @@ async fn export_keeps_secrets_out_unless_asked() {
         "{}",
         f.argv()
     );
+    drop(c);
+    f.shutdown().await;
+}
+
+const SHA: &str = "4f2d0c8e9b1a7d3e5f6a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e";
+
+fn item(kind: ClaudeProfileKind, name: &str) -> ClaudeProfileItemRef {
+    ClaudeProfileItemRef {
+        kind,
+        name: name.into(),
+    }
+}
+
+fn given(kind: ClaudeSecretKind, owner: &str, key: &str, value: &str) -> ClaudeProfileSecretValue {
+    ClaudeProfileSecretValue {
+        kind,
+        owner: owner.into(),
+        key: key.into(),
+        value: value.into(),
+    }
+}
+
+async fn preview(c: &Client, profile: &ClaudeProfile) -> ClaudeProfilePreview {
+    match c
+        .request(ClientMsg::PreviewClaudeProfile {
+            profile: Box::new(profile.clone()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ClaudeProfilePreview(p) => *p,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn apply(
+    c: &Client,
+    profile: &ClaudeProfile,
+    secrets: Vec<ClaudeProfileSecretValue>,
+    selected: Vec<ClaudeProfileItemRef>,
+    instructions_mode: ClaudeInstructionsMode,
+    accept_commands: Vec<String>,
+) -> ClaudeProfileApplied {
+    match c
+        .request(ClientMsg::ApplyClaudeProfile {
+            profile: Box::new(profile.clone()),
+            secrets,
+            selected,
+            instructions_mode,
+            accept_commands,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ClaudeProfileApplied(a) => *a,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn outcomes(a: &ClaudeProfileApplied) -> Vec<(ClaudeProfileKind, String, ClaudeProfileOutcome)> {
+    a.results
+        .iter()
+        .map(|r| (r.item.kind, r.item.name.clone(), r.outcome))
+        .collect()
+}
+
+/// The profile of a source host (see [`Fixture::seed_source`]).
+async fn source_profile(include_secrets: bool) -> ClaudeProfile {
+    let src = Fixture::start().await;
+    src.seed_source();
+    let (c, _ev) = src.client().await;
+    let p = export(&c, include_secrets, true).await.profile;
+    drop(c);
+    src.shutdown().await;
+    p
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_merges_in_order_pauses_for_consent_and_appends() {
+    use ClaudeProfileKind as K;
+    use ClaudeProfileOutcome as O;
+    use ClaudeProfileStatus as S;
+    let profile = source_profile(false).await;
+
+    // The target already has the same `market`, a plugin and an MCP server
+    // of its own, a `web` server set up differently, and its own CLAUDE.md.
+    let f = Fixture::start().await;
+    f.write("markets", "market|github|acme/market\n");
+    f.write("plugins", "own@market true\n");
+    f.write(
+        "mcp/own.json",
+        r#"{"type":"stdio","command":"own-mcp","args":[],"env":{}}"#,
+    );
+    f.write(
+        "mcp/web.json",
+        r#"{"type":"http","url":"https://old.example/mcp","headers":{}}"#,
+    );
+    f.write(
+        "claude.json",
+        r#"{"mcpServers":{"own":{"type":"stdio","command":"own-mcp","args":[],"env":{}},"web":{"type":"http","url":"https://old.example/mcp","headers":{}}}}"#,
+    );
+    f.write("dot-claude/CLAUDE.md", "- Mine.\n");
+    let (c, _ev) = f.client().await;
+
+    let pv = preview(&c, &profile).await;
+    let statuses: Vec<_> = pv
+        .items
+        .iter()
+        .map(|i| (i.item.kind, i.item.name.as_str(), i.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (K::Marketplace, "extra", S::New),
+            (K::Marketplace, "market", S::Same),
+            (K::Plugin, "fmt@market", S::New),
+            (K::Plugin, "tool@market", S::New),
+            (K::McpServer, "ctx", S::New),
+            (K::McpServer, "web", S::Differs),
+            (K::Instructions, "", S::Differs),
+        ]
+    );
+    // Previewing changed nothing.
+    assert!(!f.argv().contains("install") && !f.argv().contains("add"));
+
+    let everything: Vec<_> = pv.items.iter().map(|i| i.item.clone()).collect();
+    let secrets = vec![
+        given(
+            ClaudeSecretKind::PluginOption,
+            "fmt@market",
+            "api_token",
+            "tok",
+        ),
+        given(ClaudeSecretKind::McpEnv, "ctx", "TOKEN", "t1"),
+        given(
+            ClaudeSecretKind::McpHeader,
+            "web",
+            "Authorization",
+            "Bearer new",
+        ),
+    ];
+    let a = apply(
+        &c,
+        &profile,
+        secrets.clone(),
+        everything.clone(),
+        ClaudeInstructionsMode::Append,
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        outcomes(&a),
+        [
+            (K::Marketplace, "extra".into(), O::Done),
+            (K::Marketplace, "market".into(), O::Skipped),
+            (K::Plugin, "fmt@market".into(), O::Done),
+            (K::Plugin, "tool@market".into(), O::NeedsConsent),
+            (K::McpServer, "ctx".into(), O::Done),
+            (K::McpServer, "web".into(), O::Done),
+            (K::Instructions, String::new(), O::Done),
+        ],
+        "{a:?}"
+    );
+    assert_eq!(a.results[2].message, "Installed, options set, disabled");
+    assert_eq!(a.needs_consent.len(), 1);
+    assert_eq!(
+        (
+            a.needs_consent[0].id.as_str(),
+            a.needs_consent[0].command.as_str()
+        ),
+        ("tool@market", "npm install -g tool-cli")
+    );
+    assert_eq!(a.needs_consent[0].sha256, SHA);
+
+    // In order: marketplaces, installs, options, enable/disable, MCP.
+    let log = f.argv();
+    let at = |needle: &str| {
+        log.find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {log}"))
+    };
+    assert!(
+        at("plugin marketplace add https://git.example/extra.git")
+            < at("plugin install fmt@market")
+    );
+    assert!(at("plugin install tool@market") < at("plugin configure fmt@market --values-stdin"));
+    assert!(at("plugin configure fmt@market --values-stdin") < at("plugin disable fmt@market"));
+    assert!(at("plugin disable fmt@market") < at("mcp add-json --scope user ctx"));
+    assert!(!log.contains("--accept-command"), "{log}");
+    assert!(!log.contains(" -y"), "{log}");
+    // The options with the secret the user typed.
+    let cfg = f.read("cfg/fmt@market");
+    assert!(
+        cfg.contains(r#""api_token":"tok""#) && cfg.contains("https://x.example"),
+        "{cfg}"
+    );
+    assert!(f.read("plugins").contains("fmt@market false"));
+    assert!(f.read("mcp/ctx.json").contains(r#""TOKEN":"t1""#));
+    let web = f.read("mcp/web.json");
+    assert!(
+        web.contains("https://w.example/mcp") && web.contains("Bearer new"),
+        "{web}"
+    );
+    // Nothing of the host's own was removed.
+    assert!(f.read("plugins").contains("own@market true"));
+    assert!(f.path("mcp/own.json").exists());
+    assert!(!log.contains("uninstall") && !log.contains("marketplace remove"));
+    assert_eq!(
+        f.read("dot-claude/CLAUDE.md"),
+        format!(
+            "- Mine.\n\n<!-- from {} -->\n- Speak plainly.\n",
+            profile.name
+        )
+    );
+
+    // Accepted: only the paused install runs; the rest is already here.
+    let a = apply(
+        &c,
+        &profile,
+        secrets,
+        everything,
+        ClaudeInstructionsMode::Append,
+        vec![SHA.to_string()],
+    )
+    .await;
+    let done: Vec<_> = outcomes(&a)
+        .into_iter()
+        .filter(|(_, _, o)| *o != O::Skipped)
+        .collect();
+    assert_eq!(done, [(K::Plugin, "tool@market".into(), O::Done)], "{a:?}");
+    assert!(a.needs_consent.is_empty());
+    assert!(f.argv().contains(&format!(
+        "plugin install tool@market --scope user --json --accept-command {SHA}"
+    )));
+    assert!(f.read("plugins").contains("tool@market true"));
+    // Appended once only.
+    assert_eq!(
+        f.read("dot-claude/CLAUDE.md")
+            .matches("Speak plainly")
+            .count(),
+        1
+    );
+
+    // Replace, when chosen, does replace this host's text.
+    f.write("dot-claude/CLAUDE.md", "- Changed meanwhile.\n");
+    let a = apply(
+        &c,
+        &profile,
+        vec![],
+        vec![item(K::Instructions, "")],
+        ClaudeInstructionsMode::Replace,
+        vec![],
+    )
+    .await;
+    assert_eq!(outcomes(&a), [(K::Instructions, String::new(), O::Done)]);
+    assert_eq!(f.read("dot-claude/CLAUDE.md"), "- Speak plainly.\n");
+    drop(c);
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_with_secrets_carries_mcp_values_and_asks_for_the_rest() {
+    use ClaudeProfileKind as K;
+    use ClaudeProfileOutcome as O;
+    let with = source_profile(true).await;
+    let without = source_profile(false).await;
+    let f = Fixture::start().await;
+    let (c, _ev) = f.client().await;
+    // Without secrets and nothing typed: the MCP servers can't be added.
+    let mcp_only = vec![item(K::McpServer, "ctx"), item(K::McpServer, "web")];
+    let a = apply(
+        &c,
+        &without,
+        vec![],
+        mcp_only.clone(),
+        ClaudeInstructionsMode::Append,
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        outcomes(&a),
+        [
+            (K::McpServer, "ctx".into(), O::Failed),
+            (K::McpServer, "web".into(), O::Failed)
+        ]
+    );
+    assert_eq!(a.results[0].message, "Fill in TOKEN first");
+    assert!(!f.argv().contains("mcp add-json"));
+    // With them, the values carry over.
+    let a = apply(
+        &c,
+        &with,
+        vec![],
+        mcp_only,
+        ClaudeInstructionsMode::Append,
+        vec![],
+    )
+    .await;
+    assert!(a.results.iter().all(|r| r.outcome == O::Done), "{a:?}");
+    assert!(f.read("mcp/ctx.json").contains("env-s3cret"));
+    assert!(f.read("mcp/web.json").contains("Bearer hdr-s3cret"));
+    // Unselected items are left alone; no CLAUDE.md is written.
+    assert!(!f.argv().contains("plugin install"));
+    assert!(!f.path("dot-claude/CLAUDE.md").exists());
     drop(c);
     f.shutdown().await;
 }

@@ -320,6 +320,21 @@ pub(crate) fn add(state: &State, spec: &McpServerSpec) -> Result<McpList, McpErr
     Ok(list(state, false))
 }
 
+/// `claude mcp add-json --scope user <name> <config>` with a server's
+/// config as `~/.claude.json` had it (to put one back).
+pub(crate) fn add_raw(state: &State, name: &str, config: &Value) -> Result<(), McpError> {
+    if !valid_name(name) {
+        return Err((ErrorCode::InvalidRequest, format!("no MCP server {name:?}")));
+    }
+    let config = config.to_string();
+    run_claude(
+        state,
+        &["mcp", "add-json", "--scope", "user", name, &config],
+        EDIT_TIMEOUT,
+    )
+    .map(|_| ())
+}
+
 /// `claude mcp remove --scope user`, then the new list.
 pub(crate) fn remove(state: &State, name: &str) -> Result<McpList, McpError> {
     if !valid_name(name) {
