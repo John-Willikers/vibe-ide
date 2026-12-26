@@ -10,7 +10,7 @@
 //! consent panel shows that exact command, and only "Run it and install"
 //! sends the install again with its sha256. An installed plugin shows up
 //! in the installed list above (enabled); one with options to set gets a
-//! notice on its row.
+//! notice on its row and its options form (`claude_plugins`) opens.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px};
@@ -213,9 +213,14 @@ impl SettingsView {
                             .iter()
                             .any(|p| p.id == id && p.has_user_config)
                             .then(|| id.clone());
+                        let configure = m.needs_options.clone();
                         let p = &mut this.claude.plugins;
                         p.error = list.error.clone().map(Into::into);
                         p.list = Some(*list);
+                        // It has options to set: open its form right away.
+                        if let Some(id) = configure {
+                            this.open_claude_plugin_form(id, cx);
+                        }
                     }
                     Ok(ServerMsg::ClaudePluginNeedsConsent {
                         id,

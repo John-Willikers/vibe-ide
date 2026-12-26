@@ -499,6 +499,13 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::UninstallClaudePlugin {
             id: "fmt@market".into(),
         },
+        ClientMsg::GetClaudePluginConfig {
+            id: "fmt@market".into(),
+        },
+        ClientMsg::SaveClaudePluginConfig {
+            id: "fmt@market".into(),
+            values: [("api_token".to_string(), "sk".to_string())].into(),
+        },
         ClientMsg::ListClaudeMarketplaces,
         ClientMsg::AddClaudeMarketplace {
             source: "anthropics/claude-plugins-official".into(),
@@ -1410,6 +1417,25 @@ fn server_samples() -> Vec<ServerMsg> {
         }],
         error: None,
     })));
+    v.push(ServerMsg::ClaudePluginConfig(Box::new(
+        ClaudePluginConfig {
+            id: "fmt@market".into(),
+            options: vec![ClaudePluginOption {
+                key: "retries".into(),
+                kind: "number".into(),
+                title: "Retries".into(),
+                required: true,
+                default: "2".into(),
+                min: Some("0".into()),
+                max: Some("5".into()),
+                value: "3".into(),
+                configured: true,
+                ..Default::default()
+            }],
+            refused: Some("Retries: It takes a number between 0 and 5.".into()),
+            refused_option: Some("retries".into()),
+        },
+    )));
     v.push(ServerMsg::ClaudeMarketplaces(Box::new(
         ClaudeMarketplaceList {
             marketplaces: vec![ClaudeMarketplace {
@@ -2003,8 +2029,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_35() {
-    assert_eq!(PROTOCOL_VERSION, 36);
+fn protocol_version_is_37() {
+    assert_eq!(PROTOCOL_VERSION, 37);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

@@ -2,10 +2,11 @@
 # Visual check of Settings → Claude under Xvfb, against a throwaway daemon
 # whose HOME holds a Claude folder (CLAUDE.md, a project's memories) and a
 # .claude.json with MCP servers; a fake `claude` answers `mcp list` and
-# `plugin list --json` / `plugin enable|disable` (three plugins: one with
-# load errors and a note, one at project scope), `plugin marketplace list`,
-# `plugin list --available` and `plugin install` (which asks to run a
-# marketplace command until --accept-command).
+# `plugin list --json` / `plugin enable|disable` / `plugin configure` (three
+# plugins: one with options, one with load errors and a note, one at project
+# scope), `plugin marketplace list`, `plugin list --available` and
+# `plugin install` (which asks to run a marketplace command until
+# --accept-command).
 #
 # usage: scripts/claude-shot.sh [OUT_DIR]     (default: ./shots/claude)
 #
@@ -145,6 +146,33 @@ JSON
     ;;
   "plugin disable") touch "$STATE"; echo '{"command":"disable","outcome":"success","message":"Disabled"}' ;;
   "plugin enable") rm -f "$STATE"; echo '{"command":"enable","outcome":"success","message":"Enabled"}' ;;
+  "plugin configure")
+    if [ "$4" = "--values-stdin" ]; then
+      IN=$(cat)
+      case "$IN" in
+        *'"tab_width":"'[0-9][0-9]*)
+          echo '{"pluginId":"formatter@acme-tools","refused":{"option":"tab_width","message":"Tab width: It takes a number between 1 and 8."}}'
+          echo "Failed to save configuration" >&2; exit 1 ;;
+      esac
+      touch "$STATE.configured"
+      echo '{"pluginId":"formatter@acme-tools","saved":["api_token"],"unconfigured":[]}'
+      exit 0
+    fi
+    SET='[]'; [ -f "$STATE.configured" ] && SET='["api_token","endpoint"]'
+    EP=""; [ -f "$STATE.configured" ] && EP="https://fmt.acme.dev"
+    cat <<JSON
+{"pluginId":"formatter@acme-tools","schema":{
+ "api_token":{"type":"string","title":"API token","description":"Your acme-tools token.","required":true,"sensitive":true},
+ "endpoint":{"type":"string","title":"Endpoint","description":"The formatting service.","required":true},
+ "style":{"type":"string","title":"Style","description":"House style to apply.","default":"standard","options":["standard","compact","wide"]},
+ "tab_width":{"type":"number","title":"Tab width","default":4,"min":1,"max":8},
+ "format_on_save":{"type":"boolean","title":"Format on save","default":true},
+ "cache_dir":{"type":"directory","title":"Cache folder"}},
+ "inputs":{"api_token":"","endpoint":"$EP","style":"standard","tab_width":"","format_on_save":"true","cache_dir":""},
+ "choices":{"style":["standard","compact","wide"],"format_on_save":["true","false"]},
+ "configured":$SET,"unconfigured":[]}
+JSON
+    ;;
   "plugin update") echo '{"command":"update","outcome":"failure","message":"Marketplace acme-tools is unreachable","failureCode":"fetch_failed"}'; exit 1 ;;
   "plugin marketplace")
     [ "$3" = list ] || { echo "✔ done"; exit 0; }
@@ -241,21 +269,28 @@ shot 04-claude-plugins.png
 click 1052 577              # Code Formatter's switch: disable it
 sleep "$WAIT"
 shot 05-claude-plugin-disabled.png
+click 942 577               # Code Formatter's Configure: its options form
+sleep "$WAIT"
 scroll_down 20
 sleep 1
-shot 06-claude-marketplaces.png
+shot 06-claude-plugin-configure.png
+click 993 631               # Cancel: close the form again
+sleep 1
+scroll_down 20
+sleep 1
+shot 07-claude-marketplaces.png
 click 1017 805              # Browse plugins
 sleep "$WAIT"
 scroll_down 20
 sleep 1
-shot 07-claude-browse.png
+shot 08-claude-browse.png
 click 1042 903              # weather-cli's Install: the marketplace wants a command
 sleep "$WAIT"
 scroll_down 20
 sleep 1
-shot 08-claude-install-consent.png
+shot 09-claude-install-consent.png
 click 1009 621              # Run it and install (sends --accept-command)
 sleep "$WAIT"
 scroll_down 20
 sleep 1
-shot 09-claude-installed.png
+shot 10-claude-installed.png

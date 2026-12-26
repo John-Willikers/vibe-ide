@@ -820,7 +820,22 @@ pub enum ClientMsg {
     UninstallClaudePlugin {
         id: String,
     },
-    // ---- Claude Code plugin marketplaces (protocol 36) ----
+    // ---- Claude Code plugin options (protocol 36) ----
+    /// A plugin's `userConfig` options (`claude plugin configure <id>
+    /// --json`; never a sensitive value). Replies
+    /// [`ServerMsg::ClaudePluginConfig`]; `NotImplemented` before Claude
+    /// Code 2.1.285.
+    GetClaudePluginConfig {
+        id: String,
+    },
+    /// Save option values (`--values-stdin`); options left out keep
+    /// theirs. Replies [`ServerMsg::ClaudePluginConfig`], re-read, with
+    /// [`ClaudePluginConfig::refused`] set when Claude refused them.
+    SaveClaudePluginConfig {
+        id: String,
+        values: std::collections::BTreeMap<String, String>,
+    },
+    // ---- Claude Code plugin marketplaces (protocol 37) ----
     /// `claude plugin marketplace list --json`. Replies
     /// [`ServerMsg::ClaudeMarketplaces`].
     ListClaudeMarketplaces,
@@ -1116,12 +1131,14 @@ pub enum ServerMsg {
     },
     /// Reply to the Claude Code plugin requests (protocol 35).
     ClaudePlugins(Box<ClaudePluginList>),
-    /// Reply to the Claude Code marketplace requests (protocol 36).
+    /// Reply to the Claude Code plugin option requests (protocol 36).
+    ClaudePluginConfig(Box<ClaudePluginConfig>),
+    /// Reply to the Claude Code marketplace requests (protocol 37).
     ClaudeMarketplaces(Box<ClaudeMarketplaceList>),
-    /// Reply to [`ClientMsg::ListAvailableClaudePlugins`] (protocol 36).
+    /// Reply to [`ClientMsg::ListAvailableClaudePlugins`] (protocol 37).
     ClaudeAvailablePlugins(Box<ClaudeAvailableList>),
     /// [`ClientMsg::InstallClaudePlugin`] stopped: the marketplace installs
-    /// `id` by running `command` (protocol 36). Nothing ran.
+    /// `id` by running `command` (protocol 37). Nothing ran.
     ClaudePluginNeedsConsent {
         id: String,
         command: String,
@@ -1505,7 +1522,47 @@ pub struct ClaudePluginInfo {
     pub mcp_servers: Vec<String>,
 }
 
-/// Claude Code's plugin marketplaces (protocol 36). See
+/// A plugin's `userConfig` options (protocol 36). See
+/// [`ClientMsg::GetClaudePluginConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePluginConfig {
+    pub id: String,
+    /// In the plugin's order.
+    pub options: Vec<ClaudePluginOption>,
+    /// Why Claude refused the last save; nothing was saved then.
+    pub refused: Option<String>,
+    /// The option it refused, when it named one.
+    pub refused_option: Option<String>,
+}
+
+/// One `userConfig` option, from `claude plugin configure <id> --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePluginOption {
+    pub key: String,
+    /// `string`, `number`, `boolean`, `directory` or `file`.
+    pub kind: String,
+    /// Empty when it has none (show the key).
+    pub title: String,
+    pub description: String,
+    pub required: bool,
+    /// Its default as text; empty when none.
+    pub default: String,
+    /// The values it may take (`options`; `true`/`false` for a boolean).
+    pub choices: Vec<String>,
+    /// Takes a comma-separated list.
+    pub multiple: bool,
+    /// Its value is a secret: write-only, `value` is always empty.
+    pub sensitive: bool,
+    /// A number's bounds, as Claude printed them.
+    pub min: Option<String>,
+    pub max: Option<String>,
+    /// The value now (or what the form starts with), as text.
+    pub value: String,
+    /// It has a stored value.
+    pub configured: bool,
+}
+
+/// Claude Code's plugin marketplaces (protocol 37). See
 /// [`ClientMsg::ListClaudeMarketplaces`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeMarketplaceList {
@@ -1528,7 +1585,7 @@ pub struct ClaudeMarketplace {
 }
 
 /// The plugins the marketplaces offer that aren't installed (protocol
-/// 36). See [`ClientMsg::ListAvailableClaudePlugins`].
+/// 37). See [`ClientMsg::ListAvailableClaudePlugins`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeAvailableList {
     /// By id.
