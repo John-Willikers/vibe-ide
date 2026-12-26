@@ -230,6 +230,22 @@ pub fn end_unmerged_warning(base: &str, count: u32) -> Option<String> {
     })
 }
 
+/// The End dialog's line on the task ticks that ending (deleting the
+/// session's work) undoes: "3 tasks it ticked on GitHub will be unticked.",
+/// `None` with none. `can_keep`: the dialog offers Keep branch, which
+/// leaves them ticked.
+pub fn end_untick_note(ticks: u32, can_keep: bool) -> Option<String> {
+    (ticks > 0).then(|| {
+        let tasks = plural(ticks, "task", "tasks");
+        let unless = if can_keep {
+            " (Keep branch leaves them)"
+        } else {
+            ""
+        };
+        format!("{tasks} it ticked on GitHub will be unticked{unless}.")
+    })
+}
+
 /// Default commit message for work pushed to an open PR.
 pub const FOLLOW_UP_MESSAGE: &str = "Follow-up changes";
 
@@ -1257,6 +1273,19 @@ mod tests {
         assert_eq!(
             end_unmerged_warning("main", 4).as_deref(),
             Some("4 commits not merged into main will be deleted.")
+        );
+    }
+
+    #[test]
+    fn end_untick_note_counts_ticks() {
+        assert_eq!(end_untick_note(0, true), None);
+        assert_eq!(
+            end_untick_note(1, false).as_deref(),
+            Some("1 task it ticked on GitHub will be unticked.")
+        );
+        assert_eq!(
+            end_untick_note(12, true).as_deref(),
+            Some("12 tasks it ticked on GitHub will be unticked (Keep branch leaves them).")
         );
     }
 }

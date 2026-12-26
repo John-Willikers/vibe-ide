@@ -1305,6 +1305,16 @@ impl SessionManager {
         Ok(self.git.count_commits(&repo, &r.base, &r.branch)?)
     }
 
+    /// The session was merged (locally or its PR): ending it keeps its
+    /// work.
+    pub fn is_merged(&self, session_id: &str) -> Result<bool> {
+        Ok(self
+            .session(session_id)?
+            .current_record()
+            .merged_at
+            .is_some())
+    }
+
     /// [`end`](Self::end), plus a note for each branch `cleanup` kept.
     ///
     /// Cleanup removes the worktree. The session's branch is force-deleted

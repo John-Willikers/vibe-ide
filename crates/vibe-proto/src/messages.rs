@@ -167,7 +167,10 @@ pub enum ClientMsg {
     /// kept a branch it could not delete without losing commits. With
     /// `keep_branch` (protocol 30), `cleanup` removes the worktree but
     /// never deletes the session's branch: its unmerged commits survive.
-    /// Ask [`ClientMsg::UnmergedCommits`] first to know what's at stake.
+    /// Ending an unmerged session with `cleanup` and without `keep_branch`
+    /// throws its work away, and unticks the tasks it ticked on its issues
+    /// (protocol 33). Ask [`ClientMsg::UnmergedCommits`] first to know
+    /// what's at stake.
     EndSession {
         session_id: String,
         cleanup: bool,
@@ -775,7 +778,8 @@ pub enum ClientMsg {
     },
     /// How many commits ending the session with cleanup (and without
     /// `keep_branch`) would delete: those on its branch not on its base, 0
-    /// once merged (protocol 30). Replies [`ServerMsg::UnmergedCommits`].
+    /// once merged (protocol 30), and how many task ticks it would undo
+    /// (protocol 33). Replies [`ServerMsg::UnmergedCommits`].
     UnmergedCommits {
         session_id: String,
     },
@@ -1049,6 +1053,9 @@ pub enum ServerMsg {
         /// The branch the session merges into.
         base: String,
         count: u32,
+        /// Tasks it ticked on GitHub that ending it this way unticks
+        /// (protocol 33).
+        ticks: u32,
     },
 }
 
