@@ -604,3 +604,62 @@ async fn claude_plugin_options_read_saved_and_refused() {
     drop(c);
     f.shutdown().await;
 }
+
+/// The real thing, by hand: `VIBE_REAL_CLAUDE=<claude 2.1.285+>
+/// VIBE_REAL_PLUGIN=<id> VIBE_REAL_SECRET=<option> cargo test -p vibed
+/// --test claude_page -- --ignored real_claude`, with `CLAUDE_CONFIG_DIR`
+/// set to a throwaway Claude folder where that plugin is installed (its
+/// option `VIBE_REAL_SECRET` sensitive). Saves a secret through the
+/// daemon and checks it's stored but never read back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real Claude Code and a plugin with a sensitive option"]
+async fn real_claude_plugin_secret_is_write_only() {
+    let (Ok(real), Ok(id), Ok(key)) = (
+        std::env::var("VIBE_REAL_CLAUDE"),
+        std::env::var("VIBE_REAL_PLUGIN"),
+        std::env::var("VIBE_REAL_SECRET"),
+    ) else {
+        panic!("set VIBE_REAL_CLAUDE, VIBE_REAL_PLUGIN and VIBE_REAL_SECRET");
+    };
+    let f = Fixture::start().await;
+    std::fs::remove_file(f.path("bin/claude")).unwrap();
+    std::os::unix::fs::symlink(&real, f.path("bin/claude")).unwrap();
+    let (c, _ev) = f.client().await;
+    let get = || ClientMsg::GetClaudePluginConfig { id: id.clone() };
+    let before = plugin_config(&c, get()).await;
+    let opt = before
+        .options
+        .iter()
+        .find(|o| o.key == key)
+        .expect("option");
+    assert!(opt.sensitive, "{opt:?}");
+    let secret = format!("vibe-secret-{}", std::process::id());
+    let saved = plugin_config(
+        &c,
+        ClientMsg::SaveClaudePluginConfig {
+            id: id.clone(),
+            values: values(&[(key.as_str(), secret.as_str())]),
+        },
+    )
+    .await;
+    assert!(saved.refused.is_none(), "{saved:?}");
+    let opt = saved.options.iter().find(|o| o.key == key).unwrap();
+    assert!(opt.configured && opt.value.is_empty(), "{opt:?}");
+    let again = plugin_config(&c, get()).await;
+    for cfg in [&saved, &again] {
+        assert!(!format!("{cfg:?}").contains(&secret), "{cfg:?}");
+    }
+    // A save that leaves it out keeps it.
+    let kept = plugin_config(
+        &c,
+        ClientMsg::SaveClaudePluginConfig {
+            id: id.clone(),
+            values: Default::default(),
+        },
+    )
+    .await;
+    let opt = kept.options.iter().find(|o| o.key == key).unwrap();
+    assert!(opt.configured, "{opt:?}");
+    drop(c);
+    f.shutdown().await;
+}
