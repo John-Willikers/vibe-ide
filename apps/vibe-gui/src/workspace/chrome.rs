@@ -468,6 +468,8 @@ impl Workspace {
             .center_session(cx)
             .filter(|sid| sid == &s.id)
             .and_then(|_| self.active_tab(cx));
+        // Follow mode's eye, always first.
+        row = row.child(self.render_follow_toggle(cx));
         // A session started from issues: its live plan, first.
         if !s.issues.is_empty() {
             let active = active_tab == Some(ActiveTab::Plan);

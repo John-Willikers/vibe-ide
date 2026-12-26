@@ -1156,6 +1156,7 @@ impl VibeApp {
             | Command::StartRun
             | Command::StopRun
             | Command::ToggleRunView
+            | Command::ToggleFollow
             | Command::EndSession => session,
             Command::ToggleExplorer
             | Command::NewSession
@@ -1366,6 +1367,11 @@ impl VibeApp {
                 if let Some(ws) = need_ws(self, window, cx) {
                     let master = cmd == Command::ExplorerShowMaster;
                     ws.update(cx, |ws, cx| ws.explorer_show_master(master, cx));
+                }
+            }
+            Command::ToggleFollow => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    ws.update(cx, |ws, cx| ws.toggle_follow(cx));
                 }
             }
             Command::SwitchHost => self.show_picker(window, cx),
@@ -1810,6 +1816,7 @@ fn command_icon(c: Command) -> Lucide {
         Command::NewFolder => Lucide::FolderPlus,
         Command::ExplorerShowMaster => Lucide::House,
         Command::ExplorerFollowSession => Lucide::GitBranch,
+        Command::ToggleFollow => Lucide::Eye,
         Command::SwitchTheme => Lucide::Palette,
         Command::ShowPlan => Lucide::Map,
         Command::NewIdea => Lucide::Lightbulb,
@@ -2013,6 +2020,7 @@ macro_rules! with_command_actions {
             cmds::NewFolder => NewFolder,
             cmds::ExplorerShowMaster => ExplorerShowMaster,
             cmds::ExplorerFollowSession => ExplorerFollowSession,
+            cmds::ToggleFollow => ToggleFollow,
             cmds::SwitchTheme => SwitchTheme,
             cmds::ShowPlan => ShowPlan,
             cmds::NewIdea => NewIdea,
