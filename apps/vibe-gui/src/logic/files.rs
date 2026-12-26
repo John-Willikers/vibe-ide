@@ -1,6 +1,9 @@
 //! Changed-file tabs and the read-only file view: status letters, ordering,
 //! path splitting, editor language by extension, binary/size labels.
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use vibe_proto::{ChangedFile, FileStatus};
 
 /// How a file status letter is coloured.
@@ -34,6 +37,63 @@ pub fn sorted_files(files: &[ChangedFile]) -> Vec<&ChangedFile> {
             .then_with(|| a.path.cmp(&b.path))
     });
     v
+}
+
+/// What the GUI has seen of one changed file of a session: its last
+/// stamp, when that stamp last changed, and how often it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileActivity {
+    pub stamp: u64,
+    /// When the GUI saw the stamp change (or the file appear) last; `None`
+    /// for files already changed when the GUI first listed the session.
+    pub last_changed_at: Option<Instant>,
+    /// Stamp changes seen (a file appearing counts as one).
+    pub changes: u32,
+}
+
+/// A session's [`FileActivity`] by path.
+pub type ActivityMap = HashMap<String, FileActivity>;
+
+/// Fold a session's file list into its activity record. `first`: the
+/// first listing of the session, whose files have no known change time.
+/// Files no longer listed are dropped. True when the set of files or any
+/// stamp changed (the tab order may move).
+pub fn record_activity(
+    activity: &mut ActivityMap,
+    files: &[ChangedFile],
+    first: bool,
+    now: Instant,
+) -> bool {
+    let mut moved = false;
+    let before = activity.len();
+    activity.retain(|path, _| files.iter().any(|f| &f.path == path));
+    if activity.len() != before {
+        moved = true;
+    }
+    for f in files {
+        match activity.get_mut(&f.path) {
+            Some(a) => {
+                if a.stamp != f.stamp {
+                    a.stamp = f.stamp;
+                    a.last_changed_at = Some(now);
+                    a.changes = a.changes.saturating_add(1);
+                    moved = true;
+                }
+            }
+            None => {
+                activity.insert(
+                    f.path.clone(),
+                    FileActivity {
+                        stamp: f.stamp,
+                        last_changed_at: (!first).then_some(now),
+                        changes: u32::from(!first),
+                    },
+                );
+                moved = true;
+            }
+        }
+    }
+    moved
 }
 
 /// `("src/ui", "main.rs")` for `"src/ui/main.rs"`; the dir is `""` at the
@@ -131,6 +191,7 @@ pub fn size_label(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn file(path: &str, status: FileStatus) -> ChangedFile {
         ChangedFile {
@@ -175,6 +236,63 @@ mod tests {
             order,
             ["newfile.txt", "README.md", "src/main.rs", "Src/x.rs"]
         );
+    }
+
+    fn stamped(path: &str, stamp: u64) -> ChangedFile {
+        ChangedFile {
+            stamp,
+            ..file(path, FileStatus::Modified)
+        }
+    }
+
+    #[test]
+    fn activity_first_listing_has_no_change_time() {
+        let now = Instant::now();
+        let mut act = ActivityMap::new();
+        assert!(record_activity(&mut act, &[stamped("a", 1)], true, now));
+        assert_eq!(
+            act["a"],
+            FileActivity {
+                stamp: 1,
+                last_changed_at: None,
+                changes: 0
+            }
+        );
+    }
+
+    #[test]
+    fn activity_counts_stamp_changes_and_new_files() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        let mut act = ActivityMap::new();
+        record_activity(&mut act, &[stamped("a", 1)], true, t0);
+        // Same list again: nothing moved.
+        assert!(!record_activity(&mut act, &[stamped("a", 1)], false, t1));
+        assert_eq!(act["a"].changes, 0);
+        // A new file appears.
+        assert!(record_activity(
+            &mut act,
+            &[stamped("a", 1), stamped("b", 5)],
+            false,
+            t1
+        ));
+        assert_eq!(act["b"].last_changed_at, Some(t1));
+        assert_eq!(act["b"].changes, 1);
+        // `a` is written twice.
+        record_activity(&mut act, &[stamped("a", 2), stamped("b", 5)], false, t1);
+        assert!(record_activity(
+            &mut act,
+            &[stamped("a", 3), stamped("b", 5)],
+            false,
+            t2
+        ));
+        assert_eq!(act["a"].changes, 2);
+        assert_eq!(act["a"].last_changed_at, Some(t2));
+        assert_eq!(act["b"].changes, 1);
+        // `b` is reverted: dropped.
+        assert!(record_activity(&mut act, &[stamped("a", 3)], false, t2));
+        assert!(!act.contains_key("b"));
     }
 
     #[test]

@@ -141,6 +141,9 @@ pub struct Workspace {
     /// When the user last switched a session's view (Console ⇄ Chat): the
     /// status changes that follow (the old agent stopping) are no news.
     view_switched: HashMap<String, std::time::Instant>,
+    /// What the GUI saw of each session's changed files (for the file
+    /// tab order); dropped when the session ends.
+    file_tabs: HashMap<String, FileTabs>,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -166,6 +169,12 @@ struct AttentionToast;
 
 /// Id type of the background sub-agent toasts (one per session).
 struct SubagentToast;
+
+/// A session's file tab row state.
+#[derive(Debug, Default)]
+struct FileTabs {
+    activity: logic::files::ActivityMap,
+}
 
 /// Where a `SessionInfo` came from.
 #[derive(Debug, Clone, Copy)]
@@ -245,6 +254,7 @@ impl Workspace {
             archived_open: false,
             notices: HashMap::new(),
             view_switched: HashMap::new(),
+            file_tabs: HashMap::new(),
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,
@@ -656,6 +666,7 @@ impl Workspace {
         }
         self.notices.remove(id);
         self.view_switched.remove(id);
+        self.file_tabs.remove(id);
         let key = FileScope::Session {
             session_id: id.to_string(),
         };
@@ -684,6 +695,7 @@ impl Workspace {
 
     fn after_sessions_changed(&mut self, prev: &[String], cx: &mut Context<Self>) {
         self.numbers.assign(&self.sessions);
+        self.track_file_activity();
         for s in self.sessions.clone() {
             // Views (and their terminals) exist as soon as the session does.
             let view = self.session_view(&s, cx);
@@ -700,6 +712,16 @@ impl Workspace {
         self.schedule_refresh(cx);
         self.sync_issue_labels(cx);
         cx.notify();
+    }
+
+    /// Fold the sessions' file lists into their activity records.
+    fn track_file_activity(&mut self) {
+        let now = std::time::Instant::now();
+        for s in &self.sessions {
+            let first = !self.file_tabs.contains_key(&s.id);
+            let tabs = self.file_tabs.entry(s.id.clone()).or_default();
+            logic::files::record_activity(&mut tabs.activity, &s.files, first, now);
+        }
     }
 
     fn selected_session(&self) -> Option<&SessionInfo> {
