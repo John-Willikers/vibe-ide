@@ -146,6 +146,8 @@ pub struct Workspace {
     file_tabs: HashMap<String, FileTabs>,
     /// The file tab row's scroll state (for counting clipped tabs).
     file_tabs_scroll: gpui::ScrollHandle,
+    /// The file tab row's "+N more" list is open.
+    file_tabs_menu: bool,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -263,6 +265,7 @@ impl Workspace {
             view_switched: HashMap::new(),
             file_tabs: HashMap::new(),
             file_tabs_scroll: gpui::ScrollHandle::new(),
+            file_tabs_menu: false,
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,
@@ -762,6 +765,7 @@ impl Workspace {
             v.update(cx, |v, cx| v.request_focus(cx));
         }
         self.selected = Some(id);
+        self.file_tabs_menu = false;
         self.center = Center::Session;
         if self.mode == MainMode::Plan {
             self.plan.update(cx, |p, cx| p.hidden(cx));

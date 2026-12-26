@@ -2,19 +2,21 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, ScrollHandle, SharedString, WeakEntity, canvas,
-    div, px,
+    Anchor, AnyElement, ClickEvent, Context, FontWeight, ScrollHandle, SharedString, WeakEntity,
+    canvas, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     menu::{ContextMenuExt, PopupMenuItem},
+    popover::Popover,
     spinner::Spinner,
     tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{SessionInfo, ViewMode};
+use vibe_proto::{ChangedFile, SessionInfo, ViewMode};
 
 use crate::badges;
 use crate::logic;
@@ -586,7 +588,7 @@ impl Workspace {
         let tab_files = self.tab_files(s);
         let tab_files_len = tab_files.len();
         let hidden = self.clipped_file_tabs(first_file, tab_files.len());
-        for (ix, f) in tab_files.into_iter().enumerate() {
+        for (ix, f) in tab_files.iter().enumerate() {
             let editing = s.editing.contains(&f.path);
             let (letter, tone) = files::file_status(&f.status);
             let (dir, name) = files::split_path(&f.path);
@@ -641,7 +643,7 @@ impl Workspace {
                     }),
             );
         }
-        let chip = self.render_more_chip(hidden, cx);
+        let chip = self.render_more_chip(hidden, &tab_files, &s.editing, active_tab.as_ref(), cx);
         // After layout (this frame's, unlike `hidden`'s), recount; a
         // different count re-renders the row next frame.
         let handle = self.file_tabs_scroll.clone();
@@ -668,21 +670,113 @@ impl Workspace {
     }
 
     /// The chip pinned right of the file tabs: "+N more" when `hidden`
-    /// tabs are clipped, a list icon otherwise.
-    fn render_more_chip(&self, hidden: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// tabs are clipped, a list icon otherwise. It opens a list of every
+    /// changed file, in tab order.
+    fn render_more_chip(
+        &self,
+        hidden: usize,
+        tab_files: &[&ChangedFile],
+        editing: &[String],
+        active_tab: Option<&ActiveTab>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
         let label = (hidden > 0).then(|| format!("+{hidden} more"));
+        let mut list = v_flex()
+            .id("file-tabs-more-list")
+            .w(px(380.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .gap_0p5();
+        for (ix, f) in tab_files.iter().enumerate() {
+            let (letter, tone) = files::file_status(&f.status);
+            let (dir, name) = files::split_path(&f.path);
+            let active = active_tab == Some(&ActiveTab::File(f.path.clone()));
+            let path = f.path.clone();
+            list = list.child(
+                h_flex()
+                    .id(("file-tabs-more-item", ix))
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(24.))
+                    .px_2()
+                    .gap_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| el.bg(theme.secondary_active))
+                    .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.file_tabs_menu = false;
+                        this.open_diff(DiffTarget::File(path.clone()), cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(tone_color(tone, cx))
+                            .child(letter.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(tone_color(tone, cx))
+                            .child(name.to_string()),
+                    )
+                    .when(editing.contains(&f.path), |el| {
+                        el.child(badges::editing_dot(
+                            ("file-tabs-more-editing", ix),
+                            theme.warning,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
+                            .child(dir.to_string()),
+                    )
+                    .when_some(files::churn_label(f.additions, f.deletions), |el, c| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .child(c),
+                        )
+                    }),
+            );
+        }
+        let ws = cx.entity().downgrade();
         h_flex()
             .flex_shrink_0()
             .px_1()
             .border_l_1()
-            .border_color(cx.theme().border)
+            .border_color(theme.border)
             .child(
-                Button::new("file-tabs-more")
-                    .ghost()
-                    .xsmall()
-                    .icon(Lucide::List)
-                    .when_some(label, |b, l| b.label(l))
-                    .tooltip("All changed files"),
+                Popover::new("file-tabs-more-popover")
+                    .anchor(Anchor::TopRight)
+                    .open(self.file_tabs_menu)
+                    .on_open_change(move |open, _, cx| {
+                        let open = *open;
+                        let _ = ws.update(cx, |this, cx| {
+                            this.file_tabs_menu = open;
+                            cx.notify();
+                        });
+                    })
+                    .trigger(
+                        Button::new("file-tabs-more")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::List)
+                            .when_some(label, |b, l| b.label(l))
+                            .tooltip("All changed files"),
+                    )
+                    .p_1()
+                    .child(list),
             )
             .into_any_element()
     }
