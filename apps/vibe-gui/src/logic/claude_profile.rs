@@ -17,6 +17,9 @@ pub const SECRETS_SUFFIX: &str = ".secrets.vibe-claude.json";
 
 /// Shown when the export's secrets box is ticked.
 pub const SECRETS_WARNING: &str = "Anyone with this file can use these keys. Don't share it.";
+/// ...and when copying to another host.
+pub const COPY_SECRETS_NOTE: &str =
+    "The MCP servers' keys and tokens are copied to that host too. Untick this if it isn't yours.";
 
 /// The suggested file name: the profile's (host) name, made safe.
 pub fn file_name(name: &str, includes_secrets: bool) -> String {

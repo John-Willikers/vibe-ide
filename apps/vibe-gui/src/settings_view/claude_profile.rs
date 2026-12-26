@@ -463,7 +463,12 @@ impl SettingsView {
                     })),
             )
             .when(p.include_secrets, |el| {
-                el.child(Self::warning_box(logic::SECRETS_WARNING, cx))
+                let text = if p.panel == Panel::Copy {
+                    logic::COPY_SECRETS_NOTE
+                } else {
+                    logic::SECRETS_WARNING
+                };
+                el.child(Self::warning_box(text, cx))
             })
             .into_any_element()
     }
@@ -544,11 +549,13 @@ impl SettingsView {
                 )),
         );
         if i.profile.includes_secrets {
-            body = body.child(Self::warning_box(
+            let text = if i.backend.is_some() {
+                "This copy carries secrets (MCP keys and tokens): they are written on that host."
+            } else {
                 "This profile carries secrets (MCP keys and tokens). Keep the file to yourself, \
-                 and delete it once imported.",
-                cx,
-            ));
+                 and delete it once imported."
+            };
+            body = body.child(Self::warning_box(text, cx));
         }
         let Some(preview) = i.preview.as_ref() else {
             let line = match &i.error {
@@ -894,6 +901,12 @@ impl SettingsView {
                 Lucide::Download,
                 "Import profile…",
             ))
+            .child(button(
+                "claude-profile-copy",
+                Panel::Copy,
+                Lucide::Copy,
+                "Copy to another host…",
+            ))
             .into_any_element()
     }
 
@@ -915,7 +928,10 @@ impl SettingsView {
                 "Import a Claude profile",
                 Some(self.render_profile_import(window, cx)),
             ),
-            Panel::Copy => return None,
+            Panel::Copy => (
+                "Copy this setup to another host",
+                Some(self.render_profile_copy(cx)),
+            ),
         };
         let theme = cx.theme().clone();
         let p = &self.claude.profile;

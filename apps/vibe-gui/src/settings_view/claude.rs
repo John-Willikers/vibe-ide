@@ -15,7 +15,8 @@
 //!   ([`super::claude_marketplaces`]).
 //!
 //! The header's Export / Import profile buttons ([`super::claude_profile`])
-//! carry the last three to another host as one file.
+//! carry the last three to another host as one file, and Copy to another
+//! host ([`super::claude_copy`]) without one.
 //!
 //! The last three change Claude's own user-scope setup on the server, so
 //! they affect Claude everywhere on that host; the page says so. Built so
@@ -37,6 +38,7 @@ use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, ServerMsg};
 
 use super::SettingsView;
+use super::claude_copy::CopyState;
 use super::claude_marketplaces::MarketplacesPane;
 use super::claude_mcp::McpPane;
 use super::claude_memory::MemoryPane;
@@ -72,6 +74,7 @@ pub struct ClaudePane {
     pub(super) plugins: PluginsPane,
     pub(super) marketplaces: MarketplacesPane,
     pub(super) profile: ProfilePane,
+    pub(super) copy: CopyState,
 }
 
 /// Shown under the switch while permissions are skipped; from the
@@ -99,6 +102,7 @@ impl SettingsView {
         c.plugins.reset();
         c.marketplaces.reset();
         c.profile.reset();
+        c.copy = CopyState::default();
     }
 
     fn load_claude_settings(&mut self, cx: &mut Context<Self>) {

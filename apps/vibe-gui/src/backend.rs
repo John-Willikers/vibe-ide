@@ -86,6 +86,8 @@ pub struct Backend {
     welcome: Arc<Welcome>,
     /// The ssh host of a remote connection (for port forwards).
     ssh_host: Option<Arc<str>>,
+    /// The `vibed` it was connected with (for [`Backend::connect_sibling`]).
+    vibed: Arc<Path>,
 }
 
 /// When [`Backend::connect_with`] runs the remote bootstrap
@@ -203,6 +205,16 @@ impl Backend {
         });
         let mut task = AbortOnDrop(task);
         async move { (&mut task.0).await.context("connect task failed")? }
+    }
+
+    /// A second connection, to another host, on the same runtime and
+    /// without the bootstrap: a host whose `vibed` speaks another protocol
+    /// fails (connecting to it from the host picker updates it).
+    pub fn connect_sibling(
+        &self,
+        target: Target,
+    ) -> impl Future<Output = anyhow::Result<Connection>> + Send + 'static {
+        Self::connect(self.rt.clone(), target, self.vibed.to_path_buf())
     }
 
     pub fn welcome(&self) -> &Welcome {
@@ -366,6 +378,7 @@ async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Resul
                 Target::Remote { host } => Some(host.as_str().into()),
                 Target::Local { .. } | Target::Wsl { .. } => None,
             },
+            vibed: vibed.into(),
         },
         events,
         warning: None,

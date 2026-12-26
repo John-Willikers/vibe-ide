@@ -132,6 +132,20 @@ pub fn remote_dir() -> String {
 /// a development build ([`is_dev_remote`]) the same folder name as on
 /// servers (`~/.vibe-dev`), so it never stops or replaces the installed
 /// app's local daemon.
+/// Where a host picker choice connects to.
+pub fn target_of(choice: &crate::settings::HostChoice) -> anyhow::Result<Target> {
+    use crate::settings::HostChoice;
+    Ok(match choice {
+        HostChoice::Remote(host) => Target::Remote { host: host.clone() },
+        HostChoice::Wsl(distro) => Target::Wsl {
+            distro: distro.clone(),
+        },
+        HostChoice::Local => Target::Local {
+            state_dir: local_state_dir(vibe_config::Config::default_state_dir()?),
+        },
+    })
+}
+
 pub fn local_state_dir(default: std::path::PathBuf) -> std::path::PathBuf {
     local_state_dir_for(default, &remote_dir())
 }
