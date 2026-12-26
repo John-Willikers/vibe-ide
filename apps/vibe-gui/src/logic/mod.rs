@@ -14,6 +14,7 @@
 pub mod actions;
 pub mod agents;
 pub mod claude;
+pub mod claude_profile;
 pub mod crawl;
 pub mod editor;
 pub mod explorer;

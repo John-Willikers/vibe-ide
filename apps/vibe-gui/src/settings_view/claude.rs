@@ -14,6 +14,10 @@
 //!   `claude plugin`, and their marketplaces and Browse / Install
 //!   ([`super::claude_marketplaces`]).
 //!
+//! The header's Export / Import profile buttons ([`super::claude_profile`])
+//! carry the last three to another host as one file, and Copy to another
+//! host ([`super::claude_copy`]) without one.
+//!
 //! The last three change Claude's own user-scope setup on the server, so
 //! they affect Claude everywhere on that host; the page says so. Built so
 //! other agents (Codex, Gemini...) can get pages of their own next to it.
@@ -34,10 +38,12 @@ use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, ServerMsg};
 
 use super::SettingsView;
+use super::claude_copy::CopyState;
 use super::claude_marketplaces::MarketplacesPane;
 use super::claude_mcp::McpPane;
 use super::claude_memory::MemoryPane;
 use super::claude_plugins::PluginsPane;
+use super::claude_profile::ProfilePane;
 use crate::backend::error_text;
 use crate::logic::claude::{self as logic, ModelChoice};
 
@@ -67,6 +73,8 @@ pub struct ClaudePane {
     pub(super) mcp: McpPane,
     pub(super) plugins: PluginsPane,
     pub(super) marketplaces: MarketplacesPane,
+    pub(super) profile: ProfilePane,
+    pub(super) copy: CopyState,
 }
 
 /// Shown under the switch while permissions are skipped; from the
@@ -93,6 +101,8 @@ impl SettingsView {
         c.mcp.reset();
         c.plugins.reset();
         c.marketplaces.reset();
+        c.profile.reset();
+        c.copy = CopyState::default();
     }
 
     fn load_claude_settings(&mut self, cx: &mut Context<Self>) {
@@ -443,6 +453,8 @@ impl SettingsView {
         let memory = self.render_claude_memory(window, cx);
         let mcp = self.render_claude_mcp(window, cx);
         let plugins = self.render_claude_plugins(window, cx);
+        let profile_buttons = self.render_profile_buttons(cx);
+        let profile_panel = self.render_profile_panel(window, cx);
         let theme = cx.theme();
         let error = self.claude.error.clone();
         v_flex()
@@ -459,6 +471,7 @@ impl SettingsView {
                                  Memory, MCP servers and plugins are Claude's own setup on the server.",
                             ),
                     )
+                    .child(profile_buttons)
                     .child(
                         Button::new("claude-refresh")
                             .ghost()
@@ -471,6 +484,7 @@ impl SettingsView {
                             })),
                     ),
             )
+            .children(profile_panel)
             .when_some(error, |el, e| {
                 el.child(
                     h_flex()

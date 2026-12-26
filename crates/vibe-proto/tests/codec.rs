@@ -110,6 +110,46 @@ fn session() -> SessionInfo {
     }
 }
 
+fn claude_profile() -> ClaudeProfile {
+    ClaudeProfile {
+        version: CLAUDE_PROFILE_VERSION,
+        name: "my-server".into(),
+        marketplaces: vec![ClaudeProfileMarketplace {
+            name: "claude-plugins-official".into(),
+            source: "anthropics/claude-plugins-official".into(),
+            kind: "github".into(),
+        }],
+        plugins: vec![ClaudeProfilePlugin {
+            id: "fmt@market".into(),
+            enabled: false,
+            config: [("retries".to_string(), "3".to_string())].into(),
+        }],
+        mcp_servers: vec![ClaudeProfileMcpServer {
+            name: "ctx".into(),
+            transport: "stdio".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "ctx".into()],
+            url: String::new(),
+            env: vec![ClaudeProfileValue {
+                name: "TOKEN".into(),
+                value: Some("s3cret".into()),
+            }],
+            headers: vec![ClaudeProfileValue {
+                name: "Authorization".into(),
+                value: None,
+            }],
+        }],
+        instructions: Some("- Be brief.\n".into()),
+        missing_secrets: vec![ClaudeProfileSecret {
+            kind: ClaudeSecretKind::PluginOption,
+            owner: "fmt@market".into(),
+            key: "api_token".into(),
+            description: "API token".into(),
+        }],
+        includes_secrets: true,
+    }
+}
+
 fn client_samples() -> Vec<ClientMsg> {
     let sid = || "sess-1".to_string();
     vec![
@@ -520,6 +560,34 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::InstallClaudePlugin {
             id: "fmt@market".into(),
             accept_command: Some("ab".repeat(32)),
+        },
+        ClientMsg::ExportClaudeProfile {
+            include_secrets: true,
+            include_instructions: false,
+        },
+        ClientMsg::PreviewClaudeProfile {
+            profile: Box::new(claude_profile()),
+        },
+        ClientMsg::ApplyClaudeProfile {
+            profile: Box::new(claude_profile()),
+            secrets: vec![ClaudeProfileSecretValue {
+                kind: ClaudeSecretKind::McpHeader,
+                owner: "ctx".into(),
+                key: "Authorization".into(),
+                value: "Bearer t".into(),
+            }],
+            selected: vec![
+                ClaudeProfileItemRef {
+                    kind: ClaudeProfileKind::Plugin,
+                    name: "fmt@market".into(),
+                },
+                ClaudeProfileItemRef {
+                    kind: ClaudeProfileKind::Instructions,
+                    name: String::new(),
+                },
+            ],
+            instructions_mode: ClaudeInstructionsMode::Replace,
+            accept_commands: vec!["ab".repeat(32)],
         },
         ClientMsg::AddMcpServer {
             server: McpServerSpec {
@@ -1465,6 +1533,42 @@ fn server_samples() -> Vec<ServerMsg> {
         command: "npm install -g fmt".into(),
         sha256: "ab".repeat(32),
     });
+    v.push(ServerMsg::ClaudeProfileExported(Box::new(
+        ClaudeProfileExport {
+            profile: claude_profile(),
+            warnings: vec!["fmt@market: options not read".into()],
+        },
+    )));
+    v.push(ServerMsg::ClaudeProfilePreview(Box::new(
+        ClaudeProfilePreview {
+            items: vec![ClaudeProfileItem {
+                item: ClaudeProfileItemRef {
+                    kind: ClaudeProfileKind::McpServer,
+                    name: "ctx".into(),
+                },
+                status: ClaudeProfileStatus::WontWork,
+                detail: "/opt/ctx does not exist here".into(),
+            }],
+            warnings: vec![],
+        },
+    )));
+    v.push(ServerMsg::ClaudeProfileApplied(Box::new(
+        ClaudeProfileApplied {
+            results: vec![ClaudeProfileResult {
+                item: ClaudeProfileItemRef {
+                    kind: ClaudeProfileKind::Marketplace,
+                    name: "market".into(),
+                },
+                outcome: ClaudeProfileOutcome::Failed,
+                message: "unreachable".into(),
+            }],
+            needs_consent: vec![ClaudeProfileConsent {
+                id: "fmt@market".into(),
+                command: "npm i -g fmt".into(),
+                sha256: "ab".repeat(32),
+            }],
+        },
+    )));
     v.push(ServerMsg::Inbox {
         project_id: "p".into(),
         ideas: vec![
@@ -2029,8 +2133,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_37() {
-    assert_eq!(PROTOCOL_VERSION, 37);
+fn protocol_version_is_38() {
+    assert_eq!(PROTOCOL_VERSION, 38);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
@@ -2053,4 +2157,44 @@ fn handshake_variants_keep_their_wire_indices() {
         [1, 14, 0],
         "Message::Server, ServerMsg::Error, VersionMismatch"
     );
+}
+
+/// A Claude profile is also a JSON file: it round-trips through
+/// serde_json with its documented field names, and a hand-written file
+/// with fields left out still reads.
+#[test]
+fn claude_profile_file_round_trips() {
+    let p = claude_profile();
+    let text = serde_json::to_string_pretty(&p).unwrap();
+    for field in [
+        "\"version\": 1",
+        "\"includes_secrets\": true",
+        "\"instructions\": \"- Be brief.\\n\"",
+        "\"missing_secrets\"",
+        "\"mcp_servers\"",
+        "\"kind\": \"plugin_option\"",
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+    assert_eq!(serde_json::from_str::<ClaudeProfile>(&text).unwrap(), p);
+    let without = ClaudeProfile {
+        instructions: None,
+        includes_secrets: false,
+        ..p
+    };
+    let text = serde_json::to_string(&without).unwrap();
+    assert!(text.contains("\"instructions\":null"), "{text}");
+    assert_eq!(
+        serde_json::from_str::<ClaudeProfile>(&text).unwrap(),
+        without
+    );
+    let sparse: ClaudeProfile = serde_json::from_str(
+        r#"{"version": 1, "plugins": [{"id": "x@y", "enabled": true}],
+            "mcp_servers": [{"name": "web", "transport": "http", "url": "https://x"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(sparse.plugins[0].id, "x@y");
+    assert!(sparse.plugins[0].config.is_empty());
+    assert_eq!(sparse.mcp_servers[0].url, "https://x");
+    assert!(!sparse.includes_secrets && sparse.instructions.is_none());
 }
