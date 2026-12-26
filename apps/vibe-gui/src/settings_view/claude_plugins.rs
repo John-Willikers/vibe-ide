@@ -14,6 +14,8 @@
 //! are write-only: the input starts blank and a blank one keeps the
 //! stored secret. Options are loaded for every such plugin after the
 //! list, so a required option with no value shows a chip on its row.
+//!
+//! Marketplaces, Browse and installing are in [`super::claude_marketplaces`].
 
 use std::collections::HashMap;
 
@@ -41,11 +43,11 @@ use crate::logic::claude as logic;
 
 #[derive(Default)]
 pub struct PluginsPane {
-    list: Option<ClaudePluginList>,
+    pub(super) list: Option<ClaudePluginList>,
     loading: bool,
     /// The plugin a change is running for.
     busy: Option<String>,
-    error: Option<SharedString>,
+    pub(super) error: Option<SharedString>,
     confirm_uninstall: Option<String>,
     /// Each configurable plugin's options, by id, loaded after the list.
     configs: HashMap<String, ClaudePluginConfig>,
@@ -272,12 +274,20 @@ impl SettingsView {
     /// Open or close plugin `id`'s options form.
     fn toggle_claude_plugin_form(&mut self, id: String, cx: &mut Context<Self>) {
         let p = &mut self.claude.plugins;
-        p.form = None;
         if p.open.as_deref() == Some(id.as_str()) {
+            p.form = None;
             p.open = None;
             cx.notify();
             return;
         }
+        self.open_claude_plugin_form(id, cx);
+    }
+
+    /// Open plugin `id`'s options form (right after it was installed from
+    /// Browse, for one).
+    pub(super) fn open_claude_plugin_form(&mut self, id: String, cx: &mut Context<Self>) {
+        let p = &mut self.claude.plugins;
+        p.form = None;
         p.open = Some(id.clone());
         // Fresh values each time it opens.
         p.configs.remove(&id);
@@ -602,6 +612,18 @@ impl SettingsView {
                     .child(div().flex_1().min_w_0().child(n.clone())),
             );
         }
+        // Just installed from Browse, with userConfig options to set (its
+        // options form opened by itself).
+        if self.claude.marketplaces.needs_options.as_deref() == Some(p.id.as_str()) {
+            info = info.child(
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(Icon::new(Lucide::Info).xsmall())
+                    .child("Installed. This plugin has options to set."),
+            );
+        }
         if !editable {
             info = info.child(
                 div()
@@ -761,6 +783,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let marketplaces = self.render_claude_marketplaces(window, cx);
         let p = &self.claude.plugins;
         if p.list.is_none() && !p.loading && p.error.is_none() {
             self.load_claude_plugins(cx);
@@ -853,7 +876,8 @@ impl SettingsView {
                 .child(list)
                 .child(div().text_xs().text_color(theme.muted_foreground).child(
                     "Changes take effect in new sessions (and in a session when it restarts).",
-                )),
+                ))
+                .child(marketplaces),
             cx,
         )
     }

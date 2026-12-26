@@ -342,6 +342,25 @@ pub fn config_changes(
     Ok(out)
 }
 
+/// Whether an available plugin matches the Browse search: every word of
+/// `query` is in its id, name, marketplace or description (any case).
+pub fn available_matches(p: &vibe_proto::ClaudeAvailablePlugin, query: &str) -> bool {
+    let hay = format!("{} {} {} {}", p.id, p.name, p.marketplace, p.description).to_lowercase();
+    query
+        .split_whitespace()
+        .all(|w| hay.contains(&w.to_lowercase()))
+}
+
+/// `1234` → `1.2k installs`, `1` → `1 install`.
+pub fn installs_text(n: u64) -> String {
+    match n {
+        1 => "1 install".into(),
+        n if n < 1000 => format!("{n} installs"),
+        n if n < 1_000_000 => format!("{:.1}k installs", n as f64 / 1000.0),
+        n => format!("{:.1}M installs", n as f64 / 1_000_000.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +623,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(plugin_title(&bare), "solo");
+    }
+
+    #[test]
+    fn browse_search_and_installs() {
+        let p = vibe_proto::ClaudeAvailablePlugin {
+            id: "clangd-lsp@claude-plugins-official".into(),
+            name: "clangd-lsp".into(),
+            marketplace: "claude-plugins-official".into(),
+            description: "C/C++ language server for code intelligence".into(),
+            ..Default::default()
+        };
+        for q in ["", "  ", "CLANGD", "language server", "official lsp"] {
+            assert!(available_matches(&p, q), "{q:?}");
+        }
+        for q in ["rust", "clangd rust"] {
+            assert!(!available_matches(&p, q), "{q:?}");
+        }
+        assert_eq!(installs_text(1), "1 install");
+        assert_eq!(installs_text(999), "999 installs");
+        assert_eq!(installs_text(33_785), "33.8k installs");
+        assert_eq!(installs_text(2_500_000), "2.5M installs");
     }
 }

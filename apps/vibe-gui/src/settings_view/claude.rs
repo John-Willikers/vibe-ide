@@ -11,7 +11,8 @@
 //!   servers, including "install from a GitHub link";
 //! - **Plugins** ([`super::claude_plugins`]): Claude Code's installed
 //!   plugins, enabled, disabled, configured, updated or uninstalled through
-//!   `claude plugin`.
+//!   `claude plugin`, and their marketplaces and Browse / Install
+//!   ([`super::claude_marketplaces`]).
 //!
 //! The last three change Claude's own user-scope setup on the server, so
 //! they affect Claude everywhere on that host; the page says so. Built so
@@ -33,6 +34,7 @@ use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, ServerMsg};
 
 use super::SettingsView;
+use super::claude_marketplaces::MarketplacesPane;
 use super::claude_mcp::McpPane;
 use super::claude_memory::MemoryPane;
 use super::claude_plugins::PluginsPane;
@@ -64,6 +66,7 @@ pub struct ClaudePane {
     pub(super) memory: MemoryPane,
     pub(super) mcp: McpPane,
     pub(super) plugins: PluginsPane,
+    pub(super) marketplaces: MarketplacesPane,
 }
 
 /// Shown under the switch while permissions are skipped; from the
@@ -89,6 +92,7 @@ impl SettingsView {
         c.memory.reset();
         c.mcp.reset();
         c.plugins.reset();
+        c.marketplaces.reset();
     }
 
     fn load_claude_settings(&mut self, cx: &mut Context<Self>) {
