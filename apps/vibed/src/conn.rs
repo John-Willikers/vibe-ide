@@ -1343,6 +1343,12 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             crate::claude_plugins::change(state, &id, crate::claude_plugins::Verb::Uninstall)
                 .map_err(Fail::from)?,
         )),
+        ClientMsg::GetClaudePluginConfig { id } => ServerMsg::ClaudePluginConfig(Box::new(
+            crate::claude_plugins::config(state, &id).map_err(Fail::from)?,
+        )),
+        ClientMsg::SaveClaudePluginConfig { id, values } => ServerMsg::ClaudePluginConfig(
+            Box::new(crate::claude_plugins::save_config(state, &id, &values).map_err(Fail::from)?),
+        ),
         ClientMsg::ListPlugins => ServerMsg::Plugins(Box::new(crate::plugins::list(state))),
         ClientMsg::InstallPlugin { source } => ServerMsg::Plugins(Box::new(
             crate::plugins::install(state, &source).map_err(Fail::from)?,

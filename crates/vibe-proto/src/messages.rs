@@ -820,6 +820,21 @@ pub enum ClientMsg {
     UninstallClaudePlugin {
         id: String,
     },
+    // ---- Claude Code plugin options (protocol 36) ----
+    /// A plugin's `userConfig` options (`claude plugin configure <id>
+    /// --json`; never a sensitive value). Replies
+    /// [`ServerMsg::ClaudePluginConfig`]; `NotImplemented` before Claude
+    /// Code 2.1.285.
+    GetClaudePluginConfig {
+        id: String,
+    },
+    /// Save option values (`--values-stdin`); options left out keep
+    /// theirs. Replies [`ServerMsg::ClaudePluginConfig`], re-read, with
+    /// [`ClaudePluginConfig::refused`] set when Claude refused them.
+    SaveClaudePluginConfig {
+        id: String,
+        values: std::collections::BTreeMap<String, String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1084,6 +1099,8 @@ pub enum ServerMsg {
     },
     /// Reply to the Claude Code plugin requests (protocol 35).
     ClaudePlugins(Box<ClaudePluginList>),
+    /// Reply to the Claude Code plugin option requests (protocol 36).
+    ClaudePluginConfig(Box<ClaudePluginConfig>),
 }
 
 /// The plugins on the daemon host and what each project enables. See
