@@ -31,9 +31,10 @@ use crate::mcp::parse_servers;
 use crate::memory::{INSTRUCTIONS_FILE, MemoryError};
 use crate::server::State;
 
-/// Marketplaces whose plugins aren't installed from a marketplace and
-/// can't be installed elsewhere by id.
-const LOCAL_MARKETPLACES: [&str; 2] = ["inline", "synced"];
+/// Plugin "marketplaces" that aren't marketplaces: inline and synced
+/// plugins can't be installed elsewhere by id, and every Claude Code has
+/// its `@builtin` ones (listed at user scope since 2.1.3xx).
+const LOCAL_MARKETPLACES: [&str; 3] = ["inline", "synced", "builtin"];
 
 /// A plugin that can go in a profile: user scope, from a real marketplace.
 pub(crate) fn portable_plugin(p: &ClaudePluginInfo) -> bool {
@@ -1033,6 +1034,7 @@ mod tests {
             ("x@m", "project"),
             ("x@inline", "user"),
             ("x@synced", "user"),
+            ("cc-plugin-verbs@builtin", "user"),
             ("bare", "user"),
         ] {
             assert!(!portable_plugin(&plugin(id, scope, true)), "{id} {scope}");
