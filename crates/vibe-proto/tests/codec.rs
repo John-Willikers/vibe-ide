@@ -1220,6 +1220,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 actions: vec![SetupAction::InstallClaude],
                 group: None,
                 link: None,
+                action_label: None,
             },
             ReadinessItem {
                 id: "git".into(),
@@ -1229,6 +1230,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 actions: vec![],
                 group: None,
                 link: None,
+                action_label: None,
             },
             ReadinessItem {
                 id: "unity/unity-hub".into(),
@@ -1238,6 +1240,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 actions: vec![SetupAction::InstallPluginRequirement],
                 group: Some("unity".into()),
                 link: Some("https://unity.com".into()),
+                action_label: Some("Sign in to Unity".into()),
             },
         ],
         checked_at: 1_766_300_000,
@@ -2133,8 +2136,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_38() {
-    assert_eq!(PROTOCOL_VERSION, 38);
+fn protocol_version_is_39() {
+    assert_eq!(PROTOCOL_VERSION, 39);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
@@ -2197,4 +2200,36 @@ fn claude_profile_file_round_trips() {
     assert!(sparse.plugins[0].config.is_empty());
     assert_eq!(sparse.mcp_servers[0].url, "https://x");
     assert!(!sparse.includes_secrets && sparse.instructions.is_none());
+}
+
+/// A readiness item's `action_label` round-trips, and an item written
+/// without one (an older peer's JSON) reads as `None`.
+#[test]
+fn readiness_item_action_label() {
+    let item = ReadinessItem {
+        id: "unity/unity-account".into(),
+        title: "Unity sign-in".into(),
+        state: ReadinessState::NeedsLogin,
+        detail: "Not signed in.".into(),
+        actions: vec![SetupAction::InstallPluginRequirement],
+        group: Some("unity".into()),
+        link: None,
+        action_label: Some("Sign in to Unity".into()),
+    };
+    let bytes = postcard::to_stdvec(&item).unwrap();
+    assert_eq!(postcard::from_bytes::<ReadinessItem>(&bytes).unwrap(), item);
+    let text = serde_json::to_string(&item).unwrap();
+    assert!(
+        text.contains("\"action_label\":\"Sign in to Unity\""),
+        "{text}"
+    );
+    assert_eq!(serde_json::from_str::<ReadinessItem>(&text).unwrap(), item);
+    let old = r#"{"id": "git", "title": "git", "state": "Ok", "detail": "2.25.1",
+        "actions": [], "group": null, "link": null}"#;
+    assert_eq!(
+        serde_json::from_str::<ReadinessItem>(old)
+            .unwrap()
+            .action_label,
+        None
+    );
 }

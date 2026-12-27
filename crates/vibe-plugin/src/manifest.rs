@@ -93,6 +93,13 @@ pub struct Requirement {
     /// Per-OS install commands, run in a setup terminal.
     #[serde(default)]
     pub install: Install,
+    /// The text of the Setup view's button for this requirement ("Sign in
+    /// to Unity"); `None` means "Install". Short, plain text.
+    pub action: Option<String>,
+    /// Ids of requirements in the same plugin that must pass before this
+    /// one can be acted on. Unknown ids and cycles are manifest errors.
+    #[serde(default)]
+    pub after: Vec<String>,
 }
 
 impl Requirement {
@@ -499,6 +506,17 @@ fn check(m: &Manifest) -> Result<(), String> {
                 _ => {}
             }
         }
+        if let Some(a) = &r.action {
+            if a.trim().is_empty() {
+                return Err(format!("requirement {:?}: `action` is empty", r.id));
+            }
+            if a.chars().count() > MAX_ACTION_LEN || a.chars().any(char::is_control) {
+                return Err(format!(
+                    "requirement {:?}: `action` must be one line of at most {MAX_ACTION_LEN} characters",
+                    r.id
+                ));
+            }
+        }
         for cmd in [&r.install.windows, &r.install.macos, &r.install.linux]
             .into_iter()
             .flatten()
@@ -511,6 +529,8 @@ fn check(m: &Manifest) -> Result<(), String> {
             }
         }
     }
+
+    check_order(&m.requires)?;
 
     if let Some(p) = &m.claude_plugin {
         check_relative("claude_plugin", p)?;
@@ -596,6 +616,62 @@ fn check(m: &Manifest) -> Result<(), String> {
         if a.command.trim().is_empty() {
             return Err(format!("agent {name:?}: `command` is empty"));
         }
+    }
+    Ok(())
+}
+
+/// The longest button text a requirement's `action` may have.
+pub const MAX_ACTION_LEN: usize = 40;
+
+/// `after` lists name other requirements of the plugin (ids already
+/// checked unique), never the requirement itself, and never form a cycle.
+fn check_order(reqs: &[Requirement]) -> Result<(), String> {
+    let by_id: BTreeMap<&str, &Requirement> = reqs.iter().map(|r| (r.id.as_str(), r)).collect();
+    for r in reqs {
+        for a in &r.after {
+            if a == &r.id {
+                return Err(format!("requirement {:?}: `after` names itself", r.id));
+            }
+            if !by_id.contains_key(a.as_str()) {
+                return Err(format!(
+                    "requirement {:?}: `after` names {a:?}, which isn't a requirement of this plugin",
+                    r.id
+                ));
+            }
+        }
+    }
+    // Depth-first search; 1 = on the current path, 2 = done.
+    fn visit<'a>(
+        id: &'a str,
+        by_id: &BTreeMap<&'a str, &'a Requirement>,
+        state: &mut BTreeMap<&'a str, u8>,
+        path: &mut Vec<&'a str>,
+    ) -> Result<(), String> {
+        match state.get(id) {
+            Some(2) => return Ok(()),
+            Some(_) => {
+                let start = path.iter().position(|p| *p == id).unwrap_or(0);
+                let mut cycle: Vec<&str> = path[start..].to_vec();
+                cycle.push(id);
+                return Err(format!(
+                    "requirements wait on each other in a cycle: {}",
+                    cycle.join(" -> ")
+                ));
+            }
+            None => {}
+        }
+        state.insert(id, 1);
+        path.push(id);
+        for a in &by_id[id].after {
+            visit(a.as_str(), by_id, state, path)?;
+        }
+        path.pop();
+        state.insert(id, 2);
+        Ok(())
+    }
+    let mut state = BTreeMap::new();
+    for r in reqs {
+        visit(r.id.as_str(), &by_id, &mut state, &mut Vec::new())?;
     }
     Ok(())
 }
