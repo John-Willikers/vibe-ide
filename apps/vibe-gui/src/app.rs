@@ -541,6 +541,12 @@ impl VibeApp {
         // Stream resets first: control events overtake PTY bytes, so bytes
         // in this batch from before a reset are stale (see vibe-transport).
         self.terminals.on_server_msgs(&batch.server, cx);
+        // Schedules: the project list's panel, whatever screen shows (a
+        // finished run toasts from a workspace too).
+        if batch.schedule_msgs().next().is_some() {
+            let schedules = self.projects.read(cx).schedules().clone();
+            schedules.update(cx, |s, cx| s.on_server_msgs(batch.schedule_msgs(), cx));
+        }
         for (channel, chunks) in batch.pty {
             self.terminals.dispatch(channel, chunks, cx);
         }

@@ -1,6 +1,7 @@
 //! The Project list screen: search, project cards, "+ New project" and
-//! "Add existing folder" dialogs. Emits [`ProjectListEvent::Open`] once the
-//! daemon has opened a project.
+//! "Add existing folder" dialogs, and the host's Schedules panel
+//! ([`crate::schedules_view`]) on the right. Emits
+//! [`ProjectListEvent::Open`] once the daemon has opened a project.
 
 use gpui::prelude::*;
 use gpui::{
@@ -25,6 +26,7 @@ use vibe_proto::{ClientMsg, ProjectInfo};
 use crate::backend::Backend;
 use crate::logic;
 use crate::modal;
+use crate::schedules_view::{SchedulesEvent, SchedulesView};
 
 /// Width of a project card.
 const CARD_W: f32 = 300.;
@@ -107,6 +109,8 @@ pub struct ProjectList {
     /// token they started with and are dropped when it is stale.
     generation: logic::Generation,
     next_dialog_id: u64,
+    /// The Schedules panel (and its dialogs).
+    schedules: Entity<SchedulesView>,
     _subs: Vec<Subscription>,
 }
 
@@ -123,6 +127,22 @@ impl ProjectList {
                 cx.notify();
             }
         });
+        let schedules = cx.new(|_| SchedulesView::new());
+        let observe = cx.observe(&schedules, |_, _, cx| cx.notify());
+        let toasts = cx.subscribe_in(
+            &schedules,
+            window,
+            |_, _, ev: &SchedulesEvent, window, cx| match ev {
+                SchedulesEvent::Toast { message, ok } => {
+                    let n = if *ok {
+                        Notification::success(message.clone())
+                    } else {
+                        Notification::error(message.clone())
+                    };
+                    window.push_notification(n, cx);
+                }
+            },
+        );
         Self {
             backend: None,
             projects: Vec::new(),
@@ -137,7 +157,8 @@ impl ProjectList {
             debounce_task: None,
             generation: logic::Generation::default(),
             next_dialog_id: 0,
-            _subs: vec![sub],
+            schedules,
+            _subs: vec![sub, observe, toasts],
         }
     }
 
@@ -160,8 +181,15 @@ impl ProjectList {
         if let Some(d) = &mut self.dialog {
             d.busy = false;
         }
-        self.backend = backend;
+        self.backend = backend.clone();
+        self.schedules
+            .update(cx, |s, cx| s.set_backend(backend, cx));
         self.refresh(cx);
+    }
+
+    /// The Schedules panel, for the app to hand it daemon pushes.
+    pub fn schedules(&self) -> &Entity<SchedulesView> {
+        &self.schedules
     }
 
     /// Refresh after [`REFRESH_DEBOUNCE`]; calls while one is pending are
@@ -199,6 +227,11 @@ impl ProjectList {
                 }
                 match result {
                     Ok(projects) => {
+                        let names = projects
+                            .iter()
+                            .map(|p| (p.id.clone(), p.name.clone()))
+                            .collect();
+                        this.schedules.update(cx, |s, cx| s.set_projects(names, cx));
                         this.projects = projects;
                         this.load_error = None;
                     }
@@ -605,37 +638,49 @@ impl Render for ProjectList {
         let header = self.render_header(cx, projects_root);
         let body = self.render_body(cx, projects_root);
         let dialog = self.dialog.as_ref().map(|d| self.render_dialog(d, cx));
+        let (panel, overlay) = self
+            .schedules
+            .update(cx, |s, cx| (s.render_panel(cx), s.render_overlay(cx)));
         let theme = cx.theme();
         div()
             .size_full()
             .relative()
             .child(
-                div()
-                    .id("project-list-scroll")
+                h_flex()
                     .size_full()
-                    .overflow_y_scroll()
+                    .items_start()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(1260.))
-                            .mx_auto()
-                            .px_10()
-                            .py_8()
-                            .gap_6()
-                            .child(header)
+                        div()
+                            .id("project-list-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
                             .child(
-                                Input::new(&self.search)
-                                    .prefix(
-                                        Icon::new(IconName::Search)
-                                            .small()
-                                            .text_color(theme.muted_foreground),
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(1260.))
+                                    .mx_auto()
+                                    .px_10()
+                                    .py_8()
+                                    .gap_6()
+                                    .child(header)
+                                    .child(
+                                        Input::new(&self.search)
+                                            .prefix(
+                                                Icon::new(IconName::Search)
+                                                    .small()
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .cleanable(true),
                                     )
-                                    .cleanable(true),
-                            )
-                            .child(body),
-                    ),
+                                    .child(body),
+                            ),
+                    )
+                    .child(panel),
             )
             .children(dialog)
+            .children(overlay)
     }
 }
 

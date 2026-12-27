@@ -8,7 +8,8 @@
 //! - [`chat`]: the conversation view (chat instead of the terminal);
 //! - [`app`]: window, top bar, screens;
 //! - [`events`]: batching daemon events into one UI update;
-//! - [`project_list`]: the Project list screen;
+//! - [`project_list`]: the Project list screen; [`schedules_view`]: its
+//!   Schedules panel (recurring jobs on the host);
 //! - [`plan_view`]: the issue planner's Plan tab and Issues view;
 //! - [`plan_tab`]: a session's live plan (its issues' task lists);
 //! - [`actions_view`]: the project's GitHub Actions runs;
@@ -47,6 +48,7 @@ pub mod plan_tab;
 pub mod plan_view;
 pub mod project_list;
 pub mod run_view;
+pub mod schedules_view;
 pub mod session_view;
 pub mod settings;
 pub mod settings_view;
