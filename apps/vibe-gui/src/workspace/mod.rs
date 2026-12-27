@@ -442,7 +442,11 @@ impl Workspace {
                     }
                 }
                 ServerMsg::RunUpdated(run) => {
-                    if let Some(v) = self.session_views.get(&run.session_id) {
+                    if let Some(v) = run
+                        .scope
+                        .session_id()
+                        .and_then(|sid| self.session_views.get(sid))
+                    {
                         let run = run.clone();
                         v.update(cx, |v, cx| {
                             v.run_view().update(cx, |r, cx| r.on_run(run, cx))

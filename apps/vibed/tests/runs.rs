@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, ErrorCode, RunInfo, RunPhase, RunPlace, ServerMsg};
+use vibe_proto::{ClientMsg, ErrorCode, RunInfo, RunPhase, RunPlace, RunScope, ServerMsg};
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
 const T: Duration = Duration::from_secs(15);
@@ -149,7 +149,7 @@ fn write_profile(worktree: &Path, text: &str) {
 async fn start(c: &Client, sid: &str, target: &str) -> RunInfo {
     match c
         .request(ClientMsg::StartRun {
-            session_id: sid.into(),
+            scope: RunScope::session(sid),
             target: target.into(),
         })
         .await
@@ -227,7 +227,7 @@ async fn profile_lists_targets_or_suggestions() {
 
     let ServerMsg::RunProfile(p) = c
         .request(ClientMsg::GetRunProfile {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
         })
         .await
         .unwrap()
@@ -244,7 +244,7 @@ async fn profile_lists_targets_or_suggestions() {
     );
     let ServerMsg::RunProfile(p) = c
         .request(ClientMsg::GetRunProfile {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
         })
         .await
         .unwrap()
@@ -259,7 +259,9 @@ async fn profile_lists_targets_or_suggestions() {
 
     write_profile(&wt, "[[target]]\nname = \"x\"\nbuidl = \"oops\"\n");
     let ServerMsg::RunProfile(p) = c
-        .request(ClientMsg::GetRunProfile { session_id: sid })
+        .request(ClientMsg::GetRunProfile {
+            scope: RunScope::session(sid),
+        })
         .await
         .unwrap()
     else {
@@ -286,7 +288,7 @@ async fn suggested_targets_are_saved_once() {
     let (sid, wt) = d.session(&c).await;
     let save = || {
         c.request(ClientMsg::SaveRunProfile {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
         })
     };
     // Nothing suggested: nothing to save.
@@ -346,7 +348,7 @@ async fn a_server_run_streams_its_log_and_stops() {
 
     let ServerMsg::RunUpdated(stopped) = c
         .request(ClientMsg::StopRun {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
         })
         .await
         .unwrap()
@@ -515,7 +517,7 @@ async fn unknown_targets_and_sessions_are_errors() {
     let (sid, _wt) = d.session(&c).await;
     let e = c
         .request(ClientMsg::StartRun {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
             target: "nope".into(),
         })
         .await
@@ -531,7 +533,9 @@ async fn unknown_targets_and_sessions_are_errors() {
         "{e:?}"
     );
     let e = c
-        .request(ClientMsg::StopRun { session_id: sid })
+        .request(ClientMsg::StopRun {
+            scope: RunScope::session(sid),
+        })
         .await
         .unwrap_err();
     assert!(
@@ -587,9 +591,11 @@ async fn real_docker_serves_a_port() {
     assert_eq!(std::os::unix::fs::MetadataExt::uid(&meta), unsafe {
         libc::getuid()
     });
-    c.request(ClientMsg::StopRun { session_id: sid })
-        .await
-        .unwrap();
+    c.request(ClientMsg::StopRun {
+        scope: RunScope::session(sid),
+    })
+    .await
+    .unwrap();
     d.shutdown().await;
     let left = std::process::Command::new("docker")
         .args(["ps", "-aq", "--filter", "name=vibe-run-"])

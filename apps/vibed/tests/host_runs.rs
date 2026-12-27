@@ -11,7 +11,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, ServerMsg};
+use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope, ServerMsg};
 use vibe_transport::{Client, ClientEvent, Events};
 
 const T: Duration = Duration::from_secs(30);
@@ -140,7 +140,7 @@ fn write_profile(worktree: &Path, text: &str) {
 async fn profile(c: &Client, sid: &str) -> RunProfileInfo {
     match c
         .request(ClientMsg::GetRunProfile {
-            session_id: sid.into(),
+            scope: RunScope::session(sid),
         })
         .await
         .unwrap()
@@ -153,7 +153,7 @@ async fn profile(c: &Client, sid: &str) -> RunProfileInfo {
 async fn start(c: &Client, sid: &str, target: &str) -> RunInfo {
     match c
         .request(ClientMsg::StartRun {
-            session_id: sid.into(),
+            scope: RunScope::session(sid),
             target: target.into(),
         })
         .await
@@ -288,7 +288,7 @@ async fn a_host_run_streams_its_log_exits_and_stops() {
     assert!(log.contains("building"), "{log}");
     let ServerMsg::RunUpdated(stopped) = c
         .request(ClientMsg::StopRun {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
         })
         .await
         .unwrap()
@@ -404,7 +404,7 @@ async fn a_plugin_enabled_in_the_main_checkout_reaches_open_sessions() {
     assert!(p.plugins_from_main.is_empty());
     let refused = c
         .request(ClientMsg::StartRun {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
             target: "hello".into(),
         })
         .await;
