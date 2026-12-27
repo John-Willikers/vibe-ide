@@ -8,7 +8,7 @@
 # then Git LFS and (optional) the Hub.
 schema = 1
 name = "unity"
-version = "0.1.0"
+version = "0.2.0"
 description = "Unity game projects: the Editor through Unity MCP, and Open, Play, Build and Tests in Run"
 homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity"
 # Top-level keys go before the first [table], or TOML puts them in that table.
