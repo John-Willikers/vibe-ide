@@ -16,7 +16,7 @@ check needs no root.
 You answer the `sudo` prompt there. The script:
 
 1. Stops unless `~/.ssh/authorized_keys` holds a key, so you can't lock
-   yourself out.
+   yourself out. It also stops if `sudo` fails.
 2. Stops, and prints the manual steps below, if `/etc/ssh/sshd_config` has no
    `Include /etc/ssh/sshd_config.d/*.conf` line. It never edits that file.
 3. Stops if `sudo sshd -t` already fails.

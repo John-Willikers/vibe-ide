@@ -69,7 +69,7 @@ echo "Done. Next: log in to Claude Code."
 /// password login off. Reload, not restart: open ssh sessions stay up.
 /// `VIBE_SSHD_DIR` and `VIBE_AUTHORIZED_KEYS` replace `/etc/ssh` and
 /// `~/.ssh/authorized_keys` (for tests).
-pub(crate) const DISABLE_PASSWORD_LOGIN: &str = r#"set -u
+pub const DISABLE_PASSWORD_LOGIN: &str = r#"set -u
 dir="${VIBE_SSHD_DIR:-/etc/ssh}"
 keys="${VIBE_AUTHORIZED_KEYS:-$HOME/.ssh/authorized_keys}"
 main="$dir/sshd_config"
@@ -84,6 +84,10 @@ fi
 echo "Your key is in $keys."
 echo "sudo may ask for your password on this server."
 echo
+if ! sudo -v; then
+  echo "Stopped: sudo failed, so nothing was changed." >&2
+  exit 1
+fi
 if ! sudo grep -qiE '^[[:space:]]*Include[[:space:]]+([^#]*[[:space:]])?[^[:space:]]*sshd_config\.d/\*\.conf' "$main"; then
   echo "Stopped: $main has no 'Include $dir/sshd_config.d/*.conf' line, so a drop-in would be ignored." >&2
   echo "Nothing was changed. To turn password login off by hand:" >&2
@@ -102,7 +106,12 @@ printf '%s\n' \
   '# Written by Vibe IDE: ssh logins need a key. To undo, delete this file' \
   '# and run: sudo systemctl reload ssh' \
   'PasswordAuthentication no' \
-  'KbdInteractiveAuthentication no' | sudo tee "$dropin" >/dev/null || exit 1
+  'KbdInteractiveAuthentication no' | sudo tee "$dropin" >/dev/null
+if [ $? -ne 0 ]; then
+  sudo rm -f "$dropin"
+  echo "Stopped: could not write $dropin, so it was removed again. Nothing changed." >&2
+  exit 1
+fi
 echo "Wrote $dropin."
 if ! sudo sshd -t; then
   sudo rm -f "$dropin"
