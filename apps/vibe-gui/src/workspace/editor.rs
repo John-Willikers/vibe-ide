@@ -91,7 +91,9 @@ impl Workspace {
             window.push_notification(Notification::error("Not connected to vibed."), cx);
             return;
         }
-        self.open_files.push(FileView::new(key.clone()));
+        let mut fv = FileView::new(key.clone());
+        fv.show_page = self.page_modes.shows_page(&key.path);
+        self.open_files.push(fv);
         self.center = Center::File(key.clone());
         cx.notify();
         self.load_file(key, window, cx);
@@ -196,6 +198,7 @@ impl Workspace {
             return;
         }
         fv.show_page = show;
+        self.page_modes.set(&key.path, show);
         if show {
             self.refresh_page(key, window, cx);
         } else {

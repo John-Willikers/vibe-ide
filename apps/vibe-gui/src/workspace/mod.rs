@@ -148,6 +148,8 @@ pub struct Workspace {
     file_tabs_scroll: gpui::ScrollHandle,
     /// The file tab row's "+N more" list is open.
     file_tabs_menu: bool,
+    /// "Page" or "Source" for Markdown files, remembered while the app runs.
+    page_modes: logic::files::PageModes,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -274,6 +276,7 @@ impl Workspace {
             file_tabs: HashMap::new(),
             file_tabs_scroll: gpui::ScrollHandle::new(),
             file_tabs_menu: false,
+            page_modes: Default::default(),
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,
