@@ -1,7 +1,8 @@
 //! Settings → Notifications: the connected host's rules (its
 //! `[notifications]` in `config.toml`, through
 //! [`crate::notify::NotifyCenter`]): the host's master switch, Desktop and
-//! Phone per kind, the phone's quiet hours and the muted projects. Every
+//! Phone per kind, the phone channel ([`super::notify_phone`]), the
+//! phone's quiet hours and the muted projects. Every
 //! change is sent to the daemon right away (`SetNotifySettings`,
 //! `SetProjectMuted`); nothing of it is kept in gui.json.
 
@@ -26,7 +27,7 @@ use super::SettingsView;
 use crate::logic::notify as rules;
 use crate::notify::NotifyCenter;
 
-/// The section's own state: the quiet hours field.
+/// The section's own state: the quiet hours and phone fields.
 pub(super) struct NotifyPane {
     quiet: Entity<InputState>,
     /// The quiet hours last put into the field (from the host), so a
@@ -34,6 +35,13 @@ pub(super) struct NotifyPane {
     quiet_shown: Option<Option<String>>,
     /// The field's validation error.
     quiet_error: Option<SharedString>,
+    /// The ntfy server field, and what was last put into it.
+    pub(super) server: Entity<InputState>,
+    pub(super) server_shown: Option<String>,
+    pub(super) server_error: Option<SharedString>,
+    /// The ntfy access token field, and what was last put into it.
+    pub(super) token: Entity<InputState>,
+    pub(super) token_shown: Option<Option<String>>,
 }
 
 impl NotifyPane {
@@ -42,6 +50,8 @@ impl NotifyPane {
         cx: &mut Context<SettingsView>,
     ) -> (Self, Vec<Subscription>) {
         let quiet = cx.new(|cx| InputState::new(window, cx).placeholder("22:00-07:00"));
+        let server = cx.new(|cx| InputState::new(window, cx).placeholder(vibe_proto::NTFY_SERVER));
+        let token = cx.new(|cx| InputState::new(window, cx).placeholder("none").masked(true));
         let mut subs = vec![cx.subscribe(
             &quiet,
             |this: &mut SettingsView, input, ev: &InputEvent, cx| {
@@ -51,6 +61,17 @@ impl NotifyPane {
                 }
             },
         )];
+        for (field, is_token) in [(&server, false), (&token, true)] {
+            subs.push(cx.subscribe(
+                field,
+                move |this: &mut SettingsView, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        let text = input.read(cx).value().to_string();
+                        this.save_phone_field(is_token, &text, cx);
+                    }
+                },
+            ));
+        }
         if let Some(c) = NotifyCenter::global(cx) {
             subs.push(cx.observe(&c, |_, _, cx| cx.notify()));
         }
@@ -59,6 +80,11 @@ impl NotifyPane {
                 quiet,
                 quiet_shown: None,
                 quiet_error: None,
+                server,
+                server_shown: None,
+                server_error: None,
+                token,
+                token_shown: None,
             },
             subs,
         )
@@ -260,6 +286,7 @@ impl SettingsView {
             );
         }
 
+        let phone = self.render_phone(&s, editable, &host, window, cx);
         let quiet_error = self.notify_pane.quiet_error.clone();
         let theme = cx.theme();
         v_flex()
@@ -302,10 +329,11 @@ impl SettingsView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Desktop: a toast, and a system notification when the window is in the background. Phone: a push, once the phone channel is set up on this host. Unticked both, it is still kept in the bell."),
+                            .child("Desktop: a toast, and a system notification when the window is in the background. Phone: a push through ntfy, once Phone push below is on. Unticked both, it is still kept in the bell."),
                     )
                     .child(table),
             )
+            .child(phone)
             .child(Self::row(
                 "Phone quiet hours",
                 Some(

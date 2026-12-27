@@ -51,6 +51,9 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Settings → Notifications → Phone: the ntfy subscribe link as a QR code
+# (pure Rust, no dependencies).
+qrcodegen = "=1.8.0"
 # The remote bootstrap checks uploads against the local file's sha256.
 sha2 = "=0.11.3"
 # The system pill samples the GUI's own process tree (same version

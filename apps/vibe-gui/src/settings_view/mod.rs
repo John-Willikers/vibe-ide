@@ -20,6 +20,7 @@ mod claude_plugins;
 mod claude_profile;
 mod keys;
 mod notifications;
+mod notify_phone;
 mod plugins;
 mod setup;
 mod updates;

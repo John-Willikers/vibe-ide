@@ -40,6 +40,15 @@ pub enum NotifyEvent {
     Posted(Box<Notification>),
 }
 
+/// How Copy to other hosts went on one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Working,
+    /// Set (or it already was).
+    Done,
+    Failed(SharedString),
+}
+
 /// The app's [`NotifyCenter`], for views that aren't handed it.
 struct CenterHandle(Entity<NotifyCenter>);
 
@@ -67,6 +76,12 @@ pub struct NotifyCenter {
     /// Project names by id (from the project list), for the bell's items
     /// and Settings' muted list.
     project_names: HashMap<String, String>,
+    /// Send test is in flight.
+    testing: bool,
+    /// The last Send test: `Ok` or why it failed.
+    test_result: Option<Result<(), SharedString>>,
+    /// Copy to other hosts, per host label.
+    copies: Vec<(String, CopyOutcome)>,
 }
 
 impl EventEmitter<NotifyEvent> for NotifyCenter {}
@@ -84,6 +99,9 @@ impl NotifyCenter {
             host: None,
             migrate_pending: false,
             project_names: HashMap::new(),
+            testing: false,
+            test_result: None,
+            copies: Vec::new(),
         }
     }
 
@@ -115,6 +133,9 @@ impl NotifyCenter {
         self.backend = backend;
         self.busy = false;
         self.error = None;
+        self.testing = false;
+        self.test_result = None;
+        self.copies.clear();
         let Some(host) = host.filter(|_| self.backend.is_some()) else {
             // Kept while reconnecting: the bell still shows the history.
             self.migrate_pending = false;
@@ -367,6 +388,97 @@ impl NotifyCenter {
         );
     }
 
+    pub fn testing(&self) -> bool {
+        self.testing
+    }
+
+    pub fn test_result(&self) -> Option<&Result<(), SharedString>> {
+        self.test_result.as_ref()
+    }
+
+    pub fn copies(&self) -> &[(String, CopyOutcome)] {
+        &self.copies
+    }
+
+    /// Settings' Send test: one post to this host's phone channel.
+    pub fn send_test(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() || self.testing {
+            return;
+        }
+        self.testing = true;
+        self.test_result = None;
+        cx.notify();
+        self.send(
+            ClientMsg::SendTestNotification,
+            |this, reply, _| {
+                this.testing = false;
+                match reply {
+                    Ok(ServerMsg::NotifySettings(s)) => {
+                        this.settings = Some(*s);
+                        this.test_result = Some(Ok(()));
+                    }
+                    Ok(other) => {
+                        this.test_result = Some(Err(format!("unexpected reply {other:?}").into()))
+                    }
+                    Err(e) => {
+                        log::warn!("notifications: test: {}", error_text(&e));
+                        this.test_result = Some(Err(error_text(&e).into()));
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Copy to other hosts: set each of `targets`' phone channel to this
+    /// host's (on, same server, topic and token), through a second
+    /// connection to it, so they all post to the one topic.
+    pub fn copy_phone_to(
+        &mut self,
+        targets: Vec<crate::settings::HostChoice>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(here), Some(source)) = (
+            self.backend.clone(),
+            self.settings.as_ref().map(|s| s.phone.clone()),
+        ) else {
+            return;
+        };
+        if rules::phone_topic(&source).is_none() {
+            return;
+        }
+        self.copies = targets
+            .iter()
+            .map(|t| (t.label(), CopyOutcome::Working))
+            .collect();
+        cx.notify();
+        let token = self.generation.current();
+        for choice in targets {
+            let label = choice.label();
+            let source = source.clone();
+            let connect = crate::cli::target_of(&choice).map(|t| here.connect_sibling(t));
+            cx.spawn(async move |this, cx| {
+                let outcome = match connect {
+                    Err(e) => CopyOutcome::Failed(format!("{e:#}").into()),
+                    Ok(connect) => match copy_to(connect, source).await {
+                        Ok(()) => CopyOutcome::Done,
+                        Err(e) => CopyOutcome::Failed(e.into()),
+                    },
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if !this.generation.is_current(token) {
+                        return;
+                    }
+                    if let Some(slot) = this.copies.iter_mut().find(|(l, _)| *l == label) {
+                        slot.1 = outcome;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// The daemon pushed a notification: into the feed, and out to the
     /// app shell to show (once: a repeat is ignored).
     pub fn on_posted(&mut self, n: Notification, cx: &mut Context<Self>) {
@@ -387,6 +499,37 @@ impl NotifyCenter {
         self.feed_loaded = true;
         self.settings = settings;
         cx.notify();
+    }
+}
+
+/// Connect (`connect`), then set that host's phone channel to `source`.
+async fn copy_to(
+    connect: impl std::future::Future<Output = anyhow::Result<crate::backend::Connection>>,
+    source: vibe_proto::PhoneSettings,
+) -> Result<(), String> {
+    let conn = connect.await.map_err(|e| {
+        if crate::backend::is_version_mismatch(&e) {
+            format!("{e:#}. Connect to it once from the host picker to update it.")
+        } else {
+            format!("{e:#}")
+        }
+    })?;
+    let backend = conn.backend;
+    let mut s = match backend.request(ClientMsg::GetNotifySettings).await {
+        Ok(ServerMsg::NotifySettings(s)) => *s,
+        Ok(other) => return Err(format!("unexpected reply {other:?}")),
+        Err(e) => return Err(error_text(&e)),
+    };
+    if !rules::copy_phone(&mut s, &source) {
+        return Ok(());
+    }
+    match backend
+        .request(ClientMsg::SetNotifySettings(Box::new(s)))
+        .await
+    {
+        Ok(ServerMsg::NotifySettings(_)) => Ok(()),
+        Ok(other) => Err(format!("unexpected reply {other:?}")),
+        Err(e) => Err(error_text(&e)),
     }
 }
 

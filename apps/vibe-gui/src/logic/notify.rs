@@ -7,7 +7,7 @@
 
 use vibe_proto::{
     NOTIFICATION_FEED_CAP, Notification, NotificationFeed, NotifyChannel, NotifyKind, NotifyRoute,
-    NotifySettings,
+    NotifySettings, PhoneSettings,
 };
 
 /// Prefix of a link to a session (`vibe://session/<id>`).
@@ -260,6 +260,84 @@ pub fn routes(s: &NotifySettings) -> Vec<NotifyRoute> {
     NotifyKind::ALL.into_iter().map(|k| s.route(k)).collect()
 }
 
+/// The phone's topic, when phone push is set up (on or off).
+pub fn phone_topic(p: &PhoneSettings) -> Option<&str> {
+    p.topic.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// The server without its scheme and trailing slash (`ntfy.sh`).
+pub fn server_host(server: &str) -> &str {
+    let s = server.trim();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    s.trim_end_matches('/')
+}
+
+/// The topic's web page (`https://ntfy.sh/<topic>`).
+pub fn topic_url(p: &PhoneSettings) -> Option<String> {
+    let topic = phone_topic(p)?;
+    Some(format!("{}/{topic}", p.server.trim().trim_end_matches('/')))
+}
+
+/// The ntfy app's subscribe link (`ntfy://ntfy.sh/<topic>`, with
+/// `?secure=false` for an http server): what the QR code holds. Scanned
+/// on the phone, it opens the app's "Subscribe to topic".
+pub fn subscribe_link(p: &PhoneSettings) -> Option<String> {
+    let topic = phone_topic(p)?;
+    let insecure = p.server.trim().starts_with("http://");
+    Some(format!(
+        "ntfy://{}/{topic}{}",
+        server_host(&p.server),
+        if insecure { "?secure=false" } else { "" }
+    ))
+}
+
+/// A QR code: `size` × `size` modules, row by row, `true` dark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qr {
+    pub size: usize,
+    pub dark: Vec<bool>,
+}
+
+impl Qr {
+    pub fn is_dark(&self, x: usize, y: usize) -> bool {
+        self.dark.get(y * self.size + x).copied().unwrap_or(false)
+    }
+}
+
+/// `text` as a QR code (medium error correction); `None` if too long.
+pub fn qr(text: &str) -> Option<Qr> {
+    let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let size = code.size() as usize;
+    let mut dark = Vec::with_capacity(size * size);
+    for y in 0..size as i32 {
+        for x in 0..size as i32 {
+            dark.push(code.get_module(x, y));
+        }
+    }
+    Some(Qr { size, dark })
+}
+
+/// `target`'s phone channel set like `source`'s and on: Copy to other
+/// hosts, so every host posts to the one topic. `false` if `source` has
+/// no topic (nothing to copy) or `target` already matches.
+pub fn copy_phone(target: &mut NotifySettings, source: &PhoneSettings) -> bool {
+    if phone_topic(source).is_none() {
+        return false;
+    }
+    let want = PhoneSettings {
+        enabled: true,
+        ..source.clone()
+    };
+    if target.phone == want {
+        return false;
+    }
+    target.phone = want;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use vibe_proto::NotifyPriority;
@@ -420,6 +498,45 @@ mod tests {
         assert!(!s.route(NotifyKind::ScheduleRun).phone);
         assert!(s.route(NotifyKind::ScheduleRun).gui);
         assert_eq!(routes(&s).len(), NotifyKind::ALL.len());
+    }
+
+    #[test]
+    fn phone_links_and_copy() {
+        let mut p = PhoneSettings::default();
+        assert_eq!(subscribe_link(&p), None);
+        p.topic = Some(" vibe-abc ".into());
+        assert_eq!(
+            subscribe_link(&p).as_deref(),
+            Some("ntfy://ntfy.sh/vibe-abc")
+        );
+        assert_eq!(topic_url(&p).as_deref(), Some("https://ntfy.sh/vibe-abc"));
+        p.server = "http://box.lan:8080/".into();
+        assert_eq!(
+            subscribe_link(&p).as_deref(),
+            Some("ntfy://box.lan:8080/vibe-abc?secure=false")
+        );
+        let mut there = NotifySettings::default();
+        assert!(
+            !copy_phone(&mut there, &PhoneSettings::default()),
+            "no topic"
+        );
+        p.enabled = false;
+        assert!(copy_phone(&mut there, &p));
+        assert!(there.phone.enabled, "copied on");
+        assert_eq!(there.phone.topic, p.topic);
+        assert_eq!(there.phone.server, p.server);
+        assert!(!copy_phone(&mut there, &p), "already the same");
+    }
+
+    #[test]
+    fn qr_codes() {
+        let q = qr("ntfy://ntfy.sh/vibe-abcdefghijklmnopqrstuvwx").unwrap();
+        assert!(q.size >= 21 && q.size % 4 == 1, "{}", q.size);
+        assert_eq!(q.dark.len(), q.size * q.size);
+        // The finder patterns' corners are dark, the timing gap light.
+        assert!(q.is_dark(0, 0) && q.is_dark(q.size - 1, 0) && q.is_dark(0, q.size - 1));
+        assert!(!q.is_dark(7, 0));
+        assert!(qr(&"x".repeat(5000)).is_none());
     }
 
     #[test]
