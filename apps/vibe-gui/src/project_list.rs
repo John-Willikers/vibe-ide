@@ -127,7 +127,7 @@ impl ProjectList {
                 cx.notify();
             }
         });
-        let schedules = cx.new(|_| SchedulesView::new());
+        let schedules = cx.new(SchedulesView::new);
         let observe = cx.observe(&schedules, |_, _, cx| cx.notify());
         let toasts = cx.subscribe_in(
             &schedules,

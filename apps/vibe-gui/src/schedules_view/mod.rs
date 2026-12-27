@@ -1,7 +1,8 @@
 //! The Schedules panel on the project list: recurring jobs on the host
 //! (protocol 43). "Latest results" has a card per schedule (its cadence,
 //! last run and the first lines of its output); a card opens the run
-//! history with each run's full output.
+//! history with each run's full output. "New" opens the builder
+//! ([`builder`]).
 //!
 //! The panel isn't a view of its own: [`crate::project_list`] renders
 //! [`SchedulesView::render_panel`] beside the projects and
@@ -11,10 +12,15 @@
 //! the daemon pushes `ScheduleRunStarted` / `ScheduleRunFinished` (not a
 //! new list) as runs go, and `Schedules` when one is saved or deleted.
 
+mod builder;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, EventEmitter, FontWeight, Hsla, SharedString, Task, div, px};
+use gpui::{
+    AnyElement, App, Context, EventEmitter, FocusHandle, FontWeight, Hsla, SharedString, Task,
+    Window, div, px,
+};
 use gpui_component::{
-    ActiveTheme, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     spinner::Spinner,
@@ -51,6 +57,8 @@ struct History {
 }
 
 pub struct SchedulesView {
+    /// Focused while the run history shows, so Escape reaches its scrim.
+    focus: FocusHandle,
     backend: Option<Backend>,
     generation: Generation,
     /// By name, as the daemon lists them.
@@ -60,14 +68,17 @@ pub struct SchedulesView {
     /// The projects (id, name), for labels.
     projects: Vec<(String, String)>,
     history: Option<History>,
+    builder: Option<builder::Builder>,
+    next_dialog_id: u64,
     load_task: Option<Task<()>>,
 }
 
 impl EventEmitter<SchedulesEvent> for SchedulesView {}
 
 impl SchedulesView {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            focus: cx.focus_handle(),
             backend: None,
             generation: Generation::default(),
             list: Vec::new(),
@@ -75,6 +86,8 @@ impl SchedulesView {
             error: None,
             projects: Vec::new(),
             history: None,
+            builder: None,
+            next_dialog_id: 0,
             load_task: None,
         }
     }
@@ -91,6 +104,9 @@ impl SchedulesView {
         self.load_task = None;
         if self.backend.is_none() {
             self.loaded = false;
+        }
+        if let Some(b) = &mut self.builder {
+            b.busy = false;
         }
         self.reload(cx);
         if let Some(h) = &self.history {
@@ -200,7 +216,8 @@ impl SchedulesView {
 
     // ---- run history -------------------------------------------------------
 
-    fn open_history(&mut self, schedule_id: String, cx: &mut Context<Self>) {
+    fn open_history(&mut self, schedule_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
         let selected = self
             .list
             .iter()
@@ -340,7 +357,9 @@ impl SchedulesView {
             .bg(theme.secondary)
             .cursor_pointer()
             .hover(|st| st.bg(theme.secondary_hover).border_color(theme.ring))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_history(id.clone(), cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_history(id.clone(), window, cx)),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -437,6 +456,18 @@ impl SchedulesView {
                         n => format!("{n} jobs"),
                     },
                 ))
+                .child(
+                    Button::new("schedule-new")
+                        .small()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label("New")
+                        .disabled(!connected)
+                        .tooltip("Build a new schedule")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_builder(None, window, cx)),
+                        ),
+                )
         };
         let mut body: Vec<AnyElement> = Vec::new();
         if !connected {
@@ -492,8 +523,11 @@ impl SchedulesView {
             .into_any_element()
     }
 
-    /// The panel's dialogs (run history), over the whole screen.
+    /// The panel's dialogs (builder, run history), over the whole screen.
     pub fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(b) = &self.builder {
+            return Some(self.render_builder(b, cx));
+        }
         let h = self.history.as_ref()?;
         let info = self
             .list
@@ -595,6 +629,7 @@ impl SchedulesView {
         };
         let card = modal::card(980., s.name.clone(), Some(what.join(" · ").into()), cx)
             .id("schedule-history")
+            .track_focus(&self.focus)
             .child(
                 div()
                     .max_h(px(72.))
@@ -649,12 +684,6 @@ impl SchedulesView {
             |this: &mut Self, _, cx| this.close_history(cx),
             cx,
         )
-    }
-}
-
-impl Default for SchedulesView {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

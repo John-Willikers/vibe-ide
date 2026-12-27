@@ -1,8 +1,11 @@
 //! The Schedules panel on the project list ([`crate::schedules_view`]):
-//! folding the daemon's run pushes into the list, card labels and the
-//! output preview.
+//! folding the daemon's run pushes into the list, card labels, the output
+//! preview, and the builder's cadence form with its next-fire preview.
 
-use vibe_proto::{Job, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use vibe_proto::{
+    Cadence, Job, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger, TimeOfDay, Weekday,
+};
 
 use super::actions::Tone;
 
@@ -142,10 +145,484 @@ pub fn finished_toast(name: &str, run: &ScheduleRun) -> Option<(String, bool)> {
     Some((format!("Schedule \u{201c}{name}\u{201d} {what}{took}"), ok))
 }
 
+// ---- the builder's cadence form ---------------------------------------------
+
+/// The cadence presets the builder offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    EveryMinutes,
+    EveryHours,
+    Daily,
+    Weekdays,
+    Weekly,
+    Monthly,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 6] = [
+        Preset::EveryMinutes,
+        Preset::EveryHours,
+        Preset::Daily,
+        Preset::Weekdays,
+        Preset::Weekly,
+        Preset::Monthly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::EveryMinutes => "Every N min",
+            Preset::EveryHours => "Every N hours",
+            Preset::Daily => "Daily",
+            Preset::Weekdays => "Weekdays",
+            Preset::Weekly => "Weekly",
+            Preset::Monthly => "Monthly",
+        }
+    }
+
+    /// It has a time of day.
+    pub fn has_time(self) -> bool {
+        !matches!(self, Preset::EveryMinutes | Preset::EveryHours)
+    }
+}
+
+/// The builder's cadence fields, as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CadenceForm {
+    pub preset: Preset,
+    /// N of "every N minutes/hours".
+    pub every: String,
+    /// "7:00".
+    pub at: String,
+    /// Weekly's days.
+    pub days: Vec<Weekday>,
+    /// Monthly's day of the month.
+    pub day: String,
+}
+
+impl Default for CadenceForm {
+    /// Weekdays at 9:00.
+    fn default() -> Self {
+        Self {
+            preset: Preset::Weekdays,
+            every: "15".into(),
+            at: "9:00".into(),
+            days: vec![Weekday::Mon],
+            day: "1".into(),
+        }
+    }
+}
+
+impl CadenceForm {
+    /// The form showing `c` (the other fields keep their defaults).
+    pub fn from_cadence(c: &Cadence) -> Self {
+        let mut f = Self::default();
+        match c {
+            Cadence::EveryMinutes(n) => {
+                f.preset = Preset::EveryMinutes;
+                f.every = n.to_string();
+            }
+            Cadence::EveryHours(n) => {
+                f.preset = Preset::EveryHours;
+                f.every = n.to_string();
+            }
+            Cadence::Daily { at } => {
+                f.preset = Preset::Daily;
+                f.at = at.to_string();
+            }
+            Cadence::Weekly { days, at } => {
+                let sorted: Vec<Weekday> = Weekday::ALL
+                    .into_iter()
+                    .filter(|d| days.contains(d))
+                    .collect();
+                f.preset = if sorted == Weekday::ALL[..5] {
+                    Preset::Weekdays
+                } else {
+                    Preset::Weekly
+                };
+                f.days = sorted;
+                f.at = at.to_string();
+            }
+            Cadence::Monthly { day, at } => {
+                f.preset = Preset::Monthly;
+                f.day = day.to_string();
+                f.at = at.to_string();
+            }
+        }
+        f
+    }
+
+    /// Switch preset; "every N hours" resets an N too big for it.
+    pub fn set_preset(&mut self, preset: Preset) {
+        if preset == Preset::EveryHours && self.every.trim().parse::<u32>().is_ok_and(|n| n > 23) {
+            self.every = "1".into();
+        }
+        self.preset = preset;
+    }
+
+    /// Weekly: turn `day` on or off.
+    pub fn toggle_day(&mut self, day: Weekday) {
+        if let Some(i) = self.days.iter().position(|d| *d == day) {
+            self.days.remove(i);
+        } else {
+            self.days.push(day);
+        }
+    }
+
+    /// The cadence, or what's wrong with the fields.
+    pub fn to_cadence(&self) -> Result<Cadence, String> {
+        let number = |what: &str, text: &str| {
+            text.trim()
+                .parse::<u32>()
+                .map_err(|_| format!("{what}: enter a number"))
+        };
+        let at = || parse_time(&self.at);
+        let c = match self.preset {
+            Preset::EveryMinutes => Cadence::EveryMinutes(number("Minutes", &self.every)?),
+            Preset::EveryHours => Cadence::EveryHours(number("Hours", &self.every)?),
+            Preset::Daily => Cadence::Daily { at: at()? },
+            Preset::Weekdays => Cadence::Weekly {
+                days: Weekday::ALL[..5].to_vec(),
+                at: at()?,
+            },
+            Preset::Weekly => Cadence::Weekly {
+                days: Weekday::ALL
+                    .into_iter()
+                    .filter(|d| self.days.contains(d))
+                    .collect(),
+                at: at()?,
+            },
+            Preset::Monthly => {
+                let day = number("Day of the month", &self.day)?;
+                Cadence::Monthly {
+                    day: u8::try_from(day).unwrap_or(u8::MAX),
+                    at: at()?,
+                }
+            }
+        };
+        c.validate()?;
+        Ok(c)
+    }
+}
+
+/// A time of day as typed: "7", "7:00", "07:05", "19:30", "7pm", "7:30 am".
+pub fn parse_time(text: &str) -> Result<TimeOfDay, String> {
+    let bad = || {
+        format!(
+            "\u{201c}{}\u{201d} is not a time: use 24-hour H:MM, like 7:00 or 19:30",
+            text.trim()
+        )
+    };
+    let t = text.trim().to_ascii_lowercase();
+    let (t, meridiem) = if let Some(rest) = t.strip_suffix("am") {
+        (rest.trim_end().to_string(), Some(false))
+    } else if let Some(rest) = t.strip_suffix("pm") {
+        (rest.trim_end().to_string(), Some(true))
+    } else {
+        (t, None)
+    };
+    let (h, m) = t.split_once(':').unwrap_or((t.as_str(), "0"));
+    if h.is_empty() || h.len() > 2 || m.is_empty() || m.len() > 2 {
+        return Err(bad());
+    }
+    let (Ok(mut hour), Ok(minute)) = (h.parse::<u8>(), m.parse::<u8>()) else {
+        return Err(bad());
+    };
+    if let Some(pm) = meridiem {
+        if !(1..=12).contains(&hour) {
+            return Err(bad());
+        }
+        hour = match (hour, pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, true) => h + 12,
+            (h, false) => h,
+        };
+    }
+    if hour > 23 || minute > 59 {
+        return Err(bad());
+    }
+    Ok(TimeOfDay::new(hour, minute))
+}
+
+fn chrono_weekday(d: Weekday) -> chrono::Weekday {
+    match d {
+        Weekday::Mon => chrono::Weekday::Mon,
+        Weekday::Tue => chrono::Weekday::Tue,
+        Weekday::Wed => chrono::Weekday::Wed,
+        Weekday::Thu => chrono::Weekday::Thu,
+        Weekday::Fri => chrono::Weekday::Fri,
+        Weekday::Sat => chrono::Weekday::Sat,
+        Weekday::Sun => chrono::Weekday::Sun,
+    }
+}
+
+/// The next `n` times `cadence` fires strictly after `after`, on the same
+/// wall clock as `after` (the host's), as cron reads it: every N minutes
+/// on the minutes divisible by N, every N hours on the hour at the hours
+/// divisible by N, monthly skipping months without the day. Assumes
+/// [`Cadence::validate`] passed.
+pub fn next_fires(cadence: &Cadence, after: NaiveDateTime, n: usize) -> Vec<NaiveDateTime> {
+    let mut out = Vec::with_capacity(n);
+    // The first whole minute after `after`.
+    let mut t = after
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap_or(after)
+        + Duration::minutes(1);
+    match cadence {
+        Cadence::EveryMinutes(0) | Cadence::EveryHours(0) => {}
+        Cadence::EveryMinutes(m) => {
+            // At most an hour of minutes per fire.
+            for _ in 0..(n * 60) {
+                if out.len() == n {
+                    break;
+                }
+                if t.minute().is_multiple_of(*m) {
+                    out.push(t);
+                }
+                t += Duration::minutes(1);
+            }
+        }
+        Cadence::EveryHours(h) => {
+            if t.minute() != 0 {
+                t = t.with_minute(0).unwrap_or(t) + Duration::hours(1);
+            }
+            for _ in 0..(n * 24) {
+                if out.len() == n {
+                    break;
+                }
+                if t.hour().is_multiple_of(*h) {
+                    out.push(t);
+                }
+                t += Duration::hours(1);
+            }
+        }
+        Cadence::Daily { at } | Cadence::Weekly { at, .. } | Cadence::Monthly { at, .. } => {
+            let Some(time) = NaiveTime::from_hms_opt(at.hour.into(), at.minute.into(), 0) else {
+                return out;
+            };
+            let fires_on = |d: NaiveDate| match cadence {
+                Cadence::Weekly { days, .. } => {
+                    days.iter().any(|w| chrono_weekday(*w) == d.weekday())
+                }
+                Cadence::Monthly { day, .. } => d.day() == u32::from(*day),
+                _ => true,
+            };
+            let mut day = after.date();
+            // A day-31 schedule waits at most two months per fire.
+            for _ in 0..(n * 62 + 1) {
+                if out.len() == n {
+                    break;
+                }
+                let at = day.and_time(time);
+                if at > after && fires_on(day) {
+                    out.push(at);
+                }
+                let Some(next) = day.succ_opt() else {
+                    break;
+                };
+                day = next;
+            }
+        }
+    }
+    out
+}
+
+/// "Mon Dec 28, 7:00", with "Today" / "Tomorrow" for those days.
+pub fn fire_label(at: NaiveDateTime, now: NaiveDateTime) -> String {
+    let time = format!("{}:{:02}", at.hour(), at.minute());
+    let today = now.date();
+    if at.date() == today {
+        format!("Today {time}")
+    } else if Some(at.date()) == today.succ_opt() {
+        format!("Tomorrow {time}")
+    } else {
+        format!("{} {time}", at.format("%a %b %-d,"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{Cadence, Schedule};
+    use vibe_proto::Schedule;
+
+    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_opt(h, mi, 0)
+            .unwrap()
+    }
+
+    fn at(h: u8, m: u8) -> TimeOfDay {
+        TimeOfDay::new(h, m)
+    }
+
+    #[test]
+    fn times_parse_in_24h_and_am_pm() {
+        assert_eq!(parse_time("7"), Ok(at(7, 0)));
+        assert_eq!(parse_time(" 7:05 "), Ok(at(7, 5)));
+        assert_eq!(parse_time("19:30"), Ok(at(19, 30)));
+        assert_eq!(parse_time("7pm"), Ok(at(19, 0)));
+        assert_eq!(parse_time("12:15 AM"), Ok(at(0, 15)));
+        assert_eq!(parse_time("12pm"), Ok(at(12, 0)));
+        for bad in ["", "24:00", "7:60", "x", "13pm", "7:5:0", "123", ":30"] {
+            assert!(parse_time(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn form_round_trips_each_preset() {
+        use Weekday::*;
+        let cases = [
+            (Cadence::EveryMinutes(15), Preset::EveryMinutes),
+            (Cadence::EveryHours(6), Preset::EveryHours),
+            (Cadence::Daily { at: at(19, 5) }, Preset::Daily),
+            (
+                Cadence::Weekly {
+                    days: vec![Mon, Tue, Wed, Thu, Fri],
+                    at: at(7, 0),
+                },
+                Preset::Weekdays,
+            ),
+            (
+                Cadence::Weekly {
+                    days: vec![Mon, Fri],
+                    at: at(8, 30),
+                },
+                Preset::Weekly,
+            ),
+            (
+                Cadence::Monthly {
+                    day: 1,
+                    at: at(9, 0),
+                },
+                Preset::Monthly,
+            ),
+        ];
+        for (c, p) in cases {
+            let f = CadenceForm::from_cadence(&c);
+            assert_eq!(f.preset, p, "{c:?}");
+            assert_eq!(f.to_cadence(), Ok(c));
+        }
+    }
+
+    #[test]
+    fn form_errors_say_what_to_fix() {
+        let mut f = CadenceForm {
+            preset: Preset::EveryMinutes,
+            every: "abc".into(),
+            ..CadenceForm::default()
+        };
+        assert!(f.to_cadence().unwrap_err().contains("number"));
+        f.every = "90".into();
+        assert!(f.to_cadence().unwrap_err().contains("1 to 59"));
+        f.set_preset(Preset::EveryHours);
+        assert_eq!(f.to_cadence(), Ok(Cadence::EveryHours(1)));
+        f.preset = Preset::Weekly;
+        f.days.clear();
+        assert!(f.to_cadence().unwrap_err().contains("at least one day"));
+        f.toggle_day(Weekday::Sun);
+        f.toggle_day(Weekday::Wed);
+        assert_eq!(
+            f.to_cadence(),
+            Ok(Cadence::Weekly {
+                days: vec![Weekday::Wed, Weekday::Sun],
+                at: at(9, 0)
+            })
+        );
+        f.toggle_day(Weekday::Sun);
+        assert_eq!(f.days, [Weekday::Wed]);
+        f.preset = Preset::Monthly;
+        f.day = "40".into();
+        assert!(f.to_cadence().unwrap_err().contains("1 to 31"));
+        f.day = "300".into();
+        assert!(f.to_cadence().is_err());
+        f.day = "15".into();
+        f.at = "25:00".into();
+        assert!(f.to_cadence().unwrap_err().contains("not a time"));
+    }
+
+    #[test]
+    fn next_fires_follow_cron() {
+        // Sunday Dec 27 2026, 10:07:30.
+        let now = dt(2026, 12, 27, 10, 7) + Duration::seconds(30);
+        assert_eq!(
+            next_fires(&Cadence::EveryMinutes(15), now, 3),
+            [
+                dt(2026, 12, 27, 10, 15),
+                dt(2026, 12, 27, 10, 30),
+                dt(2026, 12, 27, 10, 45)
+            ]
+        );
+        assert_eq!(
+            next_fires(&Cadence::EveryMinutes(1), now, 2),
+            [dt(2026, 12, 27, 10, 8), dt(2026, 12, 27, 10, 9)]
+        );
+        // */59 fires at :00 and :59 of each hour.
+        assert_eq!(
+            next_fires(&Cadence::EveryMinutes(59), now, 2),
+            [dt(2026, 12, 27, 10, 59), dt(2026, 12, 27, 11, 0)]
+        );
+        assert_eq!(
+            next_fires(&Cadence::EveryHours(6), now, 3),
+            [
+                dt(2026, 12, 27, 12, 0),
+                dt(2026, 12, 27, 18, 0),
+                dt(2026, 12, 28, 0, 0)
+            ]
+        );
+        assert_eq!(
+            next_fires(&Cadence::EveryHours(23), now, 2),
+            [dt(2026, 12, 27, 23, 0), dt(2026, 12, 28, 0, 0)]
+        );
+        // Exactly on a fire time: that one has passed.
+        assert_eq!(
+            next_fires(
+                &Cadence::Daily { at: at(10, 7) },
+                dt(2026, 12, 27, 10, 7),
+                2
+            ),
+            [dt(2026, 12, 28, 10, 7), dt(2026, 12, 29, 10, 7)]
+        );
+        assert_eq!(
+            next_fires(&Cadence::Daily { at: at(19, 0) }, now, 1),
+            [dt(2026, 12, 27, 19, 0)]
+        );
+        let weekdays = Cadence::Weekly {
+            days: Weekday::ALL[..5].to_vec(),
+            at: at(7, 0),
+        };
+        // Sunday → Mon, Tue, Wed.
+        assert_eq!(
+            next_fires(&weekdays, now, 3),
+            [
+                dt(2026, 12, 28, 7, 0),
+                dt(2026, 12, 29, 7, 0),
+                dt(2026, 12, 30, 7, 0)
+            ]
+        );
+        // The 31st skips February (and the 30-day months).
+        let monthly = Cadence::Monthly {
+            day: 31,
+            at: at(9, 0),
+        };
+        assert_eq!(
+            next_fires(&monthly, dt(2027, 1, 31, 12, 0), 3),
+            [
+                dt(2027, 3, 31, 9, 0),
+                dt(2027, 5, 31, 9, 0),
+                dt(2027, 7, 31, 9, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn fire_labels_name_today_and_tomorrow() {
+        let now = dt(2026, 12, 27, 10, 0);
+        assert_eq!(fire_label(dt(2026, 12, 27, 19, 5), now), "Today 19:05");
+        assert_eq!(fire_label(dt(2026, 12, 28, 7, 0), now), "Tomorrow 7:00");
+        assert_eq!(fire_label(dt(2026, 12, 30, 7, 0), now), "Wed Dec 30, 7:00");
+    }
 
     fn info(id: &str, name: &str) -> ScheduleInfo {
         ScheduleInfo {
