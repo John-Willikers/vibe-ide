@@ -39,9 +39,9 @@ use tokio::sync::broadcast;
 use vibe_config::{NotificationsConfig, NtfyConfig, PhonePolicy};
 use vibe_proto::{
     ActionList, ActionRun, AgentEvent, NOTIFICATION_FEED_CAP, Notification, NotificationFeed,
-    NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, PhoneSettings,
-    PhoneStatus, PresenceReport, PresenceState, Schedule, ScheduleRun, ScheduleRunStatus,
-    SessionInfo, SessionKind, SessionStatus, ViewMode,
+    NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, OutputFormat,
+    PhoneSettings, PhoneStatus, PresenceReport, PresenceState, Schedule, ScheduleRun,
+    ScheduleRunStatus, SessionInfo, SessionKind, SessionStatus, ViewMode,
 };
 
 use crate::server::Push;
@@ -481,7 +481,8 @@ fn clip(s: &str, max: usize) -> String {
 /// schedule's name. Body: the first [`MAX_NOTICE`] chars of the output;
 /// for a failure after its status ("Failed (exit 3): ..."), or with the
 /// reason vibe noted instead of the output (a timeout, the job stopped).
-/// It carries the schedule's project, so project mute applies. Failures
+/// A page run's ([`OutputFormat::Html`]) output reads as its plain text
+/// ([`vibe_page::text_preview`]), not markup. It carries the schedule's project, so project mute applies. Failures
 /// are high priority (through the phone's quiet hours). It links to the
 /// session a [`vibe_proto::Job::StartSession`] run started, else to the
 /// schedule (`vibe://schedule/<id>`).
@@ -501,7 +502,15 @@ pub(crate) fn schedule_draft(s: &Schedule, run: &ScheduleRun) -> Option<Draft> {
         ScheduleRunStatus::TimedOut => (Some("Timed out".to_string()), NotifyPriority::High),
         ScheduleRunStatus::Skipped | ScheduleRunStatus::Running => return None,
     };
-    let output = run_output(&run.output);
+    let preview;
+    let output = match run.format {
+        OutputFormat::Text => run_output(&run.output),
+        OutputFormat::Html => {
+            // One more char than fits, so `clip` still marks a cut.
+            preview = vibe_page::text_preview(&run.output, MAX_NOTICE + 1).replace('\n', " · ");
+            preview.trim()
+        }
+    };
     let body = match status {
         None if output.is_empty() => "Succeeded, no output".to_string(),
         None => clip(output, MAX_NOTICE),
@@ -1591,6 +1600,23 @@ mod tests {
         assert_eq!(body, format!("{}…", "x".repeat(MAX_NOTICE)));
         let empty = schedule_draft(&s, &sched_run(ScheduleRunStatus::Succeeded, " ", Some(0)));
         assert_eq!(empty.unwrap().body, "Succeeded, no output");
+
+        // A page run reads as its text, not its markup.
+        let mut page = sched_run(
+            ScheduleRunStatus::Succeeded,
+            "<h2>Morning news</h2>\n<table><tr><th>Topic</th><th>Status</th></tr>\
+             <tr><td>Rust</td><td>Released</td></tr></table><script>x()</script>",
+            Some(0),
+        );
+        page.format = OutputFormat::Html;
+        let body = schedule_draft(&s, &page).unwrap().body;
+        assert!(!body.contains('<') && !body.contains("x()"), "{body}");
+        assert!(body.starts_with("Morning news · "), "{body}");
+        assert!(body.contains("Rust · Released"), "{body}");
+        page.output = format!("<p>{}</p>", "word ".repeat(200));
+        let body = schedule_draft(&s, &page).unwrap().body;
+        assert!(body.ends_with('…'), "{body}");
+        assert!(body.chars().count() <= MAX_NOTICE + 1, "{body}");
 
         // A session job's run links to its session.
         let mut started = sched_run(ScheduleRunStatus::Succeeded, "Started", None);
