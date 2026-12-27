@@ -46,6 +46,8 @@ pub(super) struct Builder {
     pub(super) project: Entity<SelectState<Vec<SharedString>>>,
     pub(super) project_ids: Vec<Option<String>>,
     pub(super) enabled: bool,
+    /// "Notify me": its finished runs post to the bell (and the phone).
+    pub(super) notify: bool,
     /// The cadence fields other than the text inputs (preset, days).
     pub(super) form: CadenceForm,
     pub(super) every: Entity<InputState>,
@@ -129,7 +131,7 @@ impl Builder {
             project_id,
             created_at: base.as_ref().map_or(0, |s| s.created_at),
             timeout_secs: base.as_ref().map_or(0, |s| s.timeout_secs),
-            notify: base.as_ref().is_none_or(|s| s.notify),
+            notify: self.notify,
         })
     }
 }
@@ -249,6 +251,7 @@ impl SchedulesView {
         self.builder = Some(Builder {
             id: self.next_dialog_id,
             enabled: editing.as_ref().is_none_or(|s| s.enabled),
+            notify: editing.as_ref().is_none_or(|s| s.notify),
             editing,
             name,
             kind,
@@ -557,6 +560,26 @@ impl SchedulesView {
                         })),
                 )
                 .child(div().text_sm().child("On (runs on its schedule)")),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Switch::new("schedule-notify")
+                        .checked(b.notify)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            if let Some(b) = &mut this.builder {
+                                b.notify = *on;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child("Notify me (each run's result in the bell and on the phone)"),
+                ),
         )
         .when_some(b.error.clone(), |el, err| {
             el.child(modal::error_line(err, cx))
