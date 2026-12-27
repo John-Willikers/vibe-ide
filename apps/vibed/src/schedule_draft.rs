@@ -635,4 +635,226 @@ mod tests {
         assert_eq!(match_project("vibe", &p), None);
         assert_eq!(match_project("", &p), None);
     }
+
+    // ---- canned model replies ---------------------------------------------
+
+    fn parse(raw: &str) -> Result<ScheduleDraft, String> {
+        parse_reply(raw, &example_projects(), None)
+    }
+
+    #[test]
+    fn reply_stale_prs_fills_a_weekly_monday_schedule_in_the_project() {
+        // The issue's "done when" request, as Claude answers it.
+        let raw = "<schedule>\n{\"name\": \"Stale PR check\", \"cadence\": {\"kind\": \
+                   \"weekly\", \"days\": [\"mon\"], \"at\": \"09:00\"}, \"job\": {\"kind\": \
+                   \"file_issues\", \"prompt\": \"Find stale pull requests and file an issue \
+                   for each.\"}, \"project\": \"vibe-ide\", \"assumptions\": []}\n</schedule>";
+        let d = parse(raw).unwrap();
+        let s = &d.schedule;
+        assert_eq!(s.name, "Stale PR check");
+        assert_eq!(
+            s.cadence,
+            Cadence::Weekly {
+                days: vec![Weekday::Mon],
+                at: TimeOfDay::new(9, 0)
+            }
+        );
+        assert_eq!(s.project_id.as_deref(), Some("vibe-ide"));
+        assert!(s.enabled && s.id.is_empty() && s.created_at == 0 && s.timeout_secs == 0);
+        // #137: `Job::FileIssues { prompt }`, and no note.
+        assert_eq!(
+            s.job,
+            Job::ClaudePrompt {
+                prompt: "Find stale pull requests and file an issue for each.".into()
+            }
+        );
+        assert_eq!(d.assumptions.len(), 1, "{:?}", d.assumptions);
+        assert!(d.assumptions[0].contains("Issue-filing"));
+    }
+
+    #[test]
+    fn reply_every_cadence_kind() {
+        let cadence = |c: &str| {
+            let raw = format!(
+                "<schedule>{{\"name\": \"x\", \"cadence\": {c}, \"job\": {{\"kind\": \
+                 \"claude_prompt\", \"prompt\": \"go\"}}}}</schedule>"
+            );
+            parse(&raw).map(|d| d.schedule.cadence)
+        };
+        assert_eq!(
+            cadence(r#"{"kind": "every_minutes", "n": 15}"#).unwrap(),
+            Cadence::EveryMinutes(15)
+        );
+        assert_eq!(
+            cadence(r#"{"kind": "every_hours", "n": 2}"#).unwrap(),
+            Cadence::EveryHours(2)
+        );
+        assert_eq!(
+            cadence(r#"{"kind": "daily", "at": "7pm"}"#).unwrap(),
+            Cadence::Daily {
+                at: TimeOfDay::new(19, 0)
+            }
+        );
+        assert_eq!(
+            cadence(r#"{"kind": "weekly", "days": ["weekdays"], "at": "07:00"}"#).unwrap(),
+            Cadence::Weekly {
+                days: Weekday::ALL[..5].to_vec(),
+                at: TimeOfDay::new(7, 0)
+            }
+        );
+        // Every day of the week is daily.
+        assert_eq!(
+            cadence(r#"{"kind": "weekly", "days": ["weekdays", "sat", "sun"], "at": "8:15"}"#)
+                .unwrap(),
+            Cadence::Daily {
+                at: TimeOfDay::new(8, 15)
+            }
+        );
+        assert_eq!(
+            cadence(r#"{"kind": "monthly", "day": 31, "at": "23:59"}"#).unwrap(),
+            Cadence::Monthly {
+                day: 31,
+                at: TimeOfDay::new(23, 59)
+            }
+        );
+        // Out of range, or not a cadence.
+        for bad in [
+            r#"{"kind": "every_minutes", "n": 90}"#,
+            r#"{"kind": "every_hours", "n": 0}"#,
+            r#"{"kind": "daily", "at": "25:00"}"#,
+            r#"{"kind": "daily", "at": "morning"}"#,
+            r#"{"kind": "weekly", "days": [], "at": "07:00"}"#,
+            r#"{"kind": "weekly", "days": ["funday"], "at": "07:00"}"#,
+            r#"{"kind": "monthly", "day": 32, "at": "07:00"}"#,
+            r#"{"kind": "monthly", "day": 300, "at": "07:00"}"#,
+            r#"{"kind": "yearly", "at": "07:00"}"#,
+            r#"{"kind": "every_minutes", "n": "15"}"#,
+        ] {
+            assert!(cadence(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reply_every_job_kind() {
+        let job = |j: &str| {
+            let raw = format!(
+                "<schedule>{{\"name\": \"x\", \"cadence\": {{\"kind\": \"daily\", \"at\": \
+                 \"07:00\"}}, \"job\": {j}, \"project\": \"vibe-ide\"}}</schedule>"
+            );
+            parse(&raw)
+        };
+        let d = job(r#"{"kind": "claude_prompt", "prompt": "Summarize the news"}"#).unwrap();
+        assert_eq!(
+            d.schedule.job,
+            Job::ClaudePrompt {
+                prompt: "Summarize the news".into()
+            }
+        );
+        assert!(d.assumptions.is_empty());
+        let d = job(r#"{"kind": "shell", "command": "df -h /", "cwd": " "}"#).unwrap();
+        assert_eq!(
+            d.schedule.job,
+            Job::Shell {
+                command: "df -h /".into(),
+                cwd: None
+            }
+        );
+        let d = job(r#"{"kind": "shell", "command": "make", "cwd": "/srv"}"#).unwrap();
+        assert_eq!(
+            d.schedule.job,
+            Job::Shell {
+                command: "make".into(),
+                cwd: Some("/srv".into())
+            }
+        );
+        // #137: `Job::StartSession { prompt, agent }`, and no note.
+        let d = job(r#"{"kind": "start_session", "prompt": "Update the deps"}"#).unwrap();
+        assert_eq!(
+            d.schedule.job,
+            Job::ClaudePrompt {
+                prompt: "Update the deps".into()
+            }
+        );
+        assert!(d.assumptions[0].contains("Coding-session"));
+        // Unusable jobs.
+        assert!(job(r#"{"kind": "shell", "command": "make", "cwd": "rel/dir"}"#).is_err());
+        assert!(job(r#"{"kind": "claude_prompt", "prompt": "  "}"#).is_err());
+        assert!(job(r#"{"kind": "email", "to": "me"}"#).is_err());
+        assert!(job(r#"{"kind": "shell"}"#).is_err());
+    }
+
+    #[test]
+    fn reply_wrapping_is_tolerated() {
+        let json = r#"{"name": "News", "cadence": {"kind": "daily", "at": "07:00"}, "job": {"kind": "claude_prompt", "prompt": "News"}}"#;
+        let want = parse(&format!("<schedule>{json}</schedule>")).unwrap();
+        // Chatter around the tags, a code fence inside them.
+        let raw =
+            format!("Sure! Here it is:\n<schedule>\n```json\n{json}\n```\n</schedule>\nEnjoy.");
+        assert_eq!(parse(&raw).unwrap(), want);
+        // No tags at all, or an unclosed one.
+        assert_eq!(parse(&format!("```json\n{json}\n```")).unwrap(), want);
+        assert_eq!(parse(&format!("<schedule>{json}")).unwrap(), want);
+        // The prompt's tags echoed before the answer.
+        let raw = format!("Reply in <schedule></schedule> tags:\n<schedule>{json}</schedule>");
+        assert_eq!(parse(&raw).unwrap(), want);
+    }
+
+    #[test]
+    fn reply_errors_say_why() {
+        assert_eq!(
+            parse("<error>That asks a question.</error>").unwrap_err(),
+            "That asks a question"
+        );
+        assert_eq!(
+            parse("<error> </error>").unwrap_err(),
+            "that doesn't sound like a schedule"
+        );
+        assert!(parse("").unwrap_err().contains("no schedule"));
+        assert!(
+            parse("I can't help with that.")
+                .unwrap_err()
+                .contains("no schedule")
+        );
+        assert!(
+            parse("<schedule>{\"name\": \"x\"}</schedule>")
+                .unwrap_err()
+                .contains("didn't make sense")
+        );
+        assert!(parse("<schedule>{not json}</schedule>").is_err());
+    }
+
+    #[test]
+    fn reply_names_and_projects() {
+        let p = example_projects();
+        let raw = |name: &str, project: &str| {
+            format!(
+                "<schedule>{{\"name\": {name}, \"cadence\": {{\"kind\": \"daily\", \"at\": \
+                 \"07:00\"}}, \"job\": {{\"kind\": \"claude_prompt\", \"prompt\": \"give me \
+                 the tech news of the day\"}}, \"project\": {project}, \"assumptions\": \
+                 [\" \", \"'Morning' taken as 7:00.\"]}}</schedule>"
+            )
+        };
+        // No name: the prompt's first words; blank assumptions dropped.
+        let d = parse_reply(&raw("null", "null"), &p, None).unwrap();
+        assert_eq!(d.schedule.name, "Give me the tech news of");
+        assert_eq!(d.assumptions, ["'Morning' taken as 7:00."]);
+        assert_eq!(d.schedule.project_id, None);
+        // A long name is cut.
+        let long = format!("\"{}\"", "word ".repeat(30));
+        let d = parse_reply(&raw(&long, "null"), &p, None).unwrap();
+        assert!(d.schedule.name.chars().count() <= MAX_NAME_CHARS);
+        assert!(d.schedule.name.ends_with('…'));
+        // A project by a looser name.
+        let d = parse_reply(&raw("\"n\"", "\"my blog\""), &p, None).unwrap();
+        assert_eq!(d.schedule.project_id.as_deref(), Some("my-blog"));
+        // None named: the hint, when it is a project.
+        let d = parse_reply(&raw("\"n\"", "null"), &p, Some("vibe-ide")).unwrap();
+        assert_eq!(d.schedule.project_id.as_deref(), Some("vibe-ide"));
+        let d = parse_reply(&raw("\"n\"", "null"), &p, Some("gone")).unwrap();
+        assert_eq!(d.schedule.project_id, None);
+        // One that isn't there: the hint, and a note to pick one.
+        let d = parse_reply(&raw("\"n\"", "\"website\""), &p, Some("vibe-ide")).unwrap();
+        assert_eq!(d.schedule.project_id.as_deref(), Some("vibe-ide"));
+        assert!(d.assumptions.last().unwrap().contains("\"website\""));
+    }
 }
