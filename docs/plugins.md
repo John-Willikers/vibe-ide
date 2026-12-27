@@ -236,6 +236,9 @@ The loader refuses a manifest (and says why, naming the file) when:
   `claude_plugin` must also exist as a folder inside the plugin folder, and
   may not lead out of it through a symlink;
 - `version` is empty, or two requirements/run modules share a name;
+- a requirement's `action` is empty, longer than 40 characters or not one
+  line, or its `after` names an unknown id or itself, or requirements
+  wait on each other in a cycle;
 - a run module's `defaults` key isn't 1–64 of `A-Z`, `a-z`, `0-9`, `_`
   and `-`, or its `suggest` isn't a valid target name.
 
@@ -261,8 +264,36 @@ checks each one and offers its install command in a setup terminal.
 | `path`    | A file or folder that exists when the tool is installed. |
 | `any_of`  | A list of checks, installed when any passes. Each is an argv array (a command) or a string (a path): `any_of = [["unity", "-version"], "C:/Program Files/Unity/Hub/Editor"]`. |
 | `install.windows`, `install.macos`, `install.linux` | Shell command lines that install the tool on that OS. All optional; with none for the host's OS, the plugin's `homepage` is shown instead. |
+| `action`  | The text of its button, e.g. `action = "Sign in to Unity"`, for steps that aren't installs. Optional; the default is **Install**. One line of at most 40 characters, not empty. |
+| `after`   | Ids of requirements of the **same plugin** that must pass first, e.g. `after = ["unity-cli", "unity-editor"]`. Optional. Each id must exist, a requirement can't name itself, and the requirements can't wait on each other in a cycle. |
 
 Exactly one of `check`, `path` and `any_of` is set.
+
+A three-step setup in order, each step waiting for the one before:
+
+```toml
+[[requires]]
+id = "tool"
+label = "The tool"
+check = ["tool", "--version"]
+install.windows = "winget install -e --id Some.Tool"
+
+[[requires]]
+id = "account"
+label = "Tool sign-in"
+check = ["tool", "auth", "status"]
+install.windows = "tool auth login"
+action = "Sign in"
+after = ["tool"]
+
+[[requires]]
+id = "license"
+label = "Tool license"
+check = ["tool", "license", "status"]
+install.windows = "tool license activate"
+action = "Get a license"
+after = ["tool", "account"]
+```
 
 How Settings → Server setup uses them:
 
@@ -289,7 +320,12 @@ How Settings → Server setup uses them:
   plugin's folder, with `VIBE_PLUGIN_DIR` and `VIBE_PROJECTS` set as for
   the checks. When it exits the
   requirement is checked again and turns green if it is now met. Only
-  plugins some project enables can install their requirements.
+  plugins some project enables can install their requirements. The
+  button says what `action` says, **Install** without one.
+- A requirement that isn't met while one of its `after` isn't either has
+  no button: it says "Do <label of the first unmet one> first." and gets
+  its button once that one is green. Ordering only works within a plugin,
+  not across plugins or against the built-in items.
 
 ### `claude_plugin`
 
@@ -474,12 +510,20 @@ project has; Settings → Plugins then offers to enable the plugin.
 
 **`[[requires]]`** (Settings → Server setup, under "unity"):
 
-| Requirement | Check | Install (Windows / macOS / Linux) |
-|---|---|---|
-| Unity CLI | `unity --version` | `winget install --id Unity.CLI` / `brew install --cask unity-cli` / `curl -fsSL https://unity.com/install.sh \| bash` |
-| Unity Hub (sign in and license) | its install path | `winget install --id Unity.UnityHub` / `brew install --cask unity-hub` / `unity hub install` |
-| Unity Editor (the versions your projects use) | `scripts/unity.ps1 check` (PowerShell) or `scripts/unity.sh check` (sh), whichever runs | `unity.ps1 install` / `unity.sh install` |
-| Git LFS | `git lfs version` | `winget install --id GitHub.GitLFS` / `brew install git-lfs` / `apt-get install git-lfs` |
+In this order, the first four one button each, each waiting (`after`) for
+the one before:
+
+| Requirement | Button | After | Check | Install (Windows / macOS / Linux) |
+|---|---|---|---|---|
+| Unity CLI | Install | | `unity --version` | `winget install --id Unity.CLI` / `brew install --cask unity-cli` / `curl -fsSL https://unity.com/install.sh \| bash` |
+| Unity Editor (the versions your projects use) | Install Unity Editor | Unity CLI | `scripts/unity.ps1 check` (PowerShell) or `scripts/unity.sh check` (sh), whichever runs | `unity.ps1 install` / `unity.sh install` |
+| Unity account (signed in) | Sign in to Unity | Unity Editor | `unity.ps1 auth-check` / `unity.sh auth-check` | `unity.ps1 auth-login` / `unity.sh auth-login` |
+| Unity Personal license (terms accepted) | Get a free license | Unity account | `unity.ps1 license-check` / `unity.sh license-check` | `unity.ps1 license-activate` / `unity.sh license-activate` |
+| Git LFS | Install | | `git lfs version` | `winget install --id GitHub.GitLFS` / `brew install git-lfs` / `apt-get install git-lfs` |
+| Unity Hub (optional) | Install | | its install path | `winget install --id Unity.UnityHub` / `brew install --cask unity-hub` / `unity hub install` |
+
+The Hub isn't needed: the steps above sign in and get the license through
+the Unity CLI. It's there for people who like Unity's own app.
 
 The Editor check is why checks get `VIBE_PROJECTS`: it reads
 `m_EditorVersion` from each enabled project's `ProjectVersion.txt`, asks
@@ -490,13 +534,35 @@ repository (maybe a clone you don't trust), and Setup runs the check
 unasked, so a version is only used when it looks like one
 (`6000.3.7f1`: `^[0-9]+\.[0-9]+\.[0-9]+[abfpx][0-9]+$`, changeset
 `^[0-9a-f]{12}$`); anything else fails the check with "Unrecognised Editor
-version in <project>" without running `unity`. **Install** runs `unity install <version> -c
-<changeset>` for each missing one (the changeset from
-`m_EditorVersionWithRevision`), in a setup terminal, so the Editor's terms
-prompt (if any) can be answered. Both scripts are in `any_of`: on Windows
-the PowerShell one runs (`sh` is usually not on the `PATH`, and the sh
-script refuses to run on Windows); elsewhere `powershell` isn't there and
-`sh` runs.
+version in <project>" without running `unity`. **Install Unity Editor**
+runs `unity install <version> -c <changeset> --yes --accept-eula` for each
+missing one (the changeset from `m_EditorVersionWithRevision`) with
+`UNITY_NON_INTERACTIVE=1`, in a setup terminal, after saying it's about
+5–10 GB and can take 20 minutes or more; then `unity terms accept <version>
+--yes` (the Editor's Software Terms, so it opens without their dialog). It
+doesn't need a signed-in account. Both scripts are in `any_of`: on Windows
+the PowerShell one runs (`sh` is usually not on the `PATH`); elsewhere
+`powershell` isn't there and `sh` runs.
+
+**Sign in to Unity** runs `unity auth login`: it opens the browser on the
+computer the daemon runs on (the Windows desktop in local mode). Without a
+browser (a headless Linux server), the setup terminal shows a
+`https://services.api.unity.com/app-linking/…` link to open on any device;
+the CLI waits until you've signed in there. The check runs `unity auth
+status --json`: exit 0 is signed in (it prints "Signed in as <account>"),
+exit 3 is signed out.
+
+**Get a free license** first says that pressing it accepts Unity's
+Personal license terms (with the link,
+<https://unity.com/legal/editor-terms-of-service/software>), then runs
+`unity license activate --personal --accept-eula` (exit 3: not signed in).
+The check runs `unity license --json`: exit 0 with a non-empty list in its
+`data` passes; exit 3 says "Sign in to Unity first"; exit 6 says "The Unity
+licensing client can't run on this computer", which is its own error, not
+"no license" (on Linux the licensing client the CLI downloads needs glibc
+2.32 or newer: Ubuntu 20.04 can't run it). Plus/Pro serials and floating
+license servers aren't handled: activate those by hand (`unity license
+activate --serial ...`) and the check turns green.
 
 **`claude_plugin`**: `claude/.mcp.json` registers the Unity MCP server:
 
@@ -531,7 +597,7 @@ them into a new `.vibe/run.toml` to commit:
 | `build` | `unity-build` | `unity build {worktree} --target <build_target> --output <output>`; `auto` (the default) is this OS's desktop player into `Builds/<target>/<productName>` |
 | `tests` | `unity-test` | `unity test {worktree} --mode EditMode --output Logs/test-results.xml` (`mode`, `results` are parameters); the results print in the run's log |
 | `git-setup` | `unity-git-setup` | adds what's missing from Unity's `.gitignore` and the Git LFS rules (`.gitattributes`), and `git lfs install --local` |
-| `pipeline` | `unity-pipeline` | `unity pipeline install --project-path {worktree}`: adds `com.unity.pipeline` (needs `unity auth login` first) |
+| `pipeline` | `unity-pipeline` | `unity pipeline install --project-path {worktree}`: adds `com.unity.pipeline` (sign in first: **Sign in to Unity** in Server setup) |
 
 **`play` and the Pipeline package.** `play` drives the running Editor
 through the Pipeline package's commands (`unity command --project-path
@@ -658,6 +724,14 @@ Not verified (this was written on a Linux server with no Unity):
 - That Claude Code picks up the tools when the Editor connects after the
   session started (`tools/list_changed`). If not, `/mcp` → reconnect
   `plugin:vibe-unity:unity`.
+- The sign-in and license checks' JSON when they pass (CLI 1.4, seen only
+  signed out here): `auth-check` takes the account from `data.account` (a
+  string, or its `email`/`username`/`name`), and falls back to "Signed in
+  to Unity"; `license-check` passes when `unity license --json` exits 0
+  with any non-empty list in its `data`. If a licensed PC shows "No Unity
+  license on this computer", that shape is wrong.
+- `unity license` with a working licensing client at all (it exits 6 on
+  this server, whose glibc is too old for it).
 
 ### Manual test on Windows
 
@@ -666,19 +740,36 @@ local mode ("This computer"):
 
 1. Install this build of Vibe IDE and start it. Settings → Plugins lists
    **unity** as installed (from `...\Vibe IDE\plugins\unity`).
-2. Make a new Unity project: in PowerShell, `unity auth login`, then
-   `unity projects create MyGame --no-cloud` (it adds the Pipeline
-   package), then `cd MyGame; git init; git add -A; git commit -m init`.
-   (Unity Hub's New project works too; then run the `pipeline` target in
-   step 6.)
+2. Get a Unity project in a git repository: on a clean PC (no Unity at
+   all, the case to test first), clone one, or copy any Unity project's
+   folder and `git init; git add -A; git commit -m init` it. (With the
+   Unity CLI already set up, `unity projects create MyGame --no-cloud`
+   makes one with the Pipeline package.)
 3. Add the folder as a project in Vibe IDE. Settings → Plugins offers to
    enable the Unity plugin ("This looks like a Unity project"): enable it.
    It commits `.vibe/plugins.toml` (and `.vibe/run.toml`) on `master` and
    says "Committed to master as ...".
-4. Settings → Server setup: the **unity** card shows Unity CLI, Unity Hub,
-   Unity Editor (the project's version, e.g. "Unity Editor 6000.3.7f1
-   installed") and Git LFS. Install whatever is red; sign in to Unity Hub
-   if it asks for a license.
+4. Settings → Server setup: the **unity** card lists Unity CLI, Unity
+   Editor, Unity account, Unity Personal license, Git LFS and Unity Hub
+   (optional). Only **Install** (Unity CLI) has a button at first; the
+   Editor, account and license rows say "Do <the one before> first."
+   Press, in order, each once its row gets its button, and wait for its
+   setup terminal to finish:
+   - **Install** (Unity CLI): winget installs it. (If it stays red,
+     restart Vibe IDE: see the `PATH` note above.)
+   - **Install Unity Editor**: says it's ~5–10 GB, then installs the
+     project's version without any question, and ends with "Unity
+     <version> is installed: done." The row turns green ("Unity Editor
+     6000.3.7f1 installed").
+   - **Sign in to Unity**: the browser opens; sign in (or make a free
+     account), and the terminal says "Signed in: done." The row shows
+     "Signed in as <your account>".
+   - **Get a free license**: the terminal says pressing it accepts Unity's
+     Personal license terms (with the link), activates, and the row shows
+     "Unity license active".
+   Install Git LFS (and the Hub, if you want it): the card ends all green.
+   Note what `unity auth status --json` and `unity license --json` print
+   in PowerShell now (signed in, licensed), for the checks' JSON parsing.
 5. Start a Claude session on the project. `/mcp` lists
    `plugin:vibe-unity:unity`; `/skills` (or asking "what Unity skill do you
    have?") shows `unity-project`.

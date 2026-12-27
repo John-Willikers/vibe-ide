@@ -319,6 +319,62 @@ fn refuses_bad_requirements() {
 }
 
 #[test]
+fn requirements_take_an_action_and_an_order() {
+    let p = load_str(&format!(
+        "{}[[requires]]\nid = \"cli\"\nlabel = \"CLI\"\ncheck = [\"cli\"]\n\
+         [[requires]]\nid = \"login\"\nlabel = \"Sign-in\"\ncheck = [\"cli\", \"auth\"]\n\
+         action = \"Sign in\"\nafter = [\"cli\"]\n",
+        minimal("a")
+    ))
+    .unwrap();
+    let r = &p.manifest.requires;
+    assert_eq!(r[0].action, None);
+    assert!(r[0].after.is_empty());
+    assert_eq!(r[1].action.as_deref(), Some("Sign in"));
+    assert_eq!(r[1].after, vec!["cli".to_string()]);
+}
+
+#[test]
+fn refuses_bad_actions_and_orders() {
+    let two = |a: &str, b: &str| {
+        format!(
+            "{}[[requires]]\nid = \"a\"\nlabel = \"A\"\ncheck = [\"a\"]\n{a}\n\
+             [[requires]]\nid = \"b\"\nlabel = \"B\"\ncheck = [\"b\"]\n{b}\n",
+            minimal("p")
+        )
+    };
+    expect_err(&two("action = \" \"", ""), "invalid", "`action` is empty");
+    expect_err(
+        &two(&format!("action = \"{}\"", "x".repeat(41)), ""),
+        "invalid",
+        "at most 40",
+    );
+    expect_err(&two("action = \"a\\nb\"", ""), "invalid", "one line");
+    expect_err(&two("after = [\"a\"]", ""), "invalid", "names itself");
+    expect_err(
+        &two("after = [\"zzz\"]", ""),
+        "invalid",
+        "isn't a requirement",
+    );
+    expect_err(
+        &two("after = [\"b\"]", "after = [\"a\"]"),
+        "invalid",
+        "cycle: a -> b -> a",
+    );
+    // A longer cycle, through a third requirement.
+    expect_err(
+        &format!(
+            "{}[[requires]]\nid = \"c\"\nlabel = \"C\"\ncheck = [\"c\"]\nafter = [\"a\"]\n",
+            two("after = [\"b\"]", "after = [\"c\"]")
+        ),
+        "invalid",
+        "cycle",
+    );
+    // A chain is fine.
+    load_str(&two("", "after = [\"a\"]")).unwrap();
+}
+
+#[test]
 fn refuses_bad_run_modules() {
     let module = |body: &str| format!("{}[[run_module]]\n{body}\n", minimal("a"));
     expect_err(
@@ -666,24 +722,97 @@ fn unity_plugin_loads() {
 
     // Requirements: Windows and macOS can install each one.
     let ids: Vec<&str> = m.requires.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, ["unity-cli", "unity-hub", "unity-editor", "git-lfs"]);
+    assert_eq!(
+        ids,
+        [
+            "unity-cli",
+            "unity-editor",
+            "unity-account",
+            "unity-license",
+            "git-lfs",
+            "unity-hub"
+        ]
+    );
     for r in &m.requires {
         for os in ["windows", "macos"] {
             assert!(r.install.for_os(os).is_some(), "{} on {os}", r.id);
         }
     }
-    // The Editor check has a script for each shell, and they exist.
-    let editor = &m.requires[2];
-    let checks = editor.checks();
-    assert_eq!(checks.len(), 2);
-    for script in ["scripts/unity.ps1", "scripts/unity.sh"] {
-        assert!(unity.dir.join(script).is_file(), "{script}");
-        assert!(
-            checks
-                .iter()
-                .any(|c| matches!(c, Check::Command(argv) if argv.iter().any(|a| a == script))),
-            "{script}"
+    // A beginner's steps, one button each, each waiting for the one before:
+    // CLI, Editor, sign in, license. Git LFS and the Hub stand alone.
+    let steps: Vec<(&str, Option<&str>, Vec<&str>)> = m
+        .requires
+        .iter()
+        .map(|r| {
+            (
+                r.id.as_str(),
+                r.action.as_deref(),
+                r.after.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("unity-cli", None, vec![]),
+            (
+                "unity-editor",
+                Some("Install Unity Editor"),
+                vec!["unity-cli"]
+            ),
+            (
+                "unity-account",
+                Some("Sign in to Unity"),
+                vec!["unity-editor"]
+            ),
+            (
+                "unity-license",
+                Some("Get a free license"),
+                vec!["unity-account"]
+            ),
+            ("git-lfs", None, vec![]),
+            ("unity-hub", None, vec![]),
+        ]
+    );
+    assert!(
+        m.requires[5].label.contains("optional"),
+        "{}",
+        m.requires[5].label
+    );
+    // The Editor, account and license checks have a script for each shell
+    // (the subcommand after it), and the installs run the matching one.
+    for (r, check, install) in [
+        (&m.requires[1], "check", "install"),
+        (&m.requires[2], "auth-check", "auth-login"),
+        (&m.requires[3], "license-check", "license-activate"),
+    ] {
+        let checks = r.checks();
+        assert_eq!(checks.len(), 2, "{}", r.id);
+        for script in ["scripts/unity.ps1", "scripts/unity.sh"] {
+            assert!(unity.dir.join(script).is_file(), "{script}");
+            assert!(
+                checks.iter().any(|c| matches!(
+                    c,
+                    Check::Command(argv) if argv.ends_with(&[script.to_string(), check.to_string()])
+                )),
+                "{} {script} {check}",
+                r.id
+            );
+        }
+        assert_eq!(
+            r.install.for_os("windows"),
+            Some(format!("& ./scripts/unity.ps1 {install}").as_str()),
+            "{}",
+            r.id
         );
+        for os in ["macos", "linux"] {
+            assert_eq!(
+                r.install.for_os(os),
+                Some(format!("sh scripts/unity.sh {install}").as_str()),
+                "{} on {os}",
+                r.id
+            );
+        }
     }
     for t in ["templates/unity.gitignore", "templates/unity.gitattributes"] {
         assert!(unity.dir.join(t).is_file(), "{t}");

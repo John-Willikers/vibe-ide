@@ -3,11 +3,12 @@
 # Claude sessions in projects that enable it get the Unity MCP server
 # (`unity mcp`, from the Unity CLI) and a skill with Unity's conventions;
 # ▶ Run gets Open in Editor, Play, Build, Tests and a Git setup target; the
-# Setup view checks the Unity CLI, the Hub, the Editor versions the projects
-# need, and Git LFS.
+# Setup view walks through the Unity CLI, the Editor versions the projects
+# need, signing in and the free license, one button each in that order,
+# then Git LFS and (optional) the Hub.
 schema = 1
 name = "unity"
-version = "0.1.0"
+version = "0.2.0"
 description = "Unity game projects: the Editor through Unity MCP, and Open, Play, Build and Tests in Run"
 homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity"
 # Top-level keys go before the first [table], or TOML puts them in that table.
@@ -27,20 +28,6 @@ install.windows = "winget install --id Unity.CLI --exact --source winget --accep
 install.macos = "brew install --cask unity-cli"
 install.linux = "curl -fsSL https://unity.com/install.sh | bash"
 
-# Unity Hub: where you sign in and manage your Unity license.
-[[requires]]
-id = "unity-hub"
-label = "Unity Hub (sign in and license)"
-any_of = [
-  "C:/Program Files/Unity Hub/Unity Hub.exe",
-  "~/AppData/Local/Programs/Unity Hub/Unity Hub.exe",
-  "/Applications/Unity Hub.app",
-  "/opt/unityhub/unityhub",
-]
-install.windows = "winget install --id Unity.UnityHub --exact --source winget --accept-package-agreements --accept-source-agreements"
-install.macos = "brew install --cask unity-hub"
-install.linux = "unity hub install"
-
 # The Editor version each enabled project names in its
 # ProjectSettings/ProjectVersion.txt (the checks get the projects in
 # VIBE_PROJECTS). PowerShell on Windows, sh elsewhere: whichever runs here.
@@ -54,6 +41,41 @@ any_of = [
 install.windows = "& ./scripts/unity.ps1 install"
 install.macos = "sh scripts/unity.sh install"
 install.linux = "sh scripts/unity.sh install"
+action = "Install Unity Editor"
+after = ["unity-cli"]
+
+# Signed in to a Unity account (`unity auth login`): the license, and the
+# Unity Pipeline package, need it. The button opens the browser on this
+# computer; on a server without one, the setup terminal shows the link to
+# open on any device.
+[[requires]]
+id = "unity-account"
+label = "Unity account (signed in)"
+any_of = [
+  ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/unity.ps1", "auth-check"],
+  ["sh", "scripts/unity.sh", "auth-check"],
+]
+install.windows = "& ./scripts/unity.ps1 auth-login"
+install.macos = "sh scripts/unity.sh auth-login"
+install.linux = "sh scripts/unity.sh auth-login"
+action = "Sign in to Unity"
+after = ["unity-editor"]
+
+# A license for this computer: the free Personal one (`unity license
+# activate --personal --accept-eula`). Pressing the button accepts Unity's
+# Personal license terms; the setup terminal says so, with the link.
+[[requires]]
+id = "unity-license"
+label = "Unity Personal license (terms accepted)"
+any_of = [
+  ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/unity.ps1", "license-check"],
+  ["sh", "scripts/unity.sh", "license-check"],
+]
+install.windows = "& ./scripts/unity.ps1 license-activate"
+install.macos = "sh scripts/unity.sh license-activate"
+install.linux = "sh scripts/unity.sh license-activate"
+action = "Get a free license"
+after = ["unity-account"]
 
 # Large binary assets (textures, audio, models) belong in Git LFS.
 [[requires]]
@@ -63,6 +85,21 @@ check = ["git", "lfs", "version"]
 install.windows = "winget install --id GitHub.GitLFS --exact --source winget --accept-package-agreements --accept-source-agreements"
 install.macos = "brew install git-lfs"
 install.linux = "sudo apt-get install -y git-lfs"
+
+# Unity Hub: optional. The steps above sign in and get the license without
+# it; it's Unity's own app for managing Editors, accounts and licenses.
+[[requires]]
+id = "unity-hub"
+label = "Unity Hub (optional)"
+any_of = [
+  "C:/Program Files/Unity Hub/Unity Hub.exe",
+  "~/AppData/Local/Programs/Unity Hub/Unity Hub.exe",
+  "/Applications/Unity Hub.app",
+  "/opt/unityhub/unityhub",
+]
+install.windows = "winget install --id Unity.UnityHub --exact --source winget --accept-package-agreements --accept-source-agreements"
+install.macos = "brew install --cask unity-hub"
+install.linux = "unity hub install"
 
 # ▶ Run: open the session's worktree in its Editor version. The Editor is
 # started on its own (not as part of the run), so running Play, Build or
@@ -106,7 +143,8 @@ defaults = { mode = "EditMode", results = "Logs/test-results.xml" }
 suggest = "tests"
 
 # ▶ Run: add the Unity Pipeline package (com.unity.pipeline) to the project,
-# which Claude's Unity tools and Play need. Sign in first: `unity auth login`.
+# which Claude's Unity tools and Play need. Sign in first: Sign in to Unity
+# in Server setup (Unity account).
 [[run_module]]
 name = "unity-pipeline"
 describe = "Add the Unity Pipeline package (Claude's Unity tools and Play need it)"

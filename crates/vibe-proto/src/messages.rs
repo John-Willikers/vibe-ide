@@ -2407,6 +2407,11 @@ pub struct ReadinessItem {
     /// A page explaining how to install it by hand (the plugin's
     /// `homepage`, when it has no install command for this OS).
     pub link: Option<String>,
+    /// The text of the [`SetupAction::InstallPluginRequirement`] button
+    /// (a requirement's `action`, like "Sign in to Unity"); `None` means
+    /// "Install" (protocol 39).
+    #[serde(default)]
+    pub action_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

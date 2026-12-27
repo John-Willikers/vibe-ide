@@ -840,7 +840,7 @@ pub(crate) fn plugin_items(
         })
         .collect();
     // In parallel, so a few slow checks cost one timeout, not one each.
-    std::thread::scope(|s| {
+    let mut items: Vec<ReadinessItem> = std::thread::scope(|s| {
         let handles: Vec<_> = all
             .iter()
             .map(|(p, projects, r)| {
@@ -859,10 +859,45 @@ pub(crate) fn plugin_items(
                     actions: vec![],
                     group: Some(p.name().to_string()),
                     link: None,
+                    action_label: None,
                 })
             })
             .collect()
-    })
+    });
+    block_until_after(&mut items, &all);
+    items
+}
+
+/// A requirement that isn't met while one of its `after` isn't either gets
+/// no action, just "Do <that one's label> first." (the first unmet one, in
+/// `after` order). `items[i]` is the item of `all[i]`.
+fn block_until_after(items: &mut [ReadinessItem], all: &[(&Plugin, OsString, &Requirement)]) {
+    let met: std::collections::BTreeMap<String, bool> = items
+        .iter()
+        .map(|i| (i.id.clone(), i.state == ReadinessState::Ok))
+        .collect();
+    for (item, (p, _, r)) in items.iter_mut().zip(all) {
+        if item.state == ReadinessState::Ok {
+            continue;
+        }
+        let first_unmet = r.after.iter().find(|a| {
+            !met.get(&format!("{}/{a}", p.name()))
+                .copied()
+                .unwrap_or(false)
+        });
+        let Some(first) = first_unmet else {
+            continue;
+        };
+        let label = p
+            .manifest
+            .requires
+            .iter()
+            .find(|q| &q.id == first)
+            .map_or(first.as_str(), |q| q.label.as_str());
+        item.detail = format!("Do {label} first.");
+        item.actions.clear();
+        item.link = None;
+    }
 }
 
 /// Looks a program up on the setup `PATH`.
@@ -920,6 +955,7 @@ fn requirement_item(
         actions,
         group: Some(p.name().to_string()),
         link,
+        action_label: r.action.clone(),
     }
 }
 
@@ -1191,6 +1227,7 @@ fn item(
         actions,
         group: None,
         link: None,
+        action_label: None,
     }
 }
 
@@ -1601,6 +1638,64 @@ install.windows = "winget install -e --id Some.Hub"
             "{}",
             on_mac.detail
         );
+    }
+
+    #[test]
+    fn plugin_requirement_waits_for_its_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let p = demo_plugin(
+            tmp.path(),
+            r#"
+[[requires]]
+id = "a"
+label = "Tool A"
+path = "~/a"
+install.linux = "mkdir -p ~/a"
+
+[[requires]]
+id = "b"
+label = "Sign-in"
+path = "~/b"
+install.linux = "mkdir -p ~/b"
+action = "Sign in"
+after = ["a"]
+
+[[requires]]
+id = "c"
+label = "C"
+path = "~/c"
+install.linux = "mkdir -p ~/c"
+after = ["a", "b"]
+"#,
+        );
+        // A unmet: B and C wait for it, with no button.
+        let items = items_for(&p, &home, "linux");
+        assert_eq!(items[0].actions, [SetupAction::InstallPluginRequirement]);
+        assert_eq!(items[0].action_label, None);
+        let b = &items[1];
+        assert_eq!(b.state, ReadinessState::Missing);
+        assert!(b.actions.is_empty());
+        assert_eq!(b.detail, "Do Tool A first.");
+        assert_eq!(b.action_label.as_deref(), Some("Sign in"));
+        assert_eq!(items[2].detail, "Do Tool A first.");
+        assert!(items[2].actions.is_empty());
+
+        // A met: B gets its button, C now waits for B.
+        std::fs::create_dir_all(home.join("a")).unwrap();
+        let items = items_for(&p, &home, "linux");
+        let b = &items[1];
+        assert_eq!(b.actions, [SetupAction::InstallPluginRequirement]);
+        assert!(b.detail.starts_with("Not found"), "{}", b.detail);
+        assert_eq!(b.action_label.as_deref(), Some("Sign in"));
+        assert_eq!(items[2].detail, "Do Sign-in first.");
+        assert!(items[2].actions.is_empty());
+
+        // A met item is just met, whatever its `after` says.
+        std::fs::create_dir_all(home.join("c")).unwrap();
+        let items = items_for(&p, &home, "linux");
+        assert_eq!(items[2].state, ReadinessState::Ok);
     }
 
     // Runs `sh`.

@@ -32,9 +32,21 @@ pub fn pill_label(r: &Readiness) -> Option<String> {
 }
 
 /// A button's label for `action` on `item` (an item that is already fine
-/// offers softer wording: "Switch account" rather than "Log in").
-pub fn action_label(action: SetupAction, item: &ReadinessItem) -> &'static str {
-    let ok = item.state == ReadinessState::Ok;
+/// offers softer wording: "Switch account" rather than "Log in"). A plugin
+/// requirement's button says what its `action` says, "Install" otherwise.
+pub fn action_label(action: SetupAction, item: &ReadinessItem) -> String {
+    if action == SetupAction::InstallPluginRequirement
+        && let Some(label) = item
+            .action_label
+            .as_deref()
+            .filter(|l| !l.trim().is_empty())
+    {
+        return label.to_string();
+    }
+    builtin_action_label(action, item.state == ReadinessState::Ok).to_string()
+}
+
+fn builtin_action_label(action: SetupAction, ok: bool) -> &'static str {
     match action {
         SetupAction::InstallClaude => "Install Claude Code",
         SetupAction::UpdateClaude => "Update",
@@ -151,6 +163,7 @@ mod tests {
             actions: vec![],
             group: None,
             link: None,
+            action_label: None,
         }
     }
 
@@ -232,6 +245,28 @@ mod tests {
         assert!(is_primary(0, &bad));
         assert!(!is_primary(0, &ok));
         assert!(!is_primary(1, &bad));
+    }
+
+    #[test]
+    fn plugin_requirements_use_their_action_label() {
+        let plain = plugin_item("unity", "unity-hub");
+        assert_eq!(
+            action_label(SetupAction::InstallPluginRequirement, &plain),
+            "Install"
+        );
+        let sign_in = ReadinessItem {
+            action_label: Some("Sign in to Unity".into()),
+            ..plugin_item("unity", "unity-account")
+        };
+        assert_eq!(
+            action_label(SetupAction::InstallPluginRequirement, &sign_in),
+            "Sign in to Unity"
+        );
+        // Only the plugin button takes it.
+        assert_eq!(
+            action_label(SetupAction::LoginClaude, &sign_in),
+            "Log in with Claude"
+        );
     }
 
     #[test]

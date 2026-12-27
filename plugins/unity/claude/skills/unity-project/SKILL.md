@@ -28,7 +28,7 @@ build) without holding a tool call open.
 2. **The project needs the Unity Pipeline package** (`com.unity.pipeline` in
    `Packages/manifest.json`, Unity 6.0 or later). If it's missing, tell the
    user and offer to add it: `unity pipeline install --project-path <this
-   worktree>` (it needs `unity auth login` first), or the user's
+   worktree>` (the user must be signed in first: Settings → Server setup → **Sign in to Unity**), or the user's
    **pipeline** Run target (`module = "unity-pipeline"`).
 3. Read the Editor version in `ProjectSettings/ProjectVersion.txt`: APIs
    differ between versions; check the docs of that version
@@ -111,7 +111,7 @@ the user still wants. When asked to add or change a Unity target, write a
 | `unity-play` | Opens `scene` in the open Editor (if set), then enters Play mode | `scene`: a path like `Assets/Scenes/Main.unity` (`""`: the scene already open) |
 | `unity-build` | Builds a player in batch mode (Editor closed) | `build_target`: a Unity build target such as `StandaloneWindows64` (`"auto"`: this computer's desktop player); `output`: the player's path (`"auto"`: `Builds/<target>/<productName>`) |
 | `unity-test` | Runs the Unity Test Framework tests in batch mode (Editor closed) | `mode`: `EditMode` or `PlayMode` (`"EditMode"`); `results`: the results file (`"Logs/test-results.xml"`) |
-| `unity-pipeline` | Adds the Unity Pipeline package (`com.unity.pipeline`) | none (the user must have run `unity auth login`) |
+| `unity-pipeline` | Adds the Unity Pipeline package (`com.unity.pipeline`) | none (the user must be signed in: Server setup → Sign in to Unity) |
 | `unity-git-setup` | Adds Unity's `.gitignore` and the Git LFS rules | none |
 
 Rules (the Run view refuses a target that breaks one, and says why):
