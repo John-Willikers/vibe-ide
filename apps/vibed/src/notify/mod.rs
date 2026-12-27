@@ -1560,6 +1560,7 @@ mod tests {
             exit_code,
             session_id: None,
             issues: vec![],
+            format: vibe_proto::OutputFormat::Text,
         }
     }
 

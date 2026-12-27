@@ -9071,6 +9071,7 @@ dependencies = [
  "vibe-hook",
  "vibe-ipc",
  "vibe-launch",
+ "vibe-page",
  "vibe-plan",
  "vibe-plugin",
  "vibe-proto",

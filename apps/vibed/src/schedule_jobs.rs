@@ -42,6 +42,9 @@ pub(crate) struct Outcome {
     pub status: ScheduleRunStatus,
     pub output: String,
     pub exit_code: Option<i32>,
+    /// The job's (std)out went over [`MAX_OUTPUT`], so `output` only
+    /// holds its end.
+    pub cut: bool,
 }
 
 impl Outcome {
@@ -51,6 +54,7 @@ impl Outcome {
             status: ScheduleRunStatus::Failed,
             output: why.into(),
             exit_code: None,
+            cut: false,
         }
     }
 }
@@ -90,6 +94,11 @@ impl Tail {
 
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty() && self.cut == 0
+    }
+
+    /// Some of the stream was dropped (or will be: it is over the cap).
+    pub fn was_cut(&self) -> bool {
+        self.cut > 0 || self.buf.len() > self.cap
     }
 
     /// The kept text (lossy UTF-8), after a note when some was cut.
@@ -267,7 +276,9 @@ pub(crate) async fn execute(spec: Spec, timeout: Duration) -> Outcome {
             Tail::new(0),
         )
     };
-    let mut output = take(Arc::clone(&out)).text();
+    let out = take(Arc::clone(&out));
+    let cut = out.was_cut();
+    let mut output = out.text();
     if !spec.merge_stderr && status != ScheduleRunStatus::Succeeded {
         let err = take(err);
         if !err.is_empty() {
@@ -287,6 +298,7 @@ pub(crate) async fn execute(spec: Spec, timeout: Duration) -> Outcome {
         status,
         output,
         exit_code,
+        cut,
     }
 }
 

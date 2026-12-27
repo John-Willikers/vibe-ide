@@ -413,6 +413,7 @@ async fn shell_and_claude_jobs_run_and_every_client_hears_of_them() {
             "News digest",
             Job::ClaudePrompt {
                 prompt: "Summarize the news".into(),
+                html: false,
             },
             Some(p.id.clone()),
         ),
@@ -433,6 +434,7 @@ async fn shell_and_claude_jobs_run_and_every_client_hears_of_them() {
             id: digest.id.clone(),
             job: Job::ClaudePrompt {
                 prompt: "FAIL please".into(),
+                html: false,
             },
             ..digest.clone()
         },
@@ -992,6 +994,12 @@ async fn schedule_fire_starts_the_daemon_and_the_run_is_recorded() {
     assert_eq!(run.trigger, ScheduleTrigger::Timer);
     assert_eq!(run.output, "fired by the timer\n");
     assert!(marker.exists());
+    // The run is saved a moment before the daemon stops counting it as
+    // going; fired before that, the next one would be skipped.
+    while list(&c).await.iter().any(|i| i.running) {
+        assert!(Instant::now() < deadline, "the fired run never stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // A client connected while the timer fires hears the run finish.
     let out = vibed_cmd(&state)
