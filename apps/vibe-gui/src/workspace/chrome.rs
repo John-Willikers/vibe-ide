@@ -28,6 +28,16 @@ use super::center::ActiveTab;
 use super::{MainMode, SessionAction, Workspace, WorkspaceEvent, mono};
 use crate::diff_view::{DiffTarget, tone_color};
 
+/// The Run button's dot for `run`: green while live, red when it failed.
+fn run_dot(run: &crate::run_view::RunView, cx: &gpui::App) -> Option<gpui::Hsla> {
+    let (_, tone) = logic::run::status(run.run(), &logic::run::ClientPhase::Idle);
+    let theme = cx.theme();
+    logic::run::button_dot(run.is_live(), tone).map(|t| match t {
+        logic::run::Tone::Bad => theme.danger,
+        _ => theme.success,
+    })
+}
+
 /// Opacity of a noise tab (lockfile, generated…) that isn't the open one.
 const NOISE_OPACITY: f32 = 0.5;
 
@@ -38,6 +48,16 @@ impl Workspace {
         let session = self
             .selected_session()
             .filter(|_| self.mode == MainMode::Sessions);
+        // No session: Run builds the project's main checkout. With one, a
+        // project run still live (or shown) keeps a button of its own.
+        let project_run = (self.mode == MainMode::Sessions)
+            .then(|| self.render_project_run_button(session.is_some(), cx))
+            .flatten();
+        let (run_alone, run_beside) = if session.is_some() {
+            (None, project_run)
+        } else {
+            (project_run, None)
+        };
         h_flex()
             .flex_shrink_0()
             .h(px(44.))
@@ -90,6 +110,9 @@ impl Workspace {
                     )
                     .child(self.render_mode_switch(cx)),
             )
+            .when(session.is_none(), |el| {
+                el.child(h_flex().flex_shrink_0().children(run_alone))
+            })
             .when_some(session, |el, s| {
                 let tone = logic::sessions::status_tone(&s.status);
                 let can_merge = self.backend.is_some()
@@ -109,6 +132,7 @@ impl Workspace {
                         .text_sm()
                         .children(warnings)
                         .children(toggle)
+                        .children(run_beside)
                         .children(run_button)
                         .child(
                             div()
@@ -149,20 +173,56 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The project's Run button: shows the main checkout's Run view; a dot
+    /// while it runs. `beside_session`: a session is selected too, so the
+    /// button is only there while the project run is live, failed or shown
+    /// (and is labelled "Main" next to the session's own Run).
+    fn render_project_run_button(
+        &self,
+        beside_session: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let shown = self.project_run_shown();
+        let dot = self
+            .project_run
+            .as_ref()
+            .and_then(|v| run_dot(v.read(cx), cx));
+        if beside_session && dot.is_none() && !shown {
+            return None;
+        }
+        Some(
+            Button::new("project-run-toggle")
+                .small()
+                .ghost()
+                .icon(Lucide::Play)
+                .label(if beside_session { "Main" } else { "Run" })
+                .selected(shown)
+                .tooltip(format!(
+                    "Build and run the main checkout{}",
+                    if beside_session {
+                        String::new()
+                    } else {
+                        crate::commands::hint(Command::ToggleRunView, cx)
+                    }
+                ))
+                .when_some(dot, |b, color| {
+                    b.child(div().size(px(7.)).rounded_full().bg(color))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let shown = this.project_run_shown();
+                    this.show_project_run(!shown, cx)
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The Run button for session `id`: shows its Run view; a dot while
     /// something runs.
     fn render_run_button(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
         let view = self.session_views.get(id)?.read(cx);
-        let shown = view.run_shown();
-        let run = view.run_view().read(cx);
-        let live = run.is_live();
-        let (_, tone) = logic::run::status(run.run(), &logic::run::ClientPhase::Idle);
-        let theme = cx.theme();
-        let dot = match (live, tone) {
-            (true, _) => Some(theme.success),
-            (false, logic::run::Tone::Bad) => Some(theme.danger),
-            _ => None,
-        };
+        // The project's Run view covers the session's while shown.
+        let shown = view.run_shown() && !self.project_run_shown();
+        let dot = run_dot(view.run_view().read(cx), cx);
         Some(
             Button::new("run-view-toggle")
                 .small()

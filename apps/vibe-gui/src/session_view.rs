@@ -114,7 +114,13 @@ impl SessionView {
                 }
             }
         });
-        let run = cx.new(|cx| RunView::new(info.id.clone(), router.clone(), cx));
+        let run = cx.new(|cx| {
+            RunView::new(
+                vibe_proto::RunScope::session(info.id.clone()),
+                router.clone(),
+                cx,
+            )
+        });
         let run_sub = cx.subscribe(&run, |this, _, ev: &RunViewEvent, cx| match ev {
             RunViewEvent::SendToAgent(text) => this.send_to_agent(text.clone(), cx),
             RunViewEvent::Error(m) => cx.emit(SessionViewEvent::Error(m.clone())),
