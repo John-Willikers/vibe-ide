@@ -319,6 +319,62 @@ fn refuses_bad_requirements() {
 }
 
 #[test]
+fn requirements_take_an_action_and_an_order() {
+    let p = load_str(&format!(
+        "{}[[requires]]\nid = \"cli\"\nlabel = \"CLI\"\ncheck = [\"cli\"]\n\
+         [[requires]]\nid = \"login\"\nlabel = \"Sign-in\"\ncheck = [\"cli\", \"auth\"]\n\
+         action = \"Sign in\"\nafter = [\"cli\"]\n",
+        minimal("a")
+    ))
+    .unwrap();
+    let r = &p.manifest.requires;
+    assert_eq!(r[0].action, None);
+    assert!(r[0].after.is_empty());
+    assert_eq!(r[1].action.as_deref(), Some("Sign in"));
+    assert_eq!(r[1].after, vec!["cli".to_string()]);
+}
+
+#[test]
+fn refuses_bad_actions_and_orders() {
+    let two = |a: &str, b: &str| {
+        format!(
+            "{}[[requires]]\nid = \"a\"\nlabel = \"A\"\ncheck = [\"a\"]\n{a}\n\
+             [[requires]]\nid = \"b\"\nlabel = \"B\"\ncheck = [\"b\"]\n{b}\n",
+            minimal("p")
+        )
+    };
+    expect_err(&two("action = \" \"", ""), "invalid", "`action` is empty");
+    expect_err(
+        &two(&format!("action = \"{}\"", "x".repeat(41)), ""),
+        "invalid",
+        "at most 40",
+    );
+    expect_err(&two("action = \"a\\nb\"", ""), "invalid", "one line");
+    expect_err(&two("after = [\"a\"]", ""), "invalid", "names itself");
+    expect_err(
+        &two("after = [\"zzz\"]", ""),
+        "invalid",
+        "isn't a requirement",
+    );
+    expect_err(
+        &two("after = [\"b\"]", "after = [\"a\"]"),
+        "invalid",
+        "cycle: a -> b -> a",
+    );
+    // A longer cycle, through a third requirement.
+    expect_err(
+        &format!(
+            "{}[[requires]]\nid = \"c\"\nlabel = \"C\"\ncheck = [\"c\"]\nafter = [\"a\"]\n",
+            two("after = [\"b\"]", "after = [\"c\"]")
+        ),
+        "invalid",
+        "cycle",
+    );
+    // A chain is fine.
+    load_str(&two("", "after = [\"a\"]")).unwrap();
+}
+
+#[test]
 fn refuses_bad_run_modules() {
     let module = |body: &str| format!("{}[[run_module]]\n{body}\n", minimal("a"));
     expect_err(
