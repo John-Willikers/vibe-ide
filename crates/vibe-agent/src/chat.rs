@@ -23,12 +23,17 @@
 //! Background agents outlive the turn that launched them: each change to
 //! the set running comes as `system/background_tasks_changed` with the
 //! whole list ([`LineInfo::background_agents`]); so do background shells
-//! (a dev server, [`LineInfo::background_shells`]).
+//! (a dev server, [`LineInfo::background_shells`]). Every sub-agent's
+//! life comes as `system/task_started` (`task_type: local_agent`, with
+//! the launching call's `tool_use_id`), `task_progress` after each of its
+//! tool calls and `task_notification` at the end, for foreground and
+//! background agents alike; a background agent's messages keep streaming
+//! after the turn's `result` ([`ChatEvent::AgentStarted`] and on).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vibe_proto::{ChatEvent, ContentBlock, TurnResult};
+use vibe_proto::{AgentUsage, ChatEvent, ContentBlock, TurnResult};
 
 /// Longest `input_json` / `content_text` / result text kept, in bytes.
 pub const MAX_TEXT: usize = 16 * 1024;
@@ -99,6 +104,9 @@ pub struct StreamParser {
     interrupted: bool,
     /// A turn is running: between its `system/init` and its `result`.
     in_turn: bool,
+    /// Sub-agents running: task id -> the `tool_use_id` that launched it
+    /// (other tasks, such as a sub-agent's shells, aren't kept).
+    agents: HashMap<String, String>,
 }
 
 impl StreamParser {
@@ -187,6 +195,58 @@ impl StreamParser {
             Some("compact_boundary") => out.push(ChatEvent::Status {
                 text: "Conversation compacted".into(),
             }),
+            Some("task_started") => {
+                let is_agent = v
+                    .get("task_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.contains("agent"));
+                let (Some(task_id), Some(tool_use_id)) =
+                    (str_field(v, "task_id"), str_field(v, "tool_use_id"))
+                else {
+                    return;
+                };
+                if !is_agent {
+                    return;
+                }
+                self.agents.insert(task_id.clone(), tool_use_id.clone());
+                out.push(ChatEvent::AgentStarted {
+                    tool_use_id,
+                    agent_id: task_id,
+                    kind: str_field(v, "subagent_type").unwrap_or_default(),
+                    description: str_field(v, "description").unwrap_or_default(),
+                    background: v
+                        .get("is_backgrounded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    prompt: truncate(&str_field(v, "prompt").unwrap_or_default(), MAX_TEXT),
+                    started_at_ms: now_ms(),
+                });
+            }
+            Some("task_progress") => {
+                let Some(tool_use_id) =
+                    str_field(v, "task_id").and_then(|t| self.agents.get(&t).cloned())
+                else {
+                    return;
+                };
+                out.push(ChatEvent::AgentProgress {
+                    tool_use_id,
+                    activity: str_field(v, "description").unwrap_or_default(),
+                    usage: agent_usage(v),
+                });
+            }
+            Some("task_notification") => {
+                let Some(tool_use_id) =
+                    str_field(v, "task_id").and_then(|t| self.agents.remove(&t))
+                else {
+                    return;
+                };
+                out.push(ChatEvent::AgentFinished {
+                    tool_use_id,
+                    status: str_field(v, "status").unwrap_or_else(|| "completed".into()),
+                    summary: truncate(&str_field(v, "summary").unwrap_or_default(), MAX_TEXT),
+                    usage: agent_usage(v),
+                });
+            }
             // The whole list of background tasks, after any change. Agents
             // (`local_agent`, and the like) keep working after the turn
             // that launched them ends.
@@ -441,6 +501,27 @@ impl StreamParser {
     fn close_all(&mut self, out: &mut Vec<ChatEvent>) {
         self.close_where(out, |_| true);
     }
+}
+
+/// A `task_progress` / `task_notification`'s `usage`.
+fn agent_usage(v: &Value) -> AgentUsage {
+    let n = |k: &str| {
+        v.get("usage")
+            .and_then(|u| u.get(k))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    AgentUsage {
+        tool_uses: u32::try_from(n("tool_uses")).unwrap_or(u32::MAX),
+        total_tokens: n("total_tokens"),
+        duration_ms: n("duration_ms"),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn str_field(v: &Value, k: &str) -> Option<String> {
@@ -1058,6 +1139,93 @@ mod tests {
                 resets_at: Some(5)
             }]
         );
+    }
+
+    #[test]
+    fn sub_agent_lifecycle_and_background_agents_after_the_result() {
+        // Claude Code 2.1.280: 2 foreground and 2 background agents; the
+        // background ones finish after turn 1's result, and each finish
+        // wakes a turn of its own (no user message).
+        let (events, inits, results) = parse_all(&fixture("background-agents.jsonl"));
+        assert_eq!((inits, results), (4, 4));
+        assert_well_formed(&events);
+        let started: Vec<(&str, &str, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::AgentStarted {
+                    tool_use_id,
+                    agent_id,
+                    background,
+                    kind,
+                    prompt,
+                    ..
+                } => {
+                    assert_eq!(kind, "general-purpose");
+                    assert!(prompt.starts_with("Run these steps"));
+                    Some((tool_use_id.as_str(), agent_id.as_str(), *background))
+                }
+                _ => None,
+            })
+            .collect();
+        // The sub-agents' own shells (`local_bash`) are no agents.
+        assert_eq!(
+            started,
+            [
+                ("toolu_01QpxC4kgf8iB5XN5krJHKYw", "a64e6126903c9713b", false),
+                ("toolu_01EmBt4J3HxEWofC5AWEmbUG", "ad67b8bc3c2bfc6a4", false),
+                ("toolu_01KYPSgg8MXtybCZ5BT8E2nF", "a43a53c5ffd936172", true),
+                ("toolu_01Eg8air17WMU9MKbSRosryw", "aae5c54cc6d687efd", true),
+            ]
+        );
+        let progress = events
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::AgentProgress { .. }))
+            .count();
+        assert_eq!(progress, 16);
+        assert!(events.contains(&ChatEvent::AgentProgress {
+            tool_use_id: "toolu_01KYPSgg8MXtybCZ5BT8E2nF".into(),
+            activity: "Reading f3.txt".into(),
+            usage: AgentUsage {
+                tool_uses: 2,
+                total_tokens: 33_203,
+                duration_ms: 15_216,
+            },
+        }));
+        let finished: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::AgentFinished {
+                    status, summary, ..
+                } => Some((status.as_str(), summary.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            finished,
+            [
+                ("completed", "A done"),
+                ("completed", "B done"),
+                ("completed", "C done"),
+                ("completed", "D done"),
+            ]
+        );
+        // Background agent C still talks after the first result.
+        let first_result = events
+            .iter()
+            .position(|e| matches!(e, ChatEvent::TurnResult(_)))
+            .unwrap();
+        assert!(events[first_result..].iter().any(|e| matches!(
+            e,
+            ChatEvent::AssistantStart { parent_tool_use_id: Some(p), .. }
+                if p == "toolu_01KYPSgg8MXtybCZ5BT8E2nF"
+        )));
+        let c_done = events
+            .iter()
+            .position(
+                |e| matches!(e, ChatEvent::AgentFinished { summary, .. } if summary == "C done"),
+            )
+            .unwrap();
+        assert!(c_done > first_result);
     }
 
     #[test]

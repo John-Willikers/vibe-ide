@@ -1137,6 +1137,30 @@ fn server_samples() -> Vec<ServerMsg> {
                 },
             ],
         },
+        ChatEvent::AgentStarted {
+            tool_use_id: "toolu_2".into(),
+            agent_id: "a43a53c5ffd936172".into(),
+            kind: "general-purpose".into(),
+            description: "bg-C".into(),
+            background: true,
+            prompt: "Read f3.txt".into(),
+            started_at_ms: 1_798_334_964_000,
+        },
+        ChatEvent::AgentProgress {
+            tool_use_id: "toolu_2".into(),
+            activity: "Reading f3.txt".into(),
+            usage: AgentUsage {
+                tool_uses: 2,
+                total_tokens: 33_203,
+                duration_ms: 15_216,
+            },
+        },
+        ChatEvent::AgentFinished {
+            tool_use_id: "toolu_2".into(),
+            status: "completed".into(),
+            summary: "C done".into(),
+            usage: AgentUsage::default(),
+        },
     ];
     for (i, event) in chat.iter().enumerate() {
         v.push(ServerMsg::ChatEvent {
@@ -2133,8 +2157,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_38() {
-    assert_eq!(PROTOCOL_VERSION, 38);
+fn protocol_version_is_39() {
+    assert_eq!(PROTOCOL_VERSION, 39);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

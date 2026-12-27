@@ -6,7 +6,10 @@
 //!   user messages, assistant messages (text paragraphs, thinking, tool
 //!   calls), turn footers, errors and status lines. A sub-agent's messages
 //!   (those with a `parent_tool_use_id`) hang under the `Task`/`Agent` tool
-//!   call that runs them instead of getting rows of their own.
+//!   call that runs them instead of getting rows of their own. Their
+//!   lifecycle events (`AgentStarted` ...) make [`SubAgent`]s, listed by
+//!   [`Transcript::agents`] for the Agents tab. A background agent keeps
+//!   running after its turn ends, until its `AgentFinished`.
 //! - [`ChatLog`] keeps every entry it has seen by `seq`, applies live
 //!   pushes in order, reports duplicates and gaps, merges history pages,
 //!   and rebuilds the transcript when a page lands.
@@ -16,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, PlanEntry, TurnResult};
+use vibe_proto::{AgentUsage, ChatEntry, ChatEvent, ContentBlock, PlanEntry, TurnResult};
 
 /// A user message, split for drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +124,58 @@ impl ToolCall {
     }
 }
 
+/// A sub-agent as its lifecycle events describe it (keyed by the
+/// `tool_use_id` of the `Task`/`Agent` call that launched it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAgent {
+    pub agent_id: String,
+    pub kind: String,
+    pub description: String,
+    pub background: bool,
+    pub prompt: String,
+    /// Unix ms (the daemon's clock).
+    pub started_at_ms: u64,
+    /// Its latest step ("Reading f3.txt"), while it runs.
+    pub activity: Option<String>,
+    pub usage: AgentUsage,
+    /// `(status, summary)` once it finished.
+    pub finished: Option<(String, String)>,
+    /// The chat process died before it finished.
+    pub lost: bool,
+}
+
+/// Where a sub-agent stands ([`AgentRow::state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    Running,
+    Done,
+    Failed,
+    /// Interrupted, killed, or the process died.
+    Stopped,
+}
+
+/// One row of the Agents tab ([`Transcript::agents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRow {
+    /// The launching call's `tool_use_id` (see [`Transcript::tool`]).
+    pub tool_use_id: String,
+    /// Claude's agent id (for its badge color); empty if unknown.
+    pub agent_id: String,
+    /// `subagent_type`, e.g. `general-purpose`.
+    pub kind: String,
+    pub description: String,
+    pub background: bool,
+    pub state: AgentState,
+    /// Messages and tool calls under it ([`Transcript::sub_steps`]).
+    pub steps: usize,
+    /// Its latest step while it runs, else its final summary.
+    pub activity: Option<String>,
+    /// Unix ms it started (`None` without an `AgentStarted`).
+    pub started_at_ms: Option<u64>,
+    /// How long it ran, once over (`None` if unknown).
+    pub duration_ms: Option<u64>,
+}
+
 /// The footer under a finished turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnFooter {
@@ -169,6 +224,10 @@ pub struct Transcript {
     dirty: BTreeSet<usize>,
     /// The current turn's plan row, updated in place.
     plan_row: Option<usize>,
+    /// Sub-agents by launching `tool_use_id`.
+    agents: HashMap<String, SubAgent>,
+    /// `Task`/`Agent` calls, in launch order.
+    agent_calls: Vec<String>,
 }
 
 impl Transcript {
@@ -245,7 +304,10 @@ impl Transcript {
     }
 
     fn start_message(&mut self, id: String, parent: Option<String>, model: String) {
-        self.running = true;
+        // A background agent talking after its turn ended starts no turn.
+        if !self.under_background_agent(parent.as_deref()) {
+            self.running = true;
+        }
         // A sub-agent message hangs under its Task call, if we know it.
         let host = parent
             .as_deref()
@@ -359,9 +421,13 @@ impl Transcript {
                         children: Vec::new(),
                         row,
                     });
+                let is_agent = matches!(name.as_str(), "Task" | "Agent");
                 call.name = name;
                 call.input_json = input_json;
                 call.parent = parent;
+                if is_agent && !self.agent_calls.contains(&call.id) {
+                    self.agent_calls.push(call.id.clone());
+                }
                 self.dirty.insert(row);
             }
             ChatEvent::ToolResult {
@@ -386,7 +452,7 @@ impl Transcript {
                 }
             }
             ChatEvent::TurnResult(result) => {
-                self.end_turn();
+                self.end_turn(false);
                 let cost_delta_micros = match (result.cost_usd_micros, self.last_cost) {
                     (Some(now), Some(before)) => Some(now.saturating_sub(before)),
                     _ => None,
@@ -403,7 +469,7 @@ impl Transcript {
                 }));
             }
             ChatEvent::Error { message } => {
-                self.end_turn();
+                self.end_turn(true);
                 self.push_row(Row::Error(message));
             }
             ChatEvent::Status { text } => {
@@ -422,23 +488,276 @@ impl Transcript {
                     self.dirty.insert(t.row);
                 }
             }
+            ChatEvent::AgentStarted {
+                tool_use_id,
+                agent_id,
+                kind,
+                description,
+                background,
+                prompt,
+                started_at_ms,
+            } => {
+                self.agents.insert(
+                    tool_use_id.clone(),
+                    SubAgent {
+                        agent_id,
+                        kind,
+                        description,
+                        background,
+                        prompt,
+                        started_at_ms,
+                        activity: None,
+                        usage: AgentUsage::default(),
+                        finished: None,
+                        lost: false,
+                    },
+                );
+                self.touch_tool(&tool_use_id);
+            }
+            ChatEvent::AgentProgress {
+                tool_use_id,
+                activity,
+                usage,
+            } => {
+                if let Some(a) = self.agents.get_mut(&tool_use_id) {
+                    a.activity = Some(activity).filter(|s| !s.trim().is_empty());
+                    a.usage = usage;
+                    self.touch_tool(&tool_use_id);
+                }
+            }
+            ChatEvent::AgentFinished {
+                tool_use_id,
+                status,
+                summary,
+                usage,
+            } => {
+                if let Some(a) = self.agents.get_mut(&tool_use_id) {
+                    a.finished = Some((status, summary));
+                    a.usage = usage;
+                    let background = a.background;
+                    if background {
+                        self.settle_agent(&tool_use_id);
+                    }
+                    self.touch_tool(&tool_use_id);
+                }
+            }
         }
     }
 
-    /// The turn is over: nothing streams any more, and calls still waiting
-    /// for a result never get one.
-    fn end_turn(&mut self) {
-        self.running = false;
-        for m in self.messages.values_mut() {
-            if m.streaming {
+    /// Mark the row of tool call `id` for redrawing.
+    fn touch_tool(&mut self, id: &str) {
+        if let Some(t) = self.tools.get(id) {
+            self.dirty.insert(t.row);
+        }
+    }
+
+    /// `parent` (a tool call id) runs inside a background agent that is
+    /// still at work (directly or through nested agents).
+    fn under_background_agent(&self, parent: Option<&str>) -> bool {
+        self.ancestors(parent).into_iter().any(|id| {
+            self.agents
+                .get(id)
+                .is_some_and(|a| a.background && a.finished.is_none() && !a.lost)
+        })
+    }
+
+    /// `parent` and the calls it runs under, innermost first.
+    fn ancestors<'a>(&'a self, parent: Option<&'a str>) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut at = parent;
+        // Bounded: a malformed log can't loop forever.
+        while let Some(id) = at
+            && out.len() < 32
+        {
+            out.push(id);
+            at = self.tools.get(id).and_then(|t| t.parent.as_deref());
+        }
+        out
+    }
+
+    /// A background agent finished after its turn: whatever of it still
+    /// streams or waits for a result never will.
+    fn settle_agent(&mut self, agent_call: &str) {
+        let inside = |t: &Self, at: Option<&str>| t.ancestors(at).contains(&agent_call);
+        let msgs: Vec<String> = self
+            .messages
+            .values()
+            .filter(|m| m.streaming && inside(self, m.parent.as_deref()))
+            .map(|m| m.id.clone())
+            .collect();
+        let tools: Vec<String> = self
+            .tools
+            .values()
+            .filter(|c| c.is_running() && inside(self, c.parent.as_deref()))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in msgs {
+            if let Some(m) = self.messages.get_mut(&id) {
                 m.streaming = false;
                 self.dirty.insert(m.row);
             }
         }
-        for t in self.tools.values_mut() {
-            if t.result.is_none() && !t.abandoned {
+        for id in tools {
+            if let Some(c) = self.tools.get_mut(&id) {
+                c.abandoned = true;
+                self.dirty.insert(c.row);
+            }
+        }
+    }
+
+    /// Where the sub-agent of `Task`/`Agent` call `id` stands.
+    pub fn agent_state(&self, id: &str) -> AgentState {
+        let call = self.tools.get(id);
+        let failed = call
+            .and_then(|c| c.result.as_ref())
+            .is_some_and(|r| r.is_error);
+        match self.agents.get(id) {
+            Some(a) => match &a.finished {
+                Some((status, _)) => match status.as_str() {
+                    "completed" if !failed => AgentState::Done,
+                    "completed" => AgentState::Failed,
+                    s if s.contains("fail") || s.contains("error") => AgentState::Failed,
+                    _ => AgentState::Stopped,
+                },
+                None if a.lost => AgentState::Stopped,
+                // A background agent's call has its result at once.
+                None if a.background => AgentState::Running,
+                None => Self::call_state(call, failed),
+            },
+            None => Self::call_state(call, failed),
+        }
+    }
+
+    /// A foreground agent: as its call goes.
+    fn call_state(call: Option<&ToolCall>, failed: bool) -> AgentState {
+        match call {
+            Some(c) if c.is_running() => AgentState::Running,
+            Some(c) if c.abandoned => AgentState::Stopped,
+            _ if failed => AgentState::Failed,
+            _ => AgentState::Done,
+        }
+    }
+
+    /// The sub-agent's lifecycle record, if Claude reported one.
+    pub fn sub_agent(&self, id: &str) -> Option<&SubAgent> {
+        self.agents.get(id)
+    }
+
+    /// Every `Task`/`Agent` call: running ones first, then finished, each
+    /// in launch order.
+    pub fn agents(&self) -> Vec<AgentRow> {
+        let mut rows: Vec<AgentRow> = self
+            .agent_calls
+            .iter()
+            .filter_map(|id| {
+                let call = self.tools.get(id)?;
+                let state = self.agent_state(id);
+                let a = self.agents.get(id);
+                let from_input = || super::tools::summarize(&call.name, &call.input_json, "");
+                let (kind, description) = match a {
+                    Some(a) if !a.kind.is_empty() && !a.description.is_empty() => {
+                        (a.kind.clone(), a.description.clone())
+                    }
+                    _ => {
+                        let s = from_input();
+                        (
+                            a.map(|a| a.kind.clone())
+                                .filter(|k| !k.is_empty())
+                                .or(s.agent)
+                                .unwrap_or_default(),
+                            a.map(|a| a.description.clone())
+                                .filter(|d| !d.is_empty())
+                                .unwrap_or(s.detail),
+                        )
+                    }
+                };
+                let activity = match (state, a) {
+                    (AgentState::Running, Some(a)) => a.activity.clone(),
+                    (_, Some(a)) => a
+                        .finished
+                        .as_ref()
+                        .map(|(_, s)| s.clone())
+                        .filter(|s| !s.trim().is_empty()),
+                    _ => None,
+                };
+                Some(AgentRow {
+                    tool_use_id: id.clone(),
+                    agent_id: a.map(|a| a.agent_id.clone()).unwrap_or_default(),
+                    kind,
+                    description,
+                    background: a.is_some_and(|a| a.background),
+                    state,
+                    steps: self.sub_steps(id),
+                    activity,
+                    started_at_ms: a.map(|a| a.started_at_ms),
+                    duration_ms: a
+                        .filter(|a| a.finished.is_some())
+                        .map(|a| a.usage.duration_ms)
+                        .filter(|&d| d > 0),
+                })
+            })
+            .collect();
+        // Stable: launch order within each group.
+        rows.sort_by_key(|r| r.state != AgentState::Running);
+        rows
+    }
+
+    /// How many sub-agents are running now.
+    pub fn running_agents(&self) -> usize {
+        self.agent_calls
+            .iter()
+            .filter(|id| self.agent_state(id) == AgentState::Running)
+            .count()
+    }
+
+    /// At least one `Task`/`Agent` call was made.
+    pub fn has_agents(&self) -> bool {
+        !self.agent_calls.is_empty()
+    }
+
+    /// The turn is over: nothing streams any more, and calls still waiting
+    /// for a result never get one, except inside background agents (they
+    /// outlive the turn). `died`: the process is gone, background agents
+    /// with it.
+    fn end_turn(&mut self, died: bool) {
+        self.running = false;
+        let keep = |t: &Self, parent: Option<&str>| !died && t.under_background_agent(parent);
+        let msgs: Vec<String> = self
+            .messages
+            .values()
+            .filter(|m| m.streaming && !keep(self, m.parent.as_deref()))
+            .map(|m| m.id.clone())
+            .collect();
+        let tools: Vec<String> = self
+            .tools
+            .values()
+            .filter(|c| c.is_running() && !keep(self, c.parent.as_deref()))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in msgs {
+            if let Some(m) = self.messages.get_mut(&id) {
+                m.streaming = false;
+                self.dirty.insert(m.row);
+            }
+        }
+        for id in tools {
+            if let Some(t) = self.tools.get_mut(&id) {
                 t.abandoned = true;
                 self.dirty.insert(t.row);
+            }
+        }
+        if died {
+            let lost: Vec<String> = self
+                .agents
+                .iter_mut()
+                .filter(|(_, a)| a.finished.is_none() && !a.lost)
+                .map(|(id, a)| {
+                    a.lost = true;
+                    id.clone()
+                })
+                .collect();
+            for id in lost {
+                self.touch_tool(&id);
             }
         }
     }
@@ -888,6 +1207,179 @@ mod tests {
         assert_eq!(t.sub_steps("task"), 2);
         // Text after the tool call is a new paragraph of m1.
         assert_eq!(t.message("m1").unwrap().parts.len(), 2);
+    }
+
+    fn agent_started(tid: &str, agent: &str, background: bool) -> ChatEvent {
+        ChatEvent::AgentStarted {
+            tool_use_id: tid.into(),
+            agent_id: agent.into(),
+            kind: "general-purpose".into(),
+            description: format!("{agent} work"),
+            background,
+            prompt: "do it".into(),
+            started_at_ms: 1_000,
+        }
+    }
+    fn agent_progress(tid: &str, activity: &str, tool_uses: u32) -> ChatEvent {
+        ChatEvent::AgentProgress {
+            tool_use_id: tid.into(),
+            activity: activity.into(),
+            usage: AgentUsage {
+                tool_uses,
+                total_tokens: 100,
+                duration_ms: 500,
+            },
+        }
+    }
+    fn agent_finished(tid: &str, status: &str, summary: &str) -> ChatEvent {
+        ChatEvent::AgentFinished {
+            tool_use_id: tid.into(),
+            status: status.into(),
+            summary: summary.into(),
+            usage: AgentUsage {
+                tool_uses: 3,
+                total_tokens: 900,
+                duration_ms: 20_000,
+            },
+        }
+    }
+
+    #[test]
+    fn background_agents_outlive_their_turn() {
+        let mut t = Transcript::from_events(&[
+            user("u", "go"),
+            start("m1", None),
+            tool("m1", "fg", "Agent", None),
+            agent_started("fg", "a1", false),
+            tool("m1", "bg", "Agent", None),
+            agent_started("bg", "a2", true),
+            // A background agent's call answers at once.
+            result("bg", false),
+            start("s1", Some("bg")),
+            tool("s1", "sb", "Bash", Some("bg")),
+            end("s1"),
+            start("f1", Some("fg")),
+            text("f1", "fg says"),
+            end("f1"),
+            agent_finished("fg", "completed", "A done"),
+            result("fg", false),
+            end("m1"),
+            turn(None, false),
+        ]);
+        assert!(!t.is_running());
+        assert_eq!(t.agent_state("fg"), AgentState::Done);
+        assert_eq!(t.agent_state("bg"), AgentState::Running);
+        // Its Bash call is still waiting, not abandoned by the turn's end.
+        assert!(t.tool("sb").unwrap().is_running());
+        assert_eq!(t.running_agents(), 1);
+        // It keeps talking after the result, without starting a turn.
+        t.apply(result("sb", false));
+        t.apply(start("s2", Some("bg")));
+        t.apply(text("s2", "still here"));
+        t.apply(tool("s2", "sb2", "Read", Some("bg")));
+        t.apply(agent_progress("bg", "Reading f3.txt", 2));
+        assert!(!t.is_running());
+        assert!(t.message("s2").unwrap().streaming);
+        let rows = t.agents();
+        assert_eq!(rows[0].tool_use_id, "bg", "running first");
+        assert_eq!(rows[0].activity.as_deref(), Some("Reading f3.txt"));
+        assert_eq!(rows[0].steps, 3);
+        assert_eq!(rows[0].started_at_ms, Some(1_000));
+        assert_eq!(rows[0].duration_ms, None);
+        assert!(rows[0].background);
+        assert_eq!(rows[1].tool_use_id, "fg");
+        assert_eq!(rows[1].activity.as_deref(), Some("A done"));
+        assert_eq!(rows[1].duration_ms, Some(20_000));
+        assert_eq!(rows[1].agent_id, "a1");
+        assert_eq!(rows[1].description, "a1 work");
+        // Its finish settles what it left open; the wake-up turn that
+        // follows has no user message.
+        t.apply(agent_finished("bg", "completed", "C done"));
+        assert_eq!(t.agent_state("bg"), AgentState::Done);
+        assert!(!t.message("s2").unwrap().streaming);
+        assert!(t.tool("sb2").unwrap().abandoned);
+        t.apply(start("m2", None));
+        assert!(t.is_running());
+        t.apply(text("m2", "C finished"));
+        t.apply(turn(None, false));
+        assert_eq!(t.running_agents(), 0);
+        assert_eq!(
+            t.agents()
+                .iter()
+                .map(|r| r.tool_use_id.as_str())
+                .collect::<Vec<_>>(),
+            ["fg", "bg"],
+            "finished ones in launch order"
+        );
+    }
+
+    #[test]
+    fn agents_without_lifecycle_events_follow_their_call() {
+        let t = Transcript::from_events(&[
+            user("u", "go"),
+            start("m1", None),
+            ChatEvent::ToolUse {
+                id: "m1".into(),
+                tool_use_id: "t1".into(),
+                name: "Task".into(),
+                input_json:
+                    r#"{"description":"Find callers","prompt":"p","subagent_type":"Explore"}"#
+                        .into(),
+                parent_tool_use_id: None,
+            },
+            tool("m1", "t2", "Task", None),
+            result("t2", true),
+            tool("m1", "b", "Bash", None),
+        ]);
+        let rows = t.agents();
+        assert_eq!(rows.len(), 2, "only Task/Agent calls");
+        assert_eq!(rows[0].kind, "Explore");
+        assert_eq!(rows[0].description, "Find callers");
+        assert_eq!(rows[0].state, AgentState::Running);
+        assert_eq!(rows[0].started_at_ms, None);
+        assert_eq!(rows[1].state, AgentState::Failed);
+        assert!(t.has_agents());
+        assert!(!Transcript::default().has_agents());
+    }
+
+    #[test]
+    fn agents_stop_with_the_turn_or_the_process() {
+        // Interrupted: foreground agents stop, background ones go on.
+        let t = Transcript::from_events(&[
+            user("u", "go"),
+            start("m1", None),
+            tool("m1", "fg", "Agent", None),
+            agent_started("fg", "a1", false),
+            tool("m1", "bg", "Agent", None),
+            agent_started("bg", "a2", true),
+            result("bg", false),
+            turn(None, true),
+        ]);
+        assert_eq!(t.agent_state("fg"), AgentState::Stopped);
+        assert_eq!(t.agent_state("bg"), AgentState::Running);
+        // The process died: nothing runs any more.
+        let mut t = t;
+        t.apply(start("s", Some("bg")));
+        t.apply(tool("s", "sb", "Bash", Some("bg")));
+        t.apply(ChatEvent::Error {
+            message: "died".into(),
+        });
+        assert_eq!(t.agent_state("bg"), AgentState::Stopped);
+        assert!(t.tool("sb").unwrap().abandoned);
+        assert!(!t.message("s").unwrap().streaming);
+        // A killed agent is stopped, a failed one failed.
+        let t = Transcript::from_events(&[
+            start("m", None),
+            tool("m", "a", "Agent", None),
+            agent_started("a", "x", true),
+            agent_finished("a", "killed", ""),
+            tool("m", "b", "Agent", None),
+            agent_started("b", "y", true),
+            agent_finished("b", "failed", "boom"),
+        ]);
+        assert_eq!(t.agent_state("a"), AgentState::Stopped);
+        assert_eq!(t.agent_state("b"), AgentState::Failed);
+        assert_eq!(t.agents()[0].activity, None, "empty summary");
     }
 
     #[test]
