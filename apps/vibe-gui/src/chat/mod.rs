@@ -4,6 +4,8 @@
 //! and sends the user's messages, attachments and voice transcripts.
 //!
 //! - [`model`]: events → rows, seq sync (pure, unit tested);
+//! - [`agents`]: the session's Agents tab (its sub-agents, any one's
+//!   thread followed live);
 //! - [`tools`]: one-line tool-call summaries (pure);
 //! - [`attach`]: attachment validation and upload paths (pure);
 //! - [`logic`]: footer labels, composer decisions, the view switch (pure);
@@ -15,6 +17,7 @@
 //! - [`permissions`]: Allow / Deny prompts when Claude asks before a tool;
 //! - [`sketch`]: the composer's sketch pad (drawings sent as PNGs).
 
+mod agents;
 pub mod attach;
 pub mod composer;
 mod dictated;
@@ -34,6 +37,7 @@ mod voice_ui;
 
 use gpui::{App, actions};
 
+pub use agents::AgentsView;
 pub use composer::{Attachment, Composer, ComposerEvent, ComposerOptions, ComposerStatus};
 pub(crate) use render::file_chip;
 pub use view::{ChatView, ChatViewEvent};

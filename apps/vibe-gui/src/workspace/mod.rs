@@ -433,6 +433,12 @@ impl Workspace {
                 } => {
                     if let Some(v) = self.session_views.get(session_id) {
                         v.update(cx, |v, cx| v.on_chat_event(*seq, event.clone(), cx));
+                        // The Agents tab's count (row 2) may change.
+                        if self.selected.as_deref() == Some(session_id.as_str())
+                            && crate::chat::logic::changes_agent_count(event)
+                        {
+                            cx.notify();
+                        }
                     }
                 }
                 ServerMsg::RunUpdated(run) => {
@@ -711,7 +717,8 @@ impl Workspace {
         if self.explorer_edit.as_ref().is_some_and(|e| e.scope == key) {
             self.explorer_edit = None;
         }
-        if let Center::Diff(_) | Center::Image(_) | Center::Plan(_) = &self.center
+        if let Center::Diff(_) | Center::Image(_) | Center::Plan(_) | Center::Agents(_) =
+            &self.center
             && self.center_session(cx).as_deref() == Some(id)
         {
             self.center = Center::Session;

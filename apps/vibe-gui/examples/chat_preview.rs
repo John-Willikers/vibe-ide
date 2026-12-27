@@ -13,15 +13,19 @@
 //! `CHAT_PREVIEW_STOP_AFTER` seconds and transcribes), `transcribing` /
 //! `slow` / `loading` (a step that never ends: its timer runs),
 //! `downloading` (a model download in progress), `voice-error`,
-//! `cleanup` (a cloud dictation just landed: the Clean up button).
+//! `cleanup` (a cloud dictation just landed: the Clean up button),
+//! `agents` (the Agents tab's list: two background agents at work, two
+//! finished) and `agent-thread` (one running agent's thread).
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::{ActiveTheme, Root, Theme, ThemeMode};
-use vibe_gui::chat::{ChatView, fixture, init};
+use vibe_gui::chat::{AgentsView, ChatView, fixture, init};
 
 struct Preview {
     chat: Entity<ChatView>,
+    /// The Agents tab instead of the chat (`agents` scenes).
+    agents: Option<Entity<AgentsView>>,
     scene: String,
     applied: bool,
 }
@@ -40,7 +44,10 @@ impl Render for Preview {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.chat.clone())
+            .child(match &self.agents {
+                Some(a) => a.clone().into_any_element(),
+                None => self.chat.clone().into_any_element(),
+            })
     }
 }
 
@@ -48,6 +55,12 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
     let mut events = fixture::first_turn();
     match scene {
         "empty" => return,
+        "agents" | "agent-thread" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            events = fixture::agents_turn(now);
+        }
         "streaming" | "attach" | "recording" | "model-download" | "dictate" | "transcribing"
         | "loading" | "downloading" | "voice-error" | "slow" | "cleanup" => {
             events.extend(fixture::second_turn_streaming())
@@ -117,6 +130,7 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
             window,
             cx,
         ),
+        "agent-thread" => c.preview_open_agent("ag-port", cx),
         "voice-error" => {
             c.preview_draft("Also rename the helper to", window, cx);
             c.preview_voice_error("Voice: Loading the speech model timed out after 60 s", cx);
@@ -162,8 +176,12 @@ fn main() {
                     let chat = cx.new(|cx| {
                         ChatView::new("preview".into(), fixture::WORKTREE.into(), None, false, cx)
                     });
+                    let agents = scene
+                        .starts_with("agent")
+                        .then(|| cx.new(|cx| AgentsView::new(chat.clone(), cx)));
                     let preview = cx.new(|_| Preview {
                         chat,
+                        agents,
                         scene,
                         applied: false,
                     });

@@ -3226,6 +3226,52 @@ pub enum ChatEvent {
         tool_use_id: String,
         text: String,
     },
+    /// A sub-agent started (Claude's `system/task_started` of a
+    /// `local_agent`). Its messages carry `tool_use_id` as their
+    /// `parent_tool_use_id`.
+    AgentStarted {
+        /// The `Task`/`Agent` call that launched it.
+        tool_use_id: String,
+        /// Claude's agent id (the hooks' `agent_id`, as in file badges).
+        agent_id: String,
+        /// `subagent_type`, e.g. `general-purpose`; empty if unknown.
+        kind: String,
+        description: String,
+        /// It runs in the background: its call's result comes at once and
+        /// it keeps working after the turn ends, until [`Self::AgentFinished`].
+        background: bool,
+        /// The prompt it was given (at most 16 KiB).
+        prompt: String,
+        /// Unix milliseconds, when the daemon saw it start.
+        started_at_ms: u64,
+    },
+    /// A running sub-agent's latest step (`system/task_progress`, after
+    /// each of its tool calls).
+    AgentProgress {
+        tool_use_id: String,
+        /// What it is doing, e.g. "Reading f3.txt".
+        activity: String,
+        usage: AgentUsage,
+    },
+    /// A sub-agent is done (`system/task_notification`).
+    AgentFinished {
+        tool_use_id: String,
+        /// `completed`, `failed`, `killed`, ...
+        status: String,
+        /// Its final text, as Claude summarizes it (at most 16 KiB).
+        summary: String,
+        usage: AgentUsage,
+    },
+}
+
+/// What a sub-agent used so far ([`ChatEvent::AgentProgress`] /
+/// [`ChatEvent::AgentFinished`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    pub tool_uses: u32,
+    pub total_tokens: u64,
+    /// Since it started.
+    pub duration_ms: u64,
 }
 
 /// One step of a [`ChatEvent::Plan`].
