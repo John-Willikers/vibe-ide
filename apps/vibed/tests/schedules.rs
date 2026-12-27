@@ -36,6 +36,13 @@ echo "DIGEST: $prompt"
 echo "in $(pwd)"
 "#;
 
+/// The `plain` agent a session job starts: logs its arguments, then
+/// waits on its terminal like an interactive agent.
+const FAKE_SESSION_AGENT: &str = r#"#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done > "$(dirname "$0")/session-args.log"
+exec cat
+"#;
+
 /// On the agent PATH only: a shell job finds it, cron's PATH wouldn't.
 const HELPER: &str = "#!/bin/sh\necho helper on the agent PATH\n";
 
@@ -63,14 +70,17 @@ fn setup(tmp: &Path) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     write_exe(&bin.join("fake-claude"), FAKE_CLAUDE);
     write_exe(&bin.join("sched-helper"), HELPER);
+    write_exe(&bin.join("fake-session"), FAKE_SESSION_AGENT);
     std::fs::write(
         state.join("config.toml"),
         format!(
             "projects_root = \"{}\"\ndefault_agent = \"fake\"\ntrust_projects = false\n\n\
              [claude]\nskip_permissions = false\n\n\
-             [agents.fake]\ncommand = \"{}\"\nargs = []\nhooks = \"claude\"\n",
+             [agents.fake]\ncommand = \"{}\"\nargs = []\nhooks = \"claude\"\n\n\
+             [agents.plain]\ncommand = \"{}\"\nargs = []\n",
             tmp.join("projects").display(),
-            bin.join("fake-claude").display()
+            bin.join("fake-claude").display(),
+            bin.join("fake-session").display()
         ),
     )
     .unwrap();
@@ -408,6 +418,107 @@ async fn shell_and_claude_jobs_run_and_every_client_hears_of_them() {
     .unwrap_err();
     assert_eq!(e.code(), Some(ErrorCode::NotFound), "{e}");
 
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_job_starts_a_session_the_run_links_to() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    // Another connection, to hear of the session.
+    let (_watcher, mut watch) = d.client().await;
+    let p = project(&c).await;
+    let job = Job::StartSession {
+        prompt: "Triage the new bugs".into(),
+        agent: Some(" plain ".into()),
+    };
+
+    // It needs a project, and an agent the daemon knows.
+    let e = req(
+        &c,
+        ClientMsg::UpsertSchedule {
+            schedule: new_schedule("Triage", job.clone(), None),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), Some(ErrorCode::InvalidRequest), "{e}");
+    assert!(e.to_string().contains("needs a project"), "{e}");
+    let e = req(
+        &c,
+        ClientMsg::UpsertSchedule {
+            schedule: new_schedule(
+                "Triage",
+                Job::StartSession {
+                    prompt: "x".into(),
+                    agent: Some("nope".into()),
+                },
+                Some(p.id.clone()),
+            ),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), Some(ErrorCode::InvalidRequest), "{e}");
+
+    let s = upsert(&c, new_schedule("Triage", job, Some(p.id.clone()))).await;
+    // Saved trimmed.
+    assert_eq!(
+        s.job,
+        Job::StartSession {
+            prompt: "Triage the new bugs".into(),
+            agent: Some("plain".into()),
+        }
+    );
+    let run = fire(&c, &s.id, ScheduleTrigger::Timer).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.status, ScheduleRunStatus::Succeeded, "{done:?}");
+    let sid = done.session_id.clone().expect("the run names its session");
+    assert!(done.output.contains("plain"), "{:?}", done.output);
+
+    // The session is in the project's list, titled after the schedule,
+    // and the clients heard of it.
+    let pushed = push(&mut watch, "SessionUpdated", |m| match m {
+        ServerMsg::SessionUpdated(i) if i.id == sid => Some(i),
+        _ => None,
+    })
+    .await;
+    assert_eq!(pushed.project_id, p.id);
+    let sessions = match req(
+        &c,
+        ClientMsg::ListSessions {
+            project_id: Some(p.id.clone()),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ServerMsg::Sessions(l) => l,
+        other => panic!("{other:?}"),
+    };
+    let info = sessions.iter().find(|i| i.id == sid).expect("listed");
+    assert_eq!(info.agent, "plain");
+    assert_eq!(info.title.as_deref(), Some("Triage"));
+    assert_eq!(runs(&c, &s.id).await[0], done);
+
+    // The agent got the prompt as its first prompt.
+    let log = d.tmp.path().join("bin/session-args.log");
+    let deadline = Instant::now() + T;
+    while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("Triage the new bugs")) {
+        assert!(Instant::now() < deadline, "the agent never got the prompt");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    req(
+        &c,
+        ClientMsg::EndSession {
+            session_id: sid,
+            cleanup: true,
+            keep_branch: false,
+        },
+    )
+    .await
+    .unwrap();
     d.shutdown().await;
 }
 

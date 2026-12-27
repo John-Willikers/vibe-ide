@@ -26,6 +26,8 @@ use crate::modal;
 pub(super) enum JobKind {
     Claude,
     Shell,
+    /// Start a Vibe session with the prompt.
+    Session,
 }
 
 pub(super) struct Builder {
@@ -75,7 +77,18 @@ impl Builder {
             JobKind::Shell if body.is_empty() => {
                 return Err("Write the command to run.".into());
             }
+            JobKind::Session if body.is_empty() => {
+                return Err("Write the session's first prompt.".into());
+            }
             JobKind::Claude => Job::ClaudePrompt { prompt: body },
+            JobKind::Session => Job::StartSession {
+                prompt: body,
+                // An edit keeps the agent it had (the builder has no field).
+                agent: match self.editing.as_ref().map(|s| &s.job) {
+                    Some(Job::StartSession { agent, .. }) => agent.clone(),
+                    _ => None,
+                },
+            },
             JobKind::Shell => Job::Shell {
                 command: body,
                 // An edit keeps the folder it had (the builder has no field).
@@ -127,6 +140,7 @@ impl SchedulesView {
                 let (kind, body) = match &s.job {
                     Job::ClaudePrompt { prompt } => (JobKind::Claude, prompt.clone()),
                     Job::Shell { command, .. } => (JobKind::Shell, command.clone()),
+                    Job::StartSession { prompt, .. } => (JobKind::Session, prompt.clone()),
                 };
                 (
                     s.name.clone(),
@@ -542,5 +556,6 @@ fn body_placeholder(kind: JobKind) -> &'static str {
     match kind {
         JobKind::Claude => "What Claude should do each time",
         JobKind::Shell => "The command to run, e.g. df -h /",
+        JobKind::Session => "The session's first prompt, e.g. Triage the new bug reports",
     }
 }

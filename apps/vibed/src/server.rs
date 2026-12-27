@@ -514,6 +514,15 @@ impl Server {
                 json: vibe_core::claude_trust::default_config_file(),
             }),
         });
+        {
+            // A session a schedule starts shows in the session list at once.
+            let weak = Arc::downgrade(&state);
+            state.schedules.set_publisher(Box::new(move |id| {
+                if let Some(st) = weak.upgrade() {
+                    st.publish(id);
+                }
+            }));
+        }
         Ok(Self {
             state,
             watch_events,

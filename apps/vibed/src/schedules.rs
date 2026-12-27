@@ -19,6 +19,9 @@
 //!   [`schedule_jobs::MAX_OUTPUT`](crate::schedule_jobs::MAX_OUTPUT), and
 //!   a schedule fired while its last run is still going gets a `Skipped`
 //!   run instead of a second one.
+//! - **Session jobs** leave something to pick up: `StartSession` starts a
+//!   Vibe session in the project the way `CreateSession` does (the run
+//!   records its id, and it is announced at once).
 
 use std::collections::HashMap;
 use std::io;
@@ -138,17 +141,40 @@ pub fn validate(s: &Schedule) -> Result<(), String> {
             command
         }
         Job::ClaudePrompt { prompt } => prompt,
+        Job::StartSession { prompt, agent } => {
+            if agent.as_deref().is_some_and(|a| a.trim().is_empty()) {
+                return Err("the agent name is blank".into());
+            }
+            prompt
+        }
     };
+    if needs_project(&s.job) && s.project_id.is_none() {
+        return Err(format!("{} needs a project", job_words(&s.job)));
+    }
     if text.trim().is_empty() {
         return Err(match s.job {
             Job::Shell { .. } => "the job has no command".into(),
-            Job::ClaudePrompt { .. } => "the job has no prompt".into(),
+            _ => "the job has no prompt".into(),
         });
     }
     if text.len() > MAX_JOB_TEXT {
         return Err(format!("the job is over {} KB", MAX_JOB_TEXT / 1024));
     }
     Ok(())
+}
+
+/// Whether `job` only runs in a project (it can't use the home folder).
+pub fn needs_project(job: &Job) -> bool {
+    matches!(job, Job::StartSession { .. })
+}
+
+/// "starting a session": the job kind in an error message.
+fn job_words(job: &Job) -> &'static str {
+    match job {
+        Job::Shell { .. } => "a shell command",
+        Job::ClaudePrompt { .. } => "a Claude prompt",
+        Job::StartSession { .. } => "starting a session",
+    }
 }
 
 /// Schedules and their runs on disk (see the module docs).
@@ -402,6 +428,9 @@ pub(crate) struct Schedules {
     /// Held across a sync's store read and backend write, so two syncs
     /// can't land an older list last.
     sync_lock: Mutex<()>,
+    /// Announces a session a schedule started (see
+    /// [`Schedules::set_publisher`]).
+    publisher: std::sync::OnceLock<Publisher>,
 }
 
 /// Takes a schedule's entry out of [`Schedules::running`] when its run
@@ -452,6 +481,7 @@ impl Schedules {
             backend: Mutex::new(None),
             sync_error: Mutex::new(None),
             sync_lock: Mutex::new(()),
+            publisher: std::sync::OnceLock::new(),
         })
     }
 
@@ -560,6 +590,18 @@ impl Schedules {
         {
             *cwd = None;
         }
+        if let Job::StartSession { agent, .. } = &mut s.job {
+            *agent = agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string);
+            if let Some(a) = agent.as_deref()
+                && !self.sessions.agents().contains_key(a)
+            {
+                return Err(invalid(format!("there is no agent named {a:?}")));
+            }
+        }
         validate(&s).map_err(invalid)?;
         if s.id.is_empty() {
             s.id = new_id();
@@ -643,6 +685,7 @@ impl Schedules {
             status: ScheduleRunStatus::Running,
             output: String::new(),
             exit_code: None,
+            session_id: None,
         };
         if let Some(going) = running.get(id) {
             run.status = ScheduleRunStatus::Skipped;
@@ -666,16 +709,30 @@ impl Schedules {
             .updates
             .send(Push::ScheduleRunStarted(Box::new(run.clone())));
 
-        let spec = self.prepare(&schedule);
+        let prepared = self.prepare(&schedule);
         let timeout = timeout_of(&schedule);
         let this = Arc::clone(self);
         let started = run.clone();
         self.rt.spawn(async move {
-            let outcome = match spec {
-                Ok(spec) => schedule_jobs::execute(spec, timeout).await,
+            let mut run = started;
+            let outcome = match prepared {
+                Ok(Prepared::Process(spec)) => schedule_jobs::execute(spec, timeout).await,
+                Ok(Prepared::Session { project_id, opts }) => {
+                    let st = Arc::clone(&this);
+                    let started =
+                        tokio::task::spawn_blocking(move || st.start_session(&project_id, *opts))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("starting the session failed: {e}")));
+                    match started {
+                        Ok((session_id, outcome)) => {
+                            run.session_id = Some(session_id);
+                            outcome
+                        }
+                        Err(why) => Outcome::failed(why),
+                    }
+                }
                 Err(why) => Outcome::failed(why),
             };
-            let mut run = started;
             run.status = outcome.status;
             run.output = outcome.output;
             run.exit_code = outcome.exit_code;
@@ -719,8 +776,65 @@ impl Schedules {
         }
     }
 
+    /// Tell every client about session `id` (through the daemon's
+    /// `State::publish` once [`Self::set_publisher`] ran).
+    fn publish_session(&self, id: &str) {
+        if let Some(publish) = self.publisher.get() {
+            publish(id);
+        } else if let Ok(info) = self.sessions.get(id) {
+            let _ = self.updates.send(Push::Session(info));
+        }
+    }
+
+    /// Announce sessions a schedule starts with `publish` (the daemon's
+    /// `State::publish`, so the session list sees them at once).
+    pub fn set_publisher(&self, publish: Publisher) {
+        let _ = self.publisher.set(publish);
+    }
+
+    /// Run a [`Job::StartSession`] (blocking): the new session's id and
+    /// the run's outcome, or why it couldn't start.
+    fn start_session(
+        &self,
+        project_id: &str,
+        opts: vibe_core::CreateOpts,
+    ) -> Result<(String, Outcome), String> {
+        let info = self
+            .sessions
+            .create(project_id, opts)
+            .map_err(|e| format!("couldn't start the session: {e}"))?;
+        self.publish_session(&info.id);
+        let outcome = Outcome {
+            status: ScheduleRunStatus::Succeeded,
+            output: format!(
+                "Started a {} session on branch {}.",
+                info.agent, info.branch
+            ),
+            exit_code: None,
+        };
+        Ok((info.id, outcome))
+    }
+
     /// What to run for `s`, or why it can't run.
-    fn prepare(&self, s: &Schedule) -> Result<Spec, String> {
+    fn prepare(&self, s: &Schedule) -> Result<Prepared, String> {
+        if let Job::StartSession { prompt, agent } = &s.job {
+            let project_id = s
+                .project_id
+                .clone()
+                .ok_or("starting a session needs a project")?;
+            let opts = Box::new(vibe_core::CreateOpts {
+                agent: agent.clone(),
+                prompt: Some(prompt.clone()),
+                title: Some(s.name.clone()),
+                ..vibe_core::CreateOpts::default()
+            });
+            return Ok(Prepared::Session { project_id, opts });
+        }
+        self.prepare_process(s).map(Prepared::Process)
+    }
+
+    /// The process to run for a shell or Claude prompt job.
+    fn prepare_process(&self, s: &Schedule) -> Result<Spec, String> {
         let path = self.sessions.agent_path().map(|p| p.to_os_string());
         match &s.job {
             Job::Shell { command, cwd } => {
@@ -758,8 +872,23 @@ impl Schedules {
                     merge_stderr: false,
                 })
             }
+            Job::StartSession { .. } => Err("not a process job".into()),
         }
     }
+}
+
+/// Announces a session to every client (see [`Schedules::set_publisher`]).
+pub type Publisher = Box<dyn Fn(&str) + Send + Sync>;
+
+/// How a run's job is carried out.
+enum Prepared {
+    /// A process (shell, `claude -p`).
+    Process(Spec),
+    /// A Vibe session, as `ClientMsg::CreateSession` starts one.
+    Session {
+        project_id: String,
+        opts: Box<vibe_core::CreateOpts>,
+    },
 }
 
 /// `claude -p` for a prompt job: the answer as plain text on stdout, the
@@ -855,6 +984,7 @@ mod tests {
             status: ScheduleRunStatus::Succeeded,
             output: format!("run {id}\n"),
             exit_code: Some(0),
+            session_id: None,
         }
     }
 
@@ -898,6 +1028,14 @@ mod tests {
             },
             Job::ClaudePrompt {
                 prompt: "Summarize today's news.\nKeep it short.".into(),
+            },
+            Job::StartSession {
+                prompt: "Triage".into(),
+                agent: Some("claude".into()),
+            },
+            Job::StartSession {
+                prompt: "Triage".into(),
+                agent: None,
             },
         ];
         for (i, cadence) in cadences.iter().enumerate() {
@@ -1033,6 +1171,18 @@ mod tests {
         };
         assert!(validate(&s).unwrap_err().contains("absolute"));
         s.job = Job::ClaudePrompt { prompt: "".into() };
+        assert!(validate(&s).unwrap_err().contains("prompt"));
+        s.job = Job::StartSession {
+            prompt: "Triage".into(),
+            agent: None,
+        };
+        assert!(validate(&s).unwrap_err().contains("needs a project"));
+        s.project_id = Some("p".into());
+        assert_eq!(validate(&s), Ok(()));
+        s.job = Job::StartSession {
+            prompt: " ".into(),
+            agent: None,
+        };
         assert!(validate(&s).unwrap_err().contains("prompt"));
     }
 }

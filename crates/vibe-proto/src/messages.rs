@@ -3661,6 +3661,15 @@ pub enum Job {
     /// (the home folder when the schedule has no project), with the user's
     /// settings and MCP servers. Output is Claude's answer.
     ClaudePrompt { prompt: String },
+    /// Start a Vibe session in the schedule's project (required) with
+    /// `prompt` as its first prompt, the way [`ClientMsg::CreateSession`]
+    /// does; `agent` as there (`None`: the project's default agent). The
+    /// run records the session ([`ScheduleRun::session_id`]), which stays
+    /// open for the user to pick up (protocol 45).
+    StartSession {
+        prompt: String,
+        agent: Option<String>,
+    },
 }
 
 /// A recurring job, kept as `<state>/schedules/<id>.toml`.
@@ -3737,6 +3746,9 @@ pub struct ScheduleRun {
     pub output: String,
     /// The job's exit status, when it exited by itself.
     pub exit_code: Option<i32>,
+    /// The session a [`Job::StartSession`] run started (protocol 45).
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// A job of the host's scheduler that Vibe doesn't manage (a line of the

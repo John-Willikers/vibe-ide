@@ -96,7 +96,22 @@ pub fn job_label(job: &Job) -> &'static str {
     match job {
         Job::ClaudePrompt { .. } => "Claude prompt",
         Job::Shell { .. } => "Shell command",
+        Job::StartSession { .. } => "Start a session",
     }
+}
+
+/// The job's prompt or command, as the run history shows it.
+pub fn job_text(job: &Job) -> &str {
+    match job {
+        Job::ClaudePrompt { prompt } | Job::StartSession { prompt, .. } => prompt,
+        Job::Shell { command, .. } => command,
+    }
+}
+
+/// Whether the job only runs in a project (the builder then requires
+/// one; the daemon refuses it without).
+pub fn needs_project(job: &Job) -> bool {
+    matches!(job, Job::StartSession { .. })
 }
 
 /// A run's length: "4s", "2m 05s", "1h 03m"; `None` while running.
@@ -664,6 +679,7 @@ mod tests {
             status,
             output: String::new(),
             exit_code: None,
+            session_id: None,
         }
     }
 

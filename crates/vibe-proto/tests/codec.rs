@@ -705,6 +705,15 @@ fn client_samples() -> Vec<ClientMsg> {
                 ..schedule()
             },
         },
+        ClientMsg::UpsertSchedule {
+            schedule: Schedule {
+                job: Job::StartSession {
+                    prompt: "Triage the open bugs".into(),
+                    agent: Some("claude".into()),
+                },
+                ..schedule()
+            },
+        },
         ClientMsg::DeleteSchedule { id: "a1b2".into() },
         ClientMsg::RunScheduleNow {
             id: "a1b2".into(),
@@ -744,6 +753,7 @@ fn schedule_run(status: ScheduleRunStatus) -> ScheduleRun {
         status,
         output: "done\n".into(),
         exit_code: Some(0),
+        session_id: None,
     }
 }
 
@@ -1889,6 +1899,10 @@ fn server_samples() -> Vec<ServerMsg> {
         runs: vec![
             schedule_run(ScheduleRunStatus::TimedOut),
             schedule_run(ScheduleRunStatus::Skipped),
+            ScheduleRun {
+                session_id: Some("s-42".into()),
+                ..schedule_run(ScheduleRunStatus::Succeeded)
+            },
         ],
     });
     v.push(ServerMsg::ScheduleRunStarted(Box::new(schedule_run(
@@ -2359,8 +2373,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_44() {
-    assert_eq!(PROTOCOL_VERSION, 44);
+fn protocol_version_is_45() {
+    assert_eq!(PROTOCOL_VERSION, 45);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
