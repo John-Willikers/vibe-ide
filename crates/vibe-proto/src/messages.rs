@@ -2647,6 +2647,12 @@ pub enum SetupAction {
     /// [`group`](ReadinessItem::group) and requirement id
     /// (`RunSetupAction` refuses it).
     InstallPluginRequirement,
+    /// Linux: turn off ssh password (and keyboard-interactive) login with
+    /// a drop-in `/etc/ssh/sshd_config.d/00-vibe-no-passwords.conf`, in a
+    /// setup terminal (it asks for `sudo`). Refuses without an
+    /// `~/.ssh/authorized_keys`; never leaves a config that fails
+    /// `sshd -t` (protocol 43).
+    DisablePasswordLogin,
 }
 
 /// Where a run target's program runs.

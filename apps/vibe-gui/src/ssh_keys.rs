@@ -4,6 +4,8 @@
 //!
 //! - [`KeySetup::probe`]: does key login already work, and if not, which
 //!   auth methods does the server offer?
+//! - [`KeySetup::password_check`]: key login works; does the server still
+//!   take passwords (the "Password login is on" tip)?
 //! - [`KeySetup::ensure_key`]: the user's key (the first `IdentityFile`
 //!   with a `.pub`), or a new passphrase-less `~/.ssh/id_ed25519` made with
 //!   `ssh-keygen`. An existing key is never touched.
@@ -58,6 +60,16 @@ pub enum Probe {
         methods: AuthMethods,
         unsupported: Option<String>,
     },
+}
+
+/// What [`KeySetup::password_check`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordCheck {
+    /// What the server offers to a client that has not logged in yet.
+    pub methods: AuthMethods,
+    /// `uname -sr` on the server (`Linux 6.8.0-1012-aws`); empty when it
+    /// has no `uname`.
+    pub uname: String,
 }
 
 /// The user's key pair.
@@ -220,24 +232,7 @@ impl KeySetup {
         if first.code == Some(0) {
             return Ok(Probe::KeyWorks);
         }
-        // Ask for no auth at all: the server answers with its method list.
-        // Host keys aren't checked (or learned) here: nothing is sent.
-        let mut cmd = self.ssh_command();
-        cmd.args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "PreferredAuthentications=none",
-        ])
-        .args(["-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR"])
-        .args(["-o", "StrictHostKeyChecking=no"])
-        .arg("-o")
-        .arg(format!("UserKnownHostsFile={NULL_DEVICE}"))
-        .arg("-o")
-        .arg(format!("GlobalKnownHostsFile={NULL_DEVICE}"))
-        .args(["--", host, "true"]);
-        let out = self.run(cmd, &format!("ssh {host}"), cancel)?;
+        let out = self.no_auth(host, cancel)?;
         let Some(methods) = logic::parse_denied_methods(&out.stderr) else {
             let reason = match logic::last_line(&first.stderr) {
                 "" => logic::last_line(&out.stderr).to_string(),
@@ -263,6 +258,53 @@ impl KeySetup {
             methods,
             unsupported,
         })
+    }
+
+    /// Ask for no auth at all: the server answers with its method list
+    /// (stderr's `Permission denied (...)`). Host keys aren't checked (or
+    /// learned) here: nothing is sent.
+    fn no_auth(&self, host: &str, cancel: &AtomicBool) -> Result<ShellOutput> {
+        let mut cmd = self.ssh_command();
+        cmd.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PreferredAuthentications=none",
+        ])
+        .args(["-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR"])
+        .args(["-o", "StrictHostKeyChecking=no"])
+        .arg("-o")
+        .arg(format!("UserKnownHostsFile={NULL_DEVICE}"))
+        .arg("-o")
+        .arg(format!("GlobalKnownHostsFile={NULL_DEVICE}"))
+        .args(["--", host, "true"]);
+        self.run(cmd, &format!("ssh {host}"), cancel)
+    }
+
+    /// On a host key login works on: does the server still take
+    /// passwords, and what is it (`uname -sr`)? `None` when key login
+    /// fails or the server's method list can't be read. Needs no root.
+    pub fn password_check(&self, host: &str, cancel: &AtomicBool) -> Result<Option<PasswordCheck>> {
+        let mut cmd = self.ssh_command();
+        cmd.args(SSH_OPTIONS).args(["--", host, "uname -sr"]);
+        let uname = self.run(cmd, &format!("ssh {host}"), cancel)?;
+        // 255: ssh itself failed (no key login). Anything else logged in;
+        // a failing `uname` is a server without one (Windows).
+        if uname.code == Some(255) || uname.code.is_none() {
+            return Ok(None);
+        }
+        let out = self.no_auth(host, cancel)?;
+        Ok(
+            logic::parse_denied_methods(&out.stderr).map(|methods| PasswordCheck {
+                methods,
+                uname: if uname.code == Some(0) {
+                    uname.stdout.trim().to_string()
+                } else {
+                    String::new()
+                },
+            }),
+        )
     }
 
     /// The default key (no host config): see [`KeySetup::ensure_key_for`].
@@ -780,6 +822,11 @@ pub fn probe(host: &str, cancel: &AtomicBool) -> Result<Probe> {
     KeySetup::system()?.probe(host, cancel)
 }
 
+/// [`KeySetup::password_check`] with the system's ssh.
+pub fn password_check(host: &str, cancel: &AtomicBool) -> Result<Option<PasswordCheck>> {
+    KeySetup::system()?.password_check(host, cancel)
+}
+
 /// [`KeySetup::ensure_key`] with the system's ssh-keygen and home dir.
 pub fn ensure_key(cancel: &AtomicBool) -> Result<KeyInfo> {
     KeySetup::system()?.ensure_key(cancel)
@@ -991,5 +1038,52 @@ mod tests {
         assert!(matches!(err, KeySetupError::ProxyUnsupported(_)), "{err}");
         assert!(err.to_string().contains("ssh-copy-id jumped"));
         assert!(!dir.path().join(".ssh").exists(), "no key made for it");
+    }
+
+    /// A fake `ssh`: key login works unless `no-key` exists; the no-auth
+    /// login lists the methods in `methods`; `uname -sr` prints `uname`
+    /// (exits 127 without it, like a Windows server).
+    const FAKE_SSH: &str = r#"#!/bin/sh
+d="$(dirname "$0")"
+case "$*" in
+  *PreferredAuthentications=none*)
+    echo "me@box: Permission denied ($(cat "$d/methods"))." >&2; exit 255 ;;
+  *"uname -sr"*)
+    [ -f "$d/no-key" ] && { echo "me@box: Permission denied (publickey)." >&2; exit 255; }
+    [ -f "$d/uname" ] || { echo "'uname' is not recognized" >&2; exit 127; }
+    cat "$d/uname" ;;
+  *) exit 2 ;;
+esac
+"#;
+
+    #[test]
+    fn password_check_reads_the_method_list_and_the_os() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, FAKE_SSH).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ks = setup(dir.path());
+        ks.ssh = ssh.into();
+        let no = AtomicBool::new(false);
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+
+        write("methods", "publickey,password");
+        write("uname", "Linux 6.8.0-1012-aws\n");
+        let c = ks.password_check("box", &no).unwrap().unwrap();
+        assert!(c.methods.password && c.methods.publickey);
+        assert_eq!(c.uname, "Linux 6.8.0-1012-aws");
+
+        write("methods", "publickey");
+        let c = ks.password_check("box", &no).unwrap().unwrap();
+        assert!(!c.methods.can_install());
+
+        std::fs::remove_file(dir.path().join("uname")).unwrap();
+        let c = ks.password_check("box", &no).unwrap().unwrap();
+        assert_eq!(c.uname, "");
+
+        // Key login fails: nothing to say.
+        write("no-key", "");
+        assert_eq!(ks.password_check("box", &no).unwrap(), None);
     }
 }

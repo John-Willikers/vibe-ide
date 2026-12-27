@@ -1,7 +1,8 @@
 //! Server setup end to end: an in-process `vibed` whose agent `PATH` holds
 //! a fake `claude` and a fake `gh`, and a client that checks readiness,
 //! logs in to Claude Code through a setup terminal and connects GitHub
-//! with the device flow. Nothing here talks to Anthropic or GitHub.
+//! with the device flow; and the password-off script against a fake
+//! `/etc/ssh`, `sudo` and `sshd`. Nothing here talks to Anthropic or GitHub.
 #![cfg(unix)] // drives `sh` scripts; see local.rs for Windows
 
 use std::os::unix::fs::PermissionsExt;
@@ -64,6 +65,61 @@ case "$1 $2" in
 esac
 "#;
 
+/// The daemon's `sudo`: always refuses (so the password-off script run
+/// through the daemon can never touch the real `/etc/ssh`).
+const REFUSING_SUDO: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/../sudo.log"
+echo "sudo: a password is required" >&2
+exit 1
+"#;
+
+/// The script tests' `sudo`: runs the command (and logs it). Fails like a
+/// wrong password while `sudo-fails` exists; `tee` writes half a file and
+/// fails while `tee-fails` exists.
+const FAKE_SUDO: &str = r#"#!/bin/sh
+d="$(dirname "$0")/.."
+echo "$*" >> "$d/sudo.log"
+if [ -f "$d/sudo-fails" ]; then echo "sudo: a password is required" >&2; exit 1; fi
+[ "$1" = -v ] && exit 0
+if [ "$1" = tee ] && [ -f "$d/tee-fails" ]; then
+  echo "PasswordAuth" > "$2"; echo "tee: No space left on device" >&2; exit 1
+fi
+exec "$@"
+"#;
+
+/// `sshd -t` fails while `sshd-rejects-dropin` exists and the drop-in is
+/// there; `sshd -T` says password login is off when the drop-in is there,
+/// unless `sshd-keeps-passwords` exists.
+const FAKE_SSHD: &str = r#"#!/bin/sh
+d="$(dirname "$0")/.."
+dropin="$VIBE_SSHD_DIR/sshd_config.d/00-vibe-no-passwords.conf"
+case "$1" in
+  -t)
+    if [ -f "$d/sshd-rejects-dropin" ] && [ -f "$dropin" ]; then
+      echo "$dropin line 3: Bad configuration option" >&2; exit 255
+    fi ;;
+  -T)
+    if [ -f "$dropin" ] && [ ! -f "$d/sshd-keeps-passwords" ]; then
+      echo "passwordauthentication no"
+    else
+      echo "passwordauthentication yes"
+    fi
+    echo "kbdinteractiveauthentication no" ;;
+  *) echo "fake sshd: unexpected $*" >&2; exit 2 ;;
+esac
+"#;
+
+/// Only the `sshd` unit exists (RHEL-style naming).
+const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/../systemctl.log"
+[ "$*" = "reload sshd" ]
+"#;
+
+fn write_exe(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 struct Fixture {
     tmp: TempDir,
     sock: PathBuf,
@@ -90,10 +146,12 @@ impl Fixture {
             ),
         )
         .unwrap();
-        for (name, script) in [("claude", FAKE_CLAUDE), ("gh", FAKE_GH)] {
-            std::fs::write(bin.join(name), script).unwrap();
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
+        for (name, script) in [
+            ("claude", FAKE_CLAUDE),
+            ("gh", FAKE_GH),
+            ("sudo", REFUSING_SUDO),
+        ] {
+            write_exe(&bin.join(name), script);
         }
         let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .unwrap();
@@ -373,4 +431,199 @@ async fn github_device_login_and_logout() {
         other => panic!("{other:?}"),
     }
     f.shutdown().await;
+}
+
+/// Through the daemon: `DisablePasswordLogin` starts the script in a setup
+/// terminal. Its `sudo` refuses (a wrong password), so the script stops
+/// right there, with or without a key in this user's real
+/// `authorized_keys`, and changes nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disable_password_login_runs_in_a_setup_terminal() {
+    let f = Fixture::start().await;
+    let (c, mut ev) = f.client().await;
+    let tool = match c
+        .request(ClientMsg::RunSetupAction {
+            action: SetupAction::DisablePasswordLogin,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ToolStarted(t) => t,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(tool.title, "Turn off password login");
+    assert!(tool.command.starts_with("sh -c"), "{}", tool.command);
+    let id = tool.id.clone();
+    let code = match tool.status {
+        SessionStatus::Exited { code } => code,
+        _ => {
+            next(&mut ev, |m| match m {
+                ServerMsg::ToolUpdated(t) if t.id == id => match t.status {
+                    SessionStatus::Exited { code } => Some(code),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .await
+        }
+    };
+    assert_eq!(code, Some(1));
+    // At most `sudo -v`, never a write.
+    let sudo = std::fs::read_to_string(f.tmp.path().join("sudo.log")).unwrap_or_default();
+    assert!(sudo.is_empty() || sudo == "-v\n", "{sudo}");
+    f.shutdown().await;
+}
+
+/// A fake `/etc/ssh`, `authorized_keys`, `sudo`, `sshd` and `systemctl`
+/// for the password-off script, which runs with them in its own
+/// environment (nothing process-wide).
+struct ScriptBox {
+    dir: TempDir,
+}
+
+impl ScriptBox {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(dir.path().join("etc-ssh")).unwrap();
+        for (name, script) in [
+            ("sudo", FAKE_SUDO),
+            ("sshd", FAKE_SSHD),
+            ("systemctl", FAKE_SYSTEMCTL),
+        ] {
+            write_exe(&bin.join(name), script);
+        }
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn etc(&self) -> PathBuf {
+        self.path("etc-ssh")
+    }
+
+    fn dropin(&self) -> PathBuf {
+        self.etc().join("sshd_config.d/00-vibe-no-passwords.conf")
+    }
+
+    fn touch(&self, name: &str) {
+        std::fs::write(self.path(name), "").unwrap();
+    }
+
+    fn rm(&self, name: &str) {
+        std::fs::remove_file(self.path(name)).unwrap();
+    }
+
+    fn log(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    /// Run the script: its exit code and stderr.
+    fn run(&self) -> (Option<i32>, String) {
+        let path = std::env::join_paths([
+            self.path("bin").as_path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(vibed::DISABLE_PASSWORD_LOGIN)
+            .env("PATH", path)
+            .env("HOME", self.dir.path())
+            .env("VIBE_SSHD_DIR", self.etc())
+            .env("VIBE_AUTHORIZED_KEYS", self.path("authorized_keys"))
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+/// The guarded password-off script: it refuses without a key, when sudo
+/// fails and without the `Include` line; takes its drop-in back out when
+/// writing it fails, `sshd -t` fails or passwords stay on; and otherwise
+/// writes it and reloads ssh.
+#[test]
+fn disable_password_login_is_guarded() {
+    let b = ScriptBox::new();
+    let keys = b.path("authorized_keys");
+    let main_conf = b.etc().join("sshd_config");
+
+    // No authorized key: refused before sudo is ever asked.
+    let (code, err) = b.run();
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("has no key in it"), "{err}");
+    std::fs::write(&keys, "# only a comment\n\n").unwrap();
+    assert_eq!(b.run().0, Some(1));
+    assert_eq!(b.log("sudo.log"), "", "sudo ran without a key");
+    assert!(!b.dropin().exists());
+
+    // sudo fails (wrong password): said so, not "no Include line".
+    std::fs::write(&keys, "ssh-ed25519 AAAAC3Nza me@pc\n").unwrap();
+    b.touch("sudo-fails");
+    let (code, err) = b.run();
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("sudo failed"), "{err}");
+    assert!(!err.contains("Include"), "{err}");
+    b.rm("sudo-fails");
+
+    // sshd_config doesn't include the drop-in folder: manual steps,
+    // nothing written.
+    std::fs::write(&main_conf, "Port 22\nPasswordAuthentication yes\n").unwrap();
+    let (code, err) = b.run();
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("no 'Include"), "{err}");
+    assert!(!b.etc().join("sshd_config.d").exists());
+
+    // Writing the drop-in fails halfway: the partial file goes.
+    let main = "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n";
+    std::fs::write(&main_conf, main).unwrap();
+    b.touch("tee-fails");
+    let (code, err) = b.run();
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("could not write"), "{err}");
+    assert!(
+        !b.dropin().exists(),
+        "a half-written drop-in was left behind"
+    );
+    b.rm("tee-fails");
+
+    // `sshd -t` fails with the drop-in: it is removed again.
+    b.touch("sshd-rejects-dropin");
+    assert_eq!(b.run().0, Some(1));
+    assert!(!b.dropin().exists(), "a failing drop-in was left behind");
+    b.rm("sshd-rejects-dropin");
+
+    // Something read earlier keeps passwords on: removed again too.
+    b.touch("sshd-keeps-passwords");
+    assert_eq!(b.run().0, Some(1));
+    assert!(!b.dropin().exists());
+    b.rm("sshd-keeps-passwords");
+    assert_eq!(b.log("systemctl.log"), "", "reloaded a rejected config");
+
+    // All good: the drop-in stays and ssh is reloaded (`ssh` has no unit
+    // here, so `sshd`).
+    let _ = std::fs::remove_file(b.path("sudo.log"));
+    let (code, err) = b.run();
+    assert_eq!(code, Some(0), "{err}");
+    let conf = std::fs::read_to_string(b.dropin()).unwrap();
+    assert!(conf.contains("\nPasswordAuthentication no\n"), "{conf}");
+    assert!(
+        conf.contains("\nKbdInteractiveAuthentication no\n"),
+        "{conf}"
+    );
+    assert_eq!(b.log("systemctl.log"), "reload ssh\nreload sshd\n");
+    let sudo = b.log("sudo.log");
+    assert!(sudo.starts_with("-v\n"), "{sudo}");
+    assert!(sudo.contains("sshd -t\n"), "{sudo}");
+    assert!(!sudo.contains("restart"), "{sudo}");
+    // The main config is never edited.
+    assert_eq!(std::fs::read_to_string(&main_conf).unwrap(), main);
 }

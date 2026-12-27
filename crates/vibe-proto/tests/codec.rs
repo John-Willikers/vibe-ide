@@ -421,6 +421,9 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::RunSetupAction {
             action: SetupAction::LoginClaudeConsole,
         },
+        ClientMsg::RunSetupAction {
+            action: SetupAction::DisablePasswordLogin,
+        },
         ClientMsg::StopTool {
             id: "tool-1a2b".into(),
         },
@@ -2222,8 +2225,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_42() {
-    assert_eq!(PROTOCOL_VERSION, 42);
+fn protocol_version_is_43() {
+    assert_eq!(PROTOCOL_VERSION, 43);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
@@ -2344,4 +2347,20 @@ fn feedback_kinds_parse_label_and_prefix() {
     assert_eq!(FeedbackKind::parse("question"), None);
     assert_eq!(FeedbackKind::Feature.label(), "enhancement");
     assert_eq!(FeedbackKind::Bug.title_prefix(), "[Bug]");
+}
+
+/// `SetupAction` is append-only: `DisablePasswordLogin` (protocol 43)
+/// came after `InstallPluginRequirement`, so older actions keep their
+/// wire indices.
+#[test]
+fn disable_password_login_is_appended() {
+    let index = |a: SetupAction| postcard::to_stdvec(&a).unwrap();
+    assert_eq!(index(SetupAction::InstallClaude), [0]);
+    assert_eq!(index(SetupAction::InstallPluginRequirement), [11]);
+    assert_eq!(index(SetupAction::DisablePasswordLogin), [12]);
+    let bytes = index(SetupAction::DisablePasswordLogin);
+    assert_eq!(
+        postcard::from_bytes::<SetupAction>(&bytes).unwrap(),
+        SetupAction::DisablePasswordLogin
+    );
 }
