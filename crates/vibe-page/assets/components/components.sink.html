@@ -85,3 +85,56 @@ A handful of <code>v-*</code> tags for everything plain HTML can't say: page hea
 <v-badge tone="muted" variant="outline"><v-icon name="external" size="lg" tone="accent"></v-icon> external</v-badge></p>
 <p>An unknown name renders nothing: [<v-icon name="no-such-icon"></v-icon>].</p>
 </v-section>
+
+<v-section title="Data display" icon="chart">
+<h3>Stats</h3>
+<v-stats>
+<v-stat label="Revenue" value="$48,210" delta="+12.4%" icon="trending-up" tone="ok">vs last month</v-stat>
+<v-stat label="Users" value="12,840" delta="+3.1%" icon="users"></v-stat>
+<v-stat label="p95 latency" value="182" unit="ms" delta="-8%" icon="clock" tone="info"></v-stat>
+<v-stat label="Errors" value="0.42" unit="%" delta="+0.1%" icon="bug" tone="bad"></v-stat>
+</v-stats>
+<h3>Key and value</h3>
+<v-split>
+<v-kv>
+<v-kv-item key="Branch" value="main"></v-kv-item>
+<v-kv-item key="Commit"><code>8e8577c</code></v-kv-item>
+<v-kv-item key="Duration" value="4m 12s"></v-kv-item>
+</v-kv>
+<v-kv size="sm">
+<dt>Region</dt><dd>eu-west-1</dd>
+<dt>Nodes</dt><dd>12</dd>
+<dt>Status</dt><dd><v-badge tone="ok" pill>healthy</v-badge></dd>
+</v-kv>
+</v-split>
+<h3>Progress and rings</h3>
+<v-progress value="72" label="Migration"></v-progress>
+<v-progress value="38" max="50" label="Tickets closed" tone="ok" size="lg">12 to go</v-progress>
+<v-progress value="91" label="Disk" tone="bad" size="sm"></v-progress>
+<p><v-ring value="72" label="Coverage"></v-ring> <v-ring value="9" max="12" label="Checks passing" tone="ok"></v-ring> <v-ring value="15" label="Budget used" tone="warn" size="sm"></v-ring> <v-ring value="98" label="Uptime" tone="info" size="lg"></v-ring></p>
+<h3>Steps</h3>
+<v-steps current="3">
+<v-step title="Plan">Scope agreed</v-step>
+<v-step title="Build">Code merged</v-step>
+<v-step title="Test">Running now</v-step>
+<v-step title="Ship"></v-step>
+</v-steps>
+<h3>Timeline</h3>
+<v-timeline>
+<v-event when="09:12" title="Deploy started" icon="rocket">Version 2.4.0 rolled out to the canary.</v-event>
+<v-event when="09:20" title="Error spike" tone="bad" icon="alert">5xx rate hit 4% on the canary.</v-event>
+<v-event when="09:24" title="Rolled back" tone="warn">Traffic moved back to 2.3.9.</v-event>
+<v-event when="10:05" title="Fixed and shipped" tone="ok" icon="check">2.4.1 is live everywhere.</v-event>
+</v-timeline>
+<h3>Checklist and compare</h3>
+<v-checklist title="Release checklist">
+<li done>Changelog written</li>
+<li done>Tests green</li>
+<li>Docs updated</li>
+<li>Announce it</li>
+</v-checklist>
+<v-compare>
+<v-card title="Postgres" icon="database" tone="info"><ul><li>Joins and transactions</li><li>Mature tooling</li></ul></v-card>
+<v-card title="DynamoDB" icon="cloud" tone="warn"><ul><li>Scales without tuning</li><li>Pay per request</li></ul></v-card>
+</v-compare>
+</v-section>

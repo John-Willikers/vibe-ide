@@ -23,6 +23,19 @@ pub const TAGS: &[&str] = &[
     "v-avatars",
     "v-tooltip",
     "v-button",
+    // Data display.
+    "v-stats",
+    "v-stat",
+    "v-kv",
+    "v-kv-item",
+    "v-progress",
+    "v-ring",
+    "v-steps",
+    "v-step",
+    "v-timeline",
+    "v-event",
+    "v-checklist",
+    "v-compare",
 ];
 
 /// The attributes the module adds, per tag (`"*"`: every tag). `title` is
@@ -41,6 +54,14 @@ pub const ATTRIBUTES: &[(&str, &[&str])] = &[
     ("v-avatar", &["name"]),
     ("v-tooltip", &["tip"]),
     ("v-button", &["href", "variant"]),
+    ("v-stat", &["label", "value", "unit", "delta", "icon"]),
+    ("v-kv-item", &["key", "value"]),
+    ("v-progress", &["value", "max", "label"]),
+    ("v-ring", &["value", "max", "label"]),
+    ("v-steps", &["current"]),
+    ("v-event", &["when", "icon"]),
+    // Checklist items (`<v-checklist><li done>`).
+    ("li", &["done"]),
 ];
 
 /// Markdown hook (registered in [`MODULES`](crate::MODULES)); passes the

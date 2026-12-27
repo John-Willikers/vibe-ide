@@ -351,6 +351,7 @@
 
   /* Fills a v-delta (or a fresh one) showing value. */
   function delta(d, value, invert) {
+    V.once(d, 'delta'); // a delta made here is never enhanced again
     var dir = trend(value);
     var good = invert ? -dir : dir;
     d.setAttribute('data-trend', dir > 0 ? 'up' : dir < 0 ? 'down' : 'flat');
@@ -424,5 +425,265 @@
     a.href = href;
     if (/^(https?:)?\/\//i.test(href)) a.setAttribute('data-external', '');
     b.appendChild(a);
+  });
+
+  /* ---------- Data display ---------- */
+
+  function clamp01(x) {
+    return x < 0 ? 0 : x > 1 ? 1 : x;
+  }
+
+  function num(v, fallback) {
+    var n = parseFloat(String(v).replace(/[,\s]/g, ''));
+    return isFinite(n) ? n : fallback;
+  }
+
+  function easeOut(t) {
+    return 1 - Math.pow(1 - t, 3);
+  }
+
+  /* Calls step(eased 0..1) every frame for ms, then step(1). */
+  function tween(ms, step) {
+    var raf = window.requestAnimationFrame;
+    if (!raf) return step(1);
+    var start = null;
+    raf(function frame(now) {
+      if (start == null) start = now;
+      var t = Math.min(1, (now - start) / ms);
+      step(easeOut(t));
+      if (t < 1) raf(frame);
+    });
+  }
+
+  /* Counts the number inside text ("$1,234.5k") up from zero. */
+  function countUp(node, text) {
+    var m = /^(\D*?)(\d[\d,]*(?:\.\d+)?|\.\d+)(.*)$/.exec(text);
+    if (!m || !V.motion(node)) {
+      node.textContent = text;
+      return;
+    }
+    var target = parseFloat(m[2].replace(/,/g, ''));
+    var decimals = (m[2].split('.')[1] || '').length;
+    var commas = m[2].indexOf(',') >= 0;
+    node.textContent = m[1] + (0).toFixed(decimals) + m[3];
+    visible(node, function () {
+      tween(1200, function (p) {
+        var v = (target * p).toFixed(decimals);
+        if (commas) v = v.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+        node.textContent = p >= 1 ? text : m[1] + v + m[3];
+      });
+    });
+  }
+
+  register('stat', 'v-stat', function (s) {
+    var label = attr(s, 'label');
+    var value = attr(s, 'value');
+    var unit = attr(s, 'unit');
+    var d = attr(s, 'delta');
+    var note = moveKids(s, el('span', 'v-stat-note'));
+    var head = el('div', 'v-stat-head');
+    var chip = iconChip(s);
+    if (label) head.appendChild(el('span', 'v-stat-label', label));
+    if (chip) head.appendChild(chip);
+    s.appendChild(head);
+    var line = el('div', 'v-stat-line');
+    var big = el('span', 'v-stat-value');
+    line.appendChild(big);
+    if (unit) line.appendChild(el('span', 'v-stat-unit', unit));
+    s.appendChild(line);
+    var foot = el('div', 'v-stat-foot');
+    if (d) foot.appendChild(delta(el('v-delta'), d, false));
+    if (note.textContent.trim() || note.children.length) foot.appendChild(note);
+    if (foot.firstChild) s.appendChild(foot);
+    countUp(big, value);
+  });
+
+  register('stats', 'v-stats', function (g) {
+    g.setAttribute('role', 'list');
+    kids(g).forEach(function (k) {
+      k.setAttribute('role', 'listitem');
+    });
+  });
+
+  register('kv-item', 'v-kv-item', function (i) {
+    var key = attr(i, 'key');
+    var value = i.getAttribute('value');
+    var v = el('span', 'v-kv-value');
+    if (value != null) v.textContent = value;
+    moveKids(i, v);
+    i.appendChild(el('span', 'v-kv-key', key));
+    i.appendChild(v);
+  });
+
+  register('kv', 'v-kv', function () {});
+
+  /* Sets up a one-time fill: el gets --v-fill (0..1) when it shows up. */
+  function fillOnView(e, ratio, apply) {
+    if (!V.motion(e)) return apply(ratio);
+    apply(0);
+    visible(e, function () {
+      // Next frame, so the zero state paints and the transition runs.
+      (window.requestAnimationFrame || setTimeout)(function () {
+        apply(ratio);
+      });
+    });
+  }
+
+  function ratioOf(e) {
+    var max = num(attr(e, 'max'), 100) || 100;
+    var value = num(attr(e, 'value'), 0);
+    return { value: value, max: max, ratio: clamp01(value / max) };
+  }
+
+  function percent(r) {
+    return r.max === 100 ? Math.round(r.value) + '%' : r.value + ' / ' + r.max;
+  }
+
+  register('progress', 'v-progress', function (p) {
+    var r = ratioOf(p);
+    var label = attr(p, 'label');
+    var extra = moveKids(p, el('span', 'v-progress-note'));
+    var head = el('div', 'v-progress-head');
+    head.appendChild(el('span', 'v-progress-label', label));
+    head.appendChild(el('span', 'v-progress-value', percent(r)));
+    var track = el('div', 'v-progress-track');
+    var bar = el('div', 'v-progress-bar');
+    track.appendChild(bar);
+    p.appendChild(head);
+    p.appendChild(track);
+    if (extra.textContent.trim()) p.appendChild(extra);
+    p.setAttribute('role', 'progressbar');
+    p.setAttribute('aria-valuenow', String(r.value));
+    p.setAttribute('aria-valuemax', String(r.max));
+    if (label) p.setAttribute('aria-label', label);
+    fillOnView(p, r.ratio, function (x) {
+      bar.style.transform = 'scaleX(' + x + ')';
+    });
+  });
+
+  register('ring', 'v-ring', function (g) {
+    var r = ratioOf(g);
+    var label = attr(g, 'label');
+    var extra = moveKids(g, el('span', 'v-ring-note'));
+    var C = 2 * Math.PI * 42;
+    var svg = document.createElementNS(SVGNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 100 100');
+    svg.setAttribute('class', 'v-ring-svg');
+    svg.setAttribute('aria-hidden', 'true');
+    function circle(cls) {
+      var c = document.createElementNS(SVGNS, 'circle');
+      c.setAttribute('cx', '50');
+      c.setAttribute('cy', '50');
+      c.setAttribute('r', '42');
+      c.setAttribute('class', cls);
+      svg.appendChild(c);
+      return c;
+    }
+    circle('v-ring-track');
+    var arc = circle('v-ring-arc');
+    arc.style.strokeDasharray = C.toFixed(2);
+    var box = el('div', 'v-ring-box');
+    box.appendChild(svg);
+    var mid = el('div', 'v-ring-mid');
+    var val = el('span', 'v-ring-value');
+    mid.appendChild(val);
+    box.appendChild(mid);
+    g.appendChild(box);
+    if (label) g.appendChild(el('div', 'v-ring-label', label));
+    if (extra.textContent.trim()) g.appendChild(extra);
+    g.setAttribute('role', 'img');
+    g.setAttribute('aria-label', (label ? label + ': ' : '') + percent(r));
+    countUp(val, r.max === 100 ? Math.round(r.value) + '%' : Math.round(r.ratio * 100) + '%');
+    fillOnView(g, r.ratio, function (x) {
+      arc.style.strokeDashoffset = (C * (1 - x)).toFixed(2);
+    });
+  });
+
+  register('steps', 'v-steps', function (s) {
+    var steps = kids(s).filter(function (k) {
+      return isTag(k, 'v-step');
+    });
+    var current = Math.round(num(attr(s, 'current'), 0));
+    s.setAttribute('role', 'list');
+    steps.forEach(function (st, i) {
+      var n = i + 1;
+      var state = n < current ? 'done' : n === current ? 'current' : 'todo';
+      st.setAttribute('data-state', state);
+      st.setAttribute('role', 'listitem');
+      if (state === 'current') st.setAttribute('aria-current', 'step');
+      var title = takeTitle(st);
+      var body = moveKids(st, el('div', 'v-step-body'));
+      var dot = el('span', 'v-step-dot');
+      var check = state === 'done' ? V.icon('check') : null;
+      if (check) dot.appendChild(check);
+      else dot.textContent = String(n);
+      st.appendChild(dot);
+      var text = el('div', 'v-step-text');
+      if (title) text.appendChild(el('div', 'v-step-title', title));
+      if (body.textContent.trim() || body.children.length) text.appendChild(body);
+      st.appendChild(text);
+    });
+  });
+
+  register('timeline', 'v-timeline', function (t) {
+    t.setAttribute('role', 'list');
+    if (!V.motion(t)) return;
+    t.classList.add('v-draw');
+    visible(t, function () {
+      t.classList.add('v-drawn');
+    });
+  });
+
+  register('event', 'v-event', function (e) {
+    var title = takeTitle(e);
+    var when = attr(e, 'when');
+    var body = moveKids(e, el('div', 'v-event-body'));
+    e.setAttribute('role', 'listitem');
+    var dot = el('span', 'v-event-dot');
+    var svg = V.icon(attr(e, 'icon'));
+    if (svg) {
+      dot.appendChild(svg);
+      dot.classList.add('v-has-icon');
+    }
+    e.appendChild(dot);
+    var text = el('div', 'v-event-text');
+    if (when) text.appendChild(el('div', 'v-event-when', when));
+    if (title) text.appendChild(el('div', 'v-event-title', title));
+    if (body.textContent.trim() || body.children.length) text.appendChild(body);
+    e.appendChild(text);
+  });
+
+  register('checklist', 'v-checklist', function (c) {
+    var items = V.all(c, 'li');
+    var done = 0;
+    items.forEach(function (li) {
+      var on = li.hasAttribute('done');
+      if (on) done++;
+      li.classList.add('v-check-item');
+      var box = el('span', 'v-check-box');
+      var svg = on ? V.icon('check') : null;
+      if (svg) box.appendChild(svg);
+      li.insertBefore(box, li.firstChild);
+    });
+    var head = el('div', 'v-checklist-head');
+    head.appendChild(el('span', 'v-checklist-title', takeTitle(c) || 'Checklist'));
+    head.appendChild(el('span', 'v-checklist-count', done + ' / ' + items.length));
+    var track = el('div', 'v-checklist-track');
+    var bar = el('div', 'v-checklist-bar');
+    track.appendChild(bar);
+    head.appendChild(track);
+    c.insertBefore(head, c.firstChild);
+    if (items.length && done === items.length) c.setAttribute('data-complete', '');
+    fillOnView(c, items.length ? done / items.length : 0, function (x) {
+      bar.style.transform = 'scaleX(' + x + ')';
+    });
+  });
+
+  register('compare', 'v-compare', function (c) {
+    var cards = kids(c);
+    if (cards.length < 2) return;
+    var vs = el('span', 'v-vs', 'vs');
+    vs.setAttribute('aria-hidden', 'true');
+    c.insertBefore(vs, cards[1]);
   });
 })();
