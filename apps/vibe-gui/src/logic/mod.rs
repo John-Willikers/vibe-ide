@@ -10,7 +10,7 @@
 //! and Settings → Usage), [`session_plan`] (a session's Plan tab), [`claude`]
 //! (Settings → Claude), [`plugins`] (Settings → Plugins), [`sysstats`]
 //! (the system-resources pill), [`follow`] (Follow mode), [`feedback`]
-//! (the Send feedback view).
+//! (the Send feedback view), [`schedules`] (the Schedules panel).
 
 pub mod actions;
 pub mod agents;
@@ -29,6 +29,7 @@ pub mod merge;
 pub mod plan;
 pub mod plugins;
 pub mod run;
+pub mod schedules;
 pub mod session_plan;
 pub mod sessions;
 pub mod setup;
