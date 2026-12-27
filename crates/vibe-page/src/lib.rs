@@ -14,6 +14,7 @@ pub mod sanitize;
 pub mod theme;
 
 pub use extract::{extract_fragment, text_preview};
+pub use markdown::from_markdown;
 pub use modules::{MODULES, Module};
 pub use render::{assembled_css, assembled_js, render};
 pub use sanitize::sanitize;
