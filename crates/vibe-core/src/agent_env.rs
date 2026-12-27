@@ -377,6 +377,32 @@ pub fn find_in_path(command: &str, path: &OsStr) -> Option<PathBuf> {
     find_in_path_with(command, path, pathext.as_deref())
 }
 
+/// Where [`find_command`] looks: `agent_path`, then [`common_bin_dirs`]
+/// (existing or not), then on Windows the registry `Path` read afresh, so
+/// a tool installed after the daemon started is found without a restart.
+/// Duplicates and empty entries are dropped.
+pub fn command_search_path(agent_path: &OsStr) -> OsString {
+    #[allow(unused_mut)]
+    let mut extras = common_bin_dirs();
+    #[cfg(windows)]
+    if let Some(fresh) = registry_path() {
+        extras.extend(std::env::split_paths(&fresh));
+    }
+    search_path_with(agent_path, &extras)
+}
+
+/// `agent_path`, then `extras` not already in it.
+fn search_path_with(agent_path: &OsStr, extras: &[PathBuf]) -> OsString {
+    merge_paths(Some(agent_path), None, extras)
+}
+
+/// `command` looked up in [`command_search_path`]`(agent_path)`: how
+/// sessions, Claude config (MCP servers, plugins, marketplaces) and the
+/// Setup page all find a tool, so they agree on what is installed.
+pub fn find_command(command: &str, agent_path: &OsStr) -> Option<PathBuf> {
+    find_in_path(command, &command_search_path(agent_path))
+}
+
 /// Windows' default `PATHEXT`.
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
@@ -559,6 +585,53 @@ mod tests {
         assert_eq!(
             find_in_path_with(r"C:\tools\x.exe", &path, ext),
             Some(PathBuf::from(r"C:\tools\x.exe"))
+        );
+    }
+
+    #[test]
+    fn search_path_adds_bin_dirs_after_the_agent_path() {
+        let bin = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // Installed by hand into a common bin dir the agent PATH lacks.
+        std::fs::write(bin.path().join("claude.exe"), "").unwrap();
+        let agent = std::env::join_paths([elsewhere.path()]).unwrap();
+        let path = search_path_with(&agent, &[bin.path().to_path_buf()]);
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            [elsewhere.path(), bin.path()]
+        );
+        assert_eq!(
+            find_in_path_with("claude", &path, Some(DEFAULT_PATHEXT)),
+            Some(bin.path().join("claude.exe"))
+        );
+        // On neither: not found.
+        let only_agent = search_path_with(&agent, &[]);
+        assert_eq!(
+            find_in_path_with("claude", &only_agent, Some(DEFAULT_PATHEXT)),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_command_searches_common_bin_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let exe = bin.path().join("claude");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = search_path_with(OsStr::new("/nonexistent"), &[bin.path().to_path_buf()]);
+        assert_eq!(find_in_path("claude", &path), Some(exe));
+        // The real lookup always includes the common dirs.
+        let real = command_search_path(OsStr::new("/nonexistent"));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&real).collect();
+        assert_eq!(dirs[0], PathBuf::from("/nonexistent"));
+        for d in common_bin_dirs() {
+            assert!(dirs.contains(&d), "{} missing", d.display());
+        }
+        assert_eq!(
+            find_command("vibe-surely-not-installed", OsStr::new("/nonexistent")),
+            None
         );
     }
 
