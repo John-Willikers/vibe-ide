@@ -2,7 +2,10 @@
 //! (protocol 43). "Latest results" has a card per schedule (its cadence,
 //! last run and the first lines of its output); a card opens the run
 //! history with each run's full output. "New" opens the builder
-//! ([`builder`]).
+//! ([`builder`]). "All schedules" lists each with its switch, Run now,
+//! edit and delete ([`manage`]); below it, read-only, the host's other
+//! cron jobs / scheduled tasks ([`ForeignJob`]), once the daemon lists
+//! them.
 //!
 //! The panel isn't a view of its own: [`crate::project_list`] renders
 //! [`SchedulesView::render_panel`] beside the projects and
@@ -13,6 +16,9 @@
 //! new list) as runs go, and `Schedules` when one is saved or deleted.
 
 mod builder;
+mod manage;
+
+use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{
@@ -71,6 +77,29 @@ pub struct SchedulesView {
     builder: Option<builder::Builder>,
     next_dialog_id: u64,
     load_task: Option<Task<()>>,
+    /// Schedules with a request in flight (run now, switch, delete).
+    busy: HashSet<String>,
+    /// The schedule whose delete is being confirmed.
+    confirm_delete: Option<String>,
+    /// The host's cron jobs / scheduled tasks outside Vibe; `None` until
+    /// the daemon lists them ([`SchedulesView::set_foreign`]).
+    foreign: Option<Vec<ForeignJob>>,
+    foreign_open: bool,
+}
+
+/// A cron line or scheduled task on the host that Vibe didn't make,
+/// shown read-only under the schedules.
+///
+/// Hook for #134 (`ListForeignSchedules`, not on this branch yet): fill it
+/// with [`SchedulesView::set_foreign`] from the daemon's reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignJob {
+    /// When it runs, as the host says it (a cron time spec, a trigger).
+    pub when: String,
+    /// What it runs.
+    pub command: String,
+    /// Where it lives ("crontab", a Task Scheduler folder), if known.
+    pub source: Option<String>,
 }
 
 impl EventEmitter<SchedulesEvent> for SchedulesView {}
@@ -89,6 +118,10 @@ impl SchedulesView {
             builder: None,
             next_dialog_id: 0,
             load_task: None,
+            busy: HashSet::new(),
+            confirm_delete: None,
+            foreign: None,
+            foreign_open: false,
         }
     }
 
@@ -102,6 +135,7 @@ impl SchedulesView {
         self.generation.bump();
         self.backend = backend;
         self.load_task = None;
+        self.busy.clear();
         if self.backend.is_none() {
             self.loaded = false;
         }
@@ -113,6 +147,13 @@ impl SchedulesView {
             let id = h.schedule_id.clone();
             self.load_history(id, cx);
         }
+    }
+
+    /// The host's other cron jobs / scheduled tasks (`None`: not known,
+    /// the section hides). See [`ForeignJob`].
+    pub fn set_foreign(&mut self, jobs: Option<Vec<ForeignJob>>, cx: &mut Context<Self>) {
+        self.foreign = jobs;
+        cx.notify();
     }
 
     /// The project list's projects, for the "in <project>" labels.
@@ -500,6 +541,18 @@ impl SchedulesView {
             for info in &feed {
                 body.push(self.render_card(info, cx));
             }
+            body.push(div().h_2().into_any_element());
+            body.push(Self::section_title("All schedules", cx));
+            let rows: Vec<ScheduleInfo> = self.list.clone();
+            body.push(
+                v_flex()
+                    .w_full()
+                    .children(rows.iter().map(|info| self.render_row(info, cx)))
+                    .into_any_element(),
+            );
+        }
+        if let Some(section) = self.render_foreign(cx) {
+            body.push(section);
         }
         let theme = cx.theme();
         v_flex()
@@ -523,10 +576,16 @@ impl SchedulesView {
             .into_any_element()
     }
 
-    /// The panel's dialogs (builder, run history), over the whole screen.
+    /// The panel's dialogs (builder, delete confirmation, run history),
+    /// over the whole screen.
     pub fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(b) = &self.builder {
             return Some(self.render_builder(b, cx));
+        }
+        if let Some(id) = &self.confirm_delete
+            && let Some(info) = self.list.iter().find(|i| &i.schedule.id == id).cloned()
+        {
+            return Some(self.render_confirm_delete(&info, cx));
         }
         let h = self.history.as_ref()?;
         let info = self
@@ -671,18 +730,115 @@ impl SchedulesView {
                     ),
             )
             .child(
-                modal::footer().child(
-                    Button::new("schedule-history-close")
-                        .ghost()
-                        .label("Close")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_history(cx))),
-                ),
+                modal::footer()
+                    .child(
+                        self.run_now_button("schedule-history-run", info, cx)
+                            .small()
+                            .outline()
+                            .label("Run now"),
+                    )
+                    .child({
+                        let id = s.id.clone();
+                        Button::new("schedule-history-edit")
+                            .small()
+                            .outline()
+                            .icon(Lucide::Pencil)
+                            .label("Edit")
+                            .disabled(self.backend.is_none())
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.edit(&id, window, cx)),
+                            )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("schedule-history-close")
+                            .ghost()
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_history(cx))),
+                    ),
             );
         modal::modal_dismissable(
             "schedule-history-scrim",
             card,
             |this: &mut Self, _, cx| this.close_history(cx),
             cx,
+        )
+    }
+}
+
+impl SchedulesView {
+    /// "Other cron jobs / tasks on this host": collapsed, read-only;
+    /// nothing until the daemon has listed them.
+    fn render_foreign(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let jobs = self.foreign.as_ref()?;
+        let theme = cx.theme();
+        let open = self.foreign_open;
+        Some(
+            v_flex()
+                .w_full()
+                .pt_2()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .id("schedules-foreign-toggle")
+                        .gap_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .hover(|st| st.text_color(theme.foreground))
+                        .child(
+                            Icon::new(if open {
+                                Lucide::ChevronDown
+                            } else {
+                                Lucide::ChevronRight
+                            })
+                            .xsmall(),
+                        )
+                        .child(format!(
+                            "OTHER CRON JOBS / TASKS ON THIS HOST ({})",
+                            jobs.len()
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.foreign_open = !this.foreign_open;
+                            cx.notify();
+                        })),
+                )
+                .when(open && jobs.is_empty(), |el| el.child(note("None.", cx)))
+                .when(open, |el| {
+                    el.children(jobs.iter().map(|j| {
+                        v_flex()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(crate::fonts::mono())
+                                            .child(j.when.clone()),
+                                    )
+                                    .when_some(j.source.clone(), |el, src| {
+                                        el.child(
+                                            div().text_color(theme.muted_foreground).child(src),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(crate::fonts::mono())
+                                    .text_color(theme.muted_foreground)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(j.command.clone()),
+                            )
+                    }))
+                })
+                .into_any_element(),
         )
     }
 }
