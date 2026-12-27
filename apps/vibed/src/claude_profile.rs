@@ -652,15 +652,39 @@ struct PluginRun {
     enabled: bool,
 }
 
+/// What applying an item of `kind` does, for a failure with no message.
+fn step(kind: ClaudeProfileKind) -> &'static str {
+    match kind {
+        ClaudeProfileKind::Marketplace => "Adding the marketplace",
+        ClaudeProfileKind::Plugin => "Setting up the plugin",
+        ClaudeProfileKind::McpServer => "Adding the MCP server",
+        ClaudeProfileKind::Instructions => "Writing CLAUDE.md",
+    }
+}
+
+/// `message`, or "<step> failed" when it says nothing.
+fn or_step(message: String, step: &str) -> String {
+    if message.trim().is_empty() {
+        format!("{step} failed, and Claude Code gave no reason")
+    } else {
+        message
+    }
+}
+
+/// An item's result; a failure always says something.
 fn result(
     item: ClaudeProfileItemRef,
     outcome: ClaudeProfileOutcome,
     message: impl Into<String>,
 ) -> ClaudeProfileResult {
+    let mut message = message.into();
+    if outcome == ClaudeProfileOutcome::Failed {
+        message = or_step(message, step(item.kind));
+    }
     ClaudeProfileResult {
         item,
         outcome,
-        message: message.into(),
+        message,
     }
 }
 
@@ -750,7 +774,7 @@ pub(crate) fn apply(
                             format!("Its marketplace installs it by running: {command}"),
                         ));
                     }
-                    Err((_, e)) => run.stopped = Some((O::Failed, e)),
+                    Err((_, e)) => run.stopped = Some((O::Failed, or_step(e, "Installing"))),
                 }
             }
         }
@@ -765,10 +789,13 @@ pub(crate) fn apply(
         match crate::claude_plugins::save_config(state, &p.id, &values) {
             Ok(c) if c.refused.is_none() => run.done.push("options set"),
             Ok(c) => {
-                let why = c.refused.unwrap_or_default();
+                let why = or_step(c.refused.unwrap_or_default(), "Checking the values");
                 run.stopped = Some((O::Failed, format!("Options refused: {why}")));
             }
-            Err((_, e)) => run.stopped = Some((O::Failed, format!("Options not set: {e}"))),
+            Err((_, e)) => {
+                let e = or_step(e, "Saving its options");
+                run.stopped = Some((O::Failed, format!("Options not set: {e}")));
+            }
         }
     }
     for p in &plugins {
@@ -783,7 +810,10 @@ pub(crate) fn apply(
         };
         match crate::claude_plugins::change(state, &p.id, verb) {
             Ok(_) => run.done.push(word),
-            Err((_, e)) => run.stopped = Some((O::Failed, e)),
+            Err((_, e)) => {
+                let step = if p.enabled { "Enabling" } else { "Disabling" };
+                run.stopped = Some((O::Failed, or_step(e, step)));
+            }
         }
     }
     for p in &profile.plugins {
@@ -859,6 +889,18 @@ pub(crate) fn apply(
             }
         };
         out.results.push(r);
+    }
+    for r in &out.results {
+        if r.outcome == O::Failed {
+            let name = match r.item.kind {
+                ClaudeProfileKind::Instructions => "CLAUDE.md",
+                _ => &r.item.name,
+            };
+            eprintln!(
+                "vibed: [claude profile {:?}] {:?} {name} failed: {}",
+                profile.name, r.item.kind, r.message
+            );
+        }
     }
     out
 }
@@ -1249,6 +1291,23 @@ mod tests {
         );
         let ctx = mcp_spec(&p.mcp_servers[0], &secrets).unwrap();
         assert_eq!(ctx.env, [("TOKEN".to_string(), "t1".to_string())]);
+    }
+
+    #[test]
+    fn a_failure_always_says_something() {
+        use ClaudeProfileKind as K;
+        use ClaudeProfileOutcome as O;
+        let r = result(item(K::Marketplace, "m"), O::Failed, " \n");
+        assert_eq!(
+            r.message,
+            "Adding the marketplace failed, and Claude Code gave no reason"
+        );
+        let r = result(item(K::Instructions, ""), O::Failed, "");
+        assert!(r.message.starts_with("Writing CLAUDE.md failed"));
+        let r = result(item(K::McpServer, "x"), O::Failed, "Fill in TOKEN first");
+        assert_eq!(r.message, "Fill in TOKEN first");
+        // Only failures get one.
+        assert_eq!(result(item(K::Plugin, "p"), O::Done, "").message, "");
     }
 
     #[test]

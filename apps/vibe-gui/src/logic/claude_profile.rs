@@ -112,6 +112,19 @@ pub fn outcome_text(o: ClaudeProfileOutcome) -> &'static str {
     }
 }
 
+/// Shown under a failed item the daemon gave no reason for.
+pub const NO_DETAILS: &str = "No details from the server";
+
+/// The line under an applied item: a failure always gets one.
+pub fn result_message(outcome: ClaudeProfileOutcome, message: &str) -> Option<String> {
+    let m = message.trim();
+    match outcome {
+        ClaudeProfileOutcome::Failed if m.is_empty() => Some(NO_DETAILS.into()),
+        _ if m.is_empty() => None,
+        _ => Some(m.to_string()),
+    }
+}
+
 /// One secret input of the import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretField {
@@ -206,6 +219,21 @@ pub fn secret_values(fields: &[SecretField], values: &[String]) -> Vec<ClaudePro
 mod tests {
     use super::*;
     use vibe_proto::{ClaudeProfileMcpServer, ClaudeProfileSecret, ClaudeProfileValue};
+
+    #[test]
+    fn a_failure_always_has_a_line() {
+        use ClaudeProfileOutcome as O;
+        assert_eq!(
+            result_message(O::Failed, " \n").as_deref(),
+            Some(NO_DETAILS)
+        );
+        assert_eq!(
+            result_message(O::Failed, "Claude Code is not installed\n").as_deref(),
+            Some("Claude Code is not installed")
+        );
+        assert_eq!(result_message(O::Done, ""), None);
+        assert_eq!(result_message(O::Done, "Added").as_deref(), Some("Added"));
+    }
 
     fn it(kind: ClaudeProfileKind, name: &str, status: ClaudeProfileStatus) -> ClaudeProfileItem {
         ClaudeProfileItem {

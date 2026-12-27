@@ -650,6 +650,96 @@ async fn apply_with_secrets_carries_mcp_values_and_asks_for_the_rest() {
     f.shutdown().await;
 }
 
+/// Everything a profile has but its instructions.
+fn every_item_but_instructions(p: &ClaudeProfile) -> Vec<ClaudeProfileItemRef> {
+    use ClaudeProfileKind as K;
+    let mut items: Vec<_> = p
+        .marketplaces
+        .iter()
+        .map(|m| item(K::Marketplace, &m.name))
+        .collect();
+    items.extend(p.plugins.iter().map(|x| item(K::Plugin, &x.id)));
+    items.extend(p.mcp_servers.iter().map(|x| item(K::McpServer, &x.name)));
+    items
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_without_claude_says_it_is_not_installed() {
+    let profile = source_profile(true).await;
+    let f = Fixture::start().await;
+    std::fs::remove_file(f.path("bin/claude")).unwrap();
+    let (c, _ev) = f.client().await;
+    let selected = every_item_but_instructions(&profile);
+    let a = apply(
+        &c,
+        &profile,
+        vec![],
+        selected.clone(),
+        ClaudeInstructionsMode::Append,
+        vec![],
+    )
+    .await;
+    assert_eq!(a.results.len(), selected.len(), "{a:?}");
+    for r in &a.results {
+        assert_eq!(r.outcome, ClaudeProfileOutcome::Failed, "{r:?}");
+        assert!(r.message.contains("Claude Code is not installed"), "{r:?}");
+    }
+    drop(c);
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_with_a_silent_claude_names_the_command() {
+    use ClaudeProfileKind as K;
+    let profile = source_profile(true).await;
+    let f = Fixture::start().await;
+    f.write("bin/claude", "#!/bin/sh\nexit 1\n");
+    let (c, _ev) = f.client().await;
+    let a = apply(
+        &c,
+        &profile,
+        vec![],
+        every_item_but_instructions(&profile),
+        ClaudeInstructionsMode::Append,
+        vec![],
+    )
+    .await;
+    let message = |kind: K, name: &str| {
+        a.results
+            .iter()
+            .find(|r| r.item.kind == kind && r.item.name == name)
+            .map(|r| (r.outcome, r.message.clone()))
+            .unwrap()
+    };
+    assert_eq!(
+        message(K::Marketplace, "market"),
+        (
+            ClaudeProfileOutcome::Failed,
+            "`claude plugin marketplace add acme/market` failed with no output".into()
+        )
+    );
+    assert_eq!(
+        message(K::Plugin, "fmt@market"),
+        (
+            ClaudeProfileOutcome::Failed,
+            "`claude plugin install fmt@market` failed with no output".into()
+        )
+    );
+    assert_eq!(
+        message(K::McpServer, "ctx"),
+        (
+            ClaudeProfileOutcome::Failed,
+            "`claude mcp add-json` failed with no output".into()
+        )
+    );
+    assert!(
+        a.results.iter().all(|r| !r.message.trim().is_empty()),
+        "{a:?}"
+    );
+    drop(c);
+    f.shutdown().await;
+}
+
 /// `claude <args>` (the real one) with `CLAUDE_CONFIG_DIR=dir`, piping
 /// `input`; its stdout.
 fn real_claude(claude: &str, dir: &Path, args: &[&str], input: Option<&str>) -> String {

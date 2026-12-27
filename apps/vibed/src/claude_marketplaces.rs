@@ -24,7 +24,9 @@ use vibe_proto::{
     ClaudePluginList, ErrorCode,
 };
 
-use crate::claude_plugins::{OUTDATED, list as list_installed, parse_result, valid_id};
+use crate::claude_plugins::{
+    NO_OUTPUT, OUTDATED, list as list_installed, or_command, parse_result, valid_id,
+};
 use crate::mcp::{McpError, claude};
 use crate::server::State;
 use crate::setup::{Output, run_in};
@@ -108,7 +110,7 @@ fn failure(out: &Output) -> String {
     [out.err.trim(), out.out.trim()]
         .into_iter()
         .find(|m| !m.is_empty())
-        .unwrap_or("failed")
+        .unwrap_or(NO_OUTPUT)
         .to_string()
 }
 
@@ -238,7 +240,10 @@ pub(crate) fn change_marketplace(
         full.pop();
         out = run(state, &full, timeout)?.ok_or_else(timed_out)?;
     }
-    parse_result(&out.out, &out.err, out.ok).map_err(|m| (ErrorCode::Conflict, plain(&m)))?;
+    parse_result(&out.out, &out.err, out.ok).map_err(|m| {
+        let command = format!("plugin marketplace {} {arg}", args[0]);
+        (ErrorCode::Conflict, or_command(&plain(&m), &command))
+    })?;
     Ok(list_marketplaces(state))
 }
 
@@ -331,7 +336,11 @@ pub(crate) fn install(
             "`claude plugin install` did not finish in time".to_string(),
         )
     })?;
-    match parse_install(&out.out, &out.err, out.ok).map_err(|m| (ErrorCode::Conflict, plain(&m)))? {
+    let installed = parse_install(&out.out, &out.err, out.ok).map_err(|m| {
+        let command = format!("plugin install {id}");
+        (ErrorCode::Conflict, or_command(&plain(&m), &command))
+    })?;
+    match installed {
         Some((command, sha256)) => Ok(Install::NeedsConsent { command, sha256 }),
         None => Ok(Install::Done(list_installed(state))),
     }
@@ -505,6 +514,20 @@ mod tests {
         assert_eq!(
             parse_install(missing, "", false),
             Err("Plugin \"n\" not found in marketplace \"foo\".".into())
+        );
+        // A failed exit with no output at all still says something.
+        let silent = parse_install("", "", false).unwrap_err();
+        assert!(!silent.trim().is_empty());
+        assert_eq!(
+            or_command(&plain(&silent), "plugin install x@m"),
+            "`claude plugin install x@m` failed with no output"
+        );
+        assert_eq!(
+            or_command(
+                &plain(&parse_install("", "✘\n", false).unwrap_err()),
+                "plugin install x@m"
+            ),
+            "`claude plugin install x@m` failed with no output"
         );
         assert!(valid_sha(SHA) && !valid_sha("abc") && !valid_sha(&"g".repeat(64)));
     }
