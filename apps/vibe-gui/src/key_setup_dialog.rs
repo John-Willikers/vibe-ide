@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, EventEmitter, FontWeight, Render, SharedString, Subscription, Task, Window,
-    div,
+    Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
+    Subscription, Task, Window, div,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable,
@@ -71,6 +71,8 @@ impl Drop for Running {
 pub struct KeySetupDialog {
     flow: KeySetupFlow,
     password: Entity<InputState>,
+    /// Focused while the password field is hidden, so Enter / Escape work.
+    focus: FocusHandle,
     key: KeyPreview,
     running: Option<Running>,
     key_task: Option<Task<()>>,
@@ -120,6 +122,7 @@ impl KeySetupDialog {
         Self {
             flow: KeySetupFlow::new(host),
             password,
+            focus: cx.focus_handle(),
             key: KeyPreview::Loading,
             running: None,
             key_task: Some(key_task),
@@ -137,13 +140,37 @@ impl KeySetupDialog {
         if let Some(run) = self.flow.submit(empty) {
             self.start(run, window, cx);
         }
+        self.refocus(window, cx);
         cx.notify();
+    }
+
+    /// The password field while it shows, else the card.
+    fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow.stage == Stage::Password {
+            self.password.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Enter on the card: the stage's main button.
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key != "enter" {
+            return;
+        }
+        match self.flow.stage {
+            Stage::ConfirmHostKey { .. } => self.confirm_host_key(window, cx),
+            Stage::HostKeyChanged(_) => self.cancel(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn confirm_host_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(run) = self.flow.confirm_host_key() {
             self.start(run, window, cx);
         }
+        self.refocus(window, cx);
         cx.notify();
     }
 
@@ -210,10 +237,9 @@ impl KeySetupDialog {
         };
         match self.flow.finish(token, outcome) {
             Effect::None => {}
-            Effect::ClearPassword => self.password.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            }),
+            Effect::ClearPassword => self
+                .password
+                .update(cx, |s, cx| s.set_value("", window, cx)),
             Effect::Connect => {
                 log::info!("key login to {} works now", self.flow.host);
                 let host = self.flow.host.clone();
@@ -226,6 +252,7 @@ impl KeySetupDialog {
         if !self.flow.running() {
             self.running = None;
         }
+        self.refocus(window, cx);
         cx.notify();
     }
 
@@ -334,6 +361,8 @@ impl Render for KeySetupDialog {
         let theme = cx.theme().clone();
         let card = modal::card(500., "Set up key login", Some(description), cx)
             .id("key-setup")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .child(key_line);
         let card = match stage {
             Stage::Password => card
