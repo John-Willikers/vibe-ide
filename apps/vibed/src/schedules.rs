@@ -45,7 +45,7 @@ pub mod taskschd;
 /// nor `vibed` is running (by running `vibed schedule fire <id>`): cron on
 /// Linux ([`cron::Cron`]), Task Scheduler on Windows.
 pub trait SchedulerBackend: Send + Sync {
-    /// `cron`: [`SchedulerStatus::backend`].
+    /// `cron`, `Task Scheduler`: [`SchedulerStatus::backend`].
     fn name(&self) -> &'static str;
     /// Make the host's scheduler fire exactly the enabled ones of
     /// `schedules` (all of the daemon's), each on its cadence.
@@ -85,7 +85,19 @@ pub fn os_backend(state_dir: &Path, default_dir: bool) -> Option<Arc<dyn Schedul
             .unwrap_or_else(|| PathBuf::from("vibed"));
         Some(Arc::new(cron::Cron::new(state_dir, default_dir, running)))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let running = std::env::current_exe()
+            .ok()
+            .and_then(crate::server::vibed_exe)
+            .unwrap_or_else(|| PathBuf::from("vibed.exe"));
+        Some(Arc::new(taskschd::TaskScheduler::new(
+            state_dir,
+            default_dir,
+            running,
+        )))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = state_dir;
         None

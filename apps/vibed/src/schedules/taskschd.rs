@@ -22,11 +22,17 @@
 //! platform; only [`os_backend`](super::os_backend) picks this backend, on
 //! Windows.
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use jiff::civil::DateTime;
-use vibe_proto::{Cadence, Schedule, Weekday};
+use vibe_proto::{Cadence, ForeignSchedule, Schedule, SchedulerStatus, Weekday};
+
+use super::SchedulerBackend;
 
 /// The default daemon's task folder.
 pub const FOLDER: &str = "\\Vibe\\";
@@ -393,6 +399,260 @@ pub fn stable_vibed(state_dir: &Path, running: PathBuf) -> PathBuf {
     if stable.is_file() { stable } else { running }
 }
 
+/// The record of what [`TaskScheduler::sync`] registered:
+/// `<state>/schedules/taskschd.json`, schedule id to [`fingerprint`]. A
+/// task whose XML hasn't changed isn't registered again, so a daemon start
+/// doesn't reset Task Scheduler's memory of its runs (which
+/// `StartWhenAvailable` needs to catch up on a missed one).
+pub const RECORD_FILE: &str = "taskschd.json";
+
+/// `now` for the fingerprint: any fixed time, so only a real change
+/// (cadence, name, `vibed` path, user) changes it.
+fn fixed_now() -> DateTime {
+    jiff::civil::datetime(2000, 1, 1, 0, 0, 0, 0)
+}
+
+/// What the task of `schedule` is apart from its start times: the sha256
+/// of its XML for a fixed `now`, in hex.
+pub fn fingerprint(schedule: &Schedule, action: &Action, user: Option<&str>) -> String {
+    use sha2::Digest as _;
+    let xml = task_xml(schedule, action, user, fixed_now());
+    sha2::Sha256::digest(xml.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The Task Scheduler backend (see the module docs).
+pub struct TaskScheduler {
+    /// The `schtasks` program (`schtasks`, found on `PATH`).
+    schtasks: OsString,
+    /// What the tasks run.
+    vibed: PathBuf,
+    /// `Some` for a daemon outside the default state dir.
+    state_dir: Option<PathBuf>,
+    /// `\Vibe\` or the dev daemon's sub-folder.
+    folder: String,
+    /// [`RECORD_FILE`].
+    record: PathBuf,
+    /// The `UserId` the tasks run as (`DOMAIN\name`).
+    user: Option<String>,
+    /// One sync at a time.
+    lock: Mutex<()>,
+    /// The local time now (tests pin it).
+    now: Box<dyn Fn() -> DateTime + Send + Sync>,
+}
+
+impl TaskScheduler {
+    /// The backend for the daemon in `state_dir` (`default`: it is the
+    /// default `~/.vibe`). `running_vibed` is this process's `vibed.exe`,
+    /// used when `<state_dir>\bin\vibed.exe` doesn't exist.
+    pub fn new(state_dir: &Path, default: bool, running_vibed: PathBuf) -> Self {
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => Some(format!("{d}\\{u}")),
+            (_, Ok(u)) if !u.is_empty() => Some(u),
+            _ => None,
+        };
+        let dev_dir = (!default).then(|| state_dir.to_path_buf());
+        Self {
+            schtasks: "schtasks".into(),
+            vibed: stable_vibed(state_dir, running_vibed),
+            folder: folder_for_state_dir(dev_dir.as_deref()),
+            state_dir: dev_dir,
+            record: state_dir.join(super::SCHEDULES_DIR).join(RECORD_FILE),
+            user,
+            lock: Mutex::new(()),
+            now: Box::new(|| jiff::ZonedDateTime::now().datetime()),
+        }
+    }
+
+    /// Use `program` for `schtasks` (tests).
+    pub fn with_schtasks(mut self, program: impl Into<OsString>) -> Self {
+        self.schtasks = program.into();
+        self
+    }
+
+    /// Run the tasks as `user` (tests).
+    pub fn with_user(mut self, user: Option<String>) -> Self {
+        self.user = user;
+        self
+    }
+
+    /// Take `now` as the local time (tests).
+    pub fn with_now(mut self, now: impl Fn() -> DateTime + Send + Sync + 'static) -> Self {
+        self.now = Box::new(now);
+        self
+    }
+
+    /// The task folder (`\Vibe\`).
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    /// The `vibed.exe` the tasks run.
+    pub fn vibed(&self) -> &Path {
+        &self.vibed
+    }
+
+    /// `schtasks <args>` with no console window: its stdout, or why it
+    /// failed.
+    fn schtasks(&self, args: &[&OsStr]) -> Result<String, String> {
+        let mut cmd = Command::new(&self.schtasks);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let what = args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let out = cmd
+            .output()
+            .map_err(|e| format!("running schtasks {what}: {e}"))?;
+        // schtasks writes in the console code page: lossy is the best we
+        // can do without it.
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            return Ok(stdout);
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let why = if err.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            err.trim().to_string()
+        };
+        Err(format!("schtasks {what} failed: {why}"))
+    }
+
+    /// Register (or replace) the task `name` from `xml`.
+    fn create(&self, name: &str, xml: &str) -> Result<(), String> {
+        let file = tempfile::Builder::new()
+            .prefix("vibe-task-")
+            .suffix(".xml")
+            .tempfile()
+            .map_err(|e| format!("writing the task XML: {e}"))?;
+        // Closed before schtasks reads it; deleted when dropped.
+        let path = file.into_temp_path();
+        std::fs::write(&path, utf16_file(xml)).map_err(|e| format!("writing the task XML: {e}"))?;
+        self.schtasks(&[
+            OsStr::new("/Create"),
+            OsStr::new("/XML"),
+            path.as_os_str(),
+            OsStr::new("/TN"),
+            OsStr::new(name),
+            OsStr::new("/F"),
+        ])
+        .map(drop)
+    }
+
+    /// Delete the task `name`.
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.schtasks(&[
+            OsStr::new("/Delete"),
+            OsStr::new("/TN"),
+            OsStr::new(name),
+            OsStr::new("/F"),
+        ])
+        .map(drop)
+    }
+
+    fn read_record(&self) -> BTreeMap<String, String> {
+        std::fs::read(&self.record)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_record(&self, record: &BTreeMap<String, String>) -> Result<(), String> {
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = self.record.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = self.record.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
+            std::fs::rename(&tmp, &self.record)
+        };
+        write().map_err(|e| format!("saving {}: {e}", self.record.display()))
+    }
+}
+
+impl SchedulerBackend for TaskScheduler {
+    fn name(&self) -> &'static str {
+        "Task Scheduler"
+    }
+
+    fn sync(&self, schedules: &[Schedule]) -> Result<(), String> {
+        let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut record = self.read_record();
+        let mut errors = Vec::new();
+        let now = (self.now)();
+        let user = self.user.as_deref();
+        let wanted: Vec<&Schedule> = schedules
+            .iter()
+            .filter(|s| s.enabled && super::valid_id(&s.id) && s.cadence.validate().is_ok())
+            .collect();
+        for s in &wanted {
+            let action = action(&self.vibed, self.state_dir.as_deref(), &s.id);
+            let print = fingerprint(s, &action, user);
+            if record.get(&s.id) == Some(&print) {
+                continue;
+            }
+            let name = format!("{}{}", self.folder, s.id);
+            match self.create(&name, &task_xml(s, &action, user, now)) {
+                Ok(()) => {
+                    record.insert(s.id.clone(), print);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        // Deleted or disabled since they were registered.
+        let gone: Vec<String> = record
+            .keys()
+            .filter(|id| !wanted.iter().any(|s| &s.id == *id))
+            .cloned()
+            .collect();
+        for id in gone {
+            match self.delete(&format!("{}{id}", self.folder)) {
+                Ok(()) => {
+                    record.remove(&id);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if let Err(e) = self.write_record(&record) {
+            errors.push(e);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn foreign_entries(&self) -> Vec<ForeignSchedule> {
+        Vec::new()
+    }
+
+    fn status(&self) -> SchedulerStatus {
+        let program = self.schtasks.to_string_lossy();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found =
+            vibe_core::agent_env::find_in_path(&program, &path).is_some_and(|p| p.is_file());
+        SchedulerStatus {
+            backend: self.name().into(),
+            problem: (!found).then(|| {
+                "the schtasks command wasn't found, so schedules don't fire on their own".into()
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +894,169 @@ mod tests {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(String::from_utf16(&units).unwrap(), "<a>é</a>");
+    }
+
+    /// A fake `schtasks` (a shell script) keeping its tasks as files in a
+    /// temp dir, `\` in their names as `_`, and logging each call.
+    #[cfg(unix)]
+    struct Fake {
+        dir: tempfile::TempDir,
+        backend: TaskScheduler,
+    }
+
+    #[cfg(unix)]
+    impl Fake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::TempDir::new().unwrap();
+            let d = dir.path().display();
+            let script = format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{d}/log'
+mkdir -p '{d}/tasks'
+[ -f '{d}/fail' ] && {{ echo "ERROR: Access is denied." >&2; exit 1; }}
+case "$1" in
+/Create) n=$(printf %s "$5" | tr '\\' '_'); cp "$3" '{d}/tasks/'"$n" ;;
+/Delete) n=$(printf %s "$3" | tr '\\' '_')
+  [ -f '{d}/tasks/'"$n" ] || {{ echo "ERROR: The system cannot find the file specified." >&2; exit 1; }}
+  rm '{d}/tasks/'"$n" ;;
+/Query) cat '{d}/query' 2>/dev/null
+  for f in '{d}/tasks/'*; do [ -f "$f" ] && printf '"%s","N/A","Ready"\n' "$(basename "$f" | tr '_' '\\')"; done ;;
+esac
+exit 0
+"#
+            );
+            let fake = dir.path().join("schtasks");
+            std::fs::write(&fake, script).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let state = dir.path().join("state");
+            let backend = TaskScheduler::new(&state, true, PathBuf::from(r"C:\v\vibed.exe"))
+                .with_schtasks(&fake)
+                .with_user(Some(r"PC\u".into()))
+                .with_now(now);
+            Self { dir, backend }
+        }
+
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.split(' ').next().unwrap_or("").to_string())
+                .filter(|l| l != "/Query")
+                .collect()
+        }
+
+        fn clear_log(&self) {
+            let _ = std::fs::remove_file(self.dir.path().join("log"));
+        }
+
+        /// The registered tasks: name to XML.
+        fn tasks(&self) -> BTreeMap<String, String> {
+            let Ok(dir) = std::fs::read_dir(self.dir.path().join("tasks")) else {
+                return BTreeMap::new();
+            };
+            dir.flatten()
+                .map(|e| {
+                    let bytes = std::fs::read(e.path()).unwrap();
+                    assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+                    let units: Vec<u16> = bytes[2..]
+                        .chunks(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    (
+                        e.file_name().to_string_lossy().replace('_', "\\"),
+                        String::from_utf16(&units).unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        fn fail(&self, on: bool) {
+            let f = self.dir.path().join("fail");
+            if on {
+                std::fs::write(f, "").unwrap();
+            } else {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_creates_updates_and_deletes_tasks() {
+        let fake = Fake::new();
+        let b = &fake.backend;
+        let mut news = schedule("news", "News", Cadence::Daily { at: at(7, 0) });
+        let mut off = schedule("off", "Off", Cadence::EveryHours(1));
+        off.enabled = false;
+        b.sync(&[news.clone(), off.clone()]).unwrap();
+        assert_eq!(fake.log(), ["/Create"]);
+        let tasks = fake.tasks();
+        assert_eq!(tasks.keys().collect::<Vec<_>>(), ["\\Vibe\\news"]);
+        let xml = &tasks["\\Vibe\\news"];
+        assert!(xml.contains("<Description>Vibe schedule: News</Description>"));
+        assert!(
+            xml.contains(r"<Arguments>--headless C:\v\vibed.exe schedule fire news</Arguments>")
+        );
+        assert!(xml.contains("<StartBoundary>2026-12-28T07:00:00</StartBoundary>"));
+
+        // Unchanged: nothing registered again.
+        fake.clear_log();
+        b.sync(&[news.clone(), off.clone()]).unwrap();
+        assert_eq!(fake.log(), Vec::<String>::new());
+
+        // A new cadence replaces the task.
+        news.cadence = Cadence::EveryMinutes(10);
+        b.sync(&[news.clone(), off.clone()]).unwrap();
+        assert_eq!(fake.log(), ["/Create"]);
+        assert!(fake.tasks()["\\Vibe\\news"].contains("<Interval>PT10M</Interval>"));
+
+        // Enabling one adds it; disabling the other deletes its task.
+        fake.clear_log();
+        off.enabled = true;
+        news.enabled = false;
+        b.sync(&[news.clone(), off.clone()]).unwrap();
+        assert_eq!(fake.log(), ["/Create", "/Delete"]);
+        assert_eq!(fake.tasks().keys().collect::<Vec<_>>(), ["\\Vibe\\off"]);
+
+        // Deleted from the store: its task goes too.
+        b.sync(&[]).unwrap();
+        assert!(fake.tasks().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sync_is_retried_next_time() {
+        let fake = Fake::new();
+        let b = &fake.backend;
+        let news = schedule("news", "News", Cadence::Daily { at: at(7, 0) });
+        fake.fail(true);
+        let err = b.sync(std::slice::from_ref(&news)).unwrap_err();
+        assert!(
+            err.contains("schtasks /Create failed: ERROR: Access is denied."),
+            "{err}"
+        );
+        fake.fail(false);
+        fake.clear_log();
+        b.sync(std::slice::from_ref(&news)).unwrap();
+        assert_eq!(fake.log(), ["/Create"]);
+        assert_eq!(fake.tasks().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_says_when_schtasks_is_missing() {
+        let fake = Fake::new();
+        assert_eq!(fake.backend.status().backend, "Task Scheduler");
+        assert_eq!(fake.backend.status().problem, None);
+        let missing = fake.dir.path().join("state");
+        let b = TaskScheduler::new(&missing, true, PathBuf::from("vibed.exe"))
+            .with_schtasks(missing.join("schtasks"));
+        assert!(
+            b.status()
+                .problem
+                .unwrap()
+                .contains("schtasks command wasn't found")
+        );
     }
 }
