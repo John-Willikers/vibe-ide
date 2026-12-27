@@ -34,6 +34,8 @@ use vibe_proto::{
 
 use crate::server::Push;
 
+pub(crate) mod ntfy;
+
 /// Somewhere notifications go.
 pub(crate) trait Channel: Send + Sync {
     /// Which of the routes' channels this is.
@@ -41,6 +43,11 @@ pub(crate) trait Channel: Send + Sync {
     /// Deliver `n`. Must not block for long: slow channels hand off to a
     /// thread of their own.
     fn deliver(&self, n: &Notification);
+    /// Deliver `n` now, once, and say how it went (Send test). Blocks.
+    fn send_now(&self, n: &Notification) -> Result<(), String> {
+        self.deliver(n);
+        Ok(())
+    }
 }
 
 /// Connected clients: `ServerMsg::NotificationPosted` on the broadcast.
@@ -312,6 +319,8 @@ pub(crate) struct Hub {
     sessions: Mutex<HashMap<String, SessionWatch>>,
     /// Actions runs last seen per project.
     runs: Mutex<HashMap<String, SeenRuns>>,
+    /// How phone delivery has gone (shared with the phone channel).
+    delivery: Arc<Mutex<ntfy::Delivery>>,
 }
 
 /// A project's runs as last fetched: run id to (attempt, still active).
@@ -378,7 +387,13 @@ impl Hub {
             clock: Box::new(local_minute),
             sessions: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
+            delivery: Arc::default(),
         }
+    }
+
+    /// Where the phone channel records how delivery went.
+    pub fn delivery(&self) -> Arc<Mutex<ntfy::Delivery>> {
+        Arc::clone(&self.delivery)
     }
 
     /// An agent event of session `sid` (before it is pushed): its

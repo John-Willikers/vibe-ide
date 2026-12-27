@@ -493,6 +493,14 @@ impl Server {
         notify.add_channel(Arc::new(crate::notify::GuiChannel {
             updates: updates.clone(),
         }));
+        let names: crate::notify::ntfy::Names = {
+            let projects = Arc::clone(&projects);
+            Arc::new(move |id: &str| projects.get(id).ok().map(|p| p.name))
+        };
+        notify.add_channel(Arc::new(crate::notify::ntfy::NtfyChannel::new(
+            notify.delivery(),
+            names,
+        )));
         let state = Arc::new(State {
             notify,
             config,
