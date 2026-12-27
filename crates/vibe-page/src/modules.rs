@@ -119,15 +119,19 @@ pub const MODULES: &[Module] = &[
         kit_budget: 512,
         markdown: Some(crate::motion::markdown),
     },
-    // #155.
+    // #155: charts drawn from tables.
     Module {
         name: "charts",
         css: asset!("charts", ".css"),
         js: asset!("charts", ".js"),
         kit_md: asset!("charts", ".kit.md"),
         sink_html: asset!("charts", ".sink.html"),
-        tags: &[],
-        attributes: &[],
+        tags: &["v-chart", "v-spark"],
+        attributes: &[
+            ("v-chart", &["type", "title", "unit", "height"]),
+            ("v-spark", &["values", "type"]),
+            ("table", &["data-chart"]),
+        ],
         kit_budget: 512,
         markdown: Some(crate::charts::markdown),
     },

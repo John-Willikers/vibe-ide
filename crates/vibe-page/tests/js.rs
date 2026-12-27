@@ -132,3 +132,132 @@ fn column_types_and_values() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Runs core.js and charts.js against a stub DOM and checks the chart
+/// helpers: the table parser, nice ticks and unit formatting.
+const CHARTS_HARNESS: &str = r#"
+const vm = require('vm');
+const fs = require('fs');
+const assert = require('assert');
+const ctx = {
+  document: { readyState: 'complete', querySelector() { return null; }, addEventListener() {} },
+  setTimeout() {},
+  console,
+};
+ctx.window = { addEventListener() {}, matchMedia() { return { matches: false }; }, console };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
+vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), ctx);
+const V = ctx.window.Vibe;
+const C = V.charts;
+assert.ok(C, 'Vibe.charts');
+
+const cell = (tag) => (t) => ({ tagName: tag, colSpan: 1, textContent: t, getAttribute() { return null; } });
+const tr = (tag, ts) => ({ cells: ts.map(cell(tag)), classList: { contains() { return false; } } });
+const table = (head, ...body) => {
+  const h = tr('TH', head);
+  const b = body.map((r) => tr('TD', r));
+  return { tHead: { rows: [h] }, tBodies: [{ rows: b }], rows: [h, ...b] };
+};
+const plain = (x) => JSON.parse(JSON.stringify(x));
+
+// Labels and two series.
+let p = C.parse(table(['Week', 'Opened', 'Closed'], ['W1', '12', '9'], ['W2', '15', '—'], ['W3', '1.2k', '20']), 'bar');
+assert.ok(!p.error, p.error);
+assert.deepStrictEqual(plain(p.labels), ['W1', 'W2', 'W3']);
+assert.deepStrictEqual(plain(p.series.map((s) => s.name)), ['Opened', 'Closed']);
+assert.deepStrictEqual(plain(p.series[0].values), [12, 15, 1200]);
+assert.deepStrictEqual(plain(p.series[1].values), [9, null, 20]);
+assert.strictEqual(p.times, null);
+assert.strictEqual(p.kind, 'number');
+
+// Dates make a time axis; units carry through.
+p = C.parse(table(['Day', 'Cost'], ['2026-12-01', '€1,200'], ['2026-12-02', '€80'], ['2026-12-05', '€3']), 'line');
+assert.ok(p.times);
+assert.strictEqual(p.times[1] - p.times[0], 86400000);
+assert.strictEqual(p.kind, 'currency');
+assert.strictEqual(p.symbol, '€');
+p = C.parse(table(['Job', 'Took'], ['a', '1m 20s'], ['b', '250ms']), 'hbar');
+assert.strictEqual(p.kind, 'duration');
+assert.deepStrictEqual(plain(p.series[0].values), [80, 0.25]);
+assert.strictEqual(C.parseTime('14:30'), 52200000);
+assert.strictEqual(C.parseTime('W1'), null);
+
+// Bad data is an error, not a chart.
+assert.match(C.parse(table(['Svc', 'State'], ['api', 'up'], ['web', 'down']), 'bar').error, /State/);
+assert.ok(C.parse(table(['Svc'], ['api']), 'bar').error);
+assert.ok(C.parse(table(['Svc', 'N'], ['api', '—']), 'bar').error);
+
+// Scatter: the first numeric column is x.
+p = C.parse(table(['Run', 'Size', 'Time'], ['a', '10', '2s'], ['b', '20', '3s']), 'scatter');
+assert.deepStrictEqual(plain(p.series.map((s) => s.name)), ['Size', 'Time']);
+assert.strictEqual(p.kind, 'duration');
+p = C.parse(table(['x', 'y'], ['1', '2'], ['3', '4']), 'scatter');
+assert.deepStrictEqual(plain(p.series[0].values), [1, 3]);
+assert.ok(C.parse(table(['Run', 'Size'], ['a', '10']), 'scatter').error);
+
+// Nice ticks.
+assert.deepStrictEqual(plain(C.ticks(0, 22, 5).values), [0, 5, 10, 15, 20, 25]);
+assert.deepStrictEqual(plain(C.ticks(0, 1, 5).values), [0, 0.2, 0.4, 0.6, 0.8, 1]);
+assert.deepStrictEqual(plain(C.ticks(-3, 7, 5).values), [-4, -2, 0, 2, 4, 6, 8]);
+assert.deepStrictEqual(plain(C.ticks(5, 5, 5).values), [0, 1, 2, 3, 4, 5]);
+assert.deepStrictEqual(plain(C.ticks(0, 0, 5).values), [0, 0.2, 0.4, 0.6, 0.8, 1]);
+// Durations step by minutes, sizes by GB.
+const dur = C.formatFor('', { kind: 'duration' });
+assert.deepStrictEqual(plain(C.axisTicks(0, 860, 4, dur).values), [0, 300, 600, 900]);
+const gb = C.formatFor('', { kind: 'size' });
+assert.deepStrictEqual(plain(C.axisTicks(0, 6.1 * 2 ** 30, 3, gb).values), [0, 5 * 2 ** 30, 10 * 2 ** 30]);
+
+// Formatting.
+const num = C.formatFor('', { kind: 'number' });
+assert.strictEqual(C.format(1234.5, num), '1,234.5');
+assert.strictEqual(C.format(25000, num, true), '25k');
+assert.strictEqual(C.format(1500000, num, true), '1.5M');
+assert.strictEqual(C.format(null, num), '—');
+assert.strictEqual(C.format(12.5, C.formatFor('%')), '12.5%');
+assert.strictEqual(C.format(-5, C.formatFor('', { kind: 'currency', symbol: '€' })), '-€5');
+assert.strictEqual(C.format(3000, C.formatFor('$'), true), '$3,000');
+assert.strictEqual(C.format(80, dur), '1m 20s');
+assert.strictEqual(C.format(0.25, dur), '250 ms');
+assert.strictEqual(C.format(32 * 3600, dur), '32h');
+assert.strictEqual(C.format(3 * 86400, dur), '3d');
+assert.strictEqual(C.format(1536, gb), '1.5 KB');
+assert.strictEqual(C.format(42, C.formatFor('req/s')), '42 req/s');
+// unit="ms" on plain numbers means milliseconds.
+assert.strictEqual(C.formatFor('ms').kind, 'duration');
+assert.strictEqual(C.formatFor('ms').scale, 0.001);
+assert.strictEqual(C.formatFor('MB').scale, 1048576);
+
+// The registered enhancer runs on a root with nothing to chart.
+let errors = 0;
+const error = console.error;
+console.error = () => { errors++; };
+V.enhance({ querySelectorAll() { return []; }, matches() { return false; } });
+console.error = error;
+assert.strictEqual(errors, 0);
+console.log('ok');
+"#;
+
+#[test]
+fn chart_helpers() {
+    let Some(node) = node() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path().join("core.js");
+    let charts = dir.path().join("charts.js");
+    let harness = dir.path().join("harness.js");
+    std::fs::write(&core, vibe_page::modules::module("core").unwrap().js).unwrap();
+    std::fs::write(&charts, vibe_page::modules::module("charts").unwrap().js).unwrap();
+    std::fs::write(&harness, CHARTS_HARNESS).unwrap();
+    let out = Command::new(node)
+        .arg(&harness)
+        .arg(&core)
+        .arg(&charts)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "harness failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
