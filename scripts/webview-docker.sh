@@ -31,11 +31,14 @@ DOCKERFILE
 fi
 
 [ $# -gt 0 ] || set -- clippy -p vibe-gui --all-targets -- -D warnings
-# VIBE_WEBVIEW_CMD: run something other than cargo (the shot script).
+# VIBE_WEBVIEW_CMD: run something other than cargo (the shot script);
+# VIBE_WEBVIEW_MOUNT=HOST:CONTAINER: one more volume.
+# shellcheck disable=SC2086
 exec docker run --rm --init \
     --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
-    -e RUST_LOG="${RUST_LOG:-}" \
+    -e RUST_LOG="${RUST_LOG:-}" -e VIBE_HTML_DEMO_CLICKS="${VIBE_HTML_DEMO_CLICKS:-}" \
+    ${VIBE_WEBVIEW_MOUNT:+-v "$VIBE_WEBVIEW_MOUNT"} \
     -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
     -v "$TARGET:/target" \
     -v "$ROOT:/w" -w /w \

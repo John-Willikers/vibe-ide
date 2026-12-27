@@ -19,6 +19,7 @@
 //! - [`settings`] / [`app_settings`]: the settings file and the live copy;
 //!   [`settings_view`]: the Settings screen;
 //! - [`html_view`]: the HTML viewer (a sandboxed native webview);
+//!   [`html_demo`]: its `--html-demo` sample window;
 //! - [`themes`]: the theme files (UI, syntax, diff and terminal colors);
 //! - [`commands`]: app commands as gpui actions and the keymap;
 //!   [`palette`]: the command palette and file finder;
@@ -43,6 +44,7 @@ pub mod events;
 pub mod feedback;
 pub mod fonts;
 pub mod host_picker;
+pub mod html_demo;
 pub mod html_view;
 pub mod key_setup_dialog;
 pub mod logging;
