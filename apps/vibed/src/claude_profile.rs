@@ -324,10 +324,18 @@ fn row(
     }
 }
 
-/// The folder an absolute path names doesn't exist here.
+/// The folder an absolute path names doesn't exist here. "Absolute" by
+/// either host's rules: a profile made on Linux names `/home/...`, which
+/// Windows only calls rooted, and one made on Windows names `C:\...`,
+/// which Linux calls relative.
 fn missing_path(p: &str, exists: &dyn Fn(&Path) -> bool) -> bool {
     let path = Path::new(p);
-    path.is_absolute() && !exists(path)
+    let b = p.as_bytes();
+    let drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    (path.is_absolute() || path.has_root() || drive) && !exists(path)
 }
 
 /// Why a server can't run here, if it can't: a stdio command given by an
@@ -1096,6 +1104,17 @@ mod tests {
     }
 
     /// A profile of `host()` with secrets, then changed item by item.
+    #[test]
+    fn missing_path_takes_either_hosts_absolute_paths() {
+        let none = |_: &Path| false;
+        assert!(missing_path("/home/them/market", &none));
+        assert!(missing_path("C:\\Users\\them\\market", &none));
+        assert!(missing_path("d:/tools/mcp.exe", &none));
+        assert!(!missing_path("acme/market", &none));
+        assert!(!missing_path("npx", &none));
+        assert!(!missing_path("/home/them/market", &|_: &Path| true));
+    }
+
     #[test]
     fn preview_new_same_differs_wont_work() {
         use ClaudeProfileKind as K;
