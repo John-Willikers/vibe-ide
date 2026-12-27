@@ -659,6 +659,20 @@ impl SettingsView {
                             )
                         }),
                 );
+            // Why it failed goes right under the item, in red.
+            let message = result.and_then(|r| {
+                logic::result_message(r.outcome, &r.message)
+                    .map(|m| (r.outcome == ClaudeProfileOutcome::Failed, m))
+            });
+            if let Some((true, m)) = &message {
+                line = line.child(
+                    div()
+                        .pl_6()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(m.clone()),
+                );
+            }
             if !row.detail.is_empty() {
                 line = line.child(
                     div()
@@ -668,8 +682,8 @@ impl SettingsView {
                         .child(row.detail.clone()),
                 );
             }
-            if let Some(r) = result.filter(|r| !r.message.is_empty()) {
-                line = line.child(div().pl_6().text_xs().child(r.message.clone()));
+            if let Some((false, m)) = message {
+                line = line.child(div().pl_6().text_xs().child(m));
             }
             let instructions_differ = item.kind == ClaudeProfileKind::Instructions
                 && row.status == ClaudeProfileStatus::Differs;
