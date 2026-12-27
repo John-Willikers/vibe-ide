@@ -384,6 +384,7 @@ available in projects that enable the plugin.
 | `image`    | Container image (default `debian:bookworm`). Not allowed with `run_on = "host"`. |
 | `build`, `run` | Command templates; at least one is set. The build runs first, then the program. Each is one command line, or one per shell: `run = { unix = "...", windows = "..." }` (see below). |
 | `defaults` | Values for `{target.<key>}` placeholders a target doesn't set: `defaults = { scene = "Assets/Scenes/Main.unity" }`. |
+| `ports`    | Ports the program listens on in its container, with the shape of a target's `ports` (`port`, optional `label`, optional `path`, default `/`): `ports = [{ port = 4000, label = "Game" }]`. ▶ Run shows a link for each. Used by targets that set no `ports` of their own (a target's `ports` replace them), so a suggested target needs nothing extra in `.vibe/run.toml`. Ports are not zero, not listed twice, and their `path` starts with `/`. Only with `run_on = "server"`: a `client` program can't publish ports and a `host` one already listens on the host. |
 | `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. Enabling the plugin in Settings writes these targets into a new `.vibe/run.toml` (see [Enabling plugins for a project](#enabling-plugins-for-a-project)), so they become the project's own once committed. |
 
 **Templates.** `build` and `run` are shell command lines with placeholders:

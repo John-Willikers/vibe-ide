@@ -65,6 +65,16 @@ pub struct PortSpec {
     pub label: Option<String>,
 }
 
+impl From<vibe_plugin::PortSpec> for PortSpec {
+    fn from(p: vibe_plugin::PortSpec) -> Self {
+        Self {
+            port: p.port,
+            path: p.path,
+            label: p.label,
+        }
+    }
+}
+
 fn root_path() -> String {
     "/".into()
 }

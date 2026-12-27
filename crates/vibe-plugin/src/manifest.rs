@@ -275,6 +275,26 @@ pub struct RunModule {
     /// Suggest a target with this name, using this module, to projects
     /// that enable the plugin and have no `.vibe/run.toml` yet.
     pub suggest: Option<String>,
+    /// Ports the program listens on in its container (`run_on =
+    /// "server"` only), used by targets that set no `ports` of their own.
+    #[serde(default)]
+    pub ports: Vec<PortSpec>,
+}
+
+/// A port a run module's program listens on inside the container: the
+/// shape of a `.vibe/run.toml` target's `ports` entries.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortSpec {
+    pub port: u16,
+    /// What **Open** shows, e.g. `/admin`.
+    #[serde(default = "root_path")]
+    pub path: String,
+    pub label: Option<String>,
+}
+
+fn root_path() -> String {
+    "/".into()
 }
 
 /// True for a key usable as `{target.<key>}`: 1-64 of `[A-Za-z0-9_-]`.
@@ -550,6 +570,36 @@ fn check(m: &Manifest) -> Result<(), String> {
                 "run module {:?}: `image` can't be used with run_on = \"host\"",
                 rm.name
             ));
+        }
+        match rm.run_on {
+            RunOn::Client if !rm.ports.is_empty() => {
+                return Err(format!(
+                    "run module {:?}: runs on the client, so it can't publish ports",
+                    rm.name
+                ));
+            }
+            RunOn::Host if !rm.ports.is_empty() => {
+                return Err(format!(
+                    "run module {:?}: runs on the host, so it has no ports to publish (it listens on the host already)",
+                    rm.name
+                ));
+            }
+            _ => {}
+        }
+        let mut ports = BTreeSet::new();
+        for p in &rm.ports {
+            if p.port == 0 || !ports.insert(p.port) {
+                return Err(format!(
+                    "run module {:?}: port {} is zero or listed twice",
+                    rm.name, p.port
+                ));
+            }
+            if !p.path.starts_with('/') {
+                return Err(format!(
+                    "run module {:?}: port path {:?} must start with '/'",
+                    rm.name, p.path
+                ));
+            }
         }
         for (key, t) in [("build", &rm.build), ("run", &rm.run)] {
             let Some(Template::PerShell { unix, windows }) = t else {

@@ -445,7 +445,9 @@ impl Module for Command {
 ///
 /// Values are inserted quoted for the shell the command runs in. A target
 /// using the module can't set `build`/`run` (the module brings them) nor a
-/// different `run_on`; keys no template uses are errors.
+/// different `run_on`; keys no template uses are errors. The module's
+/// `ports` are published for targets that list none (a target's own
+/// `ports` replace them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclarativeModule {
     /// The plugin that declares it.
@@ -464,7 +466,8 @@ impl DeclarativeModule {
         }
     }
 
-    /// The target it suggests (`suggest`), if any.
+    /// The target it suggests (`suggest`), if any: just a name and the
+    /// module, so the module's `ports` (and defaults) apply when planned.
     pub fn suggested_target(&self) -> Option<Target> {
         self.spec.suggest.as_ref().map(|name| Target {
             name: name.clone(),
@@ -611,6 +614,16 @@ impl Module for DeclarativeModule {
         );
         p.build = expand(&self.spec.build)?;
         p.run = expand(&self.spec.run)?;
+        // The module's ports, unless the target lists its own.
+        if t.ports.is_empty() {
+            p.ports = self
+                .spec
+                .ports
+                .iter()
+                .cloned()
+                .map(PortSpec::from)
+                .collect();
+        }
         if run_on != RunOn::Host {
             p.plugin_dir = Some(self.plugin_dir.clone());
         }
@@ -1027,6 +1040,72 @@ suggest = "Build"
             Some("build win64 in /work with /plugin/b.sh")
         );
         assert_eq!(plan.plugin_dir.as_deref(), Some(p.dir.as_path()));
+    }
+
+    const WEB: &str = r#"
+[[run_module]]
+name = "web"
+describe = "Serve the web build"
+run = "serve {worktree}"
+ports = [{ port = 4000, label = "Game" }]
+suggest = "web"
+"#;
+
+    #[test]
+    fn plugin_module_ports_are_used_unless_the_target_lists_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plugin(tmp.path(), "bevy", WEB);
+        let m = Modules::with_plugins([&p]);
+        let web = "[[target]]\nname = \"w\"\nmodule = \"web\"\n";
+        let game = PortSpec {
+            port: 4000,
+            path: "/".into(),
+            label: Some("Game".into()),
+        };
+        assert_eq!(plan_in(&m, web, Shell::Posix).unwrap().ports, [game]);
+        // The target's own replace them.
+        let own = plan_in(
+            &m,
+            &format!("{web}ports = [{{ port = 8080, path = \"/admin\" }}]\n"),
+            Shell::Posix,
+        )
+        .unwrap();
+        assert_eq!(
+            own.ports,
+            [PortSpec {
+                port: 8080,
+                path: "/admin".into(),
+                label: None,
+            }]
+        );
+    }
+
+    /// A suggested target leaves `ports` out, so `.vibe/run.toml` stays
+    /// minimal, and still plans with the module's.
+    #[test]
+    fn a_suggested_target_plans_with_the_module_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plugin(tmp.path(), "bevy", WEB);
+        let m = Modules::with_plugins([&p]);
+        let suggested = m.suggested();
+        assert_eq!(suggested.len(), 1);
+        assert!(suggested[0].ports.is_empty());
+        let cx = PlanContext {
+            worktree: Path::new("/home/me/game"),
+            host_shell: Shell::Posix,
+        };
+        let want = [PortSpec {
+            port: 4000,
+            path: "/".into(),
+            label: Some("Game".into()),
+        }];
+        assert_eq!(m.plan(&suggested[0], &cx).unwrap().ports, want);
+
+        // Written to `.vibe/run.toml` and read back: no `ports` there.
+        let text = crate::render(&suggested);
+        assert!(!text.contains("ports ="), "{text}");
+        let back = parse(&text).unwrap();
+        assert_eq!(m.plan(&back.targets[0], &cx).unwrap().ports, want);
     }
 
     #[test]
