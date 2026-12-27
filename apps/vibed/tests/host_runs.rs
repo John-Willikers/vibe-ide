@@ -487,7 +487,7 @@ async fn a_project_run_and_a_session_run_live_side_by_side() {
     let target = |name: &str| {
         format!(
             "[[target]]\nname = \"{name}\"\nrun_on = \"host\"\n\
-             run = 'echo {name}-says-hi&& echo x> {name}.txt&& {}'\n",
+             run = 'echo x> {name}.txt&& echo {name}-says-hi&& {}'\n",
             pause(30)
         )
     };
@@ -539,6 +539,7 @@ async fn a_project_run_and_a_session_run_live_side_by_side() {
     let srun = start(&c, &sid, "wt").await;
     assert_eq!(srun.scope, session);
     read_log_until(&c, &mut ev, &srun.id, "wt-says-hi").await;
+    // Each command writes its file before it says hi.
     assert!(main.join("main.txt").exists() && !wt.join("main.txt").exists());
     assert!(wt.join("wt.txt").exists() && !main.join("wt.txt").exists());
 

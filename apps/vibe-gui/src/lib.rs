@@ -21,9 +21,12 @@
 //! - [`commands`]: app commands as gpui actions and the keymap;
 //!   [`palette`]: the command palette and file finder;
 //! - [`updates`]: new builds from the server, the update pill and install;
-//! - [`feedback`]: the Send feedback view (an issue on the Vibe IDE repo).
+//! - [`feedback`]: the Send feedback view (an issue on the Vibe IDE repo);
+//! - [`ssh_keys`]: key setup (install a key on a password-only ssh host);
+//!   [`key_setup_dialog`]: its Set up key login dialog.
 
 pub mod actions_view;
+pub mod add_host_dialog;
 pub mod app;
 pub mod app_icon;
 pub mod app_settings;
@@ -38,6 +41,7 @@ pub mod events;
 pub mod feedback;
 pub mod fonts;
 pub mod host_picker;
+pub mod key_setup_dialog;
 pub mod logging;
 pub mod logic;
 pub mod modal;
@@ -51,6 +55,7 @@ pub mod session_view;
 pub mod settings;
 pub mod settings_view;
 pub mod setup;
+pub mod ssh_keys;
 pub mod sysstats;
 pub mod terminal;
 pub mod themes;

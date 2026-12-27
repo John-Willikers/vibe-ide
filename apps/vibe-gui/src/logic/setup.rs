@@ -62,6 +62,7 @@ fn builtin_action_label(action: SetupAction, ok: bool) -> &'static str {
         SetupAction::InstallGitHubCli => "Install GitHub CLI",
         SetupAction::InstallDocker => "Install Docker Desktop",
         SetupAction::InstallPluginRequirement => "Install",
+        SetupAction::DisablePasswordLogin => "Turn off password login",
     }
 }
 
@@ -102,6 +103,9 @@ pub fn action_hint(action: SetupAction) -> &'static str {
         }
         SetupAction::InstallPluginRequirement => {
             "Runs the plugin's install command for the server's OS in a terminal on the server."
+        }
+        SetupAction::DisablePasswordLogin => {
+            "Adds /etc/ssh/sshd_config.d/00-vibe-no-passwords.conf (it asks for sudo in a terminal on the server), checks it with `sshd -t` and reloads ssh. Open sessions stay connected."
         }
     }
 }
@@ -150,9 +154,140 @@ pub fn command_line(command: &str) -> String {
     }
 }
 
+/// The "Password login is on" tip's readiness item (added by the GUI, not
+/// the daemon: see [`password_item`]).
+pub const PASSWORD_ITEM: &str = "ssh-password-login";
+pub const PASSWORD_TITLE: &str = "Password login is on";
+/// The tip's hover text.
+pub const PASSWORD_TIP: &str = "Bots try passwords on every public server around the clock. \
+     You log in with a key now, so turning passwords off closes that door.";
+/// How to turn it off by hand (servers the button doesn't handle).
+pub const PASSWORD_DOCS: &str =
+    "https://github.com/John-Willikers/vibe-ide/blob/master/docs/ssh-password-login.md";
+
+/// What a server runs, from `uname -sr` over ssh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerOs {
+    Linux,
+    /// Linux in WSL: its ssh server is usually Windows' own, so the
+    /// button's `systemctl reload` wouldn't apply.
+    Wsl,
+    /// macOS, BSD, Windows (no `uname`), anything else.
+    Other,
+}
+
+pub fn server_os(uname_sr: &str) -> ServerOs {
+    let mut words = uname_sr.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("Linux"), Some(release))
+            if release.to_ascii_lowercase().contains("microsoft") || release.contains("WSL") =>
+        {
+            ServerOs::Wsl
+        }
+        (Some("Linux"), _) => ServerOs::Linux,
+        _ => ServerOs::Other,
+    }
+}
+
+/// The ssh host's password login, as the background check found it (it
+/// only runs where key login works).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordLogin {
+    /// `password` or `keyboard-interactive` is still offered.
+    pub on: bool,
+    pub os: ServerOs,
+}
+
+impl PasswordLogin {
+    /// The one-click fix only exists for plain Linux servers; the others
+    /// get a link to the manual steps.
+    pub fn can_fix(&self) -> bool {
+        self.on && self.os == ServerOs::Linux
+    }
+}
+
+/// The tip as a Server setup row: [`SetupAction::DisablePasswordLogin`] on
+/// Linux, a docs link elsewhere. `None` when passwords are off. It is
+/// optional: it never lights the pill or opens the screen.
+pub fn password_item(p: &PasswordLogin) -> Option<ReadinessItem> {
+    p.on.then(|| ReadinessItem {
+        id: PASSWORD_ITEM.into(),
+        title: PASSWORD_TITLE.into(),
+        state: ReadinessState::Optional,
+        detail: if p.can_fix() {
+            "Your key login works, so the ssh server doesn't need passwords any more.".into()
+        } else {
+            "Your key login works, so the ssh server doesn't need passwords any more. \
+             Turn them off in its sshd settings."
+                .into()
+        },
+        actions: if p.can_fix() {
+            vec![SetupAction::DisablePasswordLogin]
+        } else {
+            vec![]
+        },
+        group: None,
+        link: (!p.can_fix()).then(|| PASSWORD_DOCS.to_string()),
+        action_label: None,
+    })
+}
+
+/// The label of an item's link button.
+pub fn link_label(item: &ReadinessItem) -> &'static str {
+    if item.id == PASSWORD_ITEM {
+        "How to turn it off"
+    } else {
+        "How to install"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_os_from_uname() {
+        assert_eq!(server_os("Linux 6.8.0-1012-aws"), ServerOs::Linux);
+        assert_eq!(
+            server_os("Linux 5.15.167.4-microsoft-standard-WSL2"),
+            ServerOs::Wsl
+        );
+        assert_eq!(server_os("Darwin 24.1.0"), ServerOs::Other);
+        assert_eq!(server_os("FreeBSD 14.1-RELEASE"), ServerOs::Other);
+        assert_eq!(server_os(""), ServerOs::Other);
+    }
+
+    #[test]
+    fn password_tip_offers_the_button_only_on_linux() {
+        let off = PasswordLogin {
+            on: false,
+            os: ServerOs::Linux,
+        };
+        assert_eq!(password_item(&off), None);
+
+        let linux = PasswordLogin {
+            on: true,
+            os: ServerOs::Linux,
+        };
+        let item = password_item(&linux).unwrap();
+        assert_eq!(item.title, "Password login is on");
+        assert_eq!(item.actions, [SetupAction::DisablePasswordLogin]);
+        assert_eq!(item.link, None);
+        // Gentle: never counted as something to fix.
+        assert!(!item.state.needs_attention());
+        assert_eq!(
+            action_label(SetupAction::DisablePasswordLogin, &item),
+            "Turn off password login"
+        );
+
+        for os in [ServerOs::Wsl, ServerOs::Other] {
+            let item = password_item(&PasswordLogin { on: true, os }).unwrap();
+            assert!(item.actions.is_empty(), "{os:?}");
+            assert_eq!(item.link.as_deref(), Some(PASSWORD_DOCS));
+            assert_eq!(link_label(&item), "How to turn it off");
+        }
+        assert!(PASSWORD_TIP.starts_with("Bots try passwords"));
+    }
 
     fn item(id: &str, state: ReadinessState) -> ReadinessItem {
         ReadinessItem {

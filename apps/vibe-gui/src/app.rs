@@ -350,6 +350,18 @@ impl VibeApp {
         cx.notify();
     }
 
+    /// **Set up key login** on the Connect failed screen: back to the host
+    /// picker with the key setup dialog open for `host` (it connects once
+    /// key login works).
+    fn open_key_setup(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.show_picker(window, cx);
+        self.picker
+            .update(cx, |p, cx| p.open_key_setup(host, window, cx));
+    }
+
     /// A connection attempt (with its bootstrap) is in flight: Reconnect,
     /// Retry and Switch host wait for it (Cancel stops it).
     fn busy(&self) -> bool {
@@ -477,7 +489,14 @@ impl VibeApp {
                 // Terminals re-attach before the workspace reloads.
                 self.terminals.set_backend(Some(backend.clone()), cx);
                 let b = Some(backend.clone());
-                self.setup.update(cx, |s, cx| s.set_backend(b, cx));
+                let ssh_host = match &self.target {
+                    Some(Target::Remote { host }) => Some(host.clone()),
+                    _ => None,
+                };
+                self.setup.update(cx, |s, cx| {
+                    s.set_ssh_host(ssh_host);
+                    s.set_backend(b, cx)
+                });
                 if let Some(f) = &self.feedback {
                     let b = Some(backend.clone());
                     f.update(cx, |f, cx| f.set_backend(b, cx));
@@ -1063,6 +1082,13 @@ impl VibeApp {
         err: &SharedString,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        // ssh refused our key: offer to set up key login.
+        let key_setup_host = match &self.target {
+            Some(Target::Remote { host }) if crate::logic::key_setup::offers_key_setup(err) => {
+                Some(host.clone())
+            }
+            _ => None,
+        };
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -1102,6 +1128,18 @@ impl VibeApp {
                             .disabled(self.busy())
                             .on_click(cx.listener(|this, _, _, cx| this.reconnect_now(cx))),
                     )
+                    .when_some(key_setup_host, |el, host| {
+                        el.child(
+                            Button::new("failed-key-setup")
+                                .outline()
+                                .icon(Lucide::KeyRound)
+                                .label("Set up key login")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_key_setup(host.clone(), window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("failed-switch-host")
                             .outline()
@@ -1520,6 +1558,11 @@ impl VibeApp {
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             self._overlay_subs.clear();
+            if matches!(self.screen, Screen::Picker) {
+                // Hosts added in Settings → Connection.
+                let settings = app_settings::get(cx).clone();
+                self.picker.update(cx, |p, cx| p.sync_recent(&settings, cx));
+            }
             self.restore_focus(window, cx);
             cx.notify();
         }

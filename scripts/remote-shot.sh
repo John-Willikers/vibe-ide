@@ -9,7 +9,8 @@
 # - VIBE_SSH points the GUI at scripts/fake-ssh.sh, which drops the ssh
 #   options and the host, waits FAKE_SSH_DELAY seconds (so each bootstrap
 #   step stays on screen) and runs the command with `sh -c` under the fake
-#   server's HOME.
+#   server's HOME. The picker's key login check (`ssh … host true`) passes
+#   through it too.
 # - The fake server starts with an old `vibed` (0.0.9), so the GUI uploads
 #   the bundled one (VIBE_BUNDLE_DIR/vibed-linux-<arch>, a copy of the
 #   debug build), swaps it in and connects.
@@ -131,7 +132,7 @@ shot 01-picker.png
 xdotool key Return            # the preselected (last) host: fakebox
 sleep 1
 shot 02-checking.png
-sleep 2.2                     # probe done (2 s delay), upload running
+sleep 4.2                     # key login check + server probe (2 s each), upload running
 shot 03-uploading.png
 sleep 8                       # swap + restart + connect
 shot 04-connected.png
@@ -168,7 +169,7 @@ EOF
 chmod 755 "$SRV_HOME/.vibe/bin/vibed.fake"
 mv -f "$SRV_HOME/.vibe/bin/vibed.fake" "$SRV_HOME/.vibe/bin/vibed"
 xdotool key ctrl+a BackSpace Up Return   # clear the field, back to fakebox
-sleep 9
+sleep 11                      # +2 s: the key login check
 shot 10-server-newer.png
 
 if ! kill -0 "$GUI_PID" 2>/dev/null; then
