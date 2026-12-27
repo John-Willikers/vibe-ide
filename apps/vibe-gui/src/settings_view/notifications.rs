@@ -42,6 +42,13 @@ pub(super) struct NotifyPane {
     /// The ntfy access token field, and what was last put into it.
     pub(super) token: Entity<InputState>,
     pub(super) token_shown: Option<Option<String>>,
+    /// "Away after" (minutes) and "Unseen prompt after" (seconds), what
+    /// was last put into them, and their validation error.
+    pub(super) idle: Entity<InputState>,
+    pub(super) idle_shown: Option<u32>,
+    pub(super) unanswered: Entity<InputState>,
+    pub(super) unanswered_shown: Option<u32>,
+    pub(super) away_error: Option<SharedString>,
 }
 
 impl NotifyPane {
@@ -61,13 +68,21 @@ impl NotifyPane {
                 }
             },
         )];
-        for (field, is_token) in [(&server, false), (&token, true)] {
+        let idle = cx.new(|cx| InputState::new(window, cx).placeholder("2"));
+        let unanswered = cx.new(|cx| InputState::new(window, cx).placeholder("60"));
+        use super::notify_phone::PhoneField;
+        for (field, which) in [
+            (&server, PhoneField::Server),
+            (&token, PhoneField::Token),
+            (&idle, PhoneField::Idle),
+            (&unanswered, PhoneField::Unanswered),
+        ] {
             subs.push(cx.subscribe(
                 field,
                 move |this: &mut SettingsView, input, ev: &InputEvent, cx| {
                     if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                         let text = input.read(cx).value().to_string();
-                        this.save_phone_field(is_token, &text, cx);
+                        this.save_phone_field(which, &text, cx);
                     }
                 },
             ));
@@ -85,6 +100,11 @@ impl NotifyPane {
                 server_error: None,
                 token,
                 token_shown: None,
+                idle,
+                idle_shown: None,
+                unanswered,
+                unanswered_shown: None,
+                away_error: None,
             },
             subs,
         )

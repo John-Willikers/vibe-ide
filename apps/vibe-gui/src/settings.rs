@@ -91,6 +91,21 @@ impl HostChoice {
         }
     }
 
+    /// Its key in [`SessionSettings::presence_hosts`]: the recent key, or
+    /// `local` for this computer.
+    pub fn presence_key(&self) -> String {
+        self.recent_key().unwrap_or_else(|| "local".into())
+    }
+
+    /// [`presence_key`](Self::presence_key) back.
+    pub fn from_presence_key(key: &str) -> Self {
+        if key == "local" {
+            HostChoice::Local
+        } else {
+            HostChoice::from_recent(key)
+        }
+    }
+
     /// The choice a `recent_hosts` entry stands for.
     pub fn from_recent(key: &str) -> Self {
         match key.strip_prefix(WSL_PREFIX) {
@@ -283,6 +298,11 @@ pub struct SessionSettings {
     /// Hosts (their connection label) the legacy toggles were carried to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notify_migrated: Vec<String>,
+    /// Hosts Copy to other hosts set phone push on
+    /// ([`HostChoice::presence_key`]): this app reports the user's
+    /// presence to them too, not just to the host it is connected to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub presence_hosts: Vec<String>,
     /// Flash the taskbar / bounce the dock with an OS notification (when
     /// the window is unfocused). Stays a GUI preference.
     pub request_attention: bool,
@@ -297,6 +317,7 @@ impl Default for SessionSettings {
             legacy_notify_done: None,
             legacy_notify_input: None,
             notify_migrated: Vec::new(),
+            presence_hosts: Vec::new(),
             request_attention: true,
             extra: Default::default(),
         }

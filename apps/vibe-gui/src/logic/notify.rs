@@ -338,6 +338,40 @@ pub fn copy_phone(target: &mut NotifySettings, source: &PhoneSettings) -> bool {
     true
 }
 
+/// Settings' "Away after" field (minutes, 1 to 120) as seconds.
+pub fn parse_idle_minutes(text: &str) -> Result<u32, String> {
+    let t = text.trim().trim_end_matches("min").trim();
+    let m: f64 = t
+        .parse()
+        .map_err(|_| "Away after: a number of minutes, like 2".to_string())?;
+    if !(0.5..=120.0).contains(&m) {
+        return Err("Away after: between 0.5 and 120 minutes".into());
+    }
+    Ok((m * 60.0).round() as u32)
+}
+
+/// Seconds as the "Away after" field shows them.
+pub fn idle_minutes_text(secs: u32) -> String {
+    if secs.is_multiple_of(60) {
+        (secs / 60).to_string()
+    } else {
+        format!("{:.1}", f64::from(secs) / 60.0)
+    }
+}
+
+/// Settings' "Unseen prompt to the phone after" field (seconds, 10 to
+/// 3600).
+pub fn parse_unanswered_secs(text: &str) -> Result<u32, String> {
+    let t = text.trim().trim_end_matches('s').trim();
+    let s: u32 = t
+        .parse()
+        .map_err(|_| "A number of seconds, like 60".to_string())?;
+    if !(10..=3600).contains(&s) {
+        return Err("Between 10 and 3600 seconds".into());
+    }
+    Ok(s)
+}
+
 #[cfg(test)]
 mod tests {
     use vibe_proto::NotifyPriority;
@@ -526,6 +560,21 @@ mod tests {
         assert_eq!(there.phone.topic, p.topic);
         assert_eq!(there.phone.server, p.server);
         assert!(!copy_phone(&mut there, &p), "already the same");
+    }
+
+    #[test]
+    fn away_fields() {
+        assert_eq!(parse_idle_minutes("2"), Ok(120));
+        assert_eq!(parse_idle_minutes(" 1.5 min"), Ok(90));
+        assert!(parse_idle_minutes("0").is_err());
+        assert!(parse_idle_minutes("soon").is_err());
+        assert!(parse_idle_minutes("500").is_err());
+        assert_eq!(idle_minutes_text(120), "2");
+        assert_eq!(idle_minutes_text(90), "1.5");
+        assert_eq!(parse_unanswered_secs("60"), Ok(60));
+        assert_eq!(parse_unanswered_secs("90s"), Ok(90));
+        assert!(parse_unanswered_secs("5").is_err());
+        assert!(parse_unanswered_secs("x").is_err());
     }
 
     #[test]

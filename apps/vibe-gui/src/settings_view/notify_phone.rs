@@ -3,7 +3,9 @@
 //! random topic; the QR code (the ntfy app's subscribe link) and the
 //! copyable topic subscribe the phone once. **Send test** posts one now;
 //! **Copy to other hosts** sets the same server and topic on every other
-//! host the GUI knows, so they all reach the one subscription.
+//! host the GUI knows, so they all reach the one subscription. **Only
+//! when I'm away** (on by default) holds pushes while the user is at a
+//! computer running the app ([`crate::presence`]).
 
 use gpui::prelude::*;
 use gpui::{
@@ -91,13 +93,49 @@ fn when(at: i64) -> String {
     }
 }
 
+/// The phone block's text fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhoneField {
+    Server,
+    Token,
+    Idle,
+    Unanswered,
+}
+
 impl SettingsView {
-    pub(super) fn save_phone_field(&mut self, token: bool, text: &str, cx: &mut Context<Self>) {
+    pub(super) fn save_phone_field(
+        &mut self,
+        field: PhoneField,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(s) = NotifyCenter::settings_of(cx) else {
             return;
         };
         let text = text.trim().to_string();
-        if token {
+        if matches!(field, PhoneField::Idle | PhoneField::Unanswered) {
+            let parsed = if field == PhoneField::Idle {
+                rules::parse_idle_minutes(&text)
+            } else {
+                rules::parse_unanswered_secs(&text)
+            };
+            match parsed {
+                Err(e) => self.notify_pane.away_error = Some(e.into()),
+                Ok(v) => {
+                    self.notify_pane.away_error = None;
+                    if field == PhoneField::Idle && v != s.phone.idle_secs {
+                        self.notify_pane.idle_shown = Some(v);
+                        edit_rules(cx, |s| s.phone.idle_secs = v);
+                    } else if field == PhoneField::Unanswered && v != s.phone.unanswered_secs {
+                        self.notify_pane.unanswered_shown = Some(v);
+                        edit_rules(cx, |s| s.phone.unanswered_secs = v);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if field == PhoneField::Token {
             let new = Some(text).filter(|t| !t.is_empty());
             if new != s.phone.token {
                 self.notify_pane.token_shown = Some(new.clone());
@@ -142,6 +180,21 @@ impl SettingsView {
             let v = s.phone.token.clone().unwrap_or_default();
             pane.token.update(cx, |i, cx| i.set_value(v, window, cx));
             pane.token_shown = Some(s.phone.token.clone());
+        }
+        if pane.idle_shown != Some(s.phone.idle_secs)
+            && !pane.idle.read(cx).focus_handle(cx).is_focused(window)
+        {
+            let v = rules::idle_minutes_text(s.phone.idle_secs);
+            pane.idle.update(cx, |i, cx| i.set_value(v, window, cx));
+            pane.idle_shown = Some(s.phone.idle_secs);
+        }
+        if pane.unanswered_shown != Some(s.phone.unanswered_secs)
+            && !pane.unanswered.read(cx).focus_handle(cx).is_focused(window)
+        {
+            let v = s.phone.unanswered_secs.to_string();
+            pane.unanswered
+                .update(cx, |i, cx| i.set_value(v, window, cx));
+            pane.unanswered_shown = Some(s.phone.unanswered_secs);
         }
     }
 
@@ -349,6 +402,66 @@ impl SettingsView {
                     .child(steps.child(copied)),
             );
         }
+
+        // Away-only.
+        let away_only = phone.away_only;
+        let presence = center.read(cx).presence().cloned();
+        let now_text = match &presence {
+            None => String::new(),
+            Some(p) if p.manual_away => " Right now: I'm away is on.".into(),
+            Some(p) if p.away => " Right now: away.".into(),
+            Some(p) if p.held > 0 => format!(
+                " Right now: at the computer, {} push{} held.",
+                p.held,
+                if p.held == 1 { "" } else { "es" }
+            ),
+            Some(_) => " Right now: at the computer.".into(),
+        };
+        let away_error = self.notify_pane.away_error.clone();
+        body = body
+            .child(Self::row(
+                "Only push to my phone when I'm away",
+                Some(
+                    format!(
+                        "Away: no keyboard or mouse input on any computer running Vibe for the time below, its screen locked or asleep, or I'm away on (in the bell). Pushes held meanwhile go out when you leave: prompts still waiting, and finished turns from the last 10 minutes still unread.{now_text}"
+                    )
+                    .into(),
+                ),
+                Switch::new("notify-phone-away-only")
+                    .checked(away_only)
+                    .disabled(!editable || !on)
+                    .on_click(|checked: &bool, _, cx| {
+                        let v = *checked;
+                        edit_rules(cx, |s| s.phone.away_only = v);
+                    }),
+                cx,
+            ))
+            .child(Self::row(
+                "Away after (minutes)",
+                Some(match &away_error {
+                    Some(e) => e.clone(),
+                    None => "Idle this long counts as away.".into(),
+                }),
+                div().w(px(80.)).child(
+                    Input::new(&self.notify_pane.idle)
+                        .small()
+                        .disabled(!editable || !on || !away_only),
+                ),
+                cx,
+            ))
+            .child(Self::row(
+                "Unseen prompt to the phone after (seconds)",
+                Some(
+                    "An input request or finished turn with no keyboard or mouse input at all since it came (you're watching TV) goes to the phone after this, even if you count as at the computer."
+                        .into(),
+                ),
+                div().w(px(80.)).child(
+                    Input::new(&self.notify_pane.unanswered)
+                        .small()
+                        .disabled(!editable || !on || !away_only),
+                ),
+                cx,
+            ));
 
         let server_error = self.notify_pane.server_error.clone();
         body.child(Self::row(
