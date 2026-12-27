@@ -55,6 +55,9 @@ bytes = "=1.12.2"
 serde_bytes = "=0.11.19"
 anyhow = "=1.0.105"
 tempfile = "=3.27.0"
+# vibe-page: the HTML sanitizer for kit fragments, and Markdown to kit pages.
+ammonia = "=4.2.7"
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 vibe-proto = { path = "crates/vibe-proto" }
 vibe-git = { path = "crates/vibe-git" }
 vibe-config = { path = "crates/vibe-config" }

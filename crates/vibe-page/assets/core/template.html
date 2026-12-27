@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en" data-scheme="{{scheme}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-{{nonce}}' 'unsafe-inline'; style-src-attr 'unsafe-inline'; script-src 'nonce-{{nonce}}'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="{{scheme}}">
+<meta name="generator" content="Vibe page kit">
+<style nonce="{{nonce}}">{{theme}}</style>
+{{styles}}
+</head>
+<body>
+<main class="v-page">
+{{content}}
+</main>
+{{scripts}}
+</body>
+</html>
