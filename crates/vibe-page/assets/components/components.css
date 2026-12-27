@@ -624,7 +624,7 @@ v-compare > :not(.v-vs) { margin: 0; }
 
 /* ---------- Tabs ---------- */
 :is(v-tabs, v-tab, v-accordion, v-carousel, v-filter) { display: block; }
-:is([hidden], v-tab[hidden], v-toc[hidden]) { display: none !important; }
+[hidden] { display: none !important; }
 v-tabs { margin: 0 0 1.5rem; }
 .v-tabs-bar {
   position: relative;

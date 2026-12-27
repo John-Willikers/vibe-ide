@@ -466,8 +466,14 @@
     var decimals = (m[2].split('.')[1] || '').length;
     var commas = m[2].indexOf(',') >= 0;
     node.textContent = m[1] + (0).toFixed(decimals) + m[3];
+    var finished = false;
+    finals.push(function () {
+      finished = true;
+      node.textContent = text;
+    });
     visible(node, function () {
       tween(1200, function (p) {
+        if (finished) return;
         var v = (target * p).toFixed(decimals);
         if (commas) v = v.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
         node.textContent = p >= 1 ? text : m[1] + v + m[3];
@@ -522,12 +528,19 @@
     if (!V.motion(e)) return apply(ratio);
     apply(0);
     visible(e, function () {
-      // Next frame, so the zero state paints and the transition runs.
-      (window.requestAnimationFrame || setTimeout)(function () {
-        apply(ratio);
-      });
+      // Flush the zero state first, so the transition runs from it.
+      void e.offsetWidth;
+      apply(ratio);
     });
   }
+
+  /* Count-ups still running jump to their final text for printing. */
+  var finals = [];
+  window.addEventListener('beforeprint', function () {
+    finals.forEach(function (f) {
+      f();
+    });
+  });
 
   function ratioOf(e) {
     var max = num(attr(e, 'max'), 100) || 100;
@@ -759,6 +772,17 @@
     setTimeout(moveInk, 60);
   });
 
+  var printing = false;
+  window.addEventListener('beforeprint', function () {
+    printing = true;
+  });
+  window.addEventListener('afterprint', function () {
+    // The toggle events of the reopened items come after this.
+    setTimeout(function () {
+      printing = false;
+    }, 100);
+  });
+
   register('accordion', 'v-accordion', function (a) {
     if (a.hasAttribute('multi')) return;
     var items = kids(a).filter(function (k) {
@@ -770,7 +794,8 @@
       if (d.open && seen) d.open = false;
       if (d.open) seen = true;
       d.addEventListener('toggle', function () {
-        if (!d.open) return;
+        // Printing opens every item on purpose.
+        if (!d.open || printing) return;
         items.forEach(function (o) {
           if (o !== d && o.open) o.open = false;
         });
