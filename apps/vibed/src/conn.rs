@@ -541,6 +541,19 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::DraftScheduleFromText { text, project_hint } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // Seconds of `claude -p`: never in the request loop.
+                self.tasks.spawn(async move {
+                    let reply = crate::schedule_draft::draft(st, text, project_hint)
+                        .await
+                        .map(|d| ServerMsg::ScheduleDraft(Box::new(d)))
+                        .map_err(|(code, e)| Fail::new(code, e));
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             other => {
                 if let ClientMsg::EndSession { session_id, .. } = &other {
                     self.retire_input(session_id);
@@ -1182,6 +1195,22 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::DetachFeedbackLogs { session_id } => {
             ServerMsg::Feedback(Box::new(crate::feedback::detach_logs(state, &session_id)?))
         }
+        ClientMsg::ListSchedules => ServerMsg::Schedules(state.schedules.infos()),
+        ClientMsg::UpsertSchedule { schedule } => {
+            ServerMsg::Schedules(state.schedules.upsert(schedule)?)
+        }
+        ClientMsg::DeleteSchedule { id } => ServerMsg::Schedules(state.schedules.delete(&id)?),
+        ClientMsg::RunScheduleNow { id, trigger } => {
+            ServerMsg::ScheduleFired(Box::new(state.schedules.fire(&id, trigger)?))
+        }
+        ClientMsg::ListForeignSchedules => {
+            let (status, entries) = state.schedules.foreign();
+            ServerMsg::ForeignSchedules { status, entries }
+        }
+        ClientMsg::ListScheduleRuns { id } => ServerMsg::ScheduleRuns {
+            runs: state.schedules.runs(&id)?,
+            id,
+        },
         ClientMsg::ListIssues {
             project_id,
             refresh,
@@ -1817,6 +1846,9 @@ where
             Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
             Ok(Push::Plugins(list)) => ServerMsg::PluginsChanged(list),
             Ok(Push::Feedback(report)) => ServerMsg::FeedbackUpdated(report),
+            Ok(Push::Schedules(list)) => ServerMsg::Schedules(list),
+            Ok(Push::ScheduleRunStarted(run)) => ServerMsg::ScheduleRunStarted(run),
+            Ok(Push::ScheduleRunFinished(run)) => ServerMsg::ScheduleRunFinished(run),
             Ok(Push::Notification(n)) => ServerMsg::NotificationPosted(n),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),

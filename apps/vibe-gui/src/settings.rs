@@ -399,6 +399,8 @@ pub struct Settings {
     /// Remote hosts connected to, most recent first ([`HostChoice::recent_key`]:
     /// ssh hosts and `wsl:<distro>`).
     pub recent_hosts: Vec<String>,
+    /// ssh hosts whose "Password login is on" tip got "Not now".
+    pub password_tip_dismissed: Vec<String>,
     /// Push-to-talk in the chat composer: where speech becomes text.
     pub voice: vibe_voice::VoiceConfig,
     pub appearance: AppearanceSettings,
@@ -546,13 +548,39 @@ impl Settings {
         self.last_host = Some(choice.clone());
     }
 
+    /// Add `host` (a `recent_hosts` entry) to the recent list without
+    /// connecting (Settings → Connection → Add host): at the front, the
+    /// oldest dropped past [`MAX_RECENT`]. A host already there keeps its
+    /// place, and the last host is left alone. False when it was there.
+    pub fn add_host(&mut self, host: &str) -> bool {
+        if self.recent_hosts.iter().any(|h| h == host) {
+            return false;
+        }
+        self.recent_hosts.insert(0, host.to_string());
+        self.recent_hosts.truncate(MAX_RECENT);
+        true
+    }
+
     /// Drop `host` (a `recent_hosts` entry) from the recent list (and as
     /// the last host).
     pub fn forget_host(&mut self, host: &str) {
         self.recent_hosts.retain(|h| h != host);
+        self.password_tip_dismissed.retain(|h| h != host);
         if self.last_host == Some(HostChoice::from_recent(host)) {
             self.last_host = None;
         }
+    }
+
+    /// "Not now" on `host`'s "Password login is on" tip: it stays hidden
+    /// for that host (until it is forgotten).
+    pub fn dismiss_password_tip(&mut self, host: &str) {
+        if !self.password_tip_dismissed(host) {
+            self.password_tip_dismissed.push(host.to_string());
+        }
+    }
+
+    pub fn password_tip_dismissed(&self, host: &str) -> bool {
+        self.password_tip_dismissed.iter().any(|h| h == host)
     }
 }
 
@@ -906,5 +934,55 @@ mod tests {
         assert_eq!(s.last_host, None);
         s.forget_host("h5");
         assert_eq!(s.recent_hosts[0], "h8");
+    }
+
+    #[test]
+    fn add_host_puts_new_hosts_first_without_connecting() {
+        let mut s = Settings::default();
+        s.remember(&HostChoice::Remote("old".into()));
+        assert!(s.add_host("me@new"));
+        assert_eq!(s.recent_hosts, ["me@new", "old"]);
+        // Not the last host: nothing connected to it.
+        assert_eq!(s.last_host, Some(HostChoice::Remote("old".into())));
+
+        // Already there: it keeps its place.
+        assert!(!s.add_host("old"));
+        assert_eq!(s.recent_hosts, ["me@new", "old"]);
+
+        // Capped like remember: the oldest goes.
+        for i in 0..MAX_RECENT {
+            s.add_host(&format!("h{i}"));
+        }
+        assert_eq!(s.recent_hosts.len(), MAX_RECENT);
+        assert_eq!(s.recent_hosts[0], format!("h{}", MAX_RECENT - 1));
+        assert!(!s.recent_hosts.contains(&"old".to_string()));
+        assert_eq!(s.last_host, Some(HostChoice::Remote("old".into())));
+
+        // Saved and read back like any recent host.
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.recent_hosts, s.recent_hosts);
+    }
+
+    #[test]
+    fn password_tip_is_dismissed_per_host() {
+        let mut s = Settings::default();
+        s.remember(&HostChoice::Remote("box".into()));
+        assert!(!s.password_tip_dismissed("box"));
+        s.dismiss_password_tip("box");
+        s.dismiss_password_tip("box");
+        assert!(s.password_tip_dismissed("box"));
+        assert!(!s.password_tip_dismissed("other"));
+        assert_eq!(s.password_tip_dismissed, ["box"]);
+        // Saved and read back.
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(
+            text.contains(r#""password_tip_dismissed":["box"]"#),
+            "{text}"
+        );
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert!(back.password_tip_dismissed("box"));
+        // Forgetting the host forgets the dismissal too.
+        s.forget_host("box");
+        assert!(!s.password_tip_dismissed("box"));
     }
 }

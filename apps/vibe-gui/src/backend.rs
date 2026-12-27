@@ -25,7 +25,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use tokio::process::Command;
 use tokio::runtime::{Handle, Runtime};
-use vibe_proto::{AgentInfo, ClientMsg, ProjectInfo, ServerMsg};
+use vibe_proto::{
+    AgentInfo, ClientMsg, ForeignSchedule, ProjectInfo, Schedule, ScheduleDraft, ScheduleInfo,
+    ScheduleRun, ScheduleTrigger, SchedulerStatus, ServerMsg,
+};
 use vibe_transport::{Client, ClientEvent, TransportError};
 
 use crate::bootstrap::{self, Step, VibedVersion};
@@ -348,6 +351,115 @@ impl Backend {
         async move {
             match reply.await {
                 Ok(ServerMsg::ProjectOpened(p)) => Ok(p),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    // ---- Schedules (protocol 43) -------------------------------------------
+
+    /// A request answered with `Schedules` (`ListSchedules`,
+    /// `UpsertSchedule`, `DeleteSchedule`), unpacked.
+    fn schedules_request(
+        &self,
+        msg: ClientMsg,
+    ) -> impl Future<Output = Result<Vec<ScheduleInfo>, String>> + Send + 'static {
+        let reply = self.request(msg);
+        async move {
+            match reply.await {
+                Ok(ServerMsg::Schedules(list)) => Ok(list),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    /// `ListSchedules`: every schedule on the host, by name.
+    pub fn list_schedules(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ScheduleInfo>, String>> + Send + 'static {
+        self.schedules_request(ClientMsg::ListSchedules)
+    }
+
+    /// `UpsertSchedule` (a new one when `schedule.id` is empty): the
+    /// schedules after the save.
+    pub fn upsert_schedule(
+        &self,
+        schedule: Schedule,
+    ) -> impl Future<Output = Result<Vec<ScheduleInfo>, String>> + Send + 'static {
+        self.schedules_request(ClientMsg::UpsertSchedule { schedule })
+    }
+
+    /// `DeleteSchedule`: the schedules after the delete.
+    pub fn delete_schedule(
+        &self,
+        id: String,
+    ) -> impl Future<Output = Result<Vec<ScheduleInfo>, String>> + Send + 'static {
+        self.schedules_request(ClientMsg::DeleteSchedule { id })
+    }
+
+    /// "Run now" (`RunScheduleNow`, manual trigger): the run it started
+    /// (or the `Skipped` one, when a run is still going).
+    pub fn run_schedule_now(
+        &self,
+        id: String,
+    ) -> impl Future<Output = Result<ScheduleRun, String>> + Send + 'static {
+        let reply = self.request(ClientMsg::RunScheduleNow {
+            id,
+            trigger: ScheduleTrigger::Manual,
+        });
+        async move {
+            match reply.await {
+                Ok(ServerMsg::ScheduleFired(run)) => Ok(*run),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    /// `ListForeignSchedules` (protocol 44): whether the host's scheduler
+    /// will fire the schedules, and its jobs Vibe doesn't manage.
+    pub fn list_foreign_schedules(
+        &self,
+    ) -> impl Future<Output = Result<(SchedulerStatus, Vec<ForeignSchedule>), String>> + Send + 'static
+    {
+        let reply = self.request(ClientMsg::ListForeignSchedules);
+        async move {
+            match reply.await {
+                Ok(ServerMsg::ForeignSchedules { status, entries }) => Ok((status, entries)),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    /// `DraftScheduleFromText` (protocol 45): a schedule made from a spoken
+    /// or typed request, to pre-fill the builder (not saved).
+    pub fn draft_schedule(
+        &self,
+        text: String,
+        project_hint: Option<String>,
+    ) -> impl Future<Output = Result<ScheduleDraft, String>> + Send + 'static {
+        let reply = self.request(ClientMsg::DraftScheduleFromText { text, project_hint });
+        async move {
+            match reply.await {
+                Ok(ServerMsg::ScheduleDraft(d)) => Ok(*d),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    /// `ListScheduleRuns`: a schedule's kept runs, newest first.
+    pub fn list_schedule_runs(
+        &self,
+        id: String,
+    ) -> impl Future<Output = Result<Vec<ScheduleRun>, String>> + Send + 'static {
+        let reply = self.request(ClientMsg::ListScheduleRuns { id });
+        async move {
+            match reply.await {
+                Ok(ServerMsg::ScheduleRuns { runs, .. }) => Ok(runs),
                 Ok(other) => Err(unexpected(&other)),
                 Err(e) => Err(error_text(&e)),
             }

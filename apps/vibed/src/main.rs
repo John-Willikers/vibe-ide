@@ -16,6 +16,10 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("feedback-mcp")) {
         vibed::feedback_mcp::run_and_exit();
     }
+    // The issue filer (an MCP server on stdio) of a "file issues" schedule.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("schedule-issues-mcp")) {
+        vibed::schedule_issues_mcp::run_and_exit();
+    }
     // The plan tool server (an MCP server on stdio) for issue sessions.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("session-mcp")) {
         vibed::session_mcp::run_and_exit();

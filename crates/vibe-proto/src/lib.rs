@@ -18,6 +18,7 @@ mod error;
 mod frame;
 mod messages;
 pub mod redact;
+pub mod schedule;
 
 pub use build::{BuildInfo, short_sha};
 pub use error::ProtoError;
@@ -25,7 +26,7 @@ pub use frame::{Envelope, Frame, FrameCodec, FrameKind, MAX_FRAME_LEN};
 pub use messages::*;
 
 /// Protocol version negotiated in [`ClientMsg::Hello`].
-pub const PROTOCOL_VERSION: u32 = 44;
+pub const PROTOCOL_VERSION: u32 = 48;
 
 /// Channel used for control messages not tied to a session.
 pub const GLOBAL_CHANNEL: u32 = 0;

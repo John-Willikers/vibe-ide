@@ -947,7 +947,56 @@ pub enum ClientMsg {
     DetachFeedbackLogs {
         session_id: String,
     },
-    // ---- Notifications (protocol 43) ----
+    // ---- Schedules (protocol 43) ----
+    /// The schedules on the daemon host (`<state>/schedules`), by name.
+    /// Replies [`ServerMsg::Schedules`].
+    ListSchedules,
+    /// Save a schedule: a new one when `schedule.id` is empty (the daemon
+    /// picks the id and `created_at`), else replace the one with that id.
+    /// Replies [`ServerMsg::Schedules`] (also pushed to every connection).
+    UpsertSchedule {
+        schedule: Schedule,
+    },
+    /// Delete a schedule and its run history. Replies
+    /// [`ServerMsg::Schedules`] (also pushed).
+    DeleteSchedule {
+        id: String,
+    },
+    /// Run a schedule's job now. `trigger` says who asks: the GUI's "Run
+    /// now" ([`ScheduleTrigger::Manual`], runs even when disabled) or the
+    /// OS scheduler through `vibed schedule fire <id>`
+    /// ([`ScheduleTrigger::Timer`], refused with `Conflict` when the
+    /// schedule is disabled). A run of it still going makes this a
+    /// [`ScheduleRunStatus::Skipped`] run. Replies
+    /// [`ServerMsg::ScheduleFired`] with the new run at once; the job
+    /// goes on in the daemon and its end is pushed as
+    /// [`ServerMsg::ScheduleRunFinished`].
+    RunScheduleNow {
+        id: String,
+        trigger: ScheduleTrigger,
+    },
+    /// A schedule's kept runs, newest first. Replies
+    /// [`ServerMsg::ScheduleRuns`].
+    ListScheduleRuns {
+        id: String,
+    },
+    /// The host scheduler's status and its jobs Vibe doesn't manage (the
+    /// read-only "Other cron jobs" list; protocol 44). Replies
+    /// [`ServerMsg::ForeignSchedules`].
+    ListForeignSchedules,
+    /// Turn a spoken or typed request ("every weekday at seven, give me
+    /// the tech news") into a schedule with the server's agent CLI, to
+    /// pre-fill the builder; nothing is saved (protocol 45). A project
+    /// named in `text` is matched against the host's projects; when it
+    /// names none the draft gets `project_hint` (a project id, e.g. the
+    /// one picked in the builder). Replies [`ServerMsg::ScheduleDraft`];
+    /// `InvalidRequest` when the text doesn't describe a schedule or the
+    /// answer couldn't be used, `Internal` when the CLI couldn't run.
+    DraftScheduleFromText {
+        text: String,
+        project_hint: Option<String>,
+    },
+    // ---- Notifications (protocol 48) ----
     /// The host's notification feed (the last [`NOTIFICATION_FEED_CAP`]
     /// the hub recorded, newest first). Replies
     /// [`ServerMsg::Notifications`].
@@ -972,7 +1021,7 @@ pub enum ClientMsg {
         project_id: String,
         muted: bool,
     },
-    // ---- Phone push (protocol 44) ----
+    // ---- Phone push (protocol 48) ----
     /// Post a test notification to the phone channel now, once, past the
     /// mute rules (and not recorded in the feed). Replies
     /// [`ServerMsg::NotifySettings`] (its `phone_status` updated) when it
@@ -1309,16 +1358,43 @@ pub enum ServerMsg {
     /// A Feedback session's report changed (Claude proposed or revised the
     /// issue, or it was sent). Pushed to every connection (protocol 41).
     FeedbackUpdated(Box<FeedbackReport>),
+    /// Reply to [`ClientMsg::ListSchedules`], [`ClientMsg::UpsertSchedule`]
+    /// and [`ClientMsg::DeleteSchedule`]; pushed to every connection when a
+    /// schedule is saved or deleted (protocol 43).
+    Schedules(Vec<ScheduleInfo>),
+    /// Reply to [`ClientMsg::RunScheduleNow`]: the run it started (status
+    /// `Running`) or recorded as `Skipped` (protocol 43).
+    ScheduleFired(Box<ScheduleRun>),
+    /// Reply to [`ClientMsg::ListScheduleRuns`]: newest first (protocol
+    /// 43). Older runs' output may be cut to its end so the reply stays a
+    /// few MB.
+    ScheduleRuns {
+        id: String,
+        runs: Vec<ScheduleRun>,
+    },
+    /// A schedule's job started. Pushed to every connection (protocol 43).
+    ScheduleRunStarted(Box<ScheduleRun>),
+    /// A schedule's run ended (or was skipped). Pushed to every
+    /// connection (protocol 43).
+    ScheduleRunFinished(Box<ScheduleRun>),
+    /// Reply to [`ClientMsg::ListForeignSchedules`] (protocol 44).
+    ForeignSchedules {
+        /// Whether the schedules will fire on their own, and if not why.
+        status: SchedulerStatus,
+        entries: Vec<ForeignSchedule>,
+    },
+    /// Reply to [`ClientMsg::DraftScheduleFromText`] (protocol 45).
+    ScheduleDraft(Box<ScheduleDraft>),
     /// Reply to [`ClientMsg::ListNotifications`] and
-    /// [`ClientMsg::MarkNotificationsRead`] (protocol 43).
+    /// [`ClientMsg::MarkNotificationsRead`] (protocol 48).
     Notifications(Box<NotificationFeed>),
-    /// Reply to the notification settings requests (protocol 43).
+    /// Reply to the notification settings requests (protocol 48).
     NotifySettings(Box<NotifySettings>),
     /// Reply to [`ClientMsg::ReportPresence`] and [`ClientMsg::SetAway`]
-    /// (protocol 44).
+    /// (protocol 48).
     Presence(PresenceState),
     /// The hub posted a notification whose GUI channel isn't muted
-    /// (protocol 43). Pushed to every connection; clients show it (toast,
+    /// (protocol 48). Pushed to every connection; clients show it (toast,
     /// OS notification) as they see fit.
     NotificationPosted(Box<Notification>),
 }
@@ -1464,9 +1540,9 @@ pub struct NotifySettings {
     /// Phone quiet hours, `HH:MM-HH:MM` in the host's local time (may
     /// wrap midnight: `22:00-07:00`); high priority still goes through.
     pub quiet: Option<String>,
-    /// The phone channel, `[notifications.ntfy]` (protocol 44).
+    /// The phone channel, `[notifications.ntfy]` (protocol 48).
     pub phone: PhoneSettings,
-    /// How phone delivery has gone (protocol 44). Read only: ignored by
+    /// How phone delivery has gone (protocol 48). Read only: ignored by
     /// [`ClientMsg::SetNotifySettings`].
     pub phone_status: PhoneStatus,
 }
@@ -2976,6 +3052,12 @@ pub enum SetupAction {
     /// [`group`](ReadinessItem::group) and requirement id
     /// (`RunSetupAction` refuses it).
     InstallPluginRequirement,
+    /// Linux: turn off ssh password (and keyboard-interactive) login with
+    /// a drop-in `/etc/ssh/sshd_config.d/00-vibe-no-passwords.conf`, in a
+    /// setup terminal (it asks for `sudo`). Refuses without an
+    /// `~/.ssh/authorized_keys`; never leaves a config that fails
+    /// `sshd -t` (protocol 43).
+    DisablePasswordLogin,
 }
 
 /// Where a run target's program runs.
@@ -3863,6 +3945,218 @@ pub struct TurnResult {
     pub num_turns: u32,
     /// The final result text (or error text), at most 16 KiB.
     pub text: String,
+}
+
+// ---- Schedules (protocol 43) ----
+// `Cadence::to_cron` / `describe` and the other helpers: `crate::schedule`.
+
+/// A time of day on the daemon host's clock (24 h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TimeOfDay {
+    /// 0-23.
+    pub hour: u8,
+    /// 0-59.
+    pub minute: u8,
+}
+
+/// A day of the week.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+/// When a schedule fires, on the daemon host's clock. Structured rather
+/// than a cron string so both OS backends (cron, Task Scheduler) can
+/// translate it; see [`Cadence::to_cron`] and [`Cadence::describe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cadence {
+    /// Every `n` minutes (1-59), on the minutes of the hour divisible by
+    /// `n`.
+    EveryMinutes(u32),
+    /// Every `n` hours (1-23), on the hour, at the hours divisible by `n`.
+    EveryHours(u32),
+    Daily {
+        at: TimeOfDay,
+    },
+    /// On each of `days` (at least one).
+    Weekly {
+        days: Vec<Weekday>,
+        at: TimeOfDay,
+    },
+    /// On day `day` (1-31) of each month; months without it are skipped.
+    Monthly {
+        day: u8,
+        at: TimeOfDay,
+    },
+}
+
+/// What a schedule runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Job {
+    /// `command` through the user's shell (`$SHELL -c`, `cmd /C` on
+    /// Windows) with the agent PATH, in `cwd` (default: the project's
+    /// checkout, else the home folder). Output is stdout and stderr.
+    Shell {
+        command: String,
+        cwd: Option<String>,
+    },
+    /// A headless `claude -p` run of `prompt` in the project's checkout
+    /// (the home folder when the schedule has no project), with the user's
+    /// settings and MCP servers. Output is Claude's answer.
+    ClaudePrompt { prompt: String },
+    /// Start a Vibe session in the schedule's project (required) with
+    /// `prompt` as its first prompt, the way [`ClientMsg::CreateSession`]
+    /// does; `agent` as there (`None`: the project's default agent). The
+    /// run records the session ([`ScheduleRun::session_id`]), which stays
+    /// open for the user to pick up (protocol 46).
+    StartSession {
+        prompt: String,
+        agent: Option<String>,
+    },
+    /// A headless `claude -p` run of `prompt` in the schedule's project
+    /// (required) with a `file_issue` tool that files GitHub issues on the
+    /// project's repository through its GitHub connector. The run records
+    /// them ([`ScheduleRun::issues`]); none is a valid result (protocol
+    /// 46).
+    FileIssues { prompt: String },
+}
+
+/// A recurring job, kept as `<state>/schedules/<id>.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    /// Lowercase letters, digits and `-` (it goes on a crontab line).
+    /// Empty in a [`ClientMsg::UpsertSchedule`] for a new schedule.
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub cadence: Cadence,
+    pub job: Job,
+    /// The project it runs in (its main checkout), if any.
+    pub project_id: Option<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// A run still going after this many seconds is killed and recorded
+    /// as [`ScheduleRunStatus::TimedOut`]. 0 means the default (30 min,
+    /// [`crate::schedule::DEFAULT_TIMEOUT_SECS`]).
+    pub timeout_secs: u32,
+}
+
+/// One schedule as [`ServerMsg::Schedules`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleInfo {
+    pub schedule: Schedule,
+    /// [`Cadence::describe`], e.g. "Every weekday at 7:00".
+    pub describe: String,
+    /// Its newest run (its output cut to the last few KB), if any.
+    pub last_run: Option<ScheduleRun>,
+    /// A run of it is going now.
+    pub running: bool,
+}
+
+/// Who started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScheduleTrigger {
+    /// "Run now" in a client.
+    Manual,
+    /// The OS scheduler, through `vibed schedule fire <id>`.
+    Timer,
+}
+
+/// How a run went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScheduleRunStatus {
+    Running,
+    /// Exit status 0.
+    Succeeded,
+    /// A non-zero exit, or the job couldn't start (the output says why).
+    Failed,
+    /// Killed after the schedule's timeout.
+    TimedOut,
+    /// Not started: a run of the same schedule was still going.
+    Skipped,
+}
+
+/// One run of a schedule, kept as
+/// `<state>/schedules/runs/<schedule_id>/<id>.json` (the last 50).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    /// Unique among the schedule's runs, and they sort by it in start
+    /// order (unix milliseconds, zero-padded).
+    pub id: String,
+    pub schedule_id: String,
+    pub trigger: ScheduleTrigger,
+    /// Unix seconds.
+    pub started: i64,
+    /// Unix seconds; `None` while running.
+    pub finished: Option<i64>,
+    pub status: ScheduleRunStatus,
+    /// What the job printed (or why it couldn't start), at most about
+    /// 256 KB: a longer output keeps its end, after a note.
+    pub output: String,
+    /// The job's exit status, when it exited by itself.
+    pub exit_code: Option<i32>,
+    /// The session a [`Job::StartSession`] run started (protocol 46).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The issues a [`Job::FileIssues`] run filed, in order (protocol 46).
+    #[serde(default)]
+    pub issues: Vec<FiledIssue>,
+}
+
+/// A GitHub issue a [`Job::FileIssues`] run filed (protocol 46).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiledIssue {
+    pub number: u64,
+    pub title: String,
+    /// Its page on GitHub.
+    pub url: String,
+}
+
+/// A schedule drafted from a spoken or typed request, for the builder to
+/// show; see [`ClientMsg::DraftScheduleFromText`] (protocol 45).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDraft {
+    /// Valid as it is (it passed the same checks as `UpsertSchedule`), but
+    /// not saved: `id` empty, `enabled`, `created_at` and `timeout_secs`
+    /// 0.
+    pub schedule: Schedule,
+    /// What the request left open and was filled in, in words ("in the
+    /// morning" taken as 7:00), for the user to check.
+    pub assumptions: Vec<String>,
+}
+
+/// A job of the host's scheduler that Vibe doesn't manage (a line of the
+/// user's crontab outside the Vibe block, or of `/etc/cron.d`), listed
+/// read-only by [`ServerMsg::ForeignSchedules`] (protocol 44).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSchedule {
+    /// When it runs, as the scheduler writes it: `0 7 * * 1-5`,
+    /// `@reboot`.
+    pub when: String,
+    /// What it runs.
+    pub command: String,
+    /// Where it is: `crontab` (the user's), `/etc/cron.d/<file>`.
+    pub source: String,
+    /// The user it runs as, when the source says (`/etc/cron.d`).
+    pub user: Option<String>,
+}
+
+/// Whether the host's scheduler will fire the schedules (protocol 44).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SchedulerStatus {
+    /// `cron`, or empty when this daemon has no OS scheduler (schedules
+    /// then run only with "Run now").
+    pub backend: String,
+    /// Why schedules may not fire on their own, if anything stands in the
+    /// way: no `crontab` command, the cron service not running, the last
+    /// sync failing, no OS scheduler.
+    pub problem: Option<String>,
 }
 
 #[cfg(test)]
