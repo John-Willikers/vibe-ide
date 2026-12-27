@@ -5,6 +5,7 @@
 //! kit is split into modules (see [`modules`]); every piece of output is put
 //! together from [`modules::MODULES`] in registry order.
 
+mod extract;
 mod html;
 pub mod markdown;
 pub mod modules;
@@ -12,6 +13,7 @@ mod render;
 pub mod sanitize;
 pub mod theme;
 
+pub use extract::{extract_fragment, text_preview};
 pub use modules::{MODULES, Module};
 pub use render::{assembled_css, assembled_js, render};
 pub use sanitize::sanitize;
