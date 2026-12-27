@@ -164,10 +164,7 @@ fn number_len(s: &str) -> Option<usize> {
     if n == 0 {
         return None;
     }
-    while n < b.len()
-        && matches!(b[n], ',' | '\'' | '\u{a0}' | '\u{202f}')
-        && digits(n + 1) >= 3
-    {
+    while n < b.len() && matches!(b[n], ',' | '\'' | '\u{a0}' | '\u{202f}') && digits(n + 1) >= 3 {
         n += 4;
     }
     if n + 1 < b.len() && b[n] == '.' && digits(n + 1) > 0 {
@@ -247,7 +244,8 @@ fn is_duration(s: &str) -> bool {
             };
             let digits = !whole.is_empty() && whole.chars().all(|c| c.is_ascii_digit());
             let width = k == 0 || whole.len() == 2;
-            let frac_ok = frac.is_none_or(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()));
+            let frac_ok =
+                frac.is_none_or(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()));
             digits && width && frac_ok
         });
     }
@@ -264,7 +262,10 @@ fn is_duration(s: &str) -> bool {
         }
         let mut n = int;
         if rest[n..].starts_with('.') {
-            let frac = rest[n + 1..].chars().take_while(char::is_ascii_digit).count();
+            let frac = rest[n + 1..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .count();
             if frac == 0 {
                 return false;
             }
@@ -332,19 +333,27 @@ fn looks_like_date(s: &str) -> bool {
             || (s[7..].starts_with('-')
                 && s.len() >= 10
                 && all_digits(&s[8..10], 2, 2)
-                && s[10..].chars().all(|c| c.is_ascii_digit() || " T:.Z+-".contains(c))));
+                && s[10..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || " T:.Z+-".contains(c))));
     // 2026-W48, W48, Week 48, wk 3
     let week = |w: &str| {
         w.strip_prefix('w')
             .is_some_and(|n| all_digits(n.strip_prefix('k').unwrap_or(n), 1, 2))
     };
     let weeks = match words.as_slice() {
-        [w] => week(w) || w.split_once("-w").is_some_and(|(y, n)| all_digits(y, 4, 4) && all_digits(n, 1, 2)),
+        [w] => {
+            week(w)
+                || w.split_once("-w")
+                    .is_some_and(|(y, n)| all_digits(y, 4, 4) && all_digits(n, 1, 2))
+        }
         [w, n] => matches!(*w, "week" | "wk" | "w") && all_digits(n, 1, 2),
         _ => false,
     };
     // Q3, Q3 2026, 2026 Q3
-    let quarter = |w: &str| w.len() == 2 && w.starts_with('q') && ('1'..='4').contains(&w.chars().nth(1).unwrap_or('0'));
+    let quarter = |w: &str| {
+        w.len() == 2 && w.starts_with('q') && ('1'..='4').contains(&w.chars().nth(1).unwrap_or('0'))
+    };
     let quarters = match words.as_slice() {
         [q] => quarter(q),
         [a, b] => (quarter(a) && all_digits(b, 4, 4)) || (all_digits(a, 4, 4) && quarter(b)),
@@ -386,7 +395,10 @@ mod tests {
         assert_eq!(kind(&["12 MB", "3.5 GB", "\u{2014}"]), Some(Kind::Size));
         assert_eq!(kind(&["1m 20s", "250ms", "2h"]), Some(Kind::Duration));
         assert_eq!(kind(&["45%", "-2.5 %", "n/a"]), Some(Kind::Percent));
-        assert_eq!(kind(&["$1,200.50", "\u{20ac}30", "-$5"]), Some(Kind::Currency));
+        assert_eq!(
+            kind(&["$1,200.50", "\u{20ac}30", "-$5"]),
+            Some(Kind::Currency)
+        );
         assert_eq!(kind(&["1,234", "12.5", ""]), Some(Kind::Number));
         assert_eq!(kind(&["+3.2%", "\u{2212}1%", "0%"]), Some(Kind::Percent));
         assert_eq!(kind(&["1.2M", "800k", "7"]), Some(Kind::Number));
@@ -424,7 +436,16 @@ mod tests {
         ] {
             assert!(looks_like_date(yes), "{yes}");
         }
-        for no in ["api", "2026", "Mar-a-Lago", "Week of fun", "Q5", "12345", "Ma", "W"] {
+        for no in [
+            "api",
+            "2026",
+            "Mar-a-Lago",
+            "Week of fun",
+            "Q5",
+            "12345",
+            "Ma",
+            "W",
+        ] {
             assert!(!looks_like_date(no), "{no}");
         }
     }
@@ -436,7 +457,10 @@ mod tests {
     #[test]
     fn numeric_tables_get_a_chart() {
         let bar = md("| Svc | Req |\n|---|---|\n| api | 10 |\n| web | 20 |\n| db | 5 |\n");
-        assert!(bar.starts_with("<v-chart type=\"bar\" data-view=\"table\">\n<table>"), "{bar}");
+        assert!(
+            bar.starts_with("<v-chart type=\"bar\" data-view=\"table\">\n<table>"),
+            "{bar}"
+        );
         assert!(bar.ends_with("</table>\n</v-chart>\n"), "{bar}");
         let line = md("| Week | N |\n|---|---|\n| W1 | 1 |\n| W2 | 2 |\n| W3 | 3 |\n");
         assert!(line.starts_with("<v-chart type=\"line\""), "{line}");

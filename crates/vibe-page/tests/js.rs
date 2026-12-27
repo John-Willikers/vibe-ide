@@ -227,6 +227,14 @@ assert.strictEqual(C.format(42, C.formatFor('req/s')), '42 req/s');
 assert.strictEqual(C.formatFor('ms').kind, 'duration');
 assert.strictEqual(C.formatFor('ms').scale, 0.001);
 assert.strictEqual(C.formatFor('MB').scale, 1048576);
+
+// The registered enhancer runs on a root with nothing to chart.
+let errors = 0;
+const error = console.error;
+console.error = () => { errors++; };
+V.enhance({ querySelectorAll() { return []; }, matches() { return false; } });
+console.error = error;
+assert.strictEqual(errors, 0);
 console.log('ok');
 "#;
 
