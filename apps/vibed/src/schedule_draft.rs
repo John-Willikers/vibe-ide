@@ -52,6 +52,41 @@ file issues for them\". The prompt says what to look for. Needs a project.
     };
 }
 
+/// Worked examples, at least one per cadence and job kind, for projects
+/// named `vibe-ide` and `My Blog` (the unit tests parse each one).
+// #137: the `start_session` and `file_issues` examples are already here.
+macro_rules! examples {
+    () => {
+        r#"
+Examples, for a user whose projects are vibe-ide and My Blog:
+
+<request>every weekday at seven, give me the tech news</request>
+<schedule>{"name": "Morning tech news", "cadence": {"kind": "weekly", "days": ["mon", "tue", "wed", "thu", "fri"], "at": "07:00"}, "job": {"kind": "claude_prompt", "prompt": "Give me a short digest of today's most important tech news, with a link for each story."}, "project": null, "assumptions": ["'Seven' taken as 7:00 in the morning."]}</schedule>
+
+<request>every 15 minutes check the disk space with df -h</request>
+<schedule>{"name": "Disk space check", "cadence": {"kind": "every_minutes", "n": 15}, "job": {"kind": "shell", "command": "df -h /"}, "project": null, "assumptions": []}</schedule>
+
+<request>every two hours run the tests in vibe ide</request>
+<schedule>{"name": "Run the tests", "cadence": {"kind": "every_hours", "n": 2}, "job": {"kind": "shell", "command": "cargo test"}, "project": "vibe-ide", "assumptions": ["The tests taken as cargo test."]}</schedule>
+
+<request>each morning summarize what changed in my blog yesterday</request>
+<schedule>{"name": "Blog changes digest", "cadence": {"kind": "daily", "at": "07:00"}, "job": {"kind": "claude_prompt", "prompt": "Summarize the commits made to this project yesterday: what changed and why."}, "project": "My Blog", "assumptions": ["'Each morning' taken as 7:00."]}</schedule>
+
+<request>every Friday afternoon, update the dependencies of vibe-ide and fix what breaks</request>
+<schedule>{"name": "Weekly dependency update", "cadence": {"kind": "weekly", "days": ["fri"], "at": "14:00"}, "job": {"kind": "start_session", "prompt": "Update the project's dependencies to their latest compatible versions, run the tests, and fix anything the update breaks."}, "project": "vibe-ide", "assumptions": ["'Afternoon' taken as 14:00."]}</schedule>
+
+<request>every Monday at 9 check my repos for stale PRs and file issues for them in vibe-ide</request>
+<schedule>{"name": "Stale PR check", "cadence": {"kind": "weekly", "days": ["mon"], "at": "09:00"}, "job": {"kind": "file_issues", "prompt": "Find pull requests that have had no activity for over two weeks and file an issue for each one, saying what it is waiting on."}, "project": "vibe-ide", "assumptions": ["'Stale' taken as no activity for two weeks."]}</schedule>
+
+<request>on the first of every month at half past nine, write a report of last month's issues in my blog</request>
+<schedule>{"name": "Monthly issue report", "cadence": {"kind": "monthly", "day": 1, "at": "09:30"}, "job": {"kind": "claude_prompt", "prompt": "Write a short report of the issues opened and closed in this project last month, and list the ones still open."}, "project": "My Blog", "assumptions": []}</schedule>
+
+<request>what's the weather like</request>
+<error>That asks a question; it doesn't say what to run on a schedule.</error>
+"#
+    };
+}
+
 /// What the model is told. The request arrives on stdin inside
 /// `<request>` tags, after the project names.
 pub(crate) const SYSTEM_PROMPT: &str = concat!(
@@ -94,7 +129,8 @@ words where they are clear; don't invent requirements they didn't ask for.
 
 If the request doesn't describe a job to run repeatedly, reply instead with \
 <error>a short reason</error>.
-"
+",
+    examples!(),
 );
 
 /// The stdin message: the project names, then the request.
@@ -521,6 +557,68 @@ mod tests {
             [Weekday::Tue, Weekday::Thu]
         );
         assert!(days(&["someday"]).is_err());
+    }
+
+    /// The projects the prompt's examples are for.
+    fn example_projects() -> Vec<(String, String)> {
+        vec![
+            ("vibe-ide".to_string(), "vibe-ide".to_string()),
+            ("my-blog".to_string(), "My Blog".to_string()),
+        ]
+    }
+
+    /// The prompt's examples: (request, answer).
+    fn examples() -> Vec<(&'static str, &'static str)> {
+        let mut v = Vec::new();
+        let mut rest = examples!();
+        while let Some(i) = rest.find("<request>") {
+            let after = &rest[i + "<request>".len()..];
+            let j = after.find("</request>").unwrap();
+            let request = &after[..j];
+            let answer_start = &after[j + "</request>".len()..];
+            let k = answer_start.find("<request>").unwrap_or(answer_start.len());
+            v.push((request, answer_start[..k].trim()));
+            rest = &answer_start[k..];
+        }
+        v
+    }
+
+    #[test]
+    fn prompt_examples_cover_every_kind_and_parse() {
+        assert!(SYSTEM_PROMPT.ends_with("</error>\n"));
+        let ex = examples();
+        assert_eq!(ex.len(), 8);
+        for kind in [
+            "every_minutes",
+            "every_hours",
+            "daily",
+            "weekly",
+            "monthly",
+            "claude_prompt",
+            "shell",
+            "start_session",
+            "file_issues",
+        ] {
+            let tag = format!("\"kind\": \"{kind}\"");
+            assert!(
+                ex.iter().any(|(_, a)| a.contains(&tag)),
+                "no example of {kind}"
+            );
+            assert!(SYSTEM_PROMPT.contains(&tag), "{kind} not described");
+        }
+        let p = example_projects();
+        let mut errors = 0;
+        for (request, answer) in ex {
+            if answer.starts_with("<error>") {
+                errors += 1;
+                assert!(parse_reply(answer, &p, None).is_err());
+                continue;
+            }
+            let d = parse_reply(answer, &p, None)
+                .unwrap_or_else(|e| panic!("example {request:?}: {e}"));
+            assert!(!d.schedule.name.is_empty());
+        }
+        assert_eq!(errors, 1);
     }
 
     #[test]
