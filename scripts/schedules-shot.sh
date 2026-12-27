@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Visual check of the Schedules panel on the project list under Xvfb,
-# against a throwaway daemon: a Claude prompt job (a fake `claude` on PATH)
-# and two shell jobs, each fired once through `vibed schedule fire` before
-# the GUI starts, so the cards have results. Nothing talks to Claude. The
+# against a throwaway daemon: two Claude prompt jobs (a fake `claude` on
+# PATH; one answers as a page, an `Html` run) and two shell jobs, each fired
+# once through `vibed schedule fire` before the GUI starts, so the cards
+# have results. Nothing talks to Claude. The
 # daemon syncs into cron (VIBED_SCHEDULER=cron) through a fake `crontab`
 # holding a user table, and fake `pgrep` / `systemctl` say cron isn't
 # running: the banner and the "Other cron jobs" section show real replies
@@ -10,7 +11,9 @@
 #
 # usage: scripts/schedules-shot.sh [OUT_DIR]     (default: ./shots/schedules)
 #
-# Shots: the project list with the panel (00), a card's run history (01),
+# Shots: the project list with the panel (00), the page run's history: its
+# rendered page (01; "can't be shown inside Vibe" in a build without the
+# webview) and its Source (01b), then a text run's history (01c),
 # the builder's "Describe it" box with a request typed, and the form it
 # filled in (02a-02b; the fake claude answers the draft), the builder: a
 # new schedule, then a shell command weekly on Mon and Wed
@@ -83,8 +86,24 @@ export RUST_LOG=${RUST_LOG:-warn}
 cat >"$TMP/bin/claude" <<'CLAUDE'
 #!/bin/sh
 cat >/dev/null
-# "Describe it" in the builder: DraftScheduleFromText's system prompt.
 case "$*" in
+  # A page job: the kit instructions came in --append-system-prompt.
+  *--append-system-prompt*)
+    cat <<'PAGE'
+Here is the report.
+```html
+<h1>CI this week</h1>
+<p><strong>41</strong> runs on master, <strong>2</strong> failed (both flaky, both re-run green).</p>
+<table><thead><tr><th>Workflow</th><th>Runs</th><th>p95</th><th data-delta>Change</th></tr></thead>
+<tbody><tr><td>build</td><td>18</td><td>6m 10s</td><td>-8.2%</td></tr>
+<tr><td>clippy</td><td>12</td><td>3m 02s</td><td>+1.4%</td></tr>
+<tr><td>release</td><td>2</td><td>14m 40s</td><td>-0.5%</td></tr>
+<tr tone="bad"><td>windows</td><td>9</td><td>11m 55s</td><td>+12.0%</td></tr></tbody></table>
+<v-callout tone="warn" title="Windows is slower">The cache missed on 4 runs: worth a look.</v-callout>
+```
+PAGE
+    exit 0 ;;
+  # "Describe it" in the builder: DraftScheduleFromText's system prompt.
   *"recurring job into a schedule"*)
     cat <<'DRAFT'
 <schedule>{"name": "Stale PR check", "cadence": {"kind": "weekly", "days": ["mon"], "at": "09:00"}, "job": {"kind": "file_issues", "prompt": "Find pull requests that have had no activity for over two weeks and file an issue for each one, saying what it is waiting on."}, "project": "demo", "assumptions": ["'Stale' taken as no activity for two weeks."]}</schedule>
@@ -155,6 +174,21 @@ at = { hour = 7, minute = 0 }
 [job.ClaudePrompt]
 prompt = "Summarize what changed in this repo since yesterday, and what needs me today."
 EOF
+cat >"$STATE/schedules/ci.toml" <<EOF
+id = "ci"
+name = "CI report"
+enabled = true
+created_at = $NOW
+timeout_secs = 0
+
+[cadence.Weekly]
+days = ["Mon"]
+at = { hour = 8, minute = 0 }
+
+[job.ClaudePrompt]
+prompt = "Report on this week's CI runs: failures, slow workflows, what to fix."
+html = true
+EOF
 cat >"$STATE/schedules/disk.toml" <<EOF
 id = "disk"
 name = "Disk space check"
@@ -191,7 +225,8 @@ for _ in $(seq 100); do [ -S "$STATE/vibed.sock" ] && break; sleep 0.1; done
 [ -S "$STATE/vibed.sock" ] || { echo "schedules-shot: daemon did not start" >&2; cat "$TMP/vibed.log" >&2; exit 1; }
 
 # One run each, as their timer would (the backup is off: Timer refuses it).
-for id in digest disk; do
+# The page job last: its card leads the results.
+for id in digest disk ci; do
   "$BIN/vibed" --state-dir "$STATE" schedule fire "$id"
 done
 sleep 2
@@ -230,9 +265,17 @@ if [ -n "${SCHEDULES_SHOT_HOLD:-}" ]; then
   exit 0
 fi
 
-click "${CARD_X:-1400}" "${CARD_Y:-300}"      # the newest result: its history
+click "${CARD_X:-1400}" "${CARD_Y:-300}"      # the newest result (the page): its history
 sleep "$WAIT"
 shot 01-history.png
+click "${SOURCE_X:-1107}" "${SOURCE_Y:-357}"  # Source: the fragment as text
+sleep 1
+shot 01b-history-source.png
+xdotool key Escape
+sleep 1
+click "${CARD2_X:-1400}" "${CARD2_Y:-520}"    # a text run: as before
+sleep "$WAIT"
+shot 01c-history-text.png
 xdotool key Escape
 sleep 1
 
@@ -251,26 +294,26 @@ sleep 1
 # The builder: a new schedule (Claude prompt, weekdays at 9:00)...
 click "${NEW_X:-1545}" "${NEW_Y:-90}"
 sleep "$WAIT"
-click "${NAME_X:-800}" "${NAME_Y:-412}"
+click "${NAME_X:-800}" "${NAME_Y:-380}"
 xdotool type --delay 15 "Inbox triage"
 shot 02-builder.png
 # ...as a shell command, weekly on picked days.
-click "${SHELL_X:-687}" "${SHELL_Y:-486}"
+click "${SHELL_X:-687}" "${SHELL_Y:-454}"
 sleep 0.5
-click "${BODY_X:-800}" "${BODY_Y:-560}"
+click "${BODY_X:-800}" "${BODY_Y:-545}"
 xdotool type --delay 10 "echo triaged 12 mails"
-click "${WEEKLY_X:-817}" "${WEEKLY_Y:-748}"
+click "${WEEKLY_X:-817}" "${WEEKLY_Y:-728}"
 sleep 0.5
-click "${DAY_X:-603}" "${DAY_Y:-793}"          # + Wed (Mon is on)
+click "${DAY_X:-603}" "${DAY_Y:-774}"          # + Wed (Mon is on)
 sleep 0.5
 shot 03-builder-weekly.png
-click "${CREATE_X:-1052}" "${CREATE_Y:-944}"
+click "${CREATE_X:-1052}" "${CREATE_Y:-963}"
 sleep "$WAIT"
 shot 04-created.png
 
 # The list under the results (scroll the panel down).
 xdotool mousemove --window "$WID" 1400 600
-for _ in 1 2 3 4 5 6 7 8; do xdotool click 5; sleep 0.05; done
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do xdotool click 5; sleep 0.05; done
 sleep 1
 shot 05-list.png
 

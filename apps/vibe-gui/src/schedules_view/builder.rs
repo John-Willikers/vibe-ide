@@ -10,6 +10,7 @@ use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div,
 use gpui_component::{
     ActiveTheme, Disableable, IndexPath, Sizable,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     select::{Select, SelectState},
@@ -48,6 +49,9 @@ pub(super) struct Builder {
     pub(super) enabled: bool,
     /// "Notify me": its finished runs post to the bell (and the phone).
     pub(super) notify: bool,
+    /// "Answer as a page" (a Claude prompt): the run answers with a
+    /// page-kit fragment, shown rendered in the run history.
+    pub(super) html: bool,
     /// The cadence fields other than the text inputs (preset, days).
     pub(super) form: CadenceForm,
     pub(super) every: Entity<InputState>,
@@ -93,12 +97,7 @@ impl Builder {
             JobKind::Issues => Job::FileIssues { prompt: body },
             JobKind::Claude => Job::ClaudePrompt {
                 prompt: body,
-                // A new one answers as a page; an edit keeps what it had
-                // (the checkbox comes with the page view).
-                html: match self.editing.as_ref().map(|s| &s.job) {
-                    Some(Job::ClaudePrompt { html, .. }) => *html,
-                    _ => true,
-                },
+                html: self.html,
             },
             JobKind::Session => Job::StartSession {
                 prompt: body,
@@ -260,6 +259,7 @@ impl SchedulesView {
             id: self.next_dialog_id,
             enabled: editing.as_ref().is_none_or(|s| s.enabled),
             notify: editing.as_ref().is_none_or(|s| s.notify),
+            html: rules::answer_as_page_default(editing.as_ref().map(|s| &s.job)),
             editing,
             name,
             kind,
@@ -529,6 +529,20 @@ impl SchedulesView {
                         .child(kind_button(JobKind::Issues, "File issues", cx)),
                 )
                 .child(Textarea::new(&b.body).disabled(busy))
+                .when(b.kind == JobKind::Claude, |el| {
+                    el.child(
+                        Checkbox::new("schedule-html")
+                            .label("Answer as a page (shown rendered in the run history)")
+                            .checked(b.html)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                if let Some(b) = &mut this.builder {
+                                    b.html = *on;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
                 .when_some(kind_note(b.kind), |el, note| {
                     el.child(div().text_xs().text_color(muted).child(note))
                 }),

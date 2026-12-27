@@ -674,15 +674,15 @@ impl ProjectList {
 }
 
 impl Render for ProjectList {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let projects_root = self.projects_root.clone();
         let projects_root = projects_root.as_str();
         let header = self.render_header(cx, projects_root);
         let body = self.render_body(cx, projects_root);
         let dialog = self.dialog.as_ref().map(|d| self.render_dialog(d, cx));
-        let (panel, overlay) = self
-            .schedules
-            .update(cx, |s, cx| (s.render_panel(cx), s.render_overlay(cx)));
+        let (panel, overlay) = self.schedules.update(cx, |s, cx| {
+            (s.render_panel(cx), s.render_overlay(window, cx))
+        });
         let theme = cx.theme();
         div()
             .size_full()

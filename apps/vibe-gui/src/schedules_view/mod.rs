@@ -23,11 +23,11 @@ use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, FontWeight, Hsla, SharedString, Task,
-    Window, div, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, SharedString,
+    Task, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     spinner::Spinner,
@@ -37,6 +37,7 @@ use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ForeignSchedule, ScheduleInfo, ScheduleRun, SchedulerStatus, ServerMsg};
 
 use crate::backend::Backend;
+use crate::html_view::HtmlView;
 use crate::logic::actions::Tone;
 use crate::logic::schedules as rules;
 use crate::logic::{self, Generation};
@@ -66,6 +67,15 @@ struct History {
     error: Option<SharedString>,
     /// The run whose output shows.
     selected: Option<String>,
+    /// The rendered page of the selected run when it is an `Html` one
+    /// ([`rules::shows_page`]); made the first time one is picked and
+    /// dropped (the webview with it) when the dialog closes.
+    page: Option<Entity<HtmlView>>,
+    /// What [`History::page`] shows: the fragment and the theme it was
+    /// rendered with (a change in either renders it again).
+    page_of: Option<(String, vibe_page::Theme)>,
+    /// "Source": `Html` runs show their fragment as text instead.
+    source: bool,
     _task: Option<Task<()>>,
 }
 
@@ -286,6 +296,9 @@ impl SchedulesView {
             runs: None,
             error: None,
             selected,
+            page: None,
+            page_of: None,
+            source: false,
             _task: None,
         });
         self.load_history(schedule_id, cx);
@@ -335,6 +348,9 @@ impl SchedulesView {
         cx.notify();
     }
 
+    /// Close the run history. Its page goes with it: dropping the last
+    /// handle on the [`HtmlView`] destroys the native webview (gpui drops
+    /// the last frame's copy when the next frame draws without it).
     fn close_history(&mut self, cx: &mut Context<Self>) {
         if self.history.take().is_some() {
             cx.notify();
@@ -435,7 +451,9 @@ impl SchedulesView {
                 .outline()
                 .icon(Lucide::CircleDot)
                 .label(rules::issue_link_label(issue, 40))
-                .tooltip(issue.url.clone())
+                // A tooltip would pop over the page's webview, which
+                // draws over it.
+                .when(place != "page", |b| b.tooltip(issue.url.clone()))
                 .disabled(url.is_empty())
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             );
@@ -478,7 +496,7 @@ impl SchedulesView {
         let preview = info
             .last_run
             .as_ref()
-            .map(|r| rules::output_preview(&r.output, rules::PREVIEW_LINES));
+            .map(|r| rules::run_preview(r, rules::PREVIEW_LINES));
         v_flex()
             .id(SharedString::from(format!("schedule-card-{}", s.id)))
             .w_full()
@@ -679,9 +697,47 @@ impl SchedulesView {
             .into_any_element()
     }
 
+    /// Load the selected run's page into the history's [`HtmlView`] (made
+    /// on first use) when it is an `Html` run and the page isn't already
+    /// it, in the current theme.
+    fn sync_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = crate::html_view::theme_from(cx.theme());
+        let Some(h) = &mut self.history else {
+            return;
+        };
+        let Some(fragment) = h
+            .runs
+            .as_ref()
+            .and_then(|runs| runs.iter().find(|r| Some(&r.id) == h.selected.as_ref()))
+            .filter(|r| rules::shows_page(r))
+            .map(|r| r.output.clone())
+        else {
+            return;
+        };
+        if h.page_of
+            .as_ref()
+            .is_some_and(|(f, t)| *f == fragment && *t == theme)
+        {
+            return;
+        }
+        let page = vibe_page::render(&fragment, &theme);
+        match &h.page {
+            Some(view) => view.update(cx, |v, cx| v.set_html(&page, cx)),
+            // Not made in Source mode, where it wouldn't be drawn (and
+            // so never placed). Source is only reachable from a page.
+            None if h.source => return,
+            None => h.page = Some(cx.new(|cx| HtmlView::new(&page, window, cx))),
+        }
+        h.page_of = Some((fragment, theme));
+    }
+
     /// The panel's dialogs (builder, delete confirmation, run history),
     /// over the whole screen.
-    pub fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if let Some(b) = &self.builder {
             return Some(self.render_builder(b, cx));
         }
@@ -690,6 +746,7 @@ impl SchedulesView {
         {
             return Some(self.render_confirm_delete(&info, cx));
         }
+        self.sync_page(window, cx);
         let h = self.history.as_ref()?;
         let info = self
             .list
@@ -705,11 +762,18 @@ impl SchedulesView {
         info: &ScheduleInfo,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let links = h
+        let selected = h
             .runs
             .as_ref()
-            .and_then(|runs| runs.iter().find(|r| Some(&r.id) == h.selected.as_ref()))
-            .and_then(|r| self.run_links("history", &info.schedule, r, cx));
+            .and_then(|runs| runs.iter().find(|r| Some(&r.id) == h.selected.as_ref()));
+        // An `Html` run with its page ready: the page fills the pane.
+        let page = selected
+            .filter(|r| rules::shows_page(r))
+            .and(h.page.clone());
+        let links = selected.and_then(|r| {
+            let place = if page.is_some() { "page" } else { "history" };
+            self.run_links(place, &info.schedule, r, cx)
+        });
         let theme = cx.theme();
         let s = &info.schedule;
         let mut what = vec![info.describe.clone(), rules::job_label(&s.job).to_string()];
@@ -765,10 +829,6 @@ impl SchedulesView {
                 }))
                 .into_any_element(),
         };
-        let selected = h
-            .runs
-            .as_ref()
-            .and_then(|runs| runs.iter().find(|r| Some(&r.id) == h.selected.as_ref()));
         let output: AnyElement = match selected {
             None => note("Pick a run to see its output.", cx),
             Some(r) if r.output.trim().is_empty() => note(
@@ -789,6 +849,103 @@ impl SchedulesView {
                         .lines()
                         .map(|l| div().min_h(px(14.)).child(l.to_string())),
                 )
+                .into_any_element(),
+        };
+        let pane: AnyElement = match page {
+            // The page fills the pane under a bar with the run's links,
+            // Page / Source and Open in browser. Nothing here may pop over
+            // the page: its native webview would draw over it.
+            Some(view) => {
+                let source = h.source;
+                let set_source = |on: bool| {
+                    cx.listener(move |this: &mut Self, _, _, cx| {
+                        if let Some(h) = &mut this.history {
+                            h.source = on;
+                            cx.notify();
+                        }
+                    })
+                };
+                let open = view.clone();
+                let bar = h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().flex_1().min_w_0().children(links))
+                    .child(
+                        Button::new("schedule-history-page")
+                            .xsmall()
+                            .ghost()
+                            .label("Page")
+                            .selected(!source)
+                            .on_click(set_source(false)),
+                    )
+                    .child(
+                        Button::new("schedule-history-source")
+                            .xsmall()
+                            .ghost()
+                            .label("Source")
+                            .selected(source)
+                            .on_click(set_source(true)),
+                    )
+                    .child(
+                        Button::new("schedule-history-open-browser")
+                            .xsmall()
+                            .outline()
+                            .icon(Lucide::ExternalLink)
+                            .label("Open in browser")
+                            .on_click(move |_, _, cx| {
+                                open.update(cx, |v, cx| v.open_in_browser(cx));
+                            }),
+                    );
+                let body = if source {
+                    div()
+                        .id("schedule-history-fragment")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p_3()
+                        .overflow_y_scroll()
+                        .child(output)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(view)
+                        .into_any_element()
+                };
+                v_flex()
+                    .id("schedule-history-output")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .overflow_hidden()
+                    .child(bar)
+                    .child(body)
+                    .into_any_element()
+            }
+            None => div()
+                .id("schedule-history-output")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .overflow_y_scroll()
+                .children(links.map(|l| div().pb_2().child(l)))
+                .child(output)
                 .into_any_element(),
         };
         let card = modal::card(980., s.name.clone(), Some(what.join(" · ").into()), cx)
@@ -819,21 +976,7 @@ impl SchedulesView {
                             .overflow_y_scroll()
                             .child(runs_col),
                     )
-                    .child(
-                        div()
-                            .id("schedule-history-output")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .overflow_y_scroll()
-                            .children(links.map(|l| div().pb_2().child(l)))
-                            .child(output),
-                    ),
+                    .child(pane),
             )
             .child(
                 modal::footer()

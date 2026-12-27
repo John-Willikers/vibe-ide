@@ -4,8 +4,8 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use vibe_proto::{
-    Cadence, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger,
-    TimeOfDay, Weekday,
+    Cadence, Job, OutputFormat, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
+    ScheduleTrigger, TimeOfDay, Weekday,
 };
 
 use super::actions::Tone;
@@ -160,6 +160,32 @@ pub fn output_preview(output: &str, n: usize) -> (Vec<String>, bool) {
         })
         .collect();
     (first, lines.next().is_some())
+}
+
+/// The card preview of `run`'s output: [`output_preview`] of the output,
+/// or of its readable text ([`vibe_page::text_preview`]) for an `Html` run
+/// (a page-kit fragment), so the card shows words, not tags.
+pub fn run_preview(run: &ScheduleRun, n: usize) -> (Vec<String>, bool) {
+    match run.format {
+        OutputFormat::Html => output_preview(&vibe_page::text_preview(&run.output, n * 200), n),
+        OutputFormat::Text => output_preview(&run.output, n),
+    }
+}
+
+/// Whether the run history shows `run` as a rendered page (an `Html` run
+/// with something in it) rather than as text.
+pub fn shows_page(run: &ScheduleRun) -> bool {
+    run.format == OutputFormat::Html && !run.output.trim().is_empty()
+}
+
+/// The builder's "Answer as a page" box for a Claude prompt: checked for a
+/// new schedule (or one that was another kind of job), the saved value
+/// when editing a Claude prompt.
+pub fn answer_as_page_default(editing: Option<&Job>) -> bool {
+    match editing {
+        Some(Job::ClaudePrompt { html, .. }) => *html,
+        _ => true,
+    }
 }
 
 /// The toast for a finished run of `schedule`: "Schedule “Nightly”
@@ -828,5 +854,59 @@ mod tests {
             job_label(&Job::FileIssues { prompt: prompt() }),
             "File issues"
         );
+    }
+
+    #[test]
+    fn html_runs_preview_as_text_and_show_as_a_page() {
+        let fragment = "<h1>CI this week</h1>\n<p><strong>41</strong> runs, 2 failed.</p>\n\
+                        <table><tr><th>Workflow</th><th>Runs</th></tr>\
+                        <tr><td>build</td><td>18</td></tr></table>";
+        let mut r = run("a", "1", ScheduleRunStatus::Succeeded, 100);
+        r.output = fragment.into();
+        r.format = OutputFormat::Html;
+        // The card reads the page's words, never its tags.
+        let (lines, more) = run_preview(&r, 3);
+        assert_eq!(lines[0], "CI this week");
+        assert!(lines[1].contains("41 runs, 2 failed."), "{lines:?}");
+        assert!(
+            lines[2].contains("Workflow") && lines[2].contains("Runs"),
+            "{lines:?}"
+        );
+        assert!(more);
+        assert!(lines.iter().all(|l| !l.contains('<')), "{lines:?}");
+        assert!(shows_page(&r));
+
+        // The same output marked Text (an old run, or a long Html run the
+        // daemon already cut to its preview) stays as it is.
+        r.format = OutputFormat::Text;
+        let (lines, _) = run_preview(&r, 2);
+        assert_eq!(lines[0], "<h1>CI this week</h1>");
+        assert!(!shows_page(&r));
+        assert_eq!(run_preview(&r, 4), output_preview(fragment, 4));
+
+        // An empty Html run (still running) has no page to show.
+        r.format = OutputFormat::Html;
+        r.output = "  \n".into();
+        assert!(!shows_page(&r));
+        assert_eq!(run_preview(&r, 4), (Vec::<String>::new(), false));
+    }
+
+    #[test]
+    fn answer_as_a_page_is_on_for_new_schedules_and_kept_on_edits() {
+        let prompt = || "p".to_string();
+        assert!(answer_as_page_default(None));
+        assert!(answer_as_page_default(Some(&Job::ClaudePrompt {
+            prompt: prompt(),
+            html: true
+        })));
+        assert!(!answer_as_page_default(Some(&Job::ClaudePrompt {
+            prompt: prompt(),
+            html: false
+        })));
+        // A shell job turned into a Claude prompt starts checked.
+        assert!(answer_as_page_default(Some(&Job::Shell {
+            command: prompt(),
+            cwd: None
+        })));
     }
 }
