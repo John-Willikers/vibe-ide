@@ -914,10 +914,12 @@ impl Render for SettingsView {
             Section::Usage => self.render_usage(cx),
             Section::Updates => self.render_updates(cx),
         };
+        let dialog = self.connection_dialog();
         let theme = cx.theme();
         let section = self.section;
         h_flex()
             .id("settings")
+            .relative()
             .key_context("VibeSettings")
             .track_focus(&self.focus)
             .size_full()
@@ -980,5 +982,6 @@ impl Render for SettingsView {
                             .child(div().max_w(px(820.)).child(body)),
                     ),
             )
+            .children(dialog)
     }
 }

@@ -1558,6 +1558,11 @@ impl VibeApp {
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             self._overlay_subs.clear();
+            if matches!(self.screen, Screen::Picker) {
+                // Hosts added in Settings → Connection.
+                let settings = app_settings::get(cx).clone();
+                self.picker.update(cx, |p, cx| p.sync_recent(&settings, cx));
+            }
             self.restore_focus(window, cx);
             cx.notify();
         }

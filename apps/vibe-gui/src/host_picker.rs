@@ -168,6 +168,18 @@ impl HostPicker {
         cx.notify();
     }
 
+    /// The recent hosts changed elsewhere (Settings → Connection → Add
+    /// host): rebuild the list, keeping what is typed and the selection.
+    pub fn sync_recent(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        if self.recent == settings.recent_hosts && self.last == settings.last_host {
+            return;
+        }
+        self.recent = settings.recent_hosts.clone();
+        self.last = settings.last_host.clone();
+        self.rebuild();
+        cx.notify();
+    }
+
     /// Rebuild the entries from what was last read. The selection stays on
     /// its entry once the user moved it, else on the last choice.
     fn rebuild(&mut self) {

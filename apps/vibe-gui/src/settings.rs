@@ -518,6 +518,19 @@ impl Settings {
         self.last_host = Some(choice.clone());
     }
 
+    /// Add `host` (a `recent_hosts` entry) to the recent list without
+    /// connecting (Settings → Connection → Add host): at the front, the
+    /// oldest dropped past [`MAX_RECENT`]. A host already there keeps its
+    /// place, and the last host is left alone. False when it was there.
+    pub fn add_host(&mut self, host: &str) -> bool {
+        if self.recent_hosts.iter().any(|h| h == host) {
+            return false;
+        }
+        self.recent_hosts.insert(0, host.to_string());
+        self.recent_hosts.truncate(MAX_RECENT);
+        true
+    }
+
     /// Drop `host` (a `recent_hosts` entry) from the recent list (and as
     /// the last host).
     pub fn forget_host(&mut self, host: &str) {
