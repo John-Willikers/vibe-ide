@@ -686,6 +686,44 @@ mod native {
     }
 }
 
+// ---- the page kit's theme ----------------------------------------------------
+
+/// The gpui-component theme as a [`vibe_page::Theme`], so kit pages match
+/// the app (the kit's radius and fonts stay).
+pub fn theme_from(theme: &gpui_component::Theme) -> vibe_page::Theme {
+    fn css(c: gpui::Hsla) -> String {
+        let c = c.to_rgb();
+        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+        let (r, g, b, a) = (byte(c.r), byte(c.g), byte(c.b), byte(c.a));
+        if a == 255 {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        }
+    }
+    let dark = theme.is_dark();
+    let base = if dark {
+        vibe_page::Theme::dark()
+    } else {
+        vibe_page::Theme::light()
+    };
+    vibe_page::Theme {
+        bg: css(theme.background),
+        surface: css(theme.secondary),
+        surface_2: css(theme.muted),
+        border: css(theme.border),
+        fg: css(theme.foreground),
+        muted: css(theme.muted_foreground),
+        accent: css(theme.primary),
+        info: css(theme.info),
+        ok: css(theme.success),
+        warn: css(theme.warning),
+        bad: css(theme.danger),
+        dark,
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

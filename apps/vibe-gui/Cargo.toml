@@ -79,6 +79,7 @@ resvg = { version = "=0.49.0", default-features = false }
 russh.workspace = true
 zeroize.workspace = true
 vibe-config.workspace = true
+vibe-page.workspace = true
 vibe-proto.workspace = true
 vibe-launch.workspace = true
 vibe-term.workspace = true
