@@ -5,7 +5,8 @@
 //! Session jobs start a session the run names; issue jobs (the fake
 //! claude playing Claude's MCP client against the real
 //! `vibed schedule-issues-mcp`) file issues through a fake `gh`, and the
-//! run lists them.
+//! run lists them. Finished runs post to the notification hub, unless
+//! the schedule's "Notify me" is off or its project is muted.
 #![cfg(unix)] // drives `sh` scripts
 
 use std::ffi::OsString;
@@ -18,9 +19,9 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    Cadence, ClientMsg, ErrorCode, FiledIssue, ForeignSchedule, Job, ProjectInfo, Schedule,
-    ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger, SchedulerStatus, ServerMsg,
-    TimeOfDay, Weekday,
+    Cadence, ClientMsg, ErrorCode, FiledIssue, ForeignSchedule, Job, Notification, NotifyKind,
+    NotifyPriority, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
+    ScheduleTrigger, SchedulerStatus, ServerMsg, TimeOfDay, Weekday,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 use vibed::schedules::SchedulerBackend;
@@ -740,7 +741,6 @@ async fn overlap_is_skipped_timeouts_kill_and_old_runs_go() {
         &c,
         Schedule {
             timeout_secs: 1,
-            notify: true,
             ..new_schedule(
                 "Slow",
                 Job::Shell {
@@ -813,6 +813,113 @@ async fn overlap_is_skipped_timeouts_kill_and_old_runs_go() {
     assert_eq!(kept.len(), vibed::schedules::KEEP_RUNS);
     assert_eq!(kept.first(), last.as_ref());
     assert!(kept.windows(2).all(|w| w[0].id > w[1].id));
+
+    d.shutdown().await;
+}
+
+/// Fire `id` and wait for the run to finish: the run, and the
+/// notifications posted meanwhile (the hub hears of a run before
+/// `ScheduleRunFinished` goes out, so none posted by then is none).
+async fn fire_noting(c: &Client, ev: &mut Events, id: &str) -> (ScheduleRun, Vec<Notification>) {
+    let run = fire(c, id, ScheduleTrigger::Timer).await;
+    let mut posted = Vec::new();
+    let deadline = Instant::now() + T;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.recv()).await {
+            Ok(Some(ClientEvent::Server(ServerMsg::NotificationPosted(n)))) => posted.push(*n),
+            Ok(Some(ClientEvent::Server(ServerMsg::ScheduleRunFinished(r)))) if r.id == run.id => {
+                return (*r, posted);
+            }
+            Ok(Some(ClientEvent::Disconnected)) | Ok(None) => panic!("disconnected"),
+            Ok(Some(_)) => {}
+            Err(_) => panic!("timed out waiting for run {}", run.id),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_runs_post_to_the_hub_unless_silenced_or_muted() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let p = project(&c).await;
+    let loud = upsert(
+        &c,
+        new_schedule("Loud", shell("echo hello from cron"), Some(p.id.clone())),
+    )
+    .await;
+    assert!(loud.notify, "Notify me is on by default");
+    let broken = upsert(
+        &c,
+        new_schedule("Broken", shell("echo broke; exit 4"), None),
+    )
+    .await;
+    let silent = upsert(
+        &c,
+        Schedule {
+            notify: false,
+            ..new_schedule("Every 5 min", shell("echo tick"), Some(p.id.clone()))
+        },
+    )
+    .await;
+    assert!(!silent.notify, "Notify me = off is saved");
+
+    // A run that went fine: its name, output, project, Normal priority.
+    let (run, posted) = fire_noting(&c, &mut ev, &loud.id).await;
+    assert_eq!(run.status, ScheduleRunStatus::Succeeded, "{run:?}");
+    let [n] = posted.as_slice() else {
+        panic!("one notification: {posted:?}");
+    };
+    assert_eq!(n.kind, NotifyKind::ScheduleRun);
+    assert_eq!(n.title, "Loud");
+    assert_eq!(n.body, "hello from cron");
+    assert_eq!(n.project_id.as_deref(), Some(p.id.as_str()));
+    assert_eq!(n.priority, NotifyPriority::Normal);
+    assert_eq!(n.link, Some(format!("vibe://schedule/{}", loud.id)));
+
+    // A failure is High, with how it failed.
+    let (run, posted) = fire_noting(&c, &mut ev, &broken.id).await;
+    assert_eq!(run.status, ScheduleRunStatus::Failed, "{run:?}");
+    let [n] = posted.as_slice() else {
+        panic!("one notification: {posted:?}");
+    };
+    assert_eq!(n.title, "Broken");
+    assert_eq!(n.body, "Failed (exit 4): broke");
+    assert_eq!(n.priority, NotifyPriority::High);
+    assert_eq!(n.project_id, None);
+
+    // Notify me = off: nothing.
+    let (run, posted) = fire_noting(&c, &mut ev, &silent.id).await;
+    assert_eq!(run.status, ScheduleRunStatus::Succeeded, "{run:?}");
+    assert!(posted.is_empty(), "{posted:?}");
+
+    // Its project muted: nothing either.
+    match req(
+        &c,
+        ClientMsg::SetProjectMuted {
+            project_id: p.id.clone(),
+            muted: true,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ServerMsg::NotifySettings(s) => assert_eq!(s.muted_projects, std::slice::from_ref(&p.id)),
+        other => panic!("{other:?}"),
+    }
+    let (run, posted) = fire_noting(&c, &mut ev, &loud.id).await;
+    assert_eq!(run.status, ScheduleRunStatus::Succeeded, "{run:?}");
+    assert!(posted.is_empty(), "{posted:?}");
+
+    // The bell has the two that were posted.
+    match req(&c, ClientMsg::ListNotifications).await.unwrap() {
+        ServerMsg::Notifications(feed) => {
+            let titles: Vec<&str> = feed.items.iter().map(|n| n.title.as_str()).collect();
+            assert_eq!(titles, ["Broken", "Loud"], "newest first");
+            assert_eq!(feed.unread, 2);
+        }
+        other => panic!("{other:?}"),
+    }
 
     d.shutdown().await;
 }
