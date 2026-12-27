@@ -195,6 +195,38 @@ assert.strictEqual(p.kind, 'duration');
 p = C.parse(table(['x', 'y'], ['1', '2'], ['3', '4']), 'scatter');
 assert.deepStrictEqual(plain(p.series[0].values), [1, 3]);
 assert.ok(C.parse(table(['Run', 'Size'], ['a', '10']), 'scatter').error);
+
+// Nice ticks.
+assert.deepStrictEqual(plain(C.ticks(0, 22, 5).values), [0, 5, 10, 15, 20, 25]);
+assert.deepStrictEqual(plain(C.ticks(0, 1, 5).values), [0, 0.2, 0.4, 0.6, 0.8, 1]);
+assert.deepStrictEqual(plain(C.ticks(-3, 7, 5).values), [-4, -2, 0, 2, 4, 6, 8]);
+assert.deepStrictEqual(plain(C.ticks(5, 5, 5).values), [0, 1, 2, 3, 4, 5]);
+assert.deepStrictEqual(plain(C.ticks(0, 0, 5).values), [0, 0.2, 0.4, 0.6, 0.8, 1]);
+// Durations step by minutes, sizes by GB.
+const dur = C.formatFor('', { kind: 'duration' });
+assert.deepStrictEqual(plain(C.axisTicks(0, 860, 4, dur).values), [0, 300, 600, 900]);
+const gb = C.formatFor('', { kind: 'size' });
+assert.deepStrictEqual(plain(C.axisTicks(0, 6.1 * 2 ** 30, 3, gb).values), [0, 5 * 2 ** 30, 10 * 2 ** 30]);
+
+// Formatting.
+const num = C.formatFor('', { kind: 'number' });
+assert.strictEqual(C.format(1234.5, num), '1,234.5');
+assert.strictEqual(C.format(25000, num, true), '25k');
+assert.strictEqual(C.format(1500000, num, true), '1.5M');
+assert.strictEqual(C.format(null, num), '—');
+assert.strictEqual(C.format(12.5, C.formatFor('%')), '12.5%');
+assert.strictEqual(C.format(-5, C.formatFor('', { kind: 'currency', symbol: '€' })), '-€5');
+assert.strictEqual(C.format(3000, C.formatFor('$'), true), '$3,000');
+assert.strictEqual(C.format(80, dur), '1m 20s');
+assert.strictEqual(C.format(0.25, dur), '250 ms');
+assert.strictEqual(C.format(32 * 3600, dur), '32h');
+assert.strictEqual(C.format(3 * 86400, dur), '3d');
+assert.strictEqual(C.format(1536, gb), '1.5 KB');
+assert.strictEqual(C.format(42, C.formatFor('req/s')), '42 req/s');
+// unit="ms" on plain numbers means milliseconds.
+assert.strictEqual(C.formatFor('ms').kind, 'duration');
+assert.strictEqual(C.formatFor('ms').scale, 0.001);
+assert.strictEqual(C.formatFor('MB').scale, 1048576);
 console.log('ok');
 "#;
 

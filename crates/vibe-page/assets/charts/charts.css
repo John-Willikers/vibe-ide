@@ -40,6 +40,45 @@ v-chart .v-dot { fill: var(--v-surface); stroke: var(--c); stroke-width: 2; }
 v-chart .v-point { fill: var(--c); fill-opacity: .75; stroke: var(--v-surface); stroke-width: 1; }
 v-chart .v-slice { fill: var(--c); stroke: var(--v-surface); stroke-width: 2; stroke-linejoin: round; }
 
+v-chart .v-mark { transition: opacity var(--v-fast) var(--v-ease); }
+v-chart .v-dim, v-chart .v-hovering > .v-bar:not(.v-on), v-chart .v-hovering > .v-slice:not(.v-on) { opacity: .45; }
+v-chart .v-dot.v-on { r: 5px; stroke-width: 2.5; }
+v-chart .v-point.v-on { r: 7px; fill-opacity: 1; }
+v-chart .v-slice.v-on { stroke-width: 3; }
+v-chart .v-band { fill: var(--v-hover); }
+v-chart .v-crosshair { stroke: var(--v-border-strong); stroke-dasharray: 3 3; }
+
+/* Legend: shown for two series or more. */
+.v-chart-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: .3rem 1.1rem; margin-top: .55rem; font-size: .8rem; color: var(--v-muted); }
+.v-chart-legend[hidden] { display: none; }
+.v-legend-item { display: inline-flex; align-items: center; gap: .4rem; cursor: default; }
+.v-legend-extra { color: var(--v-fg); font-variant-numeric: tabular-nums; }
+.v-key { display: inline-block; width: .7rem; height: .7rem; border-radius: 3px; background: var(--c); flex: none; }
+
+/* Tooltip. */
+.v-chart-tip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  pointer-events: none;
+  min-width: 8rem;
+  max-width: 18rem;
+  padding: .45rem .65rem;
+  border: 1px solid var(--v-border);
+  border-radius: calc(var(--v-radius) * .7);
+  background: var(--v-surface-2);
+  box-shadow: var(--v-shadow);
+  font-size: .8rem;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.v-chart-tip[hidden] { display: none; }
+.v-tip-title { font-weight: 650; color: var(--v-fg); margin-bottom: .15rem; overflow: hidden; text-overflow: ellipsis; }
+.v-tip-row { display: flex; align-items: center; gap: .45rem; }
+.v-tip-name { color: var(--v-muted); flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.v-tip-row b { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--v-fg); }
+
 /* Toggle under the chart. */
 .v-chart-bar { display: flex; justify-content: flex-end; margin: .4rem 0; }
 .v-chart-toggle {

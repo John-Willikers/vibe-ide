@@ -179,7 +179,7 @@
       else if (min < 0) max = 0;
       else max = 1;
     }
-    var step = niceNum(niceNum(max - min, false) / Math.max(1, n - 1), true);
+    var step = niceNum((max - min) / Math.max(1, n - 1), true);
     var lo = Math.floor(min / step + 1e-9) * step;
     var hi = Math.ceil(max / step - 1e-9) * step;
     var values = [];
@@ -427,9 +427,10 @@
     labels.forEach(function (label, i) {
       if (i % step) return;
       var text = fit(label, room, g.font);
-      // Centred under its point, but kept inside the chart at the ends.
+      // Centred under its point, but kept clear of the value labels at the
+      // ends of a line.
       var half = measure(text, g.font) / 2;
-      var x = Math.max(half - 10, Math.min(g.w - half + 10, xs(i)));
+      var x = band ? xs(i) : Math.max(g.left + half - 6, Math.min(g.w - g.right - half + 10, xs(i)));
       svg('text', { class: 'v-tick v-label', x: r1(x), y: g.h - g.bottom + 16, 'text-anchor': 'middle' }, g.root).textContent = text;
     });
   }
@@ -718,7 +719,8 @@
     st.width = w;
     var h = chartHeight(st);
     st.plot.style.height = h + 'px';
-    while (st.plot.firstChild) st.plot.removeChild(st.plot.firstChild);
+    if (st.g && st.g.root.parentNode) st.plot.removeChild(st.g.root);
+    hide(st);
     var style = window.getComputedStyle ? window.getComputedStyle(st.chart) : null;
     var title = st.chart.getAttribute('data-title');
     var label =
@@ -731,10 +733,186 @@
         })
         .join(', ') +
       ' (the data table follows)';
-    var root = svg('svg', { width: w, height: h, viewBox: '0 0 ' + w + ' ' + h, role: 'img', 'aria-label': label }, st.plot);
+    var root = svg('svg', { width: w, height: h, viewBox: '0 0 ' + w + ' ' + h, role: 'img', 'aria-label': label }, null);
+    st.plot.insertBefore(root, st.plot.firstChild);
     var g = { root: root, w: w, h: h, font: '12px ' + ((style && style.fontFamily) || 'sans-serif') };
+    // Hover highlight, drawn behind everything else.
+    g.cross = svg('g', { class: 'v-cross' }, root);
     st.g = g;
     RENDER[st.type](st, g);
+  }
+
+  /* ---------- Legend, tooltips, resizing ---------- */
+
+  function legend(st) {
+    var pies = st.type === 'pie' || st.type === 'donut';
+    var series = st.type === 'scatter' ? st.parsed.series.slice(1) : st.parsed.series;
+    var items = pies
+      ? st.slices.map(function (it, k) {
+          return { name: it.label, extra: fixed((it.value / st.total) * 100, 1) + '%', k: k };
+        })
+      : series.map(function (s, k) {
+          return { name: s.name, k: k };
+        });
+    if (items.length < 2) {
+      st.legend.hidden = true;
+      return;
+    }
+    items.forEach(function (it) {
+      var item = html('span', 'v-legend-item', null, st.legend);
+      html('i', 'v-key ' + colour(it.k), null, item);
+      html('span', null, it.name, item);
+      if (it.extra) html('span', 'v-legend-extra', it.extra, item);
+      // Pointing at a legend entry fades the other series.
+      item.addEventListener('pointerenter', function () {
+        focus(st, pies ? 'data-k' : 'data-s', it.k);
+      });
+      item.addEventListener('pointerleave', function () {
+        focus(st, null);
+      });
+    });
+  }
+
+  function focus(st, attr, k) {
+    if (!st.g || !st.g.marks) return;
+    Array.prototype.forEach.call(st.g.marks.children, function (m) {
+      m.classList.toggle('v-dim', attr != null && m.getAttribute(attr) !== String(k));
+    });
+  }
+
+  function hide(st) {
+    if (st.tip) st.tip.hidden = true;
+    if (st.g) {
+      while (st.g.cross.firstChild) st.g.cross.removeChild(st.g.cross.firstChild);
+      if (st.g.marks) {
+        Array.prototype.forEach.call(st.g.marks.querySelectorAll('.v-on'), function (m) {
+          m.classList.remove('v-on');
+        });
+        st.g.marks.classList.remove('v-hovering');
+      }
+    }
+  }
+
+  function tipRow(tip, k, name, value) {
+    var row = html('div', 'v-tip-row', null, tip);
+    if (k != null) html('i', 'v-key ' + colour(k), null, row);
+    html('span', 'v-tip-name', name, row);
+    html('b', null, value, row);
+  }
+
+  /* Marks the hovered ones: data-i (category) or data-k (slice). */
+  function light(g, attr, value) {
+    g.marks.classList.add('v-hovering');
+    Array.prototype.forEach.call(g.marks.children, function (m) {
+      if (m.getAttribute(attr) === String(value)) m.classList.add('v-on');
+    });
+  }
+
+  function hover(st, e) {
+    var g = st.g;
+    if (!g || !g.marks) return;
+    var box = st.plot.getBoundingClientRect();
+    var px = e.clientX - box.left;
+    var py = e.clientY - box.top;
+    var p = st.parsed;
+    var tip = st.tip;
+    var series = p.series;
+    var at;
+    hide(st);
+    while (tip.firstChild) tip.removeChild(tip.firstChild);
+    if (st.type === 'pie' || st.type === 'donut') {
+      var k = e.target && e.target.getAttribute ? e.target.getAttribute('data-k') : null;
+      if (k == null) return;
+      var it = st.slices[+k];
+      html('div', 'v-tip-title', it.label, tip);
+      var share = fixed((it.value / st.total) * 100, 1) + '%';
+      tipRow(tip, +k, series[0].name, st.fmt.kind === 'percent' ? format(it.value, st.fmt) : format(it.value, st.fmt) + ' · ' + share);
+      light(g, 'data-k', k);
+      at = [px, py];
+    } else if (st.type === 'scatter') {
+      var best = null;
+      var dist = 28 * 28;
+      g.points.forEach(function (pt) {
+        var d = (pt.x - px) * (pt.x - px) + (pt.y - py) * (pt.y - py);
+        if (d < dist) {
+          dist = d;
+          best = pt;
+        }
+      });
+      if (!best) return;
+      svg('line', { class: 'v-crosshair', x1: best.x, x2: best.x, y1: g.top, y2: g.h - g.bottom }, g.cross);
+      svg('line', { class: 'v-crosshair', x1: g.left, x2: g.w - g.right, y1: best.y, y2: best.y }, g.cross);
+      html('div', 'v-tip-title', p.labels[best.i], tip);
+      tipRow(tip, null, series[0].name, format(series[0].values[best.i], g.fx));
+      tipRow(tip, best.s, series[best.s + 1].name, format(series[best.s + 1].values[best.i], st.fmt));
+      Array.prototype.forEach.call(g.marks.children, function (m) {
+        if (m.getAttribute('data-i') === String(best.i) && m.getAttribute('data-s') === String(best.s)) m.classList.add('v-on');
+      });
+      at = [best.x, best.y];
+    } else {
+      var n = p.labels.length;
+      var i;
+      if (st.type === 'hbar') {
+        i = Math.floor((py - g.top) / g.band);
+        if (i < 0 || i >= n || px < g.left - 8) return;
+        svg('rect', { class: 'v-band', x: g.left, width: g.iw, y: r1(g.top + i * g.band), height: r1(g.band) }, g.cross);
+        at = [px, g.ys(i)];
+      } else if (st.type === 'bar' || st.type === 'stacked') {
+        i = Math.floor((px - g.left) / g.band);
+        if (i < 0 || i >= n) return;
+        svg('rect', { class: 'v-band', x: r1(g.left + i * g.band), width: r1(g.band), y: g.top, height: g.ih }, g.cross);
+        at = [g.xs(i), py];
+      } else {
+        i = 0;
+        for (var j = 1; j < n; j++) if (Math.abs(g.xs(j) - px) < Math.abs(g.xs(i) - px)) i = j;
+        var x = r1(g.xs(i));
+        svg('line', { class: 'v-crosshair', x1: x, x2: x, y1: g.top, y2: g.h - g.bottom }, g.cross);
+        at = [x, py];
+      }
+      light(g, 'data-i', i);
+      html('div', 'v-tip-title', p.labels[i], tip);
+      var total = 0;
+      series.forEach(function (s, si) {
+        if (s.values[i] != null) total += s.values[i];
+        tipRow(tip, series.length > 1 ? si : null, s.name, format(s.values[i], st.fmt));
+      });
+      if (st.type === 'stacked' && series.length > 1) tipRow(tip, null, 'Total', format(total, st.fmt));
+    }
+    tip.hidden = false;
+    // Beside the pointer, flipped to the left near the right edge.
+    var tw = tip.offsetWidth;
+    var th = tip.offsetHeight;
+    var left = at[0] + 14;
+    if (left + tw > g.w) left = Math.max(0, at[0] - 14 - tw);
+    var top = Math.max(-8, Math.min(g.h - th, at[1] - th / 2));
+    tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
+  }
+
+  function interact(st) {
+    st.tip = html('div', 'v-chart-tip', null, st.plot);
+    st.tip.hidden = true;
+    st.tip.setAttribute('aria-hidden', 'true');
+    st.plot.addEventListener('pointermove', function (e) {
+      hover(st, e);
+    });
+    st.plot.addEventListener('pointerdown', function (e) {
+      hover(st, e);
+    });
+    st.plot.addEventListener('pointerleave', function () {
+      hide(st);
+    });
+    // Redraw when the container's width changes (window, panes, print).
+    var pending = false;
+    function resized() {
+      if (pending) return;
+      pending = true;
+      (window.requestAnimationFrame || setTimeout)(function () {
+        pending = false;
+        if (st.plot.clientWidth && Math.abs(st.plot.clientWidth - st.width) >= 1) draw(st);
+      });
+    }
+    if (window.ResizeObserver) new ResizeObserver(resized).observe(st.plot);
+    else window.addEventListener('resize', resized);
   }
 
   /* ---------- Elements ---------- */
@@ -806,6 +984,8 @@
       view(!figure.hidden);
     });
     st.plot.style.height = chartHeight(st) + 'px';
+    legend(st);
+    interact(st);
     view(chart.getAttribute('data-view') === 'table');
   }
 
