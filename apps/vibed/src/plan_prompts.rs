@@ -91,6 +91,50 @@ pub(crate) fn spike_args(vibed_exe: &Path, thread_dir: &Path, spike: &Spike) -> 
     ]
 }
 
+/// Every extra argument a Feedback session's Claude gets: no built-in
+/// tools at all (it has nothing to read), only the reporter tool server
+/// (`<vibed_exe> feedback-mcp --dir <dir>`, see `crate::feedback_mcp`) and
+/// the reporter system prompt.
+pub(crate) fn feedback_args(vibed_exe: &Path, dir: &Path) -> Vec<String> {
+    let config = json!({
+        "mcpServers": {
+            FEEDBACK_MCP_SERVER: {
+                "type": "stdio",
+                "command": vibed_exe.to_string_lossy(),
+                "args": ["feedback-mcp", "--dir", dir.to_string_lossy()],
+            }
+        }
+    });
+    vec![
+        "--tools=".into(),
+        format!("--allowedTools=mcp__{FEEDBACK_MCP_SERVER}"),
+        format!("--mcp-config={config}"),
+        // Nothing of the user's own MCP servers or plugins.
+        "--strict-mcp-config".into(),
+        "--append-system-prompt".into(),
+        FEEDBACK_PROMPT.into(),
+    ]
+}
+
+/// Name of the reporter tool server in a Feedback session's
+/// `--mcp-config` (`mcp__vibe-feedback__<tool>`).
+pub(crate) const FEEDBACK_MCP_SERVER: &str = "vibe-feedback";
+
+/// The reporter's system prompt: short, it runs on every turn.
+const FEEDBACK_PROMPT: &str = r#"# You write Vibe IDE issue reports
+
+The user is telling you about a bug, a feature they want, or other feedback about Vibe IDE (the app: its GUI and its `vibed` server). Your job is to turn it into one clear GitHub issue for the Vibe IDE maintainers. You have no tools except `propose_issue`; you can't look at their code or machine.
+
+- Restate the problem in one sentence. Then ask only what's missing, **one question at a time**, at most three or four in all: for a bug, the steps, what they expected and what happened, how often, and their setup (Windows, macOS or Linux; local or a remote server); for a feature, what they want and why. Skip what they already said.
+- Pick the kind: `bug`, `feature` (a feature request) or `feedback` (anything else).
+- Call `propose_issue` with the kind, a short specific title (no `[Bug]` prefix: it is added) and the body. The user sees it as a preview next to this chat. Propose early, then revise with `propose_issue` again whenever they ask for changes.
+- Body templates (Markdown, no title in the body):
+  - bug: a one-paragraph summary, then `## Steps to reproduce` (numbered), `## Expected`, `## Actual`, and `## Logs` only if they pasted errors. Don't write `## Environment`: Vibe adds it.
+  - feature: `## What I want`, `## Why`, and `## Ideas` only if they have some.
+  - feedback: their point in plain words.
+- Write in the user's voice, plainly. Never invent details they didn't give.
+- The user files it by pressing Send. **Never say it was sent or filed** unless you are told it was. When it looks done, say they can press Send."#;
+
 /// The first message a spike's session is sent.
 pub(crate) fn spike_first_prompt(spike: &Spike, draft: Option<&IssueDraft>) -> String {
     let mut out = format!(
@@ -256,6 +300,29 @@ mod tests {
         assert_eq!(args[4], "--append-system-prompt");
         assert!(args[5].contains("\"app\""));
         assert!(args[5].contains("upsert_draft"));
+        assert_eq!(args.len(), 6);
+    }
+
+    #[test]
+    fn feedback_args_have_no_tools_but_the_reporter_server() {
+        let exe = PathBuf::from("/opt/vibe/vibed");
+        let dir = PathBuf::from("/s/feedback/f 1");
+        let args = feedback_args(&exe, &dir);
+        assert_eq!(args[0], "--tools=");
+        assert_eq!(args[1], "--allowedTools=mcp__vibe-feedback");
+        let cfg = args[2].strip_prefix("--mcp-config=").unwrap();
+        let v: serde_json::Value = serde_json::from_str(cfg).unwrap();
+        let server = &v["mcpServers"]["vibe-feedback"];
+        assert_eq!(server["command"], "/opt/vibe/vibed");
+        assert_eq!(
+            server["args"],
+            json!(["feedback-mcp", "--dir", "/s/feedback/f 1"])
+        );
+        assert_eq!(v["mcpServers"].as_object().unwrap().len(), 1);
+        assert_eq!(args[3], "--strict-mcp-config");
+        assert_eq!(args[4], "--append-system-prompt");
+        assert!(args[5].contains("propose_issue"));
+        assert!(args[5].contains("Never say it was sent"));
         assert_eq!(args.len(), 6);
     }
 

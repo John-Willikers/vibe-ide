@@ -1024,7 +1024,7 @@ pub(crate) fn start_issue_sessions(
 
 /// The `vibed` agents run for hooks and the planner tool server: the hook
 /// command's program, else this process.
-fn vibed_exe(state: &State) -> PathBuf {
+pub(crate) fn vibed_exe(state: &State) -> PathBuf {
     state
         .sessions
         .hooks()

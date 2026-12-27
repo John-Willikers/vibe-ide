@@ -23,6 +23,7 @@ mod conn;
 mod dictation;
 mod diff;
 mod epic;
+mod feedback;
 pub mod files;
 mod hooks;
 mod issues;

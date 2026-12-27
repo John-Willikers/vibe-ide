@@ -2016,3 +2016,44 @@ fn a_broken_enabled_plugin_is_skipped_with_a_warning() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn scratch_session_runs_in_its_folder_without_git() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let dir = fx.state.path().join("feedback").join("one");
+    let info = sm
+        .create(
+            "",
+            CreateOpts {
+                workdir: Some(dir.clone()),
+                ..opts("env")
+            },
+        )
+        .unwrap();
+    assert!(dir.is_dir());
+    assert_eq!(info.project_id, "");
+    assert_eq!(info.branch, "");
+    assert_eq!(Path::new(&info.worktree_path), dir);
+    wait_output(
+        &sm,
+        &info.id,
+        &dir.canonicalize().unwrap().display().to_string(),
+    );
+    // No worktree, no branch in the project.
+    assert!(!fx.config().worktrees_root().join(&info.id).exists());
+    assert!(!git(&fx.project_path(), &["branch", "--list"]).contains(&info.id[..8]));
+    assert!(sm.changed_files(&info.id).unwrap().is_empty());
+    assert!(matches!(sm.diff_base(&info.id), Err(CoreError::Invalid(_))));
+    assert_eq!(sm.unmerged_commits(&info.id).unwrap(), 0);
+
+    // Kept across a reload, then removed with its folder.
+    std::fs::write(dir.join("report.json"), "{}").unwrap();
+    sm.stop(&info.id).unwrap();
+    drop(sm);
+    let sm = fx.manager();
+    assert_eq!(sm.get(&info.id).unwrap().worktree_path, info.worktree_path);
+    sm.end(&info.id, true).unwrap();
+    assert!(!dir.exists());
+    assert!(sm.get(&info.id).is_err());
+}

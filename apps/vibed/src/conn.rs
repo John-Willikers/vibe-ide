@@ -1153,6 +1153,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::CleanupSpikes { thread_id } => {
             ServerMsg::Plan(Box::new(plans::cleanup_spikes(state, &thread_id)?))
         }
+        ClientMsg::StartFeedback {
+            first_message,
+            client_version,
+            client_os,
+        } => ServerMsg::SessionCreated(crate::feedback::start(
+            state,
+            &first_message,
+            &client_version,
+            &client_os,
+        )?),
         ClientMsg::ListIssues {
             project_id,
             refresh,
