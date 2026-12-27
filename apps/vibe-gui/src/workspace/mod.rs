@@ -176,6 +176,9 @@ pub struct Workspace {
     follow: HashMap<String, logic::follow::Follow>,
     /// Follow's debounce timer per session.
     follow_timers: HashMap<String, Task<()>>,
+    /// A session to show once the list has it (a notification clicked
+    /// before the workspace loaded its sessions).
+    pending_reveal: Option<String>,
 }
 
 /// Marker type keying the per-session attention toasts (a newer one
@@ -290,6 +293,7 @@ impl Workspace {
             actions,
             follow: HashMap::new(),
             follow_timers: HashMap::new(),
+            pending_reveal: None,
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -542,6 +546,7 @@ impl Workspace {
         for id in ids {
             self.follow_session_changed(prev.iter().find(|p| p.id == id), &id, cx);
         }
+        self.try_reveal(cx);
     }
 
     fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
@@ -588,6 +593,38 @@ impl Workspace {
         self.after_sessions_changed(&prev_ids, cx);
         if !ended {
             self.follow_session_changed(prev.as_ref(), &id, cx);
+        }
+        self.try_reveal(cx);
+    }
+
+    /// The session shown right now: its tab selected in the sessions view.
+    pub fn shown_session(&self) -> Option<&str> {
+        self.selected
+            .as_deref()
+            .filter(|_| self.mode == MainMode::Sessions)
+    }
+
+    /// Show session `id` (a notification was clicked): its tab, or the
+    /// Plan tab for a spike. Waits for the session list when it isn't in
+    /// yet.
+    pub fn reveal_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pending_reveal = Some(id);
+        self.try_reveal(cx);
+    }
+
+    fn try_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_reveal.clone() else {
+            return;
+        };
+        if self.sessions.iter().any(|s| s.id == id) {
+            self.pending_reveal = None;
+            self.select_session(id, cx);
+        } else if self.planners.iter().any(|s| s.id == id) {
+            self.pending_reveal = None;
+            self.show_mode(MainMode::Plan, cx);
+        } else if self.sessions_loaded {
+            self.pending_reveal = None;
+            self.toast_later("That session has ended.", cx);
         }
     }
 

@@ -9,8 +9,22 @@
 //! [`NotifyCenter::global`] (the project list and the workspace read the
 //! muted projects from it and observe it).
 
-use gpui::{App, Context, Entity, EventEmitter, Global, SharedString};
-use vibe_proto::{ClientMsg, Notification, NotificationFeed, NotifySettings, ServerMsg};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Global, Hsla, SharedString, Window,
+    div, px,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex, v_flex,
+};
+use gpui_kit_assets::IconName as Lucide;
+use vibe_proto::{
+    ClientMsg, Notification, NotificationFeed, NotifyKind, NotifySettings, ServerMsg,
+};
 use vibe_transport::TransportError;
 
 use crate::backend::{Backend, error_text};
@@ -277,4 +291,292 @@ impl NotifyCenter {
         self.settings = settings;
         cx.notify();
     }
+}
+
+/// A kind's icon in the panel.
+fn kind_icon(kind: NotifyKind) -> Lucide {
+    match kind {
+        NotifyKind::SessionDone => Lucide::CircleCheck,
+        NotifyKind::SessionInput => Lucide::MessageCircleQuestionMark,
+        NotifyKind::ActionsRunFinished => Lucide::Workflow,
+        NotifyKind::ScheduleRun => Lucide::Clock,
+    }
+}
+
+/// A toast tone's colour.
+pub fn tone_color(tone: rules::Tone, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match tone {
+        rules::Tone::Success => theme.success,
+        rules::Tone::Warning => theme.warning,
+        rules::Tone::Error => theme.danger,
+        rules::Tone::Info => theme.info,
+    }
+}
+
+/// The top bar's bell: its unread count as a badge; struck through when
+/// the host's notifications are off.
+pub fn render_bell(
+    center: &Entity<NotifyCenter>,
+    open: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let c = center.read(cx);
+    let off = c.settings.as_ref().is_some_and(|s| !s.enabled);
+    let badge = rules::unread_badge(c.unread());
+    let tip: SharedString = match (off, c.unread()) {
+        (true, _) => "Notifications are off on this host".into(),
+        (false, 0) => "Notifications".into(),
+        (false, 1) => "Notifications: 1 unread".into(),
+        (false, n) => format!("Notifications: {n} unread").into(),
+    };
+    let danger = theme.danger;
+    let bg = theme.title_bar;
+    div()
+        .relative()
+        .child(
+            Button::new("notify-bell")
+                .ghost()
+                .small()
+                .icon(if off { Lucide::BellOff } else { Lucide::Bell })
+                .selected(open)
+                .tooltip(tip)
+                .on_click(move |_, window, cx| on_click(window, cx)),
+        )
+        .when_some(badge, |el, b| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-3.))
+                    .right(px(-4.))
+                    .min_w(px(16.))
+                    .h(px(16.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(bg)
+                    .bg(danger)
+                    .text_color(gpui::white())
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(b),
+            )
+        })
+        .into_any_element()
+}
+
+/// The bell's drop-down: the host's feed, newest first. `project_name`
+/// names a project id (the items' last line); `on_open` follows an item's
+/// link; `on_settings` opens Settings → Notifications.
+pub fn render_panel(
+    center: &Entity<NotifyCenter>,
+    project_name: impl Fn(&str) -> Option<String>,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+    on_open: impl Fn(&Notification, &mut Window, &mut App) + 'static,
+    on_settings: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let c = center.read(cx);
+    let on_open = Rc::new(on_open);
+    let weak = center.downgrade();
+    let unread = c.unread();
+    let off = c.settings.as_ref().is_some_and(|s| !s.enabled);
+    let header = h_flex()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(Icon::new(Lucide::Bell).small().text_color(theme.primary))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Notifications"),
+                )
+                .when(unread > 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{unread} unread")),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new("notify-mark-all")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::CheckCheck)
+                        .label("Mark all read")
+                        .disabled(unread == 0 || !c.connected())
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |c, cx| c.mark_read(Vec::new(), cx));
+                        }),
+                )
+                .child(
+                    Button::new("notify-settings")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::Settings)
+                        .tooltip("Notification settings")
+                        .on_click(move |_, window, cx| on_settings(window, cx)),
+                )
+                .child(
+                    Button::new("notify-panel-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(move |_, window, cx| close(window, cx)),
+                ),
+        );
+    let mut list = v_flex().gap_0p5();
+    let now = chrono::Utc::now().timestamp();
+    for (ix, n) in c.feed.items.iter().enumerate() {
+        let color = tone_color(rules::tone(n), cx);
+        let place = n
+            .project_id
+            .as_deref()
+            .and_then(&project_name)
+            .unwrap_or_else(|| n.host.clone());
+        let when = crate::logic::relative_time_in(n.at, now, &chrono::Local);
+        let item = n.clone();
+        let on_open = on_open.clone();
+        let opens = rules::target(n) != rules::Target::None || n.project_id.is_some();
+        list = list.child(
+            h_flex()
+                .id(("notify-item", ix))
+                .w_full()
+                .items_start()
+                .gap_2p5()
+                .px_2()
+                .py_2()
+                .rounded_md()
+                .when(!n.read, |el| el.bg(theme.primary.opacity(0.07)))
+                .when(opens, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.secondary_hover))
+                        .on_click(move |_, window, cx| on_open(&item, window, cx))
+                })
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .child(Icon::new(kind_icon(n.kind)).small().text_color(color)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .when(!n.read, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                        .child(n.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(when),
+                                ),
+                        )
+                        .when(!n.body.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground.opacity(0.85))
+                                    .line_clamp(2)
+                                    .child(n.body.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(place),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .when(!n.read, |el| el.rounded_full().bg(theme.primary)),
+                ),
+        );
+    }
+    let empty = c.feed.items.is_empty();
+    let note: Option<SharedString> = if let Some(e) = &c.error {
+        Some(format!("Couldn't load the notifications: {e}").into())
+    } else if empty && !c.feed_loaded {
+        Some("Loading…".into())
+    } else if empty {
+        Some("Nothing yet. Finished turns, input requests and Actions runs show up here.".into())
+    } else {
+        None
+    };
+    v_flex()
+        .id("notify-panel")
+        .w(px(400.))
+        .max_h(px(600.))
+        .p_3()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .shadow_lg()
+        .occlude()
+        .child(header)
+        .when(off, |el| {
+            el.child(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme.warning.opacity(0.12))
+                    .text_xs()
+                    .child(Icon::new(Lucide::BellOff).xsmall().text_color(theme.warning))
+                    .child("Notifications are off on this host: nothing new is recorded."),
+            )
+        })
+        .when_some(note, |el, t| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(t),
+            )
+        })
+        .child(
+            div()
+                .id("notify-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .into_any_element()
 }

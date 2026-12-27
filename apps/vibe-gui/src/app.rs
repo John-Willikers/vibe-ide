@@ -30,7 +30,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as Lucide;
 use tokio::runtime::Handle;
-use vibe_proto::{ProjectInfo, ServerMsg};
+use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg};
 
 use crate::app_settings;
 use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome};
@@ -151,6 +151,8 @@ pub struct VibeApp {
     /// The host's notification feed and mute rules (the bell, Settings →
     /// Notifications, project mute toggles).
     notify: Entity<NotifyCenter>,
+    /// The bell's drop-down is open.
+    notify_panel: bool,
 }
 
 impl VibeApp {
@@ -279,6 +281,7 @@ impl VibeApp {
             _feedback_sub: None,
             feedback_open: false,
             notify,
+            notify_panel: false,
         };
         // Back from an in-app update: reconnect to the host it was on.
         let resume = app_settings::get(cx).resume_after_update.clone();
@@ -359,6 +362,7 @@ impl VibeApp {
         self.system
             .update(cx, |s, cx| s.set_backend(None, false, cx));
         self.set_system_panel(false, cx);
+        self.notify_panel = false;
         self.terminals.set_backend(None, cx);
         self.setup.update(cx, |s, cx| s.set_backend(None, cx));
         self.notify.update(cx, |n, cx| n.set_backend(None, cx));
@@ -789,6 +793,20 @@ impl VibeApp {
         let settings_open = self.settings.is_some();
         let feedback_open = self.feedback_open;
         let palette_hint = cmds::hint(Command::CommandPalette, cx);
+        let bell = had_connection.then(|| {
+            let app = cx.entity().downgrade();
+            crate::notify::render_bell(
+                &self.notify,
+                self.notify_panel,
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        let open = !this.notify_panel;
+                        this.set_notify_panel(open, cx);
+                    });
+                },
+                cx,
+            )
+        });
         let settings_hint = cmds::hint(Command::OpenSettings, cx);
         let update_pill = {
             let u = self.updates.read(cx);
@@ -945,6 +963,7 @@ impl VibeApp {
                                     if this.update_panel {
                                         this.set_usage_panel(false, cx);
                                         this.set_system_panel(false, cx);
+                                        this.notify_panel = false;
                                     }
                                     cx.notify();
                                 }))
@@ -974,6 +993,7 @@ impl VibeApp {
                     .child(
                         h_flex()
                             .gap_0p5()
+                            .children(bell)
                             .when(had_connection, |el| {
                                 el.child(
                                     Button::new("open-feedback")
@@ -1483,6 +1503,7 @@ impl VibeApp {
         };
         self.feedback_open = true;
         self.update_panel = false;
+        self.notify_panel = false;
         self.set_usage_panel(false, cx);
         self.set_system_panel(false, cx);
         view.update(cx, |v, cx| v.shown(window, cx));
@@ -1531,6 +1552,7 @@ impl VibeApp {
         if open {
             self.update_panel = false;
             self.system_panel = false;
+            self.notify_panel = false;
         }
         self.usage.update(cx, |u, cx| u.set_panel_open(open, cx));
         cx.notify();
@@ -1541,9 +1563,113 @@ impl VibeApp {
         self.system_panel = open;
         if open {
             self.update_panel = false;
+            self.notify_panel = false;
             self.set_usage_panel(false, cx);
         }
         cx.notify();
+    }
+
+    /// Open or close the bell's drop-down (only one top-bar panel at
+    /// once). Opening lists the feed again.
+    fn set_notify_panel(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.notify_panel = open;
+        if open {
+            self.update_panel = false;
+            self.system_panel = false;
+            self.set_usage_panel(false, cx);
+            self.notify.update(cx, |n, cx| n.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    /// A project's name, from the project list.
+    fn project_name(&self, id: &str, cx: &App) -> Option<String> {
+        self.projects
+            .read(cx)
+            .projects()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone())
+    }
+
+    /// A notification (in the bell's list, or its toast) was clicked: mark
+    /// it read and follow its link: its session, its web page (an Actions
+    /// run), or else its project.
+    fn follow_notification(
+        &mut self,
+        n: &vibe_proto::Notification,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::logic::notify::{Target as Link, target};
+        self.set_notify_panel(false, cx);
+        if !n.read {
+            let id = n.id.clone();
+            self.notify.update(cx, |c, cx| c.mark_read(vec![id], cx));
+        }
+        match target(n) {
+            Link::Url(url) => cx.open_url(&url),
+            Link::Session(id) => {
+                if let Some(p) = n.project_id.clone() {
+                    self.show_project(p, Some(id), window, cx);
+                }
+            }
+            Link::None => {
+                if let Some(p) = n.project_id.clone() {
+                    self.show_project(p, None, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Bring project `project` up (opening its workspace if another or none
+    /// is open), and in it session `session`.
+    fn show_project(
+        &mut self,
+        project: String,
+        session: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = None;
+        self.close_feedback(window, cx);
+        if let Screen::Workspace(ws) = &self.screen
+            && ws.read(cx).project().id == project
+        {
+            if let Some(id) = session {
+                ws.update(cx, |ws, cx| ws.reveal_session(id, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let fut = backend.project_request(ClientMsg::OpenProject {
+            project_id: project,
+        });
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = fut.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(p) => {
+                        this.open_workspace(p, window, cx);
+                        if let (Some(id), Screen::Workspace(ws)) = (session, &this.screen) {
+                            ws.update(cx, |ws, cx| ws.reveal_session(id, cx));
+                        }
+                    }
+                    Err(e) => window.push_notification(
+                        Notification::error(e).title("Could not open project"),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     /// The daemon runs on this machine (a local target: one merged
@@ -2016,6 +2142,27 @@ impl Render for VibeApp {
                 cx,
             )
         });
+        let notify_panel = self.notify_panel.then(|| {
+            let app = cx.entity().downgrade();
+            let (app2, app3) = (app.clone(), app.clone());
+            crate::notify::render_panel(
+                &self.notify,
+                |id| self.project_name(id, cx),
+                move |_, cx| {
+                    let _ = app.update(cx, |this, cx| this.set_notify_panel(false, cx));
+                },
+                move |n, window, cx| {
+                    let _ = app2.update(cx, |this, cx| this.follow_notification(n, window, cx));
+                },
+                move |window, cx| {
+                    let _ = app3.update(cx, |this, cx| {
+                        this.set_notify_panel(false, cx);
+                        this.open_settings(Section::Sessions, window, cx)
+                    });
+                },
+                cx,
+            )
+        });
         let theme = cx.theme();
         let root = v_flex()
             .id("vibe-app")
@@ -2079,6 +2226,19 @@ impl Render for VibeApp {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.set_system_panel(false, cx)),
+                        )
+                        .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
+                )
+            })
+            .when_some(notify_panel, |el, panel| {
+                el.child(
+                    div()
+                        .id("notify-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.set_notify_panel(false, cx)),
                         )
                         .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
                 )
