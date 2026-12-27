@@ -228,6 +228,71 @@ pub fn second_turn_streaming() -> Vec<ChatEvent> {
     ]
 }
 
+/// A Send feedback conversation (`examples/feedback_preview.rs`): the user
+/// reports a bug, Claude asks one question, then proposes the issue with
+/// its `propose_issue` tool.
+pub fn feedback_turns() -> Vec<ChatEvent> {
+    let turn = |ms: u64| {
+        ChatEvent::TurnResult(TurnResult {
+            is_error: false,
+            subtype: "success".into(),
+            interrupted: false,
+            duration_ms: ms,
+            cost_usd_micros: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            num_turns: 1,
+            text: String::new(),
+        })
+    };
+    vec![
+        ChatEvent::UserMessage {
+            id: "fu1".into(),
+            blocks: vec![ContentBlock::Text(
+                "The diff view flickers when I switch sessions quickly.".into(),
+            )],
+        },
+        start("fm1", None),
+        text(
+            "fm1",
+            "Sorry about that! One question so the report is useful: does it flicker \
+             on every switch, or only when the session you switch to has a lot of \
+             changed files?",
+        ),
+        end("fm1"),
+        turn(3_100),
+        ChatEvent::UserMessage {
+            id: "fu2".into(),
+            blocks: vec![ContentBlock::Text(
+                "Only with big diffs, like 40+ files. It goes white for a moment.".into(),
+            )],
+        },
+        start("fm2", None),
+        tool(
+            "fm2",
+            "t-propose",
+            "mcp__vibe-feedback__propose_issue",
+            serde_json::json!({"kind": "bug", "title": "Diff view flickers white when switching to a session with a big diff"}),
+            None,
+        ),
+        result(
+            "t-propose",
+            false,
+            "Proposed. The user sees it in the preview.",
+            None,
+        ),
+        text(
+            "fm2",
+            "Thanks. I drafted the issue on the right: have a look, and press **Send** \
+             when it reads well. Happy to change anything.",
+        ),
+        end("fm2"),
+        turn(5_800),
+    ]
+}
+
 /// Events as history entries (seq from 1).
 /// A turn that fans out to four sub-agents (for the Agents tab): an
 /// Explore agent that finished, one that failed, and two background

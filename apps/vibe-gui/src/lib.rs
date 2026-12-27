@@ -20,7 +20,8 @@
 //! - [`themes`]: the theme files (UI, syntax, diff and terminal colors);
 //! - [`commands`]: app commands as gpui actions and the keymap;
 //!   [`palette`]: the command palette and file finder;
-//! - [`updates`]: new builds from the server, the update pill and install.
+//! - [`updates`]: new builds from the server, the update pill and install;
+//! - [`feedback`]: the Send feedback view (an issue on the Vibe IDE repo).
 
 pub mod actions_view;
 pub mod app;
@@ -34,6 +35,7 @@ pub mod cli;
 pub mod commands;
 pub mod diff_view;
 pub mod events;
+pub mod feedback;
 pub mod fonts;
 pub mod host_picker;
 pub mod logging;

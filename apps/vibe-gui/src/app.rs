@@ -7,9 +7,10 @@
 //! 2 s, 4 s… up to 30 s); reconnects only re-run the bootstrap when the
 //! daemon refuses our protocol version.
 //!
-//! The shell also hosts the Settings screen ([`crate::settings_view`]) and
-//! the command palette ([`crate::palette`]) as overlays, and handles every
-//! app command ([`crate::commands`]) at its root.
+//! The shell also hosts the Settings screen ([`crate::settings_view`]),
+//! the Send feedback view ([`crate::feedback`]) and the command palette
+//! ([`crate::palette`]) as overlays, and handles every app command
+//! ([`crate::commands`]) at its root.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -37,6 +38,7 @@ use crate::bootstrap::Step;
 use crate::cli::Target;
 use crate::commands as cmds;
 use crate::events::{self, EventBatch};
+use crate::feedback::{FeedbackEvent, FeedbackView};
 use crate::host_picker::{HostPicker, HostPickerEvent};
 use crate::logic::hosts;
 use crate::logic::keymap::Command;
@@ -139,6 +141,12 @@ pub struct VibeApp {
     /// What the server still needs, and its accounts (Settings → Server
     /// setup / Accounts, the top-bar setup pill).
     setup: Entity<SetupCenter>,
+    /// The Send feedback view: made on first use, then kept (closing it
+    /// keeps the conversation and its draft issue).
+    feedback: Option<Entity<FeedbackView>>,
+    _feedback_sub: Option<gpui::Subscription>,
+    /// The Send feedback view is shown.
+    feedback_open: bool,
 }
 
 impl VibeApp {
@@ -251,6 +259,9 @@ impl VibeApp {
             system_panel: false,
             terminals,
             setup,
+            feedback: None,
+            _feedback_sub: None,
+            feedback_open: false,
         };
         // Back from an in-app update: reconnect to the host it was on.
         let resume = app_settings::get(cx).resume_after_update.clone();
@@ -467,6 +478,10 @@ impl VibeApp {
                 self.terminals.set_backend(Some(backend.clone()), cx);
                 let b = Some(backend.clone());
                 self.setup.update(cx, |s, cx| s.set_backend(b, cx));
+                if let Some(f) = &self.feedback {
+                    let b = Some(backend.clone());
+                    f.update(cx, |f, cx| f.set_backend(b, cx));
+                }
                 if let Screen::Workspace(ws) = &self.screen {
                     ws.update(cx, |ws, cx| ws.set_backend(Some(backend), cx));
                 }
@@ -561,6 +576,12 @@ impl VibeApp {
             self.setup
                 .update(cx, |s, cx| s.on_server_msgs(&batch.server, cx));
         }
+        // The Feedback view's chat and report (its session is no tab).
+        if let Some(f) = &self.feedback
+            && !batch.server.is_empty()
+        {
+            f.update(cx, |f, cx| f.on_server_msgs(&batch.server, cx));
+        }
         // Branches, session counts and "last opened" may have changed.
         let refresh_projects = batch.server.iter().any(|m| {
             matches!(
@@ -592,6 +613,9 @@ impl VibeApp {
                 .update(cx, |s, cx| s.set_backend(None, false, cx));
             self.terminals.set_backend(None, cx);
             self.setup.update(cx, |s, cx| s.set_backend(None, cx));
+            if let Some(f) = &self.feedback {
+                f.update(cx, |f, cx| f.set_backend(None, cx));
+            }
             if let Screen::Workspace(ws) = &self.screen {
                 ws.update(cx, |ws, cx| ws.set_backend(None, cx));
             }
@@ -728,6 +752,7 @@ impl VibeApp {
         let can_switch = !matches!(self.screen, Screen::Picker);
         let busy = self.busy();
         let settings_open = self.settings.is_some();
+        let feedback_open = self.feedback_open;
         let palette_hint = cmds::hint(Command::CommandPalette, cx);
         let settings_hint = cmds::hint(Command::OpenSettings, cx);
         let update_pill = {
@@ -914,6 +939,19 @@ impl VibeApp {
                     .child(
                         h_flex()
                             .gap_0p5()
+                            .when(had_connection, |el| {
+                                el.child(
+                                    Button::new("open-feedback")
+                                        .ghost()
+                                        .small()
+                                        .icon(Lucide::MessageSquareHeart)
+                                        .selected(feedback_open)
+                                        .tooltip("Send feedback: report a bug or ask for a feature")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_command(Command::SendFeedback, window, cx)
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("open-palette")
                                     .ghost()
@@ -1182,6 +1220,7 @@ impl VibeApp {
             | Command::ToggleDiffLayout
             | Command::ToggleVoice => true,
             Command::CheckForUpdates => self.backend.is_some(),
+            Command::SendFeedback => self.backend.is_some(),
             Command::SwitchTheme => true,
         }
     }
@@ -1372,8 +1411,54 @@ impl VibeApp {
             // Handled by the chat composer (its key context).
             Command::ToggleVoice => {}
             Command::SwitchTheme => self.open_palette(PaletteMode::Themes, window, cx),
+            Command::SendFeedback => self.open_feedback(window, cx),
         }
         cx.notify();
+    }
+
+    // ---- send feedback --------------------------------------------------------
+
+    /// Show the Send feedback view (made on first use; it keeps its
+    /// conversation across closes).
+    fn open_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backend.is_none() && self.feedback.is_none() {
+            self.toast("Not connected to vibed.", window, cx);
+            return;
+        }
+        let view = match &self.feedback {
+            Some(v) => v.clone(),
+            None => {
+                let backend = self.backend.clone();
+                let view = cx.new(|cx| FeedbackView::new(backend, window, cx));
+                self._feedback_sub = Some(cx.subscribe_in(
+                    &view,
+                    window,
+                    |this, _, ev: &FeedbackEvent, window, cx| match ev {
+                        FeedbackEvent::Close => this.close_feedback(window, cx),
+                        FeedbackEvent::OpenAccounts => {
+                            // Its report stays: reopen it to Send again.
+                            this.close_feedback(window, cx);
+                            this.open_settings(Section::Accounts, window, cx);
+                        }
+                    },
+                ));
+                self.feedback = Some(view.clone());
+                view
+            }
+        };
+        self.feedback_open = true;
+        self.update_panel = false;
+        self.set_usage_panel(false, cx);
+        self.set_system_panel(false, cx);
+        view.update(cx, |v, cx| v.shown(window, cx));
+        cx.notify();
+    }
+
+    fn close_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.feedback_open) {
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
     }
 
     // ---- settings screen ------------------------------------------------------
@@ -1442,7 +1527,11 @@ impl VibeApp {
 
     /// Focus back where work happens: the session's terminal, else root.
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ws) = self.workspace() {
+        if self.feedback_open
+            && let Some(f) = self.feedback.clone()
+        {
+            f.update(cx, |f, cx| f.shown(window, cx));
+        } else if let Some(ws) = self.workspace() {
             ws.update(cx, |ws, cx| ws.focus_session(cx));
         } else {
             window.focus(&self.focus, cx);
@@ -1816,6 +1905,7 @@ fn command_icon(c: Command) -> Lucide {
         Command::ShowIssues => Lucide::CircleDot,
         Command::ShowActions => Lucide::Workflow,
         Command::CreateGitHubRepo => Lucide::Github,
+        Command::SendFeedback => Lucide::MessageSquareHeart,
     }
 }
 
@@ -1842,6 +1932,7 @@ impl Render for VibeApp {
         let banner = show_banner.then(|| self.render_disconnected_banner(cx));
         let notice = self.notice.clone().map(|n| self.render_notice(&n, cx));
         let settings = self.settings.clone();
+        let feedback = self.feedback.clone().filter(|_| self.feedback_open);
         let palette = self.palette.clone();
         let update_panel = self.update_panel.then(|| {
             let app = cx.entity().downgrade();
@@ -1912,6 +2003,9 @@ impl Render for VibeApp {
                         el.child(div().absolute().inset_0().occlude().child(s))
                     }),
             )
+            .when_some(feedback, |el, f| {
+                el.child(div().absolute().inset_0().occlude().child(f))
+            })
             .when_some(update_panel, |el, panel| {
                 el.child(
                     div()
@@ -2020,6 +2114,7 @@ macro_rules! with_command_actions {
             cmds::ShowIssues => ShowIssues,
             cmds::ShowActions => ShowActions,
             cmds::CreateGitHubRepo => CreateGitHubRepo,
+            cmds::SendFeedback => SendFeedback,
         )
     };
 }
