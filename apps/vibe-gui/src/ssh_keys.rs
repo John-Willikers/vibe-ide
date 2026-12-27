@@ -229,6 +229,12 @@ impl KeySetup {
         if first.code == Some(0) {
             return Ok(Probe::KeyWorks);
         }
+        if logic::is_unreachable(&first.stderr) {
+            return Err(KeySetupError::Connect {
+                host: host.into(),
+                reason: logic::last_line(&first.stderr).to_string(),
+            });
+        }
         // Ask for no auth at all: the server answers with its method list.
         // Host keys aren't checked (or learned) here: nothing is sent.
         let mut cmd = self.ssh_command();

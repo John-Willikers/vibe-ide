@@ -215,7 +215,7 @@ impl KeySetupFlow {
 /// Whether a connect error is ssh refusing our key (`Permission denied
 /// (publickey,password).`), so the Connect failed screen offers key setup.
 pub fn offers_key_setup(connect_error: &str) -> bool {
-    connect_error.contains("Permission denied (")
+    crate::logic::ssh_keys::parse_denied_methods(connect_error).is_some()
 }
 
 /// The note the picker shows after Cancel.
@@ -237,6 +237,9 @@ mod tests {
         ));
         assert!(!offers_key_setup("ssh: Could not resolve hostname box"));
         assert!(!offers_key_setup("Permission denied")); // a remote file error
+        assert!(!offers_key_setup(
+            "could not start vibed: Permission denied (os error 13)"
+        ));
     }
 
     #[test]

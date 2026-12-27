@@ -323,18 +323,18 @@ impl HostPicker {
         if self.key_setup.is_some() || (n == 0 && self.checking.is_none()) {
             return;
         }
-        match ev.keystroke.key.as_str() {
-            "down" if n > 0 => self.selected = (self.selected + 1) % n,
-            "up" if n > 0 => self.selected = (self.selected + n - 1) % n,
-            "escape" if self.checking.is_some() => {
+        if self.checking.is_some() {
+            // The list is frozen while key login is checked.
+            if ev.keystroke.key == "escape" {
                 self.cancel_probe(cx);
                 cx.stop_propagation();
-                return;
             }
-            _ => return,
-        }
-        if self.checking.is_some() || self.key_setup.is_some() {
             return;
+        }
+        match ev.keystroke.key.as_str() {
+            "down" => self.selected = (self.selected + 1) % n,
+            "up" => self.selected = (self.selected + n - 1) % n,
+            _ => return,
         }
         self.moved = true;
         cx.stop_propagation();
