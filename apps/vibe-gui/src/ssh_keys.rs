@@ -32,6 +32,7 @@ use russh::client;
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 
 use crate::bootstrap::{self, Cancelled, SSH_OPTIONS, ShellOutput};
+use crate::logic::key_setup::SetupStep;
 use crate::logic::ssh_keys::{self as logic, AuthMethods, HostConfig};
 
 /// The one-time password: wiped from memory when dropped.
@@ -71,6 +72,14 @@ pub struct KeyInfo {
     pub fingerprint: String,
     /// Made just now by [`KeySetup::ensure_key`].
     pub created: bool,
+}
+
+/// The key [`KeySetup::install_key`] would use, found without making one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedKey {
+    Existing(KeyInfo),
+    /// No key yet: one would be created here.
+    New(PathBuf),
 }
 
 /// A successful [`KeySetup::install_key`].
@@ -277,18 +286,33 @@ impl KeySetup {
         self.ensure_key_in(&cfg.identity_files, cancel)
     }
 
-    fn ensure_key_in(&self, identity_files: &[String], cancel: &AtomicBool) -> Result<KeyInfo> {
+    /// The key [`install_key`](Self::install_key) would use for `host`
+    /// (see [`ensure_key_for`](Self::ensure_key_for)), without making one.
+    pub fn planned_key(&self, host: &str, cancel: &AtomicBool) -> Result<PlannedKey> {
+        let cfg = self.resolve(host, cancel)?;
+        self.planned_key_in(&cfg.identity_files)
+    }
+
+    fn planned_key_in(&self, identity_files: &[String]) -> Result<PlannedKey> {
         let candidates = logic::key_candidates(identity_files, &self.home);
         let exists = |p: &Path| p.exists();
         if let Some(path) = logic::pick_existing_key(&candidates, exists) {
-            return read_key(path, false);
+            return read_key(path, false).map(PlannedKey::Existing);
         }
-        let Some(path) = logic::new_key_path(&candidates, exists) else {
-            return Err(KeySetupError::Key(format!(
+        match logic::new_key_path(&candidates, exists) {
+            Some(path) => Ok(PlannedKey::New(path)),
+            None => Err(KeySetupError::Key(format!(
                 "{} exists without its .pub file. Recreate the public key with \
                  `ssh-keygen -y -f {0} > {0}.pub`.",
                 candidates[0].display()
-            )));
+            ))),
+        }
+    }
+
+    fn ensure_key_in(&self, identity_files: &[String], cancel: &AtomicBool) -> Result<KeyInfo> {
+        let path = match self.planned_key_in(identity_files)? {
+            PlannedKey::Existing(key) => return Ok(key),
+            PlannedKey::New(path) => path,
         };
         if let Some(dir) = path.parent() {
             make_ssh_dir(dir)?;
@@ -319,6 +343,20 @@ impl KeySetup {
         accept_host_key: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<Installed> {
+        self.install_key_with(host, password, accept_host_key, cancel, &|_| {})
+    }
+
+    /// [`install_key`](Self::install_key), calling `progress` as each step
+    /// starts ([`SetupStep::CreatingKey`] only when a key is made).
+    pub fn install_key_with(
+        &self,
+        host: &str,
+        password: &Password,
+        accept_host_key: Option<&str>,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(SetupStep),
+    ) -> Result<Installed> {
+        progress(SetupStep::LoggingIn);
         let cfg = self.resolve(host, cancel)?;
         if let Some(proxy) = &cfg.proxy {
             return Err(KeySetupError::ProxyUnsupported(logic::proxy_unsupported(
@@ -357,7 +395,14 @@ impl KeySetup {
                 _ = cancelled(cancel) => Err(KeySetupError::Cancelled),
             }
         })?;
+        if matches!(
+            self.planned_key_in(&cfg.identity_files),
+            Ok(PlannedKey::New(_))
+        ) {
+            progress(SetupStep::CreatingKey);
+        }
         let key = self.ensure_key_for(&cfg, cancel)?;
+        progress(SetupStep::InstallingKey);
         log::info!("ssh key setup: installing {} on {host}", key.fingerprint);
         let added = runtime.block_on(async {
             tokio::select! {
@@ -371,6 +416,7 @@ impl KeySetup {
             "ssh key setup: key {} on {host}",
             if added { "added" } else { "was already" }
         );
+        progress(SetupStep::CheckingKey);
         self.verify(host, cancel)?;
         Ok(Installed { key, added })
     }
