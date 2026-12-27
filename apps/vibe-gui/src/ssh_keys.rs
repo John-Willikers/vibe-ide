@@ -325,10 +325,11 @@ impl KeySetup {
                 host, proxy,
             )));
         }
-        let key = self.ensure_key_for(&cfg, cancel)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(KeySetupError::Cancelled);
+        }
         log::info!(
-            "ssh key setup: installing {} on {}@{}:{}",
-            key.fingerprint,
+            "ssh key setup: logging in to {}@{}:{} with a password",
             cfg.user,
             cfg.hostname,
             cfg.port
@@ -343,15 +344,26 @@ impl KeySetup {
             .enable_all()
             .build()
             .map_err(|e| KeySetupError::Key(format!("could not start the ssh client: {e}")))?;
+        // Log in first: no key is made for a wrong password or a host key
+        // the user hasn't confirmed yet.
+        let mut session = runtime.block_on(async {
+            tokio::select! {
+                r = tokio::time::timeout(INSTALL_TIMEOUT, login(&cfg, password, check)) => {
+                    r.unwrap_or_else(|_| Err(KeySetupError::Connect {
+                        host: cfg.hostname.clone(),
+                        reason: "timed out".into(),
+                    }))
+                }
+                _ = cancelled(cancel) => Err(KeySetupError::Cancelled),
+            }
+        })?;
+        let key = self.ensure_key_for(&cfg, cancel)?;
+        log::info!("ssh key setup: installing {} on {host}", key.fingerprint);
         let added = runtime.block_on(async {
             tokio::select! {
-                r = tokio::time::timeout(
-                    INSTALL_TIMEOUT,
-                    password_install(&cfg, password, check, &key.public),
-                ) => r.unwrap_or_else(|_| Err(KeySetupError::Connect {
-                    host: cfg.hostname.clone(),
-                    reason: "timed out".into(),
-                })),
+                r = tokio::time::timeout(INSTALL_TIMEOUT, append_key(&mut session, &key.public)) => {
+                    r.unwrap_or_else(|_| Err(KeySetupError::Install("timed out".into())))
+                }
                 _ = cancelled(cancel) => Err(KeySetupError::Cancelled),
             }
         })?;
@@ -613,14 +625,12 @@ impl client::Handler for Client {
     }
 }
 
-/// Log in to `cfg` with `password` and append `public_key`. True when it
-/// was added, false when it was there already.
-async fn password_install(
+/// Connect to `cfg` (checking the host key) and log in with `password`.
+async fn login(
     cfg: &HostConfig,
     password: &Password,
     check: HostKeyCheck,
-    public_key: &str,
-) -> Result<bool> {
+) -> Result<client::Handle<Client>> {
     let host = cfg.hostname.clone();
     let connect_err = |reason: String| KeySetupError::Connect {
         host: host.clone(),
@@ -654,7 +664,12 @@ async fn password_install(
             host: cfg.hostname.clone(),
         });
     }
+    Ok(session)
+}
 
+/// Append `public_key` over the logged-in `session`, then disconnect.
+/// True when it was added, false when it was there already.
+async fn append_key(session: &mut client::Handle<Client>, public_key: &str) -> Result<bool> {
     let mut channel = session
         .channel_open_session()
         .await
