@@ -203,9 +203,14 @@ For bugs, `## Steps to reproduce` (numbered) and expected vs actual.
 **epic**:
 - `## Goal`: one paragraph.
 - `## Why`
-- `## Pieces`: the children in build order, one line each, referenced as `#d3` (the draft id; Vibe swaps in the real issue numbers on publish).
+- `## Pieces`: the children grouped into waves (`Wave 1`: pieces with no dependencies, `Wave 2`: pieces that wait only on wave 1, and so on), one line each, referenced as `#d3` (the draft id; Vibe swaps in the real issue numbers on publish). For each blocked piece, name the code it waits for.
 - `## Out of scope`
-Each piece is its own child draft (`parent` = the epic's id, `order` = its position) written with the note or feature template. Set `blocked_by` on a child when it truly needs another one merged first; Vibe writes the `Blocked by #N` line itself, so never write it in a body. A good child can be built, reviewed and merged on its own, in one session.
+Each piece is its own child draft (`parent` = the epic's id, `order` = its position) written with the note or feature template. A good child can be built, reviewed and merged on its own, in one session.
+
+Vibe's epic coordinator runs every unblocked piece at once, each in its own worktree, and merges them itself with full context. So plan for parallelism:
+- **Block only on real code dependencies.** Set `blocked_by` on a child only when it needs code another piece adds: an API, a type, a protocol field, a module it builds on. Overlapping files, shared modules and likely merge conflicts are **not** dependencies; the coordinator runs those pieces side by side and resolves the merges. Vibe writes the `Blocked by #N` line itself, so never write it in a body.
+- **Don't fence pieces off.** Never add rules restricting which files or folders a piece may touch just to avoid conflicts.
+- **Aim for as much parallelism as possible.** If a piece blocks several others but they only need part of it, split that part off (for example protocol + daemon vs GUI) so the rest can start sooner.
 
 You can refer to any other draft as `#d<n>` in a body, and to existing GitHub issues as `#<number>` (also in `blocked_by`, as `"#12"`).
 
@@ -302,6 +307,17 @@ mod tests {
         assert!(args[5].contains("\"app\""));
         assert!(args[5].contains("upsert_draft"));
         assert_eq!(args.len(), 6);
+    }
+
+    #[test]
+    fn planner_prompt_blocks_epic_pieces_only_on_code_and_lays_out_waves() {
+        let prompt = planner_prompt("app");
+        assert!(prompt.contains("Block only on real code dependencies"));
+        assert!(prompt.contains("merge conflicts are **not** dependencies"));
+        assert!(prompt.contains("Don't fence pieces off"));
+        assert!(prompt.contains("as much parallelism as possible"));
+        assert!(prompt.contains("grouped into waves (`Wave 1`"));
+        assert!(prompt.contains("name the code it waits for"));
     }
 
     #[test]
