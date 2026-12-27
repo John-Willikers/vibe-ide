@@ -1,0 +1,29 @@
+<v-hero title="Weekly ops report" eyebrow="Week 52">
+All systems green after Tuesday's rollback.
+<v-badge tone="ok" pill>Healthy</v-badge>
+<v-badge tone="warn" variant="outline" pill>1 follow-up</v-badge>
+</v-hero>
+<v-stats>
+<v-stat label="Uptime" value="99.98" unit="%" delta="+0.03%" icon="server"></v-stat>
+<v-stat label="Deploys" value="14" delta="+4" icon="rocket"></v-stat>
+<v-stat label="p95" value="182" unit="ms" delta="-8%" invert icon="clock" tone="info"></v-stat>
+<v-stat label="Incidents" value="1" icon="alert" tone="bad"></v-stat>
+</v-stats>
+<h2>Services</h2>
+<table>
+<thead><tr><th>Service</th><th>Requests</th><th>Errors</th><th data-delta>vs last week</th></tr></thead>
+<tbody>
+<tr><td>api</td><td>12.4M</td><td>0.02%</td><td>+6.1%</td></tr>
+<tr><td>web</td><td>8.1M</td><td>0.01%</td><td>+2.4%</td></tr>
+<tr tone="warn"><td>worker</td><td>2.2M</td><td>0.40%</td><td>-1.3%</td></tr>
+</tbody>
+</table>
+<h2>Timeline</h2>
+<v-timeline>
+<v-event when="Tue 09:12" title="Deploy 2.4.0" icon="rocket">Canary first.</v-event>
+<v-event when="Tue 09:20" title="Error spike" tone="bad" icon="alert">5xx at 4% on the canary.</v-event>
+<v-event when="Tue 09:24" title="Rolled back" tone="warn">Back on 2.3.9.</v-event>
+<v-event when="Wed 10:05" title="2.4.1 shipped" tone="ok" icon="check">Fix for the pool leak.</v-event>
+</v-timeline>
+<v-callout tone="warn" title="Follow-up">Worker error rate is above its 0.1% budget.</v-callout>
+<v-callout tone="ok" title="Next week">Postgres 16 upgrade, Thursday.</v-callout>
