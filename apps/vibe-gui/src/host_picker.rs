@@ -7,9 +7,15 @@
 //! plus a field for any host ssh accepts. The last choice is preselected;
 //! ↑/↓ move the selection; Enter connects to the typed host, or to the
 //! selection when the field is empty.
+//!
+//! Before connecting to an ssh host it checks that key login works
+//! ([`crate::ssh_keys::probe`], "Checking…"); a host that only takes a
+//! password gets the key setup dialog instead.
 //! Emits [`HostPickerEvent::Connect`].
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -17,16 +23,18 @@ use gpui::{
     Task, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
+    spinner::Spinner,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
 
 use crate::logic::hosts;
 use crate::settings::{HostChoice, Settings};
+use crate::ssh_keys::{KeySetupError, Probe};
 
 /// Emitted to the app shell.
 #[derive(Debug, Clone)]
@@ -54,6 +62,20 @@ enum Source {
     SshConfig,
 }
 
+/// A key login check in flight ([`HostPicker::start_probe`]).
+struct Checking {
+    host: String,
+    /// Set to stop the probe's ssh.
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
 pub struct HostPicker {
     input: Entity<InputState>,
     entries: Vec<(HostChoice, Source)>,
@@ -68,6 +90,8 @@ pub struct HostPicker {
     /// Installed WSL distros; `None` until listed (or off Windows).
     wsl: Option<Vec<String>>,
     wsl_task: Option<Task<()>>,
+    /// Checking that key login works before connecting.
+    checking: Option<Checking>,
     _sub: Subscription,
 }
 
@@ -94,6 +118,7 @@ impl HostPicker {
             config_hosts: Vec::new(),
             wsl: None,
             wsl_task: None,
+            checking: None,
             _sub: sub,
         }
     }
@@ -125,6 +150,7 @@ impl HostPicker {
             }));
         }
         self.error = None;
+        self.checking = None;
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -158,10 +184,13 @@ impl HostPicker {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.checking.is_some() {
+            return;
+        }
         let typed = self.input.read(cx).value().trim().to_string();
         if !typed.is_empty() {
             match hosts::validate_host(&typed) {
-                Ok(h) => cx.emit(HostPickerEvent::Connect(HostChoice::Remote(h))),
+                Ok(h) => self.pick(HostChoice::Remote(h), cx),
                 Err(e) => {
                     self.error = Some(e.into());
                     cx.notify();
@@ -170,7 +199,7 @@ impl HostPicker {
             return;
         }
         match self.entries.get(self.selected) {
-            Some((choice, _)) => cx.emit(HostPickerEvent::Connect(choice.clone())),
+            Some((choice, _)) => self.pick(choice.clone(), cx),
             None => {
                 self.error = Some("Enter a host to connect to.".into());
                 cx.notify();
@@ -178,15 +207,98 @@ impl HostPicker {
         }
     }
 
+    /// Connect to `choice`: ssh hosts after a key login check, the
+    /// others right away.
+    fn pick(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
+        if self.checking.is_some() {
+            return;
+        }
+        match choice {
+            HostChoice::Remote(host) => self.start_probe(host, cx),
+            other => cx.emit(HostPickerEvent::Connect(other)),
+        }
+    }
+
+    /// Check (off the UI thread) that key login works on `host`.
+    fn start_probe(&mut self, host: String, cx: &mut Context<Self>) {
+        self.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (flag, h) = (cancel.clone(), host.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::ssh_keys::probe(&h, &flag) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.on_probe(result, cx));
+        });
+        self.checking = Some(Checking {
+            host,
+            cancel,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    /// Stop the key login check (Escape, Cancel).
+    fn cancel_probe(&mut self, cx: &mut Context<Self>) {
+        if self.checking.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_probe(&mut self, result: Result<Probe, KeySetupError>, cx: &mut Context<Self>) {
+        let Some(checking) = self.checking.take() else {
+            return;
+        };
+        let host = checking.host.clone();
+        match result {
+            Ok(Probe::KeyWorks) => {
+                log::info!("key login to {host} works");
+                cx.emit(HostPickerEvent::Connect(HostChoice::Remote(host)));
+            }
+            Ok(Probe::NeedsKey {
+                methods,
+                unsupported,
+            }) => {
+                log::info!("key login to {host} fails; the server offers {methods:?}");
+                self.needs_key(host, unsupported, cx);
+            }
+            Err(KeySetupError::Cancelled) => {}
+            // Unreachable and the like: the normal connect shows why.
+            Err(e) => {
+                log::info!("key login check for {host} failed ({e}); connecting anyway");
+                cx.emit(HostPickerEvent::Connect(HostChoice::Remote(host)));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Key login fails on `host`. `unsupported` says why key setup can't
+    /// help, when it can't.
+    fn needs_key(&mut self, host: String, unsupported: Option<String>, _cx: &mut Context<Self>) {
+        self.error = Some(match unsupported {
+            Some(why) => format!("{host} needs key login: {why}").into(),
+            None => format!("{host} asks for a password; Vibe needs key login.").into(),
+        });
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let n = self.entries.len();
-        if n == 0 {
+        if n == 0 && self.checking.is_none() {
             return;
         }
         match ev.keystroke.key.as_str() {
-            "down" => self.selected = (self.selected + 1) % n,
-            "up" => self.selected = (self.selected + n - 1) % n,
+            "down" if n > 0 => self.selected = (self.selected + 1) % n,
+            "up" if n > 0 => self.selected = (self.selected + n - 1) % n,
+            "escape" if self.checking.is_some() => {
+                self.cancel_probe(cx);
+                cx.stop_propagation();
+                return;
+            }
             _ => return,
+        }
+        if self.checking.is_some() {
+            return;
         }
         self.moved = true;
         cx.stop_propagation();
@@ -226,9 +338,12 @@ impl HostPicker {
                     .border_color(theme.list_active_border)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
+                if this.checking.is_some() {
+                    return;
+                }
                 this.selected = ix;
                 this.moved = true;
-                cx.emit(HostPickerEvent::Connect(pick.clone()));
+                this.pick(pick.clone(), cx);
             }))
             .child(icon.small().text_color(theme.muted_foreground))
             .child(
@@ -261,6 +376,7 @@ impl Render for HostPicker {
         let empty = rows.is_empty();
         // Listed, and none there: say how to get one.
         let no_wsl = self.wsl.as_ref().is_some_and(Vec::is_empty);
+        let checking = self.checking.as_ref().map(|c| c.host.clone());
         v_flex()
             .id("host-picker")
             .size_full()
@@ -295,9 +411,36 @@ impl Render for HostPicker {
                                 Button::new("connect")
                                     .primary()
                                     .label("Connect")
+                                    .loading(checking.is_some())
+                                    .disabled(checking.is_some())
                                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                             ),
                     )
+                    .when_some(checking, |el, host| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(Spinner::new().small())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("Checking key login to {host}…")),
+                                )
+                                .child(
+                                    Button::new("cancel-check")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.cancel_probe(cx)),
+                                        ),
+                                ),
+                        )
+                    })
                     .when_some(self.error.clone(), |el, e| {
                         el.child(div().text_sm().text_color(theme.danger).child(e))
                     })
