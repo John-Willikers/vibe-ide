@@ -503,8 +503,9 @@ impl Render for HostPicker {
                             .children(rows),
                     )
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "↑/↓ to choose, Enter to connect. Key-based ssh login is \
-                                 required (no password prompts).",
+                        "↑/↓ to choose, Enter to connect. Vibe logs in with an ssh key; \
+                         a host that asks for a password can be set up for key login \
+                         from here (you type the password once).",
                     ))
                     .when(no_wsl, |el| {
                         el.child(div().text_xs().text_color(theme.muted_foreground).child(

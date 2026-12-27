@@ -18,7 +18,8 @@ pub struct Cli {
     /// HOST ~/.vibe/bin/vibed attach`). HOST is anything ssh accepts:
     /// `user@box`, or a Host alias from your ssh config (~/.ssh/config;
     /// on Windows C:\Users\<you>\.ssh\config), the same name you use
-    /// with VS Code Remote-SSH. Needs key-based auth (no password prompts).
+    /// with VS Code Remote-SSH. Needs key-based auth (no password prompts;
+    /// a password-only host is offered key setup when the connect fails).
     #[arg(long, value_name = "HOST")]
     pub remote: Option<String>,
 
