@@ -738,18 +738,81 @@ fn unity_plugin_loads() {
             assert!(r.install.for_os(os).is_some(), "{} on {os}", r.id);
         }
     }
-    // The Editor check has a script for each shell, and they exist.
-    let editor = &m.requires[1];
-    let checks = editor.checks();
-    assert_eq!(checks.len(), 2);
-    for script in ["scripts/unity.ps1", "scripts/unity.sh"] {
-        assert!(unity.dir.join(script).is_file(), "{script}");
-        assert!(
-            checks
-                .iter()
-                .any(|c| matches!(c, Check::Command(argv) if argv.iter().any(|a| a == script))),
-            "{script}"
+    // A beginner's steps, one button each, each waiting for the one before:
+    // CLI, Editor, sign in, license. Git LFS and the Hub stand alone.
+    let steps: Vec<(&str, Option<&str>, Vec<&str>)> = m
+        .requires
+        .iter()
+        .map(|r| {
+            (
+                r.id.as_str(),
+                r.action.as_deref(),
+                r.after.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("unity-cli", None, vec![]),
+            (
+                "unity-editor",
+                Some("Install Unity Editor"),
+                vec!["unity-cli"]
+            ),
+            (
+                "unity-account",
+                Some("Sign in to Unity"),
+                vec!["unity-editor"]
+            ),
+            (
+                "unity-license",
+                Some("Get a free license"),
+                vec!["unity-account"]
+            ),
+            ("git-lfs", None, vec![]),
+            ("unity-hub", None, vec![]),
+        ]
+    );
+    assert!(
+        m.requires[5].label.contains("optional"),
+        "{}",
+        m.requires[5].label
+    );
+    // The Editor, account and license checks have a script for each shell
+    // (the subcommand after it), and the installs run the matching one.
+    for (r, check, install) in [
+        (&m.requires[1], "check", "install"),
+        (&m.requires[2], "auth-check", "auth-login"),
+        (&m.requires[3], "license-check", "license-activate"),
+    ] {
+        let checks = r.checks();
+        assert_eq!(checks.len(), 2, "{}", r.id);
+        for script in ["scripts/unity.ps1", "scripts/unity.sh"] {
+            assert!(unity.dir.join(script).is_file(), "{script}");
+            assert!(
+                checks.iter().any(|c| matches!(
+                    c,
+                    Check::Command(argv) if argv.ends_with(&[script.to_string(), check.to_string()])
+                )),
+                "{} {script} {check}",
+                r.id
+            );
+        }
+        assert_eq!(
+            r.install.for_os("windows"),
+            Some(format!("& ./scripts/unity.ps1 {install}").as_str()),
+            "{}",
+            r.id
         );
+        for os in ["macos", "linux"] {
+            assert_eq!(
+                r.install.for_os(os),
+                Some(format!("sh scripts/unity.sh {install}").as_str()),
+                "{} on {os}",
+                r.id
+            );
+        }
     }
     for t in ["templates/unity.gitignore", "templates/unity.gitattributes"] {
         assert!(unity.dir.join(t).is_file(), "{t}");
