@@ -711,6 +711,7 @@ fn client_samples() -> Vec<ClientMsg> {
             trigger: ScheduleTrigger::Timer,
         },
         ClientMsg::ListScheduleRuns { id: "a1b2".into() },
+        ClientMsg::ListForeignSchedules,
     ]
 }
 
@@ -1896,6 +1897,30 @@ fn server_samples() -> Vec<ServerMsg> {
     v.push(ServerMsg::ScheduleRunFinished(Box::new(schedule_run(
         ScheduleRunStatus::Failed,
     ))));
+    v.push(ServerMsg::ForeignSchedules {
+        status: SchedulerStatus {
+            backend: "cron".into(),
+            problem: Some("the cron service isn't running".into()),
+        },
+        entries: vec![
+            ForeignSchedule {
+                when: "15 3 * * *".into(),
+                command: "/usr/bin/backup --all".into(),
+                source: "crontab".into(),
+                user: None,
+            },
+            ForeignSchedule {
+                when: "@reboot".into(),
+                command: "start".into(),
+                source: "/etc/cron.d/x".into(),
+                user: Some("root".into()),
+            },
+        ],
+    });
+    v.push(ServerMsg::ForeignSchedules {
+        status: SchedulerStatus::default(),
+        entries: Vec::new(),
+    });
     v.push(ServerMsg::Schedules(vec![ScheduleInfo {
         schedule: Schedule {
             cadence: Cadence::EveryHours(2),
@@ -2334,8 +2359,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_43() {
-    assert_eq!(PROTOCOL_VERSION, 43);
+fn protocol_version_is_44() {
+    assert_eq!(PROTOCOL_VERSION, 44);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

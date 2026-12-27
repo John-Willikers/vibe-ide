@@ -125,11 +125,13 @@ fn serve(state_dir: PathBuf) -> anyhow::Result<()> {
         .await?;
         // App updates are for the real daemon (~/.vibe): a development one
         // in another state dir (a dev GUI's ~/.vibe-dev) doesn't fetch them.
-        let server = if Config::default_state_dir().is_ok_and(|d| d == state_dir) {
+        let default_dir = Config::default_state_dir().is_ok_and(|d| d == state_dir);
+        let server = if default_dir {
             server.with_config_updates()
         } else {
             server
         };
+        let server = server.with_scheduler(vibed::schedules::os_backend(&state_dir, default_dir));
         eprintln!(
             "vibed {} listening on {} (pid {})",
             vibed::vibe_build_info().display(),

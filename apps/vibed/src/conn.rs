@@ -1188,6 +1188,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::RunScheduleNow { id, trigger } => {
             ServerMsg::ScheduleFired(Box::new(state.schedules.fire(&id, trigger)?))
         }
+        ClientMsg::ListForeignSchedules => {
+            let (status, entries) = state.schedules.foreign();
+            ServerMsg::ForeignSchedules { status, entries }
+        }
         ClientMsg::ListScheduleRuns { id } => ServerMsg::ScheduleRuns {
             runs: state.schedules.runs(&id)?,
             id,
