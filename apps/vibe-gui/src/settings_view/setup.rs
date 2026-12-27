@@ -416,9 +416,10 @@ impl SettingsView {
                             .bg(theme.accent.opacity(0.08))
                             .border_b_1()
                             .border_color(theme.border)
-                            .child(
-                                "1. Open the sign-in page and sign in.  2. Copy the code it shows.  3. Click the terminal below and paste it (Ctrl+Shift+V), then press Enter.",
-                            ),
+                            .child(format!(
+                                "1. Open the sign-in page and sign in.  2. Copy the code it shows.  3. Click the terminal below and paste it ({}), then press Enter.",
+                                paste_shortcut()
+                            )),
                     )
                 })
                 .child(div().h(px(340.)).w_full().bg(theme.background).child(view))
@@ -769,6 +770,17 @@ impl SettingsView {
             )
             .child(body)
             .into_any_element()
+    }
+}
+
+/// How to paste into a terminal on this OS.
+fn paste_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd+V"
+    } else if cfg!(target_os = "windows") {
+        "Ctrl+V or right-click"
+    } else {
+        "Ctrl+Shift+V"
     }
 }
 

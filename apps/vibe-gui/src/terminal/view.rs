@@ -558,6 +558,11 @@ impl TerminalView {
     }
 
     fn clipboard_from_program(&mut self, text: String, cx: &mut Context<Self>) {
+        log::debug!(
+            "session {}: OSC 52 copy of {} bytes from the program",
+            self.session_id,
+            text.len()
+        );
         if text.len() > CLIPBOARD_LIMIT {
             log::warn!("ignored an OSC 52 copy of {} bytes", text.len());
             return;
@@ -997,12 +1002,14 @@ impl TerminalView {
             mods,
             self.model.mode(),
             self.model.has_selection(),
+            keys::WINDOWS_KEYS,
         );
         if self.config.cursor_blink {
             self.restart_blink(cx);
         }
         match action {
             KeyAction::Copy => self.copy_selection(cx),
+            KeyAction::CopyAndClear => self.copy_and_clear(cx),
             KeyAction::Paste => self.paste_clipboard(cx),
             KeyAction::Send(bytes) => self.send_input(bytes, cx),
             // The platform input handler delivers the text.
@@ -1013,9 +1020,23 @@ impl TerminalView {
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.model.selection_text() {
+        let text = self.model.selection_text();
+        log::debug!(
+            "session {}: copy selection ({})",
+            self.session_id,
+            text.as_ref()
+                .map_or("no selection".to_string(), |t| format!("{} bytes", t.len()))
+        );
+        if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    /// Copy the selection, then drop it (Windows Terminal's Ctrl+C).
+    fn copy_and_clear(&mut self, cx: &mut Context<Self>) {
+        self.copy_selection(cx);
+        self.model.clear_selection();
+        cx.notify();
     }
 
     /// Paste `text` as if from the clipboard (bracketed when the program
@@ -1038,7 +1059,17 @@ impl TerminalView {
     }
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+        let text = cx.read_from_clipboard().and_then(|i| i.text());
+        log::debug!(
+            "session {}: paste ({})",
+            self.session_id,
+            text.as_ref()
+                .map_or("no text on the clipboard".to_string(), |t| format!(
+                    "{} bytes",
+                    t.len()
+                ))
+        );
+        if let Some(text) = text {
             self.paste_text(&text, cx);
         }
     }
@@ -1151,6 +1182,13 @@ impl TerminalView {
                     self.paste_text(&text, cx);
                 }
             }
+            MouseButton::Right => {
+                match keys::right_click(self.model.has_selection(), keys::WINDOWS_KEYS) {
+                    Some(KeyAction::CopyAndClear) => self.copy_and_clear(cx),
+                    Some(KeyAction::Paste) => self.paste_clipboard(cx),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1194,7 +1232,15 @@ impl TerminalView {
         let cell = self.cell_of(ev.position);
         if self.mouse.selecting {
             self.mouse.selecting = false;
-            if let Some(text) = self.model.selection_text() {
+            let text = self.model.selection_text();
+            log::debug!(
+                "session {}: selection ended ({}, copy on select {})",
+                self.session_id,
+                text.as_ref()
+                    .map_or("empty".to_string(), |t| format!("{} bytes", t.len())),
+                self.config.copy_on_select
+            );
+            if let Some(text) = text {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 cx.write_to_primary(ClipboardItem::new_string(text.clone()));
                 if self.config.copy_on_select {
@@ -1205,7 +1251,11 @@ impl TerminalView {
             return;
         }
         if let Some(button) = self.mouse.reported.take() {
-            self.report_mouse(MouseEventKind::Release, button, cell, &ev.modifiers, cx);
+            let sent = self.report_mouse(MouseEventKind::Release, button, cell, &ev.modifiers, cx);
+            log::debug!(
+                "session {}: mouse release reported to the program ({button:?}, sent {sent})",
+                self.session_id
+            );
         }
     }
 
