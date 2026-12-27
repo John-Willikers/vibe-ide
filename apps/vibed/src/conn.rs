@@ -1169,6 +1169,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::SendFeedback { session_id } => {
             ServerMsg::Feedback(Box::new(crate::feedback::send(state, &session_id)?))
         }
+        ClientMsg::AttachFeedbackLogs { .. } | ClientMsg::DetachFeedbackLogs { .. } => {
+            return Err(crate::plans::PlanFail::new(
+                vibe_proto::ErrorCode::NotImplemented,
+                "including logs is not supported yet",
+            )
+            .into());
+        }
         ClientMsg::ListIssues {
             project_id,
             refresh,

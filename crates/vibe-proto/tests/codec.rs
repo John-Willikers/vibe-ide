@@ -675,6 +675,15 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::GetFeedback { session_id: sid() },
         ClientMsg::SendFeedback { session_id: sid() },
+        ClientMsg::AttachFeedbackLogs {
+            session_id: sid(),
+            gui_log: Some("[INFO vibe_gui] connected to ~\n".into()),
+        },
+        ClientMsg::AttachFeedbackLogs {
+            session_id: sid(),
+            gui_log: None,
+        },
+        ClientMsg::DetachFeedbackLogs { session_id: sid() },
     ]
 }
 
@@ -1608,6 +1617,7 @@ fn server_samples() -> Vec<ServerMsg> {
         proposal: None,
         issue: None,
         sent: None,
+        logs: None,
     })));
     v.push(ServerMsg::FeedbackUpdated(Box::new(FeedbackReport {
         session_id: sid(),
@@ -1625,6 +1635,10 @@ fn server_samples() -> Vec<ServerMsg> {
         sent: Some(FeedbackSent {
             number: 7,
             url: "https://github.com/John-Willikers/vibe-ide/issues/7".into(),
+        }),
+        logs: Some(FeedbackLogs {
+            gui_lines: 0,
+            vibed_lines: 300,
         }),
     })));
     v.push(ServerMsg::ClaudeProfileApplied(Box::new(
@@ -2208,8 +2222,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_41() {
-    assert_eq!(PROTOCOL_VERSION, 41);
+fn protocol_version_is_42() {
+    assert_eq!(PROTOCOL_VERSION, 42);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

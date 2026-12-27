@@ -6,8 +6,8 @@
 # usage: scripts/feedback-shot.sh [OUT_DIR]     (default: ./shots/feedback)
 #
 # Shots: the first message's composer, waiting for a draft, the draft
-# (dark and light), Send in flight, a logged-out gh error and the sent
-# state.
+# (dark and light), Send in flight, a logged-out gh error, the sent
+# state and a draft with logs included.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -58,3 +58,4 @@ shot draft light 04-draft-light.png
 shot sending dark 05-sending.png
 shot error dark 06-logged-out.png
 shot sent dark 07-sent.png
+shot logs dark 08-logs.png

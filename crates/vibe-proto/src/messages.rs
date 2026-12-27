@@ -928,6 +928,25 @@ pub enum ClientMsg {
     SendFeedback {
         session_id: String,
     },
+    /// "Include logs" ticked on a Feedback report (protocol 42): the
+    /// daemon writes the redacted tails of the GUI's log (`gui_log`,
+    /// already tail-cut and redacted with [`crate::redact`] by the GUI;
+    /// `None` when it logs to stderr) and of its own `vibed.log` into the
+    /// session's `logs.txt`, and tells Claude it may quote from them.
+    /// Again to refresh them. Replies [`ServerMsg::Feedback`] (also
+    /// pushed) with [`FeedbackReport::logs`] set; refused (`Conflict`)
+    /// once sent.
+    AttachFeedbackLogs {
+        session_id: String,
+        gui_log: Option<String>,
+    },
+    /// "Include logs" unticked (protocol 42): `logs.txt` is deleted and
+    /// the proposal loses its `## Logs` section. Replies
+    /// [`ServerMsg::Feedback`] (also pushed); refused (`Conflict`) once
+    /// sent.
+    DetachFeedbackLogs {
+        session_id: String,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -2207,6 +2226,18 @@ pub struct FeedbackReport {
     pub issue: Option<FeedbackIssue>,
     /// Set once filed: Send is refused after that.
     pub sent: Option<FeedbackSent>,
+    /// Logs attached ("Include logs", protocol 42); `None` when off.
+    pub logs: Option<FeedbackLogs>,
+}
+
+/// The redacted log tails attached to a Feedback report, for Claude to
+/// quote from (see [`ClientMsg::AttachFeedbackLogs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackLogs {
+    /// Lines of the GUI's log (0 when it sent none).
+    pub gui_lines: u32,
+    /// Lines of `vibed.log` (0 when there is none).
+    pub vibed_lines: u32,
 }
 
 /// An idea waiting in a project's inbox.

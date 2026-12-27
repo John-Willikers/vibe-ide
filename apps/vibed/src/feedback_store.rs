@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vibe_proto::{
-    FeedbackEnvironment, FeedbackIssue, FeedbackKind, FeedbackProposal, FeedbackReport,
-    FeedbackSent,
+    FeedbackEnvironment, FeedbackIssue, FeedbackKind, FeedbackLogs, FeedbackProposal,
+    FeedbackReport, FeedbackSent,
 };
 
 /// The report's file in the session's folder.
@@ -44,6 +44,9 @@ pub struct ReportFile {
     pub proposal: Option<FeedbackProposal>,
     #[serde(default)]
     pub sent: Option<FeedbackSent>,
+    /// Set while `logs.txt` is attached ("Include logs").
+    #[serde(default)]
+    pub logs: Option<FeedbackLogs>,
 }
 
 /// One session's report folder.
@@ -155,6 +158,7 @@ pub fn report_of(
         environment,
         proposal: file.proposal.clone(),
         sent: file.sent.clone(),
+        logs: file.logs.clone(),
     }
 }
 
