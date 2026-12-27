@@ -81,6 +81,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The GUI without the webview (the "Open in browser" fallback), so
+      # those cfg branches keep compiling.
+      - run: cargo clippy -p vibe-gui --no-default-features --all-targets -- -D warnings
       - run: cargo test --workspace
       # Local Whisper end to end: download tiny.en (cached, hash-checked)
       # and transcribe a speech clip with the whisper.cpp built here.

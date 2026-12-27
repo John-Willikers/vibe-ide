@@ -176,3 +176,5 @@ target/release/vibe-gui            # local mode
 On Linux, gpui needs some system libraries. Debian/Ubuntu: `sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev libasound2-dev libx11-xcb-dev libxcb-xkb-dev libwebkit2gtk-4.1-dev`.
 
 `libwebkit2gtk-4.1-dev` is for the HTML viewer's embedded webview (the `webview` feature, on by default; at run time it needs `libwebkit2gtk-4.1-0` and an X11 or XWayland session). Distributions without WebKitGTK 4.1, like Ubuntu 20.04, build without it: `cargo build -p vibe-gui --no-default-features` (pages then open in the browser), or build with it in Docker: `scripts/webview-docker.sh build -p vibe-gui`.
+
+With the `webview` feature on, the Linux GUI runs under X11 (XWayland on a Wayland desktop) whenever `DISPLAY` is set, because WebKitGTK can only be embedded in an X11 window. Set `VIBE_WAYLAND=1` to stay on Wayland; HTML pages then show an "Open in browser" button instead.
