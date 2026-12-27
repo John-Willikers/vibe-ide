@@ -1,6 +1,9 @@
 //! The center pane: the selected session, an open file (see [`super::editor`]),
-//! a diff (one changed file or "All changes"), an image (before / after) or
-//! the session's Plan tab (see [`crate::plan_tab`]).
+//! a diff (one changed file or "All changes"), an image (before / after),
+//! the session's Plan tab (see [`crate::plan_tab`]) or its Agents tab (see
+//! [`crate::chat::AgentsView`]).
+
+use vibe_proto::ViewMode;
 
 use gpui::prelude::*;
 use gpui::{
@@ -14,6 +17,7 @@ use gpui_component::{
 };
 use vibe_proto::FileScope;
 
+use crate::chat::AgentsView;
 use crate::diff_view::{
     self, DiffTarget, DiffView, DiffViewEvent, ImageSource, ImageView, ImageViewEvent,
 };
@@ -88,12 +92,15 @@ pub(super) enum Center {
     Image(Entity<ImageView>),
     /// The selected session's live plan (sessions started from issues).
     Plan(Entity<PlanTabView>),
+    /// The selected chat session's sub-agents.
+    Agents(Entity<AgentsView>),
 }
 
 /// Which file tab (row 2) the center shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ActiveTab {
     Plan,
+    Agents,
     All,
     File(String),
 }
@@ -112,6 +119,7 @@ impl Workspace {
                 FileScope::Project { .. } => None,
             },
             Center::Plan(v) => Some(v.read(cx).session_id().to_string()),
+            Center::Agents(v) => Some(v.read(cx).session_id(cx).to_string()),
             Center::Session => None,
         }
     }
@@ -128,6 +136,7 @@ impl Workspace {
                 ImageSource::File { .. } => None,
             },
             Center::Plan(_) => Some(ActiveTab::Plan),
+            Center::Agents(_) => Some(ActiveTab::Agents),
             _ => None,
         }
     }
@@ -241,6 +250,45 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `(running, total)` sub-agents of chat session `id`, for its Agents
+    /// tab: `None` (no tab) for a session in its console or that launched
+    /// none yet.
+    pub(super) fn agent_counts(&self, id: &str, cx: &gpui::App) -> Option<(usize, usize)> {
+        let view = self.session_views.get(id)?.read(cx);
+        let chat_only = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| crate::logic::agents::is_chat_only(&self.agents, &s.agent));
+        if !chat_only && view.view_mode() != ViewMode::Chat {
+            return None;
+        }
+        view.chat().read(cx).agent_counts()
+    }
+
+    /// The Agents tab of the selected chat session.
+    pub(super) fn open_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(chat) = self
+            .session_views
+            .get(&id)
+            .map(|v| v.read(cx).chat().clone())
+        else {
+            return;
+        };
+        self.follow_user_moved(None, cx);
+        if let Center::Agents(v) = &self.center
+            && v.read(cx).session_id(cx) == id
+        {
+            return;
+        }
+        let view = cx.new(|cx| AgentsView::new(chat, cx));
+        self.center = Center::Agents(view);
+        cx.notify();
+    }
+
     /// The image viewer for `source`; false (nothing opened) when its path
     /// isn't an image.
     pub(super) fn open_image(
@@ -339,6 +387,7 @@ impl Workspace {
             Center::Diff(v) => return v.clone().into_any_element(),
             Center::Image(v) => return v.clone().into_any_element(),
             Center::Plan(v) => return v.clone().into_any_element(),
+            Center::Agents(v) => return v.clone().into_any_element(),
             Center::Session => {}
         }
         let theme = cx.theme();

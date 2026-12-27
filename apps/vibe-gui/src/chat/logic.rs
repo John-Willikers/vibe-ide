@@ -1,9 +1,9 @@
-//! Small pure rules of the chat view: footer labels, composer decisions
-//! and the Console/Chat switch state.
+//! Small pure rules of the chat view: footer labels, composer decisions,
+//! the Agents tab's labels and the Console/Chat switch state.
 
 use std::time::{Duration, Instant};
 
-use vibe_proto::{TurnResult, ViewMode};
+use vibe_proto::{ChatEvent, TurnResult, ViewMode};
 
 // ---- footer labels -----------------------------------------------------------
 
@@ -20,6 +20,52 @@ pub fn duration_label(ms: u64) -> String {
         return format!("{}m {:02}s", secs / 60, secs % 60);
     }
     format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+}
+
+// ---- Agents tab ----------------------------------------------------------------
+
+/// How long a sub-agent has run (`now_ms`: unix ms) or ran, if known.
+pub fn agent_elapsed_ms(row: &super::model::AgentRow, now_ms: u64) -> Option<u64> {
+    match row.state {
+        super::model::AgentState::Running => row.started_at_ms.map(|s| now_ms.saturating_sub(s)),
+        _ => row.duration_ms,
+    }
+}
+
+/// `e` may change how many sub-agents run (the Agents tab's label): a
+/// new `Task`/`Agent` call, a lifecycle event, a result or a turn's end.
+pub fn changes_agent_count(e: &ChatEvent) -> bool {
+    match e {
+        ChatEvent::ToolUse { name, .. } => matches!(name.as_str(), "Task" | "Agent"),
+        ChatEvent::ToolResult {
+            parent_tool_use_id, ..
+        } => parent_tool_use_id.is_none(),
+        ChatEvent::AgentStarted { .. }
+        | ChatEvent::AgentFinished { .. }
+        | ChatEvent::TurnResult(_)
+        | ChatEvent::Error { .. } => true,
+        _ => false,
+    }
+}
+
+/// A ticking elapsed time: whole seconds (`7s`), then as
+/// [`duration_label`] (`2m 05s`).
+pub fn elapsed_label(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{}s", ms / 1_000)
+    } else {
+        duration_label(ms)
+    }
+}
+
+/// The Agents tab's tooltip: `2 running, 3 finished`.
+pub fn agents_tab_tip(running: usize, total: usize) -> String {
+    let done = total.saturating_sub(running);
+    match (running, done) {
+        (0, d) => format!("{d} sub-agent{} finished", if d == 1 { "" } else { "s" }),
+        (r, 0) => format!("{r} sub-agent{} running", if r == 1 { "" } else { "s" }),
+        (r, d) => format!("{r} running, {d} finished"),
+    }
 }
 
 /// `950`, `12.4k`, `1.2M`.
@@ -391,6 +437,48 @@ mod tests {
         assert!(!insecure_remote_http("http://127.0.0.1:9000/v1"));
         assert!(!insecure_remote_http("http://[::1]:9000/v1"));
         assert!(!insecure_remote_http("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn agent_labels() {
+        use super::super::model::{AgentRow, AgentState};
+        let mut row = AgentRow {
+            tool_use_id: "t".into(),
+            agent_id: String::new(),
+            kind: "Explore".into(),
+            description: String::new(),
+            background: false,
+            state: AgentState::Running,
+            steps: 0,
+            activity: None,
+            started_at_ms: Some(10_000),
+            duration_ms: None,
+        };
+        assert_eq!(agent_elapsed_ms(&row, 17_500), Some(7_500));
+        // A client clock behind the daemon's.
+        assert_eq!(agent_elapsed_ms(&row, 9_000), Some(0));
+        row.state = AgentState::Done;
+        assert_eq!(agent_elapsed_ms(&row, 17_500), None);
+        row.duration_ms = Some(20_000);
+        assert_eq!(agent_elapsed_ms(&row, 17_500), Some(20_000));
+        assert_eq!(elapsed_label(7_500), "7s");
+        assert_eq!(elapsed_label(125_000), "2m 05s");
+        assert_eq!(agents_tab_tip(2, 2), "2 sub-agents running");
+        assert_eq!(agents_tab_tip(0, 1), "1 sub-agent finished");
+        assert_eq!(agents_tab_tip(1, 4), "1 running, 3 finished");
+        let tool = |name: &str| ChatEvent::ToolUse {
+            id: "m".into(),
+            tool_use_id: "t".into(),
+            name: name.into(),
+            input_json: "{}".into(),
+            parent_tool_use_id: None,
+        };
+        assert!(changes_agent_count(&tool("Agent")));
+        assert!(!changes_agent_count(&tool("Bash")));
+        assert!(!changes_agent_count(&ChatEvent::TextDelta {
+            id: "m".into(),
+            text: "x".into(),
+        }));
     }
 
     #[test]

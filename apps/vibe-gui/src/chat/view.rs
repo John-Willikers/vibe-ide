@@ -110,6 +110,8 @@ pub struct ChatView {
     pub(super) permissions: Vec<super::permissions::PendingAsk>,
     /// The session has a console to switch to (not Plan threads, spikes).
     pub(super) has_console: bool,
+    /// The Agents tab's list / open thread.
+    pub(super) agents: super::agents::AgentsState,
     pub(super) focus: FocusHandle,
     pub(super) _subs: Vec<Subscription>,
     pub(super) _tasks: Vec<Task<()>>,
@@ -189,6 +191,7 @@ impl ChatView {
             switch_after_turn: false,
             permissions: Vec::new(),
             has_console: true,
+            agents: Default::default(),
             focus: cx.focus_handle(),
             _subs: vec![sub],
             _tasks: Vec::new(),

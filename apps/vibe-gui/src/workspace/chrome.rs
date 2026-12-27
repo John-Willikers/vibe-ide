@@ -492,8 +492,12 @@ impl Workspace {
                 .pl_1()
                 .child(self.render_follow_toggle(cx)),
         );
+        // Children of the row before the first file tab (the "+N more" chip
+        // counts by position).
+        let mut lead = 0;
         // A session started from issues: its live plan, first.
         if !s.issues.is_empty() {
+            lead += 2;
             let active = active_tab == Some(ActiveTab::Plan);
             row = row
                 .child(
@@ -524,6 +528,59 @@ impl Workspace {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child("Plan"),
                         ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .mx_1()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .bg(theme.border),
+                );
+        }
+        // A chat session's sub-agents, once it launched one: the running
+        // count on the tab.
+        if let Some((running, total)) = self.agent_counts(&s.id, cx) {
+            lead += 2;
+            let active = active_tab == Some(ActiveTab::Agents);
+            let tip: SharedString = crate::chat::logic::agents_tab_tip(running, total).into();
+            row = row
+                .child(
+                    h_flex()
+                        .id("file-tab-agents")
+                        .flex_shrink_0()
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(active, |el| el.bg(theme.secondary_active))
+                        .when(!active, |el| el.hover(|st| st.bg(theme.secondary_hover)))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_agents(cx)))
+                        .child(
+                            Icon::new(Lucide::Bot)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.foreground)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Agents"),
+                        )
+                        .when(running > 0, |el| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_md()
+                                    .bg(theme.info.opacity(0.18))
+                                    .text_color(theme.info)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(running.to_string()),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -594,8 +651,9 @@ impl Workspace {
                 .h(px(16.))
                 .bg(theme.border),
         );
-        // The row's children before the first file tab (Plan, All, dividers).
-        let first_file = if s.issues.is_empty() { 2 } else { 4 };
+        // The row's children before the first file tab (Plan, Agents, All,
+        // dividers).
+        let first_file = lead + 2;
         let tab_files = self.tab_files(s);
         let tab_files_len = tab_files.len();
         let hidden = self.clipped_file_tabs(first_file, tab_files.len());

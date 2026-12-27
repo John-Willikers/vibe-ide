@@ -19,7 +19,9 @@ use gpui_kit_assets::IconName as Lucide;
 use super::ChatView;
 use super::ChatViewEvent;
 use super::logic;
-use super::model::{AssistantMsg, Part, Row, ToolCall, Transcript, TurnFooter, UserMsg};
+use super::model::{
+    AgentState, AssistantMsg, Part, Row, ToolCall, Transcript, TurnFooter, UserMsg,
+};
 use super::tools::{self, ToolKind};
 use crate::workspace::mono;
 
@@ -262,7 +264,7 @@ impl ChatView {
     }
 
     /// A message's parts (text, thinking, tools), plus the streaming dot.
-    fn render_message_body(
+    pub(super) fn render_message_body(
         &self,
         t: &Transcript,
         m: &AssistantMsg,
@@ -435,7 +437,11 @@ impl ChatView {
         let key: SharedString = format!("tool:{}", call.id).into();
         let open = self.expanded.contains(&key);
         let row = call.row;
+        // A background agent's call answers at once: it runs until it says so.
+        let agent_running =
+            s.kind == ToolKind::Agent && t.agent_state(&call.id) == AgentState::Running;
         let (status, status_tip): (AnyElement, &str) = match (&call.result, call.abandoned) {
+            _ if agent_running => (Spinner::new().small().into_any_element(), "Running"),
             (Some(r), _) if r.is_error => (
                 Icon::new(IconName::CircleX)
                     .small()
@@ -706,7 +712,7 @@ impl ChatView {
         let open = self.expanded.contains(&key);
         let steps = t.sub_steps(&call.id);
         let row = call.row;
-        let running = call.is_running();
+        let running = t.agent_state(&call.id) == AgentState::Running;
         let k = key.clone();
         let toggle = h_flex()
             .id(key.clone())
