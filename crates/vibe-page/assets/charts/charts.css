@@ -1,1 +1,71 @@
-/* charts module: filled by its own issue (components and motion: #154, charts: #155). */
+/* Vibe page kit, charts module: <v-chart>, <table data-chart> and
+   <v-spark>. charts.js draws the SVG; without it the table shows as is.
+   Series colours: accent first, then a fixed palette from the theme. */
+
+v-chart { display: block; margin: 1.6rem 0; }
+v-chart > :last-child { margin-bottom: 0; }
+.v-chart-title { font-weight: 650; font-size: 1rem; margin: 0 0 .6rem; color: var(--v-fg); }
+.v-chart-figure {
+  padding: 14px 14px 10px;
+  border: 1px solid var(--v-border);
+  border-radius: var(--v-radius);
+  background: var(--v-surface);
+}
+.v-chart-plot { position: relative; min-height: 80px; }
+.v-chart-plot > svg { display: block; overflow: visible; font: 12px var(--v-font); }
+.v-chart-data > .v-table-wrap { margin: 0; }
+.v-chart-data[hidden], .v-chart-figure[hidden] { display: none; }
+
+/* Palette: series n gets .v-sn, which sets --c. */
+.v-s0 { --c: var(--v-accent); }
+.v-s1 { --c: var(--v-ok); }
+.v-s2 { --c: var(--v-warn); }
+.v-s3 { --c: var(--v-info); }
+.v-s4 { --c: var(--v-bad); }
+.v-s5 { --c: color-mix(in srgb, var(--v-accent) 45%, var(--v-ok)); }
+.v-s6 { --c: color-mix(in srgb, var(--v-bad) 55%, var(--v-accent)); }
+.v-s7 { --c: var(--v-muted); }
+
+/* Axes. */
+v-chart .v-grid { stroke: var(--v-border); stroke-dasharray: 2 3; }
+v-chart .v-axis { stroke: var(--v-border-strong); }
+v-chart .v-tick { fill: var(--v-muted); font-variant-numeric: tabular-nums; }
+v-chart .v-total { fill: var(--v-fg); font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* Marks. */
+v-chart .v-bar { fill: var(--c); }
+v-chart .v-line { fill: none; stroke: var(--c); stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
+v-chart .v-area { fill: var(--c); fill-opacity: .16; stroke: none; }
+v-chart .v-dot { fill: var(--v-surface); stroke: var(--c); stroke-width: 2; }
+v-chart .v-point { fill: var(--c); fill-opacity: .75; stroke: var(--v-surface); stroke-width: 1; }
+v-chart .v-slice { fill: var(--c); stroke: var(--v-surface); stroke-width: 2; stroke-linejoin: round; }
+
+/* Toggle under the chart. */
+.v-chart-bar { display: flex; justify-content: flex-end; margin: .4rem 0; }
+.v-chart-toggle {
+  font: inherit;
+  font-size: .8rem;
+  color: var(--v-muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: .15rem .7rem;
+  cursor: pointer;
+  transition: color var(--v-fast) var(--v-ease), background-color var(--v-fast) var(--v-ease);
+}
+.v-chart-toggle:hover { color: var(--v-fg); background: var(--v-hover); }
+.v-chart-toggle:focus-visible { outline: 2px solid var(--v-accent); outline-offset: 1px; }
+
+/* Sparklines: inline, the size of a word; tone sets the colour. */
+v-spark { display: inline-block; width: 5em; height: 1.25em; vertical-align: -.25em; color: var(--v-tone); }
+v-spark > svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.v-spark-line { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.v-spark-fill { fill: currentColor; fill-opacity: .14; }
+.v-spark-dot { fill: currentColor; }
+.v-spark-bar { fill: currentColor; }
+
+@media print {
+  .v-chart-figure { break-inside: avoid; }
+  .v-chart-figure[hidden], .v-chart-data[hidden] { display: block; }
+  .v-chart-bar { display: none; }
+}

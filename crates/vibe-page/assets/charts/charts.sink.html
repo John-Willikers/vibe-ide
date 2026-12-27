@@ -1,0 +1,144 @@
+<h2 id="charts">Charts</h2>
+<p>Every chart is drawn from an ordinary table: the first column holds the labels, every other column is a series. The table stays one click away under <strong>Show data</strong>. Hover a bar or a point for its values.</p>
+
+<v-chart type="bar" title="Issues per week" height="260">
+<table>
+<thead><tr><th>Week</th><th>Opened</th><th>Closed</th></tr></thead>
+<tbody>
+<tr><td>W45</td><td>14</td><td>9</td></tr>
+<tr><td>W46</td><td>18</td><td>15</td></tr>
+<tr><td>W47</td><td>11</td><td>16</td></tr>
+<tr><td>W48</td><td>22</td><td>19</td></tr>
+<tr><td>W49</td><td>17</td><td>21</td></tr>
+<tr><td>W50</td><td>9</td><td>13</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="hbar" title="Slowest CI jobs">
+<table>
+<thead><tr><th>Job</th><th>Median</th></tr></thead>
+<tbody>
+<tr><td>windows-build</td><td>14m 20s</td></tr>
+<tr><td>macos-build</td><td>11m 5s</td></tr>
+<tr><td>linux-build</td><td>7m 40s</td></tr>
+<tr><td>clippy</td><td>4m 10s</td></tr>
+<tr><td>fmt</td><td>35s</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="stacked" title="Monthly cost by service">
+<table>
+<thead><tr><th>Month</th><th>Compute</th><th>Storage</th><th>Network</th></tr></thead>
+<tbody>
+<tr><td>Jul</td><td>$1,240</td><td>$310</td><td>$120</td></tr>
+<tr><td>Aug</td><td>$1,380</td><td>$330</td><td>$140</td></tr>
+<tr><td>Sep</td><td>$1,150</td><td>$345</td><td>$160</td></tr>
+<tr><td>Oct</td><td>$1,620</td><td>$360</td><td>$155</td></tr>
+<tr><td>Nov</td><td>$1,710</td><td>$390</td><td>$180</td></tr>
+<tr><td>Dec</td><td>$1,540</td><td>$410</td><td>$175</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="line" title="Daily active sessions" unit="sessions">
+<table>
+<thead><tr><th>Day</th><th>Linux</th><th>Windows</th></tr></thead>
+<tbody>
+<tr><td>2026-12-14</td><td>42</td><td>31</td></tr>
+<tr><td>2026-12-15</td><td>48</td><td>35</td></tr>
+<tr><td>2026-12-16</td><td>45</td><td>40</td></tr>
+<tr><td>2026-12-17</td><td>53</td><td>38</td></tr>
+<tr><td>2026-12-18</td><td>61</td><td>44</td></tr>
+<tr><td>2026-12-19</td><td>39</td><td>29</td></tr>
+<tr><td>2026-12-20</td><td>36</td><td>27</td></tr>
+<tr><td>2026-12-21</td><td>58</td><td>47</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="area" title="Build cache size" height="220">
+<table>
+<thead><tr><th>Week</th><th>Cache</th></tr></thead>
+<tbody>
+<tr><td>2026-11-02</td><td>3.1 GB</td></tr>
+<tr><td>2026-11-09</td><td>4.6 GB</td></tr>
+<tr><td>2026-11-16</td><td>5.2 GB</td></tr>
+<tr><td>2026-11-23</td><td>2.4 GB</td></tr>
+<tr><td>2026-11-30</td><td>3.8 GB</td></tr>
+<tr><td>2026-12-07</td><td>6.1 GB</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="pie" title="Tokens by model">
+<table>
+<thead><tr><th>Model</th><th>Share</th></tr></thead>
+<tbody>
+<tr><td>Opus</td><td>58%</td></tr>
+<tr><td>Sonnet</td><td>31%</td></tr>
+<tr><td>Haiku</td><td>11%</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="donut" title="Where the time goes" unit="h">
+<table>
+<thead><tr><th>Activity</th><th>Hours</th></tr></thead>
+<tbody>
+<tr><td>Building</td><td>14</td></tr>
+<tr><td>Reviewing</td><td>6</td></tr>
+<tr><td>Testing</td><td>9</td></tr>
+<tr><td>Meetings</td><td>3</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<v-chart type="scatter" title="Crate size against build time">
+<table>
+<thead><tr><th>Crate</th><th>Lines</th><th>Build</th></tr></thead>
+<tbody>
+<tr><td>vibe-proto</td><td>4,200</td><td>9 s</td></tr>
+<tr><td>vibe-page</td><td>2,900</td><td>6 s</td></tr>
+<tr><td>vibed</td><td>31,000</td><td>48 s</td></tr>
+<tr><td>vibe-gui</td><td>58,000</td><td>1m 32s</td></tr>
+<tr><td>vibe-plugin</td><td>6,500</td><td>12 s</td></tr>
+<tr><td>vibe-cli</td><td>3,100</td><td>8 s</td></tr>
+</tbody>
+</table>
+</v-chart>
+
+<h3>Shorthand and sparklines</h3>
+<p>A table with <code>data-chart</code> charts itself:</p>
+<table data-chart="line">
+<thead><tr><th>Time</th><th>p95</th></tr></thead>
+<tbody>
+<tr><td>09:00</td><td>120 ms</td></tr>
+<tr><td>10:00</td><td>135 ms</td></tr>
+<tr><td>11:00</td><td>180 ms</td></tr>
+<tr><td>12:00</td><td>150 ms</td></tr>
+<tr><td>13:00</td><td>110 ms</td></tr>
+</tbody>
+</table>
+<p>Sparklines sit in a sentence <v-spark values="3,5,2,8,6,9,7"></v-spark> or in a cell:</p>
+<table>
+<thead><tr><th>Service</th><th>Requests</th><th>Trend</th></tr></thead>
+<tbody>
+<tr><td>api</td><td>1,284,113</td><td><v-spark values="5,6,6,8,7,9,11" tone="ok"></v-spark></td></tr>
+<tr><td>search</td><td>410,775</td><td><v-spark values="9,8,8,6,7,4,3" tone="bad"></v-spark></td></tr>
+<tr><td>billing</td><td>55,201</td><td><v-spark type="bar" values="2,4,3,5,4,6,5"></v-spark></td></tr>
+</tbody>
+</table>
+
+<h3>Bad data</h3>
+<p>A table that isn't numbers stays a table, with a note:</p>
+<v-chart type="bar" title="Service status">
+<table>
+<thead><tr><th>Service</th><th>State</th></tr></thead>
+<tbody>
+<tr><td>api</td><td>healthy</td></tr>
+<tr><td>web</td><td>degraded</td></tr>
+</tbody>
+</table>
+</v-chart>
