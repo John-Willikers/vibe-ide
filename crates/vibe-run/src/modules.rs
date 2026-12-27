@@ -1062,10 +1062,7 @@ suggest = "web"
             path: "/".into(),
             label: Some("Game".into()),
         };
-        assert_eq!(
-            plan_in(&m, web, Shell::Posix).unwrap().ports,
-            [game.clone()]
-        );
+        assert_eq!(plan_in(&m, web, Shell::Posix).unwrap().ports, [game]);
         // The target's own replace them.
         let own = plan_in(
             &m,
