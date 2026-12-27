@@ -2,6 +2,10 @@
 
 <v-hero title="Components" eyebrow="Vibe page kit">
 A handful of <code>v-*</code> tags for everything plain HTML can't say: page headers, cards, stats, timelines, tabs and code.
+<v-badge tone="ok" variant="soft" pill>Stable</v-badge>
+<v-badge tone="info" variant="outline" pill>40 icons</v-badge>
+<v-button href="#page-and-layout">Take the tour</v-button>
+<v-button href="https://lucide.dev" variant="ghost">Icons by Lucide</v-button>
 </v-hero>
 
 <v-toc></v-toc>
@@ -28,4 +32,56 @@ A handful of <code>v-*</code> tags for everything plain HTML can't say: page hea
 </v-split>
 <v-divider></v-divider>
 <v-divider label="A labelled rule" tone="accent"></v-divider>
+</v-section>
+
+<v-section title="Small inline pieces" icon="star">
+<h3>Badges and pills</h3>
+<p><v-badge>Default</v-badge> <v-badge tone="ok" variant="solid">Solid</v-badge> <v-badge tone="warn">Soft</v-badge> <v-badge tone="bad" variant="outline">Outline</v-badge> <v-badge tone="info" variant="soft" pill>A pill</v-badge> <v-badge tone="muted" pill size="sm">small</v-badge> <v-badge tone="accent" variant="solid" pill size="lg"><v-icon name="rocket"></v-icon> Large</v-badge></p>
+<h3>Buttons</h3>
+<p><v-button href="#small-inline-pieces">Solid</v-button> <v-button href="#small-inline-pieces" tone="ok" variant="soft">Soft</v-button> <v-button href="#small-inline-pieces" tone="info" variant="ghost">Ghost</v-button> <v-button href="https://example.com" tone="bad" size="sm">Small, external</v-button></p>
+<h3>Deltas, avatars and tooltips</h3>
+<p>Revenue <v-delta value="+12%"></v-delta>, churn <v-delta value="-3.1%"></v-delta>, latency <v-delta value="+40 ms" invert></v-delta> (up is bad there), errors <v-delta value="0"></v-delta>.</p>
+<p><v-avatar name="Jane Doe"></v-avatar> <v-avatar name="Ravi Patel" tone="ok" size="lg"></v-avatar> <v-avatars><v-avatar name="Ana Lima"></v-avatar><v-avatar name="Bo Chen"></v-avatar><v-avatar name="Cy Twombly"></v-avatar><v-avatar name="Dee Snider"></v-avatar></v-avatars> and a <v-tooltip tip="Tooltips show on hover and on keyboard focus.">word with a tooltip</v-tooltip>.</p>
+<h3>Icons</h3>
+<p><v-badge tone="muted" variant="outline"><v-icon name="check" size="lg" tone="accent"></v-icon> check</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="x" size="lg" tone="accent"></v-icon> x</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="alert" size="lg" tone="accent"></v-icon> alert</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="info" size="lg" tone="accent"></v-icon> info</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="star" size="lg" tone="accent"></v-icon> star</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="clock" size="lg" tone="accent"></v-icon> clock</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="calendar" size="lg" tone="accent"></v-icon> calendar</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="user" size="lg" tone="accent"></v-icon> user</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="users" size="lg" tone="accent"></v-icon> users</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="git-branch" size="lg" tone="accent"></v-icon> git-branch</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="git-commit" size="lg" tone="accent"></v-icon> git-commit</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="git-pull-request" size="lg" tone="accent"></v-icon> git-pull-request</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="bug" size="lg" tone="accent"></v-icon> bug</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="rocket" size="lg" tone="accent"></v-icon> rocket</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="zap" size="lg" tone="accent"></v-icon> zap</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="flame" size="lg" tone="accent"></v-icon> flame</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="chart" size="lg" tone="accent"></v-icon> chart</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="database" size="lg" tone="accent"></v-icon> database</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="server" size="lg" tone="accent"></v-icon> server</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="cloud" size="lg" tone="accent"></v-icon> cloud</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="lock" size="lg" tone="accent"></v-icon> lock</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="key" size="lg" tone="accent"></v-icon> key</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="file" size="lg" tone="accent"></v-icon> file</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="folder" size="lg" tone="accent"></v-icon> folder</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="link" size="lg" tone="accent"></v-icon> link</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="search" size="lg" tone="accent"></v-icon> search</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="settings" size="lg" tone="accent"></v-icon> settings</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="terminal" size="lg" tone="accent"></v-icon> terminal</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="code" size="lg" tone="accent"></v-icon> code</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="package" size="lg" tone="accent"></v-icon> package</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="cpu" size="lg" tone="accent"></v-icon> cpu</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="globe" size="lg" tone="accent"></v-icon> globe</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="mail" size="lg" tone="accent"></v-icon> mail</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="bell" size="lg" tone="accent"></v-icon> bell</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="heart" size="lg" tone="accent"></v-icon> heart</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="thumbs-up" size="lg" tone="accent"></v-icon> thumbs-up</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="trending-up" size="lg" tone="accent"></v-icon> trending-up</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="trending-down" size="lg" tone="accent"></v-icon> trending-down</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="arrow-right" size="lg" tone="accent"></v-icon> arrow-right</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="external" size="lg" tone="accent"></v-icon> external</v-badge></p>
+<p>An unknown name renders nothing: [<v-icon name="no-such-icon"></v-icon>].</p>
 </v-section>

@@ -149,7 +149,7 @@ mod tests {
             &Theme::dark(),
             "n",
         );
-        assert!(!page.contains("alert"));
+        assert!(!page.contains("alert("));
     }
 
     #[test]

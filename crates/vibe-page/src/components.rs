@@ -15,17 +15,32 @@ pub const TAGS: &[&str] = &[
     "v-split",
     "v-card",
     "v-divider",
+    // Small inline pieces.
+    "v-badge",
+    "v-icon",
+    "v-delta",
+    "v-avatar",
+    "v-avatars",
+    "v-tooltip",
+    "v-button",
 ];
 
 /// The attributes the module adds, per tag (`"*"`: every tag). `title` is
 /// already allowed everywhere by the base set.
 pub const ATTRIBUTES: &[(&str, &[&str])] = &[
+    ("*", &["size"]),
     ("v-hero", &["eyebrow"]),
     ("v-section", &["icon"]),
     ("v-grid", &["cols"]),
     ("v-split", &["ratio"]),
     ("v-card", &["icon", "href"]),
     ("v-divider", &["label"]),
+    ("v-badge", &["variant", "pill"]),
+    ("v-icon", &["name"]),
+    ("v-delta", &["value", "invert"]),
+    ("v-avatar", &["name"]),
+    ("v-tooltip", &["tip"]),
+    ("v-button", &["href", "variant"]),
 ];
 
 /// Markdown hook (registered in [`MODULES`](crate::MODULES)); passes the
