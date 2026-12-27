@@ -39,6 +39,7 @@ use crate::server::Push;
 
 #[cfg(unix)]
 pub mod cron;
+pub mod taskschd;
 
 /// The host's scheduler, which fires the schedules when neither the GUI
 /// nor `vibed` is running (by running `vibed schedule fire <id>`): cron on
