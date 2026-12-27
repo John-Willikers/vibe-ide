@@ -390,6 +390,51 @@ impl NotifyCenter {
     }
 }
 
+/// A project's 🔕 toggle (its card, the workspace header): `BellOff` in
+/// the warning colour while muted, a quiet `Bell` otherwise. `labelled`:
+/// "Muted" next to the icon while muted. `None` without a center, or
+/// before the host's rules are known.
+pub fn render_mute_toggle(
+    id: impl Into<gpui::ElementId>,
+    project: &str,
+    labelled: bool,
+    cx: &App,
+) -> Option<AnyElement> {
+    let center = NotifyCenter::global(cx)?;
+    let c = center.read(cx);
+    c.settings.as_ref()?;
+    let muted = c.is_muted(project);
+    let connected = c.connected();
+    let theme = cx.theme();
+    let pid = project.to_string();
+    let mut button = Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(
+            Icon::new(if muted { Lucide::BellOff } else { Lucide::Bell }).text_color(if muted {
+                theme.warning
+            } else {
+                theme.muted_foreground
+            }),
+        )
+        .disabled(!connected)
+        .tooltip(if muted {
+            "Notifications muted: click to unmute"
+        } else {
+            "Mute notifications"
+        })
+        .on_click(move |_, _, cx| {
+            // Not the card's click (that opens the project).
+            cx.stop_propagation();
+            let pid = pid.clone();
+            center.update(cx, |c, cx| c.set_project_muted(pid, !muted, cx));
+        });
+    if muted && labelled {
+        button = button.label("Muted");
+    }
+    Some(button.into_any_element())
+}
+
 /// A kind's icon in the panel.
 fn kind_icon(kind: NotifyKind) -> Lucide {
     match kind {

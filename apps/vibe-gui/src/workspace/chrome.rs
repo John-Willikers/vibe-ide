@@ -106,7 +106,13 @@ impl Workspace {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate()
                                     .child(self.project.name.clone()),
-                            ),
+                            )
+                            .children(crate::notify::render_mute_toggle(
+                                "workspace-mute",
+                                &self.project.id,
+                                true,
+                                cx,
+                            )),
                     )
                     .child(self.render_mode_switch(cx)),
             )

@@ -123,6 +123,11 @@ impl ProjectList {
                 cx.notify();
             }
         });
+        let mut subs = vec![sub];
+        // The cards' mute toggles follow the host's rules.
+        if let Some(c) = crate::notify::NotifyCenter::global(cx) {
+            subs.push(cx.observe(&c, |_, _, cx| cx.notify()));
+        }
         Self {
             backend: None,
             projects: Vec::new(),
@@ -137,7 +142,7 @@ impl ProjectList {
             debounce_task: None,
             generation: logic::Generation::default(),
             next_dialog_id: 0,
-            _subs: vec![sub],
+            _subs: subs,
         }
     }
 
@@ -410,6 +415,12 @@ impl ProjectList {
         let opening = self.opening.as_deref() == Some(p.id.as_str());
         let branch = logic::branch_label(p.branch.as_deref());
         let has_git = p.branch.is_some();
+        let mute = crate::notify::render_mute_toggle(
+            SharedString::from(format!("project-mute-{}", p.id)),
+            &p.id,
+            false,
+            cx,
+        );
         v_flex()
             .id(SharedString::from(format!("project-{}", p.id)))
             .w(px(CARD_W))
@@ -445,7 +456,8 @@ impl ProjectList {
                     .when(opening, |el| el.child(Spinner::new().small()))
                     .when_some(logic::sessions_label(p.active_sessions), |el, label| {
                         el.child(Tag::success().small().rounded_full().child(label))
-                    }),
+                    })
+                    .children(mute),
             )
             .child(
                 h_flex()

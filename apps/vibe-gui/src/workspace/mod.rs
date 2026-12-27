@@ -230,6 +230,10 @@ impl Workspace {
         .detach();
         // The header's running badge follows the view.
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
+        // ...and its mute toggle the host's rules.
+        if let Some(c) = crate::notify::NotifyCenter::global(cx) {
+            cx.observe(&c, |_, _, cx| cx.notify()).detach();
+        }
         let mut ws = Self {
             window: window.window_handle(),
             host: welcome.host.clone(),

@@ -168,6 +168,9 @@ impl VibeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // First: the views made below find it through the global.
+        let notify = cx.new(NotifyCenter::new);
+        NotifyCenter::install(&notify, cx);
         let projects = cx.new(|cx| ProjectList::new(window, cx));
         let sub = cx.subscribe_in(
             &projects,
@@ -221,8 +224,6 @@ impl VibeApp {
                     SetupEvent::Open => this.open_settings(Section::Setup, window, cx),
                 },
             );
-        let notify = cx.new(NotifyCenter::new);
-        NotifyCenter::install(&notify, cx);
         let notify_seen = cx.observe(&notify, |_, _, cx| cx.notify());
         let notify_sub = cx.subscribe_in(
             &notify,
