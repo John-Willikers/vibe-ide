@@ -60,6 +60,71 @@ echo
 echo "Done. Next: log in to Claude Code."
 "#;
 
+/// Turns off ssh password login (Linux), run in a setup terminal so the
+/// user answers `sudo` there. It refuses without an authorized key, only
+/// adds the drop-in `00-vibe-no-passwords.conf` (sshd keeps the first value
+/// it reads, and cloud-init's `50-cloud-init.conf` often says
+/// `PasswordAuthentication yes`), never edits `sshd_config` itself, and
+/// takes the drop-in out again unless `sshd -t` passes and `sshd -T` shows
+/// password login off. Reload, not restart: open ssh sessions stay up.
+/// `VIBE_SSHD_DIR` and `VIBE_AUTHORIZED_KEYS` replace `/etc/ssh` and
+/// `~/.ssh/authorized_keys` (for tests).
+pub(crate) const DISABLE_PASSWORD_LOGIN: &str = r#"set -u
+dir="${VIBE_SSHD_DIR:-/etc/ssh}"
+keys="${VIBE_AUTHORIZED_KEYS:-$HOME/.ssh/authorized_keys}"
+main="$dir/sshd_config"
+dropin="$dir/sshd_config.d/00-vibe-no-passwords.conf"
+echo "Turning off password login for ssh on this server."
+echo
+if [ ! -s "$keys" ] || ! grep -q '^[[:space:]]*[^#[:space:]]' "$keys"; then
+  echo "Stopped: $keys has no key in it, so turning passwords off could lock you out." >&2
+  echo "Set up key login first, then try again." >&2
+  exit 1
+fi
+echo "Your key is in $keys."
+echo "sudo may ask for your password on this server."
+echo
+if ! sudo grep -qiE '^[[:space:]]*Include[[:space:]]+([^#]*[[:space:]])?[^[:space:]]*sshd_config\.d/\*\.conf' "$main"; then
+  echo "Stopped: $main has no 'Include $dir/sshd_config.d/*.conf' line, so a drop-in would be ignored." >&2
+  echo "Nothing was changed. To turn password login off by hand:" >&2
+  echo "  1. sudo nano $main" >&2
+  echo "  2. Set 'PasswordAuthentication no' and 'KbdInteractiveAuthentication no'" >&2
+  echo "     (change the lines that are there, or add them near the top)." >&2
+  echo "  3. sudo sshd -t && (sudo systemctl reload ssh || sudo systemctl reload sshd)" >&2
+  exit 1
+fi
+if ! sudo sshd -t; then
+  echo "Stopped: the ssh server's config already fails 'sshd -t'. Nothing was changed." >&2
+  exit 1
+fi
+sudo mkdir -p "$dir/sshd_config.d" || exit 1
+printf '%s\n' \
+  '# Written by Vibe IDE: ssh logins need a key. To undo, delete this file' \
+  '# and run: sudo systemctl reload ssh' \
+  'PasswordAuthentication no' \
+  'KbdInteractiveAuthentication no' | sudo tee "$dropin" >/dev/null || exit 1
+echo "Wrote $dropin."
+if ! sudo sshd -t; then
+  sudo rm -f "$dropin"
+  echo "Stopped: the new config failed 'sshd -t', so $dropin was removed again. Nothing changed." >&2
+  exit 1
+fi
+if ! sudo sshd -T 2>/dev/null | grep -qi '^passwordauthentication no'; then
+  sudo rm -f "$dropin"
+  echo "Stopped: sshd still turns password login on (a line it reads before the drop-in), so $dropin was removed again." >&2
+  echo "Look for 'PasswordAuthentication yes' near the top of $main and change it to 'no'." >&2
+  exit 1
+fi
+if ! { sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd; }; then
+  echo >&2
+  echo "Could not reload the ssh server: reload it by hand to apply $dropin." >&2
+  exit 1
+fi
+echo
+echo "Done: password login is off. Open ssh sessions stay connected; new logins need your key."
+echo "To undo: sudo rm $dropin && sudo systemctl reload ssh"
+"#;
+
 /// The official Claude Code installer for Windows (PowerShell). It mirrors
 /// the steps of `bootstrap.ps1` (where https://claude.ai/install.ps1
 /// redirects: https://downloads.claude.ai/claude-code-releases/bootstrap.ps1;
@@ -353,6 +418,17 @@ impl Setup {
                     "send InstallPluginRequirement with the plugin and requirement".into(),
                 ));
             }
+            SetupAction::DisablePasswordLogin if !cfg!(target_os = "linux") => {
+                return Err((
+                    ErrorCode::Conflict,
+                    "turning off password login is only automated on Linux servers".into(),
+                ));
+            }
+            SetupAction::DisablePasswordLogin => (
+                "Turn off password login",
+                self.find("sh").unwrap_or_else(|| "/bin/sh".into()),
+                vec!["-c".into(), DISABLE_PASSWORD_LOGIN.into()],
+            ),
         };
         let find_link = matches!(
             action,

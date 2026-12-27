@@ -62,6 +62,7 @@ fn builtin_action_label(action: SetupAction, ok: bool) -> &'static str {
         SetupAction::InstallGitHubCli => "Install GitHub CLI",
         SetupAction::InstallDocker => "Install Docker Desktop",
         SetupAction::InstallPluginRequirement => "Install",
+        SetupAction::DisablePasswordLogin => "Turn off password login",
     }
 }
 
@@ -102,6 +103,9 @@ pub fn action_hint(action: SetupAction) -> &'static str {
         }
         SetupAction::InstallPluginRequirement => {
             "Runs the plugin's install command for the server's OS in a terminal on the server."
+        }
+        SetupAction::DisablePasswordLogin => {
+            "Adds /etc/ssh/sshd_config.d/00-vibe-no-passwords.conf (it asks for sudo in a terminal on the server), checks it with `sshd -t` and reloads ssh. Open sessions stay connected."
         }
     }
 }
