@@ -10,7 +10,7 @@
 //! and Settings → Usage), [`session_plan`] (a session's Plan tab), [`claude`]
 //! (Settings → Claude), [`plugins`] (Settings → Plugins), [`sysstats`]
 //! (the system-resources pill), [`follow`] (Follow mode), [`feedback`]
-//! (the Send feedback view).
+//! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts).
 
 pub mod actions;
 pub mod agents;
@@ -32,6 +32,7 @@ pub mod run;
 pub mod session_plan;
 pub mod sessions;
 pub mod setup;
+pub mod ssh_keys;
 pub mod sysstats;
 pub mod updates;
 pub mod usage;
