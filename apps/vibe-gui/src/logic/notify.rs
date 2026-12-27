@@ -237,6 +237,24 @@ pub fn migrate_legacy(s: &mut NotifySettings, notify_done: bool, notify_input: b
     *s != before
 }
 
+/// What the one-time migration carries to host `host`: the old toggles
+/// (`done`, `input`; a missing one was on), unless this host already got
+/// them or the file never had them. `None`: nothing to do.
+pub fn legacy_for_host(
+    done: Option<bool>,
+    input: Option<bool>,
+    migrated: &[String],
+    host: &str,
+) -> Option<(bool, bool)> {
+    if done.is_none() && input.is_none() {
+        return None;
+    }
+    if migrated.iter().any(|h| h == host) {
+        return None;
+    }
+    Some((done.unwrap_or(true), input.unwrap_or(true)))
+}
+
 /// Every kind's route, in settings order (the table's rows).
 pub fn routes(s: &NotifySettings) -> Vec<NotifyRoute> {
     NotifyKind::ALL.into_iter().map(|k| s.route(k)).collect()
@@ -430,5 +448,20 @@ mod tests {
         );
         assert!(s.route(NotifyKind::SessionInput).gui);
         assert!(!migrate_legacy(&mut s, false, true), "already carried");
+    }
+
+    #[test]
+    fn legacy_toggles_go_to_each_host_once() {
+        let done = vec!["devbox".to_string()];
+        assert_eq!(legacy_for_host(None, None, &[], "devbox"), None);
+        assert_eq!(
+            legacy_for_host(Some(false), None, &[], "devbox"),
+            Some((false, true))
+        );
+        assert_eq!(legacy_for_host(Some(false), None, &done, "devbox"), None);
+        assert_eq!(
+            legacy_for_host(Some(true), Some(false), &done, "local"),
+            Some((true, false))
+        );
     }
 }

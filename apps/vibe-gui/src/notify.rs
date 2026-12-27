@@ -9,6 +9,7 @@
 //! [`NotifyCenter::global`] (the project list and the workspace read the
 //! muted projects from it and observe it).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -27,6 +28,7 @@ use vibe_proto::{
 };
 use vibe_transport::TransportError;
 
+use crate::app_settings;
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
 use crate::logic::notify as rules;
@@ -56,6 +58,15 @@ pub struct NotifyCenter {
     /// A request is in flight (Settings disables its controls).
     busy: bool,
     generation: Generation,
+    /// The connection's host label (`local`, the ssh host, `WSL: …`): the
+    /// key of the one-time migration of the old GUI toggles.
+    host: Option<String>,
+    /// The old toggles still have to be carried to this connection's host
+    /// (checked when its rules arrive).
+    migrate_pending: bool,
+    /// Project names by id (from the project list), for the bell's items
+    /// and Settings' muted list.
+    project_names: HashMap<String, String>,
 }
 
 impl EventEmitter<NotifyEvent> for NotifyCenter {}
@@ -70,6 +81,9 @@ impl NotifyCenter {
             error: None,
             busy: false,
             generation: Generation::default(),
+            host: None,
+            migrate_pending: false,
+            project_names: HashMap::new(),
         }
     }
 
@@ -88,21 +102,55 @@ impl NotifyCenter {
         Self::global(cx).and_then(|c| c.read(cx).settings.clone())
     }
 
-    /// Connected (or not): a new connection fetches the feed and the rules
-    /// again.
-    pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
+    /// Connected to `host` (its connection label), or not: a new
+    /// connection fetches the feed and the rules again, and carries the
+    /// old GUI toggles to the host if it never got them.
+    pub fn set_backend(
+        &mut self,
+        backend: Option<Backend>,
+        host: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.generation.bump();
         self.backend = backend;
         self.busy = false;
         self.error = None;
-        if self.backend.is_none() {
+        let Some(host) = host.filter(|_| self.backend.is_some()) else {
             // Kept while reconnecting: the bell still shows the history.
+            self.migrate_pending = false;
             cx.notify();
             return;
+        };
+        if self.host.as_deref() != Some(host.as_str()) {
+            // Another host: none of this is its.
+            self.feed = NotificationFeed::default();
+            self.feed_loaded = false;
+            self.settings = None;
+            self.project_names.clear();
         }
+        self.host = Some(host);
+        self.migrate_pending = true;
         self.refresh(cx);
         self.fetch_settings(cx);
         cx.notify();
+    }
+
+    /// The project list (re)loaded: names for the ids.
+    pub fn set_project_names(
+        &mut self,
+        names: impl IntoIterator<Item = (String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let names: HashMap<String, String> = names.into_iter().collect();
+        if names != self.project_names {
+            self.project_names = names;
+            cx.notify();
+        }
+    }
+
+    /// A project's name, if the project list had it.
+    pub fn project_name(&self, id: &str) -> Option<String> {
+        self.project_names.get(id).cloned()
     }
 
     pub fn connected(&self) -> bool {
@@ -207,7 +255,56 @@ impl NotifyCenter {
     fn fetch_settings(&mut self, cx: &mut Context<Self>) {
         self.send(
             ClientMsg::GetNotifySettings,
-            |this, reply, _| this.on_settings_reply(reply),
+            |this, reply, cx| {
+                this.on_settings_reply(reply);
+                this.migrate(cx);
+            },
+            cx,
+        );
+    }
+
+    /// The one-time migration: `sessions.notify_done` / `notify_input`
+    /// (gui.json, retired) become this host's desktop routes for finished
+    /// turns and input requests, the first time the GUI connects to it.
+    fn migrate(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.migrate_pending) {
+            return;
+        }
+        let (Some(host), Some(mut s)) = (self.host.clone(), self.settings.clone()) else {
+            return;
+        };
+        let prefs = app_settings::get(cx).sessions.clone();
+        let Some((done, input)) = rules::legacy_for_host(
+            prefs.legacy_notify_done,
+            prefs.legacy_notify_input,
+            &prefs.notify_migrated,
+            &host,
+        ) else {
+            return;
+        };
+        let mark = move |cx: &mut App| {
+            app_settings::change(cx, |s| {
+                if !s.sessions.notify_migrated.contains(&host) {
+                    s.sessions.notify_migrated.push(host)
+                }
+            })
+        };
+        if !rules::migrate_legacy(&mut s, done, input) {
+            mark(cx);
+            return;
+        }
+        log::info!(
+            "notifications: carrying the old toggles (done {done}, input {input}) to this host"
+        );
+        self.settings = Some(s.clone());
+        self.send(
+            ClientMsg::SetNotifySettings(Box::new(s)),
+            move |this, reply, cx| {
+                if reply.is_ok() {
+                    mark(cx);
+                }
+                this.on_settings_reply(reply);
+            },
             cx,
         );
     }

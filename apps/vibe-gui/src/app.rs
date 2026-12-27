@@ -369,7 +369,8 @@ impl VibeApp {
         self.notify_panel = false;
         self.terminals.set_backend(None, cx);
         self.setup.update(cx, |s, cx| s.set_backend(None, cx));
-        self.notify.update(cx, |n, cx| n.set_backend(None, cx));
+        self.notify
+            .update(cx, |n, cx| n.set_backend(None, None, cx));
         let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
@@ -505,7 +506,8 @@ impl VibeApp {
                 let b = Some(backend.clone());
                 self.setup.update(cx, |s, cx| s.set_backend(b, cx));
                 let b = Some(backend.clone());
-                self.notify.update(cx, |n, cx| n.set_backend(b, cx));
+                let host = Some(self.target_label());
+                self.notify.update(cx, |n, cx| n.set_backend(b, host, cx));
                 if let Some(f) = &self.feedback {
                     let b = Some(backend.clone());
                     f.update(cx, |f, cx| f.set_backend(b, cx));
@@ -645,7 +647,8 @@ impl VibeApp {
                 .update(cx, |s, cx| s.set_backend(None, false, cx));
             self.terminals.set_backend(None, cx);
             self.setup.update(cx, |s, cx| s.set_backend(None, cx));
-            self.notify.update(cx, |n, cx| n.set_backend(None, cx));
+            self.notify
+                .update(cx, |n, cx| n.set_backend(None, None, cx));
             if let Some(f) = &self.feedback {
                 f.update(cx, |f, cx| f.set_backend(None, cx));
             }
@@ -1643,12 +1646,7 @@ impl VibeApp {
 
     /// A project's name, from the project list.
     fn project_name(&self, id: &str, cx: &App) -> Option<String> {
-        self.projects
-            .read(cx)
-            .projects()
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.name.clone())
+        self.notify.read(cx).project_name(id)
     }
 
     /// A notification (in the bell's list, or its toast) was clicked: mark
@@ -2216,7 +2214,7 @@ impl Render for VibeApp {
                 move |window, cx| {
                     let _ = app3.update(cx, |this, cx| {
                         this.set_notify_panel(false, cx);
-                        this.open_settings(Section::Sessions, window, cx)
+                        this.open_settings(Section::Notifications, window, cx)
                     });
                 },
                 cx,

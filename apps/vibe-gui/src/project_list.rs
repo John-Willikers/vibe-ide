@@ -201,6 +201,15 @@ impl ProjectList {
                     Ok(projects) => {
                         this.projects = projects;
                         this.load_error = None;
+                        // The bell and Settings name projects by these.
+                        if let Some(c) = crate::notify::NotifyCenter::global(cx) {
+                            let names: Vec<(String, String)> = this
+                                .projects
+                                .iter()
+                                .map(|p| (p.id.clone(), p.name.clone()))
+                                .collect();
+                            c.update(cx, |c, cx| c.set_project_names(names, cx));
+                        }
                     }
                     Err(e) => this.load_error = Some(e.into()),
                 }
