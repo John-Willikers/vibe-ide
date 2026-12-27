@@ -901,6 +901,32 @@ pub enum ClientMsg {
         instructions_mode: ClaudeInstructionsMode,
         accept_commands: Vec<String>,
     },
+    // ---- Feedback (protocol 41) ----
+    /// Start a Feedback session: a chat-view session of kind
+    /// [`SessionKind::Feedback`], with no project, whose Claude talks the
+    /// user through a bug, feature request or feedback about Vibe IDE and
+    /// proposes the issue (pushed as [`ServerMsg::FeedbackUpdated`]).
+    /// `first_message` is its first chat message; `client_version` and
+    /// `client_os` (e.g. `"0.1.0+build.57"`, `"windows x86_64"`) go in the
+    /// report's Environment block. Replies [`ServerMsg::SessionCreated`].
+    StartFeedback {
+        first_message: String,
+        client_version: String,
+        client_os: String,
+    },
+    /// A Feedback session's report. Replies [`ServerMsg::Feedback`].
+    GetFeedback {
+        session_id: String,
+    },
+    /// File the Feedback session's proposed issue on the Vibe IDE
+    /// repository. Nothing is filed without it, and only once: a report
+    /// already sent is refused (`Conflict`). Replies
+    /// [`ServerMsg::Feedback`] with [`FeedbackReport::sent`] set (also
+    /// pushed); gh missing or logged out is an `Unavailable` error and the
+    /// report stays, to be sent again.
+    SendFeedback {
+        session_id: String,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1184,6 +1210,12 @@ pub enum ServerMsg {
     ClaudeProfilePreview(Box<ClaudeProfilePreview>),
     /// Reply to [`ClientMsg::ApplyClaudeProfile`] (protocol 38).
     ClaudeProfileApplied(Box<ClaudeProfileApplied>),
+    /// Reply to [`ClientMsg::GetFeedback`] and
+    /// [`ClientMsg::SendFeedback`] (protocol 41).
+    Feedback(Box<FeedbackReport>),
+    /// A Feedback session's report changed (Claude proposed or revised the
+    /// issue, or it was sent). Pushed to every connection (protocol 41).
+    FeedbackUpdated(Box<FeedbackReport>),
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -1969,6 +2001,11 @@ pub enum SessionKind {
     /// A throwaway spike for a Plan thread, on a local `spike/...` branch
     /// that is never pushed or merged.
     Spike { thread_id: String, spike_id: String },
+    /// A Feedback session (protocol 41): chat only, no project and no
+    /// worktree (it runs in a scratch folder of the daemon's), no built-in
+    /// tools; it proposes an issue about Vibe IDE that the user sends.
+    /// Never merged. Not shown as a session tab.
+    Feedback,
 }
 
 /// How big a piece of work a draft is.
@@ -2062,6 +2099,113 @@ pub struct PlanState {
     pub error: Option<String>,
     /// Bumps on every change.
     pub rev: u64,
+}
+
+/// What a Feedback report is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedbackKind {
+    Bug,
+    /// A feature request.
+    Feature,
+    /// Anything else: praise, a gripe, a question.
+    Feedback,
+}
+
+impl FeedbackKind {
+    /// Its name in the reporter's tools and the issue's hidden marker.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FeedbackKind::Bug => "bug",
+            FeedbackKind::Feature => "feature",
+            FeedbackKind::Feedback => "feedback",
+        }
+    }
+
+    /// [`as_str`](Self::as_str) back (case and spacing ignored; also
+    /// `feature request` and `enhancement`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().replace(['-', '_'], " ").as_str() {
+            "bug" => Some(FeedbackKind::Bug),
+            "feature" | "feature request" | "enhancement" => Some(FeedbackKind::Feature),
+            "feedback" => Some(FeedbackKind::Feedback),
+            _ => None,
+        }
+    }
+
+    /// The GitHub label of the issue.
+    pub fn label(self) -> &'static str {
+        match self {
+            FeedbackKind::Bug => "bug",
+            FeedbackKind::Feature => "enhancement",
+            FeedbackKind::Feedback => "feedback",
+        }
+    }
+
+    /// What starts the issue's title (labels from outside users are
+    /// dropped by GitHub, the title keeps the kind).
+    pub fn title_prefix(self) -> &'static str {
+        match self {
+            FeedbackKind::Bug => "[Bug]",
+            FeedbackKind::Feature => "[Feature]",
+            FeedbackKind::Feedback => "[Feedback]",
+        }
+    }
+}
+
+/// The issue as Claude proposed it (its `propose_issue` tool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackProposal {
+    pub kind: FeedbackKind,
+    pub title: String,
+    /// Markdown, without the Environment block (the daemon adds it).
+    pub body: String,
+}
+
+/// Where the report comes from: filled by the daemon, not by Claude.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackEnvironment {
+    /// The GUI's version, as the client sent it.
+    pub client_version: String,
+    /// The GUI's OS, as the client sent it.
+    pub client_os: String,
+    /// `vibed`'s version.
+    pub vibed_version: String,
+    /// `vibed`'s protocol version.
+    pub protocol: u32,
+    /// The server's OS and CPU (`linux`, `x86_64`...).
+    pub server_os: String,
+    pub server_arch: String,
+}
+
+/// Exactly what Send files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackIssue {
+    /// With the kind's prefix (`[Bug] ...`).
+    pub title: String,
+    /// The proposal's body, the Environment block and a hidden
+    /// `<!-- vibe-feedback: <kind> -->` marker.
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+/// The issue a report was filed as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackSent {
+    pub number: u64,
+    pub url: String,
+}
+
+/// A Feedback session's report (see [`ClientMsg::StartFeedback`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackReport {
+    pub session_id: String,
+    pub environment: FeedbackEnvironment,
+    /// Claude's latest proposal; `None` until it made one.
+    pub proposal: Option<FeedbackProposal>,
+    /// What Send files, from the proposal; `None` without one.
+    pub issue: Option<FeedbackIssue>,
+    /// Set once filed: Send is refused after that.
+    pub sent: Option<FeedbackSent>,
 }
 
 /// An idea waiting in a project's inbox.

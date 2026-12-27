@@ -1153,6 +1153,22 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::CleanupSpikes { thread_id } => {
             ServerMsg::Plan(Box::new(plans::cleanup_spikes(state, &thread_id)?))
         }
+        ClientMsg::StartFeedback {
+            first_message,
+            client_version,
+            client_os,
+        } => ServerMsg::SessionCreated(crate::feedback::start(
+            state,
+            &first_message,
+            &client_version,
+            &client_os,
+        )?),
+        ClientMsg::GetFeedback { session_id } => {
+            ServerMsg::Feedback(Box::new(crate::feedback::get(state, &session_id)?))
+        }
+        ClientMsg::SendFeedback { session_id } => {
+            ServerMsg::Feedback(Box::new(crate::feedback::send(state, &session_id)?))
+        }
         ClientMsg::ListIssues {
             project_id,
             refresh,
@@ -1751,6 +1767,7 @@ where
             Ok(Push::Issues(list)) => ServerMsg::Issues(list),
             Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
             Ok(Push::Plugins(list)) => ServerMsg::PluginsChanged(list),
+            Ok(Push::Feedback(report)) => ServerMsg::FeedbackUpdated(report),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,
