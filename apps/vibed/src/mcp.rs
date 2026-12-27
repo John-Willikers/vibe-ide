@@ -261,8 +261,9 @@ fn run_claude(state: &State, args: &[&str], timeout: Duration) -> Result<String,
         let msg = [out.err.trim(), out.out.trim()]
             .into_iter()
             .find(|m| !m.is_empty())
-            .unwrap_or("failed")
-            .to_string();
+            .unwrap_or_default();
+        // Not the whole command line: `add-json`'s config can hold secrets.
+        let msg = crate::claude_plugins::or_command(msg, &args[..2].join(" "));
         Err((ErrorCode::Conflict, msg))
     }
 }

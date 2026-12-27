@@ -165,7 +165,7 @@ pub(crate) fn parse_result(stdout: &str, stderr: &str, exit_ok: bool) -> Result<
         let msg = [stderr.trim(), stdout.trim()]
             .into_iter()
             .find(|m| !m.is_empty())
-            .unwrap_or("failed");
+            .unwrap_or(NO_OUTPUT);
         return Err(msg.to_string());
     };
     let field = |k: &str| r.get(k).and_then(Value::as_str);
@@ -187,8 +187,22 @@ pub(crate) fn parse_result(stdout: &str, stderr: &str, exit_ok: bool) -> Result<
         .map(str::to_string)
         .or_else(|| failure.map(str::to_string))
         .or_else(|| Some(stderr.trim().to_string()).filter(|m| !m.is_empty()))
-        .unwrap_or_else(|| "failed".to_string());
+        .unwrap_or_else(|| NO_OUTPUT.to_string());
     Err(msg)
+}
+
+/// A failure Claude said nothing about.
+pub(crate) const NO_OUTPUT: &str = "failed with no output";
+
+/// `message`, or which command failed when Claude said nothing (or only
+/// a `✘`): never an empty error.
+pub(crate) fn or_command(message: &str, command: &str) -> String {
+    let m = message.trim().trim_start_matches(['✘', '✗', '×']).trim();
+    if m.is_empty() || m == NO_OUTPUT || m == "failed" {
+        format!("`claude {command}` {NO_OUTPUT}")
+    } else {
+        message.trim().to_string()
+    }
 }
 
 /// Plugin ids as Claude prints them (`name@marketplace`, npm specs like
@@ -279,7 +293,10 @@ pub(crate) fn change(state: &State, id: &str, verb: Verb) -> Result<ClaudePlugin
             format!("`claude plugin {}` did not finish in time", verb.as_str()),
         )
     })?;
-    parse_result(&out.out, &out.err, out.ok).map_err(|m| (ErrorCode::Conflict, m))?;
+    parse_result(&out.out, &out.err, out.ok).map_err(|m| {
+        let command = format!("plugin {} {id}", verb.as_str());
+        (ErrorCode::Conflict, or_command(&m, &command))
+    })?;
     Ok(list(state))
 }
 
@@ -399,12 +416,7 @@ pub(crate) fn parse_saved(stdout: &str, stderr: &str, exit_ok: bool) -> Result<(
 /// A failed `configure`'s message for the GUI: its stderr, never its
 /// stdout, which could carry option values (`inputs`) we couldn't parse.
 fn failure_text(stderr: &str) -> String {
-    let e = stderr.trim();
-    if e.is_empty() {
-        "failed".into()
-    } else {
-        e.to_string()
-    }
+    or_command(stderr, "plugin configure")
 }
 
 /// Shown when `configure` isn't there (Claude Code before 2.1.285).
@@ -614,6 +626,21 @@ mod tests {
             parse_result("", "error: unknown option '--json'\n", false),
             Err("error: unknown option '--json'".into())
         );
+        // Nothing at all, or only a mark: still a sentence, naming the
+        // command once the caller adds it.
+        let silent = parse_result("", "", false).unwrap_err();
+        assert!(!silent.trim().is_empty());
+        assert_eq!(
+            or_command(&silent, "plugin enable x@y"),
+            "`claude plugin enable x@y` failed with no output"
+        );
+        assert_eq!(
+            or_command("✘ ", "mcp add-json"),
+            "`claude mcp add-json` failed with no output"
+        );
+        assert_eq!(or_command(" Not found\n", "x"), "Not found");
+        let blank = r#"{"outcome":"failure","message":"  "}"#;
+        assert!(!parse_result(blank, "", false).unwrap_err().is_empty());
     }
 
     /// Like `claude plugin configure x@y --json` prints (2.1.358) for a
@@ -747,7 +774,10 @@ mod tests {
         // Stdout never becomes the message: it may hold option values.
         assert_eq!(
             parse_saved("{\"inputs\": {\"endpoint\": \"x\"}", "", false),
-            Err((None, "failed".into()))
+            Err((
+                None,
+                "`claude plugin configure` failed with no output".into()
+            ))
         );
     }
 
