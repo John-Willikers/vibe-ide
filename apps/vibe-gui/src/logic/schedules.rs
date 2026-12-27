@@ -4,8 +4,8 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use vibe_proto::{
-    Cadence, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger,
-    TimeOfDay, Weekday,
+    Cadence, Job, OutputFormat, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
+    ScheduleTrigger, TimeOfDay, Weekday,
 };
 
 use super::actions::Tone;
@@ -160,6 +160,32 @@ pub fn output_preview(output: &str, n: usize) -> (Vec<String>, bool) {
         })
         .collect();
     (first, lines.next().is_some())
+}
+
+/// The card preview of `run`'s output: [`output_preview`] of the output,
+/// or of its readable text ([`vibe_page::text_preview`]) for an `Html` run
+/// (a page-kit fragment), so the card shows words, not tags.
+pub fn run_preview(run: &ScheduleRun, n: usize) -> (Vec<String>, bool) {
+    match run.format {
+        OutputFormat::Html => output_preview(&vibe_page::text_preview(&run.output, n * 200), n),
+        OutputFormat::Text => output_preview(&run.output, n),
+    }
+}
+
+/// Whether the run history shows `run` as a rendered page (an `Html` run
+/// with something in it) rather than as text.
+pub fn shows_page(run: &ScheduleRun) -> bool {
+    run.format == OutputFormat::Html && !run.output.trim().is_empty()
+}
+
+/// The builder's "Answer as a page" box for a Claude prompt: checked for a
+/// new schedule (or one that was another kind of job), the saved value
+/// when editing a Claude prompt.
+pub fn answer_as_page_default(editing: Option<&Job>) -> bool {
+    match editing {
+        Some(Job::ClaudePrompt { html, .. }) => *html,
+        _ => true,
+    }
 }
 
 /// The toast for a finished run of `schedule`: "Schedule “Nightly”
