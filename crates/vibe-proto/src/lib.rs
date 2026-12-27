@@ -17,6 +17,7 @@ mod build;
 mod error;
 mod frame;
 mod messages;
+pub mod redact;
 
 pub use build::{BuildInfo, short_sha};
 pub use error::ProtoError;
