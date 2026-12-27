@@ -21,7 +21,10 @@
 //!
 //! The phone channel is ntfy ([`ntfy`], `[notifications.ntfy]`): one
 //! topic every host posts to. Turning it on generates the topic
-//! ([`generate_topic`]).
+//! ([`generate_topic`]). With `[notifications.phone] away_only` (the
+//! default) phone pushes wait while the user is at a computer running the
+//! app ([`presence`]): the rules decide whether the phone may get it, the
+//! presence gate when.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -29,16 +32,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
-use vibe_config::{NotificationsConfig, NtfyConfig};
+use vibe_config::{NotificationsConfig, NtfyConfig, PhonePolicy};
 use vibe_proto::{
     ActionList, ActionRun, AgentEvent, NOTIFICATION_FEED_CAP, Notification, NotificationFeed,
     NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, PhoneSettings,
-    PhoneStatus, SessionInfo, SessionKind, SessionStatus, ViewMode,
+    PhoneStatus, PresenceReport, PresenceState, SessionInfo, SessionKind, SessionStatus, ViewMode,
 };
 
 use crate::server::Push;
 
 pub(crate) mod ntfy;
+pub(crate) mod presence;
 
 /// Somewhere notifications go.
 pub(crate) trait Channel: Send + Sync {
@@ -176,6 +180,9 @@ pub(crate) fn settings_from_config(c: &NotificationsConfig) -> NotifySettings {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_string),
+            away_only: c.phone.away_only,
+            idle_secs: c.phone.idle_secs,
+            unanswered_secs: c.phone.unanswered_secs,
         },
         phone_status: PhoneStatus::default(),
     }
@@ -265,6 +272,11 @@ pub(crate) fn config_from_settings(s: &NotifySettings) -> NotificationsConfig {
             },
             topic: p.topic.clone(),
             token: p.token.clone(),
+        },
+        phone: PhonePolicy {
+            away_only: p.away_only,
+            idle_secs: p.idle_secs.clamp(10, 24 * 3600),
+            unanswered_secs: p.unanswered_secs.clamp(10, 24 * 3600),
         },
     }
 }
@@ -408,6 +420,8 @@ pub(crate) struct Hub {
     runs: Mutex<HashMap<String, SeenRuns>>,
     /// How phone delivery has gone (shared with the phone channel).
     delivery: Arc<Mutex<ntfy::Delivery>>,
+    /// Where the user is, and the phone pushes held meanwhile.
+    gate: Mutex<presence::Gate>,
 }
 
 /// A project's runs as last fetched: run id to (attempt, still active).
@@ -475,7 +489,65 @@ impl Hub {
             sessions: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             delivery: Arc::default(),
+            gate: Mutex::default(),
         }
+    }
+
+    fn policy(&self) -> presence::Policy {
+        presence::Policy::of(&lock(&self.settings).phone)
+    }
+
+    /// Deliver `n` to the phone channels.
+    fn to_phone(&self, n: &Notification) {
+        let channels = lock(&self.channels).clone();
+        for c in channels
+            .iter()
+            .filter(|c| c.channel() == NotifyChannel::Phone)
+        {
+            c.deliver(n);
+        }
+    }
+
+    /// Send the held phone pushes that are due (the user left, or nobody
+    /// reacted in time), if the rules still allow them (a project muted
+    /// or quiet hours begun meanwhile drop them). Every few seconds, and
+    /// after every presence change.
+    pub fn tick(&self) {
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&self, now: Instant) {
+        let policy = self.policy();
+        let due = lock(&self.gate).due(now, &policy);
+        if due.is_empty() {
+            return;
+        }
+        let settings = lock(&self.settings).clone();
+        let minute = (self.clock)();
+        for n in due {
+            if evaluate(&settings, &n, minute).allows(NotifyChannel::Phone) {
+                self.to_phone(&n);
+            }
+        }
+    }
+
+    /// `ReportPresence`.
+    pub fn report_presence(&self, r: &PresenceReport) -> PresenceState {
+        self.report_presence_at(r, Instant::now())
+    }
+
+    fn report_presence_at(&self, r: &PresenceReport, now: Instant) -> PresenceState {
+        lock(&self.gate).report(r, now);
+        self.tick_at(now);
+        lock(&self.gate).state(now, &self.policy())
+    }
+
+    /// `SetAway`.
+    pub fn set_away(&self, away: bool) -> PresenceState {
+        let now = Instant::now();
+        lock(&self.gate).set_manual_away(away, now);
+        self.tick_at(now);
+        lock(&self.gate).state(now, &self.policy())
     }
 
     /// Where the phone channel records how delivery went.
@@ -526,6 +598,10 @@ impl Hub {
         before: Option<(&SessionStatus, ViewMode)>,
         now: &SessionInfo,
     ) -> Option<Notification> {
+        if now.status != SessionStatus::NeedsInput {
+            // Answered (or gone): a held input request is moot.
+            lock(&self.gate).answered(&now.id);
+        }
         let (prev, prev_view) = before?;
         let mut sessions = lock(&self.sessions);
         if matches!(now.status, SessionStatus::Ended) {
@@ -634,10 +710,12 @@ impl Hub {
     pub fn settings(&self) -> NotifySettings {
         let mut s = lock(&self.settings).clone();
         let d = lock(&self.delivery).clone();
+        let presence = lock(&self.gate).state(Instant::now(), &presence::Policy::of(&s.phone));
         s.phone_status = PhoneStatus {
             last_sent_at: d.last_sent_at,
             last_error: d.last_error,
             last_error_at: d.last_error_at,
+            presence,
         };
         s
     }
@@ -678,9 +756,18 @@ impl Hub {
             return None;
         }
         lock(&self.feed).push(n.clone());
+        // The rules let the phone have it; presence says when.
+        let phone_now = verdict.allows(NotifyChannel::Phone)
+            && lock(&self.gate).offer(&n, Instant::now(), &self.policy());
         let channels = lock(&self.channels).clone();
-        for c in channels.iter().filter(|c| verdict.allows(c.channel())) {
-            c.deliver(&n);
+        for c in channels.iter() {
+            let go = match c.channel() {
+                NotifyChannel::Gui => verdict.allows(NotifyChannel::Gui),
+                NotifyChannel::Phone => phone_now,
+            };
+            if go {
+                c.deliver(&n);
+            }
         }
         Some(n)
     }
@@ -727,6 +814,8 @@ impl Hub {
 
     /// `MarkNotificationsRead`.
     pub fn mark_read(&self, ids: &[String]) -> NotificationFeed {
+        // Read in the bell: no need to push it any more.
+        lock(&self.gate).read(ids);
         let mut feed = lock(&self.feed);
         feed.mark_read(ids);
         feed.snapshot()
@@ -889,6 +978,7 @@ mod tests {
             server: " https://ntfy.sh ".into(),
             topic: Some("vibe-x".into()),
             token: Some(" ".into()),
+            ..PhoneSettings::default()
         };
         let t = ntfy_target(&s.phone).unwrap();
         assert_eq!(t.url(), "https://ntfy.sh/vibe-x");
@@ -938,6 +1028,7 @@ mod tests {
             server: url,
             topic: Some("vibe-t".into()),
             token: None,
+            ..PhoneSettings::default()
         };
         hub.set_settings(s);
         // The host's notifications are off: the test still goes.
@@ -955,6 +1046,64 @@ mod tests {
         assert!(why.contains("500"), "{why}");
         assert_eq!(lock(&seen).len(), 2);
         assert_eq!(hub.settings().phone_status.last_error, Some(why));
+    }
+
+    fn beat(idle: u32, locked: bool) -> PresenceReport {
+        PresenceReport {
+            client: "pc".into(),
+            idle_secs: idle,
+            locked,
+        }
+    }
+
+    #[test]
+    fn phone_waits_while_present_and_rules_apply_on_release() {
+        let minute = Arc::new(std::sync::atomic::AtomicU16::new(NOON));
+        let m = Arc::clone(&minute);
+        let s = NotifySettings {
+            quiet: Some("22:00-07:00".into()),
+            ..Default::default()
+        };
+        let hub = Hub::new("box".into(), s, None)
+            .with_clock(move || m.load(std::sync::atomic::Ordering::Relaxed));
+        let gui = Arc::new(Spy(NotifyChannel::Gui, Mutex::default()));
+        let phone = Arc::new(Spy(NotifyChannel::Phone, Mutex::default()));
+        hub.add_channel(gui.clone());
+        hub.add_channel(phone.clone());
+        let draft = |kind, project: &str, title: &str, sid: &str| Draft {
+            project_id: Some(project.into()),
+            kind,
+            title: title.into(),
+            body: String::new(),
+            link: Some(format!("vibe://session/{sid}")),
+            priority: None,
+        };
+        let t0 = Instant::now();
+        // No GUI heartbeat: away, the phone gets it at once.
+        hub.post(draft(NotifyKind::SessionDone, "app", "away", "s0"));
+        assert_eq!(*lock(&phone.1), ["away"]);
+        // At the computer: the desktop gets them, the phone waits.
+        let st = hub.report_presence_at(&beat(0, false), t0);
+        assert!(!st.away);
+        hub.post(draft(NotifyKind::SessionInput, "app", "ask", "s1"));
+        hub.post(draft(NotifyKind::SessionInput, "app", "answered", "s2"));
+        hub.post(draft(NotifyKind::SessionDone, "other", "muted later", "s3"));
+        hub.post(draft(NotifyKind::SessionDone, "app", "quiet later", "s4"));
+        assert_eq!(lock(&gui.1).len(), 5);
+        assert_eq!(*lock(&phone.1), ["away"]);
+        assert_eq!(hub.settings().phone_status.presence.held, 4);
+        // s2 answered; "other" muted; quiet hours begin.
+        lock(&hub.gate).answered("s2");
+        let mut s = hub.settings();
+        s.muted_projects.push("other".into());
+        hub.set_settings(s);
+        minute.store(23 * 60, std::sync::atomic::Ordering::Relaxed);
+        // Locks the screen: what's left and allowed goes (the input request
+        // is high priority, through quiet hours).
+        let st = hub.report_presence_at(&beat(0, true), t0 + Duration::from_secs(5));
+        assert!(st.away);
+        assert_eq!(st.held, 0);
+        assert_eq!(*lock(&phone.1), ["away", "ask"]);
     }
 
     #[test]

@@ -1473,6 +1473,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 crate::notify::save_settings(state, settings).map_err(Fail::from)?,
             ))
         }
+        ClientMsg::ReportPresence(report) => {
+            ServerMsg::Presence(state.notify.report_presence(&report))
+        }
+        ClientMsg::SetAway { away } => ServerMsg::Presence(state.notify.set_away(away)),
         ClientMsg::SendTestNotification => {
             state.notify.send_test().map_err(|e| match e {
                 crate::notify::TestError::Off => Fail::new(

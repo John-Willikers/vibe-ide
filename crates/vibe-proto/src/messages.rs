@@ -979,6 +979,47 @@ pub enum ClientMsg {
     /// went through; an error saying why when it didn't (`InvalidRequest`
     /// while phone push is off, `Io` when the post failed).
     SendTestNotification,
+    /// The user's presence at the computer this client runs on: sent as a
+    /// heartbeat (every 15 to 30 s) and at once when it changes. While
+    /// some client's heartbeat is fresh (under a minute old) and says the
+    /// user is there (not locked, idle under
+    /// [`PhoneSettings::idle_secs`]), phone pushes are held (with
+    /// [`PhoneSettings::away_only`]); when the user leaves, the held
+    /// prompts still waiting go out. Replies [`ServerMsg::Presence`].
+    ReportPresence(Box<PresenceReport>),
+    /// The "I'm away" switch: on, the phone gets everything at once (as if
+    /// away) until a heartbeat shows the user active again after it, or it
+    /// is turned off. Replies [`ServerMsg::Presence`].
+    SetAway {
+        away: bool,
+    },
+}
+
+/// One client's [`ClientMsg::ReportPresence`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceReport {
+    /// The reporting app instance (random per run): each client's latest
+    /// heartbeat counts.
+    pub client: String,
+    /// Seconds since the last keyboard or mouse input anywhere on that
+    /// computer (the OS's idle time; the app's own input where the OS
+    /// can't say).
+    pub idle_secs: u32,
+    /// The screen is locked (or the computer just woke from sleep and
+    /// nobody has touched it yet).
+    pub locked: bool,
+}
+
+/// The host's view of the user ([`ServerMsg::Presence`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceState {
+    /// Nobody is at a computer (no fresh heartbeat saying so), or "I'm
+    /// away" is on: phone pushes go out at once.
+    pub away: bool,
+    /// The "I'm away" switch ([`ClientMsg::SetAway`]) is on.
+    pub manual_away: bool,
+    /// Phone pushes held while the user is at the computer.
+    pub held: u32,
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1273,6 +1314,9 @@ pub enum ServerMsg {
     Notifications(Box<NotificationFeed>),
     /// Reply to the notification settings requests (protocol 43).
     NotifySettings(Box<NotifySettings>),
+    /// Reply to [`ClientMsg::ReportPresence`] and [`ClientMsg::SetAway`]
+    /// (protocol 44).
+    Presence(PresenceState),
     /// The hub posted a notification whose GUI channel isn't muted
     /// (protocol 43). Pushed to every connection; clients show it (toast,
     /// OS notification) as they see fit.
@@ -1443,7 +1487,22 @@ pub struct PhoneSettings {
     pub topic: Option<String>,
     /// An ntfy access token (`Authorization: Bearer`), for reserved topics.
     pub token: Option<String>,
+    /// Only push while the user is away from every computer running the
+    /// app ([`ClientMsg::ReportPresence`]); held pushes go out when they
+    /// leave. Default on.
+    pub away_only: bool,
+    /// Input idle for this long (seconds) counts as away. Default 120.
+    pub idle_secs: u32,
+    /// A held input request or finished turn with no keyboard or mouse
+    /// activity this long (seconds) after it was posted goes to the phone
+    /// anyway (a toast nobody saw). Default 60.
+    pub unanswered_secs: u32,
 }
+
+/// [`PhoneSettings::idle_secs`]'s default.
+pub const DEFAULT_IDLE_SECS: u32 = 120;
+/// [`PhoneSettings::unanswered_secs`]'s default.
+pub const DEFAULT_UNANSWERED_SECS: u32 = 60;
 
 impl Default for PhoneSettings {
     fn default() -> Self {
@@ -1452,6 +1511,9 @@ impl Default for PhoneSettings {
             server: NTFY_SERVER.to_string(),
             topic: None,
             token: None,
+            away_only: true,
+            idle_secs: DEFAULT_IDLE_SECS,
+            unanswered_secs: DEFAULT_UNANSWERED_SECS,
         }
     }
 }
@@ -1466,6 +1528,8 @@ pub struct PhoneStatus {
     pub last_error: Option<String>,
     /// Unix seconds.
     pub last_error_at: Option<i64>,
+    /// Where the user is, as the host sees it.
+    pub presence: PresenceState,
 }
 
 impl Default for NotifySettings {

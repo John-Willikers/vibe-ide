@@ -13,8 +13,8 @@ pub mod socket;
 
 pub use agents::{AgentProtocol, HookFlavor};
 pub use config::{
-    ClaudeConfig, Config, NTFY_SERVER, NotificationsConfig, NtfyConfig, check_ntfy, parse_quiet,
-    valid_ntfy_server, valid_ntfy_topic,
+    ClaudeConfig, Config, NTFY_SERVER, NotificationsConfig, NtfyConfig, PhonePolicy, check_ntfy,
+    parse_quiet, valid_ntfy_server, valid_ntfy_topic,
 };
 pub use error::{ConfigError, Result};
 pub use socket::{prepare_hook_socket_path, prepare_socket_path, socket_path};

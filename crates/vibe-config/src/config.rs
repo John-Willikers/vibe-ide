@@ -96,6 +96,35 @@ pub struct NotificationsConfig {
     pub quiet: Option<String>,
     /// `[notifications.ntfy]`: the phone channel.
     pub ntfy: NtfyConfig,
+    /// `[notifications.phone]`: when the phone gets pushes.
+    pub phone: PhonePolicy,
+}
+
+/// `[notifications.phone]`: hold phone pushes while the user is at a
+/// computer running the app.
+///
+/// ```toml
+/// [notifications.phone]
+/// away_only = true      # push only while away
+/// idle_secs = 120       # input idle this long = away
+/// unanswered_secs = 60  # an unseen prompt goes to the phone after this
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PhonePolicy {
+    pub away_only: bool,
+    pub idle_secs: u32,
+    pub unanswered_secs: u32,
+}
+
+impl Default for PhonePolicy {
+    fn default() -> Self {
+        Self {
+            away_only: true,
+            idle_secs: 120,
+            unanswered_secs: 60,
+        }
+    }
 }
 
 impl Default for NotificationsConfig {
@@ -106,6 +135,7 @@ impl Default for NotificationsConfig {
             channels: BTreeMap::new(),
             quiet: None,
             ntfy: NtfyConfig::default(),
+            phone: PhonePolicy::default(),
         }
     }
 }

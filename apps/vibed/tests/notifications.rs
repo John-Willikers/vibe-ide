@@ -590,5 +590,44 @@ async fn phone_push_posts_to_the_one_topic() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(posts.lock().unwrap().len(), 2);
 
+    // Back on, and the user at the computer: the desktop gets the next
+    // turn, the phone waits until they lock the screen.
+    let mut s = notify_settings(&c).await;
+    s.phone.enabled = true;
+    assert!(s.phone.away_only, "on by default");
+    set_notify_settings(&c, s).await;
+    let report = |idle_secs, locked| {
+        ClientMsg::ReportPresence(Box::new(vibe_proto::PresenceReport {
+            client: "pc".into(),
+            idle_secs,
+            locked,
+        }))
+    };
+    let presence = |r: ServerMsg| match r {
+        ServerMsg::Presence(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let p = presence(c.request(report(3, false)).await.unwrap());
+    assert!(!p.away && p.held == 0, "{p:?}");
+    turn(&c, &mut w, &loud).await;
+    w.posted(3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(posts.lock().unwrap().len(), 2, "held while present");
+    assert_eq!(notify_settings(&c).await.phone_status.presence.held, 1);
+    let p = presence(c.request(report(0, true)).await.unwrap());
+    assert!(p.away && p.held == 0, "{p:?}");
+    let got = inbox(&posts, 3).await;
+    assert_eq!(got[2].body, "Finished its turn");
+
+    // "I'm away" while active: straight to the phone.
+    let p = presence(c.request(report(0, false)).await.unwrap());
+    assert!(!p.away);
+    let p = presence(c.request(ClientMsg::SetAway { away: true }).await.unwrap());
+    assert!(p.away && p.manual_away, "{p:?}");
+    turn(&c, &mut w, &loud).await;
+    inbox(&posts, 4).await;
+    let p = presence(c.request(ClientMsg::SetAway { away: false }).await.unwrap());
+    assert!(!p.away && !p.manual_away, "{p:?}");
+
     daemon.shutdown().await;
 }

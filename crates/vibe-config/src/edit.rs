@@ -310,6 +310,23 @@ pub fn save_notifications(text: &str, n: &NotificationsConfig) -> Result<String>
         set(nt, "topic", given(&ntfy.topic));
         set(nt, "token", given(&ntfy.token));
     }
+    let phone = &n.phone;
+    if t.contains_key("phone") || *phone != crate::config::PhonePolicy::default() {
+        if !matches!(t.get("phone"), Some(Item::Table(_))) {
+            t.insert("phone", Item::Table(Table::new()));
+        }
+        let pt = t
+            .get_mut("phone")
+            .and_then(Item::as_table_mut)
+            .expect("inserted above");
+        set(pt, "away_only", Some(value(phone.away_only)));
+        set(pt, "idle_secs", Some(value(i64::from(phone.idle_secs))));
+        set(
+            pt,
+            "unanswered_secs",
+            Some(value(i64::from(phone.unanswered_secs))),
+        );
+    }
     Ok(doc.to_string())
 }
 
@@ -693,6 +710,14 @@ args = ["--yes"]
             assert!(save_notifications(&out, &n).is_err(), "{topic} {server}");
         }
         assert!(Config::parse(Path::new("/s"), "[notifications.ntfy]\ntopic = \"a b\"").is_err());
+        // The away policy: written once it differs from the defaults.
+        let mut n = NotificationsConfig::default();
+        assert!(!save_notifications("", &n).unwrap().contains("phone"));
+        n.phone.away_only = false;
+        n.phone.idle_secs = 300;
+        let out = save_notifications("", &n).unwrap();
+        let back = Config::parse(Path::new("/s"), &out).unwrap().notifications;
+        assert_eq!(back.phone, n.phone);
     }
 
     #[test]
