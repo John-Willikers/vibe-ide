@@ -388,8 +388,9 @@ impl SchedulesView {
     }
 
     /// What a run left to pick up: "Open session" for a session it
-    /// started. `None` when it left nothing. Clicks don't reach the card
-    /// under it.
+    /// started, a link per issue it filed ("Nothing filed" for a finished
+    /// issue run that filed none). `None` when it left nothing. Clicks
+    /// don't reach the card under it.
     fn run_links(
         &self,
         place: &'static str,
@@ -419,6 +420,35 @@ impl SchedulesView {
                     });
                     cx.notify();
                 })),
+            );
+        }
+        for issue in &run.issues {
+            any = true;
+            let url = issue.url.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "schedule-{place}-issue-{}-{}",
+                    run.id, issue.number
+                )))
+                .xsmall()
+                .outline()
+                .icon(Lucide::CircleDot)
+                .label(rules::issue_link_label(issue, 40))
+                .tooltip(issue.url.clone())
+                .disabled(url.is_empty())
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        if run.issues.is_empty()
+            && matches!(schedule.job, vibe_proto::Job::FileIssues { .. })
+            && run.status == vibe_proto::ScheduleRunStatus::Succeeded
+        {
+            any = true;
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Nothing to file"),
             );
         }
         any.then(|| {
@@ -470,6 +500,7 @@ impl SchedulesView {
                             vibe_proto::Job::ClaudePrompt { .. } => Lucide::Sparkles,
                             vibe_proto::Job::Shell { .. } => Lucide::SquareTerminal,
                             vibe_proto::Job::StartSession { .. } => Lucide::MessageSquarePlus,
+                            vibe_proto::Job::FileIssues { .. } => Lucide::CircleDot,
                         })
                         .small()
                         .text_color(theme.muted_foreground),

@@ -28,6 +28,8 @@ pub(super) enum JobKind {
     Shell,
     /// Start a Vibe session with the prompt.
     Session,
+    /// A Claude prompt that files GitHub issues.
+    Issues,
 }
 
 pub(super) struct Builder {
@@ -80,6 +82,10 @@ impl Builder {
             JobKind::Session if body.is_empty() => {
                 return Err("Write the session's first prompt.".into());
             }
+            JobKind::Issues if body.is_empty() => {
+                return Err("Write what Claude should look for and file.".into());
+            }
+            JobKind::Issues => Job::FileIssues { prompt: body },
             JobKind::Claude => Job::ClaudePrompt { prompt: body },
             JobKind::Session => Job::StartSession {
                 prompt: body,
@@ -141,6 +147,7 @@ impl SchedulesView {
                     Job::ClaudePrompt { prompt } => (JobKind::Claude, prompt.clone()),
                     Job::Shell { command, .. } => (JobKind::Shell, command.clone()),
                     Job::StartSession { prompt, .. } => (JobKind::Session, prompt.clone()),
+                    Job::FileIssues { prompt } => (JobKind::Issues, prompt.clone()),
                 };
                 (
                     s.name.clone(),
@@ -557,5 +564,6 @@ fn body_placeholder(kind: JobKind) -> &'static str {
         JobKind::Claude => "What Claude should do each time",
         JobKind::Shell => "The command to run, e.g. df -h /",
         JobKind::Session => "The session's first prompt, e.g. Triage the new bug reports",
+        JobKind::Issues => "What to file, e.g. File an issue for each new TODO in src/",
     }
 }

@@ -3670,6 +3670,12 @@ pub enum Job {
         prompt: String,
         agent: Option<String>,
     },
+    /// A headless `claude -p` run of `prompt` in the schedule's project
+    /// (required) with a `file_issue` tool that files GitHub issues on the
+    /// project's repository through its GitHub connector. The run records
+    /// them ([`ScheduleRun::issues`]); none is a valid result (protocol
+    /// 45).
+    FileIssues { prompt: String },
 }
 
 /// A recurring job, kept as `<state>/schedules/<id>.toml`.
@@ -3749,6 +3755,18 @@ pub struct ScheduleRun {
     /// The session a [`Job::StartSession`] run started (protocol 45).
     #[serde(default)]
     pub session_id: Option<String>,
+    /// The issues a [`Job::FileIssues`] run filed, in order (protocol 45).
+    #[serde(default)]
+    pub issues: Vec<FiledIssue>,
+}
+
+/// A GitHub issue a [`Job::FileIssues`] run filed (protocol 45).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiledIssue {
+    pub number: u64,
+    pub title: String,
+    /// Its page on GitHub.
+    pub url: String,
 }
 
 /// A job of the host's scheduler that Vibe doesn't manage (a line of the
