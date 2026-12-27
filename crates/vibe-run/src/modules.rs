@@ -1083,6 +1083,34 @@ suggest = "web"
         );
     }
 
+    /// A suggested target leaves `ports` out, so `.vibe/run.toml` stays
+    /// minimal, and still plans with the module's.
+    #[test]
+    fn a_suggested_target_plans_with_the_module_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plugin(tmp.path(), "bevy", WEB);
+        let m = Modules::with_plugins([&p]);
+        let suggested = m.suggested();
+        assert_eq!(suggested.len(), 1);
+        assert!(suggested[0].ports.is_empty());
+        let cx = PlanContext {
+            worktree: Path::new("/home/me/game"),
+            host_shell: Shell::Posix,
+        };
+        let want = [PortSpec {
+            port: 4000,
+            path: "/".into(),
+            label: Some("Game".into()),
+        }];
+        assert_eq!(m.plan(&suggested[0], &cx).unwrap().ports, want);
+
+        // Written to `.vibe/run.toml` and read back: no `ports` there.
+        let text = crate::render(&suggested);
+        assert!(!text.contains("ports ="), "{text}");
+        let back = parse(&text).unwrap();
+        assert_eq!(m.plan(&back.targets[0], &cx).unwrap().ports, want);
+    }
+
     #[test]
     fn plugin_module_targets_are_checked() {
         let tmp = tempfile::tempdir().unwrap();
