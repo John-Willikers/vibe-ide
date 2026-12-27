@@ -5,6 +5,8 @@
 //! kit is split into modules (see [`modules`]); every piece of output is put
 //! together from [`modules::MODULES`] in registry order.
 
+#[cfg(test)]
+mod consistency;
 mod extract;
 mod html;
 pub mod markdown;

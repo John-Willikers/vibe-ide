@@ -87,8 +87,8 @@ fn markup_at(src: &str, at: usize) -> Option<(Token<'_>, usize)> {
     let rest = &src[at..];
     let b = rest.as_bytes();
     let next = *b.get(1)?;
-    if rest.starts_with("<!--") {
-        let end = rest[4..].find("-->").map_or(src.len(), |p| at + 4 + p + 3);
+    if let Some(comment) = rest.strip_prefix("<!--") {
+        let end = comment.find("-->").map_or(src.len(), |p| at + 4 + p + 3);
         return Some((Token::Other(&src[at..end]), end));
     }
     if next == b'!' || next == b'?' {
