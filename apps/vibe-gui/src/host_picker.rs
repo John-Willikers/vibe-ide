@@ -10,7 +10,8 @@
 //!
 //! Before connecting to an ssh host it checks that key login works
 //! ([`crate::ssh_keys::probe`], "Checking…"); a host that only takes a
-//! password gets the key setup dialog instead.
+//! password gets the Set up key login dialog ([`KeySetupDialog`]) instead,
+//! and connects once key login works.
 //! Emits [`HostPickerEvent::Connect`].
 
 use std::path::PathBuf;
@@ -32,7 +33,8 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as Lucide;
 
-use crate::logic::hosts;
+use crate::key_setup_dialog::{KeySetupDialog, KeySetupEvent};
+use crate::logic::{hosts, key_setup};
 use crate::settings::{HostChoice, Settings};
 use crate::ssh_keys::{KeySetupError, Probe};
 
@@ -92,6 +94,8 @@ pub struct HostPicker {
     wsl_task: Option<Task<()>>,
     /// Checking that key login works before connecting.
     checking: Option<Checking>,
+    /// The Set up key login dialog, when open.
+    key_setup: Option<(Entity<KeySetupDialog>, Subscription)>,
     _sub: Subscription,
 }
 
@@ -102,11 +106,15 @@ impl HostPicker {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("user@host, or a Host alias from ~/.ssh/config")
         });
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
-            InputEvent::PressEnter { .. } => this.submit(cx),
-            InputEvent::Change if this.error.take().is_some() => cx.notify(),
-            _ => {}
-        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                InputEvent::Change if this.error.take().is_some() => cx.notify(),
+                _ => {}
+            },
+        );
         Self {
             input,
             entries: Vec::new(),
@@ -119,6 +127,7 @@ impl HostPicker {
             wsl: None,
             wsl_task: None,
             checking: None,
+            key_setup: None,
             _sub: sub,
         }
     }
@@ -151,6 +160,7 @@ impl HostPicker {
         }
         self.error = None;
         self.checking = None;
+        self.key_setup = None;
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -183,14 +193,14 @@ impl HostPicker {
             .collect();
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.checking.is_some() {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking.is_some() || self.key_setup.is_some() {
             return;
         }
         let typed = self.input.read(cx).value().trim().to_string();
         if !typed.is_empty() {
             match hosts::validate_host(&typed) {
-                Ok(h) => self.pick(HostChoice::Remote(h), cx),
+                Ok(h) => self.pick(HostChoice::Remote(h), window, cx),
                 Err(e) => {
                     self.error = Some(e.into());
                     cx.notify();
@@ -199,7 +209,7 @@ impl HostPicker {
             return;
         }
         match self.entries.get(self.selected) {
-            Some((choice, _)) => self.pick(choice.clone(), cx),
+            Some((choice, _)) => self.pick(choice.clone(), window, cx),
             None => {
                 self.error = Some("Enter a host to connect to.".into());
                 cx.notify();
@@ -209,27 +219,27 @@ impl HostPicker {
 
     /// Connect to `choice`: ssh hosts after a key login check, the
     /// others right away.
-    fn pick(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
-        if self.checking.is_some() {
+    fn pick(&mut self, choice: HostChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking.is_some() || self.key_setup.is_some() {
             return;
         }
         match choice {
-            HostChoice::Remote(host) => self.start_probe(host, cx),
+            HostChoice::Remote(host) => self.start_probe(host, window, cx),
             other => cx.emit(HostPickerEvent::Connect(other)),
         }
     }
 
     /// Check (off the UI thread) that key login works on `host`.
-    fn start_probe(&mut self, host: String, cx: &mut Context<Self>) {
+    fn start_probe(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let (flag, h) = (cancel.clone(), host.clone());
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { crate::ssh_keys::probe(&h, &flag) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.on_probe(result, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.on_probe(result, window, cx));
         });
         self.checking = Some(Checking {
             host,
@@ -246,7 +256,12 @@ impl HostPicker {
         }
     }
 
-    fn on_probe(&mut self, result: Result<Probe, KeySetupError>, cx: &mut Context<Self>) {
+    fn on_probe(
+        &mut self,
+        result: Result<Probe, KeySetupError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(checking) = self.checking.take() else {
             return;
         };
@@ -261,7 +276,10 @@ impl HostPicker {
                 unsupported,
             }) => {
                 log::info!("key login to {host} fails; the server offers {methods:?}");
-                self.needs_key(host, unsupported, cx);
+                match unsupported {
+                    None => self.open_key_setup(host, window, cx),
+                    Some(why) => self.error = Some(format!("{host} needs key login: {why}").into()),
+                }
             }
             Err(KeySetupError::Cancelled) => {}
             // Unreachable and the like: the normal connect shows why.
@@ -273,18 +291,36 @@ impl HostPicker {
         cx.notify();
     }
 
-    /// Key login fails on `host`. `unsupported` says why key setup can't
-    /// help, when it can't.
-    fn needs_key(&mut self, host: String, unsupported: Option<String>, _cx: &mut Context<Self>) {
-        self.error = Some(match unsupported {
-            Some(why) => format!("{host} needs key login: {why}").into(),
-            None => format!("{host} asks for a password; Vibe needs key login.").into(),
-        });
+    /// Open the Set up key login dialog for `host` (also from the
+    /// Connect failed screen). Once key login works it connects.
+    pub fn open_key_setup(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.checking = None;
+        self.error = None;
+        let dialog = cx.new(|cx| KeySetupDialog::new(host, window, cx));
+        let sub = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, ev: &KeySetupEvent, window, cx| {
+                this.key_setup = None;
+                match ev {
+                    KeySetupEvent::Done(host) => {
+                        cx.emit(HostPickerEvent::Connect(HostChoice::Remote(host.clone())));
+                    }
+                    KeySetupEvent::Cancelled(host) => {
+                        this.error = Some(key_setup::cancelled_note(host).into());
+                        this.input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+                cx.notify();
+            },
+        );
+        self.key_setup = Some((dialog, sub));
+        cx.notify();
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let n = self.entries.len();
-        if n == 0 && self.checking.is_none() {
+        if self.key_setup.is_some() || (n == 0 && self.checking.is_none()) {
             return;
         }
         match ev.keystroke.key.as_str() {
@@ -297,7 +333,7 @@ impl HostPicker {
             }
             _ => return,
         }
-        if self.checking.is_some() {
+        if self.checking.is_some() || self.key_setup.is_some() {
             return;
         }
         self.moved = true;
@@ -337,13 +373,13 @@ impl HostPicker {
                 el.bg(theme.list_active)
                     .border_color(theme.list_active_border)
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if this.checking.is_some() {
                     return;
                 }
                 this.selected = ix;
                 this.moved = true;
-                this.pick(pick.clone(), cx);
+                this.pick(pick.clone(), window, cx);
             }))
             .child(icon.small().text_color(theme.muted_foreground))
             .child(
@@ -377,7 +413,8 @@ impl Render for HostPicker {
         // Listed, and none there: say how to get one.
         let no_wsl = self.wsl.as_ref().is_some_and(Vec::is_empty);
         let checking = self.checking.as_ref().map(|c| c.host.clone());
-        v_flex()
+        let dialog = self.key_setup.as_ref().map(|(d, _)| d.clone());
+        let picker = v_flex()
             .id("host-picker")
             .size_full()
             .items_center()
@@ -413,7 +450,9 @@ impl Render for HostPicker {
                                     .label("Connect")
                                     .loading(checking.is_some())
                                     .disabled(checking.is_some())
-                                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
+                                    ),
                             ),
                     )
                     .when_some(checking, |el, host| {
@@ -473,6 +512,7 @@ impl Render for HostPicker {
                                      and its distros show up here.",
                         ))
                     }),
-            )
+            );
+        div().relative().size_full().child(picker).children(dialog)
     }
 }
