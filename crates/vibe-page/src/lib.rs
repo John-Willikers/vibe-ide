@@ -7,5 +7,7 @@
 
 pub mod markdown;
 pub mod modules;
+pub mod theme;
 
 pub use modules::{MODULES, Module};
+pub use theme::Theme;

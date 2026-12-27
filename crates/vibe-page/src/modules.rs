@@ -80,7 +80,12 @@ pub const MODULES: &[Module] = &[
             ("v-callout", &["title"]),
             (
                 "table",
-                &["data-filter", "data-compact", "data-nosort", "data-max-rows"],
+                &[
+                    "data-filter",
+                    "data-compact",
+                    "data-nosort",
+                    "data-max-rows",
+                ],
             ),
             ("th", &["data-delta"]),
         ],
@@ -138,7 +143,11 @@ mod tests {
     fn names_are_unique_and_core_is_first() {
         assert_eq!(MODULES[0].name, "core");
         for (i, m) in MODULES.iter().enumerate() {
-            assert!(MODULES[i + 1..].iter().all(|n| n.name != m.name), "{}", m.name);
+            assert!(
+                MODULES[i + 1..].iter().all(|n| n.name != m.name),
+                "{}",
+                m.name
+            );
         }
     }
 
