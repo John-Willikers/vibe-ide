@@ -1166,6 +1166,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::GetFeedback { session_id } => {
             ServerMsg::Feedback(Box::new(crate::feedback::get(state, &session_id)?))
         }
+        ClientMsg::SendFeedback { session_id } => {
+            ServerMsg::Feedback(Box::new(crate::feedback::send(state, &session_id)?))
+        }
         ClientMsg::ListIssues {
             project_id,
             refresh,

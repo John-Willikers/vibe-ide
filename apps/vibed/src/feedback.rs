@@ -10,12 +10,27 @@
 //!   folder that also holds the report. Its id is chosen first so the
 //!   reporter tool server can be pointed at that folder in the agent's
 //!   (persisted) arguments ([`plan_prompts::feedback_args`]).
+//! - **Live preview.** Claude's `propose_issue` (`crate::feedback_mcp`)
+//!   writes `report.json` from its own process; the PostToolUse hook of
+//!   the call ([`on_hook`]) reloads it and pushes `FeedbackUpdated`. The
+//!   Environment block is written by the daemon at start, never by Claude.
+//! - **Send.** Only `ClientMsg::SendFeedback` files anything ([`send`]):
+//!   one `create_issue` on [`REPO`] through the server's gh, holding the
+//!   report's lock, so a second Send (or a revision) can't slip in; the
+//!   issue is then remembered as `sent` and later Sends are refused.
+//!   Labels aren't created (outside users can't); the title prefix and
+//!   the hidden marker carry the kind when GitHub drops the label.
 
 use std::path::PathBuf;
 
 use serde_json::Value;
+use vibe_connect::ConnectorError;
+use vibe_connect::issues::GhIssues;
 use vibe_core::CreateOpts;
-use vibe_proto::{ErrorCode, FeedbackEnvironment, FeedbackReport, SessionInfo, SessionKind};
+use vibe_proto::{
+    ContentBlock, ErrorCode, FeedbackEnvironment, FeedbackReport, FeedbackSent, SessionInfo,
+    SessionKind,
+};
 
 use crate::feedback_store::{self, ReportFile, ReportStore};
 use crate::plan_prompts;
@@ -24,6 +39,11 @@ use crate::server::{Push, State};
 
 /// Folder under the state dir holding one folder per Feedback session.
 pub(crate) const FEEDBACK_DIR: &str = "feedback";
+/// Where every report is filed (`owner/name` on [`HOST`]).
+pub(crate) const REPO: &str = "John-Willikers/vibe-ide";
+pub(crate) const HOST: &str = "github.com";
+/// Why Send can't run without gh.
+const NO_GH: &str = "The GitHub CLI (gh) is not installed on the server: install it and connect GitHub in Settings.";
 /// Longest first message kept as the session's title (characters).
 const TITLE_MAX: usize = 60;
 
@@ -157,6 +177,82 @@ pub(crate) fn environment(client_version: &str, client_os: &str) -> FeedbackEnvi
         protocol: vibe_proto::PROTOCOL_VERSION,
         server_os: std::env::consts::OS.to_string(),
         server_arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
+/// `ClientMsg::SendFeedback`: file the proposal as an issue on [`REPO`],
+/// once. Refused (`Conflict`) when already sent, `InvalidRequest` with no
+/// proposal yet; gh missing or logged out is `Conflict` with the
+/// "connect it in Settings" message, and the report stays as it was for
+/// another try. Pushed, and Claude is told it was filed.
+pub(crate) fn send(state: &State, session_id: &str) -> Result<FeedbackReport> {
+    let store = store(state, session_id)?;
+    let (sent, file) = store.update(|f| {
+        if let Some(sent) = &f.sent {
+            return Err(PlanFail::new(
+                ErrorCode::Conflict,
+                format!(
+                    "this report was already sent as #{}: {}",
+                    sent.number, sent.url
+                ),
+            ));
+        }
+        let Some(proposal) = &f.proposal else {
+            return Err(PlanFail::new(
+                ErrorCode::InvalidRequest,
+                "there is no issue to send yet: Claude proposes it first",
+            ));
+        };
+        let env = f.environment.clone().unwrap_or_else(|| environment("", ""));
+        let issue = feedback_store::issue_of(proposal, Some(&env));
+        // No `ensure_labels`: only the repository's triagers may create
+        // (or set) labels; GitHub drops the label for everyone else.
+        let created = gh(state)
+            .and_then(|gh| gh.create_issue(&issue.title, &issue.body, &issue.labels))
+            .map_err(connector_fail)?;
+        let sent = FeedbackSent {
+            number: created.number,
+            url: created.url,
+        };
+        f.sent = Some(sent.clone());
+        Ok(sent)
+    })?;
+    eprintln!("vibed: feedback {session_id} filed as {}", sent.url);
+    let report = report(session_id, &file);
+    push(state, &report);
+    let note = format!(
+        "[Vibe] The user pressed Send: this report was filed as issue #{} ({}). \
+         Thank them in one short sentence and give them the link.",
+        sent.number, sent.url
+    );
+    if let Err(e) = state
+        .sessions
+        .chat_send(session_id, vec![ContentBlock::Text(note)])
+    {
+        // Filed either way; the chat just doesn't hear of it.
+        eprintln!("vibed: telling feedback {session_id} it was sent: {e}");
+    }
+    Ok(report)
+}
+
+/// The fixed repository through the server's gh.
+fn gh(state: &State) -> std::result::Result<GhIssues, ConnectorError> {
+    let (resolve, path) = crate::issues::gh_lookup(state);
+    let gh = resolve("gh").ok_or_else(|| ConnectorError::Unavailable(NO_GH.into()))?;
+    Ok(GhIssues::new(gh, Some(path), HOST, REPO))
+}
+
+fn connector_fail(e: ConnectorError) -> PlanFail {
+    let code = match e {
+        ConnectorError::Unavailable(_) => ErrorCode::Conflict,
+        _ => ErrorCode::Io,
+    };
+    PlanFail::new(code, e.to_string())
+}
+
+impl From<std::io::Error> for PlanFail {
+    fn from(e: std::io::Error) -> Self {
+        io_fail(e)
     }
 }
 
