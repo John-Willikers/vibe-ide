@@ -105,6 +105,9 @@ cmd_check() {
 cmd_install() {
   not_on_windows
   need_cli
+  # No prompts (and --yes --accept-eula below): a question in the setup
+  # terminal would stop the install.
+  export UNITY_NON_INTERACTIVE=1
   # (The loop runs in a subshell: a failed install ends it with 1.)
   needed | while IFS= read -r line; do
     case $line in
@@ -117,11 +120,16 @@ cmd_install() {
       continue
     fi
     say "Installing Unity $v..."
+    say "This downloads about 5-10 GB and can take 20 minutes or more: leave this window open until it says done."
     if [ -n "$c" ]; then
-      unity install "$v" -c "$c" || exit 1
+      unity install "$v" -c "$c" --yes --accept-eula || exit 1
     else
-      unity install "$v" || exit 1
+      unity install "$v" --yes --accept-eula || exit 1
     fi
+    # The Editor's own Software Terms, so it opens without their dialog.
+    unity terms accept "$v" --yes ||
+      say "(Couldn't accept the Editor's terms here: the Editor asks when it first opens.)"
+    say "Unity $v is installed: done."
   done || exit 1
 }
 

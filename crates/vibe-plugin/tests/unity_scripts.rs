@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Answers `editors path 6000.3.7f1` (installed) and nothing else; logs
-/// every call to `$UNITY_LOG`. With `$UNITY_NO_EDITOR` set, `unity
+/// every call to `$UNITY_LOG`, and `$UNITY_NON_INTERACTIVE` with the
+/// subcommand to `$UNITY_LOG.env`. With `$UNITY_NO_EDITOR` set, `unity
 /// command` fails as when no Editor has the project open.
 const FAKE_UNITY: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$UNITY_LOG"
+printf '%s %s\n' "${UNITY_NON_INTERACTIVE:-unset}" "$1" >> "$UNITY_LOG.env"
 if [ "$1 $2" = "editors path" ]; then
   [ "$3" = "6000.3.7f1" ] && { echo "/opt/unity/6000.3.7f1"; exit 0; }
   echo "EDITOR_NOT_INSTALLED" >&2
@@ -154,9 +156,20 @@ fn check_fails_and_install_installs_the_missing_editor() {
     assert!(o.status.success(), "{o:?}");
     let calls = f.calls();
     assert!(
-        calls.contains(&"install 2022.3.40f1 -c cbdda657d2f0".to_string()),
+        calls.contains(&"install 2022.3.40f1 -c cbdda657d2f0 --yes --accept-eula".to_string()),
         "{calls:?}"
     );
+    // The Editor's terms too, so it opens without their dialog.
+    assert!(
+        calls.contains(&"terms accept 2022.3.40f1 --yes".to_string()),
+        "{calls:?}"
+    );
+    // Nothing may stop at a prompt in the setup terminal.
+    let env = fs::read_to_string(f.log.with_extension("log.env")).unwrap();
+    assert!(env.lines().any(|l| l == "1 install"), "{env}");
+    assert!(!env.contains("unset"), "{env}");
+    // The size and time, up front.
+    assert!(stdout(&o).contains("5-10 GB"), "{o:?}");
     assert!(
         !calls.iter().any(|c| c.starts_with("install 6000")),
         "{calls:?}"

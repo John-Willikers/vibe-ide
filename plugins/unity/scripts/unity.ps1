@@ -115,6 +115,9 @@ function Invoke-Check {
 
 function Invoke-Install {
     Assert-Cli
+    # No prompts (and --yes --accept-eula below): a question in the setup
+    # terminal would stop the install.
+    $env:UNITY_NON_INTERACTIVE = '1'
     $needed = Get-Needed
     foreach ($p in $script:Unrecognised) {
         Write-Output "Unrecognised Editor version in ${p}: skipped"
@@ -125,12 +128,19 @@ function Invoke-Install {
             continue
         }
         Write-Output "Installing Unity $($pv.Version)..."
+        Write-Output 'This downloads about 5-10 GB and can take 20 minutes or more: leave this window open until it says done.'
         if ($pv.Changeset) {
-            & unity install $pv.Version -c $pv.Changeset
+            & unity install $pv.Version -c $pv.Changeset --yes --accept-eula
         } else {
-            & unity install $pv.Version
+            & unity install $pv.Version --yes --accept-eula
         }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # The Editor's own Software Terms, so it opens without their dialog.
+        & unity terms accept $pv.Version --yes
+        if ($LASTEXITCODE -ne 0) {
+            Write-Output "(Couldn't accept the Editor's terms here: the Editor asks when it first opens.)"
+        }
+        Write-Output "Unity $($pv.Version) is installed: done."
     }
     exit 0
 }
