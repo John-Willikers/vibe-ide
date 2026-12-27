@@ -35,6 +35,8 @@ pub enum SetupEvent {
 pub struct ToolSlot {
     pub info: ToolTerminal,
     pub view: Entity<TerminalView>,
+    /// The fix it runs (`None`: started by another request).
+    pub action: Option<SetupAction>,
 }
 
 impl ToolSlot {
@@ -291,9 +293,13 @@ impl SetupCenter {
             info.status,
             SessionStatus::Exited { .. } | SessionStatus::Ended
         );
+        let was_running = slot.running();
         slot.info = info;
         if exited {
             slot.view.update(cx, |v, cx| v.set_exited(true, cx));
+        }
+        if exited && was_running && slot.action == Some(SetupAction::DisablePasswordLogin) {
+            self.password_fix_finished(cx);
         }
         cx.notify();
     }
@@ -432,6 +438,10 @@ impl SetupCenter {
             return;
         };
         self.error = None;
+        let action = match &msg {
+            ClientMsg::RunSetupAction { action } => Some(*action),
+            _ => None,
+        };
         let reply = backend.request(msg);
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
@@ -446,7 +456,7 @@ impl SetupCenter {
                 match reply {
                     Ok(ServerMsg::Readiness(r)) => this.on_readiness(*r, cx),
                     Ok(ServerMsg::Connectors(list)) => this.connectors = list,
-                    Ok(ServerMsg::ToolStarted(info)) => this.show_tool(info, cx),
+                    Ok(ServerMsg::ToolStarted(info)) => this.show_tool(info, action, cx),
                     Ok(_) => {}
                     Err(e) => {
                         this.checking = false;
@@ -463,11 +473,16 @@ impl SetupCenter {
     /// Claude's "Install from GitHub").
     pub fn adopt_tool(&mut self, info: ToolTerminal, cx: &mut Context<Self>) {
         self.error = None;
-        self.show_tool(info, cx);
+        self.show_tool(info, None, cx);
         cx.notify();
     }
 
-    fn show_tool(&mut self, info: ToolTerminal, cx: &mut Context<Self>) {
+    fn show_tool(
+        &mut self,
+        info: ToolTerminal,
+        action: Option<SetupAction>,
+        cx: &mut Context<Self>,
+    ) {
         // A push may have overtaken the reply: it is newer.
         let info = match self.early.iter().position(|t| t.id == info.id) {
             Some(i) => self.early.remove(i),
@@ -481,6 +496,16 @@ impl SetupCenter {
             SessionStatus::Exited { .. } | SessionStatus::Ended
         );
         let view = cx.new(|cx| TerminalView::new(id, router, exited, cx));
-        self.tool = Some(ToolSlot { info, view });
+        self.tool = Some(ToolSlot { info, view, action });
+        // It finished before its reply came back.
+        if exited && action == Some(SetupAction::DisablePasswordLogin) {
+            self.password_fix_finished(cx);
+        }
+    }
+
+    /// The password-off terminal exited (however it went): check the host
+    /// again, so the tip goes once `password` is gone from its methods.
+    fn password_fix_finished(&mut self, cx: &mut Context<Self>) {
+        self.check_password_login(cx);
     }
 }
