@@ -53,6 +53,8 @@ pub(super) struct Builder {
     pub(super) day: Entity<InputState>,
     pub(super) error: Option<SharedString>,
     pub(super) busy: bool,
+    /// The "Describe it" box at the top (#138), for a new schedule only.
+    pub(super) draft: Option<super::draft::DraftBox>,
     _subs: Vec<Subscription>,
 }
 
@@ -240,6 +242,8 @@ impl SchedulesView {
             }),
         );
         name.update(cx, |s, cx| s.focus(window, cx));
+        // A new schedule starts at "Describe it" (it takes the focus).
+        let draft = editing.is_none().then(|| self.new_draft_box(window, cx));
         self.next_dialog_id += 1;
         self.builder = Some(Builder {
             id: self.next_dialog_id,
@@ -256,18 +260,22 @@ impl SchedulesView {
             day,
             error: None,
             busy: false,
+            draft,
             _subs: subs,
         });
         cx.notify();
     }
 
     pub(super) fn close_builder(&mut self, cx: &mut Context<Self>) {
-        if self.builder.take().is_some() {
+        if let Some(b) = self.builder.take() {
+            if let Some(d) = &b.draft {
+                d.composer.update(cx, |c, cx| c.cancel_voice(cx));
+            }
             cx.notify();
         }
     }
 
-    fn set_kind(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_kind(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &mut self.builder else {
             return;
         };
@@ -493,6 +501,7 @@ impl SchedulesView {
             cx,
         )
         .id("schedule-builder")
+        .children(b.draft.as_ref().map(|d| self.render_draft_box(d, busy, cx)))
         .child(modal::field("Name", Input::new(&b.name).disabled(busy), cx))
         .child(modal::field(
             "Job",

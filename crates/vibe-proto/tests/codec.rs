@@ -729,6 +729,14 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::ListScheduleRuns { id: "a1b2".into() },
         ClientMsg::ListForeignSchedules,
+        ClientMsg::DraftScheduleFromText {
+            text: "every weekday at seven, give me the tech news".into(),
+            project_hint: None,
+        },
+        ClientMsg::DraftScheduleFromText {
+            text: String::new(),
+            project_hint: Some("vibe-ide".into()),
+        },
     ]
 }
 
@@ -1959,6 +1967,18 @@ fn server_samples() -> Vec<ServerMsg> {
         status: SchedulerStatus::default(),
         entries: Vec::new(),
     });
+    v.push(ServerMsg::ScheduleDraft(Box::new(ScheduleDraft {
+        schedule: Schedule {
+            id: String::new(),
+            created_at: 0,
+            ..schedule()
+        },
+        assumptions: vec!["'In the morning' taken as 7:00.".into()],
+    })));
+    v.push(ServerMsg::ScheduleDraft(Box::new(ScheduleDraft {
+        schedule: schedule(),
+        assumptions: Vec::new(),
+    })));
     v.push(ServerMsg::Schedules(vec![ScheduleInfo {
         schedule: Schedule {
             cadence: Cadence::EveryHours(2),
@@ -2397,8 +2417,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_45() {
-    assert_eq!(PROTOCOL_VERSION, 45);
+fn protocol_version_is_46() {
+    assert_eq!(PROTOCOL_VERSION, 46);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

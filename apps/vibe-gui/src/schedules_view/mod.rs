@@ -16,6 +16,7 @@
 //! new list) as runs go, and `Schedules` when one is saved or deleted.
 
 mod builder;
+mod draft;
 mod manage;
 
 use std::collections::HashSet;
