@@ -1,9 +1,9 @@
-//! Agent badges and attention rules (hook telemetry, Phase 4), and which
+//! Agent badges and sub-agent toasts (hook telemetry, Phase 4), and which
 //! agent CLIs sessions can run (Phase 8).
 
 use std::collections::BTreeMap;
 
-use vibe_proto::{AgentInfo, AgentProtocol, AgentRef, ChangedFile, SessionStatus};
+use vibe_proto::{AgentInfo, AgentProtocol, AgentRef, ChangedFile};
 
 /// Number of badge colors for sub-agents ([`badge_color`] indexes them).
 pub const BADGE_COLORS: usize = 8;
@@ -80,51 +80,6 @@ pub fn touched_by(files: &[ChangedFile], path: &str, agent_id: &str) -> bool {
     files
         .iter()
         .any(|f| f.path == path && f.agents.iter().any(|a| a.id == agent_id))
-}
-
-/// Why a session wants the user's attention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attention {
-    /// It finished a turn (Working -> Idle), or the last background shell
-    /// of one ended (Standby -> Idle).
-    Done,
-    /// It is waiting for the user (anything -> NeedsInput).
-    NeedsInput,
-}
-
-/// The attention a status change asks for: entering NeedsInput, or Idle
-/// after working or after Standby. Entering Standby doesn't: background
-/// shells still run, and the toast waits for them. First sight of a
-/// session (`prev == None`) never does.
-pub fn attention(prev: Option<&SessionStatus>, next: &SessionStatus) -> Option<Attention> {
-    let prev = prev?;
-    if prev == next {
-        return None;
-    }
-    match next {
-        SessionStatus::NeedsInput => Some(Attention::NeedsInput),
-        SessionStatus::Idle
-            if matches!(
-                prev,
-                SessionStatus::Working | SessionStatus::Starting | SessionStatus::Standby { .. }
-            ) =>
-        {
-            Some(Attention::Done)
-        }
-        _ => None,
-    }
-}
-
-/// Toast text for a session that wants attention. `label` is its tab
-/// label (its title when it has one); `message` is the agent's own
-/// notification text, if it sent one.
-pub fn attention_text(label: &str, why: Attention, message: Option<&str>) -> String {
-    let who = label;
-    match (why, message.filter(|m| !m.trim().is_empty())) {
-        (Attention::NeedsInput, Some(m)) => format!("{who}: {m}"),
-        (Attention::NeedsInput, None) => format!("{who} needs your input"),
-        (Attention::Done, _) => format!("{who} is done"),
-    }
 }
 
 /// Toast text for a background sub-agent of session `label` that finished
@@ -339,67 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_on_idle_after_work_and_on_needs_input() {
-        use SessionStatus::*;
-        assert_eq!(attention(None, &Idle), None);
-        assert_eq!(attention(Some(&Working), &Idle), Some(Attention::Done));
-        assert_eq!(attention(Some(&Starting), &Idle), Some(Attention::Done));
-        assert_eq!(attention(Some(&Idle), &Idle), None);
-        assert_eq!(attention(Some(&NeedsInput), &Idle), None);
-        assert_eq!(attention(Some(&Exited { code: None }), &Idle), None);
-        assert_eq!(
-            attention(Some(&Working), &NeedsInput),
-            Some(Attention::NeedsInput)
-        );
-        assert_eq!(
-            attention(Some(&Idle), &NeedsInput),
-            Some(Attention::NeedsInput)
-        );
-        assert_eq!(attention(Some(&NeedsInput), &NeedsInput), None);
-        assert_eq!(attention(Some(&Idle), &Working), None);
-    }
-
-    #[test]
-    fn standby_toasts_only_when_the_last_shell_ends() {
-        use SessionStatus::*;
-        let one = Standby { shells: 1 };
-        let two = Standby { shells: 2 };
-        // Entering Standby: none.
-        assert_eq!(attention(Some(&Working), &one), None);
-        assert_eq!(attention(Some(&Starting), &one), None);
-        // Fewer shells: none; the last one ends: Done.
-        assert_eq!(attention(Some(&two), &one), None);
-        assert_eq!(attention(Some(&one), &Idle), Some(Attention::Done));
-        // A turn from Standby back to Standby: none.
-        assert_eq!(attention(Some(&one), &Working), None);
-        assert_eq!(attention(Some(&Working), &one), None);
-        // Working -> Idle still is.
-        assert_eq!(attention(Some(&Working), &Idle), Some(Attention::Done));
-        // A permission prompt in Standby still asks.
-        assert_eq!(
-            attention(Some(&one), &NeedsInput),
-            Some(Attention::NeedsInput)
-        );
-    }
-
-    #[test]
     fn toast_texts() {
-        assert_eq!(
-            attention_text("Session 1", Attention::Done, None),
-            "Session 1 is done"
-        );
-        assert_eq!(
-            attention_text(
-                "Fix parser",
-                Attention::NeedsInput,
-                Some("Claude needs your permission")
-            ),
-            "Fix parser: Claude needs your permission"
-        );
-        assert_eq!(
-            attention_text("Fix parser", Attention::NeedsInput, Some(" ")),
-            "Fix parser needs your input"
-        );
         assert_eq!(
             subagent_done_text("AI math helper", "epic-worker", 2),
             "AI math helper: epic-worker finished, 2 still running"

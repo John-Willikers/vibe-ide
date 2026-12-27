@@ -6,8 +6,8 @@
 //! The hub (in `vibed`) decides what notifies; nothing here does.
 
 use vibe_proto::{
-    NOTIFICATION_FEED_CAP, Notification, NotificationFeed, NotifyChannel, NotifyKind,
-    NotifySettings, NotifyRoute,
+    NOTIFICATION_FEED_CAP, Notification, NotificationFeed, NotifyChannel, NotifyKind, NotifyRoute,
+    NotifySettings,
 };
 
 /// Prefix of a link to a session (`vibe://session/<id>`).
@@ -284,9 +284,18 @@ mod tests {
     #[test]
     fn posted_ones_join_the_feed_once() {
         let mut feed = NotificationFeed::default();
-        assert!(apply_posted(&mut feed, note("a", NotifyKind::SessionDone, None)));
-        assert!(apply_posted(&mut feed, note("b", NotifyKind::SessionInput, None)));
-        assert!(!apply_posted(&mut feed, note("a", NotifyKind::SessionDone, None)));
+        assert!(apply_posted(
+            &mut feed,
+            note("a", NotifyKind::SessionDone, None)
+        ));
+        assert!(apply_posted(
+            &mut feed,
+            note("b", NotifyKind::SessionInput, None)
+        ));
+        assert!(!apply_posted(
+            &mut feed,
+            note("a", NotifyKind::SessionDone, None)
+        ));
         assert_eq!(feed.items[0].id, "b", "newest first");
         assert_eq!(feed.unread, 2);
         mark_read(&mut feed, &["a".into()]);
@@ -295,7 +304,10 @@ mod tests {
         assert_eq!(feed.unread, 0);
         assert!(feed.items.iter().all(|n| n.read));
         for i in 0..NOTIFICATION_FEED_CAP + 5 {
-            apply_posted(&mut feed, note(&format!("n{i}"), NotifyKind::SessionDone, None));
+            apply_posted(
+                &mut feed,
+                note(&format!("n{i}"), NotifyKind::SessionDone, None),
+            );
         }
         assert_eq!(feed.items.len(), NOTIFICATION_FEED_CAP);
         assert_eq!(feed.unread as usize, NOTIFICATION_FEED_CAP);
@@ -310,8 +322,14 @@ mod tests {
 
     #[test]
     fn tones_and_text() {
-        assert_eq!(tone(&note("a", NotifyKind::SessionDone, None)), Tone::Success);
-        assert_eq!(tone(&note("a", NotifyKind::SessionInput, None)), Tone::Warning);
+        assert_eq!(
+            tone(&note("a", NotifyKind::SessionDone, None)),
+            Tone::Success
+        );
+        assert_eq!(
+            tone(&note("a", NotifyKind::SessionInput, None)),
+            Tone::Warning
+        );
         let mut run = note("a", NotifyKind::ActionsRunFinished, None);
         run.body = "failure: Fix the parser".into();
         assert_eq!(tone(&run), Tone::Error);
@@ -400,10 +418,16 @@ mod tests {
     #[test]
     fn legacy_toggles_migrate_once_as_desktop_routes() {
         let mut s = NotifySettings::default();
-        assert!(!migrate_legacy(&mut s, true, true), "defaults: nothing to carry");
+        assert!(
+            !migrate_legacy(&mut s, true, true),
+            "defaults: nothing to carry"
+        );
         assert!(migrate_legacy(&mut s, false, true));
         assert!(!s.route(NotifyKind::SessionDone).gui);
-        assert!(s.route(NotifyKind::SessionDone).phone, "the phone is left alone");
+        assert!(
+            s.route(NotifyKind::SessionDone).phone,
+            "the phone is left alone"
+        );
         assert!(s.route(NotifyKind::SessionInput).gui);
         assert!(!migrate_legacy(&mut s, false, true), "already carried");
     }

@@ -57,6 +57,10 @@ use crate::workspace::{MainMode, SelectedAction, Workspace, WorkspaceEvent};
 /// The file finder refreshes its list at most this often while indexing.
 const INDEX_REFRESH: Duration = Duration::from_millis(150);
 
+/// Id type of the hub's toasts (one per link: a newer one about the same
+/// session replaces the older).
+struct HubToast;
+
 /// What fills the window below the top bar.
 #[derive(Debug, Clone)]
 pub enum Screen {
@@ -653,14 +657,69 @@ impl VibeApp {
         }
     }
 
-    /// The hub posted a notification (new to the feed).
+    /// The hub posted a notification (new to the feed): a toast, unless it
+    /// is about the session in front of you; when the window isn't
+    /// focused, also the OS notification and the attention request
+    /// (taskbar flash on Windows, urgency hint on X11, dock bounce on
+    /// macOS). The hub already applied the host's rules; this is the only
+    /// place the desktop hears of finished turns, input requests and
+    /// Actions runs.
     fn on_notification(
         &mut self,
         n: &vibe_proto::Notification,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        log::debug!("notification {:?}: {}", n.kind, n.title);
+        use crate::logic::notify as rules;
+        use gpui_component::notification::NotificationType;
+        let focused = window.is_window_active();
+        let overlay = self.settings.is_some() || self.feedback_open;
+        let open_project = self.workspace().map(|ws| ws.read(cx).project().id.clone());
+        let session = match (&self.screen, overlay) {
+            (Screen::Workspace(ws), false) => ws.read(cx).shown_session().map(str::to_string),
+            _ => None,
+        };
+        let viewing = rules::Viewing {
+            focused,
+            session: session.as_deref(),
+        };
+        if !rules::wants_toast(n, viewing) {
+            return;
+        }
+        // Another project's: say which.
+        let project = n
+            .project_id
+            .as_deref()
+            .filter(|p| open_project.as_deref() != Some(*p))
+            .and_then(|p| self.project_name(p, cx));
+        let (title, body) = rules::toast_text(n, project.as_deref());
+        let kind = match rules::tone(n) {
+            rules::Tone::Success => NotificationType::Success,
+            rules::Tone::Warning => NotificationType::Warning,
+            rules::Tone::Error => NotificationType::Error,
+            rules::Tone::Info => NotificationType::Info,
+        };
+        let key = SharedString::from(n.link.clone().unwrap_or_else(|| n.id.clone()));
+        let app = cx.entity().downgrade();
+        let item = n.clone();
+        let mut toast = Notification::new()
+            .with_type(kind)
+            .id1::<HubToast>(key)
+            .on_click(move |_, window, cx| {
+                let _ = app.update(cx, |this, cx| this.follow_notification(&item, window, cx));
+            });
+        toast = if body.trim().is_empty() {
+            toast.message(title)
+        } else {
+            toast.title(title).message(body)
+        };
+        if !focused {
+            toast = toast.in_app_and_system();
+            if app_settings::get(cx).sessions.request_attention {
+                window.request_attention();
+            }
+        }
+        window.push_notification(toast, cx);
     }
 
     /// Reconnect automatically after the next backoff delay; the banner

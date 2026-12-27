@@ -7,9 +7,11 @@
 //! [`POLL_ACTIVE`](rules::POLL_ACTIVE) while shown and a run is going,
 //! [`POLL_IDLE`](rules::POLL_IDLE) while shown otherwise, and
 //! [`POLL_BACKGROUND`](rules::POLL_BACKGROUND) while hidden only until
-//! the running runs end, so a build you are waiting for still toasts
-//! ([`ActionsViewEvent::Finished`]) from another tab. The workspace starts
-//! one fetch when the project opens (for the header's running badge).
+//! the running runs end, so a build you are waiting for still notifies
+//! from another tab: the daemon's notification hub sees the run finish in
+//! the fetched list and posts it (the app shows that, not this view). The
+//! workspace starts one fetch when the project opens (for the header's
+//! running badge).
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,8 +41,6 @@ use crate::modal;
 pub enum ActionsViewEvent {
     /// Show an error toast.
     Error(String),
-    /// A run that was going has ended (`ok`: it succeeded).
-    Finished { message: String, ok: bool },
     /// Switch to this session's tab.
     OpenSession(String),
     /// "Connect GitHub": open Settings → Accounts.
@@ -256,14 +256,6 @@ impl ActionsView {
         self.loading = false;
         match reply {
             Ok(ServerMsg::Actions(list)) if list.branch == self.filter => {
-                if let Some(before) = &self.list {
-                    for r in rules::finished(before, &list) {
-                        cx.emit(ActionsViewEvent::Finished {
-                            message: rules::finished_message(r),
-                            ok: rules::run_tone(r) == Tone::Pass,
-                        });
-                    }
-                }
                 self.error = None;
                 self.list = Some(*list);
             }

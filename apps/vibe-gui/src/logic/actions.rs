@@ -73,32 +73,6 @@ pub fn poll_after(list: Option<&ActionList>, shown: bool) -> Option<Duration> {
     }
 }
 
-/// Runs that were going in `before` and are completed in `after`.
-pub fn finished<'a>(before: &ActionList, after: &'a ActionList) -> Vec<&'a ActionRun> {
-    after
-        .runs
-        .iter()
-        .filter(|r| !is_active(r))
-        .filter(|r| {
-            before
-                .runs
-                .iter()
-                .any(|b| b.id == r.id && b.attempt == r.attempt && is_active(b))
-        })
-        .collect()
-}
-
-/// The toast for a finished run: `CI #42 on master: success`.
-pub fn finished_message(r: &ActionRun) -> String {
-    format!(
-        "{} #{} on {}: {}",
-        r.workflow,
-        r.number,
-        r.branch,
-        state_label(&r.status, &r.conclusion)
-    )
-}
-
 /// `1m 05s`, `42s`, `1h 03m`; empty when it hasn't started.
 pub fn duration_label(start: i64, end: i64) -> String {
     if start <= 0 || end < start {
@@ -215,26 +189,6 @@ mod tests {
         assert_eq!(poll_after(None, true), Some(POLL_IDLE));
         assert_eq!(poll_after(Some(&going), false), Some(POLL_BACKGROUND));
         assert_eq!(poll_after(Some(&done), false), None);
-    }
-
-    #[test]
-    fn finished_runs() {
-        let before = list(vec![
-            run(1, "in_progress", ""),
-            run(2, "completed", "failure"),
-        ]);
-        let after = list(vec![
-            run(3, "queued", ""),
-            run(1, "completed", "success"),
-            run(2, "completed", "failure"),
-        ]);
-        let f = finished(&before, &after);
-        assert_eq!(f.len(), 1);
-        assert_eq!(finished_message(f[0]), "CI #7 on master: success");
-        // A re-run (new attempt) that ends without being seen going: no toast.
-        let mut rerun = run(2, "completed", "success");
-        rerun.attempt = 2;
-        assert!(finished(&before, &list(vec![rerun])).is_empty());
     }
 
     #[test]

@@ -556,7 +556,11 @@ pub fn render_panel(
                     .rounded_md()
                     .bg(theme.warning.opacity(0.12))
                     .text_xs()
-                    .child(Icon::new(Lucide::BellOff).xsmall().text_color(theme.warning))
+                    .child(
+                        Icon::new(Lucide::BellOff)
+                            .xsmall()
+                            .text_color(theme.warning),
+                    )
                     .child("Notifications are off on this host: nothing new is recorded."),
             )
         })
