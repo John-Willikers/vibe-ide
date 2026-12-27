@@ -212,6 +212,12 @@ impl KeySetupFlow {
     }
 }
 
+/// Whether a connect error is ssh refusing our key (`Permission denied
+/// (publickey,password).`), so the Connect failed screen offers key setup.
+pub fn offers_key_setup(connect_error: &str) -> bool {
+    connect_error.contains("Permission denied (")
+}
+
 /// The note the picker shows after Cancel.
 pub fn cancelled_note(host: &str) -> String {
     format!(
@@ -223,6 +229,15 @@ pub fn cancelled_note(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_denied_errors_offer_key_setup() {
+        assert!(offers_key_setup(
+            "ssh me@box failed (exit 255):\nme@box: Permission denied (publickey,password)."
+        ));
+        assert!(!offers_key_setup("ssh: Could not resolve hostname box"));
+        assert!(!offers_key_setup("Permission denied")); // a remote file error
+    }
 
     #[test]
     fn steps_and_their_states() {
