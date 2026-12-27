@@ -5,18 +5,23 @@
 //! **Add host** asks for a host ([`AddHostDialog`]), checks key login and
 //! adds it to the recent hosts, through the Set up key login dialog
 //! ([`KeySetupDialog`]) when the host only takes a password. Nothing
-//! connects from here.
+//! connects from here. Each ssh host's row has **Set up key login…**
+//! (the same check, then that dialog) and a small status from the last
+//! check ("key login ✓", "password only"): hosts are checked when the
+//! section opens, once per run of the app ([`HostProbes`]).
 //!
 //! The key is looked up with [`crate::ssh_keys::default_key`] (never
 //! created by looking) each time the section opens.
 
-use std::sync::atomic::AtomicBool;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, FontWeight, SharedString, Subscription, Task,
-    Window, div,
+    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Global, SharedString,
+    Subscription, Task, Window, div,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable,
@@ -28,12 +33,13 @@ use gpui_component::{
 use gpui_kit_assets::IconName as Lucide;
 
 use super::SettingsView;
-use crate::add_host_dialog::{AddHostDialog, AddHostEvent};
+use crate::add_host_dialog::{AddHostDialog, AddHostEvent, Verdict, verdict};
 use crate::app_settings;
 use crate::key_setup_dialog::tilde;
 use crate::key_setup_dialog::{KeySetupDialog, KeySetupEvent};
 use crate::logic::ssh_keys::key_summary;
-use crate::ssh_keys::{KeyInfo, PlannedKey};
+use crate::settings::HostChoice;
+use crate::ssh_keys::{KeyInfo, KeySetupError, PlannedKey, Probe};
 
 /// How long "Copied" shows on the copy button.
 const COPIED_PAUSE: Duration = Duration::from_millis(1500);
@@ -49,6 +55,80 @@ enum KeyState {
     Failed(String),
 }
 
+/// A recent host's key login, from its last check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostStatus {
+    KeyWorks,
+    /// Key login fails; Set up key login can fix it.
+    PasswordOnly,
+    /// Key login fails and can't be set up from here (why).
+    NoKeyLogin(String),
+    /// The host could not be reached (why).
+    Unreachable(String),
+    /// The check failed otherwise (why).
+    Unknown(String),
+}
+
+/// A probe's result as a row status (`None`: it was stopped).
+pub fn host_status(result: &Result<Probe, KeySetupError>) -> Option<HostStatus> {
+    Some(match result {
+        Ok(Probe::KeyWorks) => HostStatus::KeyWorks,
+        Ok(Probe::NeedsKey {
+            unsupported: None, ..
+        }) => HostStatus::PasswordOnly,
+        Ok(Probe::NeedsKey {
+            unsupported: Some(why),
+            ..
+        }) => HostStatus::NoKeyLogin(why.clone()),
+        Err(KeySetupError::Cancelled) => return None,
+        Err(e @ KeySetupError::Connect { .. }) => HostStatus::Unreachable(e.to_string()),
+        Err(e) => HostStatus::Unknown(e.to_string()),
+    })
+}
+
+/// The recent hosts' last check, kept in memory for the app's run (so
+/// reopening Settings doesn't check them all again).
+#[derive(Default)]
+pub struct HostProbes(HashMap<String, HostStatus>);
+
+impl Global for HostProbes {}
+
+fn cached_status(host: &str, cx: &App) -> Option<HostStatus> {
+    cx.try_global::<HostProbes>()
+        .and_then(|p| p.0.get(host).cloned())
+}
+
+fn set_status(host: &str, status: Option<HostStatus>, cx: &mut App) {
+    let probes = &mut cx.default_global::<HostProbes>().0;
+    match status {
+        Some(s) => probes.insert(host.to_string(), s),
+        None => probes.remove(host),
+    };
+}
+
+/// A host's check in flight.
+struct Probing {
+    /// Tells this check's result from a stopped earlier one's.
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The ssh hosts of the recent list (not the WSL distros).
+fn ssh_hosts(recent: &[String]) -> Vec<String> {
+    recent
+        .iter()
+        .filter(|h| matches!(HostChoice::from_recent(h), HostChoice::Remote(_)))
+        .cloned()
+        .collect()
+}
+
 #[derive(Default)]
 pub struct ConnectionPane {
     key: KeyState,
@@ -62,12 +142,98 @@ pub struct ConnectionPane {
     key_setup: Option<(Entity<KeySetupDialog>, Subscription)>,
     /// The last add / setup's outcome: (it worked, text).
     note: Option<(bool, SharedString)>,
+    /// Hosts being checked.
+    probing: HashMap<String, Probing>,
+    next_probe: u64,
 }
 
 impl SettingsView {
-    /// Settings → Connection opened: look the key up again.
+    /// Settings → Connection opened: look the key up again, and check
+    /// the ssh hosts not checked yet.
     pub(super) fn connection_opened(&mut self, cx: &mut Context<Self>) {
         self.load_key(cx);
+        let recent = app_settings::get(cx).recent_hosts.clone();
+        for host in ssh_hosts(&recent) {
+            if cached_status(&host, cx).is_none() {
+                self.probe_host(host, None, cx);
+            }
+        }
+    }
+
+    /// Check key login on `host` (off the UI thread) and cache the
+    /// status; with a window (Set up key login…), act on it after.
+    fn probe_host(&mut self, host: String, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.connection.probing.contains_key(&host) {
+            return;
+        }
+        self.connection.next_probe += 1;
+        let id = self.connection.next_probe;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (flag, h) = (cancel.clone(), host.clone());
+        let job = cx
+            .background_executor()
+            .spawn(async move { crate::ssh_keys::probe(&h, &flag) });
+        let h = host.clone();
+        let task = match window {
+            Some(window) => cx.spawn_in(window, async move |this, cx| {
+                let result = job.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.on_host_probe(&h, id, result, Some(window), cx)
+                });
+            }),
+            None => cx.spawn(async move |this, cx| {
+                let result = job.await;
+                let _ = this.update(cx, |this, cx| this.on_host_probe(&h, id, result, None, cx));
+            }),
+        };
+        self.connection.probing.insert(
+            host,
+            Probing {
+                id,
+                cancel,
+                _task: task,
+            },
+        );
+        cx.notify();
+    }
+
+    fn on_host_probe(
+        &mut self,
+        host: &str,
+        id: u64,
+        result: Result<Probe, KeySetupError>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection.probing.get(host).is_none_or(|p| p.id != id) {
+            return;
+        }
+        self.connection.probing.remove(host);
+        log::info!("key login check for {host}: {result:?}");
+        set_status(host, host_status(&result), cx);
+        if let Some(window) = window {
+            match verdict(host, &result) {
+                Verdict::Add => {
+                    self.connection.note =
+                        Some((true, format!("Key login to {host} works already.").into()))
+                }
+                Verdict::SetUpKey => self.open_key_setup(host.to_string(), false, window, cx),
+                Verdict::Error(e) => self.connection.note = Some((false, e.into())),
+                Verdict::Nothing => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// The row's Set up key login…: check, then the dialog.
+    fn set_up_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection.add_host.is_some() || self.connection.key_setup.is_some() {
+            return;
+        }
+        self.connection.note = None;
+        // A lazy check of this host would not open the dialog: redo it.
+        self.connection.probing.remove(&host);
+        self.probe_host(host, Some(window), cx);
     }
 
     fn load_key(&mut self, cx: &mut Context<Self>) {
@@ -152,6 +318,7 @@ impl SettingsView {
             match ev {
                 AddHostEvent::Added(host) => {
                     this.add_recent_host(host, cx);
+                    set_status(host, Some(HostStatus::KeyWorks), cx);
                     this.connection.note =
                         Some((true, format!("Added {host}: key login works.").into()));
                 }
@@ -199,6 +366,7 @@ impl SettingsView {
                 this.connection.key_setup = None;
                 match ev {
                     KeySetupEvent::Done(host) => {
+                        set_status(host, Some(HostStatus::KeyWorks), cx);
                         if add {
                             this.add_recent_host(host, cx);
                         }
@@ -363,6 +531,48 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The row's "key login ✓" / "password only" / … chip.
+    fn render_host_status(&self, ix: usize, host: &str, checking: bool, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let chip = h_flex()
+            .id(("host-status", ix))
+            .flex_shrink_0()
+            .gap_1()
+            .text_xs();
+        if checking {
+            return chip
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().xsmall())
+                .child("checking…")
+                .into_any_element();
+        }
+        let (text, color, why): (&str, _, Option<String>) = match cached_status(host, cx) {
+            None => return div().into_any_element(),
+            Some(HostStatus::KeyWorks) => ("key login ✓", theme.success, None),
+            Some(HostStatus::PasswordOnly) => (
+                "password only",
+                theme.warning,
+                Some(
+                    "Key login fails; the server takes a password. Set up key login to fix it."
+                        .into(),
+                ),
+            ),
+            Some(HostStatus::NoKeyLogin(why)) => ("no key login", theme.warning, Some(why)),
+            Some(HostStatus::Unreachable(why)) => {
+                ("unreachable", theme.muted_foreground, Some(why))
+            }
+            Some(HostStatus::Unknown(why)) => ("not checked", theme.muted_foreground, Some(why)),
+        };
+        chip.text_color(color)
+            .child(text)
+            .when_some(why, |el, why| {
+                el.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(why.clone()).build(window, cx)
+                })
+            })
+            .into_any_element()
+    }
+
     pub(super) fn render_connection(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = app_settings::get(cx).clone();
         let this = cx.entity().downgrade();
@@ -392,6 +602,8 @@ impl SettingsView {
             let c = self.setup.read(cx);
             (c.ssh_host().map(str::to_string), c.password_item(cx))
         };
+        let ssh = ssh_hosts(&s.recent_hosts);
+        let dialog_open = self.connection.add_host.is_some() || self.connection.key_setup.is_some();
         let theme = cx.theme();
         for (ix, host) in s.recent_hosts.iter().enumerate() {
             let h = host.clone();
@@ -399,6 +611,21 @@ impl SettingsView {
                 .as_ref()
                 .filter(|_| tip_host.as_deref() == Some(host.as_str()))
                 .map(|item| self.render_password_tip(host, item, this.clone(), cx));
+            let is_ssh = ssh.contains(host);
+            let checking = self.connection.probing.contains_key(host);
+            let status = is_ssh.then(|| self.render_host_status(ix, host, checking, cx));
+            let setup = is_ssh.then(|| {
+                let h = host.clone();
+                Button::new(("setup-host-key", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::KeyRound)
+                    .tooltip("Set up key login…")
+                    .disabled(checking || dialog_open)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_up_host(h.clone(), window, cx)
+                    }))
+            });
             list = list.child(
                 h_flex()
                     .px_3()
@@ -429,6 +656,8 @@ impl SettingsView {
                         },
                     )
                     .children(tip)
+                    .children(status)
+                    .children(setup)
                     .child(
                         Button::new(("forget-host", ix))
                             .ghost()
@@ -512,5 +741,52 @@ impl SettingsView {
                     .child(list),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logic::ssh_keys::AuthMethods;
+
+    #[test]
+    fn probe_results_map_to_row_statuses() {
+        assert_eq!(
+            host_status(&Ok(Probe::KeyWorks)),
+            Some(HostStatus::KeyWorks)
+        );
+        let needs = |unsupported: Option<String>| {
+            Ok(Probe::NeedsKey {
+                methods: AuthMethods::default(),
+                unsupported,
+            })
+        };
+        assert_eq!(host_status(&needs(None)), Some(HostStatus::PasswordOnly));
+        assert_eq!(
+            host_status(&needs(Some("proxy".into()))),
+            Some(HostStatus::NoKeyLogin("proxy".into()))
+        );
+        assert_eq!(host_status(&Err(KeySetupError::Cancelled)), None);
+        assert!(matches!(
+            host_status(&Err(KeySetupError::Connect {
+                host: "box".into(),
+                reason: "refused".into()
+            })),
+            Some(HostStatus::Unreachable(_))
+        ));
+        assert!(matches!(
+            host_status(&Err(KeySetupError::Key("no home".into()))),
+            Some(HostStatus::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn only_ssh_hosts_are_checked() {
+        let recent = [
+            "devbox".to_string(),
+            "wsl:Ubuntu".to_string(),
+            "me@gpu".to_string(),
+        ];
+        assert_eq!(ssh_hosts(&recent), ["devbox", "me@gpu"]);
     }
 }
