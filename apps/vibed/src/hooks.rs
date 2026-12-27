@@ -390,6 +390,8 @@ fn parse_record(state: &State, record: &[u8]) -> Option<(String, Value)> {
 fn process(state: &State, sid: &str, mut job: Job) -> Processed {
     // Plan threads and spikes: planner tool calls push the thread's state.
     crate::plans::on_hook(state, sid, &job.payload);
+    // Feedback sessions: a proposed issue pushes the new preview.
+    crate::feedback::on_hook(state, sid, &job.payload);
     let Some(hook) = Hook::parse(&job.payload) else {
         return Processed::default();
     };

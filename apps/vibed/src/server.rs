@@ -156,6 +156,8 @@ pub(crate) enum Push {
     SessionPlan(Box<vibe_proto::SessionPlan>),
     /// `ServerMsg::PluginsChanged`.
     Plugins(Box<vibe_proto::PluginList>),
+    /// `ServerMsg::FeedbackUpdated`.
+    Feedback(Box<vibe_proto::FeedbackReport>),
 }
 
 impl State {

@@ -13,12 +13,14 @@
 
 use std::path::PathBuf;
 
+use serde_json::Value;
 use vibe_core::CreateOpts;
-use vibe_proto::{ErrorCode, SessionInfo, SessionKind};
+use vibe_proto::{ErrorCode, FeedbackEnvironment, FeedbackReport, SessionInfo, SessionKind};
 
+use crate::feedback_store::{self, ReportFile, ReportStore};
 use crate::plan_prompts;
 use crate::plans::PlanFail;
-use crate::server::State;
+use crate::server::{Push, State};
 
 /// Folder under the state dir holding one folder per Feedback session.
 pub(crate) const FEEDBACK_DIR: &str = "feedback";
@@ -71,6 +73,81 @@ pub(crate) fn start(
     Ok(info)
 }
 
+/// The report store of Feedback session `session_id`, which must be live
+/// (`NotFound` / `InvalidRequest` otherwise).
+fn store(state: &State, session_id: &str) -> Result<ReportStore> {
+    let info = state.sessions.get(session_id)?;
+    if info.kind != SessionKind::Feedback {
+        return Err(PlanFail::new(
+            ErrorCode::InvalidRequest,
+            format!("session {session_id} is not a Feedback session"),
+        ));
+    }
+    ReportStore::open(&dir_of(state, session_id)).map_err(io_fail)
+}
+
+fn io_fail(e: std::io::Error) -> PlanFail {
+    PlanFail::new(ErrorCode::Io, e.to_string())
+}
+
+/// The protocol's report from what is on disk.
+fn report(session_id: &str, file: &ReportFile) -> FeedbackReport {
+    feedback_store::report_of(session_id, file, || environment("", ""))
+}
+
+/// `ClientMsg::GetFeedback`.
+pub(crate) fn get(state: &State, session_id: &str) -> Result<FeedbackReport> {
+    let file = store(state, session_id)?.load().map_err(io_fail)?;
+    Ok(report(session_id, &file))
+}
+
+fn push(state: &State, report: &FeedbackReport) {
+    let _ = state.updates.send(Push::Feedback(Box::new(report.clone())));
+}
+
+/// Hook worker: after a reporter tool call (`mcp__vibe-feedback__*`,
+/// failed ones too) of a Feedback session, reload its report and push it
+/// (the tool server wrote it).
+pub(crate) fn on_hook(state: &State, sid: &str, payload: &Value) {
+    let event = payload.get("hook_event_name").and_then(Value::as_str);
+    let reporter_tool = matches!(event, Some("PostToolUse" | "PostToolUseFailure"))
+        && payload
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(is_reporter_tool);
+    if !reporter_tool {
+        return;
+    }
+    let Ok(store) = store(state, sid) else {
+        return;
+    };
+    match store.load() {
+        Ok(file) => push(state, &report(sid, &file)),
+        Err(e) => eprintln!("vibed: feedback {sid}: {e}"),
+    }
+}
+
+/// A tool of the reporter tool server, as Claude names it.
+fn is_reporter_tool(name: &str) -> bool {
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.strip_prefix(plan_prompts::FEEDBACK_MCP_SERVER))
+        .is_some_and(|rest| rest.starts_with("__"))
+}
+
+/// The environment of a report: the client's `client_version` and
+/// `client_os` as sent, this daemon's version and protocol, and the
+/// server's OS and CPU.
+pub(crate) fn environment(client_version: &str, client_os: &str) -> FeedbackEnvironment {
+    FeedbackEnvironment {
+        client_version: client_version.trim().to_string(),
+        client_os: client_os.trim().to_string(),
+        vibed_version: crate::vibe_build_info().semver(),
+        protocol: vibe_proto::PROTOCOL_VERSION,
+        server_os: std::env::consts::OS.to_string(),
+        server_arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
 /// The agent a Feedback session runs: the default one when it speaks
 /// Claude Code's hooks (the reporter needs its flags and tool server),
 /// else the configured `claude` agent, else the default anyway.
@@ -114,5 +191,13 @@ mod tests {
         );
         let long = "x".repeat(70);
         assert_eq!(title_of(&long), format!("Feedback: {}…", "x".repeat(60)));
+    }
+
+    #[test]
+    fn reporter_tools_by_name() {
+        assert!(is_reporter_tool("mcp__vibe-feedback__propose_issue"));
+        assert!(!is_reporter_tool("mcp__vibe-feedback-x__propose_issue"));
+        assert!(!is_reporter_tool("mcp__vibe-plan__upsert_draft"));
+        assert!(!is_reporter_tool("Read"));
     }
 }

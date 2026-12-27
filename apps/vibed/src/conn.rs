@@ -1163,6 +1163,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             &client_version,
             &client_os,
         )?),
+        ClientMsg::GetFeedback { session_id } => {
+            ServerMsg::Feedback(Box::new(crate::feedback::get(state, &session_id)?))
+        }
         ClientMsg::ListIssues {
             project_id,
             refresh,
@@ -1761,6 +1764,7 @@ where
             Ok(Push::Issues(list)) => ServerMsg::Issues(list),
             Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
             Ok(Push::Plugins(list)) => ServerMsg::PluginsChanged(list),
+            Ok(Push::Feedback(report)) => ServerMsg::FeedbackUpdated(report),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

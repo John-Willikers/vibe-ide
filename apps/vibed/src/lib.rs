@@ -24,6 +24,8 @@ mod dictation;
 mod diff;
 mod epic;
 mod feedback;
+pub mod feedback_mcp;
+pub mod feedback_store;
 pub mod files;
 mod hooks;
 mod issues;
