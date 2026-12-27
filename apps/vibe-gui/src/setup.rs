@@ -5,8 +5,16 @@
 //! Accounts). The daemon pushes every change; see `vibed`'s `setup`.
 //! What it looks like is decided in [`crate::logic::setup`] and drawn by
 //! `settings_view::setup`.
+//!
+//! On an ssh host it also checks, in the background, whether the server
+//! still takes passwords now that the key works
+//! ([`crate::ssh_keys::password_check`]): the "Password login is on" tip
+//! ([`SetupCenter::password_item`]), with a one-click fix on Linux.
 
-use gpui::{AppContext as _, Context, Entity, EventEmitter};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use vibe_proto::{
     ClientMsg, ConnectorStatus, Readiness, ReadinessItem, ServerMsg, SessionStatus, SetupAction,
     ToolTerminal,
@@ -61,6 +69,12 @@ pub struct SetupCenter {
     host: Option<String>,
     /// Bumped per connection: replies to an older one are dropped.
     generation: u64,
+    /// The ssh host connected to (`None`: this computer or WSL).
+    ssh_host: Option<String>,
+    /// Its password login, once checked.
+    password: Option<logic::PasswordLogin>,
+    /// The running password check, and its cancel flag.
+    password_task: Option<(Task<()>, Arc<AtomicBool>)>,
 }
 
 impl EventEmitter<SetupEvent> for SetupCenter {}
@@ -82,7 +96,84 @@ impl SetupCenter {
             auto_opened: Vec::new(),
             host: None,
             generation: 0,
+            ssh_host: None,
+            password: None,
+            password_task: None,
         }
+    }
+
+    /// The ssh host the next [`set_backend`](Self::set_backend) is for
+    /// (`None`: this computer or a WSL distro, which have no password tip).
+    pub fn set_ssh_host(&mut self, host: Option<String>) {
+        if host != self.ssh_host {
+            self.cancel_password_check();
+            self.password = None;
+            self.ssh_host = host;
+        }
+    }
+
+    pub fn ssh_host(&self) -> Option<&str> {
+        self.ssh_host.as_deref()
+    }
+
+    /// The connected ssh host's password login, once checked.
+    pub fn password_login(&self) -> Option<logic::PasswordLogin> {
+        self.password
+    }
+
+    /// The "Password login is on" row for Server setup, unless the user
+    /// said "Not now" for this host.
+    pub fn password_item(&self, cx: &App) -> Option<vibe_proto::ReadinessItem> {
+        let host = self.ssh_host.as_deref()?;
+        if crate::app_settings::get(cx).password_tip_dismissed(host) {
+            return None;
+        }
+        self.password.as_ref().and_then(logic::password_item)
+    }
+
+    fn cancel_password_check(&mut self) {
+        if let Some((_, cancel)) = self.password_task.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Check (again) whether the ssh host still takes passwords: two ssh
+    /// round trips in the background, no root needed.
+    pub fn check_password_login(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.ssh_host.clone().filter(|_| self.backend.is_some()) else {
+            return;
+        };
+        self.cancel_password_check();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let probe_host = host.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { crate::ssh_keys::password_check(&probe_host, &flag) });
+        let task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ssh_host.as_deref() != Some(host.as_str()) {
+                    return;
+                }
+                this.password_task = None;
+                match result {
+                    Ok(Some(c)) => {
+                        this.password = Some(logic::PasswordLogin {
+                            on: c.methods.can_install(),
+                            os: logic::server_os(&c.uname),
+                        });
+                    }
+                    Ok(None) => this.password = None,
+                    Err(crate::ssh_keys::KeySetupError::Cancelled) => {}
+                    Err(e) => {
+                        log::info!("password login check on {host}: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.password_task = Some((task, cancel));
     }
 
     /// Connected to `host` (or not): check right away.
@@ -103,6 +194,11 @@ impl SetupCenter {
         if self.backend.is_some() {
             self.refresh(false, cx);
             self.request(ClientMsg::ListConnectors, cx);
+            if self.password.is_none() && self.password_task.is_none() {
+                self.check_password_login(cx);
+            }
+        } else {
+            self.cancel_password_check();
         }
         cx.notify();
     }

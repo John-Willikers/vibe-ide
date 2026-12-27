@@ -818,6 +818,7 @@ impl SettingsView {
 
     fn render_connection(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = app_settings::get(cx).clone();
+        let this = cx.entity().downgrade();
         let theme = cx.theme();
         let mut list = v_flex()
             .mt_2()
@@ -837,8 +838,18 @@ impl SettingsView {
                     ),
             );
         }
+        // The connected ssh host's "Password login is on" tip.
+        let (tip_host, tip_item) = {
+            let c = self.setup.read(cx);
+            (c.ssh_host().map(str::to_string), c.password_item(cx))
+        };
+        let theme = cx.theme();
         for (ix, host) in s.recent_hosts.iter().enumerate() {
             let h = host.clone();
+            let tip = tip_item
+                .as_ref()
+                .filter(|_| tip_host.as_deref() == Some(host.as_str()))
+                .map(|item| self.render_password_tip(host, item, this.clone(), cx));
             list = list.child(
                 h_flex()
                     .px_3()
@@ -868,6 +879,7 @@ impl SettingsView {
                             )
                         },
                     )
+                    .children(tip)
                     .child(
                         Button::new(("forget-host", ix))
                             .ghost()

@@ -5,8 +5,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Hsla, SharedString, Window, div,
-    px,
+    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Hsla, SharedString, WeakEntity,
+    Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -14,6 +14,7 @@ use gpui_component::{
     h_flex,
     input::{Input, InputState},
     spinner::Spinner,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -102,7 +103,12 @@ impl SettingsView {
                         .on_click(move |_, _, cx| center.update(cx, |c, cx| c.refresh(true, cx)))
                 });
 
-        let items: Vec<ReadinessItem> = c.readiness().map(|r| r.items.clone()).unwrap_or_default();
+        let mut items: Vec<ReadinessItem> =
+            c.readiness().map(|r| r.items.clone()).unwrap_or_default();
+        // The GUI's own check of the ssh host: the password tip, last of
+        // the built-ins.
+        items.extend(c.password_item(cx));
+        let ssh_host = c.ssh_host().map(str::to_string);
         // The built-in items, then a card per plugin with its requirements.
         // `ix` stays the item's index in `items` (unique button ids).
         let (builtin, groups) = logic::grouped(&items);
@@ -149,7 +155,7 @@ impl SettingsView {
                 .border_1()
                 .border_color(theme.border)
                 .overflow_hidden();
-            if group.is_none() && items.is_empty() {
+            if group.is_none() && items.iter().all(|i| i.id == logic::PASSWORD_ITEM) {
                 list = list.child(
                     h_flex()
                         .px_4()
@@ -167,7 +173,12 @@ impl SettingsView {
             }
             for (row, item) in rows.into_iter().enumerate() {
                 let ix = index_of(item);
-                let (icon, color) = state_look(item.state, cx);
+                let password_tip = item.id == logic::PASSWORD_ITEM;
+                let (icon, color) = if password_tip {
+                    (Lucide::ShieldQuestionMark, cx.theme().warning)
+                } else {
+                    state_look(item.state, cx)
+                };
                 let mut buttons = h_flex().gap_1p5().flex_shrink_0();
                 for (ai, action) in item.actions.iter().copied().enumerate() {
                     let label = logic::action_label(action, item);
@@ -220,9 +231,24 @@ impl SettingsView {
                             .outline()
                             .small()
                             .icon(Lucide::ExternalLink)
-                            .label("How to install")
+                            .label(logic::link_label(item))
                             .tooltip(url.clone())
                             .on_click(move |_, _, cx| cx.open_url(&url)),
+                    );
+                }
+                if password_tip && let Some(host) = ssh_host.clone() {
+                    buttons = buttons.child(
+                        Button::new(("setup-not-now", ix))
+                            .ghost()
+                            .small()
+                            .label("Not now")
+                            .tooltip("Hide this tip for this host")
+                            .on_click(move |_, _, cx| {
+                                let host = host.clone();
+                                crate::app_settings::change(cx, move |s| {
+                                    s.dismiss_password_tip(&host)
+                                });
+                            }),
                     );
                 }
                 list = list.child(
@@ -239,8 +265,14 @@ impl SettingsView {
                                 .gap_0p5()
                                 .child(
                                     div()
+                                        .id(("setup-title", ix))
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
+                                        .when(password_tip, |el| {
+                                            el.tooltip(|window, cx| {
+                                                Tooltip::new(logic::PASSWORD_TIP).build(window, cx)
+                                            })
+                                        })
                                         .child(item.title.clone()),
                                 )
                                 .child(
@@ -285,6 +317,73 @@ impl SettingsView {
             .children(cards)
             .children(terminal)
             .into_any_element()
+    }
+
+    /// The "Password login is on" tip on `host`'s row in Settings →
+    /// Connection: a hover text, the fix (it runs in Server setup's
+    /// terminal, so it opens that page) or the docs link, and "Not now".
+    pub(super) fn render_password_tip(
+        &self,
+        host: &str,
+        item: &ReadinessItem,
+        this: WeakEntity<SettingsView>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let c = self.setup.read(cx);
+        let tool_running = c.tool().is_some_and(|t| t.running());
+        let mut el = h_flex().gap_1p5().flex_shrink_0().child(
+            h_flex()
+                .id("password-tip")
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .bg(theme.warning.opacity(0.12))
+                .text_xs()
+                .text_color(theme.warning)
+                .child(Icon::new(Lucide::ShieldQuestionMark).xsmall())
+                .child(logic::PASSWORD_TITLE)
+                .tooltip(|window, cx| Tooltip::new(logic::PASSWORD_TIP).build(window, cx)),
+        );
+        if item.actions.contains(&SetupAction::DisablePasswordLogin) {
+            let center = self.setup.clone();
+            el = el.child(
+                Button::new("password-tip-fix")
+                    .outline()
+                    .xsmall()
+                    .label("Turn off")
+                    .tooltip(logic::action_hint(SetupAction::DisablePasswordLogin))
+                    .disabled(c.busy().is_some() || tool_running)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |v, cx| v.show(Section::Setup, cx));
+                        center.update(cx, |c, cx| c.run(SetupAction::DisablePasswordLogin, cx));
+                    }),
+            );
+        } else if let Some(url) = item.link.clone() {
+            el = el.child(
+                Button::new("password-tip-docs")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::ExternalLink)
+                    .label(logic::link_label(item))
+                    .tooltip(url.clone())
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        let host = host.to_string();
+        el.child(
+            Button::new("password-tip-dismiss")
+                .ghost()
+                .xsmall()
+                .label("Not now")
+                .tooltip("Hide this tip for this host")
+                .on_click(move |_, _, cx| {
+                    let host = host.clone();
+                    crate::app_settings::change(cx, move |s| s.dismiss_password_tip(&host));
+                }),
+        )
+        .into_any_element()
     }
 
     /// The setup terminal card: what runs, the sign-in link, the terminal.

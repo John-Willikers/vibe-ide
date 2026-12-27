@@ -477,7 +477,14 @@ impl VibeApp {
                 // Terminals re-attach before the workspace reloads.
                 self.terminals.set_backend(Some(backend.clone()), cx);
                 let b = Some(backend.clone());
-                self.setup.update(cx, |s, cx| s.set_backend(b, cx));
+                let ssh_host = match &self.target {
+                    Some(Target::Remote { host }) => Some(host.clone()),
+                    _ => None,
+                };
+                self.setup.update(cx, |s, cx| {
+                    s.set_ssh_host(ssh_host);
+                    s.set_backend(b, cx)
+                });
                 if let Some(f) = &self.feedback {
                     let b = Some(backend.clone());
                     f.update(cx, |f, cx| f.set_backend(b, cx));
