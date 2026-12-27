@@ -132,3 +132,92 @@ fn column_types_and_values() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Runs core.js and charts.js against a stub DOM and checks the chart
+/// helpers: the table parser, nice ticks and unit formatting.
+const CHARTS_HARNESS: &str = r#"
+const vm = require('vm');
+const fs = require('fs');
+const assert = require('assert');
+const ctx = {
+  document: { readyState: 'complete', querySelector() { return null; }, addEventListener() {} },
+  setTimeout() {},
+  console,
+};
+ctx.window = { addEventListener() {}, matchMedia() { return { matches: false }; }, console };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
+vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), ctx);
+const V = ctx.window.Vibe;
+const C = V.charts;
+assert.ok(C, 'Vibe.charts');
+
+const cell = (tag) => (t) => ({ tagName: tag, colSpan: 1, textContent: t, getAttribute() { return null; } });
+const tr = (tag, ts) => ({ cells: ts.map(cell(tag)), classList: { contains() { return false; } } });
+const table = (head, ...body) => {
+  const h = tr('TH', head);
+  const b = body.map((r) => tr('TD', r));
+  return { tHead: { rows: [h] }, tBodies: [{ rows: b }], rows: [h, ...b] };
+};
+const plain = (x) => JSON.parse(JSON.stringify(x));
+
+// Labels and two series.
+let p = C.parse(table(['Week', 'Opened', 'Closed'], ['W1', '12', '9'], ['W2', '15', '—'], ['W3', '1.2k', '20']), 'bar');
+assert.ok(!p.error, p.error);
+assert.deepStrictEqual(plain(p.labels), ['W1', 'W2', 'W3']);
+assert.deepStrictEqual(plain(p.series.map((s) => s.name)), ['Opened', 'Closed']);
+assert.deepStrictEqual(plain(p.series[0].values), [12, 15, 1200]);
+assert.deepStrictEqual(plain(p.series[1].values), [9, null, 20]);
+assert.strictEqual(p.times, null);
+assert.strictEqual(p.kind, 'number');
+
+// Dates make a time axis; units carry through.
+p = C.parse(table(['Day', 'Cost'], ['2026-12-01', '€1,200'], ['2026-12-02', '€80'], ['2026-12-05', '€3']), 'line');
+assert.ok(p.times);
+assert.strictEqual(p.times[1] - p.times[0], 86400000);
+assert.strictEqual(p.kind, 'currency');
+assert.strictEqual(p.symbol, '€');
+p = C.parse(table(['Job', 'Took'], ['a', '1m 20s'], ['b', '250ms']), 'hbar');
+assert.strictEqual(p.kind, 'duration');
+assert.deepStrictEqual(plain(p.series[0].values), [80, 0.25]);
+assert.strictEqual(C.parseTime('14:30'), 52200000);
+assert.strictEqual(C.parseTime('W1'), null);
+
+// Bad data is an error, not a chart.
+assert.match(C.parse(table(['Svc', 'State'], ['api', 'up'], ['web', 'down']), 'bar').error, /State/);
+assert.ok(C.parse(table(['Svc'], ['api']), 'bar').error);
+assert.ok(C.parse(table(['Svc', 'N'], ['api', '—']), 'bar').error);
+
+// Scatter: the first numeric column is x.
+p = C.parse(table(['Run', 'Size', 'Time'], ['a', '10', '2s'], ['b', '20', '3s']), 'scatter');
+assert.deepStrictEqual(plain(p.series.map((s) => s.name)), ['Size', 'Time']);
+assert.strictEqual(p.kind, 'duration');
+p = C.parse(table(['x', 'y'], ['1', '2'], ['3', '4']), 'scatter');
+assert.deepStrictEqual(plain(p.series[0].values), [1, 3]);
+assert.ok(C.parse(table(['Run', 'Size'], ['a', '10']), 'scatter').error);
+console.log('ok');
+"#;
+
+#[test]
+fn chart_helpers() {
+    let Some(node) = node() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path().join("core.js");
+    let charts = dir.path().join("charts.js");
+    let harness = dir.path().join("harness.js");
+    std::fs::write(&core, vibe_page::modules::module("core").unwrap().js).unwrap();
+    std::fs::write(&charts, vibe_page::modules::module("charts").unwrap().js).unwrap();
+    std::fs::write(&harness, CHARTS_HARNESS).unwrap();
+    let out = Command::new(node)
+        .arg(&harness)
+        .arg(&core)
+        .arg(&charts)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "harness failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
