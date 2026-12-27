@@ -952,7 +952,8 @@ impl Workspace {
     }
 
     /// Show or hide the selected session's Run view (the header's Run
-    /// button, the palette). `start`: also run its target.
+    /// button, the palette); with no session selected, the project's (its
+    /// main checkout). `start`: also run its target.
     pub(super) fn toggle_run_view(&mut self, start: bool, cx: &mut Context<Self>) {
         let Some(v) = self
             .selected
@@ -960,8 +961,17 @@ impl Workspace {
             .and_then(|id| self.session_views.get(id))
             .cloned()
         else {
+            if start {
+                self.show_project_run(true, cx);
+                self.project_run_view(cx).update(cx, |r, cx| r.start(cx));
+            } else {
+                let shown = self.project_run_shown();
+                self.show_project_run(!shown, cx);
+            }
             return;
         };
+        // From the project's Run view: to the session's, not away from it.
+        let from_project = self.project_run_shown();
         if !matches!(self.center, Center::Session) {
             self.follow_user_moved(None, cx);
         }
@@ -971,21 +981,25 @@ impl Workspace {
                 v.set_run_shown(true, cx);
                 v.run_view().update(cx, |r, cx| r.start(cx));
             } else {
-                let shown = v.run_shown();
+                let shown = v.run_shown() && !from_project;
                 v.set_run_shown(!shown, cx);
             }
         });
         cx.notify();
     }
 
-    /// Stop the selected session's run.
+    /// Stop the selected session's run; with no session selected, or the
+    /// project's Run view shown, the project's.
     pub(super) fn stop_selected_run(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self
+        let session = self
             .selected
             .as_ref()
             .and_then(|id| self.session_views.get(id))
-        {
+            .filter(|_| !self.project_run_shown());
+        if let Some(v) = session {
             v.update(cx, |v, cx| v.run_view().update(cx, |r, cx| r.stop(cx)));
+        } else if let Some(r) = &self.project_run {
+            r.update(cx, |r, cx| r.stop(cx));
         }
     }
 
