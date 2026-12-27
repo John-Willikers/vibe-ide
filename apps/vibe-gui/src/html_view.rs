@@ -6,7 +6,7 @@
 //! - [`sandboxed`] puts a Content-Security-Policy `<meta>` ([`CSP`]) first
 //!   in its `<head>`: inline styles, scripts and `data:` images only, so it
 //!   can't fetch anything;
-//! - navigation is blocked ([`navigation`]): web and mail links open in the
+//! - navigation is blocked ([`NavGate`]): web and mail links open in the
 //!   system browser instead, `target=_blank` too;
 //! - no IPC handler; devtools only in debug builds.
 //!
@@ -142,26 +142,65 @@ fn escape(s: &str) -> String {
 /// What to do when the page navigates to a URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
-    /// The page itself (`about:blank`, the `data:` URL the HTML string is
-    /// loaded as) and in-page `#anchors`: let it.
+    /// Our own load of the page (`about:blank` on WebKit, the `data:` URL
+    /// WebView2 loads an HTML string as) and in-page `#anchors`: let it.
     Allow,
     /// A web or mail link: block it and open it in the system browser.
     External,
-    /// Anything else (`file:`, `javascript:`, custom schemes): block it.
+    /// Anything else (`file:`, `javascript:`, custom schemes, a `data:`
+    /// document the page opens itself, which would have no CSP): block it.
     Block,
 }
 
-/// The navigation rule for `url` (see [`Nav`]).
-pub fn navigation(url: &str) -> Nav {
-    let scheme = url
-        .split_once(':')
-        .map(|(s, _)| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match scheme.as_str() {
-        "about" | "data" => Nav::Allow,
-        "http" | "https" | "mailto" => Nav::External,
-        _ => Nav::Block,
+/// The navigation rule. A `data:` URL is allowed only while our own load
+/// is pending ([`NavGate::expect_load`]): the first navigation allowed
+/// after that ends it, so a page can't navigate to a `data:` document of
+/// its own (`location.href = "data:text/html,<script>…"`) and escape the
+/// CSP.
+#[derive(Debug, Default)]
+pub struct NavGate {
+    own_load: std::cell::Cell<bool>,
+}
+
+impl NavGate {
+    /// We are about to load a page (build, [`HtmlView::set_html`]).
+    pub fn expect_load(&self) {
+        self.own_load.set(true);
     }
+
+    /// The rule for a navigation to `url`.
+    pub fn decide(&self, url: &str) -> Nav {
+        let nav = match scheme(url).as_str() {
+            "about" => {
+                let page = url.split_once('#').map_or(url, |(p, _)| p);
+                if page.eq_ignore_ascii_case("about:blank") {
+                    Nav::Allow
+                } else {
+                    Nav::Block
+                }
+            }
+            "data" if self.own_load.get() => Nav::Allow,
+            "http" | "https" | "mailto" => Nav::External,
+            _ => Nav::Block,
+        };
+        if nav == Nav::Allow {
+            self.own_load.set(false);
+        }
+        nav
+    }
+}
+
+/// Whether a link the page opens in a new window (`target=_blank`,
+/// `window.open`) goes to the system browser: web and mail links only.
+pub fn opens_externally(url: &str) -> bool {
+    matches!(scheme(url).as_str(), "http" | "https" | "mailto")
+}
+
+/// `url`'s scheme, lowercased ("" without one).
+fn scheme(url: &str) -> String {
+    url.split_once(':')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 /// The folder under the temp dir holding "Open in browser" pages.
@@ -423,7 +462,7 @@ mod native {
     use gpui_component::ActiveTheme;
     use gpui_webview::{WebView, WebViewHandle};
 
-    use super::{HtmlView, Nav, navigation};
+    use super::{HtmlView, Nav, NavGate, opens_externally};
 
     pub(super) struct Native {
         web: Entity<WebView>,
@@ -431,6 +470,8 @@ mod native {
         handle: Rc<WebViewHandle>,
         /// Bumped by every [`Drawn`] prepaint.
         frame: Rc<Cell<u64>>,
+        /// Shared with the navigation handler.
+        gate: Rc<NavGate>,
         _links: gpui::Task<()>,
     }
 
@@ -446,11 +487,14 @@ mod native {
             let tx2 = tx.clone();
             let bg = cx.theme().background.to_rgb();
             let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+            let gate = Rc::new(NavGate::default());
+            gate.expect_load();
+            let handler_gate = gate.clone();
             let builder = wry::WebViewBuilder::new()
                 .with_html(page)
                 .with_devtools(cfg!(debug_assertions))
                 .with_background_color((byte(bg.r), byte(bg.g), byte(bg.b), 255))
-                .with_navigation_handler(move |url| match navigation(&url) {
+                .with_navigation_handler(move |url| match handler_gate.decide(&url) {
                     Nav::Allow => true,
                     Nav::External => {
                         let _ = tx.try_send(url);
@@ -463,7 +507,7 @@ mod native {
                 })
                 // target=_blank and window.open.
                 .with_new_window_req_handler(move |url, _| {
-                    if navigation(&url) == Nav::External {
+                    if opens_externally(&url) {
                         let _ = tx2.try_send(url);
                     }
                     wry::NewWindowResponse::Deny
@@ -481,11 +525,13 @@ mod native {
                 web,
                 handle,
                 frame: Rc::new(Cell::new(0)),
+                gate,
                 _links: links,
             })
         }
 
         pub(super) fn load(&self, page: &str, cx: &mut App) {
+            self.gate.expect_load();
             if let Err(e) = self.web.read(cx).load_html(page) {
                 log::warn!("html view: load failed: {e}");
             }
@@ -697,26 +743,52 @@ mod tests {
 
     #[test]
     fn navigation_rules() {
-        for url in [
-            "about:blank",
-            "about:blank#top",
-            "data:text/html,x",
-            "DATA:x",
-        ] {
-            assert_eq!(navigation(url), Nav::Allow, "{url}");
+        let gate = NavGate::default();
+        for url in ["about:blank", "about:blank#top", "ABOUT:BLANK"] {
+            assert_eq!(gate.decide(url), Nav::Allow, "{url}");
         }
         for url in ["https://example.com/", "HTTP://x", "mailto:a@b.c"] {
-            assert_eq!(navigation(url), Nav::External, "{url}");
+            assert_eq!(gate.decide(url), Nav::External, "{url}");
+            assert!(opens_externally(url));
         }
         for url in [
             "file:///etc/passwd",
             "javascript:alert(1)",
             "vibe://x",
+            "about:srcdoc",
+            "data:text/html,<script>fetch('https://x')</script>",
             "",
             "x",
         ] {
-            assert_eq!(navigation(url), Nav::Block, "{url}");
+            assert_eq!(gate.decide(url), Nav::Block, "{url}");
+            assert!(!opens_externally(url));
         }
+    }
+
+    #[test]
+    fn only_our_own_load_may_be_a_data_url() {
+        let gate = NavGate::default();
+        // WebView2 loads the HTML string as a data: URL.
+        gate.expect_load();
+        assert_eq!(
+            gate.decide("data:text/html;charset=utf-8,<p>page"),
+            Nav::Allow
+        );
+        // A data: document the page opens later has no CSP: blocked.
+        assert_eq!(
+            gate.decide("data:text/html,<script>x()</script>"),
+            Nav::Block
+        );
+        assert_eq!(gate.decide("DATA:text/html,x"), Nav::Block);
+        // WebKit loads it as about:blank, which ends the pending load too.
+        gate.expect_load();
+        assert_eq!(gate.decide("about:blank"), Nav::Allow);
+        assert_eq!(gate.decide("data:text/html,x"), Nav::Block);
+        // A blocked or external navigation doesn't end it.
+        gate.expect_load();
+        assert_eq!(gate.decide("https://example.com/"), Nav::External);
+        assert_eq!(gate.decide("javascript:x()"), Nav::Block);
+        assert_eq!(gate.decide("data:text/html,page"), Nav::Allow);
     }
 
     #[test]

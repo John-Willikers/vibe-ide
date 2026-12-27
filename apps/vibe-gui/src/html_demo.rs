@@ -56,6 +56,8 @@ a{color:#ffd86f}
 <a href="https://example.org/" target="_blank">example.org (new window)</a> ·
 <a href="mailto:someone@example.com">mail</a> ·
 <a href="#bottom">#bottom (stays)</a></p>
+<p>A data: page would have no CSP, so it's blocked:
+<a href="data:text/html,<h1>escaped the CSP</h1>">data: link</a></p>
 <p id="bottom" style="opacity:.7">Page loaded at <span id="at"></span>.</p>
 <script>
 document.getElementById('at').textContent = new Date().toLocaleTimeString();
