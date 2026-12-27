@@ -96,7 +96,7 @@ pub(crate) fn list(state: &State) -> ServerMsg {
     }
 }
 
-fn config_error(e: ConfigError) -> EditError {
+pub(crate) fn config_error(e: ConfigError) -> EditError {
     match e {
         ConfigError::Invalid(m) | ConfigError::Unsupported(m) => (ErrorCode::InvalidRequest, m),
         ConfigError::Io(e) => (ErrorCode::Io, format!("config.toml: {e}")),

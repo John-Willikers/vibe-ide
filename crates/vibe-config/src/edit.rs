@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::agents::{AgentProtocol, AgentSpec, HookFlavor, builtin_agents};
-use crate::config::{ClaudeConfig, Config, valid_model};
+use crate::config::{ClaudeConfig, Config, NotificationsConfig, parse_quiet, valid_model};
 use crate::error::{ConfigError, Result};
 
 /// File name of the daemon config in its state dir.
@@ -237,6 +237,51 @@ pub fn save_claude(text: &str, claude: &ClaudeConfig) -> Result<String> {
     let t = claude_table(&mut doc)?;
     set(t, "skip_permissions", Some(value(claude.skip_permissions)));
     set(t, "model", claude.model.as_deref().map(value));
+    Ok(doc.to_string())
+}
+
+/// The `[<name>]` table, created if missing (an inline one is converted).
+fn root_table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut Table> {
+    let root = doc.as_table_mut();
+    if !root.contains_key(name) {
+        root.insert(name, Item::Table(Table::new()));
+    }
+    let item = root.get_mut(name).expect("inserted above");
+    if let Item::Value(toml_edit::Value::InlineTable(inline)) = item {
+        let t = std::mem::take(inline).into_table();
+        *item = Item::Table(t);
+    }
+    item.as_table_mut()
+        .ok_or_else(|| ConfigError::Invalid(format!("config.toml: `{name}` is not a table")))
+}
+
+/// `config.toml` text with `[notifications]` set to `n`: `enabled`,
+/// `muted_projects` and `[notifications.channels]` are always written,
+/// `quiet` is removed when `None`. Other keys of the table (and their
+/// comments) stay.
+pub fn save_notifications(text: &str, n: &NotificationsConfig) -> Result<String> {
+    if let Some(q) = &n.quiet
+        && parse_quiet(q).is_none()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "quiet hours {q:?}: use HH:MM-HH:MM, like 22:00-07:00"
+        )));
+    }
+    let mut doc = parse(text)?;
+    let t = root_table(&mut doc, "notifications")?;
+    set(t, "enabled", Some(value(n.enabled)));
+    set(t, "muted_projects", Some(strings(&n.muted_projects)));
+    set(t, "quiet", n.quiet.as_deref().map(value));
+    if !matches!(t.get("channels"), Some(Item::Table(_))) {
+        t.insert("channels", Item::Table(Table::new()));
+    }
+    let channels = t
+        .get_mut("channels")
+        .and_then(Item::as_table_mut)
+        .expect("inserted above");
+    for (kind, to) in &n.channels {
+        set(channels, kind, Some(strings(to)));
+    }
     Ok(doc.to_string())
 }
 
@@ -546,6 +591,56 @@ args = ["--yes"]
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn notifications_round_trip_and_keep_other_keys() {
+        let text =
+            "[notifications] # mine\nenabled = false\n\n[notifications.ntfy]\ntopic = \"t\"\n";
+        let parsed = Config::parse(Path::new("/s"), text).unwrap().notifications;
+        assert!(!parsed.enabled);
+        let mut n = NotificationsConfig {
+            enabled: true,
+            muted_projects: vec!["noisy".into()],
+            quiet: Some("22:00-07:00".into()),
+            ..Default::default()
+        };
+        n.channels.insert("session_done".into(), vec!["gui".into()]);
+        let out = save_notifications(text, &n).unwrap();
+        assert!(
+            out.contains("# mine") && out.contains("topic = \"t\""),
+            "{out}"
+        );
+        assert_eq!(
+            Config::parse(Path::new("/s"), &out).unwrap().notifications,
+            n
+        );
+        // Quiet hours removed; a bad range is refused.
+        n.quiet = None;
+        let out = save_notifications(&out, &n).unwrap();
+        assert!(!out.contains("quiet"), "{out}");
+        n.quiet = Some("late".into());
+        assert!(save_notifications(&out, &n).is_err());
+        assert!(
+            Config::parse(Path::new("/s"), "[notifications]\nquiet = \"25:00-01:00\"").is_err()
+        );
+    }
+
+    #[test]
+    fn quiet_ranges() {
+        assert_eq!(parse_quiet("22:00-07:00"), Some((22 * 60, 7 * 60)));
+        assert_eq!(parse_quiet(" 9:30 - 17:05 "), Some((570, 17 * 60 + 5)));
+        for bad in [
+            "",
+            "22:00",
+            "22-07",
+            "24:00-01:00",
+            "10:60-11:00",
+            "08:00-08:00",
+            "1:2-3:4",
+        ] {
+            assert_eq!(parse_quiet(bad), None, "{bad:?}");
         }
     }
 }

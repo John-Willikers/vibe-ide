@@ -109,6 +109,8 @@ pub(crate) struct State {
     /// Server load for the system pill, sampled while watched (see
     /// `crate::sysstats`).
     pub sysstats: crate::sysstats::SysStats,
+    /// The notification hub (see `crate::notify`).
+    pub notify: crate::notify::Hub,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -158,6 +160,8 @@ pub(crate) enum Push {
     Plugins(Box<vibe_proto::PluginList>),
     /// `ServerMsg::FeedbackUpdated`.
     Feedback(Box<vibe_proto::FeedbackReport>),
+    /// `ServerMsg::NotificationPosted`.
+    Notification(Box<vibe_proto::Notification>),
 }
 
 impl State {
@@ -470,7 +474,15 @@ impl Server {
             runs: Arc::clone(&runs),
             projects_root: config.projects_root.clone(),
         }));
+        let notify = crate::notify::Hub::new(
+            crate::platform::hostname(),
+            crate::notify::settings_from_config(&config.notifications),
+        );
+        notify.add_channel(Arc::new(crate::notify::GuiChannel {
+            updates: updates.clone(),
+        }));
         let state = Arc::new(State {
+            notify,
             config,
             projects,
             sessions,

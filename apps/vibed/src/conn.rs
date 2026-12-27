@@ -1449,6 +1449,22 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         } => ServerMsg::Plugins(Box::new(
             crate::plugins::set_project(state, &project_id, &enabled).map_err(Fail::from)?,
         )),
+        ClientMsg::GetNotifySettings => {
+            ServerMsg::NotifySettings(Box::new(state.notify.settings()))
+        }
+        ClientMsg::SetNotifySettings(settings) => ServerMsg::NotifySettings(Box::new(
+            crate::notify::save_settings(state, *settings).map_err(Fail::from)?,
+        )),
+        ClientMsg::SetProjectMuted { project_id, muted } => {
+            let mut settings = state.notify.settings();
+            settings.muted_projects.retain(|p| p != &project_id);
+            if muted {
+                settings.muted_projects.push(project_id);
+            }
+            ServerMsg::NotifySettings(Box::new(
+                crate::notify::save_settings(state, settings).map_err(Fail::from)?,
+            ))
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -1779,6 +1795,7 @@ where
             Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
             Ok(Push::Plugins(list)) => ServerMsg::PluginsChanged(list),
             Ok(Push::Feedback(report)) => ServerMsg::FeedbackUpdated(report),
+            Ok(Push::Notification(n)) => ServerMsg::NotificationPosted(n),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,
