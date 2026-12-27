@@ -399,6 +399,147 @@ pub fn stable_vibed(state_dir: &Path, running: PathBuf) -> PathBuf {
     if stable.is_file() { stable } else { running }
 }
 
+/// `text` as CSV rows (what `schtasks /FO CSV` prints: every field quoted,
+/// `""` for a quote inside one); blank lines are skipped.
+pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    let end_row = |row: &mut Vec<String>, field: &mut String, rows: &mut Vec<Vec<String>>| {
+        row.push(std::mem::take(field));
+        let done = std::mem::take(row);
+        if !(done.len() == 1 && done[0].trim().is_empty()) {
+            rows.push(done);
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => row.push(std::mem::take(&mut field)),
+            '\r' if !quoted => {}
+            '\n' if !quoted => end_row(&mut row, &mut field, &mut rows),
+            c => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        end_row(&mut row, &mut field, &mut rows);
+    }
+    rows
+}
+
+/// `name` relative to `folder` when it is a task directly in it (not in a
+/// sub-folder); Task Scheduler names ignore case.
+fn in_folder<'a>(name: &'a str, folder: &str) -> Option<&'a str> {
+    let head = name.get(..folder.len())?;
+    let rest = &name[folder.len()..];
+    (head.eq_ignore_ascii_case(folder) && !rest.is_empty() && !rest.contains('\\')).then_some(rest)
+}
+
+/// The ids of the tasks directly in `folder`, from `schtasks /Query /FO
+/// CSV /NH` (the task name first in each row): only names that can be
+/// schedule ids, lowercased, each once.
+pub fn folder_ids(text: &str, folder: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for row in parse_csv(text) {
+        let Some(id) = row.first().and_then(|n| in_folder(n.trim(), folder)) else {
+            continue;
+        };
+        let id = id.to_ascii_lowercase();
+        if super::valid_id(&id) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Whether a `schtasks` value says nothing (`N/A`, empty).
+fn blank(value: &str) -> bool {
+    let v = value.trim();
+    v.is_empty() || v.eq_ignore_ascii_case("N/A")
+}
+
+/// The user's other tasks from `schtasks /Query /FO CSV /V`: every task
+/// outside `\Microsoft\` and `\Vibe\`, once (a task with several triggers
+/// has a row per trigger, their times joined by `; `). Columns are found
+/// by their (English) header names, else at their usual places, as the
+/// headers are translated on other Windows languages; the header rows
+/// (repeated per folder) are the ones whose task name doesn't start with
+/// `\`.
+pub fn parse_foreign(text: &str) -> Vec<ForeignSchedule> {
+    // Column: (header name, usual index).
+    const NAME: (&str, usize) = ("TaskName", 1);
+    const RUN: (&str, usize) = ("Task To Run", 8);
+    const STATE: (&str, usize) = ("Scheduled Task State", 11);
+    const USER: (&str, usize) = ("Run As User", 14);
+    const KIND: (&str, usize) = ("Schedule Type", 18);
+    const TIME: (&str, usize) = ("Start Time", 19);
+    const DAYS: (&str, usize) = ("Days", 22);
+    const EVERY: (&str, usize) = ("Repeat: Every", 24);
+
+    let rows = parse_csv(text);
+    let is_task = |row: &Vec<String>| row.get(NAME.1).is_some_and(|n| n.starts_with('\\'));
+    let header = rows.iter().find(|r| !is_task(r));
+    let col = |(name, usual): (&str, usize)| {
+        header
+            .and_then(|h| h.iter().position(|c| c.trim() == name))
+            .unwrap_or(usual)
+    };
+    let (name_c, run_c, state_c, user_c) = (col(NAME), col(RUN), col(STATE), col(USER));
+    let (kind_c, time_c, days_c, every_c) = (col(KIND), col(TIME), col(DAYS), col(EVERY));
+    let get = |row: &Vec<String>, c: usize| {
+        row.get(c)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !blank(v))
+    };
+
+    let mut out: Vec<ForeignSchedule> = Vec::new();
+    for row in &rows {
+        let Some(name) = get(row, name_c).filter(|n| n.starts_with('\\')) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("\\microsoft\\") || lower.starts_with("\\vibe\\") {
+            continue;
+        }
+        let mut when = get(row, kind_c).unwrap_or_default();
+        if let Some(time) = get(row, time_c) {
+            when.push_str(&format!(" at {time}"));
+        }
+        if let Some(days) = get(row, days_c) {
+            when.push_str(&format!(", {days}"));
+        }
+        if let Some(every) = get(row, every_c).filter(|e| !e.eq_ignore_ascii_case("Disabled")) {
+            when.push_str(&format!(", repeating every {every}"));
+        }
+        if get(row, state_c).is_some_and(|s| s.eq_ignore_ascii_case("Disabled")) {
+            when.push_str(" (disabled)");
+        }
+        let when = when.trim().to_string();
+        if let Some(entry) = out.iter_mut().find(|e| e.source == name) {
+            if !when.is_empty() && !entry.when.split("; ").any(|w| w == when) {
+                if !entry.when.is_empty() {
+                    entry.when.push_str("; ");
+                }
+                entry.when.push_str(&when);
+            }
+            continue;
+        }
+        out.push(ForeignSchedule {
+            when,
+            command: get(row, run_c).unwrap_or_default(),
+            source: name,
+            user: get(row, user_c),
+        });
+    }
+    out
+}
+
 /// The record of what [`TaskScheduler::sync`] registered:
 /// `<state>/schedules/taskschd.json`, schedule id to [`fingerprint`]. A
 /// task whose XML hasn't changed isn't registered again, so a daemon start
@@ -562,6 +703,18 @@ impl TaskScheduler {
         .map(drop)
     }
 
+    /// The ids of the tasks directly in our folder (`schtasks /Query /FO
+    /// CSV /NH` lists every task the user can see).
+    fn list_folder(&self) -> Result<Vec<String>, String> {
+        let text = self.schtasks(&[
+            OsStr::new("/Query"),
+            OsStr::new("/FO"),
+            OsStr::new("CSV"),
+            OsStr::new("/NH"),
+        ])?;
+        Ok(folder_ids(&text, &self.folder))
+    }
+
     fn read_record(&self) -> BTreeMap<String, String> {
         std::fs::read(&self.record)
             .ok()
@@ -597,10 +750,20 @@ impl SchedulerBackend for TaskScheduler {
             .iter()
             .filter(|s| s.enabled && super::valid_id(&s.id) && s.cadence.validate().is_ok())
             .collect();
+        // The tasks in our folder now (`None`: the query failed, so trust
+        // the record).
+        let existing = match self.list_folder() {
+            Ok(ids) => Some(ids),
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
         for s in &wanted {
             let action = action(&self.vibed, self.state_dir.as_deref(), &s.id);
             let print = fingerprint(s, &action, user);
-            if record.get(&s.id) == Some(&print) {
+            let there = existing.as_ref().is_none_or(|ids| ids.contains(&s.id));
+            if there && record.get(&s.id) == Some(&print) {
                 continue;
             }
             let name = format!("{}{}", self.folder, s.id);
@@ -611,12 +774,17 @@ impl SchedulerBackend for TaskScheduler {
                 Err(e) => errors.push(e),
             }
         }
-        // Deleted or disabled since they were registered.
-        let gone: Vec<String> = record
-            .keys()
-            .filter(|id| !wanted.iter().any(|s| &s.id == *id))
-            .cloned()
-            .collect();
+        // Tasks with no enabled schedule: registered then deleted or
+        // disabled, or orphaned (a lost record, a copied folder).
+        let is_wanted = |id: &str| wanted.iter().any(|s| s.id == id);
+        let gone: Vec<String> = match &existing {
+            Some(ids) => {
+                // Recorded but no longer there: nothing to delete.
+                record.retain(|id, _| is_wanted(id) || ids.contains(id));
+                ids.iter().filter(|id| !is_wanted(id)).cloned().collect()
+            }
+            None => record.keys().filter(|id| !is_wanted(id)).cloned().collect(),
+        };
         for id in gone {
             match self.delete(&format!("{}{id}", self.folder)) {
                 Ok(()) => {
@@ -636,7 +804,18 @@ impl SchedulerBackend for TaskScheduler {
     }
 
     fn foreign_entries(&self) -> Vec<ForeignSchedule> {
-        Vec::new()
+        match self.schtasks(&[
+            OsStr::new("/Query"),
+            OsStr::new("/FO"),
+            OsStr::new("CSV"),
+            OsStr::new("/V"),
+        ]) {
+            Ok(text) => parse_foreign(&text),
+            Err(e) => {
+                eprintln!("vibed: schedules: {e}");
+                Vec::new()
+            }
+        }
     }
 
     fn status(&self) -> SchedulerStatus {
@@ -1058,5 +1237,103 @@ exit 0
                 .unwrap()
                 .contains("schtasks command wasn't found")
         );
+    }
+
+    #[test]
+    fn csv_rows_with_quotes_commas_and_crlf() {
+        let rows = parse_csv("\"a\",\"b, c\",\"say \"\"hi\"\"\"\r\n\r\n\"\\x\",\"\"\r\nlast,row");
+        assert_eq!(
+            rows,
+            vec![
+                vec!["a".to_string(), "b, c".into(), "say \"hi\"".into()],
+                vec!["\\x".into(), "".into()],
+                vec!["last".into(), "row".into()],
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_ids_are_the_direct_children_only() {
+        let text = "\"\\Vibe\\news\",\"28/12/2026 07:00:00\",\"Ready\"\r\n\
+                    \"\\VIBE\\Ping\",\"N/A\",\"Ready\"\r\n\
+                    \"\\Vibe\\dev-1a2b3c4d\\other\",\"N/A\",\"Ready\"\r\n\
+                    \"\\Vibe\\Not An Id\",\"N/A\",\"Ready\"\r\n\
+                    \"\\Vibes\\x\",\"N/A\",\"Ready\"\r\n\
+                    \"\\OneDrive Update\",\"N/A\",\"Ready\"\r\n\
+                    \"\\Vibe\\news\",\"N/A\",\"Ready\"\r\n";
+        assert_eq!(folder_ids(text, FOLDER), ["news", "ping"]);
+        assert_eq!(folder_ids(text, "\\Vibe\\dev-1a2b3c4d\\"), ["other"]);
+    }
+
+    /// `schtasks /Query /FO CSV /V` as English Windows prints it: the
+    /// header again for each folder, a row per trigger.
+    const VERBOSE: &str = "\"HostName\",\"TaskName\",\"Next Run Time\",\"Status\",\"Logon Mode\",\"Last Run Time\",\"Last Result\",\"Author\",\"Task To Run\",\"Start In\",\"Comment\",\"Scheduled Task State\",\"Idle Time\",\"Power Management\",\"Run As User\",\"Delete Task If Not Rescheduled\",\"Stop Task If Runs X Hours and X Mins\",\"Schedule\",\"Schedule Type\",\"Start Time\",\"Start Date\",\"End Date\",\"Days\",\"Months\",\"Repeat: Every\",\"Repeat: Until: Time\",\"Repeat: Until: Duration\",\"Repeat: Stop If Still Running\"\r\n\
+\"PC\",\"\\Backup\",\"28/12/2026 03:15:00\",\"Ready\",\"Interactive only\",\"27/12/2026 03:15:00\",\"0\",\"PC\\u\",\"C:\\Tools\\backup.exe --all\",\"N/A\",\"N/A\",\"Enabled\",\"Disabled\",\"\",\"u\",\"Disabled\",\"72:00:00\",\"Scheduling data is not available in this format.\",\"Daily \",\"03:15:00\",\"01/01/2026\",\"N/A\",\"Every 1 day(s)\",\"N/A\",\"Disabled\",\"Disabled\",\"Disabled\",\"Disabled\"\r\n\
+\"PC\",\"\\Backup\",\"N/A\",\"Ready\",\"Interactive only\",\"N/A\",\"0\",\"PC\\u\",\"C:\\Tools\\backup.exe --all\",\"N/A\",\"N/A\",\"Enabled\",\"Disabled\",\"\",\"u\",\"Disabled\",\"72:00:00\",\"Scheduling data is not available in this format.\",\"At logon time\",\"N/A\",\"N/A\",\"N/A\",\"N/A\",\"N/A\",\"N/A\",\"N/A\",\"N/A\",\"N/A\"\r\n\
+\"HostName\",\"TaskName\",\"Next Run Time\",\"Status\",\"Logon Mode\",\"Last Run Time\",\"Last Result\",\"Author\",\"Task To Run\",\"Start In\",\"Comment\",\"Scheduled Task State\",\"Idle Time\",\"Power Management\",\"Run As User\",\"Delete Task If Not Rescheduled\",\"Stop Task If Runs X Hours and X Mins\",\"Schedule\",\"Schedule Type\",\"Start Time\",\"Start Date\",\"End Date\",\"Days\",\"Months\",\"Repeat: Every\",\"Repeat: Until: Time\",\"Repeat: Until: Duration\",\"Repeat: Stop If Still Running\"\r\n\
+\"PC\",\"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\",\"N/A\",\"Ready\",\"Interactive/Background\",\"N/A\",\"0\",\"Microsoft\",\"%windir%\\system32\\defrag.exe -c\",\"N/A\",\"N/A\",\"Enabled\",\"\",\"\",\"SYSTEM\",\"\",\"\",\"\",\"Weekly\",\"01:00:00\",\"\",\"\",\"SUN\",\"\",\"\",\"\",\"\",\"\"\r\n\
+\"PC\",\"\\Vibe\\news\",\"N/A\",\"Ready\",\"Interactive only\",\"N/A\",\"0\",\"Vibe IDE\",\"conhost.exe --headless vibed.exe schedule fire news\",\"N/A\",\"N/A\",\"Enabled\",\"\",\"\",\"u\",\"\",\"\",\"\",\"Daily \",\"07:00:00\",\"\",\"\",\"Every 1 day(s)\",\"\",\"\",\"\",\"\",\"\"\r\n\
+\"PC\",\"\\Tools\\Ping\",\"N/A\",\"Ready\",\"Interactive only\",\"N/A\",\"0\",\"PC\\u\",\"ping.exe host\",\"N/A\",\"N/A\",\"Disabled\",\"\",\"\",\"u\",\"\",\"\",\"\",\"Daily \",\"00:00:00\",\"\",\"\",\"Every 1 day(s)\",\"\",\"0 Hour(s), 5 Minute(s)\",\"\",\"\",\"\"\r\n";
+
+    #[test]
+    fn foreign_tasks_skip_microsoft_and_vibe_and_merge_triggers() {
+        let e = parse_foreign(VERBOSE);
+        assert_eq!(
+            e,
+            vec![
+                ForeignSchedule {
+                    when: "Daily at 03:15:00, Every 1 day(s); At logon time".into(),
+                    command: "C:\\Tools\\backup.exe --all".into(),
+                    source: "\\Backup".into(),
+                    user: Some("u".into()),
+                },
+                ForeignSchedule {
+                    when: "Daily at 00:00:00, Every 1 day(s), repeating every 0 Hour(s), 5 Minute(s) (disabled)"
+                        .into(),
+                    command: "ping.exe host".into(),
+                    source: "\\Tools\\Ping".into(),
+                    user: Some("u".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn foreign_tasks_without_english_headers_use_the_usual_columns() {
+        let translated = VERBOSE
+            .replace("\"TaskName\"", "\"Aufgabenname\"")
+            .replace("\"Task To Run\"", "\"Auszuführende Aufgabe\"");
+        assert_eq!(parse_foreign(&translated), parse_foreign(VERBOSE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_prunes_orphans_and_restores_missing_tasks() {
+        let fake = Fake::new();
+        let b = &fake.backend;
+        let news = schedule("news", "News", Cadence::Daily { at: at(7, 0) });
+        // Someone else's and an orphan of ours (no record of it).
+        std::fs::write(
+            fake.dir.path().join("query"),
+            "\"\\Vibe\\stale\",\"N/A\",\"Ready\"\r\n\
+             \"\\Vibe\\dev-1a2b3c4d\\theirs\",\"N/A\",\"Ready\"\r\n\
+             \"\\Other\\stale\",\"N/A\",\"Ready\"\r\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(fake.dir.path().join("tasks")).unwrap();
+        std::fs::write(fake.dir.path().join("tasks/_Vibe_stale"), [0xFF, 0xFE]).unwrap();
+        b.sync(std::slice::from_ref(&news)).unwrap();
+        let log = std::fs::read_to_string(fake.dir.path().join("log")).unwrap();
+        assert!(log.contains("/Delete /TN \\Vibe\\stale /F"), "{log}");
+        assert!(!log.contains("theirs") && !log.contains("\\Other"), "{log}");
+        assert_eq!(fake.tasks().keys().collect::<Vec<_>>(), ["\\Vibe\\news"]);
+
+        // Deleted by hand in Task Scheduler: the next sync puts it back.
+        std::fs::remove_file(fake.dir.path().join("query")).unwrap();
+        std::fs::remove_file(fake.dir.path().join("tasks/_Vibe_news")).unwrap();
+        fake.clear_log();
+        b.sync(std::slice::from_ref(&news)).unwrap();
+        assert_eq!(fake.log(), ["/Create"]);
+        assert_eq!(fake.tasks().len(), 1);
     }
 }
