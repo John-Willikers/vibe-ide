@@ -132,7 +132,9 @@ impl Section {
             Section::Editor => "How changes are shown.",
             Section::Sessions => "New sessions and what happens when an agent needs you.",
             Section::Voice => "Push-to-talk in the chat composer: where speech becomes text.",
-            Section::Connection => "Hosts you connected to recently.",
+            Section::Connection => {
+                "The ssh key this PC logs in with, and your hosts: add one, or set up key login on it."
+            }
             Section::Setup => {
                 "What this server needs for sessions: Claude Code, its login, git and GitHub."
             }
