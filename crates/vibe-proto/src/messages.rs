@@ -947,6 +947,31 @@ pub enum ClientMsg {
     DetachFeedbackLogs {
         session_id: String,
     },
+    // ---- Notifications (protocol 43) ----
+    /// The host's notification feed (the last [`NOTIFICATION_FEED_CAP`]
+    /// the hub recorded, newest first). Replies
+    /// [`ServerMsg::Notifications`].
+    ListNotifications,
+    /// Mark notifications read: those in `ids`, or every one when `ids` is
+    /// empty. Unknown ids are ignored. Replies
+    /// [`ServerMsg::Notifications`].
+    MarkNotificationsRead {
+        ids: Vec<String>,
+    },
+    /// The host's mute rules (`[notifications]` in `config.toml`).
+    /// Replies [`ServerMsg::NotifySettings`].
+    GetNotifySettings,
+    /// Replace the host's mute rules (written to `config.toml`). A quiet
+    /// range that isn't `HH:MM-HH:MM` is refused (`InvalidRequest`).
+    /// Replies [`ServerMsg::NotifySettings`].
+    SetNotifySettings(Box<NotifySettings>),
+    /// Mute or unmute one project's notifications (its id in
+    /// [`NotifySettings::muted_projects`]). Replies
+    /// [`ServerMsg::NotifySettings`].
+    SetProjectMuted {
+        project_id: String,
+        muted: bool,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1236,6 +1261,191 @@ pub enum ServerMsg {
     /// A Feedback session's report changed (Claude proposed or revised the
     /// issue, or it was sent). Pushed to every connection (protocol 41).
     FeedbackUpdated(Box<FeedbackReport>),
+    /// Reply to [`ClientMsg::ListNotifications`] and
+    /// [`ClientMsg::MarkNotificationsRead`] (protocol 43).
+    Notifications(Box<NotificationFeed>),
+    /// Reply to the notification settings requests (protocol 43).
+    NotifySettings(Box<NotifySettings>),
+    /// The hub posted a notification whose GUI channel isn't muted
+    /// (protocol 43). Pushed to every connection; clients show it (toast,
+    /// OS notification) as they see fit.
+    NotificationPosted(Box<Notification>),
+}
+
+/// How many notifications a host's feed keeps.
+pub const NOTIFICATION_FEED_CAP: usize = 200;
+
+/// What a [`Notification`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NotifyKind {
+    /// A session finished its turn (went Idle after working).
+    SessionDone,
+    /// A session waits for the user: a permission prompt or a question.
+    SessionInput,
+    /// A GitHub Actions run finished.
+    ActionsRunFinished,
+    /// A schedule ran.
+    ScheduleRun,
+}
+
+impl NotifyKind {
+    /// Every kind, in settings order.
+    pub const ALL: [NotifyKind; 4] = [
+        NotifyKind::SessionDone,
+        NotifyKind::SessionInput,
+        NotifyKind::ActionsRunFinished,
+        NotifyKind::ScheduleRun,
+    ];
+
+    /// Its key in `[notifications.channels]` of `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyKind::SessionDone => "session_done",
+            NotifyKind::SessionInput => "session_input",
+            NotifyKind::ActionsRunFinished => "actions_run_finished",
+            NotifyKind::ScheduleRun => "schedule_run",
+        }
+    }
+
+    /// [`as_str`](Self::as_str) back.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// The priority its notifications get unless the source says
+    /// otherwise: [`NotifyPriority::High`] for input requests, else
+    /// [`NotifyPriority::Normal`].
+    pub fn default_priority(self) -> NotifyPriority {
+        match self {
+            NotifyKind::SessionInput => NotifyPriority::High,
+            _ => NotifyPriority::Normal,
+        }
+    }
+}
+
+/// How urgent a [`Notification`] is. High priority goes through the
+/// phone's quiet hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NotifyPriority {
+    Low,
+    Normal,
+    High,
+}
+
+/// Where the hub delivers notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NotifyChannel {
+    /// Connected clients ([`ServerMsg::NotificationPosted`]).
+    Gui,
+    /// The phone (ntfy).
+    Phone,
+}
+
+impl NotifyChannel {
+    pub const ALL: [NotifyChannel; 2] = [NotifyChannel::Gui, NotifyChannel::Phone];
+
+    /// Its name in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyChannel::Gui => "gui",
+            NotifyChannel::Phone => "phone",
+        }
+    }
+
+    /// [`as_str`](Self::as_str) back.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// One notification of a host's hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    /// UUID string.
+    pub id: String,
+    /// Unix seconds.
+    pub at: i64,
+    /// The daemon's host name.
+    pub host: String,
+    /// The project it is about; `None` for host-wide ones.
+    pub project_id: Option<String>,
+    pub kind: NotifyKind,
+    /// Short: the session's title (or branch), the workflow run.
+    pub title: String,
+    pub body: String,
+    /// Where clicking it leads: `vibe://session/<session id>` for a
+    /// session, the run's `https://github.com/...` page for an Actions run.
+    pub link: Option<String>,
+    pub priority: NotifyPriority,
+    /// Marked read ([`ClientMsg::MarkNotificationsRead`]).
+    pub read: bool,
+}
+
+/// A host's notification feed ([`ServerMsg::Notifications`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationFeed {
+    /// Newest first.
+    pub items: Vec<Notification>,
+    /// How many of them are unread.
+    pub unread: u32,
+}
+
+/// Which channels one kind of notification goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyRoute {
+    pub kind: NotifyKind,
+    pub gui: bool,
+    pub phone: bool,
+}
+
+/// A host's mute rules, `[notifications]` in its `config.toml`. They
+/// apply host first, then project, then kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifySettings {
+    /// The host's master switch: off, nothing notifies (nor is recorded).
+    pub enabled: bool,
+    /// Projects whose notifications are dropped (not recorded either).
+    pub muted_projects: Vec<String>,
+    /// Which channels each kind goes to, one per [`NotifyKind`] (a kind
+    /// left out goes everywhere). A kind routed nowhere is still recorded
+    /// in the feed.
+    pub routes: Vec<NotifyRoute>,
+    /// Phone quiet hours, `HH:MM-HH:MM` in the host's local time (may
+    /// wrap midnight: `22:00-07:00`); high priority still goes through.
+    pub quiet: Option<String>,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            muted_projects: Vec::new(),
+            routes: NotifyKind::ALL
+                .into_iter()
+                .map(|kind| NotifyRoute {
+                    kind,
+                    gui: true,
+                    phone: true,
+                })
+                .collect(),
+            quiet: None,
+        }
+    }
+}
+
+impl NotifySettings {
+    /// `kind`'s route (everywhere when it has none).
+    pub fn route(&self, kind: NotifyKind) -> NotifyRoute {
+        self.routes
+            .iter()
+            .find(|r| r.kind == kind)
+            .copied()
+            .unwrap_or(NotifyRoute {
+                kind,
+                gui: true,
+                phone: true,
+            })
+    }
 }
 
 /// The plugins on the daemon host and what each project enables. See
