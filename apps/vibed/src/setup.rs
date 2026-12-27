@@ -530,16 +530,12 @@ impl Setup {
         Ok(self.refresh())
     }
 
-    /// `cmd` on the setup `PATH`. On Windows the registry's `Path` is read
-    /// again first, so a tool just installed (winget adds its dir there)
-    /// is found without restarting anything.
+    /// `cmd` on the setup `PATH` ([`agent_env::find_command`]). On Windows
+    /// the registry's `Path` is read again too, so a tool just installed
+    /// (winget adds its dir there) is found without restarting anything.
     fn find(&self, cmd: &str) -> Option<PathBuf> {
-        #[cfg(windows)]
-        if let Some(fresh) = agent_env::registry_path() {
-            let path = agent_env::merge_paths(Some(&self.path), Some(&fresh), &[]);
-            return agent_env::find_in_path(cmd, &path);
-        }
-        agent_env::find_in_path(cmd, &self.path)
+        // The same lookup sessions and Claude config use, so they agree.
+        agent_env::find_command(cmd, &self.path)
     }
 
     /// `winget` (Windows' package manager, part of App Installer).

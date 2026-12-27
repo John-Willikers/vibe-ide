@@ -722,17 +722,20 @@ impl SessionManager {
     }
 
     /// `command` as an absolute path (unless it already contains `/`),
-    /// looked up in the agent `PATH`.
+    /// looked up like the Setup page does: the agent `PATH`, the common
+    /// bin dirs and (Windows) the registry `Path` read now, so a tool
+    /// installed after the daemon started is found.
     pub fn resolve_command(&self, command: &str) -> Result<PathBuf> {
         let own;
-        let path = match &self.agent_path {
+        let agent_path = match &self.agent_path {
             Some(p) => p.as_os_str(),
             None => {
                 own = std::env::var_os("PATH").unwrap_or_default();
                 own.as_os_str()
             }
         };
-        crate::agent_env::find_in_path(command, path).ok_or_else(|| CoreError::AgentNotFound {
+        let path = crate::agent_env::command_search_path(agent_path);
+        crate::agent_env::find_in_path(command, &path).ok_or_else(|| CoreError::AgentNotFound {
             command: command.to_string(),
             searched: path.to_string_lossy().into_owned(),
         })

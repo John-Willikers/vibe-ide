@@ -455,11 +455,24 @@ fn missing_agent_command_is_a_clear_error_and_leaves_nothing_behind() {
     let sm = sm.with_agent_path("/nonexistent-a:/nonexistent-b".into());
     let err = sm.create("proj", opts("fake")).unwrap_err();
     assert!(matches!(err, CoreError::AgentNotFound { .. }), "{err:?}");
-    assert_eq!(
-        err.to_string(),
-        "agent command `vibe-fake-agent` not found on PATH \
-         (searched: /nonexistent-a:/nonexistent-b)"
+    // Everything searched: the agent PATH first, then the common bin dirs.
+    let CoreError::AgentNotFound { searched, .. } = &err else {
+        unreachable!()
+    };
+    assert!(
+        err.to_string().starts_with(
+            "agent command `vibe-fake-agent` not found on PATH \
+             (searched: /nonexistent-a:/nonexistent-b:"
+        ),
+        "{err}"
     );
+    for dir in vibe_core::agent_env::common_bin_dirs() {
+        assert!(
+            std::env::split_paths(searched).any(|d| d == dir),
+            "{} not listed in {searched}",
+            dir.display()
+        );
+    }
     assert!(sm.list(None).is_empty());
     assert_eq!(git(&fx.project_path(), &["branch", "--list", "vibe/*"]), "");
 }
