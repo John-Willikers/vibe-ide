@@ -133,7 +133,9 @@ async fn draft_schedule_runs_the_cli_and_returns_the_schedule() {
     assert_eq!(
         schedule.job,
         Job::ClaudePrompt {
-            prompt: "Find stale pull requests and file an issue for each.".into()
+            prompt: "Find stale pull requests and file an issue for each.".into(),
+            // Drafted prompts answer as pages.
+            html: true,
         }
     );
     assert_eq!(schedule.project_id.as_deref(), Some("demo-app"));
