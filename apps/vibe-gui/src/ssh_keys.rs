@@ -481,27 +481,112 @@ struct HostKeyCheck {
 }
 
 impl HostKeyCheck {
-    /// `Ok` when the key is trusted.
+    /// The host as known_hosts writes it: `name`, or `[name]:port`.
+    fn label(&self) -> String {
+        if self.port == 22 {
+            self.name.clone()
+        } else {
+            format!("[{}]:{}", self.name, self.port)
+        }
+    }
+
+    /// The algorithms of the host keys known for this host, so the server
+    /// is asked for one of those (as OpenSSH does) rather than a newer
+    /// type the user would have to confirm again.
+    fn known_algorithms(&self) -> Vec<russh::keys::Algorithm> {
+        let mut out = Vec::new();
+        for file in &self.files {
+            if let Ok(keys) =
+                russh::keys::known_hosts::known_host_keys_path(&self.name, self.port, file)
+            {
+                out.extend(keys.into_iter().map(|(_, k)| k.algorithm()));
+            }
+        }
+        out
+    }
+
+    /// `Ok` when the key is in known_hosts, or is the one the user
+    /// confirmed (then it is learned, into the first file). A different
+    /// key of the same type is [`KeySetupError::HostKeyChanged`]; a key
+    /// not recorded at all is [`KeySetupError::HostKeyUnknown`].
     fn check(&self, key: &PublicKeyOrCertificate) -> Result<()> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             return Err(KeySetupError::Connect {
-                host: self.name.clone(),
+                host: self.label(),
                 reason: "the server presents a host certificate, which automatic key setup \
                          doesn't support; run `ssh-copy-id` in a terminal"
                     .into(),
             });
         };
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         for file in &self.files {
-            if let Ok(true) =
-                russh::keys::known_hosts::check_known_hosts_path(&self.name, self.port, key, file)
+            match russh::keys::known_hosts::check_known_hosts_path(&self.name, self.port, key, file)
             {
-                return Ok(());
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(russh::keys::Error::KeyChanged { line }) => {
+                    log::warn!(
+                        "ssh key setup: host key of {} changed ({}:{line})",
+                        self.label(),
+                        file.display()
+                    );
+                    return Err(KeySetupError::HostKeyChanged {
+                        host: self.label(),
+                        fingerprint,
+                        known_hosts: file.display().to_string(),
+                        line,
+                    });
+                }
+                // A line russh can't read (a key type it lacks): skip the
+                // file rather than fail.
+                Err(e) => log::warn!("ssh key setup: could not read {}: {e}", file.display()),
             }
         }
-        Err(KeySetupError::Connect {
-            host: self.name.clone(),
-            reason: "the host key is not in known_hosts".into(),
-        })
+        if self.accept.as_deref() != Some(fingerprint.as_str()) {
+            return Err(KeySetupError::HostKeyUnknown {
+                host: self.label(),
+                fingerprint,
+            });
+        }
+        let file = self.files.first().ok_or_else(|| {
+            KeySetupError::Key("no known_hosts file to record the host key".into())
+        })?;
+        russh::keys::known_hosts::learn_known_hosts_path(&self.name, self.port, key, file)
+            .map_err(|e| {
+                KeySetupError::Key(format!(
+                    "could not add the host key to {}: {e}",
+                    file.display()
+                ))
+            })?;
+        log::info!(
+            "ssh key setup: added {}'s host key {fingerprint} to {}",
+            self.label(),
+            file.display()
+        );
+        Ok(())
+    }
+}
+
+/// `default` narrowed to the families in `known` (any RSA hash counts as
+/// RSA), or all of `default` when none is known or none matches.
+fn prefer_known(
+    default: &[russh::keys::Algorithm],
+    known: &[russh::keys::Algorithm],
+) -> Vec<russh::keys::Algorithm> {
+    use russh::keys::Algorithm;
+    let same = |a: &Algorithm, k: &Algorithm| match (a, k) {
+        (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+        _ => a == k,
+    };
+    let narrowed: Vec<Algorithm> = default
+        .iter()
+        .filter(|a| known.iter().any(|k| same(a, k)))
+        .cloned()
+        .collect();
+    if narrowed.is_empty() {
+        default.to_vec()
+    } else {
+        narrowed
     }
 }
 
@@ -541,6 +626,7 @@ async fn password_install(
         host: host.clone(),
         reason,
     };
+    let known = check.known_algorithms();
     let refused = Arc::new(Mutex::new(None));
     let client = Client {
         check,
@@ -548,6 +634,7 @@ async fn password_install(
     };
     let mut config = client::Config::default();
     config.inactivity_timeout = Some(INSTALL_TIMEOUT);
+    config.preferred.key = prefer_known(&config.preferred.key, &known).into();
     let config = Arc::new(config);
     let connect = client::connect(config, (cfg.hostname.as_str(), cfg.port), client);
     let mut session = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
@@ -757,6 +844,109 @@ mod tests {
             std::fs::read_to_string(ssh.join("id_ed25519")).unwrap(),
             "PRIVATE"
         );
+    }
+
+    const KEY_A: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+    const KEY_B: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G1sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X";
+
+    fn presented(b64: &str) -> PublicKeyOrCertificate {
+        PublicKeyOrCertificate::PublicKey {
+            key: russh::keys::parse_public_key_base64(b64).unwrap(),
+            hash_alg: None,
+        }
+    }
+
+    fn fingerprint(b64: &str) -> String {
+        russh::keys::parse_public_key_base64(b64)
+            .unwrap()
+            .fingerprint(HashAlg::Sha256)
+            .to_string()
+    }
+
+    #[test]
+    fn unknown_host_keys_are_learned_only_once_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join(".ssh/known_hosts");
+        let mut check = HostKeyCheck {
+            name: "box".into(),
+            port: 2222,
+            files: vec![kh.clone(), dir.path().join("other")],
+            accept: None,
+        };
+        let err = check.check(&presented(KEY_A)).unwrap_err();
+        assert_eq!(
+            err,
+            KeySetupError::HostKeyUnknown {
+                host: "[box]:2222".into(),
+                fingerprint: fingerprint(KEY_A),
+            }
+        );
+        assert!(!kh.exists(), "nothing learned without a confirmation");
+
+        // Confirming another fingerprint doesn't let this key in.
+        check.accept = Some(fingerprint(KEY_B));
+        assert!(matches!(
+            check.check(&presented(KEY_A)),
+            Err(KeySetupError::HostKeyUnknown { .. })
+        ));
+        check.accept = Some(fingerprint(KEY_A));
+        check.check(&presented(KEY_A)).unwrap();
+        let text = std::fs::read_to_string(&kh).unwrap();
+        assert_eq!(text.trim(), format!("[box]:2222 ssh-ed25519 {KEY_A}"));
+        check.accept = None;
+        check.check(&presented(KEY_A)).unwrap();
+        assert_eq!(std::fs::read_to_string(&kh).unwrap(), text, "learned once");
+        assert_eq!(check.known_algorithms(), [russh::keys::Algorithm::Ed25519]);
+    }
+
+    #[test]
+    fn a_changed_host_key_is_a_hard_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        std::fs::write(
+            &kh,
+            format!("# comment\nother ssh-ed25519 {KEY_B}\nbox ssh-ed25519 {KEY_A}\n"),
+        )
+        .unwrap();
+        let check = HostKeyCheck {
+            name: "box".into(),
+            port: 22,
+            files: vec![kh.clone()],
+            // Even a confirmed fingerprint doesn't override a mismatch.
+            accept: Some(fingerprint(KEY_B)),
+        };
+        check.check(&presented(KEY_A)).unwrap();
+        let err = check.check(&presented(KEY_B)).unwrap_err();
+        assert_eq!(
+            err,
+            KeySetupError::HostKeyChanged {
+                host: "box".into(),
+                fingerprint: fingerprint(KEY_B),
+                known_hosts: kh.display().to_string(),
+                line: 2,
+            }
+        );
+        assert!(err.to_string().starts_with("host key changed: box"));
+    }
+
+    #[test]
+    fn asks_for_the_known_host_key_type() {
+        use russh::keys::{Algorithm, HashAlg};
+        let default = [
+            Algorithm::Ed25519,
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
+        ];
+        assert_eq!(
+            prefer_known(&default, &[Algorithm::Rsa { hash: None }]),
+            default[1..]
+        );
+        assert_eq!(prefer_known(&default, &[]), default);
+        assert_eq!(prefer_known(&default, &[Algorithm::Dsa]), default);
     }
 
     #[test]
