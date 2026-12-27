@@ -18,6 +18,6 @@ pub use extract::{extract_fragment, text_preview};
 pub use markdown::from_markdown;
 pub use modules::{MODULES, Module};
 pub use prompt::{kit_md, prompt_instructions};
-pub use render::{assembled_css, assembled_js, render};
+pub use render::{assembled_css, assembled_js, kitchen_sink, render};
 pub use sanitize::sanitize;
 pub use theme::Theme;

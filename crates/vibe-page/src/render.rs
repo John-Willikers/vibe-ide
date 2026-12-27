@@ -47,6 +47,17 @@ pub(crate) fn render_with_nonce(fragment: &str, theme: &Theme, nonce: &str) -> S
     )
 }
 
+/// The kitchen-sink fragment: every module's showcase section, in registry
+/// order. Render it to see the whole kit.
+pub fn kitchen_sink() -> String {
+    MODULES
+        .iter()
+        .map(|m| m.sink_html.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// All modules' CSS, in registry order.
 pub fn assembled_css() -> String {
     MODULES.iter().map(|m| m.css).collect::<Vec<_>>().join("\n")

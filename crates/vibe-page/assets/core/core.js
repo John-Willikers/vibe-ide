@@ -6,8 +6,8 @@
  *   enhance(root)        run every registered enhancer on root (default:
  *                        document). Enhancers must be safe to run twice.
  *   once(el, key)        true the first time it is called for (el, key).
- *   motion()             false under prefers-reduced-motion or
- *                        <v-page motion="none">.
+ *   motion(el)           false under prefers-reduced-motion, or when el
+ *                        (or the page) sits in <v-page motion="none">.
  *   columnTypes(table)   per column: {type, numeric}; type is one of
  *                        number, percent, currency, duration, size, text.
  *   parseValue(text, t)  the number a cell of type t stands for, or null.
@@ -56,9 +56,11 @@
     return list;
   };
 
-  Vibe.motion = function () {
+  /* Whether to animate (el: the element about to move, optional). */
+  Vibe.motion = function (el) {
     if (reduced && reduced.matches) return false;
-    return !document.querySelector('v-page[motion="none"]');
+    if (document.documentElement && document.documentElement.getAttribute('data-motion') === 'none') return false;
+    return !(el && el.closest && el.closest('v-page[motion="none"]'));
   };
 
   /* ---------- Column types ---------- */
@@ -410,7 +412,7 @@
       while (summary.nextSibling) body.appendChild(summary.nextSibling);
       d.appendChild(body);
       summary.addEventListener('click', function (e) {
-        if (!Vibe.motion() || !d.animate) return;
+        if (!Vibe.motion(d) || !d.animate) return;
         e.preventDefault();
         var from = d.offsetHeight;
         var closing = d.open;
@@ -427,8 +429,17 @@
     });
   }
 
+  /* A <v-page motion="none"> wrapping the whole fragment turns motion off
+     for the page; one around a part only covers that part. */
   function motionSwitch() {
-    if (document.querySelector('v-page[motion="none"]')) document.documentElement.setAttribute('data-motion', 'none');
+    var main = document.querySelector('main.v-page');
+    if (!main) return;
+    var kids = main.children;
+    var all = kids.length > 0;
+    for (var i = 0; i < kids.length; i++) {
+      if (!kids[i].matches('v-page[motion="none"]')) all = false;
+    }
+    if (all) document.documentElement.setAttribute('data-motion', 'none');
   }
 
   // Print everything: open closed <details> for the printout.
