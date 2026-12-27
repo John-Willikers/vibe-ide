@@ -12,6 +12,11 @@ use std::process::{Command, Output};
 /// every call to `$UNITY_LOG`, and `$UNITY_NON_INTERACTIVE` with the
 /// subcommand to `$UNITY_LOG.env`. With `$UNITY_NO_EDITOR` set, `unity
 /// command` fails as when no Editor has the project open.
+///
+/// `auth status` and `license` answer like Unity CLI 1.4 (the Spike
+/// findings of #106): `$UNITY_AUTH=in` is signed in, else signed out (exit
+/// 3); `$UNITY_LICENSE` is `active`, `none` (an empty list) or `noclient`
+/// (exit 6: the licensing client can't run).
 const FAKE_UNITY: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$UNITY_LOG"
 printf '%s %s\n' "${UNITY_NON_INTERACTIVE:-unset}" "$1" >> "$UNITY_LOG.env"
@@ -19,6 +24,27 @@ if [ "$1 $2" = "editors path" ]; then
   [ "$3" = "6000.3.7f1" ] && { echo "/opt/unity/6000.3.7f1"; exit 0; }
   echo "EDITOR_NOT_INSTALLED" >&2
   exit 11
+fi
+if [ "$1 $2" = "auth status" ]; then
+  if [ "${UNITY_AUTH:-}" = in ]; then
+    echo '{"data":{"loggedIn":true,"account":{"email":"me@example.com"}},"errors":[]}'
+    exit 0
+  fi
+  echo '{"data":{"loggedIn":false,"account":null},"errors":[{"code":"NOT_SIGNED_IN"}]}'
+  exit 3
+fi
+if [ "$1" = license ] && [ "${2:-}" != activate ]; then
+  [ "${UNITY_AUTH:-}" = in ] || exit 3
+  case "${UNITY_LICENSE:-none}" in
+    active) echo '{"data":{"licenses":[{"type":"personal"}]},"errors":[]}' ;;
+    none) echo '{"data":{"licenses":[]},"errors":[],"warnings":[{"code":"NO_LICENSE"}]}' ;;
+    noclient) echo "Error: Can't reach the Unity licensing client" >&2; exit 6 ;;
+  esac
+  exit 0
+fi
+if [ "$1 $2" = "license activate" ] && [ "${UNITY_AUTH:-}" != in ]; then
+  echo "Error: Sign in with unity auth login, or pass --serial" >&2
+  exit 3
 fi
 if [ "$1" = command ] && [ -n "${UNITY_NO_EDITOR:-}" ]; then
   echo "No running Unity instance found" >&2
@@ -106,6 +132,8 @@ impl Fixture {
             .env("VIBE_PROJECTS", joined)
             .env_remove("OS")
             .env_remove("UNITY_NO_EDITOR")
+            .env_remove("UNITY_AUTH")
+            .env_remove("UNITY_LICENSE")
             .envs(env.iter().copied())
             .current_dir(&self.root)
             .output()
@@ -472,4 +500,78 @@ fn without_the_pipeline_package_open_warns_and_play_fails() {
     assert!(f.calls().iter().any(|c| c.starts_with("wait ready")));
     let o = f.run(&["play", a.to_str().unwrap(), ""], &[]);
     assert!(o.status.success(), "{o:?}");
+}
+
+#[test]
+fn auth_check_tells_signed_in_from_signed_out() {
+    let f = Fixture::new();
+    let o = f.run(&["auth-check"], &[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o).trim(), "Not signed in to Unity");
+
+    let o = f.run_env(&["auth-check"], &[], &[("UNITY_AUTH", "in")]);
+    assert!(o.status.success(), "{o:?}");
+    // The first line is what Server setup shows.
+    assert_eq!(stdout(&o).trim(), "Signed in as me@example.com");
+    assert_eq!(f.calls(), ["auth status --json", "auth status --json"]);
+}
+
+#[test]
+fn auth_login_runs_the_cli_login() {
+    let f = Fixture::new();
+    let o = f.run(&["auth-login"], &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(f.calls(), ["auth login"]);
+}
+
+#[test]
+fn license_check_needs_a_listed_license() {
+    let f = Fixture::new();
+    let o = f.run(&["license-check"], &[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o).trim(), "Sign in to Unity first");
+
+    let signed_in = |license| [("UNITY_AUTH", "in"), ("UNITY_LICENSE", license)];
+    let o = f.run_env(&["license-check"], &[], &signed_in("none"));
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o).trim(), "No Unity license on this computer");
+
+    // Exit 6 is its own error, not "no license".
+    let o = f.run_env(&["license-check"], &[], &signed_in("noclient"));
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(
+        stdout(&o).trim(),
+        "The Unity licensing client can't run on this computer"
+    );
+
+    let o = f.run_env(&["license-check"], &[], &signed_in("active"));
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o).trim(), "Unity license active");
+    let calls = f.calls();
+    assert!(calls.iter().all(|c| c == "license --json"), "{calls:?}");
+}
+
+#[test]
+fn license_activate_accepts_the_personal_terms_and_says_so() {
+    let f = Fixture::new();
+    let o = f.run(&["license-activate"], &[]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("Sign in to Unity first"), "{o:?}");
+
+    let o = f.run_env(&["license-activate"], &[], &[("UNITY_AUTH", "in")]);
+    assert!(o.status.success(), "{o:?}");
+    let out = stdout(&o);
+    assert!(
+        out.contains("you accept Unity's Personal license terms: https://"),
+        "{out}"
+    );
+    let env = fs::read_to_string(f.log.with_extension("log.env")).unwrap();
+    assert!(!env.contains("unset"), "{env}");
+    assert_eq!(
+        f.calls(),
+        [
+            "license activate --personal --accept-eula",
+            "license activate --personal --accept-eula"
+        ]
+    );
 }

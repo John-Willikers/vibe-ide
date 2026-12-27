@@ -5,6 +5,10 @@
 #   unity.ps1 check                      Setup: are the Editor versions the
 #                                        projects in $env:VIBE_PROJECTS name installed?
 #   unity.ps1 install                    Setup: install the missing ones
+#   unity.ps1 auth-check                 Setup: signed in to Unity? (prints the account)
+#   unity.ps1 auth-login                 Setup: sign in (opens the browser)
+#   unity.ps1 license-check              Setup: does this computer have a Unity license?
+#   unity.ps1 license-activate           Setup: get the free Personal license
 #   unity.ps1 open <project>             Run: open the project in its Editor
 #   unity.ps1 play <project> [scene]     Run: open <scene> (if given) in the
 #                                        running Editor, then enter Play mode
@@ -143,6 +147,119 @@ function Invoke-Install {
         Write-Output "Unity $($pv.Version) is installed: done."
     }
     exit 0
+}
+
+# Exit codes of the Unity CLI (1.4) the account and license steps tell
+# apart: 3 is "not signed in", 6 "the licensing client can't run".
+$NotSignedIn = 3
+$NoLicensingClient = 6
+
+# The JSON a `unity ... --json` command printed, or $null when it isn't.
+function Read-Json([object[]]$Lines) {
+    $text = ($Lines | ForEach-Object { "$_" }) -join "`n"
+    if (-not $text.Trim()) { return $null }
+    try { return $text | ConvertFrom-Json } catch { return $null }
+}
+
+# The account to show from `unity auth status --json`'s data.account (a
+# string, or an object with an email or a name).
+function Get-AccountName($Json) {
+    if (-not $Json -or -not $Json.data) { return $null }
+    $a = $Json.data.account
+    if (-not $a) { return $null }
+    if ($a -is [string]) { return $a }
+    foreach ($k in 'email', 'username', 'name', 'displayName', 'id') {
+        if ($a.PSObject.Properties[$k] -and $a.$k) { return [string]$a.$k }
+    }
+    return $null
+}
+
+# Signed in: exit 0 and print the account. `unity auth status` exits 0
+# signed in, 3 signed out.
+function Invoke-AuthCheck {
+    Assert-Cli
+    $env:UNITY_NON_INTERACTIVE = '1'
+    $out = & unity auth status --json 2> $null
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        $who = Get-AccountName (Read-Json $out)
+        if ($who) { Write-Output "Signed in as $who" } else { Write-Output 'Signed in to Unity' }
+        exit 0
+    }
+    if ($code -eq $NotSignedIn) {
+        Write-Output 'Not signed in to Unity'
+    } else {
+        Write-Output "The Unity CLI couldn't say whether you're signed in (exit $code)"
+    }
+    exit 1
+}
+
+# Opens the browser on this computer to sign in; the CLI waits for it.
+function Invoke-AuthLogin {
+    Assert-Cli
+    Write-Output 'Signing in to Unity: your browser opens. Sign in there (or make a free account), then come back.'
+    Write-Output "If no browser opens, open the link below yourself."
+    & unity auth login
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Output 'Signed in: done.'
+    exit 0
+}
+
+# Does $Value hold a non-empty list anywhere (the licenses)?
+function Test-HasEntries($Value) {
+    if ($null -eq $Value) { return $false }
+    if ($Value -is [string]) { return $false }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        return @($Value).Count -gt 0
+    }
+    foreach ($p in $Value.PSObject.Properties) {
+        if ($p.MemberType -ne 'NoteProperty') { continue }
+        if (Test-HasEntries $p.Value) { return $true }
+    }
+    return $false
+}
+
+# A license on this computer: `unity license --json` exits 0 and its data
+# lists at least one. (What it prints with no license wasn't seen yet: any
+# non-empty list in data counts, an empty one or none doesn't.)
+function Invoke-LicenseCheck {
+    Assert-Cli
+    $env:UNITY_NON_INTERACTIVE = '1'
+    $out = & unity license --json 2> $null
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        $json = Read-Json $out
+        if ($json -and (Test-HasEntries $json.data)) {
+            Write-Output 'Unity license active'
+            exit 0
+        }
+        Write-Output 'No Unity license on this computer'
+    } elseif ($code -eq $NotSignedIn) {
+        Write-Output 'Sign in to Unity first'
+    } elseif ($code -eq $NoLicensingClient) {
+        Write-Output "The Unity licensing client can't run on this computer"
+    } else {
+        Write-Output "The Unity CLI couldn't list the licenses (exit $code)"
+    }
+    exit 1
+}
+
+$TermsUrl = 'https://unity.com/legal/editor-terms-of-service/software'
+
+function Invoke-LicenseActivate {
+    Assert-Cli
+    $env:UNITY_NON_INTERACTIVE = '1'
+    Write-Output 'Getting a free Unity Personal license for this computer.'
+    Write-Output "By doing this you accept Unity's Personal license terms: $TermsUrl"
+    & unity license activate --personal --accept-eula
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        Write-Output 'Unity Personal license active: done.'
+        exit 0
+    }
+    if ($code -eq $NotSignedIn) { Fail 'Sign in to Unity first (the Sign in to Unity button).' }
+    if ($code -eq $NoLicensingClient) { Fail "The Unity licensing client can't run on this computer." }
+    exit $code
 }
 
 # Unity.exe of Editor $Version: from the CLI's install folder, else the
@@ -370,9 +487,13 @@ function Invoke-GitSetup {
 switch ($Command) {
     'check' { Invoke-Check }
     'install' { Invoke-Install }
+    'auth-check' { Invoke-AuthCheck }
+    'auth-login' { Invoke-AuthLogin }
+    'license-check' { Invoke-LicenseCheck }
+    'license-activate' { Invoke-LicenseActivate }
     'open' { Invoke-Open }
     'play' { Invoke-Play }
     'build' { Invoke-Build }
     'git-setup' { Invoke-GitSetup }
-    default { Fail 'usage: unity.ps1 check|install|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>' }
+    default { Fail 'usage: unity.ps1 check|install|auth-check|auth-login|license-check|license-activate|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>' }
 }
