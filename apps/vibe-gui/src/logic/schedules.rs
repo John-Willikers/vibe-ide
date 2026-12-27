@@ -104,7 +104,7 @@ pub fn job_label(job: &Job) -> &'static str {
 /// The job's prompt or command, as the run history shows it.
 pub fn job_text(job: &Job) -> &str {
     match job {
-        Job::ClaudePrompt { prompt }
+        Job::ClaudePrompt { prompt, .. }
         | Job::StartSession { prompt, .. }
         | Job::FileIssues { prompt } => prompt,
         Job::Shell { command, .. } => command,
@@ -698,6 +698,7 @@ mod tests {
             exit_code: None,
             session_id: None,
             issues: Vec::new(),
+            format: vibe_proto::OutputFormat::Text,
         }
     }
 
@@ -818,7 +819,10 @@ mod tests {
             prompt: prompt(),
             agent: None
         }));
-        assert!(!needs_project(&Job::ClaudePrompt { prompt: prompt() }));
+        assert!(!needs_project(&Job::ClaudePrompt {
+            prompt: prompt(),
+            html: true
+        }));
         assert_eq!(job_text(&Job::FileIssues { prompt: prompt() }), "p");
         assert_eq!(
             job_label(&Job::FileIssues { prompt: prompt() }),

@@ -299,13 +299,15 @@ fn into_cadence(raw: RawCadence) -> Result<Cadence, String> {
     Ok(c)
 }
 
-/// The job, and a note when it had to change kind. A session job gets
+/// The job, and a note when it had to change kind. A Claude prompt answers
+/// as a page (`html` on, as the builder's default for a new schedule).
+/// A session job gets
 /// the project's default agent: the prompt names no agents, so one the
 /// model made up would only fail the save (and the builder has no agent
 /// field to fix it).
 fn into_job(raw: RawJob) -> (Job, Option<String>) {
     match raw {
-        RawJob::ClaudePrompt { prompt } => (Job::ClaudePrompt { prompt }, None),
+        RawJob::ClaudePrompt { prompt } => (Job::ClaudePrompt { prompt, html: true }, None),
         RawJob::Shell { command, cwd } => (
             Job::Shell {
                 command,
@@ -368,7 +370,7 @@ pub fn match_project(named: &str, projects: &[(String, String)]) -> Option<Strin
 /// command.
 fn fallback_name(job: &Job) -> String {
     let text = match job {
-        Job::ClaudePrompt { prompt }
+        Job::ClaudePrompt { prompt, .. }
         | Job::StartSession { prompt, .. }
         | Job::FileIssues { prompt } => prompt,
         Job::Shell { command, .. } => command,
@@ -753,7 +755,8 @@ mod tests {
         assert_eq!(
             d.schedule.job,
             Job::ClaudePrompt {
-                prompt: "Summarize the news".into()
+                prompt: "Summarize the news".into(),
+                html: true,
             }
         );
         assert!(d.assumptions.is_empty());

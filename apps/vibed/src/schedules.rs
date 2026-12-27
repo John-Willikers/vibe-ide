@@ -19,6 +19,11 @@
 //!   [`schedule_jobs::MAX_OUTPUT`](crate::schedule_jobs::MAX_OUTPUT), and
 //!   a schedule fired while its last run is still going gets a `Skipped`
 //!   run instead of a second one.
+//! - **Pages**: a Claude prompt job with `html` on asks for a page-kit
+//!   fragment ([`vibe_page::prompt_instructions`]); a succeeded run whose
+//!   answer holds one keeps just the fragment, as
+//!   [`OutputFormat::Html`] ([`page_output`]). A fragment is never cut:
+//!   an answer over the output cap stays text.
 //! - **Session and issue jobs** leave something to pick up:
 //!   `StartSession` starts a Vibe session in the project the way
 //!   `CreateSession` does (the run records its id, and it is announced at
@@ -36,8 +41,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use vibe_core::{ProjectManager, SessionManager};
 use vibe_proto::{
-    ErrorCode, ForeignSchedule, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
-    ScheduleTrigger, SchedulerStatus,
+    ErrorCode, ForeignSchedule, Job, OutputFormat, Schedule, ScheduleInfo, ScheduleRun,
+    ScheduleRunStatus, ScheduleTrigger, SchedulerStatus,
 };
 
 use crate::agents::EditError;
@@ -157,7 +162,7 @@ pub fn validate(s: &Schedule) -> Result<(), String> {
             }
             command
         }
-        Job::ClaudePrompt { prompt } | Job::FileIssues { prompt } => prompt,
+        Job::ClaudePrompt { prompt, .. } | Job::FileIssues { prompt } => prompt,
         Job::StartSession { prompt, agent } => {
             if agent.as_deref().is_some_and(|a| a.trim().is_empty()) {
                 return Err("the agent name is blank".into());
@@ -582,7 +587,7 @@ impl Schedules {
             .into_iter()
             .map(|schedule| {
                 let last_run = self.store.last_run(&schedule.id).map(|mut r| {
-                    r.output = schedule_jobs::tail_text(&r.output, LAST_RUN_OUTPUT);
+                    cut_output(&mut r, LAST_RUN_OUTPUT);
                     r
                 });
                 ScheduleInfo {
@@ -666,10 +671,7 @@ impl Schedules {
         }
         let mut budget = RUNS_REPLY_OUTPUT;
         for r in &mut runs {
-            let cap = budget.max(MIN_RUN_OUTPUT);
-            if r.output.len() > cap {
-                r.output = schedule_jobs::tail_text(&r.output, cap);
-            }
+            cut_output(r, budget.max(MIN_RUN_OUTPUT));
             budget = budget.saturating_sub(r.output.len());
         }
         Ok(runs)
@@ -708,6 +710,7 @@ impl Schedules {
             exit_code: None,
             session_id: None,
             issues: Vec::new(),
+            format: OutputFormat::Text,
         };
         if let Some(going) = running.get(id) {
             run.status = ScheduleRunStatus::Skipped;
@@ -732,12 +735,13 @@ impl Schedules {
             .send(Push::ScheduleRunStarted(Box::new(run.clone())));
 
         let prepared = self.prepare(&schedule);
+        let page = matches!(schedule.job, Job::ClaudePrompt { html: true, .. });
         let timeout = timeout_of(&schedule);
         let this = Arc::clone(self);
         let started = run.clone();
         self.rt.spawn(async move {
             let mut run = started;
-            let outcome = match prepared {
+            let mut outcome = match prepared {
                 Ok(Prepared::Process(spec)) => schedule_jobs::execute(spec, timeout).await,
                 Ok(Prepared::Issues { spec, out, dir }) => {
                     let mut outcome = schedule_jobs::execute(*spec, timeout).await;
@@ -763,6 +767,9 @@ impl Schedules {
                 }
                 Err(why) => Outcome::failed(why),
             };
+            if page {
+                run.format = page_output(&mut outcome);
+            }
             run.status = outcome.status;
             run.output = outcome.output;
             run.exit_code = outcome.exit_code;
@@ -863,6 +870,7 @@ impl Schedules {
                 info.agent, info.branch
             ),
             exit_code: None,
+            cut: false,
         };
         Ok((info.id, outcome))
     }
@@ -956,7 +964,7 @@ impl Schedules {
                     merge_stderr: true,
                 })
             }
-            Job::ClaudePrompt { prompt } => {
+            Job::ClaudePrompt { prompt, html } => {
                 let program = self
                     .sessions
                     .claude_command()
@@ -964,7 +972,7 @@ impl Schedules {
                 let opts = self.sessions.claude_options();
                 Ok(Spec {
                     program,
-                    args: claude_args(opts.skip_permissions, opts.model.as_deref()),
+                    args: claude_args(opts.skip_permissions, opts.model.as_deref(), *html),
                     raw_args: false,
                     cwd: self.workdir(s)?,
                     path,
@@ -1004,8 +1012,10 @@ enum Prepared {
 /// `claude -p` for a prompt job: the answer as plain text on stdout, the
 /// prompt on stdin, not saved as a resumable session. The user's settings,
 /// hooks and MCP servers stay on. Without `skip_permissions` only the web
-/// tools are let through (nobody is there to answer a prompt).
-pub(crate) fn claude_args(skip_permissions: bool, model: Option<&str>) -> Vec<String> {
+/// tools are let through (nobody is there to answer a prompt). With `html`
+/// the page kit's instructions go in the system prompt, so the answer is a
+/// kit fragment ([`page_output`] keeps it).
+pub(crate) fn claude_args(skip_permissions: bool, model: Option<&str>, html: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -1022,7 +1032,54 @@ pub(crate) fn claude_args(skip_permissions: bool, model: Option<&str>) -> Vec<St
         // `--flag=value`: the list flags are variadic.
         args.push("--allowedTools=WebSearch,WebFetch".into());
     }
+    if html {
+        args.push("--append-system-prompt".into());
+        args.push(vibe_page::prompt_instructions());
+    }
     args
+}
+
+/// What a page job's (a Claude prompt with `html` on) finished run keeps:
+/// a succeeded answer holding a kit fragment becomes just the fragment, as
+/// [`OutputFormat::Html`]; anything else stays text. An answer over the
+/// output cap lost its start, so its markup is broken: it stays text, with
+/// a note saying why.
+pub(crate) fn page_output(outcome: &mut Outcome) -> OutputFormat {
+    if outcome.status != ScheduleRunStatus::Succeeded {
+        return OutputFormat::Text;
+    }
+    if outcome.cut {
+        add_note(
+            &mut outcome.output,
+            &format!(
+                "[vibe: the answer was over {} KB, so only its end is kept, as text]",
+                schedule_jobs::MAX_OUTPUT / 1024
+            ),
+        );
+        return OutputFormat::Text;
+    }
+    let Some(fragment) = vibe_page::extract_fragment(&outcome.output) else {
+        return OutputFormat::Text;
+    };
+    outcome.output = fragment;
+    OutputFormat::Html
+}
+
+/// `run`'s output cut to about `cap` bytes for a reply: a text keeps its
+/// end ([`schedule_jobs::tail_text`]); a page, which a cut would break,
+/// becomes its text preview instead.
+fn cut_output(run: &mut ScheduleRun, cap: usize) {
+    if run.output.len() <= cap {
+        return;
+    }
+    match run.format {
+        OutputFormat::Text => run.output = schedule_jobs::tail_text(&run.output, cap),
+        OutputFormat::Html => {
+            // A char is at most 4 bytes.
+            run.output = vibe_page::text_preview(&run.output, cap / 4);
+            run.format = OutputFormat::Text;
+        }
+    }
 }
 
 /// `claude -p` for a "file issues" job: [`claude_args`] plus the issue
@@ -1053,7 +1110,7 @@ pub(crate) fn issue_job_args(
             }
         }
     });
-    let mut args: Vec<String> = claude_args(skip_permissions, model)
+    let mut args: Vec<String> = claude_args(skip_permissions, model, false)
         .into_iter()
         .filter(|a| !a.starts_with("--allowedTools="))
         .collect();
@@ -1169,6 +1226,7 @@ mod tests {
             exit_code: Some(0),
             session_id: None,
             issues: Vec::new(),
+            format: OutputFormat::Text,
         }
     }
 
@@ -1232,6 +1290,11 @@ mod tests {
             },
             Job::ClaudePrompt {
                 prompt: "Summarize today's news.\nKeep it short.".into(),
+                html: false,
+            },
+            Job::ClaudePrompt {
+                prompt: "News".into(),
+                html: true,
             },
             Job::StartSession {
                 prompt: "Triage".into(),
@@ -1321,7 +1384,7 @@ mod tests {
 
     #[test]
     fn claude_jobs_keep_settings_and_only_open_the_web_tools() {
-        let args = claude_args(false, None);
+        let args = claude_args(false, None, false);
         assert_eq!(
             args,
             [
@@ -1332,7 +1395,7 @@ mod tests {
                 "--allowedTools=WebSearch,WebFetch"
             ]
         );
-        let args = claude_args(true, Some(" opus "));
+        let args = claude_args(true, Some(" opus "), false);
         assert!(args.ends_with(&[
             "--model".into(),
             "opus".into(),
@@ -1342,6 +1405,103 @@ mod tests {
         for a in &args {
             assert!(!a.contains("strict-mcp") && !a.contains("setting-sources"));
         }
+    }
+
+    #[test]
+    fn page_jobs_add_the_kit_instructions() {
+        assert!(!claude_args(false, None, false).contains(&"--append-system-prompt".into()));
+        let args = claude_args(false, None, true);
+        let at = args
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .unwrap();
+        assert_eq!(args[at + 1], vibe_page::prompt_instructions());
+        assert_eq!(args[at + 1..].len(), 1, "{args:?}");
+        // The issue job's own system prompt is the only one it gets.
+        let issue = issue_job_args(
+            false,
+            None,
+            Path::new("/v"),
+            Path::new("/p"),
+            Path::new("/o"),
+        );
+        assert_eq!(
+            issue
+                .iter()
+                .filter(|a| *a == "--append-system-prompt")
+                .count(),
+            1
+        );
+    }
+
+    fn outcome(status: ScheduleRunStatus, output: &str, cut: bool) -> Outcome {
+        Outcome {
+            status,
+            output: output.into(),
+            exit_code: Some(0),
+            cut,
+        }
+    }
+
+    #[test]
+    fn page_answers_keep_just_the_fragment() {
+        let mut o = outcome(
+            ScheduleRunStatus::Succeeded,
+            "Here you go:\n```html\n<h2>News</h2>\n<p>Quiet.</p>\n```\nEnjoy!",
+            false,
+        );
+        assert_eq!(page_output(&mut o), OutputFormat::Html);
+        assert_eq!(o.output, "<h2>News</h2>\n<p>Quiet.</p>");
+
+        let mut plain = outcome(ScheduleRunStatus::Succeeded, "Just text.\n", false);
+        assert_eq!(page_output(&mut plain), OutputFormat::Text);
+        assert_eq!(plain.output, "Just text.\n");
+
+        // A failure keeps all it printed.
+        let mut failed = outcome(ScheduleRunStatus::Failed, "<p>half</p>\nboom", false);
+        assert_eq!(page_output(&mut failed), OutputFormat::Text);
+        assert_eq!(failed.output, "<p>half</p>\nboom");
+
+        // Cut to its end: never a page, and the note says why.
+        let mut cut = outcome(
+            ScheduleRunStatus::Succeeded,
+            "[... 3 KB of earlier output cut ...]\n<p>end</p></section>",
+            true,
+        );
+        assert_eq!(page_output(&mut cut), OutputFormat::Text);
+        assert!(cut.output.starts_with("[... 3 KB"), "{}", cut.output);
+        assert!(
+            cut.output.ends_with("so only its end is kept, as text]"),
+            "{}",
+            cut.output
+        );
+    }
+
+    #[test]
+    fn replies_turn_long_pages_into_their_text() {
+        let mut r = run("a", "1");
+        r.format = OutputFormat::Html;
+        r.output = "<p>short</p>".into();
+        cut_output(&mut r, 1024);
+        assert_eq!(
+            (r.format, r.output.as_str()),
+            (OutputFormat::Html, "<p>short</p>")
+        );
+
+        r.output = format!("<h2>Title</h2>{}", "<p>word word</p>".repeat(500));
+        cut_output(&mut r, 1024);
+        assert_eq!(r.format, OutputFormat::Text);
+        assert!(r.output.starts_with("Title"), "{}", r.output);
+        assert!(
+            r.output.len() <= 1024 && !r.output.contains('<'),
+            "{}",
+            r.output
+        );
+
+        let mut t = run("a", "2");
+        t.output = "x".repeat(2000);
+        cut_output(&mut t, 1024);
+        assert!(t.output.starts_with("[... 1 KB"), "{}", t.output);
     }
 
     #[test]
@@ -1459,7 +1619,10 @@ mod tests {
             cwd: Some("relative/dir".into()),
         };
         assert!(validate(&s).unwrap_err().contains("absolute"));
-        s.job = Job::ClaudePrompt { prompt: "".into() };
+        s.job = Job::ClaudePrompt {
+            prompt: "".into(),
+            html: true,
+        };
         assert!(validate(&s).unwrap_err().contains("prompt"));
         s.job = Job::StartSession {
             prompt: "Triage".into(),

@@ -6,7 +6,9 @@
 //! claude playing Claude's MCP client against the real
 //! `vibed schedule-issues-mcp`) file issues through a fake `gh`, and the
 //! run lists them. Finished runs post to the notification hub, unless
-//! the schedule's "Notify me" is off or its project is muted.
+//! the schedule's "Notify me" is off or its project is muted. Claude
+//! prompt jobs with `html` on get the page kit's instructions and keep
+//! just the fragment of their answer, as `Html`.
 #![cfg(unix)] // drives `sh` scripts
 
 use std::ffi::OsString;
@@ -20,8 +22,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
     Cadence, ClientMsg, ErrorCode, FiledIssue, ForeignSchedule, Job, Notification, NotifyKind,
-    NotifyPriority, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
-    ScheduleTrigger, SchedulerStatus, ServerMsg, TimeOfDay, Weekday,
+    NotifyPriority, OutputFormat, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun,
+    ScheduleRunStatus, ScheduleTrigger, SchedulerStatus, ServerMsg, TimeOfDay, Weekday,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 use vibed::schedules::SchedulerBackend;
@@ -29,15 +31,36 @@ use vibed::schedules::SchedulerBackend;
 const T: Duration = Duration::from_secs(20);
 
 /// A fake `claude`: insists on the prompt-job flags, answers the prompt
-/// from stdin, and fails on demand.
+/// from stdin, and fails on demand. A page job's system prompt (the last
+/// two flags) is saved as `system-prompt.txt` next to it; `PAGE-*`
+/// prompts answer with a fenced fragment, a whole document, or a page
+/// over the output cap.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$*" in *--mcp-config=*) exec python3 "$(dirname "$0")/fake-claude-issues.py" "$@" ;; esac
+if [ "$6" = "--append-system-prompt" ] && [ $# -eq 7 ]; then
+  printf '%s' "$7" > "$(dirname "$0")/system-prompt.txt"
+  set -- "$1" "$2" "$3" "$4" "$5"
+fi
 case "$*" in
   "-p --output-format text --no-session-persistence --allowedTools=WebSearch,WebFetch") ;;
   *) echo "unexpected args: $*" >&2; exit 9 ;;
 esac
 prompt=$(cat)
 case "$prompt" in *FAIL*) echo "partial answer"; echo "boom" >&2; exit 2 ;; esac
+case "$prompt" in
+  PAGE-FRAGMENT*)
+    printf 'Here is your digest:\n\n```html\n<h2>News</h2>\n<table><tr><th>Topic</th><th>Status</th></tr><tr><td>Rust</td><td>Released</td></tr></table>\n```\n\nAnything else?\n'
+    exit 0 ;;
+  PAGE-DOCUMENT*)
+    printf '<!DOCTYPE html>\n<html><head><title>News</title><style>body{color:red}</style></head>\n<body>\n<h2>News</h2>\n<p>Quiet day.</p>\n</body></html>\n'
+    exit 0 ;;
+  PAGE-HUGE*)
+    echo "<section>"
+    i=0
+    while [ $i -lt 10000 ]; do echo "<p>row $i of a long, long page</p>"; i=$((i+1)); done
+    echo "</section>"
+    exit 0 ;;
+esac
 echo "DIGEST: $prompt"
 echo "in $(pwd)"
 "#;
@@ -413,6 +436,7 @@ async fn shell_and_claude_jobs_run_and_every_client_hears_of_them() {
             "News digest",
             Job::ClaudePrompt {
                 prompt: "Summarize the news".into(),
+                html: false,
             },
             Some(p.id.clone()),
         ),
@@ -433,6 +457,7 @@ async fn shell_and_claude_jobs_run_and_every_client_hears_of_them() {
             id: digest.id.clone(),
             job: Job::ClaudePrompt {
                 prompt: "FAIL please".into(),
+                html: false,
             },
             ..digest.clone()
         },
@@ -924,6 +949,124 @@ async fn finished_runs_post_to_the_hub_unless_silenced_or_muted() {
     d.shutdown().await;
 }
 
+fn claude(prompt: &str, html: bool) -> Job {
+    Job::ClaudePrompt {
+        prompt: prompt.into(),
+        html,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_jobs_keep_just_the_fragment_of_the_answer() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let p = project(&c).await;
+    let system_prompt = d.tmp.path().join("bin/system-prompt.txt");
+
+    // `html` off (a schedule saved before it): no kit instructions (the
+    // fake insists on the exact flags), and the answer stays text.
+    let old = upsert(
+        &c,
+        new_schedule(
+            "Old digest",
+            claude("PAGE-FRAGMENT", false),
+            Some(p.id.clone()),
+        ),
+    )
+    .await;
+    let run = fire(&c, &old.id, ScheduleTrigger::Manual).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.status, ScheduleRunStatus::Succeeded, "{done:?}");
+    assert_eq!(done.format, OutputFormat::Text);
+    assert!(done.output.starts_with("Here is your digest:"), "{done:?}");
+    assert!(!system_prompt.exists(), "no --append-system-prompt");
+
+    // A fenced fragment with chatter around it: the kit instructions went
+    // in, and only the fragment is kept, as Html. Its notification reads
+    // as text.
+    let page = upsert(
+        &c,
+        new_schedule("Digest", claude("PAGE-FRAGMENT", true), Some(p.id.clone())),
+    )
+    .await;
+    let (done, posted) = fire_noting(&c, &mut ev, &page.id).await;
+    assert_eq!(done.status, ScheduleRunStatus::Succeeded, "{done:?}");
+    assert_eq!(
+        std::fs::read_to_string(&system_prompt).unwrap(),
+        vibe_page::prompt_instructions()
+    );
+    assert_eq!(done.format, OutputFormat::Html);
+    let fragment = "<h2>News</h2>\n<table><tr><th>Topic</th><th>Status</th></tr>\
+                    <tr><td>Rust</td><td>Released</td></tr></table>";
+    assert_eq!(done.output, fragment);
+    assert_eq!(runs(&c, &page.id).await, vec![done.clone()]);
+    let info = list(&c).await;
+    let card = info.iter().find(|i| i.schedule.id == page.id).unwrap();
+    assert_eq!(card.last_run.as_ref(), Some(&done));
+    let [n] = posted.as_slice() else {
+        panic!("one notification: {posted:?}");
+    };
+    assert!(!n.body.contains('<'), "{n:?}");
+    assert!(n.body.contains("Rust · Released"), "{n:?}");
+
+    // A whole document: just its body.
+    upsert(
+        &c,
+        Schedule {
+            job: claude("PAGE-DOCUMENT", true),
+            ..page.clone()
+        },
+    )
+    .await;
+    let run = fire(&c, &page.id, ScheduleTrigger::Manual).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.format, OutputFormat::Html, "{done:?}");
+    assert_eq!(done.output, "<h2>News</h2>\n<p>Quiet day.</p>");
+
+    // A plain-text answer stays text, as it was.
+    upsert(
+        &c,
+        Schedule {
+            job: claude("just words", true),
+            ..page.clone()
+        },
+    )
+    .await;
+    let run = fire(&c, &page.id, ScheduleTrigger::Manual).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.format, OutputFormat::Text, "{done:?}");
+    assert_eq!(done.output, format!("DIGEST: just words\nin {}\n", p.path));
+
+    // A page over the output cap lost its start: text, with a note.
+    upsert(
+        &c,
+        Schedule {
+            job: claude("PAGE-HUGE", true),
+            ..page.clone()
+        },
+    )
+    .await;
+    let run = fire(&c, &page.id, ScheduleTrigger::Manual).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.status, ScheduleRunStatus::Succeeded, "{done:?}");
+    assert_eq!(done.format, OutputFormat::Text);
+    assert!(
+        done.output.starts_with("[... ") && done.output.contains("</section>\n"),
+        "{}",
+        &done.output[..200]
+    );
+    assert!(
+        done.output
+            .ends_with("[vibe: the answer was over 256 KB, so only its end is kept, as text]"),
+        "{}",
+        &done.output[done.output.len() - 200..]
+    );
+    assert!(!done.output.contains("<p>row 0 "));
+    assert_eq!(runs(&c, &page.id).await.len(), 4);
+
+    d.shutdown().await;
+}
+
 fn vibed_cmd(state: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vibed"));
     cmd.arg("--state-dir")
@@ -992,6 +1135,12 @@ async fn schedule_fire_starts_the_daemon_and_the_run_is_recorded() {
     assert_eq!(run.trigger, ScheduleTrigger::Timer);
     assert_eq!(run.output, "fired by the timer\n");
     assert!(marker.exists());
+    // The run is saved a moment before the daemon stops counting it as
+    // going; fired before that, the next one would be skipped.
+    while list(&c).await.iter().any(|i| i.running) {
+        assert!(Instant::now() < deadline, "the fired run never stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // A client connected while the timer fires hears the run finish.
     let out = vibed_cmd(&state)
