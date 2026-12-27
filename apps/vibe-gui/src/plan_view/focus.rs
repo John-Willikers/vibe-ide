@@ -188,10 +188,14 @@ impl PlanView {
                 .child(resizable_panel().child(div().size_full().child(right)))
                 .into_any_element()
         } else {
-            h_flex()
-                .size_full()
-                .child(div().flex_shrink_0().w(px(TREE_WIDTH)).h_full().child(left))
-                .child(div().flex_1().min_w_0().h_full().child(right))
+            h_resizable("plan-tree-split")
+                .child(
+                    resizable_panel()
+                        .size(px(TREE_WIDTH))
+                        .size_range(px(200.)..px(600.))
+                        .child(left),
+                )
+                .child(resizable_panel().child(div().size_full().child(right)))
                 .into_any_element()
         };
         h_flex()

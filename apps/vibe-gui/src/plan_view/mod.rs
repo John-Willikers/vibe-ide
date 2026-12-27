@@ -40,6 +40,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
+    resizable::{h_resizable, resizable_panel},
     spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
@@ -1195,39 +1196,49 @@ impl Render for PlanView {
             (self.render_center(cx), Some(self.render_drafts(cx)))
         };
         let theme = cx.theme();
-        h_flex()
+        let left = v_flex()
+            .id("plan-left")
+            .size_full()
+            .gap_3()
+            .pb_3()
+            .overflow_y_scroll()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(inbox)
+            .child(threads);
+        let left = resizable_panel()
+            .size(px(LEFT_WIDTH))
+            .size_range(px(200.)..px(520.))
+            .child(left);
+        let center = resizable_panel().child(div().size_full().min_w_0().child(center));
+        // The panel count differs with and without drafts: separate ids so
+        // one layout's saved sizes never land on the other's panels.
+        let body = match drafts {
+            Some(drafts) => h_resizable("plan-split-drafts")
+                .child(left)
+                .child(center)
+                .child(
+                    resizable_panel()
+                        .size(px(DRAFTS_WIDTH))
+                        .size_range(px(300.)..px(900.))
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .bg(theme.sidebar)
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .child(drafts),
+                        ),
+                ),
+            None => h_resizable("plan-split").child(left).child(center),
+        };
+        div()
             .track_focus(&self.view_focus)
             .size_full()
             .relative()
             .bg(theme.background)
-            .child(
-                v_flex()
-                    .id("plan-left")
-                    .flex_shrink_0()
-                    .w(px(LEFT_WIDTH))
-                    .h_full()
-                    .gap_3()
-                    .pb_3()
-                    .overflow_y_scroll()
-                    .bg(theme.sidebar)
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .child(inbox)
-                    .child(threads),
-            )
-            .child(div().flex_1().min_w_0().h_full().child(center))
-            .when_some(drafts, |el, drafts| {
-                el.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .w(px(DRAFTS_WIDTH))
-                        .h_full()
-                        .bg(theme.sidebar)
-                        .border_l_1()
-                        .border_color(theme.border)
-                        .child(drafts),
-                )
-            })
+            .child(body)
             .children(dialog)
             .children(new_idea)
             .children(viewer)
