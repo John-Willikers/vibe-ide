@@ -174,3 +174,96 @@ A handful of <code>v-*</code> tags for everything plain HTML can't say: page hea
 <v-card title="db" icon="database" data-tag="backend prod">Primary database.</v-card>
 </v-grid>
 </v-section>
+
+<v-section title="Code and technical" icon="code">
+<h3>Highlighted code</h3>
+<pre data-lines data-highlight="3,5-6"><code class="language-rust">/// Renders a fragment as a page.
+pub fn render(fragment: &amp;str, theme: &amp;Theme) -&gt; String {
+    let nonce = Uuid::new_v4().simple().to_string();
+    // Every module's CSS and JS goes inline.
+    let page = fill(TEMPLATE, &amp;[("nonce", &amp;nonce)]);
+    println!("{} bytes", page.len());
+    page
+}</code></pre>
+<v-tabs>
+<v-tab label="TypeScript"><pre><code class="language-ts">import { readFile } from 'node:fs/promises';
+export async function load(path: string): Promise&lt;number&gt; {
+  const text = await readFile(path, 'utf8'); // read it all
+  return text.split(`\n`).length * 2.5;
+}</code></pre></v-tab>
+<v-tab label="Python"><pre><code class="language-python">@dataclass
+class Job:
+    name: str
+    retries: int = 3  # default
+    def run(self) -&gt; bool:
+        return self.retries &gt; 0 and print(f"running {self.name}") is None</code></pre></v-tab>
+<v-tab label="Go"><pre><code class="language-go">func main() {
+	for i := 0; i &lt; 3; i++ {
+		fmt.Println("tick", i) // every second
+	}
+}</code></pre></v-tab>
+<v-tab label="Shell"><pre><code class="language-bash"># build and ship
+export PROFILE=release
+cargo build --profile "$PROFILE" &amp;&amp; echo "done in ${SECONDS}s"</code></pre></v-tab>
+<v-tab label="Data"><pre><code class="language-json">{ "name": "vibe-page", "version": 1.2, "private": true, "tags": ["kit", null] }</code></pre>
+<pre><code class="language-toml">[package]
+name = "vibe-page" # the crate
+edition = 2024</code></pre>
+<pre><code class="language-yaml">jobs:
+  build:
+    runs-on: ubuntu-latest  # cheapest
+    steps: [checkout, test]</code></pre></v-tab>
+<v-tab label="SQL, HTML, CSS"><pre><code class="language-sql">SELECT name, count(*) AS runs FROM jobs WHERE status = 'ok' GROUP BY name LIMIT 10; -- top ten</code></pre>
+<pre><code class="language-html">&lt;!-- a card --&gt;
+&lt;v-card title="Hi" tone="ok"&gt;Hello&lt;/v-card&gt;</code></pre>
+<pre><code class="language-css">@media (min-width: 600px) { .grid { gap: 1.5rem; color: #8b93ff !important; } }</code></pre></v-tab>
+</v-tabs>
+<pre><code>Plain text with no language stays plain mono, with a copy button.</code></pre>
+<h3>Diff</h3>
+<v-diff>
+diff --git a/src/render.rs b/src/render.rs
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -10,6 +10,7 @@ pub fn render(fragment: &amp;str) -&gt; String {
+     let content = sanitize(fragment);
+-    let styles = String::new();
++    let mut styles = String::new();
++    let mut scripts = String::new();
+     for m in MODULES {
+         styles.push_str(m.css);
+     }
+</v-diff>
+<h3>Terminal</h3>
+<v-terminal title="zsh: vibe-ide">
+$ cargo test -p vibe-page
+   Compiling vibe-page v0.1.0
+    Finished test profile in 3.2s
+test result: ok. 61 passed; 0 failed
+$ ls crates
+vibe-page  vibe-proto  vibe-gui
+</v-terminal>
+<h3>File tree and flow</h3>
+<v-split ratio="2:3">
+<v-tree>
+<ul>
+<li>crates/
+<ul>
+<li>vibe-page/
+<ul><li>assets/<ul><li>core/</li><li>components/</li></ul></li><li>src/<ul><li>lib.rs</li><li>render.rs</li></ul></li><li>Cargo.toml</li></ul>
+</li>
+</ul>
+</li>
+<li>README.md</li>
+</ul>
+</v-tree>
+<div>
+<v-flow>
+<v-node title="Prompt" icon="terminal">Claude runs</v-node>
+<v-node title="Fragment" icon="code" tone="info">HTML answer</v-node>
+<v-node title="Sanitize" icon="lock" tone="warn"></v-node>
+<v-node title="Page" icon="globe" tone="ok">rendered</v-node>
+</v-flow>
+<v-flow><v-node>Children alone</v-node><v-node>are the label</v-node></v-flow>
+</div>
+</v-split>
+</v-section>
