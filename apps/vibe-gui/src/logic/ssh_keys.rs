@@ -142,9 +142,6 @@ const OPENSSH_DEFAULTS: [&str; 7] = [
 /// no DSA or XMSS).
 pub const PREFERRED_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
-/// The new key's file name in `~/.ssh`.
-pub const NEW_KEY: &str = "id_ed25519";
-
 /// True when `entry` is `~/.ssh/<one of OpenSSH's default names>`.
 fn is_default_entry(entry: &str) -> bool {
     let entry = entry.replace('\\', "/");
@@ -200,13 +197,14 @@ pub fn pick_existing_key(
         .cloned()
 }
 
-/// Where a new key goes: the first candidate with neither a private nor a
-/// public file (so nothing is ever overwritten), or `None` when each is
-/// taken (a private key without its `.pub`, say).
+/// Where a new key goes when [`pick_existing_key`] found none: the first
+/// candidate (`~/.ssh/id_ed25519`, or the first configured
+/// `IdentityFile`), unless its private or public file exists (a private
+/// key without its `.pub`, say): then `None`, nothing is overwritten.
 pub fn new_key_path(candidates: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     candidates
-        .iter()
-        .find(|p| !exists(p) && !exists(&pub_path(p)))
+        .first()
+        .filter(|p| !exists(p) && !exists(&pub_path(p)))
         .cloned()
 }
 
@@ -254,17 +252,24 @@ pub fn key_body(line: &str) -> String {
         .join(" ")
 }
 
+/// [`install_script`]'s output when the key was already there.
+pub const PRESENT: &str = "vibe-key-present";
+/// [`install_script`]'s output when it appended the key.
+pub const ADDED: &str = "vibe-key-added";
+
 /// The remote script that appends `public_key` (a [`parse_public_key`]
-/// line) to `~/.ssh/authorized_keys` unless it is there already. Run with
-/// `sh -c` (see [`install_command`]).
+/// line) to `~/.ssh/authorized_keys` unless it is there already (a final
+/// newline is added first when the file lacks one). Run with `sh -c` (see
+/// [`install_command`]). Prints [`PRESENT`] or [`ADDED`]; fails (non-zero)
+/// when it can't write the file.
 pub fn install_script(public_key: &str) -> String {
     let line = crate::bootstrap::sh_quote(public_key);
     let body = crate::bootstrap::sh_quote(&key_body(public_key));
     format!(
         "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && \
-         (grep -qF {body} ~/.ssh/authorized_keys || \
-         {{ [ -z \"$(tail -c 1 ~/.ssh/authorized_keys)\" ] || echo >> ~/.ssh/authorized_keys; \
-         echo {line} >> ~/.ssh/authorized_keys; }})"
+         if grep -qF {body} ~/.ssh/authorized_keys; then echo {PRESENT}; else \
+         {{ [ -z \"$(tail -c 1 ~/.ssh/authorized_keys)\" ] || echo >> ~/.ssh/authorized_keys; }} && \
+         echo {line} >> ~/.ssh/authorized_keys && echo {ADDED}; fi"
     )
 }
 
@@ -488,29 +493,24 @@ proxycommand none\r\n";
             "/h/.ssh/id_rsa.pub",
         ]);
         assert_eq!(
-            pick_existing_key(&cands, &exists),
+            pick_existing_key(&cands, exists),
             Some(PathBuf::from("/h/.ssh/id_ecdsa"))
         );
         assert_eq!(pick_existing_key(&cands, have(&[])), None);
-        // A new key never lands on a taken name.
+        // A new key goes to the first name, never over a taken one.
         assert_eq!(
             new_key_path(&cands, have(&[])),
             Some(PathBuf::from("/h/.ssh/id_ed25519"))
         );
+        assert_eq!(new_key_path(&cands, have(&["/h/.ssh/id_ed25519"])), None);
         assert_eq!(
-            new_key_path(&cands, have(&["/h/.ssh/id_ed25519"])),
-            Some(PathBuf::from("/h/.ssh/id_ecdsa"))
-        );
-        assert_eq!(
-            new_key_path(
-                &cands,
-                have(&[
-                    "/h/.ssh/id_ed25519.pub",
-                    "/h/.ssh/id_ecdsa",
-                    "/h/.ssh/id_rsa"
-                ])
-            ),
+            new_key_path(&cands, have(&["/h/.ssh/id_ed25519.pub"])),
             None
+        );
+        let configured = [PathBuf::from("/k/work")];
+        assert_eq!(
+            new_key_path(&configured, have(&[])),
+            Some(PathBuf::from("/k/work"))
         );
     }
 
@@ -553,7 +553,7 @@ proxycommand none\r\n";
         let k = "ssh-ed25519 AAAAB3 o'brien@pc";
         let s = install_script(k);
         assert!(s.starts_with("umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys"));
-        assert!(s.contains("grep -qF 'ssh-ed25519 AAAAB3' ~/.ssh/authorized_keys ||"));
+        assert!(s.contains("if grep -qF 'ssh-ed25519 AAAAB3' ~/.ssh/authorized_keys; then"));
         assert!(s.contains(r"echo 'ssh-ed25519 AAAAB3 o'\''brien@pc' >> ~/.ssh/authorized_keys"));
         assert!(install_command(k).starts_with("sh -c 'umask 077;"));
     }
@@ -567,13 +567,14 @@ proxycommand none\r\n";
         std::fs::create_dir_all(&ssh).unwrap();
         // An existing file without a final newline.
         std::fs::write(ssh.join("authorized_keys"), "ssh-rsa OTHER x").unwrap();
-        for _ in 0..2 {
-            let ok = std::process::Command::new("sh")
+        for want in [ADDED, PRESENT] {
+            let out = std::process::Command::new("sh")
                 .args(["-c", &install_script(k)])
                 .env("HOME", dir.path())
-                .status()
+                .output()
                 .unwrap();
-            assert!(ok.success());
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
         }
         let text = std::fs::read_to_string(ssh.join("authorized_keys")).unwrap();
         assert_eq!(text, format!("ssh-rsa OTHER x\n{k}\n"));
@@ -581,9 +582,10 @@ proxycommand none\r\n";
         let ok = std::process::Command::new("sh")
             .args(["-c", &install_script("ssh-ed25519 AAAAB3NzaKEY other")])
             .env("HOME", dir.path())
-            .status()
+            .output()
             .unwrap();
-        assert!(ok.success());
+        assert!(ok.status.success());
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), PRESENT);
         assert_eq!(
             std::fs::read_to_string(ssh.join("authorized_keys")).unwrap(),
             text

@@ -744,10 +744,21 @@ pub fn run_script(
     stdin: Option<&Path>,
     cancel: &AtomicBool,
 ) -> anyhow::Result<ShellOutput> {
+    run_command(shell.command(script), &shell.describe(), stdin, cancel)
+}
+
+/// Run `cmd` (described as `describe` in errors) like [`run_script`]:
+/// stdout and stderr captured, the file at `stdin` fed in (or nothing),
+/// killed with [`Cancelled`] once `cancel` is set.
+pub fn run_command(
+    mut cmd: Command,
+    describe: &str,
+    stdin: Option<&Path>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<ShellOutput> {
     if cancel.load(Ordering::SeqCst) {
         return Err(Cancelled.into());
     }
-    let mut cmd = shell.command(script);
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -757,7 +768,7 @@ pub fn run_script(
     .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("could not run `{}`", shell.describe()))?;
+        .with_context(|| format!("could not run `{describe}`"))?;
     let feeder = match (stdin, child.stdin.take()) {
         (Some(path), Some(mut pipe)) => {
             let mut file =
@@ -784,7 +795,7 @@ pub fn run_script(
     let status = loop {
         if let Some(status) = child
             .try_wait()
-            .with_context(|| format!("waiting for `{}`", shell.describe()))?
+            .with_context(|| format!("waiting for `{describe}`"))?
         {
             break status;
         }
