@@ -422,6 +422,39 @@ pub fn preview_mode(path: &str, len: u64) -> Preview {
     }
 }
 
+/// Whether the file view offers a "Page" view of `path` (Markdown).
+pub fn is_markdown(path: &str) -> bool {
+    language_for_path(path) == Some("markdown")
+}
+
+/// Markdown `text` as a whole kit page: [`vibe_page::from_markdown`] (no
+/// Claude call), then [`vibe_page::render`] in `theme`.
+pub fn markdown_page(text: &str, theme: &vibe_page::Theme) -> String {
+    vibe_page::render(&vibe_page::from_markdown(text), theme)
+}
+
+/// "Page" or "Source" for Markdown files, while the app runs: each file
+/// keeps its own pick (by path, in any worktree), and a file not picked yet
+/// opens the way the last pick went.
+#[derive(Debug, Default)]
+pub struct PageModes {
+    by_path: HashMap<String, bool>,
+    last: bool,
+}
+
+impl PageModes {
+    /// Whether `path` opens as a page.
+    pub fn shows_page(&self, path: &str) -> bool {
+        is_markdown(path) && self.by_path.get(path).copied().unwrap_or(self.last)
+    }
+
+    /// `path` was switched to "Page" (`true`) or "Source".
+    pub fn set(&mut self, path: &str, page: bool) {
+        self.by_path.insert(path.to_string(), page);
+        self.last = page;
+    }
+}
+
 /// "binary file, 1.5 KB" style size text.
 pub fn size_label(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -847,6 +880,48 @@ mod tests {
         assert_eq!(language_for_path("notes.txt"), None);
         assert_eq!(language_for_path("LICENSE"), None);
         assert_eq!(language_for_path(".bashrc"), None);
+    }
+
+    #[test]
+    fn markdown_files_get_a_page() {
+        for p in ["README.md", "docs/Guide.MD", "a/b/notes.markdown"] {
+            assert!(is_markdown(p), "{p}");
+        }
+        for p in ["main.rs", "md", "README", "page.html", "x.mdx.rs"] {
+            assert!(!is_markdown(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn page_modes_are_remembered_per_file_then_follow_the_last_pick() {
+        let mut m = PageModes::default();
+        // Source until picked.
+        assert!(!m.shows_page("README.md"));
+        m.set("README.md", true);
+        assert!(m.shows_page("README.md"));
+        // A file not picked yet follows the last pick...
+        assert!(m.shows_page("docs/a.md"));
+        m.set("docs/a.md", false);
+        assert!(!m.shows_page("docs/a.md"));
+        assert!(!m.shows_page("docs/b.md"));
+        // ...a picked one keeps its own.
+        assert!(m.shows_page("README.md"));
+        // Never for files that aren't Markdown.
+        m.set("main.rs", true);
+        assert!(!m.shows_page("main.rs"));
+    }
+
+    #[test]
+    fn markdown_pages_have_kit_tables_and_callouts() {
+        let md = "# Title\n\n> [!WARNING]\n> Careful.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+                  <script>alert(1)</script>\n";
+        let page = markdown_page(md, &vibe_page::Theme::dark());
+        assert!(page.starts_with("<!DOCTYPE html>"));
+        assert!(page.contains("<table"));
+        assert!(page.contains("Careful."));
+        assert!(page.contains("<v-callout tone=\"warn\""));
+        // The kit's sanitizer drops the raw script.
+        assert!(!page.contains("alert(1)"));
     }
 
     #[test]

@@ -14,7 +14,8 @@
 //! menus, tooltips) and can't be clipped. So keep [`HtmlView`] in a panel
 //! with nothing popping over it, and hide it while something does: the
 //! owner calls [`HtmlView::set_covered`] around its own modals and menus,
-//! and app-wide overlays call [`set_window_covered`]. The native view also
+//! and app-wide overlays call [`set_window_covered`]; gpui-component's
+//! toasts, dialogs and sheets hide it by themselves. The native view also
 //! hides by itself in a frame where the [`HtmlView`] isn't drawn (another
 //! tab, a closed panel).
 
@@ -337,6 +338,20 @@ pub fn window_covered(window: &Window, cx: &App) -> bool {
         .is_some_and(|c| c.0.contains_key(&window.window_handle().window_id()))
 }
 
+/// Whether gpui-component's own window layers show something: a toast, a
+/// dialog or a sheet ([`gpui_component::WindowExt`]). Nothing tells a view
+/// when these go away, so [`HtmlView`] checks again while one shows
+/// ([`RECHECK`]).
+fn component_overlay_open(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    window.has_active_dialog(cx)
+        || window.has_active_sheet(cx)
+        || !window.notifications(cx).is_empty()
+}
+
+/// How often a page hidden under a toast or dialog checks whether it's gone.
+const RECHECK: Duration = Duration::from_millis(250);
+
 // ---- the view ----------------------------------------------------------------
 
 /// Shows an HTML string. With the `webview` feature and a webview available
@@ -354,6 +369,9 @@ pub struct HtmlView {
     unavailable: Option<SharedString>,
     /// "Open in browser" failed.
     open_error: Option<SharedString>,
+    /// Redraws while hidden under a toast or dialog
+    /// ([`component_overlay_open`]).
+    recheck: Option<gpui::Task<()>>,
 }
 
 impl HtmlView {
@@ -383,6 +401,7 @@ impl HtmlView {
             web,
             unavailable,
             open_error: None,
+            recheck: None,
         }
     }
 
@@ -434,7 +453,17 @@ impl HtmlView {
 
 impl Render for HtmlView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let covered = self.covered || window_covered(window, cx);
+        let layers = self.embedded() && component_overlay_open(window, cx);
+        if layers && self.recheck.is_none() {
+            self.recheck = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RECHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.recheck = None;
+                    cx.notify();
+                });
+            }));
+        }
+        let covered = self.covered || layers || window_covered(window, cx);
         let theme = cx.theme();
         let base = div()
             .id("html-view")
@@ -686,6 +715,38 @@ mod native {
     }
 }
 
+// ---- the page kit's theme ----------------------------------------------------
+
+/// The page kit's theme from the app's, so pages match the window.
+pub fn theme_from(theme: &gpui_component::Theme) -> vibe_page::Theme {
+    let hex = |c: gpui::Hsla| {
+        let c = c.to_rgb();
+        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+    };
+    let dark = theme.is_dark();
+    let base = if dark {
+        vibe_page::Theme::dark()
+    } else {
+        vibe_page::Theme::light()
+    };
+    vibe_page::Theme {
+        bg: hex(theme.background),
+        surface: hex(theme.secondary),
+        surface_2: hex(theme.muted),
+        border: hex(theme.border),
+        fg: hex(theme.foreground),
+        muted: hex(theme.muted_foreground),
+        accent: hex(theme.primary),
+        info: hex(theme.info),
+        ok: hex(theme.success),
+        warn: hex(theme.warning),
+        bad: hex(theme.danger),
+        dark,
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +931,19 @@ mod tests {
     fn the_page_folder_is_per_user() {
         let base = temp_base();
         assert_ne!(base, std::env::temp_dir());
+    }
+
+    #[test]
+    fn the_kit_theme_follows_the_app_theme() {
+        let mut app = gpui_component::Theme::default();
+        app.colors.background = gpui::rgb(0x102030).into();
+        app.colors.danger = gpui::rgb(0xff0000).into();
+        let page = theme_from(&app);
+        assert_eq!(page.bg, "#102030");
+        assert_eq!(page.bad, "#ff0000");
+        assert_eq!(page.dark, app.is_dark());
+        // What the app has no colour for keeps the kit's default.
+        assert!(!page.font.is_empty() && !page.mono.is_empty());
     }
 
     #[test]

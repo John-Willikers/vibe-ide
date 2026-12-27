@@ -10106,6 +10106,7 @@ dependencies = [
  "vibe-config",
  "vibe-diff",
  "vibe-launch",
+ "vibe-page",
  "vibe-proto",
  "vibe-term",
  "vibe-transport",

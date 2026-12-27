@@ -148,6 +148,8 @@ pub struct Workspace {
     file_tabs_scroll: gpui::ScrollHandle,
     /// The file tab row's "+N more" list is open.
     file_tabs_menu: bool,
+    /// "Page" or "Source" for Markdown files, remembered while the app runs.
+    page_modes: logic::files::PageModes,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -274,6 +276,7 @@ impl Workspace {
             file_tabs: HashMap::new(),
             file_tabs_scroll: gpui::ScrollHandle::new(),
             file_tabs_menu: false,
+            page_modes: Default::default(),
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,
@@ -1005,6 +1008,14 @@ impl Render for Workspace {
         let explorer = self.render_explorer(cx);
         let session_tabs = self.render_session_tabs(cx);
         let file_tabs = self.render_file_tabs(cx);
+        // A Markdown page's native webview would draw over the workspace's
+        // own overlays: hide it while one is open (before it renders).
+        if let Some(page) = self.active_file().and_then(|f| f.page.clone()) {
+            let covered = self.dialog.is_some()
+                || self.file_tabs_menu
+                || (self.archived_open && !self.archived.is_empty());
+            page.update(cx, |p, cx| p.set_covered(covered, cx));
+        }
         let center = self.render_center(cx);
         let merge_panel = self.render_merge_panel(cx);
         let archived = self.render_archived_dropdown(cx);
