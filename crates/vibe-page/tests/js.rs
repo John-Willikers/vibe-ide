@@ -186,6 +186,94 @@ assert.ok(seen);
 console.log('ok');
 "#;
 
+/// With an IntersectionObserver that never fires (a block stuck below the
+/// fold of a page that can't scroll), `onVisible` still plays once the page
+/// has loaded and fits the window, and again once scrolled to the bottom.
+const MOTION_FLUSH_HARNESS: &str = r#"
+const vm = require('vm');
+const fs = require('fs');
+const assert = require('assert');
+const listeners = {};
+const observed = [];
+const doc = { scrollHeight: 600, getAttribute() { return null; } };
+const ctx = {
+  document: {
+    readyState: 'complete',
+    documentElement: doc,
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  },
+  setTimeout(fn) { timers.push(fn); },
+  console,
+};
+const timers = [];
+ctx.window = {
+  innerHeight: 800,
+  pageYOffset: 0,
+  addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+  matchMedia() { return { matches: false }; },
+  IntersectionObserver: function () {
+    this.observe = (el) => observed.push(el);
+    this.unobserve = () => {};
+    this.disconnect = () => {};
+  },
+  console,
+};
+ctx.IntersectionObserver = ctx.window.IntersectionObserver;
+vm.createContext(ctx);
+for (const file of process.argv.slice(2)) vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+const V = ctx.window.Vibe;
+const el = () => ({ closest() { return null; } });
+// Runs the listeners, then the timers they set (not core's start).
+const fire = (type) => {
+  timers.length = 0;
+  (listeners[type] || []).forEach((f) => f());
+  timers.splice(0).forEach((f) => f());
+};
+
+// The page fits the window: load plays what is waiting.
+let played = 0;
+V.onVisible(el(), () => played++);
+assert.strictEqual(observed.length, 1);
+assert.strictEqual(played, 0);
+fire('load');
+assert.strictEqual(played, 1);
+
+// A long page: nothing until the bottom is reached.
+doc.scrollHeight = 5000;
+V.onVisible(el(), () => played++);
+fire('load');
+fire('scroll');
+assert.strictEqual(played, 1);
+ctx.window.pageYOffset = 4200;
+fire('scroll');
+assert.strictEqual(played, 2);
+console.log('ok');
+"#;
+
+#[test]
+fn motion_flushes_when_the_page_cannot_scroll() {
+    let Some(node) = node() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let harness = dir.path().join("harness.js");
+    std::fs::write(&harness, MOTION_FLUSH_HARNESS).unwrap();
+    let mut cmd = Command::new(node);
+    cmd.arg(&harness);
+    for name in ["core", "motion"] {
+        let path = dir.path().join(format!("{name}.js"));
+        std::fs::write(&path, vibe_page::modules::module(name).unwrap().js).unwrap();
+        cmd.arg(path);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "harness failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn components_and_motion_runtime() {
     let Some(node) = node() else { return };

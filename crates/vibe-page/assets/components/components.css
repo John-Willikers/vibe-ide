@@ -760,7 +760,7 @@ v-carousel { position: relative; margin: 0 0 1.75rem; }
 .v-carousel-prev:hover:not(:disabled), .v-carousel-next:hover:not(:disabled) { transform: scale(1.08); }
 .v-carousel-prev:disabled, .v-carousel-next:disabled { opacity: 0; pointer-events: none; }
 .v-carousel-dots { display: flex; justify-content: center; gap: .45rem; margin-top: .75rem; }
-.v-dot {
+.v-carousel-dot {
   width: .55rem;
   height: .55rem;
   padding: 0;
@@ -771,8 +771,8 @@ v-carousel { position: relative; margin: 0 0 1.75rem; }
   transition: transform var(--v-fast) var(--v-ease), opacity var(--v-fast) var(--v-ease);
   opacity: .6;
 }
-.v-dot[aria-current] { background: var(--v-accent); opacity: 1; transform: scale(1.35); }
-.v-dot:focus-visible { outline: 2px solid var(--v-accent); outline-offset: 2px; }
+.v-carousel-dot[aria-current] { background: var(--v-accent); opacity: 1; transform: scale(1.35); }
+.v-carousel-dot:focus-visible { outline: 2px solid var(--v-accent); outline-offset: 2px; }
 
 /* ---------- Filter chips ---------- */
 v-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 0 0 1rem; }
@@ -847,12 +847,12 @@ v-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; marg
 .v-copy:focus-visible { outline: 2px solid var(--v-accent); outline-offset: 1px; }
 .v-copy.v-copied { color: var(--v-ok); }
 code.v-code-lines, pre.v-code-lines { display: inline-block; min-width: 100%; }
-.v-line { display: block; min-height: 1.55em; padding: 0 1.15rem; margin: 0 -1.15rem; }
-.v-code-lines > .v-line { margin: 0 -1.15rem; }
-.v-line.v-hl { background: color-mix(in srgb, var(--v-warn) 14%, transparent); box-shadow: inset 3px 0 0 var(--v-warn); }
-.v-numbered .v-line::before {
-  counter-increment: v-line;
-  content: counter(v-line);
+.v-ln { display: block; min-height: 1.55em; padding: 0 1.15rem; margin: 0 -1.15rem; }
+.v-code-lines > .v-ln { margin: 0 -1.15rem; }
+.v-ln.v-hl { background: color-mix(in srgb, var(--v-warn) 14%, transparent); box-shadow: inset 3px 0 0 var(--v-warn); }
+.v-numbered .v-ln::before {
+  counter-increment: v-ln;
+  content: counter(v-ln);
   display: inline-block;
   min-width: 2.2em;
   margin-right: 1.1em;

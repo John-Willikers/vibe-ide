@@ -889,7 +889,7 @@
     if (r) next.appendChild(r);
     var dots = el('div', 'v-carousel-dots');
     var dotButtons = slides.map(function (s, i) {
-      var dot = button('v-dot');
+      var dot = button('v-carousel-dot');
       dot.setAttribute('aria-label', 'Slide ' + (i + 1));
       dot.addEventListener('click', function () {
         go(i);
@@ -1170,12 +1170,12 @@
     return set;
   }
 
-  /* Renders tokens into box as one span.v-line per line. */
+  /* Renders tokens into box as one span.v-ln per line. */
   function renderLines(box, tokens, first, marked) {
     box.textContent = '';
     var n = first;
     function newLine() {
-      var line = el('span', 'v-line');
+      var line = el('span', 'v-ln');
       if (marked[n]) line.classList.add('v-hl');
       n++;
       box.appendChild(line);
@@ -1252,7 +1252,7 @@
     box.classList.add('v-code-lines');
     if (numbered) {
       pre.classList.add('v-numbered');
-      box.style.counterReset = 'v-line ' + (first - 1);
+      box.style.counterReset = 'v-ln ' + (first - 1);
     }
     var wrap = el('div', 'v-code');
     var bar = el('div', 'v-code-bar');
@@ -1376,7 +1376,7 @@
     var commands = [];
     var body = el('pre', 'v-term-body');
     lines.forEach(function (l) {
-      var line = el('span', 'v-line');
+      var line = el('span', 'v-ln');
       var m = /^(\$|#|>|PS [^>]*>)( .*|)$/.exec(l);
       if (m && l.charAt(0) === '$') {
         line.classList.add('v-term-cmd');

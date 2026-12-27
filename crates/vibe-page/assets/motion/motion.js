@@ -51,9 +51,11 @@
           observer = null;
         }
       },
-      // Any part inside the window, minus a strip at the bottom (a ratio
-      // threshold would never fire for blocks taller than the window).
-      { rootMargin: '0px 0px -8% 0px', threshold: 0 }
+      // Any part inside the window. No negative margin: a block in such a
+      // strip at the bottom of a page that can't scroll further would never
+      // fire and stay hidden. (A ratio threshold would never fire for
+      // blocks taller than the window.)
+      { rootMargin: '0px', threshold: 0 }
     );
     return observer;
   }
@@ -76,6 +78,21 @@
     all.forEach(fire);
   }
   window.addEventListener('beforeprint', flush);
+
+  /* Belt and braces: whatever is still waiting plays once the page can't
+     scroll any further (it fits the window, or we are at the bottom). */
+  function atEnd() {
+    var doc = document.documentElement;
+    return window.innerHeight + window.pageYOffset >= doc.scrollHeight - 2;
+  }
+  function flushAtEnd() {
+    if (waiting.length && atEnd()) flush();
+  }
+  window.addEventListener('load', function () {
+    setTimeout(flushAtEnd, 400);
+  });
+  window.addEventListener('scroll', flushAtEnd, { passive: true });
+  window.addEventListener('resize', flushAtEnd);
 
   /* ---------- Reveal and stagger ---------- */
 
