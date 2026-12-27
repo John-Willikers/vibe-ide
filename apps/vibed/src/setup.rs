@@ -60,10 +60,70 @@ echo
 echo "Done. Next: log in to Claude Code."
 "#;
 
-/// The official Claude Code installer for Windows (PowerShell).
-const CLAUDE_INSTALL_PS: &str = "Write-Host 'Installing Claude Code with the official installer (https://claude.ai/install.ps1)...'; \
-irm https://claude.ai/install.ps1 | iex; \
-Write-Host ''; Write-Host 'Done. Next: log in to Claude Code.'";
+/// The official Claude Code installer for Windows (PowerShell). It mirrors
+/// the steps of `bootstrap.ps1` (where https://claude.ai/install.ps1
+/// redirects: https://downloads.claude.ai/claude-code-releases/bootstrap.ps1;
+/// check this against it when that changes), but prints each step and
+/// downloads with `curl.exe --progress-bar`: `bootstrap.ps1` silences
+/// progress, so its long download looked like a hang. Without `curl.exe`
+/// (Windows 10 1803+ ships it) it falls back to `bootstrap.ps1` itself.
+/// No double quotes: they don't survive the trip through the command line.
+const CLAUDE_INSTALL_PS: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+function Fail($msg) { Write-Host ''; Write-Host ('Error: ' + $msg) -ForegroundColor Red; exit 1 }
+Write-Host 'Installing Claude Code with the official installer (https://claude.ai/install.ps1)...'
+Write-Host ''
+if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+  Write-Host 'curl.exe was not found, so the official script downloads Claude Code instead.'
+  Write-Host 'The download can take several minutes with no output: please wait.'
+  irm https://claude.ai/install.ps1 | iex
+  if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  Write-Host ''; Write-Host 'Done. Next: log in to Claude Code.'
+  exit 0
+}
+if (-not [Environment]::Is64BitProcess) { Fail 'Claude Code does not support 32-bit Windows. Please use a 64-bit version of Windows.' }
+$base = 'https://downloads.claude.ai/claude-code-releases'
+if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $platform = 'win32-arm64' } else { $platform = 'win32-x64' }
+Write-Host 'Looking up the latest version...'
+try { $version = ([string](Invoke-RestMethod -Uri ($base + '/latest'))).Trim() } catch { Fail ('Could not get the latest version: ' + $_) }
+if ($version -notmatch '^\d+\.\d+\.\d+') { Fail 'downloads.claude.ai did not answer with a version (it may be unreachable, or not available in your region: see https://www.anthropic.com/supported-countries).' }
+Write-Host ('Version ' + $version + ' for ' + $platform + '.')
+try { $manifest = Invoke-RestMethod -Uri ($base + '/' + $version + '/manifest.json') } catch { Fail ('Could not get the release manifest: ' + $_) }
+$entry = $manifest.platforms.PSObject.Properties[$platform]
+if (-not $entry -or -not $entry.Value.checksum) { Fail ('Platform ' + $platform + ' is not in the release manifest.') }
+$checksum = $entry.Value.checksum
+$dir = Join-Path $env:USERPROFILE '.claude\downloads'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$tmp = Join-Path $dir ('claude-' + $version + '-' + $platform + '.exe')
+Write-Host ''
+Write-Host 'Downloading Claude Code...'
+curl.exe -fL --progress-bar -o $tmp ($base + '/' + $version + '/' + $platform + '/claude.exe')
+if ($LASTEXITCODE -ne 0) { Remove-Item -Force $tmp -ErrorAction SilentlyContinue; Fail ('The download failed (curl exit code ' + $LASTEXITCODE + ').') }
+Write-Host 'Checking the download...'
+$actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $checksum.ToLower()) { Remove-Item -Force $tmp -ErrorAction SilentlyContinue; Fail 'The download is corrupt (its SHA256 checksum does not match the manifest).' }
+Write-Host 'Setting up Claude Code...'
+& $tmp install latest
+$code = $LASTEXITCODE
+Start-Sleep -Seconds 1
+Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+if ($code -ne 0) { Write-Host ''; Write-Host ('Error: claude install failed (exit code ' + $code + ').') -ForegroundColor Red; exit $code }
+Write-Host ''
+Write-Host 'Done. Next: log in to Claude Code.'
+"#;
+
+/// `powershell.exe` arguments that run [`CLAUDE_INSTALL_PS`].
+fn claude_install_ps_args() -> Vec<String> {
+    [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        CLAUDE_INSTALL_PS,
+    ]
+    .map(String::from)
+    .to_vec()
+}
 
 /// `winget install` arguments for a package, unattended.
 pub(crate) fn winget_args(id: &str) -> Vec<String> {
@@ -221,13 +281,7 @@ impl Setup {
                 "Install Claude Code",
                 self.find("powershell")
                     .unwrap_or_else(|| "powershell.exe".into()),
-                vec![
-                    "-NoProfile".into(),
-                    "-ExecutionPolicy".into(),
-                    "Bypass".into(),
-                    "-Command".into(),
-                    CLAUDE_INSTALL_PS.into(),
-                ],
+                claude_install_ps_args(),
             ),
             SetupAction::InstallClaude => (
                 "Install Claude Code",
@@ -1360,6 +1414,25 @@ mod tests {
             (out.out.as_str(), out.err.trim()),
             ("{\"k\":\"v\"}", "done")
         );
+    }
+
+    #[test]
+    fn windows_claude_install_shows_its_download() {
+        let args = claude_install_ps_args();
+        assert_eq!(args[args.len() - 2], "-Command");
+        let script = args.last().unwrap();
+        assert_eq!(script, CLAUDE_INSTALL_PS);
+        for needle in [
+            "curl.exe",
+            "--progress-bar",
+            "Get-FileHash",
+            "install latest",
+        ] {
+            assert!(script.contains(needle), "{needle}");
+        }
+        assert!(script.starts_with("$ErrorActionPreference = 'Stop'"));
+        // Double quotes get mangled on the way through the command line.
+        assert!(!script.contains('"'));
     }
 
     #[test]
