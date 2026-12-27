@@ -151,6 +151,7 @@ mod tests {
             actions: vec![],
             group: None,
             link: None,
+            action_label: None,
         }
     }
 

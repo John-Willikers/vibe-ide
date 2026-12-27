@@ -809,6 +809,7 @@ pub(crate) fn plugin_items(
                     actions: vec![],
                     group: Some(p.name().to_string()),
                     link: None,
+                    action_label: None,
                 })
             })
             .collect()
@@ -870,6 +871,7 @@ fn requirement_item(
         actions,
         group: Some(p.name().to_string()),
         link,
+        action_label: None,
     }
 }
 
@@ -1141,6 +1143,7 @@ fn item(
         actions,
         group: None,
         link: None,
+        action_label: None,
     }
 }
 
