@@ -28,6 +28,12 @@ pub fn is_code_session(s: &SessionInfo) -> bool {
     s.kind == SessionKind::Code
 }
 
+/// True for the Plan tab's sessions: Plan threads and their spikes. Not
+/// Feedback sessions (the Send feedback view's, with no project).
+pub fn is_planner_session(s: &SessionInfo) -> bool {
+    matches!(s.kind, SessionKind::Plan | SessionKind::Spike { .. })
+}
+
 /// The project's Plan threads, newest first (ended ones dropped).
 pub fn plan_threads<'a>(all: &'a [SessionInfo], project_id: &str) -> Vec<&'a SessionInfo> {
     let mut v: Vec<&SessionInfo> = all
@@ -79,7 +85,7 @@ pub fn apply_planner_update(
     info: SessionInfo,
     project_id: &str,
 ) -> bool {
-    if info.project_id != project_id || is_code_session(&info) {
+    if info.project_id != project_id || !is_planner_session(&info) {
         return false;
     }
     let pos = list.iter().position(|s| s.id == info.id);
@@ -111,7 +117,7 @@ pub fn planner_sessions(all: Vec<SessionInfo>, project_id: &str) -> Vec<SessionI
     let mut v: Vec<SessionInfo> = all
         .into_iter()
         .filter(|s| {
-            s.project_id == project_id && !is_code_session(s) && s.status != SessionStatus::Ended
+            s.project_id == project_id && is_planner_session(s) && s.status != SessionStatus::Ended
         })
         .collect();
     sort_sessions(&mut v);
@@ -1006,6 +1012,33 @@ mod tests {
             ["a"]
         );
         assert_eq!(ids(&planner_sessions(all, "p")), ["b", "c"]);
+    }
+
+    #[test]
+    fn feedback_sessions_are_neither_tabs_nor_planners() {
+        // The daemon gives them no project; even under a project's id they
+        // stay out of its tabs and its Plan tab.
+        for project in ["", "p"] {
+            let fb = kind("f", project, 4, SessionKind::Feedback);
+            assert!(!is_code_session(&fb));
+            assert!(!is_planner_session(&fb));
+            let all = vec![session("a", "p", 1), fb.clone()];
+            assert_eq!(
+                ids(&super::super::sessions::tab_sessions(all.clone(), "p")),
+                ["a"]
+            );
+            assert!(planner_sessions(all, "p").is_empty());
+            let mut tabs = vec![session("a", "p", 1)];
+            assert!(!super::super::sessions::apply_update(
+                &mut tabs,
+                fb.clone(),
+                "p"
+            ));
+            let mut planners = Vec::new();
+            assert!(!apply_planner_update(&mut planners, fb.clone(), "p"));
+            assert!(!apply_planner_update(&mut planners, fb, ""));
+            assert!(planners.is_empty());
+        }
     }
 
     #[test]
