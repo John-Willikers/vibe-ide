@@ -31,9 +31,7 @@ const MAX_NAME_CHARS: usize = 60;
 
 /// The job kinds the prompt offers, one line each. A macro so it can be
 /// `concat!`ed into [`SYSTEM_PROMPT`].
-// #137: these four kinds match `RawJob`; `start_session` and
-// `file_issues` turn into Claude prompts in `into_job` until
-// `Job::StartSession` / `Job::FileIssues` exist.
+// These four kinds match `RawJob`.
 macro_rules! job_kinds {
     () => {
         "\
@@ -54,7 +52,6 @@ file issues for them\". The prompt says what to look for. Needs a project.
 
 /// Worked examples, at least one per cadence and job kind, for projects
 /// named `vibe-ide` and `My Blog` (the unit tests parse each one).
-// #137: the `start_session` and `file_issues` examples are already here.
 macro_rules! examples {
     () => {
         r#"
@@ -187,14 +184,13 @@ enum RawJob {
         #[serde(default)]
         cwd: Option<String>,
     },
-    // #137: `Job::StartSession { prompt, agent }`.
+    /// `agent` is read but not used (see [`into_job`]).
     StartSession {
         prompt: String,
         #[serde(default)]
         #[allow(dead_code)]
         agent: Option<String>,
     },
-    // #137: `Job::FileIssues { prompt }`.
     FileIssues {
         prompt: String,
     },
@@ -303,7 +299,10 @@ fn into_cadence(raw: RawCadence) -> Result<Cadence, String> {
     Ok(c)
 }
 
-/// The job, and a note when it had to change kind.
+/// The job, and a note when it had to change kind. A session job gets
+/// the project's default agent: the prompt names no agents, so one the
+/// model made up would only fail the save (and the builder has no agent
+/// field to fix it).
 fn into_job(raw: RawJob) -> (Job, Option<String>) {
     match raw {
         RawJob::ClaudePrompt { prompt } => (Job::ClaudePrompt { prompt }, None),
@@ -314,16 +313,14 @@ fn into_job(raw: RawJob) -> (Job, Option<String>) {
             },
             None,
         ),
-        // #137: `(Job::StartSession { prompt, agent }, None)`.
         RawJob::StartSession { prompt, .. } => (
-            Job::ClaudePrompt { prompt },
-            Some("Coding-session jobs aren't available yet: made it a Claude prompt.".into()),
+            Job::StartSession {
+                prompt,
+                agent: None,
+            },
+            None,
         ),
-        // #137: `(Job::FileIssues { prompt }, None)`.
-        RawJob::FileIssues { prompt } => (
-            Job::ClaudePrompt { prompt },
-            Some("Issue-filing jobs aren't available yet: made it a Claude prompt.".into()),
-        ),
+        RawJob::FileIssues { prompt } => (Job::FileIssues { prompt }, None),
     }
 }
 
@@ -370,9 +367,10 @@ pub fn match_project(named: &str, projects: &[(String, String)]) -> Option<Strin
 /// A name for a draft the model didn't name: the start of its prompt or
 /// command.
 fn fallback_name(job: &Job) -> String {
-    // #137: the prompt of `StartSession` / `FileIssues` too.
     let text = match job {
-        Job::ClaudePrompt { prompt } => prompt,
+        Job::ClaudePrompt { prompt }
+        | Job::StartSession { prompt, .. }
+        | Job::FileIssues { prompt } => prompt,
         Job::Shell { command, .. } => command,
     };
     let words: Vec<&str> = text.split_whitespace().take(6).collect();
@@ -456,7 +454,16 @@ pub fn parse_reply(
         created_at: 0,
         timeout_secs: 0,
     };
-    crate::schedules::validate(&schedule)?;
+    if crate::schedules::needs_project(&schedule.job) && schedule.project_id.is_none() {
+        // The builder asks for it; the other checks still apply.
+        assumptions.push("This job runs in a project: pick one.".into());
+        crate::schedules::validate(&Schedule {
+            project_id: Some(String::new()),
+            ..schedule.clone()
+        })?;
+    } else {
+        crate::schedules::validate(&schedule)?;
+    }
     Ok(ScheduleDraft {
         schedule,
         assumptions,
@@ -661,15 +668,13 @@ mod tests {
         );
         assert_eq!(s.project_id.as_deref(), Some("vibe-ide"));
         assert!(s.enabled && s.id.is_empty() && s.created_at == 0 && s.timeout_secs == 0);
-        // #137: `Job::FileIssues { prompt }`, and no note.
         assert_eq!(
             s.job,
-            Job::ClaudePrompt {
+            Job::FileIssues {
                 prompt: "Find stale pull requests and file an issue for each.".into()
             }
         );
-        assert_eq!(d.assumptions.len(), 1, "{:?}", d.assumptions);
-        assert!(d.assumptions[0].contains("Issue-filing"));
+        assert!(d.assumptions.is_empty(), "{:?}", d.assumptions);
     }
 
     #[test]
@@ -767,15 +772,30 @@ mod tests {
                 cwd: Some("/srv".into())
             }
         );
-        // #137: `Job::StartSession { prompt, agent }`, and no note.
-        let d = job(r#"{"kind": "start_session", "prompt": "Update the deps"}"#).unwrap();
+        let d = job(r#"{"kind": "start_session", "prompt": "Update the deps", "agent": "gpt"}"#)
+            .unwrap();
         assert_eq!(
             d.schedule.job,
-            Job::ClaudePrompt {
-                prompt: "Update the deps".into()
+            Job::StartSession {
+                prompt: "Update the deps".into(),
+                agent: None,
             }
         );
-        assert!(d.assumptions[0].contains("Coding-session"));
+        assert!(d.assumptions.is_empty(), "{:?}", d.assumptions);
+        // A job that needs a project and got none: drafted, with a note.
+        let raw = "<schedule>{\"name\": \"x\", \"cadence\": {\"kind\": \"daily\", \"at\": \
+                   \"07:00\"}, \"job\": {\"kind\": \"file_issues\", \"prompt\": \"TODOs\"}, \
+                   \"project\": null}</schedule>";
+        let d = parse(raw).unwrap();
+        assert_eq!(
+            d.schedule.job,
+            Job::FileIssues {
+                prompt: "TODOs".into()
+            }
+        );
+        assert_eq!(d.schedule.project_id, None);
+        assert!(d.assumptions[0].contains("pick one"), "{:?}", d.assumptions);
+        assert!(job(r#"{"kind": "file_issues", "prompt": " "}"#).is_err());
         // Unusable jobs.
         assert!(job(r#"{"kind": "shell", "command": "make", "cwd": "rel/dir"}"#).is_err());
         assert!(job(r#"{"kind": "claude_prompt", "prompt": "  "}"#).is_err());

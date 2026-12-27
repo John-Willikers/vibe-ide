@@ -134,6 +134,8 @@ mod tests {
                 status,
                 output: String::new(),
                 exit_code: None,
+                session_id: None,
+                issues: Vec::new(),
             })
         };
         let b = group([

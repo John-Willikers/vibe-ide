@@ -96,7 +96,38 @@ pub fn job_label(job: &Job) -> &'static str {
     match job {
         Job::ClaudePrompt { .. } => "Claude prompt",
         Job::Shell { .. } => "Shell command",
+        Job::StartSession { .. } => "Start a session",
+        Job::FileIssues { .. } => "File issues",
     }
+}
+
+/// The job's prompt or command, as the run history shows it.
+pub fn job_text(job: &Job) -> &str {
+    match job {
+        Job::ClaudePrompt { prompt }
+        | Job::StartSession { prompt, .. }
+        | Job::FileIssues { prompt } => prompt,
+        Job::Shell { command, .. } => command,
+    }
+}
+
+/// Whether the job only runs in a project (the builder then requires
+/// one; the daemon refuses it without).
+pub fn needs_project(job: &Job) -> bool {
+    matches!(job, Job::StartSession { .. } | Job::FileIssues { .. })
+}
+
+/// A filed issue's link label: "#12 Fix the flaky test", the title cut
+/// to `max` characters.
+pub fn issue_link_label(issue: &vibe_proto::FiledIssue, max: usize) -> String {
+    let title = issue.title.trim();
+    let title = if title.chars().count() > max {
+        let cut: String = title.chars().take(max.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        title.to_string()
+    };
+    format!("#{} {title}", issue.number)
 }
 
 /// A run's length: "4s", "2m 05s", "1h 03m"; `None` while running.
@@ -664,6 +695,8 @@ mod tests {
             status,
             output: String::new(),
             exit_code: None,
+            session_id: None,
+            issues: Vec::new(),
         }
     }
 
@@ -764,5 +797,31 @@ mod tests {
             ..ok.clone()
         };
         assert!(finished_toast(&nightly, &manual).is_some());
+    }
+
+    #[test]
+    fn issue_links_and_project_rules() {
+        let issue = vibe_proto::FiledIssue {
+            number: 12,
+            title: "  Fix the flaky login test on CI  ".into(),
+            url: "https://github.com/o/r/issues/12".into(),
+        };
+        assert_eq!(
+            issue_link_label(&issue, 60),
+            "#12 Fix the flaky login test on CI"
+        );
+        assert_eq!(issue_link_label(&issue, 10), "#12 Fix the f…");
+        let prompt = || "p".to_string();
+        assert!(needs_project(&Job::FileIssues { prompt: prompt() }));
+        assert!(needs_project(&Job::StartSession {
+            prompt: prompt(),
+            agent: None
+        }));
+        assert!(!needs_project(&Job::ClaudePrompt { prompt: prompt() }));
+        assert_eq!(job_text(&Job::FileIssues { prompt: prompt() }), "p");
+        assert_eq!(
+            job_label(&Job::FileIssues { prompt: prompt() }),
+            "File issues"
+        );
     }
 }

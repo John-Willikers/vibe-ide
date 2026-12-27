@@ -50,6 +50,12 @@ pub const PANEL_W: f32 = 400.;
 pub enum SchedulesEvent {
     /// Show a toast; `ok` picks success over error.
     Toast { message: String, ok: bool },
+    /// Open the project's workspace on this session (a run's "Open
+    /// session").
+    OpenSession {
+        project_id: String,
+        session_id: String,
+    },
 }
 
 /// The run history dialog of one schedule.
@@ -382,7 +388,83 @@ impl SchedulesView {
             .into_any_element()
     }
 
+    /// What a run left to pick up: "Open session" for a session it
+    /// started, a link per issue it filed ("Nothing filed" for a finished
+    /// issue run that filed none). `None` when it left nothing. Clicks
+    /// don't reach the card under it.
+    fn run_links(
+        &self,
+        place: &'static str,
+        schedule: &vibe_proto::Schedule,
+        run: &ScheduleRun,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut row = h_flex().gap_1().flex_wrap();
+        let mut any = false;
+        if let (Some(sid), Some(pid)) = (&run.session_id, &schedule.project_id) {
+            any = true;
+            let (sid, pid) = (sid.clone(), pid.clone());
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "schedule-{place}-session-{}",
+                    run.id
+                )))
+                .xsmall()
+                .outline()
+                .icon(Lucide::MessageSquarePlus)
+                .label("Open session")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.history = None;
+                    cx.emit(SchedulesEvent::OpenSession {
+                        project_id: pid.clone(),
+                        session_id: sid.clone(),
+                    });
+                    cx.notify();
+                })),
+            );
+        }
+        for issue in &run.issues {
+            any = true;
+            let url = issue.url.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "schedule-{place}-issue-{}-{}",
+                    run.id, issue.number
+                )))
+                .xsmall()
+                .outline()
+                .icon(Lucide::CircleDot)
+                .label(rules::issue_link_label(issue, 40))
+                .tooltip(issue.url.clone())
+                .disabled(url.is_empty())
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        if run.issues.is_empty()
+            && matches!(schedule.job, vibe_proto::Job::FileIssues { .. })
+            && run.status == vibe_proto::ScheduleRunStatus::Succeeded
+        {
+            any = true;
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Nothing to file"),
+            );
+        }
+        any.then(|| {
+            div()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(row)
+                .into_any_element()
+        })
+    }
+
     fn render_card(&self, info: &ScheduleInfo, cx: &mut Context<Self>) -> AnyElement {
+        let links = info
+            .last_run
+            .as_ref()
+            .and_then(|r| self.run_links("card", &info.schedule, r, cx));
         let theme = cx.theme();
         let s = &info.schedule;
         let id = s.id.clone();
@@ -418,6 +500,8 @@ impl SchedulesView {
                         Icon::new(match s.job {
                             vibe_proto::Job::ClaudePrompt { .. } => Lucide::Sparkles,
                             vibe_proto::Job::Shell { .. } => Lucide::SquareTerminal,
+                            vibe_proto::Job::StartSession { .. } => Lucide::MessageSquarePlus,
+                            vibe_proto::Job::FileIssues { .. } => Lucide::CircleDot,
                         })
                         .small()
                         .text_color(theme.muted_foreground),
@@ -446,6 +530,7 @@ impl SchedulesView {
                     .child("Not run yet")
                     .into_any_element(),
             })
+            .children(links)
             .when_some(preview, |el, (lines, more)| {
                 if lines.is_empty() {
                     return el;
@@ -620,16 +705,18 @@ impl SchedulesView {
         info: &ScheduleInfo,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let links = h
+            .runs
+            .as_ref()
+            .and_then(|runs| runs.iter().find(|r| Some(&r.id) == h.selected.as_ref()))
+            .and_then(|r| self.run_links("history", &info.schedule, r, cx));
         let theme = cx.theme();
         let s = &info.schedule;
         let mut what = vec![info.describe.clone(), rules::job_label(&s.job).to_string()];
         if let Some(p) = s.project_id.as_deref().and_then(|p| self.project_name(p)) {
             what.push(format!("in {p}"));
         }
-        let job_text = match &s.job {
-            vibe_proto::Job::ClaudePrompt { prompt } => prompt.clone(),
-            vibe_proto::Job::Shell { command, .. } => command.clone(),
-        };
+        let job_text = rules::job_text(&s.job).to_string();
         let runs_col: AnyElement = match (&h.runs, &h.error) {
             (_, Some(err)) => modal::error_line(err.clone(), cx).into_any_element(),
             (None, None) => h_flex()
@@ -744,6 +831,7 @@ impl SchedulesView {
                             .border_color(theme.border)
                             .bg(theme.background)
                             .overflow_y_scroll()
+                            .children(links.map(|l| div().pb_2().child(l)))
                             .child(output),
                     ),
             )

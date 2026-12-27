@@ -705,6 +705,23 @@ fn client_samples() -> Vec<ClientMsg> {
                 ..schedule()
             },
         },
+        ClientMsg::UpsertSchedule {
+            schedule: Schedule {
+                job: Job::StartSession {
+                    prompt: "Triage the open bugs".into(),
+                    agent: Some("claude".into()),
+                },
+                ..schedule()
+            },
+        },
+        ClientMsg::UpsertSchedule {
+            schedule: Schedule {
+                job: Job::FileIssues {
+                    prompt: "File an issue per TODO".into(),
+                },
+                ..schedule()
+            },
+        },
         ClientMsg::DeleteSchedule { id: "a1b2".into() },
         ClientMsg::RunScheduleNow {
             id: "a1b2".into(),
@@ -752,6 +769,8 @@ fn schedule_run(status: ScheduleRunStatus) -> ScheduleRun {
         status,
         output: "done\n".into(),
         exit_code: Some(0),
+        session_id: None,
+        issues: Vec::new(),
     }
 }
 
@@ -1897,6 +1916,25 @@ fn server_samples() -> Vec<ServerMsg> {
         runs: vec![
             schedule_run(ScheduleRunStatus::TimedOut),
             schedule_run(ScheduleRunStatus::Skipped),
+            ScheduleRun {
+                session_id: Some("s-42".into()),
+                ..schedule_run(ScheduleRunStatus::Succeeded)
+            },
+            ScheduleRun {
+                issues: vec![
+                    FiledIssue {
+                        number: 12,
+                        title: "Fix the flaky test".into(),
+                        url: "https://github.com/o/r/issues/12".into(),
+                    },
+                    FiledIssue {
+                        number: 13,
+                        title: "Ünïcode title".into(),
+                        url: "https://github.com/o/r/issues/13".into(),
+                    },
+                ],
+                ..schedule_run(ScheduleRunStatus::Succeeded)
+            },
         ],
     });
     v.push(ServerMsg::ScheduleRunStarted(Box::new(schedule_run(
@@ -2379,8 +2417,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_45() {
-    assert_eq!(PROTOCOL_VERSION, 45);
+fn protocol_version_is_46() {
+    assert_eq!(PROTOCOL_VERSION, 46);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

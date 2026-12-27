@@ -19,6 +19,13 @@
 //!   [`schedule_jobs::MAX_OUTPUT`](crate::schedule_jobs::MAX_OUTPUT), and
 //!   a schedule fired while its last run is still going gets a `Skipped`
 //!   run instead of a second one.
+//! - **Session and issue jobs** leave something to pick up:
+//!   `StartSession` starts a Vibe session in the project the way
+//!   `CreateSession` does (the run records its id, and it is announced at
+//!   once); `FileIssues` is a `claude -p` in the project's checkout with
+//!   the `vibed schedule-issues-mcp` tool server
+//!   ([`crate::schedule_issues_mcp`]), which files GitHub issues through
+//!   the project's GitHub connector; the run records them.
 
 use std::collections::HashMap;
 use std::io;
@@ -150,18 +157,42 @@ pub fn validate(s: &Schedule) -> Result<(), String> {
             }
             command
         }
-        Job::ClaudePrompt { prompt } => prompt,
+        Job::ClaudePrompt { prompt } | Job::FileIssues { prompt } => prompt,
+        Job::StartSession { prompt, agent } => {
+            if agent.as_deref().is_some_and(|a| a.trim().is_empty()) {
+                return Err("the agent name is blank".into());
+            }
+            prompt
+        }
     };
+    if needs_project(&s.job) && s.project_id.is_none() {
+        return Err(format!("{} needs a project", job_words(&s.job)));
+    }
     if text.trim().is_empty() {
         return Err(match s.job {
             Job::Shell { .. } => "the job has no command".into(),
-            Job::ClaudePrompt { .. } => "the job has no prompt".into(),
+            _ => "the job has no prompt".into(),
         });
     }
     if text.len() > MAX_JOB_TEXT {
         return Err(format!("the job is over {} KB", MAX_JOB_TEXT / 1024));
     }
     Ok(())
+}
+
+/// Whether `job` only runs in a project (it can't use the home folder).
+pub fn needs_project(job: &Job) -> bool {
+    matches!(job, Job::StartSession { .. } | Job::FileIssues { .. })
+}
+
+/// "starting a session": the job kind in an error message.
+fn job_words(job: &Job) -> &'static str {
+    match job {
+        Job::Shell { .. } => "a shell command",
+        Job::ClaudePrompt { .. } => "a Claude prompt",
+        Job::StartSession { .. } => "starting a session",
+        Job::FileIssues { .. } => "filing issues",
+    }
 }
 
 /// Schedules and their runs on disk (see the module docs).
@@ -415,6 +446,9 @@ pub(crate) struct Schedules {
     /// Held across a sync's store read and backend write, so two syncs
     /// can't land an older list last.
     sync_lock: Mutex<()>,
+    /// Announces a session a schedule started (see
+    /// [`Schedules::set_publisher`]).
+    publisher: std::sync::OnceLock<Publisher>,
 }
 
 /// Takes a schedule's entry out of [`Schedules::running`] when its run
@@ -465,6 +499,7 @@ impl Schedules {
             backend: Mutex::new(None),
             sync_error: Mutex::new(None),
             sync_lock: Mutex::new(()),
+            publisher: std::sync::OnceLock::new(),
         })
     }
 
@@ -573,6 +608,18 @@ impl Schedules {
         {
             *cwd = None;
         }
+        if let Job::StartSession { agent, .. } = &mut s.job {
+            *agent = agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string);
+            if let Some(a) = agent.as_deref()
+                && !self.sessions.agents().contains_key(a)
+            {
+                return Err(invalid(format!("there is no agent named {a:?}")));
+            }
+        }
         validate(&s).map_err(invalid)?;
         if s.id.is_empty() {
             s.id = new_id();
@@ -656,6 +703,8 @@ impl Schedules {
             status: ScheduleRunStatus::Running,
             output: String::new(),
             exit_code: None,
+            session_id: None,
+            issues: Vec::new(),
         };
         if let Some(going) = running.get(id) {
             run.status = ScheduleRunStatus::Skipped;
@@ -679,16 +728,38 @@ impl Schedules {
             .updates
             .send(Push::ScheduleRunStarted(Box::new(run.clone())));
 
-        let spec = self.prepare(&schedule);
+        let prepared = self.prepare(&schedule);
         let timeout = timeout_of(&schedule);
         let this = Arc::clone(self);
         let started = run.clone();
         self.rt.spawn(async move {
-            let outcome = match spec {
-                Ok(spec) => schedule_jobs::execute(spec, timeout).await,
+            let mut run = started;
+            let outcome = match prepared {
+                Ok(Prepared::Process(spec)) => schedule_jobs::execute(spec, timeout).await,
+                Ok(Prepared::Issues { spec, out, dir }) => {
+                    let mut outcome = schedule_jobs::execute(*spec, timeout).await;
+                    // Filed is filed, however the run ended.
+                    run.issues = crate::schedule_issues_mcp::read_filed(&out);
+                    drop(dir);
+                    add_note(&mut outcome.output, &issues_note(&run.issues));
+                    outcome
+                }
+                Ok(Prepared::Session { project_id, opts }) => {
+                    let st = Arc::clone(&this);
+                    let started =
+                        tokio::task::spawn_blocking(move || st.start_session(&project_id, *opts))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("starting the session failed: {e}")));
+                    match started {
+                        Ok((session_id, outcome)) => {
+                            run.session_id = Some(session_id);
+                            outcome
+                        }
+                        Err(why) => Outcome::failed(why),
+                    }
+                }
                 Err(why) => Outcome::failed(why),
             };
-            let mut run = started;
             run.status = outcome.status;
             run.output = outcome.output;
             run.exit_code = outcome.exit_code;
@@ -732,8 +803,113 @@ impl Schedules {
         }
     }
 
+    /// Tell every client about session `id` (through the daemon's
+    /// `State::publish` once [`Self::set_publisher`] ran).
+    fn publish_session(&self, id: &str) {
+        if let Some(publish) = self.publisher.get() {
+            publish(id);
+        } else if let Ok(info) = self.sessions.get(id) {
+            let _ = self.updates.send(Push::Session(info));
+        }
+    }
+
+    /// Announce sessions a schedule starts with `publish` (the daemon's
+    /// `State::publish`, so the session list sees them at once).
+    pub fn set_publisher(&self, publish: Publisher) {
+        let _ = self.publisher.set(publish);
+    }
+
+    /// Run a [`Job::StartSession`] (blocking): the new session's id and
+    /// the run's outcome, or why it couldn't start.
+    fn start_session(
+        &self,
+        project_id: &str,
+        opts: vibe_core::CreateOpts,
+    ) -> Result<(String, Outcome), String> {
+        let info = self
+            .sessions
+            .create(project_id, opts)
+            .map_err(|e| format!("couldn't start the session: {e}"))?;
+        self.publish_session(&info.id);
+        let outcome = Outcome {
+            status: ScheduleRunStatus::Succeeded,
+            output: format!(
+                "Started a {} session on branch {}.",
+                info.agent, info.branch
+            ),
+            exit_code: None,
+        };
+        Ok((info.id, outcome))
+    }
+
+    /// The `vibed` the issue job's tool server runs as: the hooks' (the
+    /// real binary, also when the daemon is hosted by a test), else this
+    /// process.
+    fn vibed_exe(&self) -> PathBuf {
+        self.sessions
+            .hooks()
+            .and_then(|h| h.command.first().cloned())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("vibed"))
+    }
+
     /// What to run for `s`, or why it can't run.
-    fn prepare(&self, s: &Schedule) -> Result<Spec, String> {
+    fn prepare(&self, s: &Schedule) -> Result<Prepared, String> {
+        if let Job::FileIssues { prompt } = &s.job {
+            if s.project_id.is_none() {
+                return Err("filing issues needs a project".into());
+            }
+            let checkout = self.workdir(s)?;
+            let program = self
+                .sessions
+                .claude_command()
+                .map_err(|e| format!("the claude CLI was not found: {e}"))?;
+            let dir = tempfile::Builder::new()
+                .prefix("vibe-schedule-issues-")
+                .tempdir()
+                .map_err(|e| format!("couldn't make a temp folder: {e}"))?;
+            let out = dir.path().join("filed.jsonl");
+            let opts = self.sessions.claude_options();
+            let spec = Spec {
+                program,
+                args: issue_job_args(
+                    opts.skip_permissions,
+                    opts.model.as_deref(),
+                    &self.vibed_exe(),
+                    &checkout,
+                    &out,
+                ),
+                raw_args: false,
+                cwd: checkout,
+                path: self.sessions.agent_path().map(|p| p.to_os_string()),
+                stdin: Some(prompt.clone()),
+                merge_stderr: false,
+            };
+            return Ok(Prepared::Issues {
+                spec: Box::new(spec),
+                out,
+                dir,
+            });
+        }
+        if let Job::StartSession { prompt, agent } = &s.job {
+            let project_id = s
+                .project_id
+                .clone()
+                .ok_or("starting a session needs a project")?;
+            let opts = Box::new(vibe_core::CreateOpts {
+                agent: agent.clone(),
+                prompt: Some(prompt.clone()),
+                title: Some(s.name.clone()),
+                ..vibe_core::CreateOpts::default()
+            });
+            return Ok(Prepared::Session { project_id, opts });
+        }
+        self.prepare_process(s).map(Prepared::Process)
+    }
+
+    /// The process to run for a shell or Claude prompt job.
+    fn prepare_process(&self, s: &Schedule) -> Result<Spec, String> {
         let path = self.sessions.agent_path().map(|p| p.to_os_string());
         match &s.job {
             Job::Shell { command, cwd } => {
@@ -771,8 +947,30 @@ impl Schedules {
                     merge_stderr: false,
                 })
             }
+            Job::StartSession { .. } | Job::FileIssues { .. } => Err("not a process job".into()),
         }
     }
+}
+
+/// Announces a session to every client (see [`Schedules::set_publisher`]).
+pub type Publisher = Box<dyn Fn(&str) + Send + Sync>;
+
+/// How a run's job is carried out.
+enum Prepared {
+    /// A process (shell, `claude -p`).
+    Process(Spec),
+    /// A `claude -p` with the issue tool server, which records what it
+    /// filed in `out` (in `dir`, deleted after the run).
+    Issues {
+        spec: Box<Spec>,
+        out: PathBuf,
+        dir: tempfile::TempDir,
+    },
+    /// A Vibe session, as `ClientMsg::CreateSession` starts one.
+    Session {
+        project_id: String,
+        opts: Box<vibe_core::CreateOpts>,
+    },
 }
 
 /// `claude -p` for a prompt job: the answer as plain text on stdout, the
@@ -797,6 +995,78 @@ pub(crate) fn claude_args(skip_permissions: bool, model: Option<&str>) -> Vec<St
         args.push("--allowedTools=WebSearch,WebFetch".into());
     }
     args
+}
+
+/// `claude -p` for a "file issues" job: [`claude_args`] plus the issue
+/// tool server ([`crate::schedule_issues_mcp`]) for `checkout`, recording
+/// into `out`, and a system prompt saying how to use it. The user's
+/// settings and MCP servers stay on. Without `skip_permissions` only the
+/// read-only and web tools and the filer are let through; `gh` is never,
+/// so every issue goes through the filer and onto the run.
+pub(crate) fn issue_job_args(
+    skip_permissions: bool,
+    model: Option<&str>,
+    vibed: &Path,
+    checkout: &Path,
+    out: &Path,
+) -> Vec<String> {
+    use crate::schedule_issues_mcp::{DEFAULT_MAX, SERVER};
+    let config = serde_json::json!({
+        "mcpServers": {
+            SERVER: {
+                "type": "stdio",
+                "command": vibed.to_string_lossy(),
+                "args": [
+                    "schedule-issues-mcp",
+                    "--dir", checkout.to_string_lossy(),
+                    "--out", out.to_string_lossy(),
+                    "--max", DEFAULT_MAX.to_string(),
+                ],
+            }
+        }
+    });
+    let mut args: Vec<String> = claude_args(skip_permissions, model)
+        .into_iter()
+        .filter(|a| !a.starts_with("--allowedTools="))
+        .collect();
+    if !skip_permissions {
+        args.push(format!(
+            "--allowedTools=Read,Grep,Glob,WebSearch,WebFetch,mcp__{SERVER}"
+        ));
+    }
+    args.push("--disallowedTools=Bash(gh:*)".into());
+    args.push(format!("--mcp-config={config}"));
+    args.push("--append-system-prompt".into());
+    args.push(ISSUE_JOB_PROMPT.replace("{max}", &DEFAULT_MAX.to_string()));
+    args
+}
+
+/// The system prompt of a "file issues" job.
+const ISSUE_JOB_PROMPT: &str = "# Scheduled issue filing\n\n\
+This is a scheduled run in the project's checkout, and nobody is watching. Do the task you are given, and file each GitHub issue it calls for with the `file_issue` tool (a short specific title, a Markdown body, optional labels). Each call files a real issue at once, so file every issue once, and only what the task asks for. Filing nothing is a fine result when there is nothing to file. Never create issues any other way (no `gh`). At most {max} issues per run. End with a short summary: the issues you filed, with their numbers, or why there was nothing to file.";
+
+/// The line a "file issues" run ends its output with.
+fn issues_note(issues: &[vibe_proto::FiledIssue]) -> String {
+    match issues {
+        [] => "[vibe: nothing filed]".into(),
+        [one] => format!("[vibe: filed #{} {}]", one.number, one.title),
+        many => format!(
+            "[vibe: filed {} issues: {}]",
+            many.len(),
+            many.iter()
+                .map(|i| format!("#{}", i.number))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// `note` on a line of its own at the end of `output`.
+fn add_note(output: &mut String, note: &str) {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(note);
 }
 
 /// The user's shell running `command`: `$SHELL -c` (`/bin/sh` without a
@@ -868,6 +1138,8 @@ mod tests {
             status: ScheduleRunStatus::Succeeded,
             output: format!("run {id}\n"),
             exit_code: Some(0),
+            session_id: None,
+            issues: Vec::new(),
         }
     }
 
@@ -911,6 +1183,17 @@ mod tests {
             },
             Job::ClaudePrompt {
                 prompt: "Summarize today's news.\nKeep it short.".into(),
+            },
+            Job::StartSession {
+                prompt: "Triage".into(),
+                agent: Some("claude".into()),
+            },
+            Job::StartSession {
+                prompt: "Triage".into(),
+                agent: None,
+            },
+            Job::FileIssues {
+                prompt: "One issue per TODO".into(),
             },
         ];
         for (i, cadence) in cadences.iter().enumerate() {
@@ -1012,6 +1295,87 @@ mod tests {
     }
 
     #[test]
+    fn issue_jobs_get_the_filer_and_never_gh() {
+        let args = issue_job_args(
+            false,
+            Some("sonnet"),
+            Path::new("/opt/vibed"),
+            Path::new("/p/widgets"),
+            Path::new("/tmp/x/filed.jsonl"),
+        );
+        assert_eq!(
+            args[..6],
+            [
+                "-p",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--model",
+                "sonnet"
+            ]
+        );
+        assert!(args.contains(
+            &"--allowedTools=Read,Grep,Glob,WebSearch,WebFetch,mcp__vibe-schedule".into()
+        ));
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("--allowedTools"))
+                .count(),
+            1
+        );
+        assert!(args.contains(&"--disallowedTools=Bash(gh:*)".into()));
+        let cfg = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--mcp-config="))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(cfg).unwrap();
+        let server = &v["mcpServers"]["vibe-schedule"];
+        assert_eq!(server["command"], "/opt/vibed");
+        assert_eq!(
+            server["args"],
+            serde_json::json!([
+                "schedule-issues-mcp",
+                "--dir",
+                "/p/widgets",
+                "--out",
+                "/tmp/x/filed.jsonl",
+                "--max",
+                "10"
+            ])
+        );
+        let prompt = args.last().unwrap();
+        assert!(prompt.contains("file_issue") && prompt.contains("At most 10"));
+        // The user's own MCP servers stay on.
+        assert!(!args.iter().any(|a| a.contains("strict-mcp")));
+
+        let args = issue_job_args(true, None, Path::new("v"), Path::new("c"), Path::new("o"));
+        assert!(args.contains(&"--dangerously-skip-permissions".into()));
+        assert!(!args.iter().any(|a| a.starts_with("--allowedTools")));
+        assert!(args.contains(&"--disallowedTools=Bash(gh:*)".into()));
+    }
+
+    #[test]
+    fn the_issues_note_says_what_was_filed() {
+        let issue = |n: u64| vibe_proto::FiledIssue {
+            number: n,
+            title: format!("Issue {n}"),
+            url: String::new(),
+        };
+        assert_eq!(issues_note(&[]), "[vibe: nothing filed]");
+        assert_eq!(issues_note(&[issue(7)]), "[vibe: filed #7 Issue 7]");
+        assert_eq!(
+            issues_note(&[issue(7), issue(8)]),
+            "[vibe: filed 2 issues: #7, #8]"
+        );
+        let mut out = "done".to_string();
+        add_note(&mut out, "[n]");
+        assert_eq!(out, "done\n[n]");
+        let mut out = String::new();
+        add_note(&mut out, "[n]");
+        assert_eq!(out, "[n]");
+    }
+
+    #[test]
     fn timeouts_default_to_30_minutes_and_read_well() {
         let mut s = schedule("a", "x");
         assert_eq!(timeout_of(&s), Duration::from_secs(1800));
@@ -1047,5 +1411,27 @@ mod tests {
         assert!(validate(&s).unwrap_err().contains("absolute"));
         s.job = Job::ClaudePrompt { prompt: "".into() };
         assert!(validate(&s).unwrap_err().contains("prompt"));
+        s.job = Job::StartSession {
+            prompt: "Triage".into(),
+            agent: None,
+        };
+        assert!(validate(&s).unwrap_err().contains("needs a project"));
+        s.project_id = Some("p".into());
+        assert_eq!(validate(&s), Ok(()));
+        s.job = Job::StartSession {
+            prompt: " ".into(),
+            agent: None,
+        };
+        assert!(validate(&s).unwrap_err().contains("prompt"));
+        s.job = Job::FileIssues {
+            prompt: "File one per TODO".into(),
+        };
+        assert_eq!(validate(&s), Ok(()));
+        s.project_id = None;
+        assert!(
+            validate(&s)
+                .unwrap_err()
+                .contains("filing issues needs a project")
+        );
     }
 }

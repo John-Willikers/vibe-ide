@@ -36,6 +36,9 @@ const CARD_W: f32 = 300.;
 pub enum ProjectListEvent {
     /// The daemon opened (or created) this project: show its workspace.
     Open(ProjectInfo),
+    /// Show the project's workspace on this session (a schedule's "Open
+    /// session").
+    OpenSession(ProjectInfo, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +135,7 @@ impl ProjectList {
         let toasts = cx.subscribe_in(
             &schedules,
             window,
-            |_, _, ev: &SchedulesEvent, window, cx| match ev {
+            |this, _, ev: &SchedulesEvent, window, cx| match ev {
                 SchedulesEvent::Toast { message, ok } => {
                     let n = if *ok {
                         Notification::success(message.clone())
@@ -141,6 +144,10 @@ impl ProjectList {
                     };
                     window.push_notification(n, cx);
                 }
+                SchedulesEvent::OpenSession {
+                    project_id,
+                    session_id,
+                } => this.open_project_on(project_id.clone(), Some(session_id.clone()), window, cx),
             },
         );
         Self {
@@ -344,6 +351,17 @@ impl ProjectList {
     }
 
     fn open_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_on(id, None, window, cx);
+    }
+
+    /// Open project `id`'s workspace, on `session` if given.
+    fn open_project_on(
+        &mut self,
+        id: String,
+        session: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -362,7 +380,10 @@ impl ProjectList {
                 }
                 this.opening = None;
                 match result {
-                    Ok(project) => cx.emit(ProjectListEvent::Open(project)),
+                    Ok(project) => cx.emit(match session {
+                        Some(s) => ProjectListEvent::OpenSession(project, s),
+                        None => ProjectListEvent::Open(project),
+                    }),
                     Err(e) => window.push_notification(
                         Notification::error(e).title("Could not open project"),
                         cx,

@@ -164,6 +164,12 @@ impl VibeApp {
             window,
             |this, _, ev: &ProjectListEvent, window, cx| match ev {
                 ProjectListEvent::Open(p) => this.open_workspace(p.clone(), window, cx),
+                ProjectListEvent::OpenSession(p, session) => {
+                    this.open_workspace(p.clone(), window, cx);
+                    if let Screen::Workspace(ws) = &this.screen {
+                        ws.update(cx, |ws, cx| ws.show_session(session.clone(), cx));
+                    }
+                }
             },
         );
         let picker = cx.new(|cx| HostPicker::new(window, cx));

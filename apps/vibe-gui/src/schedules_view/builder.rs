@@ -1,6 +1,7 @@
 //! The schedule builder dialog: a new schedule, or an edit of one. Name,
-//! job kind (a Claude prompt by default, or a shell command), the prompt
-//! or command, an optional project, and a cadence from the presets, with
+//! job kind (a Claude prompt by default, a shell command, starting a
+//! session, or filing issues), the prompt or command, a project (required
+//! for the last two), and a cadence from the presets, with
 //! a live preview of [`vibe_proto::Cadence::describe`] and the next three
 //! fire times.
 
@@ -26,6 +27,10 @@ use crate::modal;
 pub(super) enum JobKind {
     Claude,
     Shell,
+    /// Start a Vibe session with the prompt.
+    Session,
+    /// A Claude prompt that files GitHub issues.
+    Issues,
 }
 
 pub(super) struct Builder {
@@ -77,7 +82,22 @@ impl Builder {
             JobKind::Shell if body.is_empty() => {
                 return Err("Write the command to run.".into());
             }
+            JobKind::Session if body.is_empty() => {
+                return Err("Write the session's first prompt.".into());
+            }
+            JobKind::Issues if body.is_empty() => {
+                return Err("Write what Claude should look for and file.".into());
+            }
+            JobKind::Issues => Job::FileIssues { prompt: body },
             JobKind::Claude => Job::ClaudePrompt { prompt: body },
+            JobKind::Session => Job::StartSession {
+                prompt: body,
+                // An edit keeps the agent it had (the builder has no field).
+                agent: match self.editing.as_ref().map(|s| &s.job) {
+                    Some(Job::StartSession { agent, .. }) => agent.clone(),
+                    _ => None,
+                },
+            },
             JobKind::Shell => Job::Shell {
                 command: body,
                 // An edit keeps the folder it had (the builder has no field).
@@ -94,6 +114,11 @@ impl Builder {
             .selected_index(cx)
             .and_then(|ix| self.project_ids.get(ix.row).cloned())
             .flatten();
+        if project_id.is_none()
+            && let Some(why) = project_required(self.kind)
+        {
+            return Err(format!("Pick a project: {why}."));
+        }
         let base = self.editing.clone();
         Ok(Schedule {
             id: base.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
@@ -129,6 +154,8 @@ impl SchedulesView {
                 let (kind, body) = match &s.job {
                     Job::ClaudePrompt { prompt } => (JobKind::Claude, prompt.clone()),
                     Job::Shell { command, .. } => (JobKind::Shell, command.clone()),
+                    Job::StartSession { prompt, .. } => (JobKind::Session, prompt.clone()),
+                    Job::FileIssues { prompt } => (JobKind::Issues, prompt.clone()),
                 };
                 (
                     s.name.clone(),
@@ -327,6 +354,7 @@ impl SchedulesView {
 
     pub(super) fn render_builder(&self, b: &Builder, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let muted = theme.muted_foreground;
         let busy = b.busy;
         let kind_button = |kind: JobKind, label: &'static str, cx: &mut Context<Self>| {
             Button::new(SharedString::from(format!("schedule-kind-{kind:?}")))
@@ -482,14 +510,24 @@ impl SchedulesView {
                 .child(
                     h_flex()
                         .gap_1()
+                        .flex_wrap()
                         .child(kind_button(JobKind::Claude, "Claude prompt", cx))
-                        .child(kind_button(JobKind::Shell, "Shell command", cx)),
+                        .child(kind_button(JobKind::Shell, "Shell command", cx))
+                        .child(kind_button(JobKind::Session, "Start a session", cx))
+                        .child(kind_button(JobKind::Issues, "File issues", cx)),
                 )
-                .child(Textarea::new(&b.body).disabled(busy)),
+                .child(Textarea::new(&b.body).disabled(busy))
+                .when_some(kind_note(b.kind), |el, note| {
+                    el.child(div().text_xs().text_color(muted).child(note))
+                }),
             cx,
         ))
         .child(modal::field(
-            "Project",
+            if project_required(b.kind).is_some() {
+                "Project (required)"
+            } else {
+                "Project"
+            },
             Select::new(&b.project).small().disabled(busy),
             cx,
         ))
@@ -547,9 +585,36 @@ impl SchedulesView {
     }
 }
 
+/// Why `kind` needs a project, if it does (finishes "Pick a project: ").
+fn project_required(kind: JobKind) -> Option<&'static str> {
+    match kind {
+        JobKind::Claude | JobKind::Shell => None,
+        JobKind::Session => Some("the session starts in it"),
+        JobKind::Issues => Some("the issues are filed on its GitHub repository"),
+    }
+}
+
+/// What a job kind does, under the prompt, for the kinds that leave
+/// something behind.
+fn kind_note(kind: JobKind) -> Option<&'static str> {
+    match kind {
+        JobKind::Claude | JobKind::Shell => None,
+        JobKind::Session => Some(
+            "Starts a Vibe session in the project with this as its first prompt. It stays \
+             open for you to pick up; the result card links to it.",
+        ),
+        JobKind::Issues => Some(
+            "Claude runs this in the project's checkout and files the GitHub issues it calls \
+             for (at most 10 a run) through the project's GitHub connector. Filing none is fine.",
+        ),
+    }
+}
+
 fn body_placeholder(kind: JobKind) -> &'static str {
     match kind {
         JobKind::Claude => "What Claude should do each time",
         JobKind::Shell => "The command to run, e.g. df -h /",
+        JobKind::Session => "The session's first prompt, e.g. Triage the new bug reports",
+        JobKind::Issues => "What to file, e.g. File an issue for each new TODO in src/",
     }
 }

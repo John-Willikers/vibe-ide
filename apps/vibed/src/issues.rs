@@ -535,7 +535,9 @@ pub(crate) fn gh_lookup(state: &State) -> (vibe_connect::github::Resolve, OsStri
     gh_lookup_in(state.sessions.agent_path())
 }
 
-fn gh_lookup_in(agent: Option<&std::ffi::OsStr>) -> (vibe_connect::github::Resolve, OsString) {
+pub(crate) fn gh_lookup_in(
+    agent: Option<&std::ffi::OsStr>,
+) -> (vibe_connect::github::Resolve, OsString) {
     let own = std::env::var_os("PATH");
     let path = agent_env::merge_paths(
         agent,
