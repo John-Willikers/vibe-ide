@@ -14,7 +14,8 @@
 //! menus, tooltips) and can't be clipped. So keep [`HtmlView`] in a panel
 //! with nothing popping over it, and hide it while something does: the
 //! owner calls [`HtmlView::set_covered`] around its own modals and menus,
-//! and app-wide overlays call [`set_window_covered`]. The native view also
+//! and app-wide overlays call [`set_window_covered`]; gpui-component's
+//! toasts, dialogs and sheets hide it by themselves. The native view also
 //! hides by itself in a frame where the [`HtmlView`] isn't drawn (another
 //! tab, a closed panel).
 
@@ -337,6 +338,20 @@ pub fn window_covered(window: &Window, cx: &App) -> bool {
         .is_some_and(|c| c.0.contains_key(&window.window_handle().window_id()))
 }
 
+/// Whether gpui-component's own window layers show something: a toast, a
+/// dialog or a sheet ([`gpui_component::WindowExt`]). Nothing tells a view
+/// when these go away, so [`HtmlView`] checks again while one shows
+/// ([`RECHECK`]).
+fn component_overlay_open(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    window.has_active_dialog(cx)
+        || window.has_active_sheet(cx)
+        || !window.notifications(cx).is_empty()
+}
+
+/// How often a page hidden under a toast or dialog checks whether it's gone.
+const RECHECK: Duration = Duration::from_millis(250);
+
 // ---- the view ----------------------------------------------------------------
 
 /// Shows an HTML string. With the `webview` feature and a webview available
@@ -354,6 +369,9 @@ pub struct HtmlView {
     unavailable: Option<SharedString>,
     /// "Open in browser" failed.
     open_error: Option<SharedString>,
+    /// Redraws while hidden under a toast or dialog
+    /// ([`component_overlay_open`]).
+    recheck: Option<gpui::Task<()>>,
 }
 
 impl HtmlView {
@@ -383,6 +401,7 @@ impl HtmlView {
             web,
             unavailable,
             open_error: None,
+            recheck: None,
         }
     }
 
@@ -434,7 +453,17 @@ impl HtmlView {
 
 impl Render for HtmlView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let covered = self.covered || window_covered(window, cx);
+        let layers = self.embedded() && component_overlay_open(window, cx);
+        if layers && self.recheck.is_none() {
+            self.recheck = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RECHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.recheck = None;
+                    cx.notify();
+                });
+            }));
+        }
+        let covered = self.covered || layers || window_covered(window, cx);
         let theme = cx.theme();
         let base = div()
             .id("html-view")

@@ -1008,6 +1008,14 @@ impl Render for Workspace {
         let explorer = self.render_explorer(cx);
         let session_tabs = self.render_session_tabs(cx);
         let file_tabs = self.render_file_tabs(cx);
+        // A Markdown page's native webview would draw over the workspace's
+        // own overlays: hide it while one is open (before it renders).
+        if let Some(page) = self.active_file().and_then(|f| f.page.clone()) {
+            let covered = self.dialog.is_some()
+                || self.file_tabs_menu
+                || (self.archived_open && !self.archived.is_empty());
+            page.update(cx, |p, cx| p.set_covered(covered, cx));
+        }
         let center = self.render_center(cx);
         let merge_panel = self.render_merge_panel(cx);
         let archived = self.render_archived_dropdown(cx);
