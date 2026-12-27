@@ -10,12 +10,9 @@
 //! and Settings → Usage), [`session_plan`] (a session's Plan tab), [`claude`]
 //! (Settings → Claude), [`plugins`] (Settings → Plugins), [`sysstats`]
 //! (the system-resources pill), [`follow`] (Follow mode), [`feedback`]
-<<<<<<< HEAD
-//! (the Send feedback view), [`schedules`] (the Schedules panel).
-=======
 //! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts),
-//! [`key_setup`] (the Set up key login dialog's steps).
->>>>>>> master
+//! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
+//! Schedules panel).
 
 pub mod actions;
 pub mod agents;

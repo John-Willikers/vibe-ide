@@ -26,11 +26,7 @@ pub use frame::{Envelope, Frame, FrameCodec, FrameKind, MAX_FRAME_LEN};
 pub use messages::*;
 
 /// Protocol version negotiated in [`ClientMsg::Hello`].
-<<<<<<< HEAD
-pub const PROTOCOL_VERSION: u32 = 46;
-=======
-pub const PROTOCOL_VERSION: u32 = 43;
->>>>>>> master
+pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Channel used for control messages not tied to a session.
 pub const GLOBAL_CHANNEL: u32 = 0;

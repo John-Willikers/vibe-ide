@@ -2420,13 +2420,8 @@ fn version_check() {
 }
 
 #[test]
-<<<<<<< HEAD
-fn protocol_version_is_46() {
-    assert_eq!(PROTOCOL_VERSION, 46);
-=======
-fn protocol_version_is_43() {
-    assert_eq!(PROTOCOL_VERSION, 43);
->>>>>>> master
+fn protocol_version_is_47() {
+    assert_eq!(PROTOCOL_VERSION, 47);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
