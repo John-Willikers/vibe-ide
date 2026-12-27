@@ -980,6 +980,10 @@ pub enum ClientMsg {
     ListScheduleRuns {
         id: String,
     },
+    /// The host scheduler's status and its jobs Vibe doesn't manage (the
+    /// read-only "Other cron jobs" list; protocol 44). Replies
+    /// [`ServerMsg::ForeignSchedules`].
+    ListForeignSchedules,
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1288,6 +1292,12 @@ pub enum ServerMsg {
     /// A schedule's run ended (or was skipped). Pushed to every
     /// connection (protocol 43).
     ScheduleRunFinished(Box<ScheduleRun>),
+    /// Reply to [`ClientMsg::ListForeignSchedules`] (protocol 44).
+    ForeignSchedules {
+        /// Whether the schedules will fire on their own, and if not why.
+        status: SchedulerStatus,
+        entries: Vec<ForeignSchedule>,
+    },
 }
 
 /// The plugins on the daemon host and what each project enables. See

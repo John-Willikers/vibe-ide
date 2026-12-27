@@ -324,7 +324,7 @@ fn default_hook_exe() -> Option<PathBuf> {
 /// `exe` if it is named `vibed`. On Linux, an executable replaced while
 /// running (an upgrade) reads back as "<path> (deleted)"; the new file at
 /// `<path>` is the one to run.
-fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
+pub(crate) fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
     let text = exe.to_string_lossy();
     let exe = match text.strip_suffix(" (deleted)") {
         Some(live) if Path::new(live).is_file() => PathBuf::from(live),
@@ -642,6 +642,17 @@ impl Server {
             opts.enabled = false;
         }
         self.with_updates(opts)
+    }
+
+    /// Sync the schedules into `backend` (the host's scheduler: cron, Task
+    /// Scheduler), now and on every change; `None` (the default): they
+    /// run only with "Run now".
+    pub fn with_scheduler(
+        self,
+        backend: Option<Arc<dyn crate::schedules::SchedulerBackend>>,
+    ) -> Self {
+        self.state.schedules.set_backend(backend);
+        self
     }
 
     /// The update fetcher (for tests and diagnostics).

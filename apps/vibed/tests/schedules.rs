@@ -7,16 +7,19 @@
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    Cadence, ClientMsg, ErrorCode, Job, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun,
-    ScheduleRunStatus, ScheduleTrigger, ServerMsg, TimeOfDay, Weekday,
+    Cadence, ClientMsg, ErrorCode, ForeignSchedule, Job, ProjectInfo, Schedule, ScheduleInfo,
+    ScheduleRun, ScheduleRunStatus, ScheduleTrigger, SchedulerStatus, ServerMsg, TimeOfDay,
+    Weekday,
 };
 use vibe_transport::{Client, ClientEvent, Events};
+use vibed::schedules::SchedulerBackend;
 
 const T: Duration = Duration::from_secs(20);
 
@@ -83,6 +86,11 @@ struct Daemon {
 
 impl Daemon {
     async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// A daemon syncing its schedules into `backend`.
+    async fn start_with(backend: Option<Arc<dyn SchedulerBackend>>) -> Self {
         set_env();
         let tmp = TempDir::new().unwrap();
         let state = setup(tmp.path());
@@ -92,6 +100,7 @@ impl Daemon {
         let server = vibed::Server::bind_with_agent_path(&state, move || Some(path))
             .await
             .unwrap();
+        let server = server.with_scheduler(backend);
         let sock = server.socket_path().to_path_buf();
         let (stop, rx) = oneshot::channel();
         let join = tokio::spawn(server.run(async {
@@ -581,4 +590,113 @@ async fn schedule_fire_starts_the_daemon_and_the_run_is_recorded() {
         String::from_utf8_lossy(&out.stderr).contains("schedule nope not found"),
         "{out:?}"
     );
+}
+
+/// A backend that records what it was synced with.
+#[derive(Default)]
+struct Recorder {
+    /// The enabled ids of each sync, in order.
+    syncs: Mutex<Vec<Vec<String>>>,
+    fail: Mutex<bool>,
+}
+
+impl SchedulerBackend for Recorder {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+    fn sync(&self, schedules: &[Schedule]) -> Result<(), String> {
+        let ids = schedules
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.clone())
+            .collect();
+        self.syncs.lock().unwrap().push(ids);
+        if *self.fail.lock().unwrap() {
+            Err("no luck".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn foreign_entries(&self) -> Vec<ForeignSchedule> {
+        vec![ForeignSchedule {
+            when: "@reboot".into(),
+            command: "mine".into(),
+            source: "crontab".into(),
+            user: None,
+        }]
+    }
+    fn status(&self) -> SchedulerStatus {
+        SchedulerStatus {
+            backend: "test".into(),
+            problem: None,
+        }
+    }
+}
+
+async fn foreign(c: &Client) -> (SchedulerStatus, Vec<ForeignSchedule>) {
+    match req(c, ClientMsg::ListForeignSchedules).await.unwrap() {
+        ServerMsg::ForeignSchedules { status, entries } => (status, entries),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn wait_syncs(rec: &Recorder, n: usize) -> Vec<Vec<String>> {
+    let deadline = Instant::now() + T;
+    loop {
+        let syncs = rec.syncs.lock().unwrap().clone();
+        if syncs.len() >= n {
+            return syncs;
+        }
+        assert!(Instant::now() < deadline, "{n} syncs, got {syncs:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_backend_foreign_schedules_say_why_nothing_fires() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let (status, entries) = foreign(&c).await;
+    assert_eq!(status.backend, "");
+    assert!(status.problem.unwrap().contains("Run now"));
+    assert!(entries.is_empty());
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backend_is_synced_at_start_and_on_every_change() {
+    let rec = Arc::new(Recorder::default());
+    let d = Daemon::start_with(Some(rec.clone() as Arc<dyn SchedulerBackend>)).await;
+    let (c, _ev) = d.client().await;
+    // Once at start (nothing yet).
+    assert_eq!(wait_syncs(&rec, 1).await, vec![Vec::<String>::new()]);
+
+    let s = upsert(&c, new_schedule("A", shell("true"), None)).await;
+    assert_eq!(wait_syncs(&rec, 2).await[1], vec![s.id.clone()]);
+    // The enable toggle is an upsert.
+    let mut off = s.clone();
+    off.enabled = false;
+    upsert(&c, off).await;
+    assert_eq!(wait_syncs(&rec, 3).await[2], Vec::<String>::new());
+    upsert(&c, s.clone()).await;
+    assert_eq!(wait_syncs(&rec, 4).await[3], vec![s.id.clone()]);
+
+    let (status, entries) = foreign(&c).await;
+    assert_eq!(status.backend, "test");
+    assert_eq!(status.problem, None);
+    assert_eq!(entries.len(), 1);
+
+    // A failing sync doesn't fail the request, but the status says so.
+    *rec.fail.lock().unwrap() = true;
+    match req(&c, ClientMsg::DeleteSchedule { id: s.id.clone() })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Schedules(l) => assert!(l.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(wait_syncs(&rec, 5).await[4], Vec::<String>::new());
+    let (status, _) = foreign(&c).await;
+    assert!(status.problem.unwrap().contains("no luck"));
+    d.shutdown().await;
 }
