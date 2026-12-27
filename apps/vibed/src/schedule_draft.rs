@@ -453,6 +453,7 @@ pub fn parse_reply(
         project_id,
         created_at: 0,
         timeout_secs: 0,
+        notify: true,
     };
     if crate::schedules::needs_project(&schedule.job) && schedule.project_id.is_none() {
         // The builder asks for it; the other checks still apply.

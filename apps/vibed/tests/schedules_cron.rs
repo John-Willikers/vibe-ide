@@ -54,6 +54,7 @@ fn schedule(id: &str, name: &str, cadence: Cadence, command: String) -> Schedule
         project_id: None,
         created_at: 1_767_000_000,
         timeout_secs: 0,
+        notify: true,
     }
 }
 

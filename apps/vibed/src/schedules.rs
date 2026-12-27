@@ -1125,6 +1125,7 @@ mod tests {
             project_id: None,
             created_at: 1_767_000_000,
             timeout_secs: 0,
+            notify: true,
         }
     }
 
@@ -1151,6 +1152,26 @@ mod tests {
         for bad in ["", "A1", "a b", "a;rm", "../x", "a/b", &"a".repeat(65)] {
             assert!(!valid_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn notify_me_defaults_on_and_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::new(tmp.path().join("schedules"));
+        let mut s = schedule("quiet", "Every 5 min");
+        s.notify = false;
+        store.save(&s).unwrap();
+        assert!(!store.get("quiet").unwrap().unwrap().notify);
+        // A schedule saved before "Notify me" existed notifies.
+        let old = toml::to_string(&schedule("old", "Old"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("notify"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old.contains("notify"));
+        std::fs::write(tmp.path().join("schedules/old.toml"), old).unwrap();
+        assert!(store.get("old").unwrap().unwrap().notify);
     }
 
     #[test]
@@ -1204,6 +1225,7 @@ mod tests {
                     job: job.clone(),
                     project_id: (j == 0).then(|| "proj".into()),
                     timeout_secs: 60,
+                    notify: true,
                     ..schedule("x", "Name")
                 };
                 store.save(&s).unwrap();

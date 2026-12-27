@@ -7,6 +7,11 @@ use crate::{Cadence, TimeOfDay, Weekday};
 /// A run's timeout when [`crate::Schedule::timeout_secs`] is 0: 30 min.
 pub const DEFAULT_TIMEOUT_SECS: u32 = 30 * 60;
 
+/// [`crate::Schedule::notify`] when a saved schedule doesn't say: on.
+pub fn notify_default() -> bool {
+    true
+}
+
 impl Weekday {
     /// Monday first.
     pub const ALL: [Weekday; 7] = [

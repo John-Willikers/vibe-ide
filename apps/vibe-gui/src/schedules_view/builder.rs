@@ -129,6 +129,7 @@ impl Builder {
             project_id,
             created_at: base.as_ref().map_or(0, |s| s.created_at),
             timeout_secs: base.as_ref().map_or(0, |s| s.timeout_secs),
+            notify: base.as_ref().is_none_or(|s| s.notify),
         })
     }
 }

@@ -270,6 +270,7 @@ fn new_schedule(name: &str, job: Job, project_id: Option<String>) -> Schedule {
         project_id,
         created_at: 0,
         timeout_secs: 0,
+        notify: true,
     }
 }
 
@@ -739,6 +740,7 @@ async fn overlap_is_skipped_timeouts_kill_and_old_runs_go() {
         &c,
         Schedule {
             timeout_secs: 1,
+            notify: true,
             ..new_schedule(
                 "Slow",
                 Job::Shell {
