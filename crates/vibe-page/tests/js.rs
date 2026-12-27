@@ -56,10 +56,13 @@ const ctx = {
   setTimeout() {},
   console,
 };
-ctx.window = { addEventListener() {}, matchMedia() { return { matches: false }; }, console };
+// A fragment element with id="Vibe" would appear as window.Vibe.
+const hijack = { id: 'Vibe', register: 'not a function' };
+ctx.window = { addEventListener() {}, matchMedia() { return { matches: false }; }, console, Vibe: hijack };
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
 const V = ctx.window.Vibe;
+assert.notStrictEqual(V, hijack);
 for (const f of ['register', 'enhance', 'columnTypes', 'parseValue', 'motion', 'once', 'all']) {
   assert.strictEqual(typeof V[f], 'function', f);
 }

@@ -17,7 +17,11 @@
 (function () {
   'use strict';
 
-  var Vibe = (window.Vibe = window.Vibe || {});
+  // Always a fresh object: a fragment element with id="Vibe" shows up as
+  // window.Vibe through named access, and must never become the namespace.
+  // Core runs first, so nothing real is lost.
+  var Vibe = {};
+  window.Vibe = Vibe;
   var enhancers = [];
   var started = false;
   var reduced = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
