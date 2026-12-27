@@ -399,6 +399,9 @@ pub(crate) struct Schedules {
     backend: Mutex<Option<Arc<dyn SchedulerBackend>>>,
     /// Why the last sync failed, until one works.
     sync_error: Mutex<Option<String>>,
+    /// Held across a sync's store read and backend write, so two syncs
+    /// can't land an older list last.
+    sync_lock: Mutex<()>,
 }
 
 /// Takes a schedule's entry out of [`Schedules::running`] when its run
@@ -448,6 +451,7 @@ impl Schedules {
             rt: tokio::runtime::Handle::current(),
             backend: Mutex::new(None),
             sync_error: Mutex::new(None),
+            sync_lock: Mutex::new(()),
         })
     }
 
@@ -471,6 +475,7 @@ impl Schedules {
     /// Bring the host's scheduler in line with the store. A failure is
     /// logged and kept for [`Self::status`]; the schedules stay saved.
     pub fn sync(&self) {
+        let _one = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(backend) = self.backend() else {
             return;
         };

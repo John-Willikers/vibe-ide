@@ -126,8 +126,9 @@ pub fn block_lines(schedules: &[Schedule], vibed: &Path, state_dir: Option<&Path
 /// when `lines` is empty). An existing block is replaced where it is; a new
 /// one goes at the end. Every other line is kept byte for byte (a last
 /// line without a newline gets one before a new block). A begin marker
-/// without its end marker is dropped on its own, so a broken block never
-/// eats the user's lines after it.
+/// without its end marker (before the next begin marker) is dropped on its
+/// own (and logged), so a broken block never eats the user's lines after
+/// it.
 pub fn splice(crontab: &str, markers: &Markers, lines: &[String]) -> String {
     let mut block = String::new();
     if !lines.is_empty() {
@@ -150,20 +151,28 @@ pub fn splice(crontab: &str, markers: &Markers, lines: &[String]) -> String {
     while i < all.len() {
         let line = all[i];
         if is(line, &markers.begin) {
-            let end = all[i + 1..]
+            // The end marker, unless another begin marker comes first.
+            let next = all[i + 1..]
                 .iter()
-                .position(|l| is(l, &markers.end))
+                .position(|l| is(l, &markers.end) || is(l, &markers.begin))
                 .map(|p| i + 1 + p);
-            match end {
-                Some(end) => {
+            match next {
+                Some(end) if is(all[end], &markers.end) => {
                     if !placed {
                         out.push_str(&block);
                         placed = true;
                     }
                     i = end + 1;
                 }
-                // No end marker: drop the begin line alone.
-                None => i += 1,
+                // No end marker before the next begin (or the end of the
+                // table): drop this begin line alone.
+                _ => {
+                    eprintln!(
+                        "vibed: schedules: dropping a crontab line {:?} that has no end marker",
+                        markers.begin
+                    );
+                    i += 1;
+                }
             }
             continue;
         }
@@ -379,7 +388,8 @@ impl Cron {
         &self.vibed
     }
 
-    /// `crontab -l`; empty when the user has no crontab yet.
+    /// `crontab -l`; empty when the user has no crontab yet. A crontab
+    /// that isn't UTF-8 is an error, so a sync never rewrites its bytes.
     fn read(&self) -> Result<String, String> {
         let out = Command::new(&self.crontab)
             .arg("-l")
@@ -387,7 +397,8 @@ impl Cron {
             .output()
             .map_err(|e| format!("running crontab -l: {e}"))?;
         if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            return String::from_utf8(out.stdout)
+                .map_err(|_| "crontab isn't UTF-8; not touching it".to_string());
         }
         let err = String::from_utf8_lossy(&out.stderr);
         if err.to_ascii_lowercase().contains("no crontab") {
@@ -561,6 +572,45 @@ mod tests {
                 .contains("isn't running")
         );
         assert_eq!(cron(&fake, Some(true)).status().problem, None);
+    }
+
+    #[test]
+    fn a_crontab_that_isnt_utf8_is_never_rewritten() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let table = dir.path().join("table");
+        let original = b"0 1 * * * echo caf\xe9\n".to_vec();
+        std::fs::write(&table, &original).unwrap();
+        let fake = dir.path().join("crontab");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in -l) cat '{t}' ;; -) cat > '{t}' ;; esac\n",
+                t = table.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cron = Cron::new(dir.path(), true, PathBuf::from("/x/vibed")).with_crontab(&fake);
+        let err = cron
+            .sync(&[schedule("abc", "News", true, weekdays())])
+            .unwrap_err();
+        assert!(err.contains("isn't UTF-8"), "{err}");
+        assert_eq!(std::fs::read(&table).unwrap(), original);
+    }
+
+    #[test]
+    fn a_second_begin_marker_orphans_the_first() {
+        let crontab = format!("{BEGIN}\n0 1 * * * mine\n{BEGIN}\n0 0 * * * old\n{END}\n");
+        let l = lines(&[schedule("abc", "News", true, weekdays())]);
+        assert_eq!(
+            splice(&crontab, &default_markers(), &l),
+            format!("0 1 * * * mine\n{}", splice("", &default_markers(), &l))
+        );
+        assert_eq!(
+            splice(&crontab, &default_markers(), &[]),
+            "0 1 * * * mine\n"
+        );
     }
 
     #[test]
