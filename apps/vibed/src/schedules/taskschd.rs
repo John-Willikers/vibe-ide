@@ -850,6 +850,7 @@ mod tests {
             project_id: None,
             created_at: 0,
             timeout_secs: 0,
+            notify: true,
         }
     }
 

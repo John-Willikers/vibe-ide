@@ -29,6 +29,7 @@ pub mod hosts;
 pub mod key_setup;
 pub mod keymap;
 pub mod merge;
+pub mod notify;
 pub mod plan;
 pub mod plugins;
 pub mod run;

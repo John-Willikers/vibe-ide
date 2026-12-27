@@ -857,12 +857,14 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::SwitchView { session_id, view } => {
             eprintln!("vibed: SwitchView {session_id} to {view:?} (client request)");
+            state.notify.view_switched(&session_id);
             let info = sessions.switch_view(&session_id, view)?;
             state.publish(&session_id);
             ServerMsg::SessionUpdated(state.with_cached_files(info))
         }
         ClientMsg::SwitchViewNow { session_id, view } => {
             eprintln!("vibed: SwitchViewNow {session_id} to {view:?} (client request)");
+            state.notify.view_switched(&session_id);
             let info = sessions.switch_view_now(&session_id, view)?;
             state.publish(&session_id);
             ServerMsg::SessionUpdated(state.with_cached_files(info))
@@ -1261,7 +1263,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::ListActions { project_id, branch } => {
             state.projects.path_of(&project_id)?;
-            ServerMsg::Actions(Box::new(crate::actions::list(state, &project_id, branch)))
+            let list = crate::actions::list(state, &project_id, branch);
+            state.notify.actions_fetched(&list);
+            ServerMsg::Actions(Box::new(list))
         }
         ClientMsg::ActionJobs { project_id, run_id } => {
             state.projects.path_of(&project_id)?;
@@ -1478,6 +1482,40 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         } => ServerMsg::Plugins(Box::new(
             crate::plugins::set_project(state, &project_id, &enabled).map_err(Fail::from)?,
         )),
+        ClientMsg::ListNotifications => ServerMsg::Notifications(Box::new(state.notify.feed())),
+        ClientMsg::MarkNotificationsRead { ids } => {
+            ServerMsg::Notifications(Box::new(state.notify.mark_read(&ids)))
+        }
+        ClientMsg::GetNotifySettings => {
+            ServerMsg::NotifySettings(Box::new(state.notify.settings()))
+        }
+        ClientMsg::SetNotifySettings(settings) => ServerMsg::NotifySettings(Box::new(
+            crate::notify::save_settings(state, *settings).map_err(Fail::from)?,
+        )),
+        ClientMsg::SetProjectMuted { project_id, muted } => {
+            let mut settings = state.notify.settings();
+            settings.muted_projects.retain(|p| p != &project_id);
+            if muted {
+                settings.muted_projects.push(project_id);
+            }
+            ServerMsg::NotifySettings(Box::new(
+                crate::notify::save_settings(state, settings).map_err(Fail::from)?,
+            ))
+        }
+        ClientMsg::ReportPresence(report) => {
+            ServerMsg::Presence(state.notify.report_presence(&report))
+        }
+        ClientMsg::SetAway { away } => ServerMsg::Presence(state.notify.set_away(away)),
+        ClientMsg::SendTestNotification => {
+            state.notify.send_test().map_err(|e| match e {
+                crate::notify::TestError::Off => Fail::new(
+                    ErrorCode::InvalidRequest,
+                    "phone push is off on this host: turn it on first",
+                ),
+                crate::notify::TestError::Failed(why) => Fail::new(ErrorCode::Io, why),
+            })?;
+            ServerMsg::NotifySettings(Box::new(state.notify.settings()))
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,
@@ -1811,6 +1849,7 @@ where
             Ok(Push::Schedules(list)) => ServerMsg::Schedules(list),
             Ok(Push::ScheduleRunStarted(run)) => ServerMsg::ScheduleRunStarted(run),
             Ok(Push::ScheduleRunFinished(run)) => ServerMsg::ScheduleRunFinished(run),
+            Ok(Push::Notification(n)) => ServerMsg::NotificationPosted(n),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

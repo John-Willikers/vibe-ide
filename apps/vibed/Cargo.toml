@@ -31,6 +31,9 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+# Phone push (src/notify/ntfy.rs): a blocking HTTP client, the same pin as
+# vibe-voice's; TLS backend chosen per platform below.
+ureq = { version = "=3.6.0", default-features = false }
 uuid.workspace = true
 vibe-agent.workspace = true
 vibe-connect.workspace = true
@@ -50,6 +53,16 @@ vibe-launch.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# ureq's TLS, as in vibe-voice. Windows / macOS: the OS TLS stack
+# (SChannel / Security.framework) and trust store.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+# Elsewhere: rustls on ring with Mozilla's roots (avoids aws-lc's cmake).
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [

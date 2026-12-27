@@ -34,6 +34,7 @@ pub mod lock;
 mod mcp;
 mod memory;
 pub mod merge;
+mod notify;
 pub mod permission_mcp;
 mod permissions;
 pub mod plan_mcp;

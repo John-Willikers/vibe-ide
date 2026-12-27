@@ -188,6 +188,7 @@ fn schedules_are_saved_run_now_listed_and_deleted() {
                     project_id: None,
                     created_at: 0,
                     timeout_secs: 0,
+                    notify: true,
                 })
                 .await
                 .unwrap();

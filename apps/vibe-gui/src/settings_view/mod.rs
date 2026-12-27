@@ -7,7 +7,8 @@
 //! [`voice`], the agents list in [`agents`], the Claude page in [`claude`]
 //! (with [`claude_memory`], [`claude_mcp`] and [`claude_plugins`]), updates
 //! and the version in
-//! [`updates`], installed plugins and the projects' ones in [`plugins`].
+//! [`updates`], installed plugins and the projects' ones in [`plugins`],
+//! the host's notification rules in [`notifications`].
 
 mod agents;
 mod claude;
@@ -19,6 +20,8 @@ mod claude_plugins;
 mod claude_profile;
 mod connection;
 mod keys;
+mod notifications;
+mod notify_phone;
 mod plugins;
 mod setup;
 mod updates;
@@ -55,6 +58,7 @@ pub enum Section {
     Terminal,
     Editor,
     Sessions,
+    Notifications,
     Voice,
     Connection,
     Setup,
@@ -68,11 +72,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 14] = [
+    pub const ALL: [Section; 15] = [
         Section::Appearance,
         Section::Terminal,
         Section::Editor,
         Section::Sessions,
+        Section::Notifications,
         Section::Voice,
         Section::Connection,
         Section::Setup,
@@ -91,6 +96,7 @@ impl Section {
             Section::Terminal => "Terminal",
             Section::Editor => "Editor & Diff",
             Section::Sessions => "Sessions",
+            Section::Notifications => "Notifications",
             Section::Voice => "Voice",
             Section::Connection => "Connection",
             Section::Setup => "Server setup",
@@ -110,6 +116,7 @@ impl Section {
             Section::Terminal => Lucide::SquareTerminal,
             Section::Editor => Lucide::FileDiff,
             Section::Sessions => Lucide::Layers,
+            Section::Notifications => Lucide::Bell,
             Section::Voice => Lucide::Mic,
             Section::Connection => Lucide::Globe,
             Section::Setup => Lucide::Wrench,
@@ -130,7 +137,10 @@ impl Section {
                 "The session console. VIBE_TERM_* environment variables still win."
             }
             Section::Editor => "How changes are shown.",
-            Section::Sessions => "New sessions and what happens when an agent needs you.",
+            Section::Sessions => "New sessions and how the window asks for you.",
+            Section::Notifications => {
+                "What notifies on this host, and where: the desktop, the phone. Saved on the host, for every computer you connect from."
+            }
             Section::Voice => "Push-to-talk in the chat composer: where speech becomes text.",
             Section::Connection => {
                 "The ssh key this PC logs in with, and your hosts: add one, or set up key login on it."
@@ -188,6 +198,8 @@ pub struct SettingsView {
     claude: claude::ClaudePane,
     /// Settings → Plugins.
     plugins: plugins::PluginsPane,
+    /// Settings → Notifications.
+    notify_pane: notifications::NotifyPane,
     /// Settings → Connection.
     connection: connection::ConnectionPane,
     updates: Entity<crate::updates::UpdateCenter>,
@@ -337,6 +349,8 @@ impl SettingsView {
         let setup_form = setup::SetupForm::new(window, cx);
         let usage_pane = usage::UsagePane::new(window, cx);
         subs.extend(usage_pane.subscribe(cx));
+        let (notify_pane, notify_subs) = notifications::NotifyPane::new(window, cx);
+        subs.extend(notify_subs);
         // Settings → Usage keeps the history fresh only while it shows.
         subs.push(cx.on_release(|this: &mut Self, cx| {
             this.usage
@@ -362,6 +376,7 @@ impl SettingsView {
             agents: agents::AgentsPane::new(backend),
             claude: Default::default(),
             plugins: Default::default(),
+            notify_pane,
             connection: Default::default(),
             updates,
             usage,
@@ -803,24 +818,19 @@ impl SettingsView {
                 cx,
             ))
             .child(Self::row(
-                "Notify when an agent finishes",
-                Some("A toast, and a system notification when the window is in the background.".into()),
-                Self::switch("notify-done", s.sessions.notify_done, |s, v| {
-                    s.sessions.notify_done = v
-                }),
-                cx,
-            ))
-            .child(Self::row(
-                "Notify when an agent needs input",
-                Some("Permission prompts and questions.".into()),
-                Self::switch("notify-input", s.sessions.notify_input, |s, v| {
-                    s.sessions.notify_input = v
-                }),
+                "Notifications",
+                Some("Which ones show (finished turns, input requests, Actions runs), per host and project.".into()),
+                Button::new("open-notify-settings")
+                    .outline()
+                    .small()
+                    .icon(Lucide::Bell)
+                    .label("Notification settings")
+                    .on_click(cx.listener(|this, _, _, cx| this.show(Section::Notifications, cx))),
                 cx,
             ))
             .child(Self::row(
                 "Request window attention",
-                Some("Flash the taskbar (Windows, Linux) or bounce the dock (macOS) with a notification.".into()),
+                Some("Flash the taskbar (Windows, Linux) or bounce the dock (macOS) with a system notification. This computer only.".into()),
                 Self::switch("request-attention", s.sessions.request_attention, |s, v| {
                     s.sessions.request_attention = v
                 }),
@@ -905,6 +915,7 @@ impl Render for SettingsView {
             Section::Terminal => self.render_terminal(cx),
             Section::Editor => self.render_editor(cx),
             Section::Sessions => self.render_sessions(cx),
+            Section::Notifications => self.render_notifications(window, cx),
             Section::Voice => self.render_voice(cx),
             Section::Connection => self.render_connection(cx),
             Section::Setup => self.render_setup(window, cx),

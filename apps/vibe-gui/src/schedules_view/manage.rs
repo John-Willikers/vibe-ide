@@ -235,7 +235,12 @@ impl SchedulesView {
                             .truncate()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(info.describe.clone()),
+                            .child(if s.notify {
+                                info.describe.clone()
+                            } else {
+                                // "Notify me" off.
+                                format!("{} \u{b7} no notifications", info.describe)
+                            }),
                     ),
             )
             .child(self.run_now_button("schedule-run", info, cx))

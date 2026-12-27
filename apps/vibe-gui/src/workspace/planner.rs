@@ -123,14 +123,6 @@ impl Workspace {
     ) {
         match ev {
             ActionsViewEvent::Error(msg) => self.toast_later(msg.clone(), cx),
-            ActionsViewEvent::Finished { message, ok } => {
-                let n = if *ok {
-                    Notification::success(message.clone())
-                } else {
-                    Notification::error(message.clone())
-                };
-                window.push_notification(n, cx);
-            }
             ActionsViewEvent::OpenSession(id) => {
                 if self.sessions.iter().any(|s| &s.id == id) {
                     self.select_session(id.clone(), cx);

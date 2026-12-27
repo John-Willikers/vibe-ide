@@ -59,6 +59,166 @@ pub struct Config {
     pub run: RunConfig,
     /// `[claude]`: how sessions run Claude Code (permissions, model).
     pub claude: ClaudeConfig,
+    /// `[notifications]`: the notification hub's mute rules.
+    pub notifications: NotificationsConfig,
+}
+
+/// `[notifications]` in `config.toml`: what the daemon's notification hub
+/// delivers, and where. Rules apply host first (`enabled`), then project
+/// (`muted_projects`), then kind (`[notifications.channels]`).
+///
+/// ```toml
+/// [notifications]
+/// enabled = true
+/// muted_projects = ["noisy-app"]
+/// quiet = "22:00-07:00"   # phone only; high priority still goes through
+///
+/// [notifications.channels]
+/// session_done = ["gui"]
+/// session_input = ["gui", "phone"]
+///
+/// [notifications.ntfy]    # the phone channel
+/// topic = "vibe-…"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// The host's master switch. Default `true`.
+    pub enabled: bool,
+    /// Project ids whose notifications are dropped.
+    pub muted_projects: Vec<String>,
+    /// Kind (`session_done`, `session_input`, `actions_run_finished`,
+    /// `schedule_run`) to the channels it goes to (`gui`, `phone`). A kind
+    /// left out goes to every channel; unknown names are ignored.
+    pub channels: BTreeMap<String, Vec<String>>,
+    /// Phone quiet hours, `HH:MM-HH:MM` in the host's local time (see
+    /// [`parse_quiet`]).
+    pub quiet: Option<String>,
+    /// `[notifications.ntfy]`: the phone channel.
+    pub ntfy: NtfyConfig,
+    /// `[notifications.phone]`: when the phone gets pushes.
+    pub phone: PhonePolicy,
+}
+
+/// `[notifications.phone]`: hold phone pushes while the user is at a
+/// computer running the app.
+///
+/// ```toml
+/// [notifications.phone]
+/// away_only = true      # push only while away
+/// idle_secs = 120       # input idle this long = away
+/// unanswered_secs = 60  # an unseen prompt goes to the phone after this
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PhonePolicy {
+    pub away_only: bool,
+    pub idle_secs: u32,
+    pub unanswered_secs: u32,
+}
+
+impl Default for PhonePolicy {
+    fn default() -> Self {
+        Self {
+            away_only: true,
+            idle_secs: 120,
+            unanswered_secs: 60,
+        }
+    }
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            muted_projects: Vec::new(),
+            channels: BTreeMap::new(),
+            quiet: None,
+            ntfy: NtfyConfig::default(),
+            phone: PhonePolicy::default(),
+        }
+    }
+}
+
+/// Public ntfy, the default `[notifications.ntfy] server`.
+pub const NTFY_SERVER: &str = "https://ntfy.sh";
+
+/// `[notifications.ntfy]`: phone push through an ntfy server. On while
+/// `enabled` (default `true`) and a `topic` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct NtfyConfig {
+    /// Off keeps the topic (the phone's subscription) for later.
+    pub enabled: bool,
+    /// Default [`NTFY_SERVER`]; a self-hosted one works the same.
+    pub server: String,
+    /// Anyone who knows it can read it: vibed generates a long random one.
+    pub topic: Option<String>,
+    /// An access token, for a reserved topic on an ntfy.sh account.
+    pub token: Option<String>,
+}
+
+impl Default for NtfyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            server: NTFY_SERVER.to_string(),
+            topic: None,
+            token: None,
+        }
+    }
+}
+
+/// `topic` is one ntfy accepts: 1 to 64 of `A-Z a-z 0-9 _ -`.
+pub fn valid_ntfy_topic(topic: &str) -> bool {
+    (1..=64).contains(&topic.len())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `server` is an `http(s)://` URL.
+pub fn valid_ntfy_server(server: &str) -> bool {
+    let s = server.trim();
+    ["https://", "http://"].iter().any(|p| {
+        s.strip_prefix(p)
+            .is_some_and(|rest| !rest.trim_matches('/').is_empty())
+    })
+}
+
+/// What's wrong with `[notifications.ntfy]`, if anything.
+pub fn check_ntfy(n: &NtfyConfig) -> std::result::Result<(), String> {
+    if !valid_ntfy_server(&n.server) {
+        return Err(format!(
+            "ntfy server {:?} is not an http(s):// URL",
+            n.server
+        ));
+    }
+    if let Some(t) = &n.topic
+        && !valid_ntfy_topic(t.trim())
+    {
+        return Err(format!(
+            "ntfy topic {t:?}: use 1 to 64 letters, digits, _ or -"
+        ));
+    }
+    Ok(())
+}
+
+/// A quiet range `HH:MM-HH:MM` (24 h, spaces allowed around the dash) as
+/// `(start, end)` minutes after midnight. `end` before `start` wraps
+/// midnight (`22:00-07:00`); equal ends are refused (an empty range).
+pub fn parse_quiet(s: &str) -> Option<(u16, u16)> {
+    fn hm(s: &str) -> Option<u16> {
+        let (h, m) = s.trim().split_once(':')?;
+        if h.is_empty() || h.len() > 2 || m.len() != 2 {
+            return None;
+        }
+        let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    }
+    let (a, b) = s.split_once('-')?;
+    let (a, b) = (hm(a)?, hm(b)?);
+    (a != b).then_some((a, b))
 }
 
 /// Claude Code flag that skips every permission prompt. Never written in
@@ -261,6 +421,7 @@ struct ConfigFile {
     usage: Option<UsageConfig>,
     run: Option<RunConfig>,
     claude: Option<ClaudeFile>,
+    notifications: Option<NotificationsConfig>,
 }
 
 /// On-disk `[claude]`: unset keys keep their defaults (and
@@ -287,6 +448,7 @@ impl Config {
             usage: UsageConfig::default(),
             run: RunConfig::default(),
             claude: ClaudeConfig::default(),
+            notifications: NotificationsConfig::default(),
         }
     }
 
@@ -398,6 +560,18 @@ impl Config {
                 ));
             }
             config.run = run;
+        }
+        if let Some(n) = file.notifications {
+            if let Some(q) = &n.quiet
+                && parse_quiet(q).is_none()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "[notifications] quiet {q:?} is not HH:MM-HH:MM"
+                )));
+            }
+            check_ntfy(&n.ntfy)
+                .map_err(|e| ConfigError::Invalid(format!("[notifications.ntfy] {e}")))?;
+            config.notifications = n;
         }
         if !config.agents.contains_key(&config.default_agent) {
             return Err(ConfigError::Invalid(format!(

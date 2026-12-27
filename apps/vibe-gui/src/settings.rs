@@ -91,6 +91,21 @@ impl HostChoice {
         }
     }
 
+    /// Its key in [`SessionSettings::presence_hosts`]: the recent key, or
+    /// `local` for this computer.
+    pub fn presence_key(&self) -> String {
+        self.recent_key().unwrap_or_else(|| "local".into())
+    }
+
+    /// [`presence_key`](Self::presence_key) back.
+    pub fn from_presence_key(key: &str) -> Self {
+        if key == "local" {
+            HostChoice::Local
+        } else {
+            HostChoice::from_recent(key)
+        }
+    }
+
     /// The choice a `recent_hosts` entry stands for.
     pub fn from_recent(key: &str) -> Self {
         match key.strip_prefix(WSL_PREFIX) {
@@ -272,11 +287,24 @@ pub enum DefaultView {
 pub struct SessionSettings {
     /// New sessions open in the console or the chat.
     pub default_view: DefaultView,
-    /// Toast (and OS notification when unfocused) when an agent finishes.
-    pub notify_done: bool,
-    /// ...and when it waits for input (permission prompts, questions).
-    pub notify_input: bool,
-    /// Flash the taskbar / bounce the dock when unfocused.
+    /// Retired (#141): what notifies is the host's rules now (Settings →
+    /// Notifications). Older GUIs' "notify when an agent finishes" and
+    /// "...needs input" toggles, kept only to carry into each host once
+    /// ([`Self::notify_migrated`]); `None` when this file never had them.
+    #[serde(rename = "notify_done", skip_serializing_if = "Option::is_none")]
+    pub legacy_notify_done: Option<bool>,
+    #[serde(rename = "notify_input", skip_serializing_if = "Option::is_none")]
+    pub legacy_notify_input: Option<bool>,
+    /// Hosts (their connection label) the legacy toggles were carried to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notify_migrated: Vec<String>,
+    /// Hosts Copy to other hosts set phone push on
+    /// ([`HostChoice::presence_key`]): this app reports the user's
+    /// presence to them too, not just to the host it is connected to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub presence_hosts: Vec<String>,
+    /// Flash the taskbar / bounce the dock with an OS notification (when
+    /// the window is unfocused). Stays a GUI preference.
     pub request_attention: bool,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -286,8 +314,10 @@ impl Default for SessionSettings {
     fn default() -> Self {
         Self {
             default_view: DefaultView::default(),
-            notify_done: true,
-            notify_input: true,
+            legacy_notify_done: None,
+            legacy_notify_input: None,
+            notify_migrated: Vec::new(),
+            presence_hosts: Vec::new(),
             request_attention: true,
             extra: Default::default(),
         }
@@ -677,7 +707,7 @@ mod tests {
         assert_eq!(s.appearance.theme, ThemePref::Dark);
         assert_eq!(s.terminal.font_size, 14.0);
         assert_eq!(s.terminal.scrollback, 5_000);
-        assert!(s.sessions.notify_done && s.sessions.notify_input);
+        assert_eq!(s.sessions.legacy_notify_done, None);
         assert!(s.keybindings.is_empty());
         // Partly filled sections keep their other defaults.
         std::fs::write(
@@ -716,6 +746,28 @@ mod tests {
         assert_eq!(v["keybindings"]["FutureCommand"], "ctrl-q", "{v}");
         assert_eq!(v["keybindings"]["OpenFile"], "", "{v}");
         assert_eq!(v["agents"][0]["name"], "gemini", "{v}");
+    }
+
+    #[test]
+    fn retired_notify_toggles_are_kept_for_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        std::fs::write(
+            &p,
+            br#"{"sessions": {"notify_done": false, "notify_input": true}}"#,
+        )
+        .unwrap();
+        let mut s = Settings::load_from(&p);
+        assert_eq!(s.sessions.legacy_notify_done, Some(false));
+        assert_eq!(s.sessions.legacy_notify_input, Some(true));
+        s.sessions.notify_migrated.push("devbox".into());
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["sessions"]["notify_done"], false, "{v}");
+        assert_eq!(v["sessions"]["notify_migrated"][0], "devbox", "{v}");
+        // A file that never had them doesn't grow them.
+        let v = serde_json::to_value(Settings::default()).unwrap();
+        assert!(v["sessions"].get("notify_done").is_none(), "{v}");
+        assert!(v["sessions"].get("notify_migrated").is_none(), "{v}");
     }
 
     #[test]

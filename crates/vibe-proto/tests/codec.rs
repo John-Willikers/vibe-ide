@@ -740,6 +740,27 @@ fn client_samples() -> Vec<ClientMsg> {
             text: String::new(),
             project_hint: Some("vibe-ide".into()),
         },
+        ClientMsg::ListNotifications,
+        ClientMsg::MarkNotificationsRead { ids: vec![] },
+        ClientMsg::MarkNotificationsRead {
+            ids: vec!["n-1".into(), "n-2".into()],
+        },
+        ClientMsg::GetNotifySettings,
+        ClientMsg::SetNotifySettings(Box::new(NotifySettings {
+            quiet: Some("22:00-07:00".into()),
+            ..NotifySettings::default()
+        })),
+        ClientMsg::SetProjectMuted {
+            project_id: "p".into(),
+            muted: true,
+        },
+        ClientMsg::SendTestNotification,
+        ClientMsg::ReportPresence(Box::new(PresenceReport {
+            client: "c-1".into(),
+            idle_secs: 42,
+            locked: false,
+        })),
+        ClientMsg::SetAway { away: true },
     ]
 }
 
@@ -759,6 +780,8 @@ fn schedule() -> Schedule {
         project_id: Some("p1".into()),
         created_at: 1_767_000_000,
         timeout_secs: 0,
+        // Off, so the round trip shows it travels.
+        notify: false,
     }
 }
 
@@ -2002,7 +2025,92 @@ fn server_samples() -> Vec<ServerMsg> {
         last_run: None,
         running: false,
     }]));
+    let posted = Notification {
+        id: "n-1".into(),
+        at: 1_766_800_000,
+        host: "box".into(),
+        project_id: Some("my-app".into()),
+        kind: NotifyKind::SessionInput,
+        title: "Fix parser".into(),
+        body: "Claude needs your permission to use Bash".into(),
+        link: Some("vibe://session/sess-1".into()),
+        priority: NotifyPriority::High,
+        read: false,
+    };
+    v.push(ServerMsg::NotificationPosted(Box::new(posted.clone())));
+    v.push(ServerMsg::Notifications(Box::default()));
+    v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
+        items: vec![
+            posted,
+            Notification {
+                id: "n-0".into(),
+                at: 1,
+                host: "box".into(),
+                project_id: None,
+                kind: NotifyKind::ActionsRunFinished,
+                title: "CI #7 on master".into(),
+                body: "success".into(),
+                link: None,
+                priority: NotifyPriority::Low,
+                read: true,
+            },
+        ],
+        unread: 1,
+    })));
+    v.push(ServerMsg::NotifySettings(Box::default()));
+    v.push(ServerMsg::NotifySettings(Box::new(NotifySettings {
+        enabled: false,
+        muted_projects: vec!["noisy".into()],
+        routes: vec![NotifyRoute {
+            kind: NotifyKind::ScheduleRun,
+            gui: false,
+            phone: true,
+        }],
+        quiet: Some("22:00-07:00".into()),
+        phone: PhoneSettings {
+            enabled: true,
+            server: "https://ntfy.sh".into(),
+            topic: Some("vibe-abcdefghijklmnopqrstuvwx".into()),
+            token: Some("tk_1".into()),
+            away_only: false,
+            idle_secs: 300,
+            unanswered_secs: 90,
+        },
+        phone_status: PhoneStatus {
+            last_sent_at: Some(1_766_000_000),
+            last_error: Some("ntfy.sh answered 429".into()),
+            last_error_at: Some(1_766_000_100),
+            presence: PresenceState {
+                away: true,
+                manual_away: true,
+                held: 2,
+            },
+        },
+    })));
+    v.push(ServerMsg::Presence(PresenceState::default()));
     v
+}
+
+#[test]
+fn notify_kind_and_channel_names_round_trip() {
+    for k in NotifyKind::ALL {
+        assert_eq!(NotifyKind::parse(k.as_str()), Some(k));
+    }
+    for c in NotifyChannel::ALL {
+        assert_eq!(NotifyChannel::parse(c.as_str()), Some(c));
+    }
+    assert_eq!(NotifyKind::parse("nope"), None);
+    assert_eq!(
+        NotifyKind::SessionInput.default_priority(),
+        NotifyPriority::High
+    );
+    let s = NotifySettings::default();
+    assert!(s.enabled && s.routes.len() == NotifyKind::ALL.len());
+    let none = NotifySettings {
+        routes: vec![],
+        ..s
+    };
+    assert!(none.route(NotifyKind::SessionDone).gui);
 }
 
 /// A full 1 MiB chunk fits a frame with room to spare.
@@ -2420,8 +2528,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_47() {
-    assert_eq!(PROTOCOL_VERSION, 47);
+fn protocol_version_is_49() {
+    assert_eq!(PROTOCOL_VERSION, 49);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

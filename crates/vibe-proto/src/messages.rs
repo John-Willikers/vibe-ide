@@ -996,6 +996,79 @@ pub enum ClientMsg {
         text: String,
         project_hint: Option<String>,
     },
+    // ---- Notifications (protocol 48) ----
+    /// The host's notification feed (the last [`NOTIFICATION_FEED_CAP`]
+    /// the hub recorded, newest first). Replies
+    /// [`ServerMsg::Notifications`].
+    ListNotifications,
+    /// Mark notifications read: those in `ids`, or every one when `ids` is
+    /// empty. Unknown ids are ignored. Replies
+    /// [`ServerMsg::Notifications`].
+    MarkNotificationsRead {
+        ids: Vec<String>,
+    },
+    /// The host's mute rules (`[notifications]` in `config.toml`).
+    /// Replies [`ServerMsg::NotifySettings`].
+    GetNotifySettings,
+    /// Replace the host's mute rules (written to `config.toml`). A quiet
+    /// range that isn't `HH:MM-HH:MM` is refused (`InvalidRequest`).
+    /// Replies [`ServerMsg::NotifySettings`].
+    SetNotifySettings(Box<NotifySettings>),
+    /// Mute or unmute one project's notifications (its id in
+    /// [`NotifySettings::muted_projects`]). Replies
+    /// [`ServerMsg::NotifySettings`].
+    SetProjectMuted {
+        project_id: String,
+        muted: bool,
+    },
+    // ---- Phone push (protocol 48) ----
+    /// Post a test notification to the phone channel now, once, past the
+    /// mute rules (and not recorded in the feed). Replies
+    /// [`ServerMsg::NotifySettings`] (its `phone_status` updated) when it
+    /// went through; an error saying why when it didn't (`InvalidRequest`
+    /// while phone push is off, `Io` when the post failed).
+    SendTestNotification,
+    /// The user's presence at the computer this client runs on: sent as a
+    /// heartbeat (every 15 to 30 s) and at once when it changes. While
+    /// some client's heartbeat is fresh (under a minute old) and says the
+    /// user is there (not locked, idle under
+    /// [`PhoneSettings::idle_secs`]), phone pushes are held (with
+    /// [`PhoneSettings::away_only`]); when the user leaves, the held
+    /// prompts still waiting go out. Replies [`ServerMsg::Presence`].
+    ReportPresence(Box<PresenceReport>),
+    /// The "I'm away" switch: on, the phone gets everything at once (as if
+    /// away) until a heartbeat shows the user active again after it, or it
+    /// is turned off. Replies [`ServerMsg::Presence`].
+    SetAway {
+        away: bool,
+    },
+}
+
+/// One client's [`ClientMsg::ReportPresence`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceReport {
+    /// The reporting app instance (random per run): each client's latest
+    /// heartbeat counts.
+    pub client: String,
+    /// Seconds since the last keyboard or mouse input anywhere on that
+    /// computer (the OS's idle time; the app's own input where the OS
+    /// can't say).
+    pub idle_secs: u32,
+    /// The screen is locked (or the computer just woke from sleep and
+    /// nobody has touched it yet).
+    pub locked: bool,
+}
+
+/// The host's view of the user ([`ServerMsg::Presence`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceState {
+    /// Nobody is at a computer (no fresh heartbeat saying so), or "I'm
+    /// away" is on: phone pushes go out at once.
+    pub away: bool,
+    /// The "I'm away" switch ([`ClientMsg::SetAway`]) is on.
+    pub manual_away: bool,
+    /// Phone pushes held while the user is at the computer.
+    pub held: u32,
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1312,6 +1385,262 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::DraftScheduleFromText`] (protocol 45).
     ScheduleDraft(Box<ScheduleDraft>),
+    /// Reply to [`ClientMsg::ListNotifications`] and
+    /// [`ClientMsg::MarkNotificationsRead`] (protocol 48).
+    Notifications(Box<NotificationFeed>),
+    /// Reply to the notification settings requests (protocol 48).
+    NotifySettings(Box<NotifySettings>),
+    /// Reply to [`ClientMsg::ReportPresence`] and [`ClientMsg::SetAway`]
+    /// (protocol 48).
+    Presence(PresenceState),
+    /// The hub posted a notification whose GUI channel isn't muted
+    /// (protocol 48). Pushed to every connection; clients show it (toast,
+    /// OS notification) as they see fit.
+    NotificationPosted(Box<Notification>),
+}
+
+/// How many notifications a host's feed keeps.
+pub const NOTIFICATION_FEED_CAP: usize = 200;
+
+/// What a [`Notification`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NotifyKind {
+    /// A session finished its turn (went Idle after working).
+    SessionDone,
+    /// A session waits for the user: a permission prompt or a question.
+    SessionInput,
+    /// A GitHub Actions run finished.
+    ActionsRunFinished,
+    /// A schedule ran.
+    ScheduleRun,
+}
+
+impl NotifyKind {
+    /// Every kind, in settings order.
+    pub const ALL: [NotifyKind; 4] = [
+        NotifyKind::SessionDone,
+        NotifyKind::SessionInput,
+        NotifyKind::ActionsRunFinished,
+        NotifyKind::ScheduleRun,
+    ];
+
+    /// Its key in `[notifications.channels]` of `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyKind::SessionDone => "session_done",
+            NotifyKind::SessionInput => "session_input",
+            NotifyKind::ActionsRunFinished => "actions_run_finished",
+            NotifyKind::ScheduleRun => "schedule_run",
+        }
+    }
+
+    /// [`as_str`](Self::as_str) back.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// The priority its notifications get unless the source says
+    /// otherwise: [`NotifyPriority::High`] for input requests, else
+    /// [`NotifyPriority::Normal`].
+    pub fn default_priority(self) -> NotifyPriority {
+        match self {
+            NotifyKind::SessionInput => NotifyPriority::High,
+            _ => NotifyPriority::Normal,
+        }
+    }
+}
+
+/// How urgent a [`Notification`] is. High priority goes through the
+/// phone's quiet hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NotifyPriority {
+    Low,
+    Normal,
+    High,
+}
+
+/// Where the hub delivers notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NotifyChannel {
+    /// Connected clients ([`ServerMsg::NotificationPosted`]).
+    Gui,
+    /// The phone (ntfy).
+    Phone,
+}
+
+impl NotifyChannel {
+    pub const ALL: [NotifyChannel; 2] = [NotifyChannel::Gui, NotifyChannel::Phone];
+
+    /// Its name in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyChannel::Gui => "gui",
+            NotifyChannel::Phone => "phone",
+        }
+    }
+
+    /// [`as_str`](Self::as_str) back.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// One notification of a host's hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    /// UUID string.
+    pub id: String,
+    /// Unix seconds.
+    pub at: i64,
+    /// The daemon's host name.
+    pub host: String,
+    /// The project it is about; `None` for host-wide ones.
+    pub project_id: Option<String>,
+    pub kind: NotifyKind,
+    /// Short: the session's title (or branch), the workflow run.
+    pub title: String,
+    pub body: String,
+    /// Where clicking it leads: `vibe://session/<session id>` for a
+    /// session, the run's `https://github.com/...` page for an Actions run.
+    pub link: Option<String>,
+    pub priority: NotifyPriority,
+    /// Marked read ([`ClientMsg::MarkNotificationsRead`]).
+    pub read: bool,
+}
+
+/// A host's notification feed ([`ServerMsg::Notifications`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationFeed {
+    /// Newest first.
+    pub items: Vec<Notification>,
+    /// How many of them are unread.
+    pub unread: u32,
+}
+
+/// Which channels one kind of notification goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyRoute {
+    pub kind: NotifyKind,
+    pub gui: bool,
+    pub phone: bool,
+}
+
+/// A host's mute rules, `[notifications]` in its `config.toml`. They
+/// apply host first, then project, then kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifySettings {
+    /// The host's master switch: off, nothing notifies (nor is recorded).
+    pub enabled: bool,
+    /// Projects whose notifications are dropped (not recorded either).
+    pub muted_projects: Vec<String>,
+    /// Which channels each kind goes to, one per [`NotifyKind`] (a kind
+    /// left out goes everywhere). A kind routed nowhere is still recorded
+    /// in the feed.
+    pub routes: Vec<NotifyRoute>,
+    /// Phone quiet hours, `HH:MM-HH:MM` in the host's local time (may
+    /// wrap midnight: `22:00-07:00`); high priority still goes through.
+    pub quiet: Option<String>,
+    /// The phone channel, `[notifications.ntfy]` (protocol 48).
+    pub phone: PhoneSettings,
+    /// How phone delivery has gone (protocol 48). Read only: ignored by
+    /// [`ClientMsg::SetNotifySettings`].
+    pub phone_status: PhoneStatus,
+}
+
+/// Public ntfy, [`PhoneSettings::server`]'s default.
+pub const NTFY_SERVER: &str = "https://ntfy.sh";
+
+/// Phone push through ntfy: every host posts to the same topic, which the
+/// ntfy app subscribes to once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneSettings {
+    /// On (and a topic set). Turning it on without a topic has the daemon
+    /// generate one (`vibe-` + 24 random URL-safe chars); off keeps it.
+    pub enabled: bool,
+    /// The ntfy server, default [`NTFY_SERVER`].
+    pub server: String,
+    /// The topic posted to; whoever knows it can read it.
+    pub topic: Option<String>,
+    /// An ntfy access token (`Authorization: Bearer`), for reserved topics.
+    pub token: Option<String>,
+    /// Only push while the user is away from every computer running the
+    /// app ([`ClientMsg::ReportPresence`]); held pushes go out when they
+    /// leave. Default on.
+    pub away_only: bool,
+    /// Input idle for this long (seconds) counts as away. Default 120.
+    pub idle_secs: u32,
+    /// A held input request or finished turn with no keyboard or mouse
+    /// activity this long (seconds) after it was posted goes to the phone
+    /// anyway (a toast nobody saw). Default 60.
+    pub unanswered_secs: u32,
+}
+
+/// [`PhoneSettings::idle_secs`]'s default.
+pub const DEFAULT_IDLE_SECS: u32 = 120;
+/// [`PhoneSettings::unanswered_secs`]'s default.
+pub const DEFAULT_UNANSWERED_SECS: u32 = 60;
+
+impl Default for PhoneSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server: NTFY_SERVER.to_string(),
+            topic: None,
+            token: None,
+            away_only: true,
+            idle_secs: DEFAULT_IDLE_SECS,
+            unanswered_secs: DEFAULT_UNANSWERED_SECS,
+        }
+    }
+}
+
+/// How phone delivery has gone, for Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneStatus {
+    /// Unix seconds of the last post that went through.
+    pub last_sent_at: Option<i64>,
+    /// The last delivery's failure (after its retries); a success clears
+    /// it.
+    pub last_error: Option<String>,
+    /// Unix seconds.
+    pub last_error_at: Option<i64>,
+    /// Where the user is, as the host sees it.
+    pub presence: PresenceState,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            muted_projects: Vec::new(),
+            routes: NotifyKind::ALL
+                .into_iter()
+                .map(|kind| NotifyRoute {
+                    kind,
+                    gui: true,
+                    phone: true,
+                })
+                .collect(),
+            quiet: None,
+            phone: PhoneSettings::default(),
+            phone_status: PhoneStatus::default(),
+        }
+    }
+}
+
+impl NotifySettings {
+    /// `kind`'s route (everywhere when it has none).
+    pub fn route(&self, kind: NotifyKind) -> NotifyRoute {
+        self.routes
+            .iter()
+            .find(|r| r.kind == kind)
+            .copied()
+            .unwrap_or(NotifyRoute {
+                kind,
+                gui: true,
+                phone: true,
+            })
+    }
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -3716,6 +4045,12 @@ pub struct Schedule {
     /// as [`ScheduleRunStatus::TimedOut`]. 0 means the default (30 min,
     /// [`crate::schedule::DEFAULT_TIMEOUT_SECS`]).
     pub timeout_secs: u32,
+    /// "Notify me": its finished runs post a [`NotifyKind::ScheduleRun`]
+    /// notification to the host's hub (protocol 49). On by default (also
+    /// for schedules saved before it existed); off keeps a noisy
+    /// every-few-minutes job silent.
+    #[serde(default = "crate::schedule::notify_default")]
+    pub notify: bool,
 }
 
 /// One schedule as [`ServerMsg::Schedules`] lists it.
@@ -3794,8 +4129,8 @@ pub struct FiledIssue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleDraft {
     /// Valid as it is (it passed the same checks as `UpsertSchedule`), but
-    /// not saved: `id` empty, `enabled`, `created_at` and `timeout_secs`
-    /// 0.
+    /// not saved: `id` empty, `enabled` and `notify` on, `created_at` and
+    /// `timeout_secs` 0.
     pub schedule: Schedule,
     /// What the request left open and was filled in, in words ("in the
     /// morning" taken as 7:00), for the user to check.

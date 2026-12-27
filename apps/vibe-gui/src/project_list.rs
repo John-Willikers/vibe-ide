@@ -150,6 +150,11 @@ impl ProjectList {
                 } => this.open_project_on(project_id.clone(), Some(session_id.clone()), window, cx),
             },
         );
+        let mut subs = vec![sub, observe, toasts];
+        // The cards' mute toggles follow the host's rules.
+        if let Some(c) = crate::notify::NotifyCenter::global(cx) {
+            subs.push(cx.observe(&c, |_, _, cx| cx.notify()));
+        }
         Self {
             backend: None,
             projects: Vec::new(),
@@ -165,7 +170,7 @@ impl ProjectList {
             generation: logic::Generation::default(),
             next_dialog_id: 0,
             schedules,
-            _subs: vec![sub, observe, toasts],
+            _subs: subs,
         }
     }
 
@@ -241,6 +246,15 @@ impl ProjectList {
                         this.schedules.update(cx, |s, cx| s.set_projects(names, cx));
                         this.projects = projects;
                         this.load_error = None;
+                        // The bell and Settings name projects by these.
+                        if let Some(c) = crate::notify::NotifyCenter::global(cx) {
+                            let names: Vec<(String, String)> = this
+                                .projects
+                                .iter()
+                                .map(|p| (p.id.clone(), p.name.clone()))
+                                .collect();
+                            c.update(cx, |c, cx| c.set_project_names(names, cx));
+                        }
                     }
                     Err(e) => this.load_error = Some(e.into()),
                 }
@@ -455,6 +469,12 @@ impl ProjectList {
         let opening = self.opening.as_deref() == Some(p.id.as_str());
         let branch = logic::branch_label(p.branch.as_deref());
         let has_git = p.branch.is_some();
+        let mute = crate::notify::render_mute_toggle(
+            SharedString::from(format!("project-mute-{}", p.id)),
+            &p.id,
+            false,
+            cx,
+        );
         v_flex()
             .id(SharedString::from(format!("project-{}", p.id)))
             .w(px(CARD_W))
@@ -490,7 +510,8 @@ impl ProjectList {
                     .when(opening, |el| el.child(Spinner::new().small()))
                     .when_some(logic::sessions_label(p.active_sessions), |el, label| {
                         el.child(Tag::success().small().rounded_full().child(label))
-                    }),
+                    })
+                    .children(mute),
             )
             .child(
                 h_flex()

@@ -109,6 +109,8 @@ pub(crate) struct State {
     /// Server load for the system pill, sampled while watched (see
     /// `crate::sysstats`).
     pub sysstats: crate::sysstats::SysStats,
+    /// The notification hub (see `crate::notify`).
+    pub notify: crate::notify::Hub,
     /// Recurring jobs and their runs (see `crate::schedules`).
     pub schedules: Arc<crate::schedules::Schedules>,
 }
@@ -160,6 +162,8 @@ pub(crate) enum Push {
     Plugins(Box<vibe_proto::PluginList>),
     /// `ServerMsg::FeedbackUpdated`.
     Feedback(Box<vibe_proto::FeedbackReport>),
+    /// `ServerMsg::NotificationPosted`.
+    Notification(Box<vibe_proto::Notification>),
     /// `ServerMsg::Schedules`.
     Schedules(Vec<vibe_proto::ScheduleInfo>),
     /// `ServerMsg::ScheduleRunStarted`.
@@ -198,14 +202,25 @@ impl State {
         };
         info.editing = self.telemetry.editing(id);
         let touched = self.sessions.touched(id).unwrap_or_default();
-        if let Some(sent) = announce(&mut published, &self.files(), &touched, info) {
-            let _ = self.updates.send(Push::Session(sent));
+        let before = published.get(id).map(|old| (old.status.clone(), old.view));
+        let Some(sent) = announce(&mut published, &self.files(), &touched, info) else {
+            return true;
+        };
+        // Status or view changed: the notification hub hears of it, after
+        // the update it is about and outside the publish lock.
+        let before = before.filter(|(s, v)| *s != sent.status || *v != sent.view);
+        let after = before.is_some().then(|| sent.clone());
+        let _ = self.updates.send(Push::Session(sent));
+        drop(published);
+        if let (Some((status, view)), Some(after)) = (before, after) {
+            self.notify.session_changed(Some((&status, view)), &after);
         }
         true
     }
 
     /// Push an agent event to every client.
     pub(crate) fn push_event(&self, id: &str, event: AgentEvent) {
+        self.notify.agent_event(id, &event);
         let _ = self.updates.send(Push::Event {
             session_id: id.to_string(),
             event,
@@ -478,6 +493,22 @@ impl Server {
             runs: Arc::clone(&runs),
             projects_root: config.projects_root.clone(),
         }));
+        let notify = crate::notify::Hub::new(
+            crate::platform::hostname(),
+            crate::notify::settings_from_config(&config.notifications),
+            Some(config.state_dir.join(crate::notify::FEED_FILE)),
+        );
+        notify.add_channel(Arc::new(crate::notify::GuiChannel {
+            updates: updates.clone(),
+        }));
+        let names: crate::notify::ntfy::Names = {
+            let projects = Arc::clone(&projects);
+            Arc::new(move |id: &str| projects.get(id).ok().map(|p| p.name))
+        };
+        notify.add_channel(Arc::new(crate::notify::ntfy::NtfyChannel::new(
+            notify.delivery(),
+            names,
+        )));
         let schedules = crate::schedules::Schedules::new(
             config.state_dir.join(crate::schedules::SCHEDULES_DIR),
             Arc::clone(&sessions),
@@ -485,6 +516,7 @@ impl Server {
             updates.clone(),
         );
         let state = Arc::new(State {
+            notify,
             config,
             projects,
             sessions,
@@ -701,6 +733,13 @@ impl Server {
                     st.publish(id);
                 }
             }));
+            // Finished schedule runs go to the notification hub.
+            let weak = Arc::downgrade(&state);
+            state.schedules.set_notifier(Box::new(move |schedule, run| {
+                if let Some(st) = weak.upgrade() {
+                    st.notify.schedule_ran(schedule, run);
+                }
+            }));
         }
         let hook_task = tokio::spawn(hooks::serve(Arc::clone(&state), hook_listener));
         let chat_task = tokio::spawn(forward_chat(
@@ -725,6 +764,7 @@ impl Server {
         let syncer = tokio::spawn(sync_watches(Arc::clone(&state), poll_interval));
         let update_task = state.updater.spawn_loop();
         let probe_task = tokio::spawn(probe_runs(Arc::clone(&state)));
+        let presence_task = tokio::spawn(tick_notifications(Arc::clone(&state)));
         {
             // Leftovers of an earlier daemon (only if runs were ever used).
             let runs = Arc::clone(&state.runs);
@@ -782,6 +822,7 @@ impl Server {
         poller.abort();
         syncer.abort();
         probe_task.abort();
+        presence_task.abort();
         if let Some(t) = update_task {
             t.abort();
         }
@@ -928,6 +969,17 @@ async fn forward_acp(state: Arc<State>, mut rx: mpsc::UnboundedReceiver<AcpNotic
 /// (changes the watcher can't see, e.g. past its watch budget, or with the
 /// watcher off). Sessions that aren't running keep their last view unless
 /// the watcher reports a change.
+/// Send the phone pushes held while the user was at the computer once
+/// they are due (see `crate::notify::presence`).
+async fn tick_notifications(state: Arc<State>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        state.notify.tick();
+    }
+}
+
 /// Probe live runs' ports every second until each accepts connections
 /// (see `crate::runs::Runs::probe`).
 async fn probe_runs(state: Arc<State>) {
