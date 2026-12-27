@@ -236,6 +236,9 @@ The loader refuses a manifest (and says why, naming the file) when:
   `claude_plugin` must also exist as a folder inside the plugin folder, and
   may not lead out of it through a symlink;
 - `version` is empty, or two requirements/run modules share a name;
+- a requirement's `action` is empty, longer than 40 characters or not one
+  line, or its `after` names an unknown id or itself, or requirements
+  wait on each other in a cycle;
 - a run module's `defaults` key isn't 1–64 of `A-Z`, `a-z`, `0-9`, `_`
   and `-`, or its `suggest` isn't a valid target name.
 
@@ -261,8 +264,36 @@ checks each one and offers its install command in a setup terminal.
 | `path`    | A file or folder that exists when the tool is installed. |
 | `any_of`  | A list of checks, installed when any passes. Each is an argv array (a command) or a string (a path): `any_of = [["unity", "-version"], "C:/Program Files/Unity/Hub/Editor"]`. |
 | `install.windows`, `install.macos`, `install.linux` | Shell command lines that install the tool on that OS. All optional; with none for the host's OS, the plugin's `homepage` is shown instead. |
+| `action`  | The text of its button, e.g. `action = "Sign in to Unity"`, for steps that aren't installs. Optional; the default is **Install**. One line of at most 40 characters, not empty. |
+| `after`   | Ids of requirements of the **same plugin** that must pass first, e.g. `after = ["unity-cli", "unity-editor"]`. Optional. Each id must exist, a requirement can't name itself, and the requirements can't wait on each other in a cycle. |
 
 Exactly one of `check`, `path` and `any_of` is set.
+
+A three-step setup in order, each step waiting for the one before:
+
+```toml
+[[requires]]
+id = "tool"
+label = "The tool"
+check = ["tool", "--version"]
+install.windows = "winget install -e --id Some.Tool"
+
+[[requires]]
+id = "account"
+label = "Tool sign-in"
+check = ["tool", "auth", "status"]
+install.windows = "tool auth login"
+action = "Sign in"
+after = ["tool"]
+
+[[requires]]
+id = "license"
+label = "Tool license"
+check = ["tool", "license", "status"]
+install.windows = "tool license activate"
+action = "Get a license"
+after = ["tool", "account"]
+```
 
 How Settings → Server setup uses them:
 
@@ -289,7 +320,12 @@ How Settings → Server setup uses them:
   plugin's folder, with `VIBE_PLUGIN_DIR` and `VIBE_PROJECTS` set as for
   the checks. When it exits the
   requirement is checked again and turns green if it is now met. Only
-  plugins some project enables can install their requirements.
+  plugins some project enables can install their requirements. The
+  button says what `action` says, **Install** without one.
+- A requirement that isn't met while one of its `after` isn't either has
+  no button: it says "Do <label of the first unmet one> first." and gets
+  its button once that one is green. Ordering only works within a plugin,
+  not across plugins or against the built-in items.
 
 ### `claude_plugin`
 
