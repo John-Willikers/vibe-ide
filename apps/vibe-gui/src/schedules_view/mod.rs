@@ -496,7 +496,7 @@ impl SchedulesView {
         let preview = info
             .last_run
             .as_ref()
-            .map(|r| rules::output_preview(&r.output, rules::PREVIEW_LINES));
+            .map(|r| rules::run_preview(r, rules::PREVIEW_LINES));
         v_flex()
             .id(SharedString::from(format!("schedule-card-{}", s.id)))
             .w_full()
