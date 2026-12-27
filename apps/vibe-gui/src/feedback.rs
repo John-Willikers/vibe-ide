@@ -90,6 +90,8 @@ pub struct FeedbackView {
     send_error: Option<rules::SendFailure>,
     /// `EndSession` of a sent report in flight ("New feedback").
     ending: bool,
+    /// Drawn as connected without a daemon (the preview example).
+    preview_online: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -151,6 +153,7 @@ impl FeedbackView {
             sending: false,
             send_error: None,
             ending: false,
+            preview_online: false,
             _subs: vec![sub],
         }
     }
@@ -186,6 +189,11 @@ impl FeedbackView {
         window.focus(&self.focus, cx);
         self.resume(cx);
         cx.notify();
+    }
+
+    /// Connected to the daemon (or a preview drawn as if).
+    fn online(&self) -> bool {
+        self.backend.is_some() || self.preview_online
     }
 
     fn session_id(&self) -> Option<String> {
@@ -483,6 +491,47 @@ impl FeedbackView {
         .detach();
     }
 
+    // ---- previews (examples/feedback_preview.rs) ----------------------------
+
+    /// Show session `info` with a hand-made chat and `report`, as if live
+    /// (no daemon): `sending` spins Send, `error` is a failed Send's
+    /// (code, message).
+    #[doc(hidden)]
+    pub fn preview(
+        &mut self,
+        info: SessionInfo,
+        entries: Vec<vibe_proto::ChatEntry>,
+        report: Option<FeedbackReport>,
+        sending: bool,
+        error: Option<(vibe_proto::ErrorCode, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, worktree) = (info.id.clone(), info.worktree_path.clone());
+        let chat = cx.new(|cx| ChatView::new(id, worktree, None, false, cx).without_console());
+        chat.update(cx, |c, cx| c.preview_load(entries, cx));
+        self.session = Some(info);
+        self.chat = Some(chat);
+        self.report = report;
+        self.report_rev += 1;
+        self.sending = sending;
+        self.send_error = error.map(|(code, msg)| rules::send_failure(Some(code), &msg));
+        cx.notify();
+    }
+
+    /// Type `text` into the first message's composer.
+    #[doc(hidden)]
+    pub fn preview_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |c, cx| c.set_text(text, window, cx));
+    }
+
+    /// Draw as connected, without a daemon.
+    #[doc(hidden)]
+    pub fn preview_online(&mut self, cx: &mut Context<Self>) {
+        self.preview_online = true;
+        cx.notify();
+    }
+
     // ---- drawing ------------------------------------------------------------
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -524,7 +573,7 @@ impl FeedbackView {
     /// The left side before there is a session: what this is, and the
     /// first message's composer.
     fn render_intro(&self, cx: &mut Context<Self>) -> AnyElement {
-        let connected = self.backend.is_some();
+        let connected = self.online();
         self.composer.update(cx, |c, cx| {
             c.set_status(
                 ComposerStatus {
@@ -695,6 +744,7 @@ impl FeedbackView {
                 let sending = *state == Card::Sending;
                 let error = self.send_error.clone().map(|f| {
                     v_flex()
+                        .items_start()
                         .gap_1()
                         .text_sm()
                         .text_color(theme.danger)
@@ -725,7 +775,7 @@ impl FeedbackView {
                                 .icon(Lucide::Send)
                                 .label("Send")
                                 .loading(sending)
-                                .disabled(sending || self.backend.is_none())
+                                .disabled(sending || !self.online())
                                 .tooltip("Post this issue publicly on John-Willikers/vibe-ide")
                                 .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                         ),
@@ -758,10 +808,11 @@ impl FeedbackView {
                                     .on_click(move |_, _, cx| cx.open_url(&link)),
                             ),
                     )
+                    .child(hint("Thanks! It's filed, and can't be sent twice."))
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(hint("Thanks! It's filed, and can't be sent twice."))
+                            .justify_end()
                             .child(
                                 Button::new("feedback-send")
                                     .small()
@@ -795,6 +846,7 @@ fn kind_chip(kind: vibe_proto::FeedbackKind, cx: &Context<FeedbackView>) -> AnyE
         vibe_proto::FeedbackKind::Feedback => (theme.primary, Lucide::MessageSquare),
     };
     h_flex()
+        .self_start()
         .flex_shrink_0()
         .gap_1()
         .px_1p5()
