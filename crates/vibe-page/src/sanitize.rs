@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn unknown_v_tags_keep_their_children() {
-        let out = sanitize("<v-wobble size=\"lg\" tone=\"ok\"><p>hi</p></v-wobble>");
+        let out = sanitize("<v-wobble wobble=\"lg\" tone=\"ok\"><p>hi</p></v-wobble>");
         assert_eq!(
             out,
             "<span data-v-tag=\"v-wobble\" tone=\"ok\"><p>hi</p></span>"

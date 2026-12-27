@@ -50,6 +50,24 @@ fn raw_html() {
     snapshot("raw-html");
 }
 
+/// The components hooks: leading `h1` + paragraph as a hero, fenced
+/// `diff` as `v-diff`, fenced `console`/`shell-session` as `v-terminal`.
+#[test]
+fn components() {
+    snapshot("components");
+}
+
+#[test]
+fn hero_needs_a_paragraph() {
+    snapshot("hero-without-paragraph");
+}
+
+#[test]
+fn only_a_leading_h1_becomes_a_hero() {
+    let html = from_markdown("Intro.\n\n# Later heading\n\nText.\n");
+    assert!(!html.contains("v-hero"), "{html}");
+}
+
 /// Weekly numbers (dates, then week labels) become line charts that open
 /// on the table.
 #[test]

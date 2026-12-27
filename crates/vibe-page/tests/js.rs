@@ -112,6 +112,190 @@ assert.strictEqual(V.motion(), true);
 console.log('ok');
 "#;
 
+/// Runs core, components and motion against a stub DOM: the helpers they
+/// add to `Vibe` (tokenizer, icons, slugs, `onVisible`) and that loading
+/// them on a page without the browser's extras doesn't throw.
+const KIT_HARNESS: &str = r#"
+const vm = require('vm');
+const fs = require('fs');
+const assert = require('assert');
+const ids = new Set(['taken']);
+const fakeEl = () => ({ attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, innerHTML: '' });
+const ctx = {
+  document: {
+    readyState: 'complete',
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    getElementById(id) { return ids.has(id) ? {} : null; },
+    createElementNS: fakeEl,
+  },
+  setTimeout() {},
+  console,
+};
+ctx.window = { addEventListener() {}, matchMedia() { return { matches: false }; }, console };
+vm.createContext(ctx);
+for (const file of process.argv.slice(2)) vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+const V = ctx.window.Vibe;
+for (const f of ['icon', 'slug', 'tokenize', 'onVisible']) assert.strictEqual(typeof V[f], 'function', f);
+
+// Icons: the bundled set, nothing for unknown names.
+const G = 'gi' + 't-';
+const names = ['check', 'x', 'alert', 'info', 'star', 'clock', 'calendar', 'user', 'users', G + 'branch',
+  G + 'commit', G + 'pull-request', 'bug', 'rocket', 'zap', 'flame', 'chart', 'database', 'server', 'cloud',
+  'lock', 'key', 'file', 'folder', 'link', 'search', 'settings', 'terminal', 'code', 'package', 'cpu', 'globe',
+  'mail', 'bell', 'heart', 'thumbs-up', 'trending-up', 'trending-down', 'arrow-right', 'external'];
+for (const n of names) {
+  const svg = V.icon(n);
+  assert.ok(svg && /<(path|circle|rect|line|polyline|ellipse)/.test(svg.innerHTML), n);
+  assert.strictEqual(svg.attrs.viewBox, '0 0 24 24');
+}
+assert.strictEqual(V.icon('nope'), null);
+assert.strictEqual(V.icon('toString'), null);
+
+// Slugs are unique on the page.
+assert.strictEqual(V.slug('Hello, World!'), 'hello-world');
+assert.strictEqual(V.slug('Taken'), 'taken-2');
+assert.strictEqual(V.slug('!!!'), 'section');
+
+// Tokenizer: classes per language; the text always survives whole.
+const tok = (src, lang) => {
+  const t = Array.from(V.tokenize(src, lang), (x) => Array.from(x));
+  assert.strictEqual(t.map((x) => x[1]).join(''), src, lang);
+  return t.filter((x) => x[0]).map((x) => x[0] + ':' + x[1]);
+};
+assert.deepStrictEqual(tok('let x = "hi"; // note\nfn go() -> u8 { 42 }', 'rust'),
+  ['k:let', 's:"hi"', 'c:// note', 'k:fn', 'f:go', 't:u8', 'n:42']);
+assert.deepStrictEqual(tok("const a = `t`; /* c */ load('x')", 'ts'),
+  ['k:const', 's:`t`', 'c:/* c */', 'f:load', "s:'x'"]);
+assert.deepStrictEqual(tok('def f(): return None  # done', 'py'), ['k:def', 'f:f', 'k:return', 't:None', 'c:# done']);
+assert.deepStrictEqual(tok('echo "$HOME" ${X} # hi', 'bash'), ['t:echo', 's:"$HOME"', 'v:${X}', 'c:# hi']);
+assert.deepStrictEqual(tok('{"a": 1, "b": true}', 'json'), ['p:"a"', 'n:1', 'p:"b"', 't:true']);
+assert.deepStrictEqual(tok('[pkg]\nname = "x" # c', 'toml'), ['g:[pkg]', 'p:name', 's:"x"', 'c:# c']);
+assert.deepStrictEqual(tok('key: yes # c', 'yaml'), ['p:key', 't:yes', 'c:# c']);
+assert.deepStrictEqual(tok('SELECT a FROM t -- c', 'sql'), ['k:SELECT', 'k:FROM', 'c:-- c']);
+assert.deepStrictEqual(tok('<a href="x">t</a>', 'html'), ['g:<a', 'p:href', 's:"x"', 'g:>', 'g:</a', 'g:>']);
+assert.deepStrictEqual(tok('a { color: #fff; }', 'css'), ['p:color', 'n:#fff']);
+assert.deepStrictEqual(tok('func main() {}', 'go'), ['k:func', 'f:main']);
+assert.deepStrictEqual(tok('anything at all', 'cobol'), []);
+
+// Without an IntersectionObserver, onVisible runs right away.
+let seen = null;
+V.onVisible({ closest() { return null; } }, (el) => { seen = el; });
+assert.ok(seen);
+console.log('ok');
+"#;
+
+/// With an IntersectionObserver that never fires (a block stuck below the
+/// fold of a page that can't scroll), `onVisible` still plays once the page
+/// has loaded and fits the window, and again once scrolled to the bottom.
+const MOTION_FLUSH_HARNESS: &str = r#"
+const vm = require('vm');
+const fs = require('fs');
+const assert = require('assert');
+const listeners = {};
+const observed = [];
+const doc = { scrollHeight: 600, getAttribute() { return null; } };
+const ctx = {
+  document: {
+    readyState: 'complete',
+    documentElement: doc,
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  },
+  setTimeout(fn) { timers.push(fn); },
+  console,
+};
+const timers = [];
+ctx.window = {
+  innerHeight: 800,
+  pageYOffset: 0,
+  addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+  matchMedia() { return { matches: false }; },
+  IntersectionObserver: function () {
+    this.observe = (el) => observed.push(el);
+    this.unobserve = () => {};
+    this.disconnect = () => {};
+  },
+  console,
+};
+ctx.IntersectionObserver = ctx.window.IntersectionObserver;
+vm.createContext(ctx);
+for (const file of process.argv.slice(2)) vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+const V = ctx.window.Vibe;
+const el = () => ({ closest() { return null; } });
+// Runs the listeners, then the timers they set (not core's start).
+const fire = (type) => {
+  timers.length = 0;
+  (listeners[type] || []).forEach((f) => f());
+  timers.splice(0).forEach((f) => f());
+};
+
+// The page fits the window: load plays what is waiting.
+let played = 0;
+V.onVisible(el(), () => played++);
+assert.strictEqual(observed.length, 1);
+assert.strictEqual(played, 0);
+fire('load');
+assert.strictEqual(played, 1);
+
+// A long page: nothing until the bottom is reached.
+doc.scrollHeight = 5000;
+V.onVisible(el(), () => played++);
+fire('load');
+fire('scroll');
+assert.strictEqual(played, 1);
+ctx.window.pageYOffset = 4200;
+fire('scroll');
+assert.strictEqual(played, 2);
+console.log('ok');
+"#;
+
+#[test]
+fn motion_flushes_when_the_page_cannot_scroll() {
+    let Some(node) = node() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let harness = dir.path().join("harness.js");
+    std::fs::write(&harness, MOTION_FLUSH_HARNESS).unwrap();
+    let mut cmd = Command::new(node);
+    cmd.arg(&harness);
+    for name in ["core", "motion"] {
+        let path = dir.path().join(format!("{name}.js"));
+        std::fs::write(&path, vibe_page::modules::module(name).unwrap().js).unwrap();
+        cmd.arg(path);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "harness failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn components_and_motion_runtime() {
+    let Some(node) = node() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let harness = dir.path().join("harness.js");
+    std::fs::write(&harness, KIT_HARNESS).unwrap();
+    let mut cmd = Command::new(node);
+    cmd.arg(&harness);
+    for name in ["core", "components", "motion"] {
+        let path = dir.path().join(format!("{name}.js"));
+        std::fs::write(&path, vibe_page::modules::module(name).unwrap().js).unwrap();
+        cmd.arg(path);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "harness failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn column_types_and_values() {
     let Some(node) = node() else { return };

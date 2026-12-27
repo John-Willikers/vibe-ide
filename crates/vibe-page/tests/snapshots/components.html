@@ -1,0 +1,21 @@
+<v-hero title="Deploy report">
+<p>All <strong>3</strong> services are up after <code>v2.4</code>.</p>
+</v-hero>
+<h2>Changes</h2>
+<v-diff>
+@@ -1,3 +1,3 @@
+ fn main() {
+-    println!(&quot;old &lt;a&gt;&quot;);
++    println!(&quot;new &amp; better&quot;);
+ }
+</v-diff>
+<v-terminal>
+$ cargo test
+test result: ok. 3 passed
+</v-terminal>
+<v-terminal>
+$ echo &quot;&lt;hi&gt;&quot;
+&lt;hi&gt;
+</v-terminal>
+<pre><code class="language-rust">let x = 1;
+</code></pre>

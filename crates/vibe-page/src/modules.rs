@@ -65,8 +65,10 @@ pub const TEMPLATE: &str = include_str!("../assets/core/template.html");
 /// Budget for the whole assembled `KIT.md`, in bytes (about 1k prompt tokens).
 pub const KIT_BUDGET: usize = 4096;
 
-/// Budget for all CSS plus all JS, unminified, in bytes.
-pub const ASSET_BUDGET: usize = 120 * 1024;
+/// Budget for all CSS plus all JS, unminified, in bytes. The assets never
+/// reach the prompt (only `KIT.md` does); this keeps a rendered page
+/// reasonable with every component, the icon set and the charts inlined.
+pub const ASSET_BUDGET: usize = 200 * 1024;
 
 /// Every module, in assembly order. One entry per module.
 pub const MODULES: &[Module] = &[
@@ -103,9 +105,9 @@ pub const MODULES: &[Module] = &[
         js: asset!("components", ".js"),
         kit_md: asset!("components", ".kit.md"),
         sink_html: asset!("components", ".sink.html"),
-        tags: &[],
-        attributes: &[],
-        kit_budget: 1536,
+        tags: crate::components::TAGS,
+        attributes: crate::components::ATTRIBUTES,
+        kit_budget: 1856,
         markdown: Some(crate::components::markdown),
     },
     Module {
@@ -116,7 +118,7 @@ pub const MODULES: &[Module] = &[
         sink_html: asset!("motion", ".sink.html"),
         tags: &[],
         attributes: &[],
-        kit_budget: 512,
+        kit_budget: 192,
         markdown: Some(crate::motion::markdown),
     },
     // #155: charts drawn from tables.
