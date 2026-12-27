@@ -5,12 +5,15 @@
 //! kit is split into modules (see [`modules`]); every piece of output is put
 //! together from [`modules::MODULES`] in registry order.
 
+pub mod charts;
+pub mod components;
 #[cfg(test)]
 mod consistency;
 mod extract;
 mod html;
 pub mod markdown;
 pub mod modules;
+pub mod motion;
 mod prompt;
 mod render;
 pub mod sanitize;

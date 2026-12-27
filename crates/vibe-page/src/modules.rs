@@ -7,8 +7,11 @@
 //! allowlist, [`from_markdown`](crate::from_markdown) and the kitchen sink all
 //! put the modules together in the order of [`MODULES`].
 //!
-//! Adding a module means adding its folder and one entry to [`MODULES`]:
-//! nothing else in the crate has to change.
+//! Adding a module means adding its folder and one entry to [`MODULES`]
+//! (plus `src/<module>.rs` and its `mod` line if it has a Rust side, such
+//! as a Markdown hook). `components`, `motion` and `charts` already have
+//! their `src/*.rs` stubs, so filling them only touches their own files and
+//! their own entry here.
 
 use pulldown_cmark::Event;
 
@@ -103,7 +106,7 @@ pub const MODULES: &[Module] = &[
         tags: &[],
         attributes: &[],
         kit_budget: 1536,
-        markdown: None,
+        markdown: Some(crate::components::markdown),
     },
     Module {
         name: "motion",
@@ -114,7 +117,7 @@ pub const MODULES: &[Module] = &[
         tags: &[],
         attributes: &[],
         kit_budget: 512,
-        markdown: None,
+        markdown: Some(crate::motion::markdown),
     },
     // #155.
     Module {
@@ -126,7 +129,7 @@ pub const MODULES: &[Module] = &[
         tags: &[],
         attributes: &[],
         kit_budget: 512,
-        markdown: None,
+        markdown: Some(crate::charts::markdown),
     },
 ];
 
