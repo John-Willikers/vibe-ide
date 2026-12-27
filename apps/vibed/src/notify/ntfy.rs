@@ -708,4 +708,49 @@ pub(crate) mod tests {
         assert_eq!(truncate("abcdef", 3), "abc…");
         assert_eq!(tag("a,b"), "a b");
     }
+
+    /// The real ntfy.sh, over TLS: a post to a fresh random topic reads
+    /// back with its title, tags and priority decoded. Needs the network:
+    /// `cargo test -p vibed --lib ntfy_sh_round_trip -- --ignored`.
+    #[test]
+    #[ignore]
+    fn ntfy_sh_round_trip() {
+        let topic = crate::notify::generate_topic();
+        let target = NtfyTarget {
+            server: "https://ntfy.sh".into(),
+            topic: topic.clone(),
+            token: None,
+        };
+        let mut n = note(NotifyKind::SessionInput, NotifyPriority::High);
+        n.title = "Fix parsér".into();
+        let msg = message(&n, Some("My App"), &RedactCtx::default());
+        let agent = agent();
+        post(&agent, &target, &msg).unwrap();
+        // ntfy.sh's message cache lags the post a little.
+        let mut line = String::new();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut resp = agent
+                .get(format!("https://ntfy.sh/{topic}/json?poll=1&since=all"))
+                .call()
+                .unwrap();
+            let text = resp.body_mut().read_to_string().unwrap();
+            if let Some(l) = text.lines().next() {
+                line = l.to_string();
+                break;
+            }
+        }
+        assert!(!line.is_empty(), "nothing on {topic}");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["title"], "My App · Fix parsér", "{v}");
+        assert_eq!(v["message"], "Claude needs your permission to use Bash");
+        assert_eq!(v["priority"], 4);
+        let tags: Vec<&str> = v["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.as_str())
+            .collect();
+        assert_eq!(tags, ["box", "My App", "question"]);
+    }
 }
