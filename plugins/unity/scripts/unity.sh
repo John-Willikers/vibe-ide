@@ -5,6 +5,10 @@
 #   unity.sh check                      Setup: are the Editor versions the
 #                                       projects in $VIBE_PROJECTS name installed?
 #   unity.sh install                    Setup: install the missing ones
+#   unity.sh auth-check                 Setup: signed in to Unity? (prints the account)
+#   unity.sh auth-login                 Setup: sign in (a browser, or a link to open)
+#   unity.sh license-check              Setup: does this computer have a Unity license?
+#   unity.sh license-activate           Setup: get the free Personal license
 #   unity.sh open <project>             Run: open the project in its Editor
 #   unity.sh play <project> [scene]     Run: open <scene> (if given) in the
 #                                       running Editor, then enter Play mode
@@ -105,6 +109,9 @@ cmd_check() {
 cmd_install() {
   not_on_windows
   need_cli
+  # No prompts (and --yes --accept-eula below): a question in the setup
+  # terminal would stop the install.
+  export UNITY_NON_INTERACTIVE=1
   # (The loop runs in a subshell: a failed install ends it with 1.)
   needed | while IFS= read -r line; do
     case $line in
@@ -117,12 +124,100 @@ cmd_install() {
       continue
     fi
     say "Installing Unity $v..."
+    say "This downloads about 5-10 GB and can take 20 minutes or more: leave this window open until it says done."
     if [ -n "$c" ]; then
-      unity install "$v" -c "$c" || exit 1
+      unity install "$v" -c "$c" --yes --accept-eula || exit 1
     else
-      unity install "$v" || exit 1
+      unity install "$v" --yes --accept-eula || exit 1
     fi
+    # The Editor's own Software Terms, so it opens without their dialog.
+    unity terms accept "$v" --yes ||
+      say "(Couldn't accept the Editor's terms here: the Editor asks when it first opens.)"
+    say "Unity $v is installed: done."
   done || exit 1
+}
+
+# Exit codes of the Unity CLI (1.4) the account and license steps tell
+# apart: 3 is "not signed in", 6 "the licensing client can't run" (it needs
+# a newer glibc than some Linux servers have).
+not_signed_in=3
+no_licensing_client=6
+
+# The first string value of JSON key $1 in stdin ("" when none).
+json_string() {
+  tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+# Signed in: exit 0 and print the account. `unity auth status` exits 0
+# signed in, 3 signed out.
+cmd_auth_check() {
+  need_cli
+  export UNITY_NON_INTERACTIVE=1
+  out=$(unity auth status --json 2>/dev/null)
+  code=$?
+  case $code in
+    0)
+      who=$(printf '%s' "$out" | json_string email)
+      [ -n "$who" ] || who=$(printf '%s' "$out" | json_string account)
+      [ -n "$who" ] || who=$(printf '%s' "$out" | json_string name)
+      if [ -n "$who" ]; then say "Signed in as $who"; else say "Signed in to Unity"; fi
+      ;;
+    "$not_signed_in") say "Not signed in to Unity"; exit 1 ;;
+    *) say "The Unity CLI couldn't say whether you're signed in (exit $code)"; exit 1 ;;
+  esac
+}
+
+# Opens the browser to sign in; without one (a headless server) the CLI
+# prints a link to open on any device, and waits.
+cmd_auth_login() {
+  need_cli
+  say "Signing in to Unity: a browser opens. If none does, open the link below on any device and sign in there."
+  say "Free Unity account: https://id.unity.com"
+  unity auth login || exit 1
+  say "Signed in: done."
+}
+
+# A license on this computer: `unity license --json` exits 0 and lists at
+# least one. (What it prints with no license wasn't seen yet: any non-empty
+# list of entries counts, an empty one or none doesn't.)
+cmd_license_check() {
+  need_cli
+  export UNITY_NON_INTERACTIVE=1
+  out=$(unity license --json 2>/dev/null)
+  code=$?
+  case $code in
+    0)
+      # (Its "errors" and "warnings" lists aside.)
+      if printf '%s' "$out" | tr -d '\n' |
+        sed 's/"errors"[[:space:]]*:[[:space:]]*\[[^]]*\]//g; s/"warnings"[[:space:]]*:[[:space:]]*\[[^]]*\]//g' |
+        grep -Eq '\[[[:space:]]*[{"]'; then
+        say "Unity license active"
+      else
+        say "No Unity license on this computer"
+        exit 1
+      fi
+      ;;
+    "$not_signed_in") say "Sign in to Unity first"; exit 1 ;;
+    "$no_licensing_client") say "The Unity licensing client can't run on this computer"; exit 1 ;;
+    *) say "The Unity CLI couldn't list the licenses (exit $code)"; exit 1 ;;
+  esac
+}
+
+terms_url="https://unity.com/legal/editor-terms-of-service/software"
+
+cmd_license_activate() {
+  need_cli
+  export UNITY_NON_INTERACTIVE=1
+  say "Getting a free Unity Personal license for this computer."
+  say "By doing this you accept Unity's Personal license terms: $terms_url"
+  unity license activate --personal --accept-eula
+  code=$?
+  case $code in
+    0) say "Unity Personal license active: done." ;;
+    "$not_signed_in") die "Sign in to Unity first (the Sign in to Unity button)." ;;
+    "$no_licensing_client") die "The Unity licensing client can't run on this computer (on Linux it needs a newer glibc)." ;;
+    *) exit "$code" ;;
+  esac
 }
 
 # The Editor's install folder for <version>, from the CLI, else the Hub's
@@ -329,9 +424,13 @@ cmd_git_setup() {
 case "${1:-}" in
   check) cmd_check ;;
   install) cmd_install ;;
+  auth-check) cmd_auth_check ;;
+  auth-login) cmd_auth_login ;;
+  license-check) cmd_license_check ;;
+  license-activate) cmd_license_activate ;;
   open) shift; cmd_open "$@" ;;
   play) shift; cmd_play "$@" ;;
   build) shift; cmd_build "$@" ;;
   git-setup) shift; cmd_git_setup "$@" ;;
-  *) die "usage: unity.sh check|install|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>" ;;
+  *) die "usage: unity.sh check|install|auth-check|auth-login|license-check|license-activate|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>" ;;
 esac
