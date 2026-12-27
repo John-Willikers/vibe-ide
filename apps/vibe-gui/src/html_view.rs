@@ -686,6 +686,38 @@ mod native {
     }
 }
 
+// ---- the page kit's theme ----------------------------------------------------
+
+/// The page kit's theme from the app's, so pages match the window.
+pub fn theme_from(theme: &gpui_component::Theme) -> vibe_page::Theme {
+    let hex = |c: gpui::Hsla| {
+        let c = c.to_rgb();
+        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+    };
+    let dark = theme.is_dark();
+    let base = if dark {
+        vibe_page::Theme::dark()
+    } else {
+        vibe_page::Theme::light()
+    };
+    vibe_page::Theme {
+        bg: hex(theme.background),
+        surface: hex(theme.secondary),
+        surface_2: hex(theme.muted),
+        border: hex(theme.border),
+        fg: hex(theme.foreground),
+        muted: hex(theme.muted_foreground),
+        accent: hex(theme.primary),
+        info: hex(theme.info),
+        ok: hex(theme.success),
+        warn: hex(theme.warning),
+        bad: hex(theme.danger),
+        dark,
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +902,19 @@ mod tests {
     fn the_page_folder_is_per_user() {
         let base = temp_base();
         assert_ne!(base, std::env::temp_dir());
+    }
+
+    #[test]
+    fn the_kit_theme_follows_the_app_theme() {
+        let mut app = gpui_component::Theme::default();
+        app.colors.background = gpui::rgb(0x102030).into();
+        app.colors.danger = gpui::rgb(0xff0000).into();
+        let page = theme_from(&app);
+        assert_eq!(page.bg, "#102030");
+        assert_eq!(page.bad, "#ff0000");
+        assert_eq!(page.dark, app.is_dark());
+        // What the app has no colour for keeps the kit's default.
+        assert!(!page.font.is_empty() && !page.mono.is_empty());
     }
 
     #[test]

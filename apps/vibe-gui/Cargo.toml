@@ -81,6 +81,8 @@ zeroize.workspace = true
 vibe-config.workspace = true
 vibe-proto.workspace = true
 vibe-launch.workspace = true
+# Markdown files shown as kit pages (html_view.rs, the file view).
+vibe-page.workspace = true
 vibe-term.workspace = true
 vibe-transport.workspace = true
 # Push-to-talk in the chat composer (native TLS on Windows/macOS). Its
