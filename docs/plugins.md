@@ -81,6 +81,24 @@ Godot MCP server and skill, and editor/play/export/import/git-setup Run
 targets), and its README has the manual test. **Update** fetches its
 `master` again.
 
+**Example: the Bevy plugin.** [John-Willikers/vibe-bevy](https://github.com/John-Willikers/vibe-bevy)
+(Bevy 0.20) installs the same way, as `bevy`, from
+`https://github.com/John-Willikers/vibe-bevy`. It shows how one plugin
+serves both the desktop and a remote server through `run_on`: its `dev`
+(hot-patched `dx serve --hot-patch`), `run`, `build` and `dev-setup`
+modules are `host`, so the GUI offers them only when it talks to a daemon
+on the same computer, while its `web` module is `server`, a
+`rust:1-bookworm` container that builds the wasm game with cargo's home
+and target dir under `/cache` and serves it with
+`ports = [{ port = 4000, label = "Game" }]` (see
+[`[[run_module]]`](#run_module)). Connected over ssh, ▶ Run therefore lists
+only `web`, with a **Game** link. Its `[detect]` is `Cargo.toml` (so every
+Rust project gets the hint; its checks look for a `bevy` dependency), its
+Server setup checks read each enabling project's `Cargo.lock` from
+`VIBE_PROJECTS` to install the matching `dx` and `bevy_brp_mcp`, and its
+Claude plugin, `vibe-bevy`, runs `bevy_brp_mcp` so Claude can query,
+mutate and screenshot the running game over the Bevy Remote Protocol.
+
 `vibed` clones (shallow, with `git` from the agent `PATH`, prompts off) or
 copies the source into a dot-folder of `<state_dir>/plugins/`, checks it
 exactly as the loader does, and only then moves it into place as
@@ -384,6 +402,7 @@ available in projects that enable the plugin.
 | `image`    | Container image (default `debian:bookworm`). Not allowed with `run_on = "host"`. |
 | `build`, `run` | Command templates; at least one is set. The build runs first, then the program. Each is one command line, or one per shell: `run = { unix = "...", windows = "..." }` (see below). |
 | `defaults` | Values for `{target.<key>}` placeholders a target doesn't set: `defaults = { scene = "Assets/Scenes/Main.unity" }`. |
+| `ports`    | Ports the program listens on in its container, with the shape of a target's `ports` (`port`, optional `label`, optional `path`, default `/`): `ports = [{ port = 4000, label = "Game" }]`. ▶ Run shows a link for each. Used by targets that set no `ports` of their own (a target's `ports` replace them), so a suggested target needs nothing extra in `.vibe/run.toml`. Ports are not zero, not listed twice, and their `path` starts with `/`. Only with `run_on = "server"`: a `client` program can't publish ports and a `host` one already listens on the host. |
 | `suggest`  | A target name (letters, digits, `-`, `_`, `.`). Projects that enable the plugin and have no `.vibe/run.toml` yet get a target of that name using this module, e.g. "Play" and "Build" for a Unity project. Enabling the plugin in Settings writes these targets into a new `.vibe/run.toml` (see [Enabling plugins for a project](#enabling-plugins-for-a-project)), so they become the project's own once committed. |
 
 **Templates.** `build` and `run` are shell command lines with placeholders:
