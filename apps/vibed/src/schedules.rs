@@ -29,12 +29,67 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use vibe_core::{ProjectManager, SessionManager};
 use vibe_proto::{
-    ErrorCode, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger,
+    ErrorCode, ForeignSchedule, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
+    ScheduleTrigger, SchedulerStatus,
 };
 
 use crate::agents::EditError;
 use crate::schedule_jobs::{self, Outcome, Spec};
 use crate::server::Push;
+
+#[cfg(unix)]
+pub mod cron;
+
+/// The host's scheduler, which fires the schedules when neither the GUI
+/// nor `vibed` is running (by running `vibed schedule fire <id>`): cron on
+/// Linux ([`cron::Cron`]), Task Scheduler on Windows.
+pub trait SchedulerBackend: Send + Sync {
+    /// `cron`: [`SchedulerStatus::backend`].
+    fn name(&self) -> &'static str;
+    /// Make the host's scheduler fire exactly the enabled ones of
+    /// `schedules` (all of the daemon's), each on its cadence.
+    fn sync(&self, schedules: &[Schedule]) -> Result<(), String>;
+    /// The host's other scheduled jobs, for the read-only "Other cron
+    /// jobs" list.
+    fn foreign_entries(&self) -> Vec<ForeignSchedule>;
+    /// Whether anything keeps the scheduler from firing (the last sync's
+    /// failure aside: [`Schedules`] adds that).
+    fn status(&self) -> SchedulerStatus;
+}
+
+/// `VIBED_SCHEDULER=cron` makes `vibed serve` sync its schedules into the
+/// host's scheduler whatever its state dir; `off` never does. Unset: only
+/// the daemon in the default state dir (`~/.vibe`) does, so tests and
+/// scripts running the real binary in a temp dir never touch the user's
+/// crontab.
+pub const SCHEDULER_ENV: &str = "VIBED_SCHEDULER";
+
+/// The host scheduler `vibed serve` in `state_dir` syncs into (see
+/// [`SCHEDULER_ENV`]; `default_dir`: it is the default state dir).
+pub fn os_backend(state_dir: &Path, default_dir: bool) -> Option<Arc<dyn SchedulerBackend>> {
+    let wanted = std::env::var(SCHEDULER_ENV).map(|v| v.trim().to_ascii_lowercase());
+    let on = match wanted.as_deref() {
+        Ok("off" | "0" | "false" | "no" | "none") => false,
+        Ok("") | Err(_) => default_dir,
+        Ok(_) => true,
+    };
+    if !on {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let running = std::env::current_exe()
+            .ok()
+            .and_then(crate::server::vibed_exe)
+            .unwrap_or_else(|| PathBuf::from("vibed"));
+        Some(Arc::new(cron::Cron::new(state_dir, default_dir, running)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state_dir;
+        None
+    }
+}
 
 /// `<state>/schedules`.
 pub const SCHEDULES_DIR: &str = "schedules";
@@ -339,6 +394,14 @@ pub(crate) struct Schedules {
     projects: Arc<ProjectManager>,
     /// Runs are spawned on it (requests are handled on blocking threads).
     rt: tokio::runtime::Handle,
+    /// The host's scheduler the schedules are synced into; `None`: they
+    /// run only with "Run now".
+    backend: Mutex<Option<Arc<dyn SchedulerBackend>>>,
+    /// Why the last sync failed, until one works.
+    sync_error: Mutex<Option<String>>,
+    /// Held across a sync's store read and backend write, so two syncs
+    /// can't land an older list last.
+    sync_lock: Mutex<()>,
 }
 
 /// Takes a schedule's entry out of [`Schedules::running`] when its run
@@ -386,7 +449,74 @@ impl Schedules {
             sessions,
             projects,
             rt: tokio::runtime::Handle::current(),
+            backend: Mutex::new(None),
+            sync_error: Mutex::new(None),
+            sync_lock: Mutex::new(()),
         })
+    }
+
+    /// Sync the schedules into `backend` from now on, starting with one
+    /// sync now in the background (which also repairs the block after a
+    /// hand edit).
+    pub fn set_backend(self: &Arc<Self>, backend: Option<Arc<dyn SchedulerBackend>>) {
+        *self.backend.lock().unwrap_or_else(|e| e.into_inner()) = backend;
+        *self.sync_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let this = Arc::clone(self);
+        self.rt.spawn_blocking(move || this.sync());
+    }
+
+    fn backend(&self) -> Option<Arc<dyn SchedulerBackend>> {
+        self.backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Bring the host's scheduler in line with the store. A failure is
+    /// logged and kept for [`Self::status`]; the schedules stay saved.
+    pub fn sync(&self) {
+        let _one = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(backend) = self.backend() else {
+            return;
+        };
+        let result = backend.sync(&self.store.list());
+        if let Err(e) = &result {
+            eprintln!("vibed: schedules: syncing {}: {e}", backend.name());
+        }
+        *self.sync_error.lock().unwrap_or_else(|e| e.into_inner()) = result.err();
+    }
+
+    /// Whether the schedules will fire on their own, and if not why.
+    pub fn status(&self) -> SchedulerStatus {
+        let Some(backend) = self.backend() else {
+            return SchedulerStatus {
+                backend: String::new(),
+                problem: Some(
+                    "this daemon has no OS scheduler, so schedules run only with Run now".into(),
+                ),
+            };
+        };
+        let mut status = backend.status();
+        if status.problem.is_none()
+            && let Some(e) = self
+                .sync_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            status.problem = Some(format!("updating the {} jobs failed: {e}", backend.name()));
+        }
+        status
+    }
+
+    /// `ClientMsg::ListForeignSchedules`: the scheduler's status and the
+    /// host's jobs Vibe doesn't manage.
+    pub fn foreign(&self) -> (SchedulerStatus, Vec<ForeignSchedule>) {
+        let entries = self
+            .backend()
+            .map(|b| b.foreign_entries())
+            .unwrap_or_default();
+        (self.status(), entries)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<String, String>> {
@@ -451,6 +581,7 @@ impl Schedules {
         }
         s.timeout_secs = s.timeout_secs.min(MAX_TIMEOUT_SECS);
         self.store.save(&s).map_err(io_fail)?;
+        self.sync();
         Ok(self.changed())
     }
 
@@ -459,6 +590,7 @@ impl Schedules {
         if !self.store.delete(id).map_err(io_fail)? {
             return Err(not_found(id));
         }
+        self.sync();
         Ok(self.changed())
     }
 

@@ -980,6 +980,10 @@ pub enum ClientMsg {
     ListScheduleRuns {
         id: String,
     },
+    /// The host scheduler's status and its jobs Vibe doesn't manage (the
+    /// read-only "Other cron jobs" list; protocol 44). Replies
+    /// [`ServerMsg::ForeignSchedules`].
+    ListForeignSchedules,
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1288,6 +1292,12 @@ pub enum ServerMsg {
     /// A schedule's run ended (or was skipped). Pushed to every
     /// connection (protocol 43).
     ScheduleRunFinished(Box<ScheduleRun>),
+    /// Reply to [`ClientMsg::ListForeignSchedules`] (protocol 44).
+    ForeignSchedules {
+        /// Whether the schedules will fire on their own, and if not why.
+        status: SchedulerStatus,
+        entries: Vec<ForeignSchedule>,
+    },
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -3727,6 +3737,34 @@ pub struct ScheduleRun {
     pub output: String,
     /// The job's exit status, when it exited by itself.
     pub exit_code: Option<i32>,
+}
+
+/// A job of the host's scheduler that Vibe doesn't manage (a line of the
+/// user's crontab outside the Vibe block, or of `/etc/cron.d`), listed
+/// read-only by [`ServerMsg::ForeignSchedules`] (protocol 44).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSchedule {
+    /// When it runs, as the scheduler writes it: `0 7 * * 1-5`,
+    /// `@reboot`.
+    pub when: String,
+    /// What it runs.
+    pub command: String,
+    /// Where it is: `crontab` (the user's), `/etc/cron.d/<file>`.
+    pub source: String,
+    /// The user it runs as, when the source says (`/etc/cron.d`).
+    pub user: Option<String>,
+}
+
+/// Whether the host's scheduler will fire the schedules (protocol 44).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SchedulerStatus {
+    /// `cron`, or empty when this daemon has no OS scheduler (schedules
+    /// then run only with "Run now").
+    pub backend: String,
+    /// Why schedules may not fire on their own, if anything stands in the
+    /// way: no `crontab` command, the cron service not running, the last
+    /// sync failing, no OS scheduler.
+    pub problem: Option<String>,
 }
 
 #[cfg(test)]
