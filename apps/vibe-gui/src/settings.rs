@@ -885,6 +885,33 @@ mod tests {
     }
 
     #[test]
+    fn add_host_puts_new_hosts_first_without_connecting() {
+        let mut s = Settings::default();
+        s.remember(&HostChoice::Remote("old".into()));
+        assert!(s.add_host("me@new"));
+        assert_eq!(s.recent_hosts, ["me@new", "old"]);
+        // Not the last host: nothing connected to it.
+        assert_eq!(s.last_host, Some(HostChoice::Remote("old".into())));
+
+        // Already there: it keeps its place.
+        assert!(!s.add_host("old"));
+        assert_eq!(s.recent_hosts, ["me@new", "old"]);
+
+        // Capped like remember: the oldest goes.
+        for i in 0..MAX_RECENT {
+            s.add_host(&format!("h{i}"));
+        }
+        assert_eq!(s.recent_hosts.len(), MAX_RECENT);
+        assert_eq!(s.recent_hosts[0], format!("h{}", MAX_RECENT - 1));
+        assert!(!s.recent_hosts.contains(&"old".to_string()));
+        assert_eq!(s.last_host, Some(HostChoice::Remote("old".into())));
+
+        // Saved and read back like any recent host.
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.recent_hosts, s.recent_hosts);
+    }
+
+    #[test]
     fn password_tip_is_dismissed_per_host() {
         let mut s = Settings::default();
         s.remember(&HostChoice::Remote("box".into()));
