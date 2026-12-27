@@ -33,7 +33,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
 }
 
 echo "connection-shot: building vibed + vibe-gui"
-(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui)
 BIN="$ROOT/target/debug"
 
 TMP=$(mktemp -d /tmp/vcs.XXXXXX)

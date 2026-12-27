@@ -41,6 +41,11 @@ pub struct Cli {
     /// VIBE_GUI_CONSOLE=1). Read in main before parsing; no effect elsewhere.
     #[arg(long)]
     pub console: bool,
+
+    /// Dev only: open a window with a sample page in the HTML viewer
+    /// (src/html_demo.rs) instead of the app.
+    #[arg(long, hide = true)]
+    pub html_demo: bool,
 }
 
 /// Which daemon the GUI talks to.
@@ -301,6 +306,12 @@ mod tests {
     #[test]
     fn remote_and_state_dir_conflict() {
         assert!(parse(&["--remote", "h", "--state-dir", "/x"]).is_err());
+    }
+
+    #[test]
+    fn html_demo_flag_is_off_by_default() {
+        assert!(!parse(&[]).unwrap().html_demo);
+        assert!(parse(&["--html-demo"]).unwrap().html_demo);
     }
 
     #[test]

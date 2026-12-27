@@ -41,7 +41,7 @@ for tool in Xvfb xdotool import git python3; do
 done
 
 echo "chat-shot: building vibed + vibe-gui (+ chat_preview)"
-(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui && cargo build -q -p vibe-gui --example chat_preview)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui && cargo build -q $VIBE_GUI_FEATURES -p vibe-gui --example chat_preview)
 BIN="$ROOT/target/debug"
 
 TMP=$(mktemp -d /tmp/vcs.XXXXXX)

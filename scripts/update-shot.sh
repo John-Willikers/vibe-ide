@@ -27,7 +27,7 @@ done
 SHA57=57a1b2c3d4e5f60718293a4b5c6d7e8f90123457
 SHA58=58c0ffee4e5f60718293a4b5c6d7e8f901234588
 echo "update-shot: building vibed + vibe-gui as build 57"
-(cd "$ROOT" && VIBE_BUILD=57 VIBE_COMMIT=$SHA57 cargo build -q -p vibed -p vibe-gui)
+(cd "$ROOT" && VIBE_BUILD=57 VIBE_COMMIT=$SHA57 cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui)
 BIN="$ROOT/target/debug"
 
 TMP=$(mktemp -d /tmp/vus.XXXXXX)
