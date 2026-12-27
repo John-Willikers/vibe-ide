@@ -726,11 +726,11 @@ fn unity_plugin_loads() {
         ids,
         [
             "unity-cli",
-            "unity-hub",
             "unity-editor",
             "unity-account",
             "unity-license",
-            "git-lfs"
+            "git-lfs",
+            "unity-hub"
         ]
     );
     for r in &m.requires {
@@ -739,7 +739,7 @@ fn unity_plugin_loads() {
         }
     }
     // The Editor check has a script for each shell, and they exist.
-    let editor = &m.requires[2];
+    let editor = &m.requires[1];
     let checks = editor.checks();
     assert_eq!(checks.len(), 2);
     for script in ["scripts/unity.ps1", "scripts/unity.sh"] {
