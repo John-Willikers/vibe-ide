@@ -11,7 +11,8 @@
 //! (Settings → Claude), [`plugins`] (Settings → Plugins), [`sysstats`]
 //! (the system-resources pill), [`follow`] (Follow mode), [`feedback`]
 //! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts),
-//! [`key_setup`] (the Set up key login dialog's steps).
+//! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
+//! Schedules panel).
 
 pub mod actions;
 pub mod agents;
@@ -31,6 +32,7 @@ pub mod merge;
 pub mod plan;
 pub mod plugins;
 pub mod run;
+pub mod schedules;
 pub mod session_plan;
 pub mod sessions;
 pub mod setup;

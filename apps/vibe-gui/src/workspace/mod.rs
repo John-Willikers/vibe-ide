@@ -103,6 +103,8 @@ pub struct Workspace {
     sessions_loaded: bool,
     sessions_error: Option<SharedString>,
     selected: Option<String>,
+    /// A session to select once it is listed ([`Workspace::show_session`]).
+    show_pending: Option<String>,
     center: Center,
     /// Editor tabs, in opening order (see [`editor`]).
     open_files: Vec<center::FileView>,
@@ -252,6 +254,7 @@ impl Workspace {
             sessions_loaded: false,
             sessions_error: None,
             selected: None,
+            show_pending: None,
             center: Center::Session,
             open_files: Vec::new(),
             explorer_pin: None,
@@ -752,6 +755,13 @@ impl Workspace {
             let label = self.numbers.label(&s);
             view.update(cx, |v, cx| v.set_info(s, label, cx));
         }
+        if let Some(id) = self.show_pending.take() {
+            if self.sessions.iter().any(|s| s.id == id) {
+                self.select_session(id, cx);
+            } else {
+                self.show_pending = Some(id);
+            }
+        }
         let next = logic::sessions::reselect(self.selected.as_deref(), prev, &self.sessions);
         if next != self.selected {
             self.selected = next;
@@ -812,6 +822,17 @@ impl Workspace {
     fn selected_session(&self) -> Option<&SessionInfo> {
         let id = self.selected.as_deref()?;
         self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// Select session `id`, now if it is listed, else as soon as it is
+    /// (a session a schedule just started).
+    pub fn show_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.sessions.iter().any(|s| s.id == id) {
+            self.show_pending = None;
+            self.select_session(id, cx);
+        } else {
+            self.show_pending = Some(id);
+        }
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {

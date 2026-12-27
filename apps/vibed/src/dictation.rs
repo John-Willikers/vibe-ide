@@ -51,7 +51,7 @@ no headings, notes or list of changes.";
 /// The CLI's arguments: one prompt on stdin; no hooks, settings files,
 /// MCP servers, skills or tools (each of those costs startup time:
 /// ~24 s with a user's plugins against ~3 s without); nothing saved.
-fn tidy_args(model: &str) -> Vec<&str> {
+pub(crate) fn lean_args<'a>(model: &'a str, system_prompt: &'a str) -> Vec<&'a str> {
     vec![
         "-p",
         "--model",
@@ -64,7 +64,7 @@ fn tidy_args(model: &str) -> Vec<&str> {
         "--strict-mcp-config",
         "--disable-slash-commands",
         "--system-prompt",
-        SYSTEM_PROMPT,
+        system_prompt,
         // Variadic: last, and the prompt comes on stdin.
         "--tools",
         "",
@@ -155,16 +155,62 @@ pub async fn tidy(
     if text.len() > MAX_TEXT {
         return Err(format!("the dictation is over {} KB", MAX_TEXT / 1024));
     }
-    let st = Arc::clone(&state);
+    let input = tidy_input(&text, &vocabulary, &context);
+    let started = std::time::Instant::now();
+    let out = run_lean(
+        &state,
+        LeanRun {
+            what: "the clean-up",
+            log: "dictation",
+            dir: "dictation",
+            model: model_arg(&model),
+            system_prompt: SYSTEM_PROMPT,
+            input: &input,
+            timeout: TIDY_TIMEOUT,
+        },
+    )
+    .await?;
+    let r = clean_output(&out, &text);
+    match &r {
+        Ok(t) => eprintln!(
+            "vibed: dictation: tidied {} chars to {} in {:.1?}",
+            text.chars().count(),
+            t.chars().count(),
+            started.elapsed()
+        ),
+        Err(e) => eprintln!("vibed: dictation: {e}"),
+    }
+    r
+}
+
+/// One quick, tool-less `claude -p` run ([`lean_args`]).
+pub(crate) struct LeanRun<'a> {
+    /// What it is, in errors ("the clean-up").
+    pub what: &'a str,
+    /// Its tag in the daemon log ("dictation").
+    pub log: &'a str,
+    /// The private, empty directory under the state dir it runs in (no
+    /// project CLAUDE.md is read).
+    pub dir: &'a str,
+    pub model: &'a str,
+    pub system_prompt: &'a str,
+    /// Sent on stdin.
+    pub input: &'a str,
+    pub timeout: Duration,
+}
+
+/// Run `run` with the default agent's CLI: its stdout, or why it failed.
+pub(crate) async fn run_lean(state: &Arc<State>, run: LeanRun<'_>) -> Result<String, String> {
+    let st = Arc::clone(state);
+    let what = run.what;
     let command = tokio::task::spawn_blocking(move || st.sessions.claude_command())
         .await
-        .map_err(|e| format!("clean-up: {e}"))?
+        .map_err(|e| format!("{what}: {e}"))?
         .map_err(|e| format!("the claude CLI was not found on the server: {e}"))?;
-    // An empty private directory: no project CLAUDE.md is read.
-    let cwd = state.config.state_dir.join("dictation");
+    let cwd = state.config.state_dir.join(run.dir);
     std::fs::create_dir_all(&cwd).map_err(|e| format!("{}: {e}", cwd.display()))?;
     let mut cmd = tokio::process::Command::new(command);
-    cmd.args(tidy_args(model_arg(&model)))
+    cmd.args(lean_args(run.model, run.system_prompt))
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -176,8 +222,8 @@ pub async fn tidy(
     for k in vibe_core::agent_env::PARENT_SESSION_ENV {
         cmd.env_remove(k);
     }
-    let input = tidy_input(&text, &vocabulary, &context);
-    let run = async {
+    let input = run.input;
+    let go = async {
         let mut child = cmd.spawn().map_err(|e| format!("starting claude: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
@@ -190,10 +236,9 @@ pub async fn tidy(
             .await
             .map_err(|e| format!("claude: {e}"))
     };
-    let started = std::time::Instant::now();
-    let output = tokio::time::timeout(TIDY_TIMEOUT, run)
+    let output = tokio::time::timeout(run.timeout, go)
         .await
-        .map_err(|_| format!("the clean-up took over {} s", TIDY_TIMEOUT.as_secs()))??;
+        .map_err(|_| format!("{what} took over {} s", run.timeout.as_secs()))??;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let out = String::from_utf8_lossy(&output.stdout);
@@ -202,20 +247,13 @@ pub async fn tidy(
             .find(|s| !s.is_empty())
             .unwrap_or("no output");
         let why: String = why.chars().take(200).collect();
-        eprintln!("vibed: dictation: claude failed ({}): {why}", output.status);
+        eprintln!(
+            "vibed: {}: claude failed ({}): {why}",
+            run.log, output.status
+        );
         return Err(format!("claude failed: {why}"));
     }
-    let r = clean_output(&String::from_utf8_lossy(&output.stdout), &text);
-    match &r {
-        Ok(t) => eprintln!(
-            "vibed: dictation: tidied {} chars to {} in {:.1?}",
-            text.chars().count(),
-            t.chars().count(),
-            started.elapsed()
-        ),
-        Err(e) => eprintln!("vibed: dictation: {e}"),
-    }
-    r
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -275,7 +313,7 @@ mod tests {
 
     #[test]
     fn args_and_model() {
-        let a = tidy_args("haiku");
+        let a = lean_args("haiku", SYSTEM_PROMPT);
         assert_eq!(&a[a.len() - 2..], ["--tools", ""]);
         assert_eq!(a[1..3], ["--model", "haiku"]);
         assert!(a.contains(&"--strict-mcp-config"));

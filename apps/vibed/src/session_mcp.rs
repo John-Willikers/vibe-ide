@@ -196,7 +196,14 @@ impl PlanApi for Daemon {
 /// reply (an `Error` reply as `Err`).
 pub fn request(socket: &std::path::Path, msg: ClientMsg) -> Result<ServerMsg, String> {
     let fail = |e: io::Error| format!("couldn't reach vibed at {}: {e}", socket.display());
-    let mut stream = Stream::connect(socket).map_err(fail)?;
+    let stream = Stream::connect(socket).map_err(fail)?;
+    request_on(stream, msg)
+}
+
+/// [`request`] on a connection already open (e.g. from
+/// `crate::bridge::connect_or_start`).
+pub fn request_on(mut stream: Stream, msg: ClientMsg) -> Result<ServerMsg, String> {
+    let fail = |e: io::Error| format!("talking to vibed: {e}");
     stream
         .set_read_timeout(Some(REQUEST_TIMEOUT))
         .map_err(fail)?;

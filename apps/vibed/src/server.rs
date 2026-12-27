@@ -109,6 +109,8 @@ pub(crate) struct State {
     /// Server load for the system pill, sampled while watched (see
     /// `crate::sysstats`).
     pub sysstats: crate::sysstats::SysStats,
+    /// Recurring jobs and their runs (see `crate::schedules`).
+    pub schedules: Arc<crate::schedules::Schedules>,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -158,6 +160,12 @@ pub(crate) enum Push {
     Plugins(Box<vibe_proto::PluginList>),
     /// `ServerMsg::FeedbackUpdated`.
     Feedback(Box<vibe_proto::FeedbackReport>),
+    /// `ServerMsg::Schedules`.
+    Schedules(Vec<vibe_proto::ScheduleInfo>),
+    /// `ServerMsg::ScheduleRunStarted`.
+    ScheduleRunStarted(Box<vibe_proto::ScheduleRun>),
+    /// `ServerMsg::ScheduleRunFinished`.
+    ScheduleRunFinished(Box<vibe_proto::ScheduleRun>),
 }
 
 impl State {
@@ -316,7 +324,7 @@ fn default_hook_exe() -> Option<PathBuf> {
 /// `exe` if it is named `vibed`. On Linux, an executable replaced while
 /// running (an upgrade) reads back as "<path> (deleted)"; the new file at
 /// `<path>` is the one to run.
-fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
+pub(crate) fn vibed_exe(exe: PathBuf) -> Option<PathBuf> {
     let text = exe.to_string_lossy();
     let exe = match text.strip_suffix(" (deleted)") {
         Some(live) if Path::new(live).is_file() => PathBuf::from(live),
@@ -470,6 +478,12 @@ impl Server {
             runs: Arc::clone(&runs),
             projects_root: config.projects_root.clone(),
         }));
+        let schedules = crate::schedules::Schedules::new(
+            config.state_dir.join(crate::schedules::SCHEDULES_DIR),
+            Arc::clone(&sessions),
+            Arc::clone(&projects),
+            updates.clone(),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -494,6 +508,7 @@ impl Server {
             session_plans,
             permissions: Default::default(),
             sysstats,
+            schedules,
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),
@@ -592,7 +607,9 @@ impl Server {
     /// Turn the worktree watcher off: changed files then only come from
     /// polling (see [`with_files_refresh`](Self::with_files_refresh)).
     pub fn without_watcher(mut self) -> Self {
-        if let Some(state) = Arc::get_mut(&mut self.state) {
+        let state = Arc::get_mut(&mut self.state);
+        debug_assert!(state.is_some(), "the state is shared before run()");
+        if let Some(state) = state {
             state.watcher = None;
         }
         self.watch_events = None;
@@ -602,7 +619,9 @@ impl Server {
     /// Fetch app updates with `opts` (see [`crate::updates`]); replaces
     /// the default, which only serves builds already on disk.
     pub fn with_updates(mut self, opts: crate::updates::UpdaterOptions) -> Self {
-        if let Some(state) = Arc::get_mut(&mut self.state) {
+        let state = Arc::get_mut(&mut self.state);
+        debug_assert!(state.is_some(), "the state is shared before run()");
+        if let Some(state) = state {
             let path = state.sessions.agent_path().map(|p| p.to_os_string());
             state.updater = crate::updates::Updater::new(opts, path);
         }
@@ -627,6 +646,17 @@ impl Server {
             opts.enabled = false;
         }
         self.with_updates(opts)
+    }
+
+    /// Sync the schedules into `backend` (the host's scheduler: cron, Task
+    /// Scheduler), now and on every change; `None` (the default): they
+    /// run only with "Run now".
+    pub fn with_scheduler(
+        self,
+        backend: Option<Arc<dyn crate::schedules::SchedulerBackend>>,
+    ) -> Self {
+        self.state.schedules.set_backend(backend);
+        self
     }
 
     /// The update fetcher (for tests and diagnostics).
@@ -661,6 +691,17 @@ impl Server {
             hook_socket_path,
             lock,
         } = self;
+        {
+            // A session a schedule starts shows in the session list at
+            // once. Installed here, not in `bind`: a `Weak` taken there
+            // would make `Arc::get_mut` in the `with_*` builders fail.
+            let weak = Arc::downgrade(&state);
+            state.schedules.set_publisher(Box::new(move |id| {
+                if let Some(st) = weak.upgrade() {
+                    st.publish(id);
+                }
+            }));
+        }
         let hook_task = tokio::spawn(hooks::serve(Arc::clone(&state), hook_listener));
         let chat_task = tokio::spawn(forward_chat(
             Arc::clone(&state),

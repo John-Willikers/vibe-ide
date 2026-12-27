@@ -687,7 +687,94 @@ fn client_samples() -> Vec<ClientMsg> {
             gui_log: None,
         },
         ClientMsg::DetachFeedbackLogs { session_id: sid() },
+        ClientMsg::ListSchedules,
+        ClientMsg::UpsertSchedule {
+            schedule: schedule(),
+        },
+        ClientMsg::UpsertSchedule {
+            schedule: Schedule {
+                id: String::new(),
+                cadence: Cadence::Monthly {
+                    day: 31,
+                    at: TimeOfDay {
+                        hour: 23,
+                        minute: 59,
+                    },
+                },
+                job: Job::ClaudePrompt {
+                    prompt: "Summarize the news".into(),
+                },
+                project_id: None,
+                ..schedule()
+            },
+        },
+        ClientMsg::UpsertSchedule {
+            schedule: Schedule {
+                job: Job::StartSession {
+                    prompt: "Triage the open bugs".into(),
+                    agent: Some("claude".into()),
+                },
+                ..schedule()
+            },
+        },
+        ClientMsg::UpsertSchedule {
+            schedule: Schedule {
+                job: Job::FileIssues {
+                    prompt: "File an issue per TODO".into(),
+                },
+                ..schedule()
+            },
+        },
+        ClientMsg::DeleteSchedule { id: "a1b2".into() },
+        ClientMsg::RunScheduleNow {
+            id: "a1b2".into(),
+            trigger: ScheduleTrigger::Timer,
+        },
+        ClientMsg::ListScheduleRuns { id: "a1b2".into() },
+        ClientMsg::ListForeignSchedules,
+        ClientMsg::DraftScheduleFromText {
+            text: "every weekday at seven, give me the tech news".into(),
+            project_hint: None,
+        },
+        ClientMsg::DraftScheduleFromText {
+            text: String::new(),
+            project_hint: Some("vibe-ide".into()),
+        },
     ]
+}
+
+fn schedule() -> Schedule {
+    Schedule {
+        id: "a1b2".into(),
+        name: "Backup".into(),
+        enabled: true,
+        cadence: Cadence::Weekly {
+            days: vec![Weekday::Mon, Weekday::Fri],
+            at: TimeOfDay { hour: 7, minute: 5 },
+        },
+        job: Job::Shell {
+            command: "make backup".into(),
+            cwd: Some("/srv".into()),
+        },
+        project_id: Some("p1".into()),
+        created_at: 1_767_000_000,
+        timeout_secs: 0,
+    }
+}
+
+fn schedule_run(status: ScheduleRunStatus) -> ScheduleRun {
+    ScheduleRun {
+        id: "0001767000000123".into(),
+        schedule_id: "a1b2".into(),
+        trigger: ScheduleTrigger::Manual,
+        started: 1_767_000_000,
+        finished: (status != ScheduleRunStatus::Running).then_some(1_767_000_009),
+        status,
+        output: "done\n".into(),
+        exit_code: Some(0),
+        session_id: None,
+        issues: Vec::new(),
+    }
 }
 
 fn update_meta() -> UpdateMeta {
@@ -1807,6 +1894,114 @@ fn server_samples() -> Vec<ServerMsg> {
         count: 4,
         ticks: 12,
     });
+    v.push(ServerMsg::Schedules(vec![
+        ScheduleInfo {
+            schedule: schedule(),
+            describe: "Every Mon and Fri at 7:05".into(),
+            last_run: Some(schedule_run(ScheduleRunStatus::Succeeded)),
+            running: false,
+        },
+        ScheduleInfo {
+            schedule: Schedule {
+                cadence: Cadence::EveryMinutes(15),
+                ..schedule()
+            },
+            describe: "Every 15 minutes".into(),
+            last_run: None,
+            running: true,
+        },
+    ]));
+    v.push(ServerMsg::ScheduleFired(Box::new(schedule_run(
+        ScheduleRunStatus::Running,
+    ))));
+    v.push(ServerMsg::ScheduleRuns {
+        id: "a1b2".into(),
+        runs: vec![
+            schedule_run(ScheduleRunStatus::TimedOut),
+            schedule_run(ScheduleRunStatus::Skipped),
+            ScheduleRun {
+                session_id: Some("s-42".into()),
+                ..schedule_run(ScheduleRunStatus::Succeeded)
+            },
+            ScheduleRun {
+                issues: vec![
+                    FiledIssue {
+                        number: 12,
+                        title: "Fix the flaky test".into(),
+                        url: "https://github.com/o/r/issues/12".into(),
+                    },
+                    FiledIssue {
+                        number: 13,
+                        title: "Ünïcode title".into(),
+                        url: "https://github.com/o/r/issues/13".into(),
+                    },
+                ],
+                ..schedule_run(ScheduleRunStatus::Succeeded)
+            },
+        ],
+    });
+    v.push(ServerMsg::ScheduleRunStarted(Box::new(schedule_run(
+        ScheduleRunStatus::Running,
+    ))));
+    v.push(ServerMsg::ScheduleRunFinished(Box::new(schedule_run(
+        ScheduleRunStatus::Failed,
+    ))));
+    v.push(ServerMsg::ForeignSchedules {
+        status: SchedulerStatus {
+            backend: "cron".into(),
+            problem: Some("the cron service isn't running".into()),
+        },
+        entries: vec![
+            ForeignSchedule {
+                when: "15 3 * * *".into(),
+                command: "/usr/bin/backup --all".into(),
+                source: "crontab".into(),
+                user: None,
+            },
+            ForeignSchedule {
+                when: "@reboot".into(),
+                command: "start".into(),
+                source: "/etc/cron.d/x".into(),
+                user: Some("root".into()),
+            },
+        ],
+    });
+    v.push(ServerMsg::ForeignSchedules {
+        status: SchedulerStatus::default(),
+        entries: Vec::new(),
+    });
+    v.push(ServerMsg::ScheduleDraft(Box::new(ScheduleDraft {
+        schedule: Schedule {
+            id: String::new(),
+            created_at: 0,
+            ..schedule()
+        },
+        assumptions: vec!["'In the morning' taken as 7:00.".into()],
+    })));
+    v.push(ServerMsg::ScheduleDraft(Box::new(ScheduleDraft {
+        schedule: schedule(),
+        assumptions: Vec::new(),
+    })));
+    v.push(ServerMsg::Schedules(vec![ScheduleInfo {
+        schedule: Schedule {
+            cadence: Cadence::EveryHours(2),
+            ..schedule()
+        },
+        describe: String::new(),
+        last_run: None,
+        running: false,
+    }]));
+    v.push(ServerMsg::Schedules(vec![ScheduleInfo {
+        schedule: Schedule {
+            cadence: Cadence::Daily {
+                at: TimeOfDay { hour: 0, minute: 0 },
+            },
+            ..schedule()
+        },
+        describe: String::new(),
+        last_run: None,
+        running: false,
+    }]));
     v
 }
 
@@ -2225,8 +2420,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_43() {
-    assert_eq!(PROTOCOL_VERSION, 43);
+fn protocol_version_is_47() {
+    assert_eq!(PROTOCOL_VERSION, 47);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

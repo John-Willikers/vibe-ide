@@ -164,6 +164,12 @@ impl VibeApp {
             window,
             |this, _, ev: &ProjectListEvent, window, cx| match ev {
                 ProjectListEvent::Open(p) => this.open_workspace(p.clone(), window, cx),
+                ProjectListEvent::OpenSession(p, session) => {
+                    this.open_workspace(p.clone(), window, cx);
+                    if let Screen::Workspace(ws) = &this.screen {
+                        ws.update(cx, |ws, cx| ws.show_session(session.clone(), cx));
+                    }
+                }
             },
         );
         let picker = cx.new(|cx| HostPicker::new(window, cx));
@@ -560,6 +566,12 @@ impl VibeApp {
         // Stream resets first: control events overtake PTY bytes, so bytes
         // in this batch from before a reset are stale (see vibe-transport).
         self.terminals.on_server_msgs(&batch.server, cx);
+        // Schedules: the project list's panel, whatever screen shows (a
+        // finished run toasts from a workspace too).
+        if batch.schedule_msgs().next().is_some() {
+            let schedules = self.projects.read(cx).schedules().clone();
+            schedules.update(cx, |s, cx| s.on_server_msgs(batch.schedule_msgs(), cx));
+        }
         for (channel, chunks) in batch.pty {
             self.terminals.dispatch(channel, chunks, cx);
         }

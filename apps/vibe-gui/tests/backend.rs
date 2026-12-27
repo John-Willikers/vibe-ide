@@ -154,3 +154,79 @@ fn missing_daemon_and_missing_vibed_binary_is_a_helpful_error() {
     assert!(text.contains("--vibed"), "{text}");
     assert!(text.contains("/nonexistent/vibed"), "{text}");
 }
+
+#[test]
+fn schedules_are_saved_run_now_listed_and_deleted() {
+    use vibe_proto::{Cadence, Job, Schedule, ScheduleRunStatus, ServerMsg};
+    setup_git_env();
+    let rt = backend::start_runtime().unwrap();
+    let (_tmp, state, _) = dirs();
+    let stop = start_daemon(&rt, &state);
+    let conn = rt
+        .block_on(Backend::connect(
+            rt.handle().clone(),
+            Target::Local {
+                state_dir: state.clone(),
+            },
+            "/nonexistent/vibed".into(),
+        ))
+        .unwrap();
+    let b = conn.backend.clone();
+    rt.block_on(async {
+        tokio::time::timeout(T, async {
+            assert!(b.list_schedules().await.unwrap().is_empty());
+            let list = b
+                .upsert_schedule(Schedule {
+                    id: String::new(),
+                    name: "Say hi".into(),
+                    enabled: false,
+                    cadence: Cadence::EveryHours(2),
+                    job: Job::Shell {
+                        command: "echo hi from the schedule".into(),
+                        cwd: None,
+                    },
+                    project_id: None,
+                    created_at: 0,
+                    timeout_secs: 0,
+                })
+                .await
+                .unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].describe, "Every 2 hours");
+            let id = list[0].schedule.id.clone();
+            assert!(!id.is_empty());
+
+            // Run now works on a disabled schedule; the end is pushed.
+            let run = b.run_schedule_now(id.clone()).await.unwrap();
+            assert_eq!(run.schedule_id, id);
+            let finished = loop {
+                match conn.events.recv().await.unwrap() {
+                    ClientEvent::Server(ServerMsg::ScheduleRunFinished(r)) if r.id == run.id => {
+                        break r;
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(finished.status, ScheduleRunStatus::Succeeded);
+            assert!(finished.output.contains("hi from the schedule"));
+
+            let runs = b.list_schedule_runs(id.clone()).await.unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].id, run.id);
+
+            // Daemon errors come back as their message.
+            let err = b.run_schedule_now("no-such".into()).await.unwrap_err();
+            assert!(!err.contains("daemon error"), "raw transport text: {err}");
+
+            assert!(b.delete_schedule(id).await.unwrap().is_empty());
+
+            // A daemon in a temp state dir syncs into no OS scheduler.
+            let (status, _) = b.list_foreign_schedules().await.unwrap();
+            assert_eq!(status.backend, "");
+        })
+        .await
+        .unwrap();
+    });
+    stop.send(()).unwrap();
+    rt.shutdown_timeout(Duration::from_secs(1));
+}
