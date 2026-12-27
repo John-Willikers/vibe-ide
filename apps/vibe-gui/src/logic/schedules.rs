@@ -4,7 +4,8 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use vibe_proto::{
-    Cadence, Job, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger, TimeOfDay, Weekday,
+    Cadence, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger,
+    TimeOfDay, Weekday,
 };
 
 use super::actions::Tone;
@@ -130,9 +131,18 @@ pub fn output_preview(output: &str, n: usize) -> (Vec<String>, bool) {
     (first, lines.next().is_some())
 }
 
-/// The toast for a finished run: "Nightly report succeeded" and whether
-/// it went well. `None` for a skipped run (nothing ran).
-pub fn finished_toast(name: &str, run: &ScheduleRun) -> Option<(String, bool)> {
+/// The toast for a finished run of `schedule`: "Schedule “Nightly”
+/// succeeded in 4s" and whether it went well. `None` for a skipped run
+/// (nothing ran), and for a timer run that succeeded on an every-N-minutes
+/// schedule (that would toast all day; failures and Run now still do).
+pub fn finished_toast(schedule: &Schedule, run: &ScheduleRun) -> Option<(String, bool)> {
+    if run.status == ScheduleRunStatus::Succeeded
+        && run.trigger == ScheduleTrigger::Timer
+        && matches!(schedule.cadence, Cadence::EveryMinutes(_))
+    {
+        return None;
+    }
+    let name = &schedule.name;
     let (what, ok) = match run.status {
         ScheduleRunStatus::Succeeded => ("succeeded", true),
         ScheduleRunStatus::Failed => ("failed", false),
@@ -444,7 +454,6 @@ pub fn fire_label(at: NaiveDateTime, now: NaiveDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::Schedule;
 
     fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, mo, d)
@@ -732,17 +741,28 @@ mod tests {
         r.finished = None;
         assert_eq!(duration_label(&r), None);
 
+        let mut nightly = info("a", "Nightly").schedule;
         let done = run("a", "1", ScheduleRunStatus::Failed, 0);
         assert_eq!(
-            finished_toast("Nightly", &done),
+            finished_toast(&nightly, &done),
             Some((
                 "Schedule \u{201c}Nightly\u{201d} failed in 1m 05s".into(),
                 false
             ))
         );
         let ok = run("a", "1", ScheduleRunStatus::Succeeded, 0);
-        assert!(finished_toast("Nightly", &ok).unwrap().1);
+        assert!(finished_toast(&nightly, &ok).unwrap().1);
         let skipped = run("a", "1", ScheduleRunStatus::Skipped, 0);
-        assert_eq!(finished_toast("Nightly", &skipped), None);
+        assert_eq!(finished_toast(&nightly, &skipped), None);
+
+        // Every few minutes: only failures and Run now toast.
+        nightly.cadence = Cadence::EveryMinutes(5);
+        assert_eq!(finished_toast(&nightly, &ok), None);
+        assert!(finished_toast(&nightly, &done).is_some());
+        let manual = ScheduleRun {
+            trigger: ScheduleTrigger::Manual,
+            ..ok.clone()
+        };
+        assert!(finished_toast(&nightly, &manual).is_some());
     }
 }

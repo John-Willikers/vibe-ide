@@ -85,6 +85,12 @@ pub struct SchedulesView {
     /// the daemon lists them ([`SchedulesView::set_foreign`]).
     foreign: Option<Vec<ForeignJob>>,
     foreign_open: bool,
+    /// Why schedules may not fire on this host (cron missing or not
+    /// running...), from the scheduler backend's `status()`; a banner.
+    ///
+    /// Hook for #134 (the backend and its status, not on this branch
+    /// yet): fill it with [`SchedulesView::set_backend_status`].
+    backend_warnings: Vec<String>,
 }
 
 /// A cron line or scheduled task on the host that Vibe didn't make,
@@ -106,6 +112,33 @@ impl EventEmitter<SchedulesEvent> for SchedulesView {}
 
 impl SchedulesView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut this = Self::empty(cx);
+        // Test hook for scripts/schedules-shot.sh until the daemon reports
+        // the backend's status and the host's other jobs (#134): canned
+        // ones, debug builds only.
+        if cfg!(debug_assertions) && std::env::var_os("VIBE_SCHEDULES_SHOT_EXTRAS").is_some() {
+            this.backend_warnings = vec![
+                "cron is installed but not running: schedules won't fire on their own. \
+                 Start it with: sudo systemctl enable --now cron"
+                    .into(),
+            ];
+            this.foreign = Some(vec![
+                ForeignJob {
+                    when: "0 3 * * *".into(),
+                    command: "/usr/local/bin/backup.sh >/dev/null 2>&1".into(),
+                    source: Some("crontab".into()),
+                },
+                ForeignJob {
+                    when: "@reboot".into(),
+                    command: "tmux new -d -s jobs".into(),
+                    source: Some("crontab".into()),
+                },
+            ]);
+        }
+        this
+    }
+
+    fn empty(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             backend: None,
@@ -122,6 +155,7 @@ impl SchedulesView {
             confirm_delete: None,
             foreign: None,
             foreign_open: false,
+            backend_warnings: Vec::new(),
         }
     }
 
@@ -146,6 +180,15 @@ impl SchedulesView {
         if let Some(h) = &self.history {
             let id = h.schedule_id.clone();
             self.load_history(id, cx);
+        }
+    }
+
+    /// The scheduler backend's warnings (empty: none), shown as a banner
+    /// on the panel.
+    pub fn set_backend_status(&mut self, warnings: Vec<String>, cx: &mut Context<Self>) {
+        if self.backend_warnings != warnings {
+            self.backend_warnings = warnings;
+            cx.notify();
         }
     }
 
@@ -225,7 +268,7 @@ impl SchedulesView {
                     stale |= !rules::apply_finished(&mut self.list, run);
                     self.history_run(run);
                     if let Some(info) = self.list.iter().find(|i| i.schedule.id == run.schedule_id)
-                        && let Some((message, ok)) = rules::finished_toast(&info.schedule.name, run)
+                        && let Some((message, ok)) = rules::finished_toast(&info.schedule, run)
                     {
                         cx.emit(SchedulesEvent::Toast { message, ok });
                     }
@@ -511,6 +554,9 @@ impl SchedulesView {
                 )
         };
         let mut body: Vec<AnyElement> = Vec::new();
+        if connected && !self.backend_warnings.is_empty() {
+            body.push(self.render_banner(cx));
+        }
         if !connected {
             body.push(note("Not connected to vibed.", cx));
         } else if let Some(err) = self.error.clone() {
@@ -767,6 +813,35 @@ impl SchedulesView {
 }
 
 impl SchedulesView {
+    /// The scheduler backend's warnings: schedules may not fire.
+    fn render_banner(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.warning.opacity(0.12))
+            .text_sm()
+            .child(
+                div().pt(px(2.)).child(
+                    Icon::new(Lucide::TriangleAlert)
+                        .small()
+                        .text_color(theme.warning),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .children(self.backend_warnings.iter().map(|w| div().child(w.clone()))),
+            )
+            .into_any_element()
+    }
+
     /// "Other cron jobs / tasks on this host": collapsed, read-only;
     /// nothing until the daemon has listed them.
     fn render_foreign(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
