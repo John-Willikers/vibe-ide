@@ -2480,7 +2480,7 @@ fn register_global_commands(
 
 /// Start the gpui app and open the main window. Blocks until the app quits.
 pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
-    gpui_platform::application()
+    crate::html_view::application()
         // Every Lucide icon: the chat uses some beyond the default set.
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx: &mut App| {
