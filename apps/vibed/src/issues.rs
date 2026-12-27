@@ -531,7 +531,7 @@ pub(crate) fn client_in(
 
 /// Where gh and git are found, and the `PATH` they run with: the agent
 /// `PATH` plus the usual bin dirs, as for the GitHub connector.
-fn gh_lookup(state: &State) -> (vibe_connect::github::Resolve, OsString) {
+pub(crate) fn gh_lookup(state: &State) -> (vibe_connect::github::Resolve, OsString) {
     gh_lookup_in(state.sessions.agent_path())
 }
 

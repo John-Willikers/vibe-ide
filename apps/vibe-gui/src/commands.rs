@@ -79,7 +79,9 @@ actions!(
         /// The project's GitHub Actions runs.
         ShowActions,
         /// A GitHub repository for a project without one.
-        CreateGitHubRepo
+        CreateGitHubRepo,
+        /// The Send feedback view (an issue on the Vibe IDE repository).
+        SendFeedback
     ]
 );
 
@@ -128,6 +130,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::ShowIssues => Box::new(ShowIssues),
         Command::ShowActions => Box::new(ShowActions),
         Command::CreateGitHubRepo => Box::new(CreateGitHubRepo),
+        Command::SendFeedback => Box::new(SendFeedback),
     }
 }
 

@@ -8089,6 +8089,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "postcard",
+ "regex",
  "serde",
  "serde_bytes",
  "serde_json",

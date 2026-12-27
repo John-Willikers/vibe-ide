@@ -170,6 +170,12 @@ pub struct CreateOpts {
     /// A `Code` session starts in the chat view (headless, its prompt the
     /// first chat message) instead of the console; the user can switch.
     pub chat: bool,
+    /// A scratch session: no project, no git. The agent runs in this
+    /// folder (created if missing), which stands in for the worktree;
+    /// `project_id` is only recorded, never looked up (e.g. `""`), and
+    /// there is no branch, diff or plugins. Ending it with cleanup removes
+    /// the folder. Used by Feedback sessions.
+    pub workdir: Option<PathBuf>,
 }
 
 impl Default for CreateOpts {
@@ -189,6 +195,7 @@ impl Default for CreateOpts {
             env: Vec::new(),
             session_mcp_args: Vec::new(),
             chat: false,
+            workdir: None,
         }
     }
 }
@@ -283,6 +290,10 @@ struct SessionRecord {
     /// [`CreateOpts::session_mcp_args`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     session_mcp_args: Vec<String>,
+    /// A scratch session ([`CreateOpts::workdir`]): `worktree_path` is a
+    /// plain folder, not a git worktree of a project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scratch: bool,
 }
 
 fn code_kind() -> SessionKind {
@@ -851,7 +862,12 @@ impl SessionManager {
         // Plan threads and spikes run headless from the start, and so do
         // code sessions asked to start in the chat view.
         let chat_only = opts.kind != SessionKind::Code || opts.chat;
-        let repo = self.projects.path_of(project_id)?;
+        let scratch = opts.workdir.is_some();
+        // A scratch session has no repository.
+        let repo = match &opts.workdir {
+            Some(_) => PathBuf::new(),
+            None => self.projects.path_of(project_id)?,
+        };
 
         let id = match opts.id.clone() {
             Some(id) => {
@@ -878,17 +894,30 @@ impl SessionManager {
                 SessionStatus::Starting,
             )?
         };
-        let branch = opts
-            .branch
-            .clone()
-            .unwrap_or_else(|| format!("vibe/{}", &id[..8]));
-        let base = match opts.base {
-            Some(b) => b,
-            None => self.git.default_branch(&repo)?,
+        let (branch, base, worktree) = match &opts.workdir {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                (String::new(), String::new(), dir.clone())
+            }
+            None => {
+                let branch = opts
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| format!("vibe/{}", &id[..8]));
+                let base = match opts.base {
+                    Some(b) => b,
+                    None => self.git.default_branch(&repo)?,
+                };
+                let worktree = self.config.worktrees_root().join(project_id).join(&id);
+                self.git.create_worktree(&repo, &worktree, &branch, &base)?;
+                (branch, base, worktree)
+            }
         };
-        let worktree = self.config.worktrees_root().join(project_id).join(&id);
-        self.git.create_worktree(&repo, &worktree, &branch, &base)?;
         let rollback = || {
+            if scratch {
+                // The caller's folder: it may hold the caller's files.
+                return;
+            }
             let _ = self
                 .git
                 .remove_worktree(&repo, &worktree, Some(&branch), true);
@@ -921,8 +950,9 @@ impl SessionManager {
             issues: opts.issues.clone(),
             env: opts.env.clone(),
             session_mcp_args: opts.session_mcp_args.clone(),
+            scratch,
         };
-        if spec.hooks == HookFlavor::Claude {
+        if spec.hooks == HookFlavor::Claude && !scratch {
             self.trust_worktree(&repo, &worktree);
         }
         let chat = ChatRuntime::new(&id, self.session_dir(&id), self.chat_notices.clone());
@@ -1074,6 +1104,9 @@ impl SessionManager {
     /// Files changed in the session's worktree relative to its base.
     pub fn changed_files(&self, session_id: &str) -> Result<Vec<ChangedFile>> {
         let s = self.session(session_id)?;
+        if s.record.scratch {
+            return Ok(Vec::new());
+        }
         Ok(self
             .git
             .changed_files(&s.record.worktree_path, &s.record.base)?)
@@ -1089,6 +1122,7 @@ impl SessionManager {
     /// [`changed_files`](Self::changed_files)).
     pub fn diff_base(&self, session_id: &str) -> Result<String> {
         let s = self.session(session_id)?;
+        no_scratch(&s)?;
         Ok(self
             .git
             .merge_base(&s.record.worktree_path, &s.record.base, "HEAD")?)
@@ -1105,6 +1139,7 @@ impl SessionManager {
         limit: u64,
     ) -> Result<Option<vibe_git::Blob>> {
         let s = self.session(session_id)?;
+        no_scratch(&s)?;
         Ok(self
             .git
             .file_at_limited(&s.record.worktree_path, rev, path, limit)?)
@@ -1301,7 +1336,7 @@ impl SessionManager {
     /// (cleanup then deletes the branch only if it's merged).
     pub fn unmerged_commits(&self, session_id: &str) -> Result<u32> {
         let r = self.session(session_id)?.current_record();
-        if r.merged_at.is_some() {
+        if r.merged_at.is_some() || r.scratch {
             return Ok(0);
         }
         let repo = self.projects.path_of(&r.project_id)?;
@@ -1357,6 +1392,7 @@ impl SessionManager {
         // Summarize before the worktree goes away.
         let files = match r.merged_files {
             Some(f) => f,
+            None if r.scratch => FilesSummary::default(),
             None => self
                 .git
                 .changed_files(&r.worktree_path, &r.base)
@@ -1364,7 +1400,13 @@ impl SessionManager {
                 .unwrap_or_default(),
         };
         let mut notes = Vec::new();
-        if cleanup {
+        if cleanup && r.scratch {
+            if let Err(e) = fs::remove_dir_all(&r.worktree_path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        } else if cleanup {
             let repo = self.projects.path_of(&r.project_id)?;
             // What the agent left checked out, before the worktree goes.
             let head_branch = match r.worktree_path.is_dir() {
@@ -1516,6 +1558,7 @@ impl SessionManager {
     /// [`BASH_SNAPSHOT_LIMIT`] changed paths gives `TooMany`).
     pub fn bash_snapshot(&self, session_id: &str) -> Result<vibe_agent::BashSnapshot> {
         let s = self.session(session_id)?;
+        no_scratch(&s)?;
         Ok(
             match vibe_git::status_snapshot(&s.record.worktree_path, BASH_SNAPSHOT_LIMIT)? {
                 vibe_git::StatusSnapshot::Stamps(v) => {
@@ -1534,6 +1577,7 @@ impl SessionManager {
         since: SystemTime,
     ) -> Result<vibe_agent::BashSnapshot> {
         let s = self.session(session_id)?;
+        no_scratch(&s)?;
         Ok(vibe_agent::BashSnapshot::ChangedSince(
             vibe_git::status_changed_since(&s.record.worktree_path, since)?,
         ))
@@ -1635,7 +1679,9 @@ impl SessionManager {
             } else {
                 args.push(vibe_config::config::SKIP_PERMISSIONS_FLAG.into());
             }
-            args.extend(self.plugin_args(s, spec, command));
+            if !r.scratch {
+                args.extend(self.plugin_args(s, spec, command));
+            }
         } else {
             s.meta().warnings.clear();
         }
@@ -2009,6 +2055,9 @@ impl SessionManager {
     /// repository, through its `.git/info/exclude`.
     pub fn exclude_vibe_dir(&self, session_id: &str) -> Result<()> {
         let s = self.session(session_id)?;
+        if s.record.scratch {
+            return Ok(());
+        }
         git_exclude(
             &s.record.worktree_path,
             "/.vibe/",
@@ -2391,6 +2440,18 @@ fn info(s: &Session) -> SessionInfo {
         kind: r.kind.clone(),
         issues: r.issues.clone(),
         warnings,
+    }
+}
+
+/// `Invalid` for a scratch session ([`CreateOpts::workdir`]): it has no
+/// git.
+fn no_scratch(s: &Session) -> Result<()> {
+    match s.record.scratch {
+        true => Err(CoreError::Invalid(format!(
+            "session {} has no git worktree",
+            s.record.id
+        ))),
+        false => Ok(()),
     }
 }
 

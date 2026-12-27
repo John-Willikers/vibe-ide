@@ -918,7 +918,7 @@ pub(crate) fn on_hook(state: &State, sid: &str, payload: &Value) {
         return;
     };
     let (thread_id, spike_id) = match &info.kind {
-        SessionKind::Code => return,
+        SessionKind::Code | SessionKind::Feedback => return,
         SessionKind::Plan => (sid.to_string(), None),
         SessionKind::Spike {
             thread_id,
@@ -1024,7 +1024,7 @@ pub(crate) fn start_issue_sessions(
 
 /// The `vibed` agents run for hooks and the planner tool server: the hook
 /// command's program, else this process.
-fn vibed_exe(state: &State) -> PathBuf {
+pub(crate) fn vibed_exe(state: &State) -> PathBuf {
     state
         .sessions
         .hooks()

@@ -183,6 +183,7 @@ fn not_code(kind: &SessionKind) -> Option<&'static str> {
         SessionKind::Code => None,
         SessionKind::Plan => Some("a Plan thread"),
         SessionKind::Spike { .. } => Some("a throwaway spike"),
+        SessionKind::Feedback => Some("a Feedback session"),
     }
 }
 

@@ -668,6 +668,22 @@ fn client_samples() -> Vec<ClientMsg> {
             requirement: "unity-hub".into(),
         },
         ClientMsg::UnmergedCommits { session_id: sid() },
+        ClientMsg::StartFeedback {
+            first_message: "the diff view flickers".into(),
+            client_version: "0.1.0+build.57".into(),
+            client_os: "windows x86_64".into(),
+        },
+        ClientMsg::GetFeedback { session_id: sid() },
+        ClientMsg::SendFeedback { session_id: sid() },
+        ClientMsg::AttachFeedbackLogs {
+            session_id: sid(),
+            gui_log: Some("[INFO vibe_gui] connected to ~\n".into()),
+        },
+        ClientMsg::AttachFeedbackLogs {
+            session_id: sid(),
+            gui_log: None,
+        },
+        ClientMsg::DetachFeedbackLogs { session_id: sid() },
     ]
 }
 
@@ -1587,6 +1603,44 @@ fn server_samples() -> Vec<ServerMsg> {
             warnings: vec![],
         },
     )));
+    let environment = FeedbackEnvironment {
+        client_version: "0.1.0".into(),
+        client_os: "windows x86_64".into(),
+        vibed_version: "0.1.0".into(),
+        protocol: PROTOCOL_VERSION,
+        server_os: "linux".into(),
+        server_arch: "x86_64".into(),
+    };
+    v.push(ServerMsg::Feedback(Box::new(FeedbackReport {
+        session_id: sid(),
+        environment: environment.clone(),
+        proposal: None,
+        issue: None,
+        sent: None,
+        logs: None,
+    })));
+    v.push(ServerMsg::FeedbackUpdated(Box::new(FeedbackReport {
+        session_id: sid(),
+        environment,
+        proposal: Some(FeedbackProposal {
+            kind: FeedbackKind::Bug,
+            title: "Diff flickers".into(),
+            body: "It flickers.".into(),
+        }),
+        issue: Some(FeedbackIssue {
+            title: "[Bug] Diff flickers".into(),
+            body: "It flickers.\n\n## Environment\n".into(),
+            labels: vec!["bug".into()],
+        }),
+        sent: Some(FeedbackSent {
+            number: 7,
+            url: "https://github.com/John-Willikers/vibe-ide/issues/7".into(),
+        }),
+        logs: Some(FeedbackLogs {
+            gui_lines: 0,
+            vibed_lines: 300,
+        }),
+    })));
     v.push(ServerMsg::ClaudeProfileApplied(Box::new(
         ClaudeProfileApplied {
             results: vec![ClaudeProfileResult {
@@ -2168,8 +2222,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_40() {
-    assert_eq!(PROTOCOL_VERSION, 40);
+fn protocol_version_is_42() {
+    assert_eq!(PROTOCOL_VERSION, 42);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
@@ -2264,4 +2318,30 @@ fn readiness_item_action_label() {
             .action_label,
         None
     );
+}
+
+#[test]
+fn feedback_kinds_parse_label_and_prefix() {
+    for k in [
+        FeedbackKind::Bug,
+        FeedbackKind::Feature,
+        FeedbackKind::Feedback,
+    ] {
+        assert_eq!(FeedbackKind::parse(k.as_str()), Some(k));
+    }
+    assert_eq!(
+        FeedbackKind::parse(" Feature Request "),
+        Some(FeedbackKind::Feature)
+    );
+    assert_eq!(
+        FeedbackKind::parse("feature-request"),
+        Some(FeedbackKind::Feature)
+    );
+    assert_eq!(
+        FeedbackKind::parse("enhancement"),
+        Some(FeedbackKind::Feature)
+    );
+    assert_eq!(FeedbackKind::parse("question"), None);
+    assert_eq!(FeedbackKind::Feature.label(), "enhancement");
+    assert_eq!(FeedbackKind::Bug.title_prefix(), "[Bug]");
 }
