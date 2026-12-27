@@ -80,7 +80,10 @@ impl SchedulesView {
                 }
                 this.busy.remove(&id);
                 match result {
-                    Ok(list) => this.list = list,
+                    Ok(list) => {
+                        this.list = list;
+                        this.reload_scheduler(cx);
+                    }
                     Err(e) => {
                         if let Some(i) = this.list.iter_mut().find(|i| i.schedule.id == id) {
                             i.schedule.enabled = !on;
@@ -151,6 +154,7 @@ impl SchedulesView {
                 match result {
                     Ok(list) => {
                         this.list = list;
+                        this.reload_scheduler(cx);
                         if this.history.as_ref().is_some_and(|h| h.schedule_id == id) {
                             this.history = None;
                         }

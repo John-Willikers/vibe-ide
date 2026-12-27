@@ -219,6 +219,10 @@ fn schedules_are_saved_run_now_listed_and_deleted() {
             assert!(!err.contains("daemon error"), "raw transport text: {err}");
 
             assert!(b.delete_schedule(id).await.unwrap().is_empty());
+
+            // A daemon in a temp state dir syncs into no OS scheduler.
+            let (status, _) = b.list_foreign_schedules().await.unwrap();
+            assert_eq!(status.backend, "");
         })
         .await
         .unwrap();

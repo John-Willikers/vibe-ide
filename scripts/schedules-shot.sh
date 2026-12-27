@@ -2,7 +2,11 @@
 # Visual check of the Schedules panel on the project list under Xvfb,
 # against a throwaway daemon: a Claude prompt job (a fake `claude` on PATH)
 # and two shell jobs, each fired once through `vibed schedule fire` before
-# the GUI starts, so the cards have results. Nothing talks to Claude.
+# the GUI starts, so the cards have results. Nothing talks to Claude. The
+# daemon syncs into cron (VIBED_SCHEDULER=cron) through a fake `crontab`
+# holding a user table, and fake `pgrep` / `systemctl` say cron isn't
+# running: the banner and the "Other cron jobs" section show real replies
+# (plus whatever the host has in /etc/cron.d).
 #
 # usage: scripts/schedules-shot.sh [OUT_DIR]     (default: ./shots/schedules)
 #
@@ -11,9 +15,8 @@
 # (02-03), created (04), the All schedules list (05), Run now on the backup:
 # running, then finished live with a toast (06-07), an edit (08), the
 # delete confirmation and the list after it (09-10), the backup switched
-# on, checked on disk (11), and, from a debug-build test hook until the
-# daemon reports them (#134), the backend status banner and the host's
-# other cron jobs (12-13).
+# on, checked on disk (11), and the "Other cron jobs" section opened, with
+# the Vibe block checked in the fake crontab (12).
 #
 # Env: SCHEDULES_SHOT_WAIT (seconds per step, default 2),
 #      SCHEDULES_SHOT_KEEP=1 keeps the temp dir, SCHEDULES_SHOT_HOLD=N
@@ -87,6 +90,27 @@ Nothing needs you before standup.
 ANSWER
 CLAUDE
 chmod +x "$TMP/bin/claude"
+
+# ---- cron: a fake crontab (the user's table in a file), and cron not running ----
+export VIBED_SCHEDULER=cron
+CRONTAB_FILE="$TMP/crontab.txt"
+cat >"$CRONTAB_FILE" <<'TABLE'
+MAILTO=""
+# my own jobs
+0 3 * * * /usr/local/bin/backup.sh >/dev/null 2>&1
+@reboot tmux new -d -s jobs
+TABLE
+cat >"$TMP/bin/crontab" <<CRONTAB
+#!/bin/sh
+case "\$1" in
+  -l) cat '$CRONTAB_FILE' ;;
+  -) cat > '$CRONTAB_FILE' ;;
+  *) echo "crontab: unexpected args: \$*" >&2; exit 2 ;;
+esac
+CRONTAB
+printf '#!/bin/sh\nexit 1\n' >"$TMP/bin/pgrep"
+printf '#!/bin/sh\nexit 3\n' >"$TMP/bin/systemctl"
+chmod +x "$TMP/bin/crontab" "$TMP/bin/pgrep" "$TMP/bin/systemctl"
 
 # ---- the project and the schedules ----------------------------------------------
 REPO="$PROJECTS/demo"
@@ -196,7 +220,7 @@ if [ -n "${SCHEDULES_SHOT_HOLD:-}" ]; then
   exit 0
 fi
 
-click "${CARD_X:-1400}" "${CARD_Y:-200}"      # the newest result: its history
+click "${CARD_X:-1400}" "${CARD_Y:-300}"      # the newest result: its history
 sleep "$WAIT"
 shot 01-history.png
 xdotool key Escape
@@ -232,11 +256,12 @@ scroll_panel() { # 4 = up, 5 = down
   for _ in 1 2 3 4 5 6 7 8 9 10; do xdotool click "$1"; sleep 0.05; done
   sleep 0.5
 }
-# Rows sit at the bottom of the scrolled-down panel: the last is the
+# Rows sit at the bottom of the scrolled-down panel, above the "Other cron
+# jobs" line: the last is the
 # backup (off); Inbox triage is two rows up. Run now the backup (it
 # sleeps 6 s): running, then finished live with a toast.
 ROW_RUN_X=${ROW_RUN_X:-1514} ROW_EDIT_X=${ROW_EDIT_X:-1542} ROW_DEL_X=${ROW_DEL_X:-1570}
-LAST_Y=${LAST_Y:-943} INBOX_Y=${INBOX_Y:-843}
+LAST_Y=${LAST_Y:-904} INBOX_Y=${INBOX_Y:-804}
 click "$ROW_RUN_X" "$LAST_Y"
 sleep 1
 scroll_panel 4
@@ -259,35 +284,21 @@ click "${CONFIRM_X:-963}" "${CONFIRM_Y:-570}"
 sleep "$WAIT"
 shot 10-deleted.png
 # Turn the backup on (its switch, last row).
-click "${SWITCH_X:-1235}" "${SWITCH_Y:-910}"
+click "${SWITCH_X:-1235}" "${SWITCH_Y:-904}"
 sleep "$WAIT"
 shot 11-backup-on.png
 grep -q '^enabled = true' "$STATE/schedules/backup.toml" \
   || echo "schedules-shot: the backup is still off on disk" >&2
 
-# The backend status banner and the host's other cron jobs: canned until
-# the daemon reports them (#134), through a debug-build test hook.
-kill "$GUI_PID" 2>/dev/null; wait "$GUI_PID" 2>/dev/null || true
-VIBE_SCHEDULES_SHOT_EXTRAS=1 "$BIN/vibe-gui" --state-dir "$STATE" --vibed "$BIN/vibed" \
-  >"$TMP/gui.log" 2>&1 </dev/null &
-GUI_PID=$!
-WID=""
-for _ in $(seq 150); do
-  WID=$(xdotool search --name '^Vibe IDE$' 2>/dev/null | head -1 || true)
-  [ -n "$WID" ] && break
-  sleep 0.2
-done
-[ -n "$WID" ] || { echo "schedules-shot: no window" >&2; cat "$TMP/gui.log" >&2; exit 1; }
-xdotool windowmove "$WID" 0 0 windowsize "$WID" "$W" "$H"
-sleep 3
-click 1552 97                                   # Server setup again
-sleep "$WAIT"
-shot 12-banner.png
+# The host's other cron jobs (the fake crontab's own lines), opened; the
+# sync wrote the Vibe block into the same table.
 scroll_panel 5
-click "${FOREIGN_X:-1300}" "${FOREIGN_Y:-960}"   # open "Other cron jobs"
+click "${FOREIGN_X:-1300}" "${FOREIGN_Y:-959}"
 sleep 1
 scroll_panel 5
-shot 13-foreign.png
+shot 12-foreign.png
+grep -q 'schedule fire backup' "$CRONTAB_FILE" \
+  || echo "schedules-shot: no Vibe block line for the backup in the crontab" >&2
 
 kill -0 "$GUI_PID" 2>/dev/null || { echo "schedules-shot: vibe-gui exited early" >&2; cat "$TMP/gui.log" >&2; exit 1; }
 grep -iE 'panic' "$TMP/gui.log" >&2 || true

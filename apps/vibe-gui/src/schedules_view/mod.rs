@@ -4,8 +4,8 @@
 //! history with each run's full output. "New" opens the builder
 //! ([`builder`]). "All schedules" lists each with its switch, Run now,
 //! edit and delete ([`manage`]); below it, read-only, the host's other
-//! cron jobs / scheduled tasks ([`ForeignJob`]), once the daemon lists
-//! them.
+//! cron jobs / scheduled tasks, and a banner when the host's scheduler
+//! won't fire the schedules (`ListForeignSchedules`, protocol 44).
 //!
 //! The panel isn't a view of its own: [`crate::project_list`] renders
 //! [`SchedulesView::render_panel`] beside the projects and
@@ -33,7 +33,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ScheduleInfo, ScheduleRun, ServerMsg};
+use vibe_proto::{ForeignSchedule, ScheduleInfo, ScheduleRun, SchedulerStatus, ServerMsg};
 
 use crate::backend::Backend;
 use crate::logic::actions::Tone;
@@ -81,64 +81,18 @@ pub struct SchedulesView {
     busy: HashSet<String>,
     /// The schedule whose delete is being confirmed.
     confirm_delete: Option<String>,
-    /// The host's cron jobs / scheduled tasks outside Vibe; `None` until
-    /// the daemon lists them ([`SchedulesView::set_foreign`]).
-    foreign: Option<Vec<ForeignJob>>,
+    /// The host's scheduler (whether it will fire the schedules, and if
+    /// not why: the banner) and its jobs outside Vibe; `None` until the
+    /// daemon has answered `ListForeignSchedules`.
+    scheduler: Option<(SchedulerStatus, Vec<ForeignSchedule>)>,
+    scheduler_task: Option<Task<()>>,
     foreign_open: bool,
-    /// Why schedules may not fire on this host (cron missing or not
-    /// running...), from the scheduler backend's `status()`; a banner.
-    ///
-    /// Hook for #134 (the backend and its status, not on this branch
-    /// yet): fill it with [`SchedulesView::set_backend_status`].
-    backend_warnings: Vec<String>,
-}
-
-/// A cron line or scheduled task on the host that Vibe didn't make,
-/// shown read-only under the schedules.
-///
-/// Hook for #134 (`ListForeignSchedules`, not on this branch yet): fill it
-/// with [`SchedulesView::set_foreign`] from the daemon's reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForeignJob {
-    /// When it runs, as the host says it (a cron time spec, a trigger).
-    pub when: String,
-    /// What it runs.
-    pub command: String,
-    /// Where it lives ("crontab", a Task Scheduler folder), if known.
-    pub source: Option<String>,
 }
 
 impl EventEmitter<SchedulesEvent> for SchedulesView {}
 
 impl SchedulesView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut this = Self::empty(cx);
-        // Test hook for scripts/schedules-shot.sh until the daemon reports
-        // the backend's status and the host's other jobs (#134): canned
-        // ones, debug builds only.
-        if cfg!(debug_assertions) && std::env::var_os("VIBE_SCHEDULES_SHOT_EXTRAS").is_some() {
-            this.backend_warnings = vec![
-                "cron is installed but not running: schedules won't fire on their own. \
-                 Start it with: sudo systemctl enable --now cron"
-                    .into(),
-            ];
-            this.foreign = Some(vec![
-                ForeignJob {
-                    when: "0 3 * * *".into(),
-                    command: "/usr/local/bin/backup.sh >/dev/null 2>&1".into(),
-                    source: Some("crontab".into()),
-                },
-                ForeignJob {
-                    when: "@reboot".into(),
-                    command: "tmux new -d -s jobs".into(),
-                    source: Some("crontab".into()),
-                },
-            ]);
-        }
-        this
-    }
-
-    fn empty(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             backend: None,
@@ -153,9 +107,9 @@ impl SchedulesView {
             load_task: None,
             busy: HashSet::new(),
             confirm_delete: None,
-            foreign: None,
+            scheduler: None,
+            scheduler_task: None,
             foreign_open: false,
-            backend_warnings: Vec::new(),
         }
     }
 
@@ -172,6 +126,7 @@ impl SchedulesView {
         self.busy.clear();
         if self.backend.is_none() {
             self.loaded = false;
+            self.scheduler = None;
         }
         if let Some(b) = &mut self.builder {
             b.busy = false;
@@ -183,20 +138,28 @@ impl SchedulesView {
         }
     }
 
-    /// The scheduler backend's warnings (empty: none), shown as a banner
-    /// on the panel.
-    pub fn set_backend_status(&mut self, warnings: Vec<String>, cx: &mut Context<Self>) {
-        if self.backend_warnings != warnings {
-            self.backend_warnings = warnings;
-            cx.notify();
-        }
-    }
-
-    /// The host's other cron jobs / scheduled tasks (`None`: not known,
-    /// the section hides). See [`ForeignJob`].
-    pub fn set_foreign(&mut self, jobs: Option<Vec<ForeignJob>>, cx: &mut Context<Self>) {
-        self.foreign = jobs;
-        cx.notify();
+    /// `ListForeignSchedules` again: the scheduler's status (the last sync
+    /// may have failed or worked since) and the host's other jobs. A
+    /// failure leaves the last answer (logged).
+    pub(super) fn reload_scheduler(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = &self.backend else {
+            return;
+        };
+        let fut = backend.list_foreign_schedules();
+        let token = self.generation.current();
+        self.scheduler_task = Some(cx.spawn(async move |this, cx| {
+            let result = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                match result {
+                    Ok(answer) => this.scheduler = Some(answer),
+                    Err(e) => log::warn!("listing the host's scheduler jobs: {e}"),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// The project list's projects, for the "in <project>" labels.
@@ -222,6 +185,7 @@ impl SchedulesView {
         };
         let fut = backend.list_schedules();
         let token = self.generation.current();
+        self.reload_scheduler(cx);
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = fut.await;
             let _ = this.update(cx, |this, cx| {
@@ -251,6 +215,8 @@ impl SchedulesView {
         for m in msgs {
             match m {
                 ServerMsg::Schedules(list) => {
+                    // A save or delete synced the host's scheduler.
+                    self.reload_scheduler(cx);
                     self.list = list.clone();
                     self.loaded = true;
                     self.error = None;
@@ -554,8 +520,13 @@ impl SchedulesView {
                 )
         };
         let mut body: Vec<AnyElement> = Vec::new();
-        if connected && !self.backend_warnings.is_empty() {
-            body.push(self.render_banner(cx));
+        if connected
+            && let Some(problem) = self
+                .scheduler
+                .as_ref()
+                .and_then(|(st, _)| st.problem.clone())
+        {
+            body.push(render_banner(problem, cx));
         }
         if !connected {
             body.push(note("Not connected to vibed.", cx));
@@ -812,40 +783,44 @@ impl SchedulesView {
     }
 }
 
-impl SchedulesView {
-    /// The scheduler backend's warnings: schedules may not fire.
-    fn render_banner(&self, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        h_flex()
-            .w_full()
-            .items_start()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(theme.warning.opacity(0.12))
-            .text_sm()
-            .child(
-                div().pt(px(2.)).child(
-                    Icon::new(Lucide::TriangleAlert)
-                        .small()
-                        .text_color(theme.warning),
-                ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .children(self.backend_warnings.iter().map(|w| div().child(w.clone()))),
-            )
-            .into_any_element()
-    }
+/// Why the host's scheduler won't fire the schedules.
+fn render_banner(problem: String, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(theme.warning.opacity(0.12))
+        .text_sm()
+        .child(
+            div().pt(px(2.)).child(
+                Icon::new(Lucide::TriangleAlert)
+                    .small()
+                    .text_color(theme.warning),
+            ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(sentence_case(&problem)),
+        )
+        .into_any_element()
+}
 
+impl SchedulesView {
     /// "Other cron jobs / tasks on this host": collapsed, read-only;
-    /// nothing until the daemon has listed them.
+    /// nothing until the daemon has listed them, or when the host has no
+    /// scheduler and so no jobs.
     fn render_foreign(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let jobs = self.foreign.as_ref()?;
+        let (status, jobs) = self.scheduler.as_ref()?;
+        if status.backend.is_empty() && jobs.is_empty() {
+            return None;
+        }
         let theme = cx.theme();
         let open = self.foreign_open;
         Some(
@@ -897,11 +872,12 @@ impl SchedulesView {
                                             .font_family(crate::fonts::mono())
                                             .child(j.when.clone()),
                                     )
-                                    .when_some(j.source.clone(), |el, src| {
-                                        el.child(
-                                            div().text_color(theme.muted_foreground).child(src),
-                                        )
-                                    }),
+                                    .child(div().text_color(theme.muted_foreground).child(
+                                        match &j.user {
+                                            Some(u) => format!("{} · as {u}", j.source),
+                                            None => j.source.clone(),
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
@@ -915,6 +891,16 @@ impl SchedulesView {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+/// `text` with its first letter upper-cased (the daemon's reasons start
+/// lower-case).
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 

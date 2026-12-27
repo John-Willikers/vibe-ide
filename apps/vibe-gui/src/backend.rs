@@ -26,8 +26,8 @@ use anyhow::Context as _;
 use tokio::process::Command;
 use tokio::runtime::{Handle, Runtime};
 use vibe_proto::{
-    AgentInfo, ClientMsg, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun, ScheduleTrigger,
-    ServerMsg,
+    AgentInfo, ClientMsg, ForeignSchedule, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun,
+    ScheduleTrigger, SchedulerStatus, ServerMsg,
 };
 use vibe_transport::{Client, ClientEvent, TransportError};
 
@@ -412,6 +412,22 @@ impl Backend {
         async move {
             match reply.await {
                 Ok(ServerMsg::ScheduleFired(run)) => Ok(*run),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    /// `ListForeignSchedules` (protocol 44): whether the host's scheduler
+    /// will fire the schedules, and its jobs Vibe doesn't manage.
+    pub fn list_foreign_schedules(
+        &self,
+    ) -> impl Future<Output = Result<(SchedulerStatus, Vec<ForeignSchedule>), String>> + Send + 'static
+    {
+        let reply = self.request(ClientMsg::ListForeignSchedules);
+        async move {
+            match reply.await {
+                Ok(ServerMsg::ForeignSchedules { status, entries }) => Ok((status, entries)),
                 Ok(other) => Err(unexpected(&other)),
                 Err(e) => Err(error_text(&e)),
             }

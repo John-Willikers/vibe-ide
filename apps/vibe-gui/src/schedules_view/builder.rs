@@ -294,6 +294,8 @@ impl SchedulesView {
                     Ok(list) => {
                         this.list = list;
                         this.loaded = true;
+                        // The save synced the host's scheduler.
+                        this.reload_scheduler(cx);
                         if open {
                             this.builder = None;
                         }
