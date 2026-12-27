@@ -703,6 +703,7 @@ fn client_samples() -> Vec<ClientMsg> {
                 },
                 job: Job::ClaudePrompt {
                     prompt: "Summarize the news".into(),
+                    html: true,
                 },
                 project_id: None,
                 ..schedule()
@@ -797,6 +798,7 @@ fn schedule_run(status: ScheduleRunStatus) -> ScheduleRun {
         exit_code: Some(0),
         session_id: None,
         issues: Vec::new(),
+        format: OutputFormat::Text,
     }
 }
 
@@ -1947,6 +1949,11 @@ fn server_samples() -> Vec<ServerMsg> {
                 ..schedule_run(ScheduleRunStatus::Succeeded)
             },
             ScheduleRun {
+                output: "<h2>News</h2><p>Quiet day.</p>".into(),
+                format: OutputFormat::Html,
+                ..schedule_run(ScheduleRunStatus::Succeeded)
+            },
+            ScheduleRun {
                 issues: vec![
                     FiledIssue {
                         number: 12,
@@ -2528,8 +2535,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_49() {
-    assert_eq!(PROTOCOL_VERSION, 49);
+fn protocol_version_is_50() {
+    assert_eq!(PROTOCOL_VERSION, 50);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
@@ -2624,6 +2631,43 @@ fn readiness_item_action_label() {
             .action_label,
         None
     );
+}
+
+/// A Claude prompt schedule saved before `html` existed reads with it off
+/// (it keeps its Markdown answers), and a run saved before `format` reads
+/// as `Text`; both new fields round-trip.
+#[test]
+fn claude_prompt_html_and_run_format_defaults() {
+    let old = r#"{"ClaudePrompt": {"prompt": "Summarize the news"}}"#;
+    assert_eq!(
+        serde_json::from_str::<Job>(old).unwrap(),
+        Job::ClaudePrompt {
+            prompt: "Summarize the news".into(),
+            html: false,
+        }
+    );
+    let job = Job::ClaudePrompt {
+        prompt: "p".into(),
+        html: true,
+    };
+    let text = serde_json::to_string(&job).unwrap();
+    assert_eq!(serde_json::from_str::<Job>(&text).unwrap(), job);
+    let bytes = postcard::to_stdvec(&job).unwrap();
+    assert_eq!(postcard::from_bytes::<Job>(&bytes).unwrap(), job);
+
+    let old_run = r#"{"id": "1", "schedule_id": "a1b2", "trigger": "Manual",
+        "started": 1, "finished": 2, "status": "Succeeded", "output": "done",
+        "exit_code": 0}"#;
+    let run = serde_json::from_str::<ScheduleRun>(old_run).unwrap();
+    assert_eq!(run.format, OutputFormat::Text);
+    let html = ScheduleRun {
+        format: OutputFormat::Html,
+        ..run
+    };
+    let text = serde_json::to_string(&html).unwrap();
+    assert!(text.contains("\"format\":\"Html\""), "{text}");
+    assert_eq!(serde_json::from_str::<ScheduleRun>(&text).unwrap(), html);
+    assert_eq!(OutputFormat::default(), OutputFormat::Text);
 }
 
 #[test]

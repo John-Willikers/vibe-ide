@@ -16,6 +16,10 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(e) => e.exit(),
     };
+    if args.html_demo {
+        vibe_gui::html_demo::run();
+        return ExitCode::SUCCESS;
+    }
     let target = match args.target() {
         Ok(t) => t,
         Err(e) => {

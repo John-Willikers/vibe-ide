@@ -136,6 +136,7 @@ mod tests {
                 exit_code: None,
                 session_id: None,
                 issues: Vec::new(),
+                format: vibe_proto::OutputFormat::Text,
             })
         };
         let b = group([

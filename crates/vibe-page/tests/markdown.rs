@@ -67,3 +67,22 @@ fn only_a_leading_h1_becomes_a_hero() {
     let html = from_markdown("Intro.\n\n# Later heading\n\nText.\n");
     assert!(!html.contains("v-hero"), "{html}");
 }
+
+/// Weekly numbers (dates, then week labels) become line charts that open
+/// on the table.
+#[test]
+fn chart_weekly() {
+    snapshot("chart-weekly");
+}
+
+/// Categories with currency and percent columns become a bar chart.
+#[test]
+fn chart_bar() {
+    snapshot("chart-bar");
+}
+
+/// Tables that aren't clearly charts stay plain tables.
+#[test]
+fn chart_unclear() {
+    snapshot("chart-unclear");
+}

@@ -13,6 +13,14 @@ path = "src/lib.rs"
 name = "vibe-gui"
 path = "src/main.rs"
 
+[features]
+default = ["webview"]
+# The HTML viewer's embedded webview (html_view.rs). Without it the viewer
+# only offers "Open in browser". Linux builds need libwebkit2gtk-4.1-dev
+# (Ubuntu 22.04+, Debian 12+); turn it off with --no-default-features
+# where that isn't available (e.g. Ubuntu 20.04, which ships only 4.0).
+webview = ["dep:gpui-webview", "dep:wry"]
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
@@ -45,6 +53,8 @@ gpui-component = { workspace = true, features = [
     "tree-sitter-yaml",
 ] }
 gpui-kit-assets.workspace = true
+gpui-webview = { workspace = true, optional = true }
+wry = { workspace = true, optional = true }
 # Image diffs: sniff format and size before gpui decodes (same versions as gpui's).
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 log.workspace = true

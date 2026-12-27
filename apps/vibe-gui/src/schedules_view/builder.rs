@@ -91,7 +91,15 @@ impl Builder {
                 return Err("Write what Claude should look for and file.".into());
             }
             JobKind::Issues => Job::FileIssues { prompt: body },
-            JobKind::Claude => Job::ClaudePrompt { prompt: body },
+            JobKind::Claude => Job::ClaudePrompt {
+                prompt: body,
+                // A new one answers as a page; an edit keeps what it had
+                // (the checkbox comes with the page view).
+                html: match self.editing.as_ref().map(|s| &s.job) {
+                    Some(Job::ClaudePrompt { html, .. }) => *html,
+                    _ => true,
+                },
+            },
             JobKind::Session => Job::StartSession {
                 prompt: body,
                 // An edit keeps the agent it had (the builder has no field).
@@ -155,7 +163,7 @@ impl SchedulesView {
         let (name_v, kind, body_v, form) = match &editing {
             Some(s) => {
                 let (kind, body) = match &s.job {
-                    Job::ClaudePrompt { prompt } => (JobKind::Claude, prompt.clone()),
+                    Job::ClaudePrompt { prompt, .. } => (JobKind::Claude, prompt.clone()),
                     Job::Shell { command, .. } => (JobKind::Shell, command.clone()),
                     Job::StartSession { prompt, .. } => (JobKind::Session, prompt.clone()),
                     Job::FileIssues { prompt } => (JobKind::Issues, prompt.clone()),
