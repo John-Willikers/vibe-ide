@@ -13,13 +13,15 @@
 //!   files offers a new session from it instead, with the file open.
 //! - "Send to chat" / "Send to console" hand the selection (with its
 //!   path and lines) to the selected session.
+//! - Markdown files have "Page" / "Source": the page is the buffer through
+//!   the page kit ([`files::markdown_page`]) in an [`HtmlView`].
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Copy, Cut, Editor, EditorState, InputEvent, Paste, SelectAll},
@@ -31,8 +33,10 @@ use vibe_proto::{ClientMsg, ErrorCode, FileScope, ServerMsg, ViewMode};
 
 use crate::backend::error_text;
 use crate::diff_view::{ImageSource, tone_color};
+use crate::html_view::HtmlView;
 use crate::logic::editor as edit;
 use crate::logic::files::{self, Preview};
+use gpui_kit_assets::IconName as Lucide;
 
 use super::center::{Center, DiskChange, FileBody, FileKey, FileView};
 use super::dialogs::{Dialog, MasterDialog, UnsavedDialog};
@@ -87,7 +91,9 @@ impl Workspace {
             window.push_notification(Notification::error("Not connected to vibed."), cx);
             return;
         }
-        self.open_files.push(FileView::new(key.clone()));
+        let mut fv = FileView::new(key.clone());
+        fv.show_page = self.page_modes.shows_page(&key.path);
+        self.open_files.push(fv);
         self.center = Center::File(key.clone());
         cx.notify();
         self.load_file(key, window, cx);
@@ -166,6 +172,7 @@ impl Workspace {
                     fv.disk_change = None;
                     fv._sub = sub;
                 }
+                this.refresh_page(&key, window, cx);
                 if focus && matches!(&this.center, Center::File(k) if k == &key) {
                     this.focus_editor(&key, window, cx);
                 }
@@ -175,9 +182,60 @@ impl Workspace {
         .detach();
     }
 
+    /// "Page" (`true`) or "Source" for a Markdown file: the page shows the
+    /// buffer as it is now (unsaved edits too).
+    fn set_page_view(
+        &mut self,
+        key: &FileKey,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fv) = self.file_view_mut(key) else {
+            return;
+        };
+        if fv.show_page == show {
+            return;
+        }
+        fv.show_page = show;
+        self.page_modes.set(&key.path, show);
+        if show {
+            self.refresh_page(key, window, cx);
+        } else {
+            self.focus_editor(key, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Render a Markdown file's page from its buffer, when it shows one
+    /// (built here the first time).
+    fn refresh_page(&mut self, key: &FileKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FileView {
+            body: FileBody::Text(editor),
+            show_page: true,
+            page,
+            ..
+        }) = self.file_view(key)
+        else {
+            return;
+        };
+        let text = editor.read(cx).value();
+        let html = files::markdown_page(&text, &crate::html_view::theme_from(cx.theme()));
+        match page.clone() {
+            Some(page) => page.update(cx, |p, cx| p.set_html(&html, cx)),
+            None => {
+                let page = cx.new(|cx| HtmlView::new(&html, window, cx));
+                if let Some(fv) = self.file_view_mut(key) {
+                    fv.page = Some(page);
+                }
+            }
+        }
+    }
+
     fn focus_editor(&self, key: &FileKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(FileView {
             body: FileBody::Text(editor),
+            show_page: false,
             ..
         }) = self.file_view(key)
         {
@@ -688,6 +746,8 @@ impl Workspace {
         };
         let read_only = fv.read_only();
         let is_text = matches!(fv.body, FileBody::Text(_));
+        let has_page = is_text && files::is_markdown(&key.path);
+        let page = fv.page.clone().filter(|_| has_page && fv.show_page);
         let k_save = key.clone();
         let info = h_flex()
             .flex_shrink_0()
@@ -720,6 +780,41 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap_1()
+                    .when(has_page, |el| {
+                        let (k_page, k_source) = (key.clone(), key.clone());
+                        el.child(
+                            Button::new("md-page")
+                                .ghost()
+                                .xsmall()
+                                .label("Page")
+                                .selected(page.is_some())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_page_view(&k_page, true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("md-source")
+                                .ghost()
+                                .xsmall()
+                                .label("Source")
+                                .selected(page.is_none())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_page_view(&k_source, false, window, cx)
+                                })),
+                        )
+                    })
+                    .when_some(page.clone(), |el, page| {
+                        el.child(
+                            Button::new("md-page-browser")
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::ExternalLink)
+                                .label("Open in browser")
+                                .on_click(move |_, _, cx| {
+                                    page.update(cx, |p, cx| p.open_in_browser(cx))
+                                }),
+                        )
+                    })
                     .when(read_only, |el| {
                         let path = key.path.clone();
                         el.child(
@@ -820,6 +915,9 @@ impl Workspace {
                 .child(Spinner::new().small())
                 .child("Loading…")
                 .into_any_element(),
+            FileBody::Text(_) if page.is_some() => {
+                div().size_full().children(page).into_any_element()
+            }
             FileBody::Text(editor) => {
                 let path = key.path.clone();
                 div()

@@ -126,3 +126,45 @@ fn external_links_get_noopener() {
     assert!(out.contains(r#"rel="noopener noreferrer""#), "{out}");
     assert!(!out.contains("target"), "{out}");
 }
+
+#[test]
+fn component_links_only_keep_safe_urls() {
+    for tag in ["v-card", "v-button"] {
+        for href in [
+            "javascript:alert(1)",
+            " JaVaScRiPt:alert(1)",
+            "jav&#x09;ascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:x",
+        ] {
+            let out = sanitize(&format!(r#"<{tag} href="{href}">x</{tag}>"#));
+            assert!(!out.contains("href"), "{tag} {href} -> {out}");
+            assert!(out.contains(&format!("<{tag}>x</{tag}>")), "{out}");
+        }
+        let ok = sanitize(&format!(r#"<{tag} href="https://example.com">x</{tag}>"#));
+        assert!(ok.contains(r#"href="https://example.com""#), "{ok}");
+    }
+}
+
+#[test]
+fn component_vocabulary_survives() {
+    let src = r#"<v-hero title="T" eyebrow="E" tone="ok" size="lg">s</v-hero><v-stats><v-stat label="L" value="1" unit="ms" delta="-2%" invert icon="clock"></v-stat></v-stats><v-checklist><li done>a</li></v-checklist><v-filter for="g"></v-filter><v-grid cols="3" id="g"><v-card data-tag="x">c</v-card></v-grid><pre data-lines data-highlight="1-2"><code class="language-rust">x</code></pre>"#;
+    let out = sanitize(src);
+    for keep in [
+        r#"eyebrow="E""#,
+        r#"size="lg""#,
+        r#"delta="-2%""#,
+        "invert",
+        r#"<li done="">"#,
+        r#"for="g""#,
+        r#"cols="3""#,
+        r#"data-tag="x""#,
+        r#"data-highlight="1-2""#,
+        r#"class="language-rust""#,
+    ] {
+        assert!(out.contains(keep), "{keep} missing from {out}");
+    }
+    // Component attributes stay on the tags that take them.
+    let out = sanitize(r#"<p eyebrow="x" cols="2" for="y">p</p>"#);
+    assert_eq!(out, "<p>p</p>");
+}

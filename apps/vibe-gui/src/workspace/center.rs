@@ -21,6 +21,7 @@ use crate::chat::AgentsView;
 use crate::diff_view::{
     self, DiffTarget, DiffView, DiffViewEvent, ImageSource, ImageView, ImageViewEvent,
 };
+use crate::html_view::HtmlView;
 use crate::plan_tab::PlanTabView;
 
 use super::Workspace;
@@ -62,6 +63,11 @@ pub(super) struct FileView {
     /// Changed on disk while the buffer was dirty: the editor shows a bar.
     pub(super) disk_change: Option<DiskChange>,
     pub(super) _sub: Option<Subscription>,
+    /// A Markdown file shown as a kit page ("Page") instead of the editor
+    /// ("Source").
+    pub(super) show_page: bool,
+    /// The page, built the first time "Page" is picked.
+    pub(super) page: Option<Entity<HtmlView>>,
 }
 
 impl FileView {
@@ -75,6 +81,8 @@ impl FileView {
             saving: false,
             disk_change: None,
             _sub: None,
+            show_page: false,
+            page: None,
         }
     }
 
