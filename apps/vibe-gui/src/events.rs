@@ -39,6 +39,26 @@ pub struct EventBatch {
     pub disconnected: bool,
 }
 
+impl EventBatch {
+    /// The daemon pushes the Schedules panel follows, in order: saved or
+    /// deleted schedules, and runs starting and finishing (protocol 43).
+    /// They go to the panel whatever screen is showing, so a finished run
+    /// still toasts from a workspace.
+    pub fn schedule_msgs(&self) -> impl Iterator<Item = &ServerMsg> {
+        self.server.iter().filter(|m| is_schedule_msg(m))
+    }
+}
+
+/// True for a daemon push about schedules ([`EventBatch::schedule_msgs`]).
+pub fn is_schedule_msg(m: &ServerMsg) -> bool {
+    matches!(
+        m,
+        ServerMsg::Schedules(_)
+            | ServerMsg::ScheduleRunStarted(_)
+            | ServerMsg::ScheduleRunFinished(_)
+    )
+}
+
 /// Group `events` (in arrival order) into an [`EventBatch`].
 pub fn group(events: impl IntoIterator<Item = ClientEvent>) -> EventBatch {
     let mut batch = EventBatch::default();
@@ -99,5 +119,38 @@ mod tests {
         assert!(b.disconnected);
         assert_eq!(b.pty[&1].len(), 1);
         assert!(group([]).pty.is_empty());
+    }
+
+    #[test]
+    fn schedule_pushes_are_picked_out_in_order() {
+        use vibe_proto::{ScheduleRun, ScheduleRunStatus, ScheduleTrigger};
+        let run = |status| {
+            Box::new(ScheduleRun {
+                id: "1".into(),
+                schedule_id: "s".into(),
+                trigger: ScheduleTrigger::Manual,
+                started: 0,
+                finished: None,
+                status,
+                output: String::new(),
+                exit_code: None,
+            })
+        };
+        let b = group([
+            ClientEvent::Server(ServerMsg::ScheduleRunStarted(run(
+                ScheduleRunStatus::Running,
+            ))),
+            ClientEvent::Server(ServerMsg::Pong),
+            ClientEvent::Server(ServerMsg::Schedules(Vec::new())),
+            ClientEvent::Server(ServerMsg::ScheduleRunFinished(run(
+                ScheduleRunStatus::Succeeded,
+            ))),
+        ]);
+        let picked: Vec<_> = b.schedule_msgs().collect();
+        assert_eq!(picked.len(), 3);
+        assert!(matches!(picked[0], ServerMsg::ScheduleRunStarted(_)));
+        assert!(matches!(picked[1], ServerMsg::Schedules(_)));
+        assert!(matches!(picked[2], ServerMsg::ScheduleRunFinished(_)));
+        assert!(!is_schedule_msg(&ServerMsg::Pong));
     }
 }
