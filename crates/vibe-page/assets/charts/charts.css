@@ -16,6 +16,10 @@ v-chart > :last-child { margin-bottom: 0; }
 .v-chart-data > .v-table-wrap { margin: 0; }
 .v-chart-data[hidden], .v-chart-figure[hidden] { display: none; }
 
+/* A table the chart couldn't read stays a table, with a muted note. */
+.v-chart-note { margin: .45rem 0 0; font-size: .8rem; color: var(--v-muted); }
+.v-chart-note::before { content: "\24D8"; margin-right: .35rem; }
+
 /* Palette: series n gets .v-sn, which sets --c. */
 .v-s0 { --c: var(--v-accent); }
 .v-s1 { --c: var(--v-ok); }

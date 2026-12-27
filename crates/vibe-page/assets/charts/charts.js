@@ -1028,7 +1028,10 @@
     while (chart.firstChild) data.appendChild(chart.firstChild);
     if (title) html('div', 'v-chart-title', title, chart);
     if (parsed.error) {
+      // Bad data: the plain table, with a short note saying why.
+      chart.classList.add('v-chart-failed');
       chart.appendChild(data);
+      html('p', 'v-chart-note', 'No chart: ' + parsed.error + '.', chart);
       return;
     }
     st.fmt = formatFor(chart.getAttribute('unit'), parsed);
