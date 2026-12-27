@@ -855,4 +855,58 @@ mod tests {
             "File issues"
         );
     }
+
+    #[test]
+    fn html_runs_preview_as_text_and_show_as_a_page() {
+        let fragment = "<h1>CI this week</h1>\n<p><strong>41</strong> runs, 2 failed.</p>\n\
+                        <table><tr><th>Workflow</th><th>Runs</th></tr>\
+                        <tr><td>build</td><td>18</td></tr></table>";
+        let mut r = run("a", "1", ScheduleRunStatus::Succeeded, 100);
+        r.output = fragment.into();
+        r.format = OutputFormat::Html;
+        // The card reads the page's words, never its tags.
+        let (lines, more) = run_preview(&r, 3);
+        assert_eq!(lines[0], "CI this week");
+        assert!(lines[1].contains("41 runs, 2 failed."), "{lines:?}");
+        assert!(
+            lines[2].contains("Workflow") && lines[2].contains("Runs"),
+            "{lines:?}"
+        );
+        assert!(more);
+        assert!(lines.iter().all(|l| !l.contains('<')), "{lines:?}");
+        assert!(shows_page(&r));
+
+        // The same output marked Text (an old run, or a long Html run the
+        // daemon already cut to its preview) stays as it is.
+        r.format = OutputFormat::Text;
+        let (lines, _) = run_preview(&r, 2);
+        assert_eq!(lines[0], "<h1>CI this week</h1>");
+        assert!(!shows_page(&r));
+        assert_eq!(run_preview(&r, 4), output_preview(fragment, 4));
+
+        // An empty Html run (still running) has no page to show.
+        r.format = OutputFormat::Html;
+        r.output = "  \n".into();
+        assert!(!shows_page(&r));
+        assert_eq!(run_preview(&r, 4), (Vec::<String>::new(), false));
+    }
+
+    #[test]
+    fn answer_as_a_page_is_on_for_new_schedules_and_kept_on_edits() {
+        let prompt = || "p".to_string();
+        assert!(answer_as_page_default(None));
+        assert!(answer_as_page_default(Some(&Job::ClaudePrompt {
+            prompt: prompt(),
+            html: true
+        })));
+        assert!(!answer_as_page_default(Some(&Job::ClaudePrompt {
+            prompt: prompt(),
+            html: false
+        })));
+        // A shell job turned into a Claude prompt starts checked.
+        assert!(answer_as_page_default(Some(&Job::Shell {
+            command: prompt(),
+            cwd: None
+        })));
+    }
 }
