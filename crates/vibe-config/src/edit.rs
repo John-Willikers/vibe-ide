@@ -692,9 +692,7 @@ args = ["--yes"]
             n.ntfy.server = server.into();
             assert!(save_notifications(&out, &n).is_err(), "{topic} {server}");
         }
-        assert!(
-            Config::parse(Path::new("/s"), "[notifications.ntfy]\ntopic = \"a b\"").is_err()
-        );
+        assert!(Config::parse(Path::new("/s"), "[notifications.ntfy]\ntopic = \"a b\"").is_err());
     }
 
     #[test]

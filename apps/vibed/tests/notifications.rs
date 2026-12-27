@@ -406,3 +406,189 @@ async fn muted_projects_post_nothing_and_unmuted_ones_do() {
 
     daemon.shutdown().await;
 }
+
+/// One request the mock ntfy server got: path, headers, body.
+#[derive(Debug, Clone)]
+struct Posted {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Posted {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+type Inbox = std::sync::Arc<std::sync::Mutex<Vec<Posted>>>;
+
+/// A local stand-in for ntfy.sh: answers every POST with 200.
+fn mock_ntfy() -> (String, Inbox) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let inbox: Inbox = Default::default();
+    let log = inbox.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut headers = Vec::new();
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                let h = h.trim_end();
+                if h.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    headers.push((k.trim().to_string(), v.trim().to_string()));
+                }
+            }
+            let len: usize = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            log.lock().unwrap().push(Posted {
+                path,
+                headers,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+        }
+    });
+    (url, inbox)
+}
+
+/// Wait until the mock has `n` posts.
+async fn inbox(inbox: &Inbox, n: usize) -> Vec<Posted> {
+    let deadline = Instant::now() + T;
+    loop {
+        let got = inbox.lock().unwrap().clone();
+        if got.len() >= n {
+            return got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {} posts: {got:#?}",
+            got.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn notify_settings(c: &Client) -> vibe_proto::NotifySettings {
+    match c.request(ClientMsg::GetNotifySettings).await.unwrap() {
+        ServerMsg::NotifySettings(s) => *s,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn set_notify_settings(
+    c: &Client,
+    s: vibe_proto::NotifySettings,
+) -> vibe_proto::NotifySettings {
+    match c
+        .request(ClientMsg::SetNotifySettings(Box::new(s)))
+        .await
+        .unwrap()
+    {
+        ServerMsg::NotifySettings(s) => *s,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_push_posts_to_the_one_topic() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, ev) = daemon.client().await;
+    let mut w = Watch {
+        ev,
+        sessions: Vec::new(),
+        output: String::new(),
+        posted: Vec::new(),
+    };
+    let (url, posts) = mock_ntfy();
+
+    // Off: the test says so.
+    let r = c.request(ClientMsg::SendTestNotification).await;
+    assert!(r.is_err(), "{r:?}");
+
+    // On without a topic: the daemon picks a long random one.
+    let mut s = notify_settings(&c).await;
+    assert!(!s.phone.enabled && s.phone.topic.is_none());
+    s.phone.enabled = true;
+    s.phone.server = url.clone();
+    let s = set_notify_settings(&c, s).await;
+    let topic = s.phone.topic.clone().unwrap();
+    assert!(topic.starts_with("vibe-") && topic.len() == 29, "{topic}");
+    let config = std::fs::read_to_string(dirs.state().join("config.toml")).unwrap();
+    assert!(config.contains(&format!("topic = \"{topic}\"")), "{config}");
+
+    // Send test: one post, now.
+    let r = c.request(ClientMsg::SendTestNotification).await.unwrap();
+    let ServerMsg::NotifySettings(after) = r else {
+        panic!("{r:?}")
+    };
+    assert!(after.phone_status.last_sent_at.is_some());
+    let got = inbox(&posts, 1).await;
+    assert_eq!(got[0].path, format!("/{topic}"));
+
+    // A muted project's turn reaches nothing; an unmuted one's the phone,
+    // tagged with the project.
+    let quiet = session(&c, "quiet-app").await;
+    let loud = session(&c, "loud-app").await;
+    w.ready(2).await;
+    for s in [&quiet, &loud] {
+        let wt = Path::new(&s.worktree_path);
+        send_line(
+            &c,
+            &s.id,
+            &hook("SessionStart", wt, json!({"source": "startup"})),
+        )
+        .await;
+        w.status(&s.id, SessionStatus::Idle).await;
+    }
+    turn(&c, &mut w, &quiet).await;
+    turn(&c, &mut w, &loud).await;
+    w.posted(1).await;
+    let got = inbox(&posts, 2).await;
+    let done = &got[1];
+    assert_eq!(done.path, format!("/{topic}"));
+    assert_eq!(done.body, "Finished its turn");
+    assert_eq!(done.header("Priority"), Some("3"));
+    let tags = done.header("Tags").unwrap();
+    assert!(
+        tags.contains("loud-app") && tags.ends_with("white_check_mark"),
+        "{tags}"
+    );
+    // Nothing else came (the muted turn finished first).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(posts.lock().unwrap().len(), 2);
+
+    // Off keeps the topic; the phone gets nothing more.
+    let mut s = notify_settings(&c).await;
+    s.phone.enabled = false;
+    let s = set_notify_settings(&c, s).await;
+    assert_eq!(s.phone.topic.as_deref(), Some(topic.as_str()));
+    turn(&c, &mut w, &loud).await;
+    w.posted(2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(posts.lock().unwrap().len(), 2);
+
+    daemon.shutdown().await;
+}

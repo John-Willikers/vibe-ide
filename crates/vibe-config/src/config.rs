@@ -159,7 +159,10 @@ pub fn valid_ntfy_server(server: &str) -> bool {
 /// What's wrong with `[notifications.ntfy]`, if anything.
 pub fn check_ntfy(n: &NtfyConfig) -> std::result::Result<(), String> {
     if !valid_ntfy_server(&n.server) {
-        return Err(format!("ntfy server {:?} is not an http(s):// URL", n.server));
+        return Err(format!(
+            "ntfy server {:?} is not an http(s):// URL",
+            n.server
+        ));
     }
     if let Some(t) = &n.topic
         && !valid_ntfy_topic(t.trim())

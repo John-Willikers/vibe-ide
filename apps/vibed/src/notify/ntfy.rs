@@ -135,7 +135,11 @@ pub(crate) fn message(n: &Notification, project: Option<&str>, ctx: &RedactCtx) 
     Message {
         title,
         // ntfy shows "triggered" for an empty message.
-        body: if body.is_empty() { kind_label(n.kind) } else { body },
+        body: if body.is_empty() {
+            kind_label(n.kind)
+        } else {
+            body
+        },
         tags,
         priority: priority(n.priority),
         click,
@@ -232,7 +236,12 @@ pub(crate) fn post(agent: &ureq::Agent, target: &NtfyTarget, msg: &Message) -> R
     if let Some(click) = &msg.click {
         req = req.header("Click", header_value(click));
     }
-    if let Some(token) = target.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(token) = target
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         req = req.header("Authorization", format!("Bearer {token}"));
     }
     let mut resp = req
@@ -258,9 +267,15 @@ pub(crate) fn post(agent: &ureq::Agent, target: &NtfyTarget, msg: &Message) -> R
 /// A client error that a retry won't fix (bad topic, wrong token), as
 /// opposed to the network or the server being down (and 429: too many).
 fn permanent(err: &str) -> bool {
-    [" answered 400", " answered 401", " answered 403", " answered 404", " answered 413"]
-        .iter()
-        .any(|c| err.contains(c))
+    [
+        " answered 400",
+        " answered 401",
+        " answered 403",
+        " answered 404",
+        " answered 413",
+    ]
+    .iter()
+    .any(|c| err.contains(c))
 }
 
 /// How phone delivery has gone.
@@ -665,7 +680,11 @@ pub(crate) mod tests {
         );
         n.title = "deploy for harlan@example.com".into();
         let m = message(&n, None, &ctx);
-        assert!(!m.body.contains("ghp_") && !m.body.contains("/home/harlan"), "{}", m.body);
+        assert!(
+            !m.body.contains("ghp_") && !m.body.contains("/home/harlan"),
+            "{}",
+            m.body
+        );
         assert!(m.body.chars().count() <= MAX_BODY + 1, "{}", m.body.len());
         assert!(m.body.ends_with('…'));
         assert!(!m.title.contains("example.com"), "{}", m.title);

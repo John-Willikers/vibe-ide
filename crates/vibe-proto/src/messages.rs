@@ -972,6 +972,13 @@ pub enum ClientMsg {
         project_id: String,
         muted: bool,
     },
+    // ---- Phone push (protocol 44) ----
+    /// Post a test notification to the phone channel now, once, past the
+    /// mute rules (and not recorded in the feed). Replies
+    /// [`ServerMsg::NotifySettings`] (its `phone_status` updated) when it
+    /// went through; an error saying why when it didn't (`InvalidRequest`
+    /// while phone push is off, `Io` when the post failed).
+    SendTestNotification,
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.

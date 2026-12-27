@@ -184,8 +184,7 @@ pub(crate) fn settings_from_config(c: &NotificationsConfig) -> NotifySettings {
 /// A fresh topic: `vibe-` and 24 random URL-safe chars (144 bits), too
 /// long to guess.
 pub(crate) fn generate_topic() -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
     // A v4 UUID's bytes are random except the version (6) and variant (8).
     let bytes: Vec<u8> = (0..2)
         .flat_map(|_| {
@@ -207,7 +206,11 @@ pub(crate) fn generate_topic() -> String {
 
 /// The ntfy target `s` posts to (`None`: phone push off).
 pub(crate) fn ntfy_target(s: &PhoneSettings) -> Option<ntfy::NtfyTarget> {
-    let topic = s.topic.as_deref().map(str::trim).filter(|t| !t.is_empty())?;
+    let topic = s
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())?;
     s.enabled.then(|| ntfy::NtfyTarget {
         server: s.server.trim().to_string(),
         topic: topic.to_string(),
@@ -286,6 +289,15 @@ pub(crate) fn save_settings(
     let stored = settings_from_config(&config.notifications);
     state.notify.set_settings(stored.clone());
     Ok(stored)
+}
+
+/// Why `SendTestNotification` didn't go through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TestError {
+    /// Phone push is off (or has no topic).
+    Off,
+    /// The post failed: why.
+    Failed(String),
 }
 
 /// The feed file in the daemon's state dir.
@@ -678,6 +690,41 @@ impl Hub {
         lock(&self.feed).snapshot()
     }
 
+    /// `SendTestNotification`: one post to each phone channel, now, past
+    /// the rules (and not recorded).
+    pub fn send_test(&self) -> Result<(), TestError> {
+        if ntfy_target(&lock(&self.settings).phone).is_none() {
+            return Err(TestError::Off);
+        }
+        let n = Notification {
+            id: uuid::Uuid::new_v4().to_string(),
+            at: vibe_plan::now(),
+            host: self.host.clone(),
+            project_id: None,
+            kind: NotifyKind::SessionDone,
+            title: "Test notification".into(),
+            body: format!(
+                "Phone push from {} works. Every host set to this topic posts here.",
+                self.host
+            ),
+            link: None,
+            priority: NotifyPriority::Normal,
+            read: false,
+        };
+        let phones: Vec<_> = lock(&self.channels)
+            .iter()
+            .filter(|c| c.channel() == NotifyChannel::Phone)
+            .cloned()
+            .collect();
+        if phones.is_empty() {
+            return Err(TestError::Off);
+        }
+        for c in phones {
+            c.send_now(&n).map_err(TestError::Failed)?;
+        }
+        Ok(())
+    }
+
     /// `MarkNotificationsRead`.
     pub fn mark_read(&self, ids: &[String]) -> NotificationFeed {
         let mut feed = lock(&self.feed);
@@ -869,6 +916,45 @@ mod tests {
         assert!(a.starts_with("vibe-"), "{a}");
         assert_eq!(a.len(), 5 + 24, "{a}");
         assert!(vibe_config::valid_ntfy_topic(&a), "{a}");
+    }
+
+    #[test]
+    fn send_test_posts_once_past_the_rules() {
+        let (url, seen) = ntfy::tests::mock(vec![200, 500]);
+        let mut s = NotifySettings {
+            enabled: false,
+            ..NotifySettings::default()
+        };
+        let hub = Hub::new("box".into(), s.clone(), None);
+        let names: ntfy::Names = Arc::new(|_: &str| None);
+        hub.add_channel(Arc::new(ntfy::NtfyChannel::with_backoff(
+            hub.delivery(),
+            names,
+            vec![],
+        )));
+        assert_eq!(hub.send_test(), Err(TestError::Off));
+        s.phone = PhoneSettings {
+            enabled: true,
+            server: url,
+            topic: Some("vibe-t".into()),
+            token: None,
+        };
+        hub.set_settings(s);
+        // The host's notifications are off: the test still goes.
+        hub.send_test().unwrap();
+        let got = lock(&seen).clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, "/vibe-t");
+        assert!(got[0].body.contains("box"), "{}", got[0].body);
+        assert!(hub.feed().items.is_empty(), "not recorded");
+        assert!(hub.settings().phone_status.last_sent_at.is_some());
+        // A failure says why, once (no retries), and is kept.
+        let Err(TestError::Failed(why)) = hub.send_test() else {
+            panic!("should fail");
+        };
+        assert!(why.contains("500"), "{why}");
+        assert_eq!(lock(&seen).len(), 2);
+        assert_eq!(hub.settings().phone_status.last_error, Some(why));
     }
 
     #[test]

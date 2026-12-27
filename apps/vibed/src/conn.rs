@@ -1473,6 +1473,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 crate::notify::save_settings(state, settings).map_err(Fail::from)?,
             ))
         }
+        ClientMsg::SendTestNotification => {
+            state.notify.send_test().map_err(|e| match e {
+                crate::notify::TestError::Off => Fail::new(
+                    ErrorCode::InvalidRequest,
+                    "phone push is off on this host: turn it on first",
+                ),
+                crate::notify::TestError::Failed(why) => Fail::new(ErrorCode::Io, why),
+            })?;
+            ServerMsg::NotifySettings(Box::new(state.notify.settings()))
+        }
         unsupported => {
             return Err(Fail::new(
                 ErrorCode::NotImplemented,

@@ -698,6 +698,7 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "p".into(),
             muted: true,
         },
+        ClientMsg::SendTestNotification,
     ]
 }
 
