@@ -1,6 +1,6 @@
 //! The Run view, GUI-free: what its status line says, which target the
 //! ▶ button runs, where client artifacts go, and the message **Send to
-//! agent** pastes into the chat.
+//! agent** pastes into the chat; the Run view's header and Run button dot.
 //!
 //! A session's run lives on the daemon ([`RunInfo`]); for client targets
 //! the app then downloads the artifacts and runs the program here
@@ -837,5 +837,38 @@ mod tests {
         let mut off = mine.clone();
         off.disabled = Some("no docker".into());
         assert_eq!(ask_agent(Some(&off)), None);
+    }
+
+    #[test]
+    fn project_header_names_the_main_checkout_and_its_branch() {
+        let p = RunScope::project("demo");
+        assert_eq!(
+            scope_header(&p, Some("master")).as_deref(),
+            Some("Main checkout (master)")
+        );
+        assert_eq!(scope_header(&p, None).as_deref(), Some("Main checkout"));
+        // A blank branch is no branch.
+        assert_eq!(
+            scope_header(&p, Some("  ")).as_deref(),
+            Some("Main checkout")
+        );
+        assert_eq!(scope_header(&RunScope::session("s"), Some("vibe/x")), None);
+    }
+
+    #[test]
+    fn only_a_session_has_an_agent() {
+        assert!(has_agent(&RunScope::session("s")));
+        assert!(!has_agent(&RunScope::project("demo")));
+        assert!(idle_hint(&RunScope::project("demo")).contains("main checkout"));
+        assert!(idle_hint(&RunScope::session("s")).contains("session"));
+    }
+
+    #[test]
+    fn button_dot_is_green_while_live_red_after_a_failure() {
+        assert_eq!(button_dot(true, Tone::Busy), Some(Tone::Good));
+        assert_eq!(button_dot(true, Tone::Bad), Some(Tone::Good));
+        assert_eq!(button_dot(false, Tone::Bad), Some(Tone::Bad));
+        assert_eq!(button_dot(false, Tone::Muted), None);
+        assert_eq!(button_dot(false, Tone::Good), None);
     }
 }
