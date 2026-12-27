@@ -56,7 +56,7 @@ use vibe_proto::{
 
 use crate::actions_view::ActionsView;
 use crate::backend::{Backend, error_text};
-use crate::logic::agents::{self, Attention};
+use crate::logic::agents;
 use crate::logic::explorer::ExplorerTree;
 use crate::logic::sessions::{SessionNumbers, UpdateClock};
 use crate::logic::{self, Debounce, Generation};
@@ -74,8 +74,6 @@ use sessions::SessionAction;
 
 /// Delay before the second `ListSessions` after a reconnect.
 const RESYNC_AFTER_RECONNECT: Duration = Duration::from_millis(1500);
-/// After a Console ⇄ Chat switch, no attention toasts for this long.
-const SWITCH_QUIET: Duration = Duration::from_secs(6);
 pub(crate) use crate::fonts::mono;
 
 /// Emitted to the app shell.
@@ -141,12 +139,6 @@ pub struct Workspace {
     /// This project's ended sessions, newest first.
     archived: Vec<ArchivedSession>,
     archived_open: bool,
-    /// The agent's latest notification text per session (e.g. "Claude
-    /// needs your permission to use Bash"), for the attention toast.
-    notices: HashMap<String, String>,
-    /// When the user last switched a session's view (Console ⇄ Chat): the
-    /// status changes that follow (the old agent stopping) are no news.
-    view_switched: HashMap<String, std::time::Instant>,
     /// What the GUI saw of each session's changed files (for the file
     /// tab order); dropped when the session ends.
     file_tabs: HashMap<String, FileTabs>,
@@ -176,11 +168,10 @@ pub struct Workspace {
     follow: HashMap<String, logic::follow::Follow>,
     /// Follow's debounce timer per session.
     follow_timers: HashMap<String, Task<()>>,
+    /// A session to show once the list has it (a notification clicked
+    /// before the workspace loaded its sessions).
+    pending_reveal: Option<String>,
 }
-
-/// Marker type keying the per-session attention toasts (a newer one
-/// replaces the older).
-struct AttentionToast;
 
 /// Id type of the background sub-agent toasts (one per session).
 struct SubagentToast;
@@ -239,6 +230,10 @@ impl Workspace {
         .detach();
         // The header's running badge follows the view.
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
+        // ...and its mute toggle the host's rules.
+        if let Some(c) = crate::notify::NotifyCenter::global(cx) {
+            cx.observe(&c, |_, _, cx| cx.notify()).detach();
+        }
         let mut ws = Self {
             window: window.window_handle(),
             host: welcome.host.clone(),
@@ -273,8 +268,6 @@ impl Workspace {
             known_prs: HashMap::new(),
             archived: Vec::new(),
             archived_open: false,
-            notices: HashMap::new(),
-            view_switched: HashMap::new(),
             file_tabs: HashMap::new(),
             file_tabs_scroll: gpui::ScrollHandle::new(),
             file_tabs_menu: false,
@@ -290,6 +283,7 @@ impl Workspace {
             actions,
             follow: HashMap::new(),
             follow_timers: HashMap::new(),
+            pending_reveal: None,
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -407,12 +401,6 @@ impl Workspace {
                     self.apply_session(info.clone(), Source::Push, cx)
                 }
                 ServerMsg::Sessions(list) => self.replace_sessions(list.clone(), Source::Push, cx),
-                ServerMsg::AgentEvent {
-                    session_id,
-                    event: AgentEvent::Notification { message, .. },
-                } => {
-                    self.notices.insert(session_id.clone(), message.clone());
-                }
                 // A background sub-agent finished; foreground ones finish
                 // inside a turn and don't toast.
                 ServerMsg::AgentEvent {
@@ -515,17 +503,6 @@ impl Workspace {
         for id in gone {
             self.forget_session(&id, cx);
         }
-        let changes: Vec<(String, Option<SessionStatus>)> = self
-            .sessions
-            .iter()
-            .map(|s| {
-                let before = prev.iter().find(|p| p.id == s.id).map(|p| p.status.clone());
-                (s.id.clone(), before)
-            })
-            .collect();
-        for (id, before) in changes {
-            self.check_attention(&id, before.as_ref(), cx);
-        }
         // Refresh the explorer of sessions whose changed files moved.
         let moved: Vec<String> = self
             .sessions
@@ -542,6 +519,7 @@ impl Workspace {
         for id in ids {
             self.follow_session_changed(prev.iter().find(|p| p.id == id), &id, cx);
         }
+        self.try_reveal(cx);
     }
 
     fn apply_session(&mut self, info: SessionInfo, source: Source, cx: &mut Context<Self>) {
@@ -571,11 +549,9 @@ impl Workspace {
             logic::sessions::files_changed(self.sessions.iter().find(|s| s.id == id), &info);
         let prev_ids = logic::sessions::tab_ids(&self.sessions);
         let prev = self.sessions.iter().find(|s| s.id == id).cloned();
-        let before = prev.as_ref().map(|s| s.status.clone());
         if !logic::sessions::apply_update(&mut self.sessions, info, &self.project.id) {
             return;
         }
-        self.check_attention(&id, before.as_ref(), cx);
         if files_moved {
             self.merge_panel_session_changed(&id, cx);
         }
@@ -589,64 +565,57 @@ impl Workspace {
         if !ended {
             self.follow_session_changed(prev.as_ref(), &id, cx);
         }
+        self.try_reveal(cx);
     }
 
-    /// A session went Idle after working, or started waiting for input:
-    /// unless the user is looking at it (window focused and its tab
-    /// selected), show a toast, and when the window isn't focused also post
-    /// it to the OS notification center and ask the OS to flag the window
-    /// (taskbar flash on Windows, urgency hint on X11, dock bounce on macOS).
-    fn check_attention(
-        &mut self,
-        id: &str,
-        before: Option<&SessionStatus>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
-            return;
-        };
-        if s.status == SessionStatus::Working {
-            // A new turn: the old notice is stale.
-            self.notices.remove(id);
-        }
-        let Some(why) = agents::attention(before, &s.status) else {
-            return;
-        };
-        if self
-            .view_switched
-            .get(id)
-            .is_some_and(|t| t.elapsed() < SWITCH_QUIET)
-        {
-            // The agent of the view we left stopped: not a finished turn.
-            return;
-        }
-        let prefs = crate::app_settings::get(cx).sessions.clone();
-        let wanted = match why {
-            Attention::Done => prefs.notify_done,
-            Attention::NeedsInput => prefs.notify_input,
-        };
-        if !wanted {
-            return;
-        }
-        let label = self.numbers.label(s);
-        let text = agents::attention_text(&label, why, self.notices.get(id).map(String::as_str));
-        let kind = match why {
-            Attention::Done => NotificationType::Success,
-            Attention::NeedsInput => NotificationType::Warning,
-        };
-        self.session_toast::<AttentionToast>(id, text, kind, prefs.request_attention, cx);
+    /// The session shown right now: its tab selected in the sessions view.
+    pub fn shown_session(&self) -> Option<&str> {
+        self.selected
+            .as_deref()
+            .filter(|_| self.mode == MainMode::Sessions)
     }
 
-    /// A background sub-agent of session `id` finished: an Info toast,
-    /// under the rules of [`Self::check_attention`]'s "is done" one.
+    /// Show session `id` (a notification was clicked): its tab, or the
+    /// Plan tab for a spike. Waits for the session list when it isn't in
+    /// yet.
+    pub fn reveal_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pending_reveal = Some(id);
+        self.try_reveal(cx);
+    }
+
+    fn try_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_reveal.clone() else {
+            return;
+        };
+        if self.sessions.iter().any(|s| s.id == id) {
+            self.pending_reveal = None;
+            self.select_session(id, cx);
+        } else if self.planners.iter().any(|s| s.id == id) {
+            self.pending_reveal = None;
+            self.show_mode(MainMode::Plan, cx);
+        } else if self.sessions_loaded {
+            self.pending_reveal = None;
+            self.toast_later("That session has ended.", cx);
+        }
+    }
+
+    /// A background sub-agent of session `id` finished: an Info toast.
+    /// The hub doesn't post these (the session goes on); the host's rules
+    /// for a finished turn still apply (host off, project muted, desktop
+    /// off for "An agent finishes its turn": no toast).
     fn subagent_done(&mut self, id: &str, kind: &str, still_running: u32, cx: &mut Context<Self>) {
         let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
             return;
         };
-        let prefs = crate::app_settings::get(cx).sessions.clone();
-        if !prefs.notify_done {
+        let rules = crate::notify::NotifyCenter::settings_of(cx);
+        if !logic::notify::allows_gui(
+            rules.as_ref(),
+            Some(&self.project.id),
+            vibe_proto::NotifyKind::SessionDone,
+        ) {
             return;
         }
+        let prefs = crate::app_settings::get(cx).sessions.clone();
         let text = agents::subagent_done_text(&self.numbers.label(s), kind, still_running);
         self.session_toast::<SubagentToast>(
             id,
@@ -712,8 +681,6 @@ impl Workspace {
         {
             self.merge_panel = None;
         }
-        self.notices.remove(id);
-        self.view_switched.remove(id);
         self.forget_follow(id);
         self.file_tabs.remove(id);
         let key = FileScope::Session {
@@ -918,10 +885,6 @@ impl Workspace {
         {
             // ACP agents have no console.
             return;
-        }
-        if let Some(id) = &self.selected {
-            self.view_switched
-                .insert(id.clone(), std::time::Instant::now());
         }
         let Some(v) = self
             .selected
