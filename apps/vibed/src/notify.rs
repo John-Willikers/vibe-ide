@@ -19,15 +19,17 @@
 //! `<state>/notifications.jsonl`, one JSON [`Notification`] per line,
 //! oldest first, with its read flag.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 use vibe_config::NotificationsConfig;
 use vibe_proto::{
-    NOTIFICATION_FEED_CAP, Notification, NotificationFeed, NotifyChannel, NotifyKind,
-    NotifyPriority, NotifyRoute, NotifySettings,
+    ActionList, ActionRun, AgentEvent, NOTIFICATION_FEED_CAP, Notification, NotificationFeed,
+    NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, SessionInfo,
+    SessionKind, SessionStatus, ViewMode,
 };
 
 use crate::server::Push;
@@ -306,6 +308,63 @@ pub(crate) struct Hub {
     feed: Mutex<Feed>,
     /// The local minute of day ([`local_minute`]; fixed in tests).
     clock: Box<dyn Fn() -> u16 + Send + Sync>,
+    /// What the session source remembers per session.
+    sessions: Mutex<HashMap<String, SessionWatch>>,
+    /// Actions runs last seen per project.
+    runs: Mutex<HashMap<String, SeenRuns>>,
+}
+
+/// A project's runs as last fetched: run id to (attempt, still active).
+type SeenRuns = HashMap<u64, (u32, bool)>;
+
+/// Per session: the agent's last notice, and when its view last switched.
+#[derive(Default)]
+struct SessionWatch {
+    notice: Option<String>,
+    switched: Option<Instant>,
+}
+
+/// After a view switch the old agent stops and the new one starts: no
+/// "done" for that (the GUI's `SWITCH_QUIET`).
+pub(crate) const SWITCH_QUIET: Duration = Duration::from_secs(6);
+
+/// The longest agent notice quoted in a notification's body.
+const MAX_NOTICE: usize = 300;
+
+/// The kind of notification a session's status change asks for: entering
+/// NeedsInput, or Idle after working, starting or Standby (the GUI's
+/// attention rule). Entering Standby doesn't: background shells still
+/// run.
+pub(crate) fn session_attention(prev: &SessionStatus, next: &SessionStatus) -> Option<NotifyKind> {
+    if prev == next {
+        return None;
+    }
+    match next {
+        SessionStatus::NeedsInput => Some(NotifyKind::SessionInput),
+        SessionStatus::Idle
+            if matches!(
+                prev,
+                SessionStatus::Working | SessionStatus::Starting | SessionStatus::Standby { .. }
+            ) =>
+        {
+            Some(NotifyKind::SessionDone)
+        }
+        _ => None,
+    }
+}
+
+/// `s` cut to at most `max` chars, with `…` when cut.
+fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// The run finished (`completed`).
+fn run_active(r: &ActionRun) -> bool {
+    r.status != "completed"
 }
 
 impl Hub {
@@ -318,7 +377,145 @@ impl Hub {
             channels: Mutex::new(Vec::new()),
             feed: Mutex::new(Feed::open(feed)),
             clock: Box::new(local_minute),
+            sessions: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// An agent event of session `sid` (before it is pushed): its
+    /// notification text or permission prompt is what an input request
+    /// quotes.
+    pub fn agent_event(&self, sid: &str, event: &AgentEvent) {
+        let notice = match event {
+            AgentEvent::Notification { message, .. } if !message.trim().is_empty() => {
+                message.clone()
+            }
+            AgentEvent::PermissionAsk {
+                tool_name, summary, ..
+            } => {
+                if summary.trim().is_empty() {
+                    format!("Asks to use {tool_name}")
+                } else {
+                    format!("Asks to use {tool_name}: {summary}")
+                }
+            }
+            _ => return,
+        };
+        lock(&self.sessions)
+            .entry(sid.to_string())
+            .or_default()
+            .notice = Some(clip(&notice, MAX_NOTICE));
+    }
+
+    /// Session `sid` is switching views: its agent's stop and restart
+    /// aren't a finished turn.
+    pub fn view_switched(&self, sid: &str) {
+        lock(&self.sessions)
+            .entry(sid.to_string())
+            .or_default()
+            .switched = Some(Instant::now());
+    }
+
+    /// A session's published state changed from `before` (`None`: first
+    /// sight, never notifies) to `now`: post a done / input notification
+    /// when that asks for one. Code sessions and spikes only (not Plan
+    /// threads or Feedback chats).
+    pub fn session_changed(
+        &self,
+        before: Option<(&SessionStatus, ViewMode)>,
+        now: &SessionInfo,
+    ) -> Option<Notification> {
+        let (prev, prev_view) = before?;
+        let mut sessions = lock(&self.sessions);
+        if matches!(now.status, SessionStatus::Ended) {
+            sessions.remove(&now.id);
+            return None;
+        }
+        let watch = sessions.entry(now.id.clone()).or_default();
+        if prev_view != now.view {
+            watch.switched = Some(Instant::now());
+        }
+        if now.status == SessionStatus::Working {
+            // A new turn: the old notice is stale.
+            watch.notice = None;
+        }
+        let kind = session_attention(prev, &now.status)?;
+        if !matches!(now.kind, SessionKind::Code | SessionKind::Spike { .. }) {
+            return None;
+        }
+        if kind == NotifyKind::SessionDone
+            && watch.switched.is_some_and(|t| t.elapsed() < SWITCH_QUIET)
+        {
+            return None;
+        }
+        let body = match kind {
+            NotifyKind::SessionInput => watch
+                .notice
+                .clone()
+                .unwrap_or_else(|| "Needs your input".to_string()),
+            _ => "Finished its turn".to_string(),
+        };
+        drop(sessions);
+        let title = now
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| now.branch.clone());
+        self.post(Draft {
+            project_id: Some(now.project_id.clone()).filter(|p| !p.is_empty()),
+            kind,
+            title,
+            body,
+            link: Some(format!("vibe://session/{}", now.id)),
+            priority: None,
+        })
+    }
+
+    /// A project's Actions runs as just fetched (`ListActions`): post one
+    /// notification per run that was in progress when last fetched and is
+    /// completed now (whichever client's poll saw it).
+    pub fn actions_fetched(&self, list: &ActionList) -> Vec<Notification> {
+        if list.error.is_some() || list.unavailable.is_some() {
+            return Vec::new();
+        }
+        let mut finished = Vec::new();
+        {
+            let mut all = lock(&self.runs);
+            let seen = all.entry(list.project_id.clone()).or_default();
+            for r in &list.runs {
+                let active = run_active(r);
+                if !active && seen.get(&r.id) == Some(&(r.attempt, true)) {
+                    finished.push(r.clone());
+                }
+                seen.insert(r.id, (r.attempt, active));
+            }
+            // Runs still going are kept even when this list (one branch)
+            // didn't show them; finished ones only while listed.
+            let listed: HashSet<u64> = list.runs.iter().map(|r| r.id).collect();
+            seen.retain(|id, (_, active)| *active || listed.contains(id));
+        }
+        finished
+            .into_iter()
+            .filter_map(|r| {
+                let outcome = if r.conclusion.is_empty() {
+                    "completed".to_string()
+                } else {
+                    r.conclusion.replace('_', " ")
+                };
+                self.post(Draft {
+                    project_id: Some(list.project_id.clone()),
+                    kind: NotifyKind::ActionsRunFinished,
+                    title: format!("{} #{} on {}", r.workflow, r.number, r.branch),
+                    body: if r.title.trim().is_empty() {
+                        outcome
+                    } else {
+                        format!("{outcome}: {}", clip(&r.title, MAX_NOTICE))
+                    },
+                    link: Some(r.url.clone()).filter(|u| !u.is_empty()),
+                    priority: None,
+                })
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -639,5 +836,210 @@ mod tests {
         assert_eq!(snap.items.last().unwrap().id, "n1");
         let missing = Feed::open(Some(dir.path().join("missing")));
         assert!(missing.snapshot().items.is_empty());
+    }
+
+    #[test]
+    fn session_attention_follows_the_gui_rule() {
+        use SessionStatus::*;
+        assert_eq!(
+            session_attention(&Working, &Idle),
+            Some(NotifyKind::SessionDone)
+        );
+        assert_eq!(
+            session_attention(&Starting, &Idle),
+            Some(NotifyKind::SessionDone)
+        );
+        assert_eq!(
+            session_attention(&Standby { shells: 1 }, &Idle),
+            Some(NotifyKind::SessionDone)
+        );
+        assert_eq!(session_attention(&Working, &Standby { shells: 1 }), None);
+        assert_eq!(session_attention(&NeedsInput, &Idle), None);
+        assert_eq!(
+            session_attention(&Working, &NeedsInput),
+            Some(NotifyKind::SessionInput)
+        );
+        assert_eq!(session_attention(&NeedsInput, &NeedsInput), None);
+        assert_eq!(session_attention(&Idle, &Idle), None);
+    }
+
+    fn session(status: SessionStatus, kind: SessionKind) -> SessionInfo {
+        SessionInfo {
+            id: "s1".into(),
+            project_id: "app".into(),
+            title: None,
+            branch: "vibe/abc".into(),
+            worktree_path: "/w".into(),
+            agent: "claude".into(),
+            status,
+            view: ViewMode::Console,
+            files: vec![],
+            created_at: 0,
+            editing: vec![],
+            pending_view: None,
+            kind,
+            issues: vec![],
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn sessions_post_done_and_input() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        let console = ViewMode::Console;
+        let idle = session(SessionStatus::Idle, SessionKind::Code);
+        // First sight never notifies.
+        assert!(hub.session_changed(None, &idle).is_none());
+        let done = hub
+            .session_changed(Some((&SessionStatus::Working, console)), &idle)
+            .unwrap();
+        assert_eq!(done.kind, NotifyKind::SessionDone);
+        assert_eq!(done.title, "vibe/abc");
+        assert_eq!(done.project_id.as_deref(), Some("app"));
+        assert_eq!(done.link.as_deref(), Some("vibe://session/s1"));
+
+        // Input quotes the agent's notice; a new turn forgets it.
+        hub.agent_event(
+            "s1",
+            &AgentEvent::Notification {
+                kind: "permission_prompt".into(),
+                message: "Claude needs your permission to use Bash".into(),
+            },
+        );
+        let mut asking = session(SessionStatus::NeedsInput, SessionKind::Code);
+        asking.title = Some("Fix parser".into());
+        let input = hub
+            .session_changed(Some((&SessionStatus::Working, console)), &asking)
+            .unwrap();
+        assert_eq!(
+            (input.title.as_str(), input.body.as_str(), input.priority),
+            (
+                "Fix parser",
+                "Claude needs your permission to use Bash",
+                NotifyPriority::High
+            )
+        );
+        let working = session(SessionStatus::Working, SessionKind::Code);
+        hub.session_changed(Some((&SessionStatus::NeedsInput, console)), &working);
+        let input = hub
+            .session_changed(Some((&SessionStatus::Working, console)), &asking)
+            .unwrap();
+        assert_eq!(input.body, "Needs your input");
+
+        // Plan threads and Feedback chats don't notify.
+        for kind in [SessionKind::Plan, SessionKind::Feedback] {
+            let s = session(SessionStatus::Idle, kind);
+            assert!(
+                hub.session_changed(Some((&SessionStatus::Working, console)), &s)
+                    .is_none()
+            );
+        }
+        assert_eq!(hub.feed().items.len(), 3);
+    }
+
+    #[test]
+    fn a_view_switch_is_not_a_finished_turn() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        let mut idle = session(SessionStatus::Idle, SessionKind::Code);
+        idle.view = ViewMode::Chat;
+        // The view changed with this update.
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Working, ViewMode::Console)), &idle)
+                .is_none()
+        );
+        // The new agent's start, right after.
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Starting, ViewMode::Chat)), &idle)
+                .is_none()
+        );
+        // Asked for before it happened (SwitchView), on another session.
+        let mut other = session(SessionStatus::Idle, SessionKind::Code);
+        other.id = "s2".into();
+        hub.view_switched("s2");
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Working, ViewMode::Console)), &other)
+                .is_none()
+        );
+        // Input still notifies.
+        let mut asking = other.clone();
+        asking.status = SessionStatus::NeedsInput;
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Working, ViewMode::Console)), &asking)
+                .is_some()
+        );
+    }
+
+    fn run(id: u64, attempt: u32, status: &str, conclusion: &str) -> ActionRun {
+        ActionRun {
+            id,
+            workflow: "CI".into(),
+            title: "Fix the parser".into(),
+            number: id,
+            attempt,
+            branch: "master".into(),
+            sha: "abc".into(),
+            event: "push".into(),
+            status: status.into(),
+            conclusion: conclusion.into(),
+            url: format!("https://github.com/o/r/actions/runs/{id}"),
+            actor: "me".into(),
+            created_at: 0,
+            started_at: 0,
+            updated_at: 0,
+            pull_requests: vec![],
+            sessions: vec![],
+        }
+    }
+
+    fn actions(runs: Vec<ActionRun>) -> ActionList {
+        ActionList {
+            project_id: "app".into(),
+            branch: None,
+            repo_url: None,
+            runs,
+            fetched_at: 0,
+            error: None,
+            unavailable: None,
+            needs_repo: false,
+        }
+    }
+
+    #[test]
+    fn actions_runs_notify_once_when_they_finish() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        // Already finished at first sight: nothing.
+        let first = actions(vec![
+            run(1, 1, "completed", "success"),
+            run(2, 1, "in_progress", ""),
+        ]);
+        assert!(hub.actions_fetched(&first).is_empty());
+        let later = actions(vec![
+            run(1, 1, "completed", "success"),
+            run(2, 1, "completed", "failure"),
+        ]);
+        let posted = hub.actions_fetched(&later);
+        assert_eq!(posted.len(), 1);
+        let n = &posted[0];
+        assert_eq!(n.kind, NotifyKind::ActionsRunFinished);
+        assert_eq!(n.title, "CI #2 on master");
+        assert_eq!(n.body, "failure: Fix the parser");
+        assert_eq!(
+            n.link.as_deref(),
+            Some("https://github.com/o/r/actions/runs/2")
+        );
+        // Polled again (by another client): no repeat.
+        assert!(hub.actions_fetched(&later).is_empty());
+        // A rerun is a new attempt that finishes again.
+        hub.actions_fetched(&actions(vec![run(2, 2, "queued", "")]));
+        // A list filtered to another branch doesn't forget the running one.
+        hub.actions_fetched(&actions(vec![]));
+        let rerun = hub.actions_fetched(&actions(vec![run(2, 2, "completed", "success")]));
+        assert_eq!(rerun.len(), 1);
+        // A failed fetch changes nothing.
+        let failed = ActionList {
+            error: Some("boom".into()),
+            ..actions(vec![])
+        };
+        assert!(hub.actions_fetched(&failed).is_empty());
     }
 }

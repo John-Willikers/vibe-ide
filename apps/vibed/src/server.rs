@@ -194,14 +194,25 @@ impl State {
         };
         info.editing = self.telemetry.editing(id);
         let touched = self.sessions.touched(id).unwrap_or_default();
-        if let Some(sent) = announce(&mut published, &self.files(), &touched, info) {
-            let _ = self.updates.send(Push::Session(sent));
+        let before = published.get(id).map(|old| (old.status.clone(), old.view));
+        let Some(sent) = announce(&mut published, &self.files(), &touched, info) else {
+            return true;
+        };
+        // Status or view changed: the notification hub hears of it, after
+        // the update it is about and outside the publish lock.
+        let before = before.filter(|(s, v)| *s != sent.status || *v != sent.view);
+        let after = before.is_some().then(|| sent.clone());
+        let _ = self.updates.send(Push::Session(sent));
+        drop(published);
+        if let (Some((status, view)), Some(after)) = (before, after) {
+            self.notify.session_changed(Some((&status, view)), &after);
         }
         true
     }
 
     /// Push an agent event to every client.
     pub(crate) fn push_event(&self, id: &str, event: AgentEvent) {
+        self.notify.agent_event(id, &event);
         let _ = self.updates.send(Push::Event {
             session_id: id.to_string(),
             event,

@@ -844,12 +844,14 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::SwitchView { session_id, view } => {
             eprintln!("vibed: SwitchView {session_id} to {view:?} (client request)");
+            state.notify.view_switched(&session_id);
             let info = sessions.switch_view(&session_id, view)?;
             state.publish(&session_id);
             ServerMsg::SessionUpdated(state.with_cached_files(info))
         }
         ClientMsg::SwitchViewNow { session_id, view } => {
             eprintln!("vibed: SwitchViewNow {session_id} to {view:?} (client request)");
+            state.notify.view_switched(&session_id);
             let info = sessions.switch_view_now(&session_id, view)?;
             state.publish(&session_id);
             ServerMsg::SessionUpdated(state.with_cached_files(info))
@@ -1232,7 +1234,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::ListActions { project_id, branch } => {
             state.projects.path_of(&project_id)?;
-            ServerMsg::Actions(Box::new(crate::actions::list(state, &project_id, branch)))
+            let list = crate::actions::list(state, &project_id, branch);
+            state.notify.actions_fetched(&list);
+            ServerMsg::Actions(Box::new(list))
         }
         ClientMsg::ActionJobs { project_id, run_id } => {
             state.projects.path_of(&project_id)?;
