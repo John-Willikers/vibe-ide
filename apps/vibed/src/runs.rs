@@ -6,8 +6,11 @@
 //! plans (plain `docker` calls, no host shell, so Windows works too; see
 //! `crate::run_launch`), so clients
 //! watch the image build, the compile and the program's output live, and
-//! can type into it (Ctrl-C). One run per session: starting another
-//! replaces it.
+//! can type into it (Ctrl-C). One run per scope ([`RunScope`]): starting
+//! another replaces it. A session's run builds its worktree; a project's
+//! run (keyed `project:<id>`) builds the project's main checkout as it
+//! sits on disk, and lives until it is stopped, replaced or the daemon
+//! shuts down. A session's run and its project's never replace each other.
 //!
 //! - **Server targets** publish their ports on the server's 127.0.0.1 (free
 //!   ports picked here); [`Runs::probe`] marks each one ready once it
@@ -18,7 +21,7 @@
 //!   served in chunks ([`Runs::chunk`]) for the client to download and run.
 //! - **Host targets** (`run_on = "host"`) skip Docker: the run terminal
 //!   runs `vibed run-launch --host <file>`, which runs the plan's build and
-//!   program straight on this machine, in the session's worktree, through
+//!   program straight on this machine, in the run's checkout, through
 //!   the host's shell (`vibe_run::host`). The terminal's PTY owns the
 //!   process tree (a process group on unix, a Job Object on Windows), so
 //!   **Stop** ends the program with everything it started. Only the GUI
@@ -56,7 +59,7 @@ use vibe_core::agent_env;
 use vibe_core::tools::{ToolSpec, ToolTerminals};
 use vibe_proto::{
     ErrorCode, RunArtifact, RunInfo, RunModuleInfo, RunPhase, RunPlace, RunPort, RunProfileInfo,
-    RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
+    RunScope, RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
 };
 use vibe_run::docker::{self, CACHE_SUBDIRS, OWNER_LABEL, Sandbox};
 use vibe_run::{
@@ -131,7 +134,7 @@ impl RunOptions {
     }
 }
 
-/// The daemon's runs, one per session.
+/// The daemon's runs, one per scope (keyed by [`run_key`]).
 pub struct Runs {
     opts: RunOptions,
     path: OsString,
@@ -141,13 +144,13 @@ pub struct Runs {
     /// Leftovers of an earlier daemon were removed (done before the first
     /// run, so a daemon that never runs anything never calls Docker).
     reaped: AtomicBool,
-    /// Sessions with a `start` in progress (one at a time per session).
+    /// Run keys with a `start` in progress (one at a time per scope).
     starting: Mutex<BTreeSet<String>>,
     /// The `vibed` executable run terminals run as `<it> run-launch`.
     launcher: Mutex<Option<PathBuf>>,
 }
 
-/// Removes the session from [`Runs::starting`] when the start is over.
+/// Removes the run key from [`Runs::starting`] when the start is over.
 struct Starting<'a>(&'a Runs, String);
 
 impl Drop for Starting<'_> {
@@ -275,17 +278,18 @@ impl Runs {
         }
     }
 
-    /// The session's targets (blocking: reads the worktree). `main` is the
+    /// The scope's targets (blocking: reads the worktree). `main` is the
     /// project's main checkout, whose `.vibe/plugins.toml` applies when the
-    /// worktree has none.
+    /// worktree has none (`None` when `worktree` is the main checkout).
     pub fn profile(
         &self,
-        session_id: &str,
+        scope: &RunScope,
         worktree: &Path,
         main: Option<&Path>,
     ) -> RunProfileInfo {
         let mut out = RunProfileInfo {
-            session_id: session_id.to_string(),
+            scope: scope.clone(),
+            branch: None,
             targets: Vec::new(),
             detected: false,
             error: None,
@@ -354,7 +358,7 @@ impl Runs {
     /// replaces an existing file (`Conflict`).
     pub fn save_profile(
         &self,
-        session_id: &str,
+        scope: &RunScope,
         worktree: &Path,
         main: Option<&Path>,
     ) -> Result<RunProfileInfo, Fail> {
@@ -387,14 +391,15 @@ impl Runs {
                 )
             }
         })?;
-        Ok(self.profile(session_id, worktree, main))
+        Ok(self.profile(scope, worktree, main))
     }
 
-    /// Start `target` for the session, replacing its current run
+    /// Start `target` for the scope, replacing its current run
     /// (blocking: stops the old container, writes files, spawns the PTY).
+    /// `project_id` is the scope's project (its build cache).
     pub fn start(
         &self,
-        session_id: &str,
+        scope: &RunScope,
         project_id: &str,
         worktree: &Path,
         main: Option<&Path>,
@@ -423,8 +428,9 @@ impl Runs {
         let plan = modules
             .plan(t, &PlanContext::new(worktree))
             .map_err(|e| fail(ErrorCode::InvalidRequest, e.to_string()))?;
+        let key = run_key(scope);
         if plan.run_on == RunOn::Host {
-            return self.start_host(session_id, worktree, plan, &launcher);
+            return self.start_host(scope, &key, worktree, plan, &launcher);
         }
         let docker = self.docker().map_err(|m| fail(ErrorCode::Conflict, m))?;
         if plan.image.starts_with('-') {
@@ -446,19 +452,16 @@ impl Runs {
                 ));
             }
         }
-        if !lock(&self.starting).insert(session_id.to_string()) {
-            return Err(fail(
-                ErrorCode::Conflict,
-                "this session's run is already starting",
-            ));
+        if !lock(&self.starting).insert(key.clone()) {
+            return Err(already_starting(scope));
         }
-        let _starting = Starting(self, session_id.to_string());
+        let _starting = Starting(self, key.clone());
 
         docker_ready(&docker).map_err(|m| fail(ErrorCode::Conflict, m))?;
         if !self.reaped.swap(true, Ordering::SeqCst) {
             self.reap(&docker);
         }
-        self.remove(session_id);
+        self.remove(&key);
 
         let io = |e: std::io::Error| fail(ErrorCode::Io, e.to_string());
         let cache = self.opts.root.join("projects").join(cache_name(project_id));
@@ -484,7 +487,8 @@ impl Runs {
             .map(|p| free_port().map(|h| (h, p.port)))
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(io)?;
-        let name = container_name(session_id);
+        let name = container_name(&key);
+        let work_id = work_id(&key);
         // The worktree's `.git` link stays read-only: the container must not
         // point it at a repo config that runs commands on the host.
         let git = worktree.join(".git");
@@ -502,7 +506,7 @@ impl Runs {
             container: &name,
             network: &name,
             owner: &self.opts.owner,
-            session_id,
+            session_id: &work_id,
             worktree,
             cache: &cache,
             images: &images,
@@ -514,7 +518,7 @@ impl Runs {
         };
         let launch = docker::launch(&plan, &sandbox)
             .ok_or_else(|| fail(ErrorCode::InvalidRequest, "the target has nothing to run"))?;
-        // One launch file per session, rewritten by each start.
+        // One launch file per scope, rewritten by each start.
         let launches = self.opts.root.join("launches");
         std::fs::create_dir_all(&launches).map_err(io)?;
         let launch_file = launches.join(format!("{name}.json"));
@@ -537,7 +541,7 @@ impl Runs {
             .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
         let info = RunInfo {
             id: term.id,
-            session_id: session_id.to_string(),
+            scope: scope.clone(),
             target: target.to_string(),
             run_on: place(plan.run_on),
             phase: RunPhase::Running,
@@ -559,7 +563,7 @@ impl Runs {
             note: None,
         };
         self.table().insert(
-            session_id.to_string(),
+            key.clone(),
             Entry {
                 info: info.clone(),
                 plan,
@@ -574,14 +578,14 @@ impl Runs {
         // the statement.
         let (module, image) = {
             let t = self.table();
-            let e = &t[session_id];
+            let e = &t[&key];
             (
                 e.plan.module.clone(),
                 docker::image_in(&e.plan, &e.container),
             )
         };
         eprintln!(
-            "vibed: run {} started: session {session_id}, target {target} ({module} on {:?}), image {image}, ports {:?}",
+            "vibed: run {} started: {key}, target {target} ({module} on {:?}), image {image}, ports {:?}",
             info.id,
             info.run_on,
             info.ports
@@ -598,26 +602,24 @@ impl Runs {
     /// with the plan's `env`.
     fn start_host(
         &self,
-        session_id: &str,
+        scope: &RunScope,
+        key: &str,
         worktree: &Path,
         plan: RunPlan,
         launcher: &Path,
     ) -> Result<RunInfo, Fail> {
         let launch = vibe_run::host::host_launch(&plan, Shell::host())
             .ok_or_else(|| fail(ErrorCode::InvalidRequest, "the target has nothing to run"))?;
-        if !lock(&self.starting).insert(session_id.to_string()) {
-            return Err(fail(
-                ErrorCode::Conflict,
-                "this session's run is already starting",
-            ));
+        if !lock(&self.starting).insert(key.to_string()) {
+            return Err(already_starting(scope));
         }
-        let _starting = Starting(self, session_id.to_string());
-        self.remove(session_id);
+        let _starting = Starting(self, key.to_string());
+        self.remove(key);
 
         let io = |e: std::io::Error| fail(ErrorCode::Io, e.to_string());
         let launches = self.opts.root.join("launches");
         std::fs::create_dir_all(&launches).map_err(io)?;
-        let launch_file = launches.join(format!("{}-host.json", container_name(session_id)));
+        let launch_file = launches.join(format!("{}-host.json", container_name(key)));
         let json =
             serde_json::to_vec(&launch).map_err(|e| fail(ErrorCode::Internal, e.to_string()))?;
         std::fs::write(&launch_file, json).map_err(io)?;
@@ -642,7 +644,7 @@ impl Runs {
             .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
         let info = RunInfo {
             id: term.id,
-            session_id: session_id.to_string(),
+            scope: scope.clone(),
             target: plan.target.clone(),
             run_on: RunPlace::Host,
             phase: RunPhase::Running,
@@ -653,14 +655,14 @@ impl Runs {
             note: None,
         };
         eprintln!(
-            "vibed: run {} started: session {session_id}, target {} ({} on the host), in {}",
+            "vibed: run {} started: {key}, target {} ({} on the host), in {}",
             info.id,
             plan.target,
             plan.module,
             worktree.display(),
         );
         self.table().insert(
-            session_id.to_string(),
+            key.to_string(),
             Entry {
                 info: info.clone(),
                 plan,
@@ -675,14 +677,14 @@ impl Runs {
         Ok(info)
     }
 
-    /// Stop the session's run (blocking). `NotFound` when it has none.
-    pub fn stop(&self, session_id: &str) -> Result<RunInfo, Fail> {
-        eprintln!("vibed: stopping the run of session {session_id}");
+    /// Stop the scope's run (blocking). `NotFound` when it has none.
+    pub fn stop(&self, scope: &RunScope) -> Result<RunInfo, Fail> {
+        let key = run_key(scope);
+        eprintln!("vibed: stopping the run of {key}");
+        let none = || fail(ErrorCode::NotFound, no_run(scope));
         let (id, container, live) = {
             let mut t = self.table();
-            let e = t
-                .get_mut(session_id)
-                .ok_or_else(|| fail(ErrorCode::NotFound, "this session has no run"))?;
+            let e = t.get_mut(&key).ok_or_else(none)?;
             let live = e.info.phase == RunPhase::Running;
             if live {
                 e.stopping = true;
@@ -701,8 +703,8 @@ impl Runs {
             }
             let info = {
                 let mut t = self.table();
-                let Some(e) = t.get_mut(session_id) else {
-                    return Err(fail(ErrorCode::NotFound, "this session has no run"));
+                let Some(e) = t.get_mut(&key) else {
+                    return Err(none());
                 };
                 if e.info.phase == RunPhase::Running {
                     e.info.phase = RunPhase::Stopped;
@@ -713,28 +715,29 @@ impl Runs {
             return Ok(info);
         }
         self.table()
-            .get(session_id)
+            .get(&key)
             .map(|e| e.info.clone())
-            .ok_or_else(|| fail(ErrorCode::NotFound, "this session has no run"))
+            .ok_or_else(none)
     }
 
     /// The session ended: stop its run and remove its network (blocking).
     pub fn end_session(&self, session_id: &str) {
-        let df_tag = self.table().get(session_id).map(|e| {
+        let key = run_key(&RunScope::session(session_id));
+        let df_tag = self.table().get(&key).map(|e| {
             e.plan
                 .dockerfile
                 .as_ref()
                 .map(|_| docker::dockerfile_tag(&e.container, &e.plan.target))
         });
         let Some(df_tag) = df_tag else { return };
-        self.remove(session_id);
-        self.table().remove(session_id);
+        self.remove(&key);
+        self.table().remove(&key);
         // An earlier container run of the session may have left its
         // network, even when the last run was on the host.
         if self.reaped.load(Ordering::SeqCst)
             && let Ok(docker) = self.docker()
         {
-            docker_quiet(&docker, &["network", "rm", &container_name(session_id)]);
+            docker_quiet(&docker, &["network", "rm", &container_name(&key)]);
             if let Some(tag) = df_tag {
                 docker_quiet(&docker, &["image", "rm", &tag]);
             }
@@ -773,7 +776,7 @@ impl Runs {
         Some((ps, stats))
     }
 
-    /// Every session's run.
+    /// Every run (sessions' and projects').
     pub fn list(&self) -> Vec<RunInfo> {
         self.table().values().map(|e| e.info.clone()).collect()
     }
@@ -925,10 +928,10 @@ impl Runs {
         self.publish(&e.info);
     }
 
-    /// Stop and forget the session's run: its terminal (with its process
+    /// Stop and forget the run under `key`: its terminal (with its process
     /// tree) and its container (blocking).
-    fn remove(&self, session_id: &str) {
-        let old = self.table().get_mut(session_id).map(|e| {
+    fn remove(&self, key: &str) {
+        let old = self.table().get_mut(key).map(|e| {
             e.stopping = true;
             (e.info.id.clone(), e.container().map(str::to_string))
         });
@@ -1123,9 +1126,46 @@ fn cache_name(project_id: &str) -> String {
     format!("{}-{hex}", sanitize(project_id))
 }
 
-/// `vibe-run-<session id>`, safe for Docker names.
-fn container_name(session_id: &str) -> String {
-    format!("vibe-run-{}", sanitize(session_id))
+/// Where a scope's run sits in [`Runs`]: the session id, or
+/// `project:<project id>` (never a session id: those have no `:`).
+pub fn run_key(scope: &RunScope) -> String {
+    match scope {
+        RunScope::Session { session_id } => session_id.clone(),
+        RunScope::Project { project_id } => format!("project:{project_id}"),
+    }
+}
+
+/// The id a run's container sees (its labels, its own `/s/<id>` mount of
+/// the worktree): the session id, or `project-<cache name>` for a project,
+/// with no `:` (it would split a `-v` mount) and unique per project.
+fn work_id(key: &str) -> String {
+    match key.strip_prefix("project:") {
+        Some(project_id) => format!("project-{}", cache_name(project_id)),
+        None => key.to_string(),
+    }
+}
+
+/// `NotFound`'s message for a scope without a run.
+fn no_run(scope: &RunScope) -> &'static str {
+    match scope {
+        RunScope::Session { .. } => "this session has no run",
+        RunScope::Project { .. } => "this project's main checkout has no run",
+    }
+}
+
+fn already_starting(scope: &RunScope) -> Fail {
+    fail(
+        ErrorCode::Conflict,
+        match scope {
+            RunScope::Session { .. } => "this session's run is already starting",
+            RunScope::Project { .. } => "this project's run is already starting",
+        },
+    )
+}
+
+/// `vibe-run-<run key>`, safe for Docker names.
+fn container_name(key: &str) -> String {
+    format!("vibe-run-{}", sanitize(&work_id(key)))
 }
 
 fn sanitize(s: &str) -> String {
@@ -1280,6 +1320,28 @@ fn docker_run(docker: &Path, args: &[&str], capture: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project's run has its own key and container, never a session's,
+    /// and its container id has no `:` (it would split a `-v` mount).
+    #[test]
+    fn project_runs_have_their_own_key_and_container() {
+        let sid = "0d7c3a52-1b1e-4c8e-9f37-2d1f5b6a7c80";
+        let session = RunScope::session(sid);
+        let project = RunScope::project("My App:2");
+        assert_eq!(run_key(&session), sid);
+        assert_eq!(run_key(&project), "project:My App:2");
+        assert_eq!(work_id(sid), sid);
+        assert_eq!(container_name(sid), format!("vibe-run-{sid}"));
+        let id = work_id(&run_key(&project));
+        assert!(id.starts_with("project-my-app-2-"), "{id}");
+        assert!(!id.contains(':'));
+        let name = container_name(&run_key(&project));
+        assert_eq!(name, format!("vibe-run-{id}"));
+        assert_ne!(
+            name,
+            container_name(&run_key(&RunScope::project("my-app-2")))
+        );
+    }
 
     #[test]
     fn docker_down_is_explained() {

@@ -27,7 +27,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, ServerMsg};
+use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope, ServerMsg};
 
 use crate::backend::error_text;
 use crate::logic::run::{self as logic, ClientPhase, Tone};
@@ -120,7 +120,7 @@ impl RunView {
         };
         self.loading = true;
         let profile = b.request(ClientMsg::GetRunProfile {
-            session_id: self.session_id.clone(),
+            scope: RunScope::session(self.session_id.clone()),
         });
         let runs = b.request(ClientMsg::ListRuns);
         // Host targets start on the daemon's machine: only offered when
@@ -140,7 +140,10 @@ impl RunView {
                     Err(e) => cx.emit(RunViewEvent::Error(format!("Run: {}", error_text(&e)))),
                 }
                 if let Ok(ServerMsg::Runs(all)) = runs {
-                    match all.into_iter().find(|r| r.session_id == this.session_id) {
+                    match all
+                        .into_iter()
+                        .find(|r| r.scope.session_id() == Some(this.session_id.as_str()))
+                    {
                         Some(r) => this.on_run(r, cx),
                         // The daemon has none (it restarted): forget ours,
                         // unless the program still runs here.
@@ -165,7 +168,7 @@ impl RunView {
 
     /// The daemon pushed (or replied) this run of our session.
     pub fn on_run(&mut self, info: RunInfo, cx: &mut Context<Self>) {
-        if info.session_id != self.session_id {
+        if info.scope.session_id() != Some(self.session_id.as_str()) {
             return;
         }
         // Replies and pushes travel separately: never go back to Running.
@@ -216,7 +219,7 @@ impl RunView {
         self.client_log = cx.new(|cx| TerminalView::log(self.router.clone(), cx));
         self.starting = true;
         let fut = b.request(ClientMsg::StartRun {
-            session_id: self.session_id.clone(),
+            scope: RunScope::session(self.session_id.clone()),
             target,
         });
         cx.spawn(async move |this, cx| {
@@ -258,7 +261,7 @@ impl RunView {
         };
         self.saving = true;
         let fut = b.request(ClientMsg::SaveRunProfile {
-            session_id: self.session_id.clone(),
+            scope: RunScope::session(self.session_id.clone()),
         });
         let local = b.ssh_host().is_none();
         cx.spawn(async move |this, cx| {
@@ -303,7 +306,7 @@ impl RunView {
             return;
         };
         let fut = b.request(ClientMsg::StopRun {
-            session_id: self.session_id.clone(),
+            scope: RunScope::session(self.session_id.clone()),
         });
         cx.spawn(async move |this, cx| {
             let reply = fut.await;

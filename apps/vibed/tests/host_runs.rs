@@ -3,7 +3,8 @@
 //! target's commands run straight in the session's worktree through the
 //! host's shell (`sh` on unix, `cmd.exe` on Windows), with a live log, an
 //! exit status and a Stop that ends the whole process tree. Plus a plugin
-//! Run module suggested to a project that enables its plugin.
+//! Run module suggested to a project that enables its plugin, and a
+//! project-scoped run of the main checkout next to a session's run.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, ServerMsg};
+use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope, ServerMsg};
 use vibe_transport::{Client, ClientEvent, Events};
 
 const T: Duration = Duration::from_secs(30);
@@ -140,7 +141,7 @@ fn write_profile(worktree: &Path, text: &str) {
 async fn profile(c: &Client, sid: &str) -> RunProfileInfo {
     match c
         .request(ClientMsg::GetRunProfile {
-            session_id: sid.into(),
+            scope: RunScope::session(sid),
         })
         .await
         .unwrap()
@@ -153,7 +154,7 @@ async fn profile(c: &Client, sid: &str) -> RunProfileInfo {
 async fn start(c: &Client, sid: &str, target: &str) -> RunInfo {
     match c
         .request(ClientMsg::StartRun {
-            session_id: sid.into(),
+            scope: RunScope::session(sid),
             target: target.into(),
         })
         .await
@@ -288,7 +289,7 @@ async fn a_host_run_streams_its_log_exits_and_stops() {
     assert!(log.contains("building"), "{log}");
     let ServerMsg::RunUpdated(stopped) = c
         .request(ClientMsg::StopRun {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
         })
         .await
         .unwrap()
@@ -404,7 +405,7 @@ async fn a_plugin_enabled_in_the_main_checkout_reaches_open_sessions() {
     assert!(p.plugins_from_main.is_empty());
     let refused = c
         .request(ClientMsg::StartRun {
-            session_id: sid.clone(),
+            scope: RunScope::session(sid.clone()),
             target: "hello".into(),
         })
         .await;
@@ -461,5 +462,123 @@ async fn the_profile_lists_the_modules_of_enabled_plugins() {
             ("who".to_string(), None)
         ]
     );
+    d.shutdown().await;
+}
+
+/// Every current run, from `ListRuns`.
+async fn list_runs(c: &Client) -> Vec<RunInfo> {
+    match c.request(ClientMsg::ListRuns).await.unwrap() {
+        ServerMsg::Runs(runs) => runs,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A project's run builds its main checkout as it sits on disk, with no
+/// session needed, next to a session run of the same project; stopping one
+/// leaves the other alone. Its profile can't be saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_run_and_a_session_run_live_side_by_side() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    let main = d.tmp.path().join("projects").join("p");
+    let project = RunScope::project("p");
+    let session = RunScope::session(sid.clone());
+    let target = |name: &str| {
+        format!(
+            "[[target]]\nname = \"{name}\"\nrun_on = \"host\"\n\
+             run = 'echo {name}-says-hi&& echo x> {name}.txt&& {}'\n",
+            pause(30)
+        )
+    };
+    write_profile(&main, &target("main"));
+    write_profile(&wt, &target("wt"));
+
+    // The main checkout's own targets, and its branch.
+    let p = match c
+        .request(ClientMsg::GetRunProfile {
+            scope: project.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::RunProfile(p) => *p,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(p.scope, project);
+    let names: Vec<&str> = p.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["main"], "{p:?}");
+    assert!(p.branch.as_deref().is_some_and(|b| !b.is_empty()), "{p:?}");
+    let ps = profile(&c, &sid).await;
+    assert_eq!(ps.scope, session);
+    assert_eq!(ps.branch, None);
+
+    // Saving would write into the main checkout: refused.
+    let e = c
+        .request(ClientMsg::SaveRunProfile {
+            scope: project.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(vibe_proto::ErrorCode::InvalidRequest), "{e}");
+    assert!(e.to_string().contains("from a session"), "{e}");
+
+    // Both run at once, each in its own checkout.
+    let ServerMsg::RunUpdated(prun) = c
+        .request(ClientMsg::StartRun {
+            scope: project.clone(),
+            target: "main".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(prun.scope, project);
+    read_log_until(&c, &mut ev, &prun.id, "main-says-hi").await;
+    let srun = start(&c, &sid, "wt").await;
+    assert_eq!(srun.scope, session);
+    read_log_until(&c, &mut ev, &srun.id, "wt-says-hi").await;
+    assert!(main.join("main.txt").exists() && !wt.join("main.txt").exists());
+    assert!(wt.join("wt.txt").exists() && !main.join("wt.txt").exists());
+
+    let runs = list_runs(&c).await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    for (scope, id) in [(&project, &prun.id), (&session, &srun.id)] {
+        let r = runs.iter().find(|r| &r.scope == scope).unwrap();
+        assert_eq!((&r.id, &r.phase), (id, &RunPhase::Running));
+    }
+
+    // Stopping the project's run leaves the session's running.
+    let ServerMsg::RunUpdated(stopped) = c
+        .request(ClientMsg::StopRun {
+            scope: project.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(stopped.id, prun.id);
+    assert_eq!(stopped.phase, RunPhase::Stopped);
+    let runs = list_runs(&c).await;
+    let s = runs.iter().find(|r| r.scope == session).unwrap();
+    assert_eq!((&s.id, &s.phase), (&srun.id, &RunPhase::Running));
+    let p = runs.iter().find(|r| r.scope == project).unwrap();
+    assert_eq!(p.phase, RunPhase::Stopped);
+
+    // A project that doesn't exist has nowhere to run.
+    let e = c
+        .request(ClientMsg::StartRun {
+            scope: RunScope::project("nope"),
+            target: "main".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(vibe_proto::ErrorCode::NotFound), "{e}");
+
+    c.request(ClientMsg::StopRun { scope: session })
+        .await
+        .unwrap();
     d.shutdown().await;
 }

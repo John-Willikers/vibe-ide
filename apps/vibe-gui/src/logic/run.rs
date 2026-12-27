@@ -447,12 +447,12 @@ pub fn add_target_prompt(profile: &RunProfileInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{RunArtifact, RunModuleInfo, RunPort, RunTargetInfo};
+    use vibe_proto::{RunArtifact, RunModuleInfo, RunPort, RunScope, RunTargetInfo};
 
     fn run(phase: RunPhase, on: RunPlace) -> RunInfo {
         RunInfo {
             id: "run-1".into(),
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
             target: "web".into(),
             run_on: on,
             phase,
@@ -519,7 +519,8 @@ mod tests {
             error: err.then(|| "broken".into()),
         };
         let p = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: vec![t("bad", true), t("a", false), t("b", false)],
             detected: false,
             error: None,
@@ -543,7 +544,8 @@ mod tests {
             error: None,
         };
         let profile = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: vec![t("play", RunPlace::Host), t("web", RunPlace::Server)],
             detected: true,
             error: None,
@@ -573,7 +575,8 @@ mod tests {
     #[test]
     fn names_the_plugins_taken_from_the_main_checkout() {
         let mut p = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: Vec::new(),
             detected: true,
             error: None,
@@ -603,7 +606,8 @@ mod tests {
             error: None,
         };
         let suggested = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: vec![target],
             detected: true,
             error: None,
@@ -700,7 +704,8 @@ mod tests {
 
     fn profile(targets: &[&str], detected: bool, modules: Vec<RunModuleInfo>) -> RunProfileInfo {
         RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: targets
                 .iter()
                 .map(|n| RunTargetInfo {
