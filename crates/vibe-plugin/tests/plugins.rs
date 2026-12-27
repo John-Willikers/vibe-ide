@@ -722,7 +722,17 @@ fn unity_plugin_loads() {
 
     // Requirements: Windows and macOS can install each one.
     let ids: Vec<&str> = m.requires.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, ["unity-cli", "unity-hub", "unity-editor", "git-lfs"]);
+    assert_eq!(
+        ids,
+        [
+            "unity-cli",
+            "unity-hub",
+            "unity-editor",
+            "unity-account",
+            "unity-license",
+            "git-lfs"
+        ]
+    );
     for r in &m.requires {
         for os in ["windows", "macos"] {
             assert!(r.install.for_os(os).is_some(), "{} on {os}", r.id);

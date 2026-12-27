@@ -54,6 +54,41 @@ any_of = [
 install.windows = "& ./scripts/unity.ps1 install"
 install.macos = "sh scripts/unity.sh install"
 install.linux = "sh scripts/unity.sh install"
+action = "Install Unity Editor"
+after = ["unity-cli"]
+
+# Signed in to a Unity account (`unity auth login`): the license, and the
+# Unity Pipeline package, need it. The button opens the browser on this
+# computer; on a server without one, the setup terminal shows the link to
+# open on any device.
+[[requires]]
+id = "unity-account"
+label = "Unity account (signed in)"
+any_of = [
+  ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/unity.ps1", "auth-check"],
+  ["sh", "scripts/unity.sh", "auth-check"],
+]
+install.windows = "& ./scripts/unity.ps1 auth-login"
+install.macos = "sh scripts/unity.sh auth-login"
+install.linux = "sh scripts/unity.sh auth-login"
+action = "Sign in to Unity"
+after = ["unity-editor"]
+
+# A license for this computer: the free Personal one (`unity license
+# activate --personal --accept-eula`). Pressing the button accepts Unity's
+# Personal license terms; the setup terminal says so, with the link.
+[[requires]]
+id = "unity-license"
+label = "Unity Personal license (terms accepted)"
+any_of = [
+  ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/unity.ps1", "license-check"],
+  ["sh", "scripts/unity.sh", "license-check"],
+]
+install.windows = "& ./scripts/unity.ps1 license-activate"
+install.macos = "sh scripts/unity.sh license-activate"
+install.linux = "sh scripts/unity.sh license-activate"
+action = "Get a free license"
+after = ["unity-account"]
 
 # Large binary assets (textures, audio, models) belong in Git LFS.
 [[requires]]
