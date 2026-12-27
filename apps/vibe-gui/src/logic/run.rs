@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vibe_proto::{RunInfo, RunPhase, RunPlace, RunProfileInfo};
+use vibe_proto::{RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope};
 
 /// Lines of the log quoted by **Send to agent**.
 pub const AGENT_TAIL_LINES: usize = 60;
@@ -170,6 +170,44 @@ pub fn plugins_from_main_note(profile: &RunProfileInfo) -> Option<String> {
 /// there are some.
 pub fn can_save_profile(profile: &RunProfileInfo) -> bool {
     profile.detected && profile.error.is_none() && !profile.targets.is_empty()
+}
+
+/// What the Run view's header says is being run: a project scope runs
+/// the main checkout ("Main checkout (master)", or just "Main checkout"
+/// when the daemon sent no branch); a session's view has no header.
+pub fn scope_header(scope: &RunScope, branch: Option<&str>) -> Option<String> {
+    match scope {
+        RunScope::Session { .. } => None,
+        RunScope::Project { .. } => Some(match branch.map(str::trim).filter(|b| !b.is_empty()) {
+            Some(b) => format!("Main checkout ({b})"),
+            None => "Main checkout".into(),
+        }),
+    }
+}
+
+/// The scope has a chat to paste into (**Send to agent**, the "Ask the
+/// agent" buttons) and a worktree to write `.vibe/run.toml` into: a
+/// session. A project's main checkout has neither.
+pub fn has_agent(scope: &RunScope) -> bool {
+    matches!(scope, RunScope::Session { .. })
+}
+
+/// The Run view's text while nothing has run yet.
+pub fn idle_hint(scope: &RunScope) -> &'static str {
+    match scope {
+        RunScope::Session { .. } => "Press Run to build and run this session's worktree.",
+        RunScope::Project { .. } => "Press Run to build and run the project's main checkout.",
+    }
+}
+
+/// The header Run button's dot: green while live, red when the last run
+/// failed, none otherwise.
+pub fn button_dot(live: bool, tone: Tone) -> Option<Tone> {
+    match (live, tone) {
+        (true, _) => Some(Tone::Good),
+        (false, Tone::Bad) => Some(Tone::Bad),
+        _ => None,
+    }
 }
 
 /// Where a client run's artifacts are saved: `<base>/runs/<run id>/`.
