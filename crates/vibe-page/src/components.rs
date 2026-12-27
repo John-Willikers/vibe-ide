@@ -36,6 +36,13 @@ pub const TAGS: &[&str] = &[
     "v-event",
     "v-checklist",
     "v-compare",
+    // Interactive.
+    "v-tabs",
+    "v-tab",
+    "v-accordion",
+    "v-dropdown",
+    "v-carousel",
+    "v-filter",
 ];
 
 /// The attributes the module adds, per tag (`"*"`: every tag). `title` is
@@ -60,6 +67,10 @@ pub const ATTRIBUTES: &[(&str, &[&str])] = &[
     ("v-ring", &["value", "max", "label"]),
     ("v-steps", &["current"]),
     ("v-event", &["when", "icon"]),
+    ("v-tab", &["label", "icon"]),
+    ("v-accordion", &["multi"]),
+    ("v-dropdown", &["label"]),
+    ("v-filter", &["for"]),
     // Checklist items (`<v-checklist><li done>`).
     ("li", &["done"]),
 ];

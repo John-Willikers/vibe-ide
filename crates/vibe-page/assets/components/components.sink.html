@@ -138,3 +138,39 @@ A handful of <code>v-*</code> tags for everything plain HTML can't say: page hea
 <v-card title="DynamoDB" icon="cloud" tone="warn"><ul><li>Scales without tuning</li><li>Pay per request</li></ul></v-card>
 </v-compare>
 </v-section>
+
+<v-section title="Interactive" icon="zap">
+<h3>Tabs</h3>
+<v-tabs>
+<v-tab label="Overview" icon="info"><p>Tabs get an animated underline; the arrow keys, Home and End move between them.</p></v-tab>
+<v-tab label="Details" icon="file"><v-kv><v-kv-item key="Owner" value="Platform team"></v-kv-item><v-kv-item key="SLA" value="99.9%"></v-kv-item></v-kv></v-tab>
+<v-tab label="History" icon="clock"><p>Printing shows every tab, one after another.</p></v-tab>
+</v-tabs>
+<h3>Accordion</h3>
+<v-accordion>
+<details open><summary>What is an accordion?</summary><p>A group of <code>details</code> where only one is open at a time.</p></details>
+<details><summary>Can several stay open?</summary><p>Yes, with <code>multi</code>.</p></details>
+<details><summary>Does it print?</summary><p>Every item opens for the printout.</p></details>
+</v-accordion>
+<v-accordion multi>
+<details><summary>Multi item one</summary><p>Opening this leaves the others alone.</p></details>
+<details><summary>Multi item two</summary><p>So does this.</p></details>
+</v-accordion>
+<h3>Dropdown</h3>
+<div><v-dropdown label="Environments"><a href="#interactive">Production</a><a href="#interactive">Staging</a><hr><a href="https://example.com">Dashboard</a></v-dropdown> <v-dropdown label="About" tone="info"><p>A dropdown can hold any content. It closes on an outside click or <kbd>Esc</kbd>.</p></v-dropdown></div>
+<h3>Carousel</h3>
+<v-carousel>
+<v-card title="Slide one" icon="rocket" tone="accent"><p>Scroll-snap slides with dots and arrow buttons.</p></v-card>
+<v-card title="Slide two" icon="heart" tone="bad"><p>Swipe, use the arrows, or focus the track and press the arrow keys.</p></v-card>
+<v-card title="Slide three" icon="star" tone="warn"><p>Images work too, as <code>data:</code> URIs.</p></v-card>
+</v-carousel>
+<h3>Filter chips</h3>
+<v-filter for="services"></v-filter>
+<v-grid cols="3" id="services">
+<v-card title="api" icon="server" data-tag="backend prod">Public HTTP API.</v-card>
+<v-card title="web" icon="globe" data-tag="frontend prod">The web app.</v-card>
+<v-card title="worker" icon="cpu" data-tag="backend">Background jobs.</v-card>
+<v-card title="docs" icon="file" data-tag="frontend">Documentation site.</v-card>
+<v-card title="db" icon="database" data-tag="backend prod">Primary database.</v-card>
+</v-grid>
+</v-section>
