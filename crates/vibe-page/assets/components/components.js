@@ -498,7 +498,7 @@
     if (unit) line.appendChild(el('span', 'v-stat-unit', unit));
     s.appendChild(line);
     var foot = el('div', 'v-stat-foot');
-    if (d) foot.appendChild(delta(el('v-delta'), d, false));
+    if (d) foot.appendChild(delta(el('v-delta'), d, s.hasAttribute('invert')));
     if (note.textContent.trim() || note.children.length) foot.appendChild(note);
     if (foot.firstChild) s.appendChild(foot);
     countUp(big, value);

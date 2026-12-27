@@ -69,7 +69,7 @@ pub const ATTRIBUTES: &[(&str, &[&str])] = &[
     ("v-avatar", &["name"]),
     ("v-tooltip", &["tip"]),
     ("v-button", &["href", "variant"]),
-    ("v-stat", &["label", "value", "unit", "delta", "icon"]),
+    ("v-stat", &["label", "value", "unit", "delta", "invert", "icon"]),
     ("v-kv-item", &["key", "value"]),
     ("v-progress", &["value", "max", "label"]),
     ("v-ring", &["value", "max", "label"]),
