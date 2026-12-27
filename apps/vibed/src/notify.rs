@@ -332,9 +332,11 @@ pub(crate) const SWITCH_QUIET: Duration = Duration::from_secs(6);
 const MAX_NOTICE: usize = 300;
 
 /// The kind of notification a session's status change asks for: entering
-/// NeedsInput, or Idle after working, starting or Standby (the GUI's
-/// attention rule). Entering Standby doesn't: background shells still
-/// run.
+/// NeedsInput, or Idle after working or Standby. Entering Standby
+/// doesn't: background shells still run. Unlike the GUI's old toast rule,
+/// Starting -> Idle doesn't either: that is the agent coming up and
+/// waiting for its first prompt (every new session), not a finished turn;
+/// a session started with a prompt goes through Working.
 pub(crate) fn session_attention(prev: &SessionStatus, next: &SessionStatus) -> Option<NotifyKind> {
     if prev == next {
         return None;
@@ -342,10 +344,7 @@ pub(crate) fn session_attention(prev: &SessionStatus, next: &SessionStatus) -> O
     match next {
         SessionStatus::NeedsInput => Some(NotifyKind::SessionInput),
         SessionStatus::Idle
-            if matches!(
-                prev,
-                SessionStatus::Working | SessionStatus::Starting | SessionStatus::Standby { .. }
-            ) =>
+            if matches!(prev, SessionStatus::Working | SessionStatus::Standby { .. }) =>
         {
             Some(NotifyKind::SessionDone)
         }
@@ -839,15 +838,17 @@ mod tests {
     }
 
     #[test]
-    fn session_attention_follows_the_gui_rule() {
+    fn session_attention_rule() {
         use SessionStatus::*;
         assert_eq!(
             session_attention(&Working, &Idle),
             Some(NotifyKind::SessionDone)
         );
+        // The agent coming up is no finished turn.
+        assert_eq!(session_attention(&Starting, &Idle), None);
         assert_eq!(
-            session_attention(&Starting, &Idle),
-            Some(NotifyKind::SessionDone)
+            session_attention(&Starting, &NeedsInput),
+            Some(NotifyKind::SessionInput)
         );
         assert_eq!(
             session_attention(&Standby { shells: 1 }, &Idle),
