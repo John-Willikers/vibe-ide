@@ -1,0 +1,1046 @@
+//! The notification hub: every source (a session done or waiting for
+//! input, an Actions run finished, a schedule run) posts a [`Draft`]; the
+//! hub applies the host's mute rules ([`NotifySettings`], `[notifications]`
+//! in `config.toml`), records what wasn't muted in the feed and hands it
+//! to each [`Channel`] its kind is routed to.
+//!
+//! Rules, in order ([`evaluate`]):
+//! 1. host: `enabled = false` drops everything;
+//! 2. project: a project in `muted_projects` drops its notifications;
+//! 3. kind: `[notifications.channels]` says which channels it goes to (a
+//!    kind routed nowhere is still recorded in the feed);
+//! 4. phone quiet hours: inside `quiet` (host local time) the phone gets
+//!    only high priority ones.
+//!
+//! Dropped ones (1, 2) are not recorded either: a muted project leaves no
+//! trace in the bell.
+//!
+//! The feed ([`Feed`]) keeps the last [`NOTIFICATION_FEED_CAP`] in
+//! `<state>/notifications.jsonl`, one JSON [`Notification`] per line,
+//! oldest first, with its read flag.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use tokio::sync::broadcast;
+use vibe_config::NotificationsConfig;
+use vibe_proto::{
+    ActionList, ActionRun, AgentEvent, NOTIFICATION_FEED_CAP, Notification, NotificationFeed,
+    NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, SessionInfo,
+    SessionKind, SessionStatus, ViewMode,
+};
+
+use crate::server::Push;
+
+/// Somewhere notifications go.
+pub(crate) trait Channel: Send + Sync {
+    /// Which of the routes' channels this is.
+    fn channel(&self) -> NotifyChannel;
+    /// Deliver `n`. Must not block for long: slow channels hand off to a
+    /// thread of their own.
+    fn deliver(&self, n: &Notification);
+}
+
+/// Connected clients: `ServerMsg::NotificationPosted` on the broadcast.
+pub(crate) struct GuiChannel {
+    pub updates: broadcast::Sender<Push>,
+}
+
+impl Channel for GuiChannel {
+    fn channel(&self) -> NotifyChannel {
+        NotifyChannel::Gui
+    }
+
+    fn deliver(&self, n: &Notification) {
+        let _ = self.updates.send(Push::Notification(Box::new(n.clone())));
+    }
+}
+
+/// What a source posts; the hub fills in the id, time and host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Draft {
+    pub project_id: Option<String>,
+    pub kind: NotifyKind,
+    pub title: String,
+    pub body: String,
+    pub link: Option<String>,
+    /// `None`: the kind's default ([`NotifyKind::default_priority`]).
+    pub priority: Option<NotifyPriority>,
+}
+
+/// What the rules make of a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Host off or project muted: not delivered, not recorded.
+    Dropped,
+    /// Recorded; delivered to the channels that are `true`.
+    Deliver { gui: bool, phone: bool },
+}
+
+impl Verdict {
+    fn allows(self, channel: NotifyChannel) -> bool {
+        match (self, channel) {
+            (Verdict::Dropped, _) => false,
+            (Verdict::Deliver { gui, .. }, NotifyChannel::Gui) => gui,
+            (Verdict::Deliver { phone, .. }, NotifyChannel::Phone) => phone,
+        }
+    }
+}
+
+/// `minute` (after midnight) is inside the quiet range `(start, end)`
+/// (`end` exclusive; `end < start` wraps midnight).
+fn in_quiet((start, end): (u16, u16), minute: u16) -> bool {
+    if start < end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// Apply `s` to `n` at `minute` (host local time, minutes after midnight).
+pub(crate) fn evaluate(s: &NotifySettings, n: &Notification, minute: u16) -> Verdict {
+    if !s.enabled {
+        return Verdict::Dropped;
+    }
+    if let Some(p) = &n.project_id
+        && s.muted_projects.iter().any(|m| m == p)
+    {
+        return Verdict::Dropped;
+    }
+    let route = s.route(n.kind);
+    let quiet = s
+        .quiet
+        .as_deref()
+        .and_then(vibe_config::parse_quiet)
+        .is_some_and(|q| in_quiet(q, minute));
+    Verdict::Deliver {
+        gui: route.gui,
+        phone: route.phone && (!quiet || n.priority == NotifyPriority::High),
+    }
+}
+
+/// `[notifications]` as the wire's settings.
+pub(crate) fn settings_from_config(c: &NotificationsConfig) -> NotifySettings {
+    let routes = NotifyKind::ALL
+        .into_iter()
+        .map(|kind| match c.channels.get(kind.as_str()) {
+            Some(to) => {
+                let has = |ch: NotifyChannel| to.iter().any(|t| t == ch.as_str());
+                NotifyRoute {
+                    kind,
+                    gui: has(NotifyChannel::Gui),
+                    phone: has(NotifyChannel::Phone),
+                }
+            }
+            None => NotifyRoute {
+                kind,
+                gui: true,
+                phone: true,
+            },
+        })
+        .collect();
+    NotifySettings {
+        enabled: c.enabled,
+        muted_projects: c.muted_projects.clone(),
+        routes,
+        quiet: c.quiet.clone(),
+    }
+}
+
+/// The wire's settings as `[notifications]`: every kind's channels
+/// written out; blank quiet hours and duplicate or blank project ids
+/// dropped.
+pub(crate) fn config_from_settings(s: &NotifySettings) -> NotificationsConfig {
+    let mut muted: Vec<String> = Vec::new();
+    for p in &s.muted_projects {
+        let p = p.trim();
+        if !p.is_empty() && !muted.iter().any(|m| m == p) {
+            muted.push(p.to_string());
+        }
+    }
+    let channels = NotifyKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let r = s.route(kind);
+            let to = NotifyChannel::ALL
+                .into_iter()
+                .filter(|c| match c {
+                    NotifyChannel::Gui => r.gui,
+                    NotifyChannel::Phone => r.phone,
+                })
+                .map(|c| c.as_str().to_string())
+                .collect();
+            (kind.as_str().to_string(), to)
+        })
+        .collect();
+    NotificationsConfig {
+        enabled: s.enabled,
+        muted_projects: muted,
+        channels,
+        quiet: s
+            .quiet
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_string),
+    }
+}
+
+/// `SetNotifySettings` / `SetProjectMuted`: write `s` to `[notifications]`
+/// of `config.toml` (serialized with the other config edits) and switch
+/// the hub to it. Returns the settings as stored.
+pub(crate) fn save_settings(
+    state: &crate::server::State,
+    s: NotifySettings,
+) -> Result<NotifySettings, crate::agents::EditError> {
+    let c = config_from_settings(&s);
+    let _guard = state.config_edit.lock().unwrap_or_else(|e| e.into_inner());
+    let config = vibe_config::edit::edit_config_file(&state.config.state_dir, |text| {
+        vibe_config::edit::save_notifications(text, &c)
+    })
+    .map_err(crate::agents::config_error)?;
+    let stored = settings_from_config(&config.notifications);
+    state.notify.set_settings(stored.clone());
+    Ok(stored)
+}
+
+/// The feed file in the daemon's state dir.
+pub(crate) const FEED_FILE: &str = "notifications.jsonl";
+
+/// The recorded notifications, oldest first, at most
+/// [`NOTIFICATION_FEED_CAP`]; saved to a JSONL file after every change.
+pub(crate) struct Feed {
+    /// `None`: kept in memory only.
+    path: Option<PathBuf>,
+    items: VecDeque<Notification>,
+}
+
+impl Feed {
+    /// The feed saved at `path` (lines that don't parse are skipped; a
+    /// missing file is an empty feed).
+    pub fn open(path: Option<PathBuf>) -> Self {
+        let mut items = VecDeque::new();
+        if let Some(p) = &path {
+            match std::fs::read_to_string(p) {
+                Ok(text) => items.extend(
+                    text.lines()
+                        .filter_map(|l| serde_json::from_str::<Notification>(l).ok()),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("vibed: reading {}: {e}", p.display()),
+            }
+        }
+        let mut feed = Self { path, items };
+        feed.trim();
+        feed
+    }
+
+    fn trim(&mut self) {
+        let over = self.items.len().saturating_sub(NOTIFICATION_FEED_CAP);
+        self.items.drain(..over);
+    }
+
+    pub fn push(&mut self, n: Notification) {
+        self.items.push_back(n);
+        self.trim();
+        self.save();
+    }
+
+    /// Mark `ids` read (every one when empty). `true` if any changed.
+    pub fn mark_read(&mut self, ids: &[String]) -> bool {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed = false;
+        for n in &mut self.items {
+            if !n.read && (ids.is_empty() || ids.contains(n.id.as_str())) {
+                n.read = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Newest first, with the unread count.
+    pub fn snapshot(&self) -> NotificationFeed {
+        NotificationFeed {
+            items: self.items.iter().rev().cloned().collect(),
+            unread: self.items.iter().filter(|n| !n.read).count() as u32,
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut text = String::new();
+        for n in &self.items {
+            if let Ok(line) = serde_json::to_string(n) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        if let Err(e) = vibe_config::edit::write_atomic(path, text.as_bytes()) {
+            eprintln!("vibed: writing {}: {e}", path.display());
+        }
+    }
+}
+
+/// Minutes after midnight now, in the host's local time zone.
+fn local_minute() -> u16 {
+    let now = jiff::ZonedDateTime::now();
+    now.hour() as u16 * 60 + now.minute() as u16
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The hub. Shared by the daemon's state; every method is blocking but
+/// brief.
+pub(crate) struct Hub {
+    host: String,
+    settings: Mutex<NotifySettings>,
+    channels: Mutex<Vec<Arc<dyn Channel>>>,
+    feed: Mutex<Feed>,
+    /// The local minute of day ([`local_minute`]; fixed in tests).
+    clock: Box<dyn Fn() -> u16 + Send + Sync>,
+    /// What the session source remembers per session.
+    sessions: Mutex<HashMap<String, SessionWatch>>,
+    /// Actions runs last seen per project.
+    runs: Mutex<HashMap<String, SeenRuns>>,
+}
+
+/// A project's runs as last fetched: run id to (attempt, still active).
+type SeenRuns = HashMap<u64, (u32, bool)>;
+
+/// Per session: the agent's last notice, and when its view last switched.
+#[derive(Default)]
+struct SessionWatch {
+    notice: Option<String>,
+    switched: Option<Instant>,
+}
+
+/// After a view switch the old agent stops and the new one starts: no
+/// "done" for that (the GUI's `SWITCH_QUIET`).
+pub(crate) const SWITCH_QUIET: Duration = Duration::from_secs(6);
+
+/// The longest agent notice quoted in a notification's body.
+const MAX_NOTICE: usize = 300;
+
+/// The kind of notification a session's status change asks for: entering
+/// NeedsInput, or Idle after working or Standby. Entering Standby
+/// doesn't: background shells still run. Unlike the GUI's old toast rule,
+/// Starting -> Idle doesn't either: that is the agent coming up and
+/// waiting for its first prompt (every new session), not a finished turn;
+/// a session started with a prompt goes through Working.
+pub(crate) fn session_attention(prev: &SessionStatus, next: &SessionStatus) -> Option<NotifyKind> {
+    if prev == next {
+        return None;
+    }
+    match next {
+        SessionStatus::NeedsInput => Some(NotifyKind::SessionInput),
+        SessionStatus::Idle
+            if matches!(prev, SessionStatus::Working | SessionStatus::Standby { .. }) =>
+        {
+            Some(NotifyKind::SessionDone)
+        }
+        _ => None,
+    }
+}
+
+/// `s` cut to at most `max` chars, with `…` when cut.
+fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// The run finished (`completed`).
+fn run_active(r: &ActionRun) -> bool {
+    r.status != "completed"
+}
+
+impl Hub {
+    /// A hub posting as `host`, its feed saved at `feed` (`None`: in
+    /// memory only).
+    pub fn new(host: String, settings: NotifySettings, feed: Option<PathBuf>) -> Self {
+        Self {
+            host,
+            settings: Mutex::new(settings),
+            channels: Mutex::new(Vec::new()),
+            feed: Mutex::new(Feed::open(feed)),
+            clock: Box::new(local_minute),
+            sessions: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// An agent event of session `sid` (before it is pushed): its
+    /// notification text or permission prompt is what an input request
+    /// quotes.
+    pub fn agent_event(&self, sid: &str, event: &AgentEvent) {
+        let notice = match event {
+            AgentEvent::Notification { message, .. } if !message.trim().is_empty() => {
+                message.clone()
+            }
+            AgentEvent::PermissionAsk {
+                tool_name, summary, ..
+            } => {
+                if summary.trim().is_empty() {
+                    format!("Asks to use {tool_name}")
+                } else {
+                    format!("Asks to use {tool_name}: {summary}")
+                }
+            }
+            _ => return,
+        };
+        lock(&self.sessions)
+            .entry(sid.to_string())
+            .or_default()
+            .notice = Some(clip(&notice, MAX_NOTICE));
+    }
+
+    /// Session `sid` is switching views: its agent's stop and restart
+    /// aren't a finished turn.
+    pub fn view_switched(&self, sid: &str) {
+        lock(&self.sessions)
+            .entry(sid.to_string())
+            .or_default()
+            .switched = Some(Instant::now());
+    }
+
+    /// A session's published state changed from `before` (`None`: first
+    /// sight, never notifies) to `now`: post a done / input notification
+    /// when that asks for one. Code sessions and spikes only (not Plan
+    /// threads or Feedback chats).
+    pub fn session_changed(
+        &self,
+        before: Option<(&SessionStatus, ViewMode)>,
+        now: &SessionInfo,
+    ) -> Option<Notification> {
+        let (prev, prev_view) = before?;
+        let mut sessions = lock(&self.sessions);
+        if matches!(now.status, SessionStatus::Ended) {
+            sessions.remove(&now.id);
+            return None;
+        }
+        let watch = sessions.entry(now.id.clone()).or_default();
+        if prev_view != now.view {
+            watch.switched = Some(Instant::now());
+        }
+        if now.status == SessionStatus::Working {
+            // A new turn: the old notice is stale.
+            watch.notice = None;
+        }
+        let kind = session_attention(prev, &now.status)?;
+        if !matches!(now.kind, SessionKind::Code | SessionKind::Spike { .. }) {
+            return None;
+        }
+        if kind == NotifyKind::SessionDone
+            && watch.switched.is_some_and(|t| t.elapsed() < SWITCH_QUIET)
+        {
+            return None;
+        }
+        let body = match kind {
+            NotifyKind::SessionInput => watch
+                .notice
+                .clone()
+                .unwrap_or_else(|| "Needs your input".to_string()),
+            _ => "Finished its turn".to_string(),
+        };
+        drop(sessions);
+        let title = now
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| now.branch.clone());
+        self.post(Draft {
+            project_id: Some(now.project_id.clone()).filter(|p| !p.is_empty()),
+            kind,
+            title,
+            body,
+            link: Some(format!("vibe://session/{}", now.id)),
+            priority: None,
+        })
+    }
+
+    /// A project's Actions runs as just fetched (`ListActions`): post one
+    /// notification per run that was in progress when last fetched and is
+    /// completed now (whichever client's poll saw it).
+    pub fn actions_fetched(&self, list: &ActionList) -> Vec<Notification> {
+        if list.error.is_some() || list.unavailable.is_some() {
+            return Vec::new();
+        }
+        let mut finished = Vec::new();
+        {
+            let mut all = lock(&self.runs);
+            let seen = all.entry(list.project_id.clone()).or_default();
+            for r in &list.runs {
+                let active = run_active(r);
+                if !active && seen.get(&r.id) == Some(&(r.attempt, true)) {
+                    finished.push(r.clone());
+                }
+                seen.insert(r.id, (r.attempt, active));
+            }
+            // Runs still going are kept even when this list (one branch)
+            // didn't show them; finished ones only while listed.
+            let listed: HashSet<u64> = list.runs.iter().map(|r| r.id).collect();
+            seen.retain(|id, (_, active)| *active || listed.contains(id));
+        }
+        finished
+            .into_iter()
+            .filter_map(|r| {
+                let outcome = if r.conclusion.is_empty() {
+                    "completed".to_string()
+                } else {
+                    r.conclusion.replace('_', " ")
+                };
+                self.post(Draft {
+                    project_id: Some(list.project_id.clone()),
+                    kind: NotifyKind::ActionsRunFinished,
+                    title: format!("{} #{} on {}", r.workflow, r.number, r.branch),
+                    body: if r.title.trim().is_empty() {
+                        outcome
+                    } else {
+                        format!("{outcome}: {}", clip(&r.title, MAX_NOTICE))
+                    },
+                    link: Some(r.url.clone()).filter(|u| !u.is_empty()),
+                    priority: None,
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: impl Fn() -> u16 + Send + Sync + 'static) -> Self {
+        self.clock = Box::new(clock);
+        self
+    }
+
+    pub fn add_channel(&self, channel: Arc<dyn Channel>) {
+        lock(&self.channels).push(channel);
+    }
+
+    pub fn settings(&self) -> NotifySettings {
+        lock(&self.settings).clone()
+    }
+
+    pub fn set_settings(&self, s: NotifySettings) {
+        *lock(&self.settings) = s;
+    }
+
+    /// Post a notification: `None` when the rules dropped it, else it as
+    /// recorded (and delivered to the channels its route allows).
+    pub fn post(&self, draft: Draft) -> Option<Notification> {
+        let n = Notification {
+            id: uuid::Uuid::new_v4().to_string(),
+            at: vibe_plan::now(),
+            host: self.host.clone(),
+            project_id: draft.project_id,
+            kind: draft.kind,
+            title: draft.title,
+            body: draft.body,
+            link: draft.link,
+            priority: draft
+                .priority
+                .unwrap_or_else(|| draft.kind.default_priority()),
+            read: false,
+        };
+        let verdict = evaluate(&lock(&self.settings), &n, (self.clock)());
+        if verdict == Verdict::Dropped {
+            return None;
+        }
+        lock(&self.feed).push(n.clone());
+        let channels = lock(&self.channels).clone();
+        for c in channels.iter().filter(|c| verdict.allows(c.channel())) {
+            c.deliver(&n);
+        }
+        Some(n)
+    }
+
+    /// `ListNotifications`.
+    pub fn feed(&self) -> NotificationFeed {
+        lock(&self.feed).snapshot()
+    }
+
+    /// `MarkNotificationsRead`.
+    pub fn mark_read(&self, ids: &[String]) -> NotificationFeed {
+        let mut feed = lock(&self.feed);
+        feed.mark_read(ids);
+        feed.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(kind: NotifyKind, project: Option<&str>, priority: NotifyPriority) -> Notification {
+        Notification {
+            id: "n".into(),
+            at: 0,
+            host: "h".into(),
+            project_id: project.map(str::to_string),
+            kind,
+            title: "t".into(),
+            body: "b".into(),
+            link: None,
+            priority,
+            read: false,
+        }
+    }
+
+    const ALL: Verdict = Verdict::Deliver {
+        gui: true,
+        phone: true,
+    };
+    const NOON: u16 = 12 * 60;
+
+    #[test]
+    fn defaults_deliver_everywhere() {
+        let s = NotifySettings::default();
+        for kind in NotifyKind::ALL {
+            let n = note(kind, Some("p"), NotifyPriority::Normal);
+            assert_eq!(evaluate(&s, &n, NOON), ALL, "{kind:?}");
+        }
+        let host_wide = note(NotifyKind::ScheduleRun, None, NotifyPriority::Low);
+        assert_eq!(evaluate(&s, &host_wide, NOON), ALL);
+    }
+
+    #[test]
+    fn host_then_project_then_kind() {
+        let mut s = NotifySettings {
+            muted_projects: vec!["noisy".into()],
+            ..Default::default()
+        };
+        s.routes[0] = NotifyRoute {
+            kind: NotifyKind::SessionDone,
+            gui: false,
+            phone: true,
+        };
+        let done = |p| note(NotifyKind::SessionDone, Some(p), NotifyPriority::High);
+        // Kind: only the phone.
+        assert_eq!(
+            evaluate(&s, &done("quiet-app"), NOON),
+            Verdict::Deliver {
+                gui: false,
+                phone: true
+            }
+        );
+        // Project beats kind, even for high priority.
+        assert_eq!(evaluate(&s, &done("noisy"), NOON), Verdict::Dropped);
+        let input = note(
+            NotifyKind::SessionInput,
+            Some("noisy"),
+            NotifyPriority::High,
+        );
+        assert_eq!(evaluate(&s, &input, NOON), Verdict::Dropped);
+        // Host beats everything.
+        s.enabled = false;
+        assert_eq!(evaluate(&s, &done("quiet-app"), NOON), Verdict::Dropped);
+        let host_wide = note(NotifyKind::ScheduleRun, None, NotifyPriority::High);
+        assert_eq!(evaluate(&s, &host_wide, NOON), Verdict::Dropped);
+    }
+
+    #[test]
+    fn a_kind_routed_nowhere_is_still_recorded() {
+        let mut s = NotifySettings::default();
+        s.routes
+            .retain(|r| r.kind != NotifyKind::ActionsRunFinished);
+        s.routes.push(NotifyRoute {
+            kind: NotifyKind::ActionsRunFinished,
+            gui: false,
+            phone: false,
+        });
+        let n = note(
+            NotifyKind::ActionsRunFinished,
+            Some("p"),
+            NotifyPriority::Normal,
+        );
+        assert_eq!(
+            evaluate(&s, &n, NOON),
+            Verdict::Deliver {
+                gui: false,
+                phone: false
+            }
+        );
+    }
+
+    #[test]
+    fn quiet_hours_hold_the_phone_but_not_high_priority() {
+        let s = NotifySettings {
+            quiet: Some("22:00-07:00".into()),
+            ..Default::default()
+        };
+        let normal = note(NotifyKind::SessionDone, Some("p"), NotifyPriority::Normal);
+        let high = note(NotifyKind::SessionInput, Some("p"), NotifyPriority::High);
+        let gui_only = Verdict::Deliver {
+            gui: true,
+            phone: false,
+        };
+        for m in [22 * 60, 23 * 60 + 59, 0, 3 * 60, 7 * 60 - 1] {
+            assert_eq!(evaluate(&s, &normal, m), gui_only, "minute {m}");
+            assert_eq!(evaluate(&s, &high, m), ALL, "minute {m}");
+        }
+        for m in [7 * 60, NOON, 22 * 60 - 1] {
+            assert_eq!(evaluate(&s, &normal, m), ALL, "minute {m}");
+        }
+        // A range within one day.
+        let day = NotifySettings {
+            quiet: Some("09:00-17:00".into()),
+            ..Default::default()
+        };
+        assert_eq!(evaluate(&day, &normal, NOON), gui_only);
+        assert_eq!(evaluate(&day, &normal, 8 * 60), ALL);
+        assert_eq!(evaluate(&day, &normal, 17 * 60), ALL);
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let mut s = NotifySettings {
+            enabled: false,
+            muted_projects: vec![" a ".into(), "a".into(), "".into(), "b".into()],
+            quiet: Some(" 22:00-07:00 ".into()),
+            ..Default::default()
+        };
+        s.routes[1].phone = false;
+        let c = config_from_settings(&s);
+        assert_eq!(c.muted_projects, ["a", "b"]);
+        assert_eq!(c.quiet.as_deref(), Some("22:00-07:00"));
+        assert_eq!(c.channels["session_input"], ["gui"]);
+        assert_eq!(c.channels["session_done"], ["gui", "phone"]);
+        let back = settings_from_config(&c);
+        assert!(!back.enabled);
+        assert!(back.route(NotifyKind::SessionInput).gui);
+        assert!(!back.route(NotifyKind::SessionInput).phone);
+        // Kinds the config leaves out go everywhere.
+        let empty = settings_from_config(&NotificationsConfig::default());
+        assert_eq!(empty, NotifySettings::default());
+    }
+
+    struct Spy(NotifyChannel, Mutex<Vec<String>>);
+
+    impl Channel for Spy {
+        fn channel(&self) -> NotifyChannel {
+            self.0
+        }
+        fn deliver(&self, n: &Notification) {
+            lock(&self.1).push(n.title.clone());
+        }
+    }
+
+    #[test]
+    fn hub_delivers_to_routed_channels() {
+        let s = NotifySettings {
+            muted_projects: vec!["noisy".into()],
+            quiet: Some("22:00-07:00".into()),
+            ..Default::default()
+        };
+        let hub = Hub::new("box".into(), s, None).with_clock(|| 23 * 60);
+        let gui = Arc::new(Spy(NotifyChannel::Gui, Mutex::default()));
+        let phone = Arc::new(Spy(NotifyChannel::Phone, Mutex::default()));
+        hub.add_channel(gui.clone());
+        hub.add_channel(phone.clone());
+        let draft = |kind, project: &str, title: &str| Draft {
+            project_id: Some(project.into()),
+            kind,
+            title: title.into(),
+            body: String::new(),
+            link: None,
+            priority: None,
+        };
+        let done = hub
+            .post(draft(NotifyKind::SessionDone, "app", "done"))
+            .unwrap();
+        assert_eq!(
+            (done.host.as_str(), done.priority),
+            ("box", NotifyPriority::Normal)
+        );
+        // SessionInput defaults to High: through quiet hours.
+        let input = hub
+            .post(draft(NotifyKind::SessionInput, "app", "input"))
+            .unwrap();
+        assert_eq!(input.priority, NotifyPriority::High);
+        assert!(
+            hub.post(draft(NotifyKind::SessionInput, "noisy", "muted"))
+                .is_none()
+        );
+        assert_eq!(*lock(&gui.1), ["done", "input"]);
+        assert_eq!(*lock(&phone.1), ["input"]);
+        let feed = hub.feed();
+        assert_eq!((feed.items.len(), feed.unread), (2, 2));
+        assert_eq!(feed.items[0].title, "input", "newest first");
+        let feed = hub.mark_read(&[done.id]);
+        assert_eq!(feed.unread, 1);
+    }
+
+    fn sample(i: usize) -> Notification {
+        Notification {
+            id: format!("n{i}"),
+            title: format!("t{i}"),
+            ..note(NotifyKind::SessionDone, Some("p"), NotifyPriority::Normal)
+        }
+    }
+
+    #[test]
+    fn feed_is_capped_persisted_and_remembers_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FEED_FILE);
+        let mut feed = Feed::open(Some(path.clone()));
+        for i in 0..NOTIFICATION_FEED_CAP + 5 {
+            feed.push(sample(i));
+        }
+        let snap = feed.snapshot();
+        assert_eq!(snap.items.len(), NOTIFICATION_FEED_CAP);
+        assert_eq!(snap.items[0].id, format!("n{}", NOTIFICATION_FEED_CAP + 4));
+        assert_eq!(snap.items.last().unwrap().id, "n5", "the oldest went");
+        assert_eq!(snap.unread as usize, NOTIFICATION_FEED_CAP);
+
+        assert!(feed.mark_read(&["n7".into(), "n8".into(), "gone".into()]));
+        assert!(!feed.mark_read(&["n7".into()]), "already read");
+        // Reopened from disk: same items, same read flags.
+        let reopened = Feed::open(Some(path.clone()));
+        let snap = reopened.snapshot();
+        assert_eq!(snap.items.len(), NOTIFICATION_FEED_CAP);
+        assert_eq!(snap.unread as usize, NOTIFICATION_FEED_CAP - 2);
+        assert!(snap.items.iter().find(|n| n.id == "n7").unwrap().read);
+        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines, NOTIFICATION_FEED_CAP);
+
+        // Empty ids: mark all read.
+        let mut feed = reopened;
+        assert!(feed.mark_read(&[]));
+        assert_eq!(feed.snapshot().unread, 0);
+        assert_eq!(Feed::open(Some(path)).snapshot().unread, 0);
+    }
+
+    #[test]
+    fn feed_skips_bad_lines_and_trims_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FEED_FILE);
+        let mut text = String::from("not json\n");
+        for i in 0..NOTIFICATION_FEED_CAP + 1 {
+            text.push_str(&serde_json::to_string(&sample(i)).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let snap = Feed::open(Some(path)).snapshot();
+        assert_eq!(snap.items.len(), NOTIFICATION_FEED_CAP);
+        assert_eq!(snap.items.last().unwrap().id, "n1");
+        let missing = Feed::open(Some(dir.path().join("missing")));
+        assert!(missing.snapshot().items.is_empty());
+    }
+
+    #[test]
+    fn session_attention_rule() {
+        use SessionStatus::*;
+        assert_eq!(
+            session_attention(&Working, &Idle),
+            Some(NotifyKind::SessionDone)
+        );
+        // The agent coming up is no finished turn.
+        assert_eq!(session_attention(&Starting, &Idle), None);
+        assert_eq!(
+            session_attention(&Starting, &NeedsInput),
+            Some(NotifyKind::SessionInput)
+        );
+        assert_eq!(
+            session_attention(&Standby { shells: 1 }, &Idle),
+            Some(NotifyKind::SessionDone)
+        );
+        assert_eq!(session_attention(&Working, &Standby { shells: 1 }), None);
+        assert_eq!(session_attention(&NeedsInput, &Idle), None);
+        assert_eq!(
+            session_attention(&Working, &NeedsInput),
+            Some(NotifyKind::SessionInput)
+        );
+        assert_eq!(session_attention(&NeedsInput, &NeedsInput), None);
+        assert_eq!(session_attention(&Idle, &Idle), None);
+    }
+
+    fn session(status: SessionStatus, kind: SessionKind) -> SessionInfo {
+        SessionInfo {
+            id: "s1".into(),
+            project_id: "app".into(),
+            title: None,
+            branch: "vibe/abc".into(),
+            worktree_path: "/w".into(),
+            agent: "claude".into(),
+            status,
+            view: ViewMode::Console,
+            files: vec![],
+            created_at: 0,
+            editing: vec![],
+            pending_view: None,
+            kind,
+            issues: vec![],
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn sessions_post_done_and_input() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        let console = ViewMode::Console;
+        let idle = session(SessionStatus::Idle, SessionKind::Code);
+        // First sight never notifies.
+        assert!(hub.session_changed(None, &idle).is_none());
+        let done = hub
+            .session_changed(Some((&SessionStatus::Working, console)), &idle)
+            .unwrap();
+        assert_eq!(done.kind, NotifyKind::SessionDone);
+        assert_eq!(done.title, "vibe/abc");
+        assert_eq!(done.project_id.as_deref(), Some("app"));
+        assert_eq!(done.link.as_deref(), Some("vibe://session/s1"));
+
+        // Input quotes the agent's notice; a new turn forgets it.
+        hub.agent_event(
+            "s1",
+            &AgentEvent::Notification {
+                kind: "permission_prompt".into(),
+                message: "Claude needs your permission to use Bash".into(),
+            },
+        );
+        let mut asking = session(SessionStatus::NeedsInput, SessionKind::Code);
+        asking.title = Some("Fix parser".into());
+        let input = hub
+            .session_changed(Some((&SessionStatus::Working, console)), &asking)
+            .unwrap();
+        assert_eq!(
+            (input.title.as_str(), input.body.as_str(), input.priority),
+            (
+                "Fix parser",
+                "Claude needs your permission to use Bash",
+                NotifyPriority::High
+            )
+        );
+        let working = session(SessionStatus::Working, SessionKind::Code);
+        hub.session_changed(Some((&SessionStatus::NeedsInput, console)), &working);
+        let input = hub
+            .session_changed(Some((&SessionStatus::Working, console)), &asking)
+            .unwrap();
+        assert_eq!(input.body, "Needs your input");
+
+        // Plan threads and Feedback chats don't notify.
+        for kind in [SessionKind::Plan, SessionKind::Feedback] {
+            let s = session(SessionStatus::Idle, kind);
+            assert!(
+                hub.session_changed(Some((&SessionStatus::Working, console)), &s)
+                    .is_none()
+            );
+        }
+        assert_eq!(hub.feed().items.len(), 3);
+    }
+
+    #[test]
+    fn a_view_switch_is_not_a_finished_turn() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        let mut idle = session(SessionStatus::Idle, SessionKind::Code);
+        idle.view = ViewMode::Chat;
+        // The view changed with this update.
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Working, ViewMode::Console)), &idle)
+                .is_none()
+        );
+        // The new agent's start, right after.
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Starting, ViewMode::Chat)), &idle)
+                .is_none()
+        );
+        // Asked for before it happened (SwitchView), on another session.
+        let mut other = session(SessionStatus::Idle, SessionKind::Code);
+        other.id = "s2".into();
+        hub.view_switched("s2");
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Working, ViewMode::Console)), &other)
+                .is_none()
+        );
+        // Input still notifies.
+        let mut asking = other.clone();
+        asking.status = SessionStatus::NeedsInput;
+        assert!(
+            hub.session_changed(Some((&SessionStatus::Working, ViewMode::Console)), &asking)
+                .is_some()
+        );
+    }
+
+    fn run(id: u64, attempt: u32, status: &str, conclusion: &str) -> ActionRun {
+        ActionRun {
+            id,
+            workflow: "CI".into(),
+            title: "Fix the parser".into(),
+            number: id,
+            attempt,
+            branch: "master".into(),
+            sha: "abc".into(),
+            event: "push".into(),
+            status: status.into(),
+            conclusion: conclusion.into(),
+            url: format!("https://github.com/o/r/actions/runs/{id}"),
+            actor: "me".into(),
+            created_at: 0,
+            started_at: 0,
+            updated_at: 0,
+            pull_requests: vec![],
+            sessions: vec![],
+        }
+    }
+
+    fn actions(runs: Vec<ActionRun>) -> ActionList {
+        ActionList {
+            project_id: "app".into(),
+            branch: None,
+            repo_url: None,
+            runs,
+            fetched_at: 0,
+            error: None,
+            unavailable: None,
+            needs_repo: false,
+        }
+    }
+
+    #[test]
+    fn actions_runs_notify_once_when_they_finish() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        // Already finished at first sight: nothing.
+        let first = actions(vec![
+            run(1, 1, "completed", "success"),
+            run(2, 1, "in_progress", ""),
+        ]);
+        assert!(hub.actions_fetched(&first).is_empty());
+        let later = actions(vec![
+            run(1, 1, "completed", "success"),
+            run(2, 1, "completed", "failure"),
+        ]);
+        let posted = hub.actions_fetched(&later);
+        assert_eq!(posted.len(), 1);
+        let n = &posted[0];
+        assert_eq!(n.kind, NotifyKind::ActionsRunFinished);
+        assert_eq!(n.title, "CI #2 on master");
+        assert_eq!(n.body, "failure: Fix the parser");
+        assert_eq!(
+            n.link.as_deref(),
+            Some("https://github.com/o/r/actions/runs/2")
+        );
+        // Polled again (by another client): no repeat.
+        assert!(hub.actions_fetched(&later).is_empty());
+        // A rerun is a new attempt that finishes again.
+        hub.actions_fetched(&actions(vec![run(2, 2, "queued", "")]));
+        // A list filtered to another branch doesn't forget the running one.
+        hub.actions_fetched(&actions(vec![]));
+        let rerun = hub.actions_fetched(&actions(vec![run(2, 2, "completed", "success")]));
+        assert_eq!(rerun.len(), 1);
+        // A failed fetch changes nothing.
+        let failed = ActionList {
+            error: Some("boom".into()),
+            ..actions(vec![])
+        };
+        assert!(hub.actions_fetched(&failed).is_empty());
+    }
+}

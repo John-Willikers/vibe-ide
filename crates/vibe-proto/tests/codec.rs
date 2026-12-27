@@ -684,6 +684,20 @@ fn client_samples() -> Vec<ClientMsg> {
             gui_log: None,
         },
         ClientMsg::DetachFeedbackLogs { session_id: sid() },
+        ClientMsg::ListNotifications,
+        ClientMsg::MarkNotificationsRead { ids: vec![] },
+        ClientMsg::MarkNotificationsRead {
+            ids: vec!["n-1".into(), "n-2".into()],
+        },
+        ClientMsg::GetNotifySettings,
+        ClientMsg::SetNotifySettings(Box::new(NotifySettings {
+            quiet: Some("22:00-07:00".into()),
+            ..NotifySettings::default()
+        })),
+        ClientMsg::SetProjectMuted {
+            project_id: "p".into(),
+            muted: true,
+        },
     ]
 }
 
@@ -1804,7 +1818,72 @@ fn server_samples() -> Vec<ServerMsg> {
         count: 4,
         ticks: 12,
     });
+    let posted = Notification {
+        id: "n-1".into(),
+        at: 1_766_800_000,
+        host: "box".into(),
+        project_id: Some("my-app".into()),
+        kind: NotifyKind::SessionInput,
+        title: "Fix parser".into(),
+        body: "Claude needs your permission to use Bash".into(),
+        link: Some("vibe://session/sess-1".into()),
+        priority: NotifyPriority::High,
+        read: false,
+    };
+    v.push(ServerMsg::NotificationPosted(Box::new(posted.clone())));
+    v.push(ServerMsg::Notifications(Box::default()));
+    v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
+        items: vec![
+            posted,
+            Notification {
+                id: "n-0".into(),
+                at: 1,
+                host: "box".into(),
+                project_id: None,
+                kind: NotifyKind::ActionsRunFinished,
+                title: "CI #7 on master".into(),
+                body: "success".into(),
+                link: None,
+                priority: NotifyPriority::Low,
+                read: true,
+            },
+        ],
+        unread: 1,
+    })));
+    v.push(ServerMsg::NotifySettings(Box::default()));
+    v.push(ServerMsg::NotifySettings(Box::new(NotifySettings {
+        enabled: false,
+        muted_projects: vec!["noisy".into()],
+        routes: vec![NotifyRoute {
+            kind: NotifyKind::ScheduleRun,
+            gui: false,
+            phone: true,
+        }],
+        quiet: Some("22:00-07:00".into()),
+    })));
     v
+}
+
+#[test]
+fn notify_kind_and_channel_names_round_trip() {
+    for k in NotifyKind::ALL {
+        assert_eq!(NotifyKind::parse(k.as_str()), Some(k));
+    }
+    for c in NotifyChannel::ALL {
+        assert_eq!(NotifyChannel::parse(c.as_str()), Some(c));
+    }
+    assert_eq!(NotifyKind::parse("nope"), None);
+    assert_eq!(
+        NotifyKind::SessionInput.default_priority(),
+        NotifyPriority::High
+    );
+    let s = NotifySettings::default();
+    assert!(s.enabled && s.routes.len() == NotifyKind::ALL.len());
+    let none = NotifySettings {
+        routes: vec![],
+        ..s
+    };
+    assert!(none.route(NotifyKind::SessionDone).gui);
 }
 
 /// A full 1 MiB chunk fits a frame with room to spare.
@@ -2222,8 +2301,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_42() {
-    assert_eq!(PROTOCOL_VERSION, 42);
+fn protocol_version_is_43() {
+    assert_eq!(PROTOCOL_VERSION, 43);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

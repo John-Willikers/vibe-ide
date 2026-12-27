@@ -109,6 +109,8 @@ pub(crate) struct State {
     /// Server load for the system pill, sampled while watched (see
     /// `crate::sysstats`).
     pub sysstats: crate::sysstats::SysStats,
+    /// The notification hub (see `crate::notify`).
+    pub notify: crate::notify::Hub,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -158,6 +160,8 @@ pub(crate) enum Push {
     Plugins(Box<vibe_proto::PluginList>),
     /// `ServerMsg::FeedbackUpdated`.
     Feedback(Box<vibe_proto::FeedbackReport>),
+    /// `ServerMsg::NotificationPosted`.
+    Notification(Box<vibe_proto::Notification>),
 }
 
 impl State {
@@ -190,14 +194,25 @@ impl State {
         };
         info.editing = self.telemetry.editing(id);
         let touched = self.sessions.touched(id).unwrap_or_default();
-        if let Some(sent) = announce(&mut published, &self.files(), &touched, info) {
-            let _ = self.updates.send(Push::Session(sent));
+        let before = published.get(id).map(|old| (old.status.clone(), old.view));
+        let Some(sent) = announce(&mut published, &self.files(), &touched, info) else {
+            return true;
+        };
+        // Status or view changed: the notification hub hears of it, after
+        // the update it is about and outside the publish lock.
+        let before = before.filter(|(s, v)| *s != sent.status || *v != sent.view);
+        let after = before.is_some().then(|| sent.clone());
+        let _ = self.updates.send(Push::Session(sent));
+        drop(published);
+        if let (Some((status, view)), Some(after)) = (before, after) {
+            self.notify.session_changed(Some((&status, view)), &after);
         }
         true
     }
 
     /// Push an agent event to every client.
     pub(crate) fn push_event(&self, id: &str, event: AgentEvent) {
+        self.notify.agent_event(id, &event);
         let _ = self.updates.send(Push::Event {
             session_id: id.to_string(),
             event,
@@ -470,7 +485,16 @@ impl Server {
             runs: Arc::clone(&runs),
             projects_root: config.projects_root.clone(),
         }));
+        let notify = crate::notify::Hub::new(
+            crate::platform::hostname(),
+            crate::notify::settings_from_config(&config.notifications),
+            Some(config.state_dir.join(crate::notify::FEED_FILE)),
+        );
+        notify.add_channel(Arc::new(crate::notify::GuiChannel {
+            updates: updates.clone(),
+        }));
         let state = Arc::new(State {
+            notify,
             config,
             projects,
             sessions,
