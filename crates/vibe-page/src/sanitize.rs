@@ -286,7 +286,7 @@ fn cleaner() -> &'static ammonia::Builder<'static> {
 
 /// `src` must be a `data:` image, audio or video; `href` can't be `data:`.
 fn filter_attribute<'u>(_element: &str, attribute: &str, value: &'u str) -> Option<Cow<'u, str>> {
-    let v = value.trim_start().to_ascii_lowercase();
+    let v = url_for_scheme_check(value);
     match attribute {
         "src" | "poster" => ["data:image/", "data:audio/", "data:video/"]
             .iter()
@@ -295,6 +295,19 @@ fn filter_attribute<'u>(_element: &str, attribute: &str, value: &'u str) -> Opti
         "href" => (!v.starts_with("data:")).then_some(Cow::Borrowed(value)),
         _ => Some(Cow::Borrowed(value)),
     }
+}
+
+/// A URL the way the URL parser (and browsers) read its scheme: leading and
+/// trailing C0 controls and spaces stripped, every tab, newline and carriage
+/// return removed anywhere, lower-cased. So `da&#9;ta:`, `&#1;data:` and
+/// `data&#x0A;:` all read as `data:`.
+fn url_for_scheme_check(value: &str) -> String {
+    value
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 /// Cleans a fragment down to the allowlist. Unknown `v-*` tags become

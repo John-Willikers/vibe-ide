@@ -27,6 +27,9 @@ fn javascript_urls_are_dropped() {
         r#"<a href="jav&#x09;ascript:alert(1)">x</a>"#,
         r#"<a href="data:text/html,<script>alert(1)</script>">x</a>"#,
         r#"<a href="vbscript:x">x</a>"#,
+        r#"<a href="da&#9;ta:text/html,<script>alert(1)</script>">x</a>"#,
+        r#"<a href="&#1;data:text/html,<script>alert(1)</script>">x</a>"#,
+        r#"<a href="data&#x0A;:text/html,<script>alert(1)</script>">x</a>"#,
     ] {
         let out = sanitize(src);
         assert!(!out.contains("href"), "{src} -> {out}");
@@ -54,6 +57,15 @@ fn frames_embeds_forms_and_head_tags_are_dropped() {
         assert!(!out.contains(bad), "{bad} in {out}");
     }
     assert!(out.contains("<p>in form</p>"));
+}
+
+#[test]
+fn obfuscated_srcs_are_read_like_a_browser() {
+    let out = sanitize(
+        r#"<img src="&#1; da&#9;ta:image/png;base64,AA==" alt="ok"><img src="ht&#10;tps://tracker/x.png" alt="no">"#,
+    );
+    assert!(out.contains("base64,AA=="), "{out}");
+    assert!(!out.contains("tracker"), "{out}");
 }
 
 #[test]
