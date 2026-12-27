@@ -1449,6 +1449,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         } => ServerMsg::Plugins(Box::new(
             crate::plugins::set_project(state, &project_id, &enabled).map_err(Fail::from)?,
         )),
+        ClientMsg::ListNotifications => ServerMsg::Notifications(Box::new(state.notify.feed())),
+        ClientMsg::MarkNotificationsRead { ids } => {
+            ServerMsg::Notifications(Box::new(state.notify.mark_read(&ids)))
+        }
         ClientMsg::GetNotifySettings => {
             ServerMsg::NotifySettings(Box::new(state.notify.settings()))
         }

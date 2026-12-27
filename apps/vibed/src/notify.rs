@@ -14,13 +14,20 @@
 //!
 //! Dropped ones (1, 2) are not recorded either: a muted project leaves no
 //! trace in the bell.
+//!
+//! The feed ([`Feed`]) keeps the last [`NOTIFICATION_FEED_CAP`] in
+//! `<state>/notifications.jsonl`, one JSON [`Notification`] per line,
+//! oldest first, with its read flag.
 
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::broadcast;
 use vibe_config::NotificationsConfig;
 use vibe_proto::{
-    Notification, NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings,
+    NOTIFICATION_FEED_CAP, Notification, NotificationFeed, NotifyChannel, NotifyKind,
+    NotifyPriority, NotifyRoute, NotifySettings,
 };
 
 use crate::server::Push;
@@ -197,6 +204,89 @@ pub(crate) fn save_settings(
     Ok(stored)
 }
 
+/// The feed file in the daemon's state dir.
+pub(crate) const FEED_FILE: &str = "notifications.jsonl";
+
+/// The recorded notifications, oldest first, at most
+/// [`NOTIFICATION_FEED_CAP`]; saved to a JSONL file after every change.
+pub(crate) struct Feed {
+    /// `None`: kept in memory only.
+    path: Option<PathBuf>,
+    items: VecDeque<Notification>,
+}
+
+impl Feed {
+    /// The feed saved at `path` (lines that don't parse are skipped; a
+    /// missing file is an empty feed).
+    pub fn open(path: Option<PathBuf>) -> Self {
+        let mut items = VecDeque::new();
+        if let Some(p) = &path {
+            match std::fs::read_to_string(p) {
+                Ok(text) => items.extend(
+                    text.lines()
+                        .filter_map(|l| serde_json::from_str::<Notification>(l).ok()),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("vibed: reading {}: {e}", p.display()),
+            }
+        }
+        let mut feed = Self { path, items };
+        feed.trim();
+        feed
+    }
+
+    fn trim(&mut self) {
+        let over = self.items.len().saturating_sub(NOTIFICATION_FEED_CAP);
+        self.items.drain(..over);
+    }
+
+    pub fn push(&mut self, n: Notification) {
+        self.items.push_back(n);
+        self.trim();
+        self.save();
+    }
+
+    /// Mark `ids` read (every one when empty). `true` if any changed.
+    pub fn mark_read(&mut self, ids: &[String]) -> bool {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed = false;
+        for n in &mut self.items {
+            if !n.read && (ids.is_empty() || ids.contains(n.id.as_str())) {
+                n.read = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Newest first, with the unread count.
+    pub fn snapshot(&self) -> NotificationFeed {
+        NotificationFeed {
+            items: self.items.iter().rev().cloned().collect(),
+            unread: self.items.iter().filter(|n| !n.read).count() as u32,
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut text = String::new();
+        for n in &self.items {
+            if let Ok(line) = serde_json::to_string(n) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        if let Err(e) = vibe_config::edit::write_atomic(path, text.as_bytes()) {
+            eprintln!("vibed: writing {}: {e}", path.display());
+        }
+    }
+}
+
 /// Minutes after midnight now, in the host's local time zone.
 fn local_minute() -> u16 {
     let now = jiff::ZonedDateTime::now();
@@ -213,19 +303,20 @@ pub(crate) struct Hub {
     host: String,
     settings: Mutex<NotifySettings>,
     channels: Mutex<Vec<Arc<dyn Channel>>>,
-    /// Recorded notifications, oldest first.
-    feed: Mutex<Vec<Notification>>,
+    feed: Mutex<Feed>,
     /// The local minute of day ([`local_minute`]; fixed in tests).
     clock: Box<dyn Fn() -> u16 + Send + Sync>,
 }
 
 impl Hub {
-    pub fn new(host: String, settings: NotifySettings) -> Self {
+    /// A hub posting as `host`, its feed saved at `feed` (`None`: in
+    /// memory only).
+    pub fn new(host: String, settings: NotifySettings, feed: Option<PathBuf>) -> Self {
         Self {
             host,
             settings: Mutex::new(settings),
             channels: Mutex::new(Vec::new()),
-            feed: Mutex::new(Vec::new()),
+            feed: Mutex::new(Feed::open(feed)),
             clock: Box::new(local_minute),
         }
     }
@@ -275,6 +366,18 @@ impl Hub {
             c.deliver(&n);
         }
         Some(n)
+    }
+
+    /// `ListNotifications`.
+    pub fn feed(&self) -> NotificationFeed {
+        lock(&self.feed).snapshot()
+    }
+
+    /// `MarkNotificationsRead`.
+    pub fn mark_read(&self, ids: &[String]) -> NotificationFeed {
+        let mut feed = lock(&self.feed);
+        feed.mark_read(ids);
+        feed.snapshot()
     }
 }
 
@@ -443,7 +546,7 @@ mod tests {
             quiet: Some("22:00-07:00".into()),
             ..Default::default()
         };
-        let hub = Hub::new("box".into(), s).with_clock(|| 23 * 60);
+        let hub = Hub::new("box".into(), s, None).with_clock(|| 23 * 60);
         let gui = Arc::new(Spy(NotifyChannel::Gui, Mutex::default()));
         let phone = Arc::new(Spy(NotifyChannel::Phone, Mutex::default()));
         hub.add_channel(gui.clone());
@@ -474,6 +577,67 @@ mod tests {
         );
         assert_eq!(*lock(&gui.1), ["done", "input"]);
         assert_eq!(*lock(&phone.1), ["input"]);
-        assert_eq!(lock(&hub.feed).len(), 2);
+        let feed = hub.feed();
+        assert_eq!((feed.items.len(), feed.unread), (2, 2));
+        assert_eq!(feed.items[0].title, "input", "newest first");
+        let feed = hub.mark_read(&[done.id]);
+        assert_eq!(feed.unread, 1);
+    }
+
+    fn sample(i: usize) -> Notification {
+        Notification {
+            id: format!("n{i}"),
+            title: format!("t{i}"),
+            ..note(NotifyKind::SessionDone, Some("p"), NotifyPriority::Normal)
+        }
+    }
+
+    #[test]
+    fn feed_is_capped_persisted_and_remembers_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FEED_FILE);
+        let mut feed = Feed::open(Some(path.clone()));
+        for i in 0..NOTIFICATION_FEED_CAP + 5 {
+            feed.push(sample(i));
+        }
+        let snap = feed.snapshot();
+        assert_eq!(snap.items.len(), NOTIFICATION_FEED_CAP);
+        assert_eq!(snap.items[0].id, format!("n{}", NOTIFICATION_FEED_CAP + 4));
+        assert_eq!(snap.items.last().unwrap().id, "n5", "the oldest went");
+        assert_eq!(snap.unread as usize, NOTIFICATION_FEED_CAP);
+
+        assert!(feed.mark_read(&["n7".into(), "n8".into(), "gone".into()]));
+        assert!(!feed.mark_read(&["n7".into()]), "already read");
+        // Reopened from disk: same items, same read flags.
+        let reopened = Feed::open(Some(path.clone()));
+        let snap = reopened.snapshot();
+        assert_eq!(snap.items.len(), NOTIFICATION_FEED_CAP);
+        assert_eq!(snap.unread as usize, NOTIFICATION_FEED_CAP - 2);
+        assert!(snap.items.iter().find(|n| n.id == "n7").unwrap().read);
+        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines, NOTIFICATION_FEED_CAP);
+
+        // Empty ids: mark all read.
+        let mut feed = reopened;
+        assert!(feed.mark_read(&[]));
+        assert_eq!(feed.snapshot().unread, 0);
+        assert_eq!(Feed::open(Some(path)).snapshot().unread, 0);
+    }
+
+    #[test]
+    fn feed_skips_bad_lines_and_trims_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FEED_FILE);
+        let mut text = String::from("not json\n");
+        for i in 0..NOTIFICATION_FEED_CAP + 1 {
+            text.push_str(&serde_json::to_string(&sample(i)).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let snap = Feed::open(Some(path)).snapshot();
+        assert_eq!(snap.items.len(), NOTIFICATION_FEED_CAP);
+        assert_eq!(snap.items.last().unwrap().id, "n1");
+        let missing = Feed::open(Some(dir.path().join("missing")));
+        assert!(missing.snapshot().items.is_empty());
     }
 }

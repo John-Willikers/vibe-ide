@@ -477,6 +477,7 @@ impl Server {
         let notify = crate::notify::Hub::new(
             crate::platform::hostname(),
             crate::notify::settings_from_config(&config.notifications),
+            Some(config.state_dir.join(crate::notify::FEED_FILE)),
         );
         notify.add_channel(Arc::new(crate::notify::GuiChannel {
             updates: updates.clone(),
