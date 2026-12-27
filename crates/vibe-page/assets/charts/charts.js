@@ -740,6 +740,7 @@
     g.cross = svg('g', { class: 'v-cross' }, root);
     st.g = g;
     RENDER[st.type](st, g);
+    if (g.sweep && st.chart.classList.contains('v-chart-pre')) g.sweep(0);
   }
 
   /* ---------- Legend, tooltips, resizing ---------- */
@@ -888,6 +889,83 @@
     tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
   }
 
+  /* ---------- Draw-in ---------- */
+
+  /* Runs fn once, the first time el scrolls into view: through the motion
+     module's Vibe.onVisible when it is there, else an observer of our own. */
+  function whenVisible(el, fn) {
+    var done = false;
+    function go() {
+      if (done) return;
+      done = true;
+      fn();
+    }
+    if (typeof Vibe.onVisible === 'function') {
+      try {
+        Vibe.onVisible(el, go);
+        return;
+      } catch (e) {
+        /* fall through to our own observer */
+      }
+    }
+    if (!window.IntersectionObserver) return go();
+    var io = new IntersectionObserver(
+      function (entries) {
+        if (
+          entries.some(function (e) {
+            return e.isIntersecting;
+          })
+        ) {
+          io.disconnect();
+          go();
+        }
+      },
+      { threshold: 0.2 }
+    );
+    io.observe(el);
+  }
+
+  /* Until it is seen, a chart waits in .v-chart-pre (bars flat, lines
+     undrawn, pie empty); then .v-chart-play animates it in, once. */
+  function play(st) {
+    var chart = st.chart;
+    if (!chart.classList.contains('v-chart-pre')) return;
+    var g = st.g;
+    var n = Math.max(1, st.parsed.labels.length);
+    if (g && g.marks) {
+      Array.prototype.forEach.call(g.marks.children, function (m) {
+        var i = +m.getAttribute('data-i') || 0;
+        var s = +m.getAttribute('data-s') || 0;
+        var c = m.classList;
+        var d;
+        if (c.contains('v-line') || c.contains('v-area')) d = s * 120;
+        else if (c.contains('v-dot') && !c.contains('v-point')) d = 450 + (i / n) * 450 + s * 120;
+        else d = Math.min(i * (480 / n), 480) + s * 60;
+        m.style.setProperty('--d', Math.round(d) + 'ms');
+      });
+    }
+    chart.classList.remove('v-chart-pre');
+    chart.classList.add('v-chart-play');
+    if (g && g.sweep) {
+      var start = null;
+      var frame = window.requestAnimationFrame || function (f) {
+        return setTimeout(function () {
+          f(Date.now());
+        }, 16);
+      };
+      var step = function (now) {
+        if (start == null) start = now;
+        var t = Math.min(1, (now - start) / 850);
+        if (st.g && st.g.sweep) st.g.sweep(1 - Math.pow(1 - t, 3));
+        if (t < 1) frame(step);
+      };
+      frame(step);
+    }
+    setTimeout(function () {
+      chart.classList.remove('v-chart-play');
+    }, 1800);
+  }
+
   function interact(st) {
     st.tip = html('div', 'v-chart-tip', null, st.plot);
     st.tip.hidden = true;
@@ -930,6 +1008,7 @@
     var table = chart.querySelector('table');
     var parsed = table ? parse(table, type) : { error: 'there is no table' };
     var st = { chart: chart, type: type, parsed: parsed };
+    chart.__vibeChart = st;
     if (!parsed.error && (type === 'pie' || type === 'donut')) {
       var negative = parsed.series[0].values.some(function (v) {
         return v < 0;
@@ -986,6 +1065,13 @@
     st.plot.style.height = chartHeight(st) + 'px';
     legend(st);
     interact(st);
+    // Reduced motion, or <v-page motion="none">: drawn as is.
+    if (Vibe.motion(chart)) {
+      chart.classList.add('v-chart-pre');
+      whenVisible(st.plot, function () {
+        play(st);
+      });
+    }
     view(chart.getAttribute('data-view') === 'table');
   }
 
@@ -1051,7 +1137,23 @@
       svg('circle', { class: 'v-spark-dot', cx: pts[n - 1][0], cy: pts[n - 1][1], r: 2 }, root);
     }
     el.appendChild(root);
+    if (Vibe.motion(el)) {
+      el.classList.add('v-spark-pre');
+      whenVisible(el, function () {
+        el.classList.remove('v-spark-pre');
+        el.classList.add('v-spark-play');
+      });
+    }
   }
+
+  // Charts never scrolled to still print whole.
+  window.addEventListener('beforeprint', function () {
+    Vibe.all(document, 'v-chart.v-chart-pre').forEach(function (chart) {
+      chart.classList.remove('v-chart-pre');
+      var st = chart.__vibeChart;
+      if (st && st.g && st.g.sweep) st.g.sweep(1);
+    });
+  });
 
   Vibe.register('charts', function (root) {
     Vibe.all(root, 'table[data-chart]').forEach(shorthand);

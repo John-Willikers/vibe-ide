@@ -103,7 +103,41 @@ v-spark > svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .v-spark-dot { fill: currentColor; }
 .v-spark-bar { fill: currentColor; }
 
+/* Draw-in, once, when the chart first scrolls into view: bars grow, lines
+   draw, dots and areas fade in (pie slices sweep from charts.js). */
+v-chart .v-bar { transform-box: fill-box; transform-origin: 50% 100%; }
+v-chart .v-bar.v-neg { transform-origin: 50% 0; }
+v-chart .v-hbar { transform-origin: 0 50%; }
+v-chart .v-hbar.v-neg { transform-origin: 100% 50%; }
+.v-chart-pre .v-bar { transform: scaleY(0); }
+.v-chart-pre .v-hbar { transform: scaleX(0); }
+.v-chart-pre .v-line, .v-spark-pre .v-spark-line { stroke-dasharray: 1; stroke-dashoffset: 1; }
+.v-chart-pre .v-area, .v-chart-pre .v-dot, .v-spark-pre .v-spark-fill, .v-spark-pre .v-spark-dot { opacity: 0; }
+.v-spark-pre .v-spark-bar { transform: scaleY(0); }
+.v-spark-bar { transform-box: fill-box; transform-origin: 50% 100%; }
+.v-chart-play .v-bar { animation: v-chart-grow-y .7s var(--v-ease) var(--d, 0ms) both; }
+.v-chart-play .v-hbar { animation-name: v-chart-grow-x; }
+.v-chart-play .v-line, .v-spark-play .v-spark-line { stroke-dasharray: 1; animation: v-chart-draw .9s var(--v-ease) var(--d, 0ms) both; }
+.v-chart-play .v-area, .v-chart-play .v-dot, .v-spark-play .v-spark-fill, .v-spark-play .v-spark-dot { animation: v-chart-fade .5s var(--v-ease) var(--d, 0ms) both; }
+.v-chart-play .v-area { animation-duration: 1s; }
+.v-spark-play .v-spark-fill, .v-spark-play .v-spark-dot { animation-delay: .5s; }
+.v-spark-play .v-spark-bar { animation: v-chart-grow-y .6s var(--v-ease) both; }
+@keyframes v-chart-grow-y { from { transform: scaleY(0); } }
+@keyframes v-chart-grow-x { from { transform: scaleX(0); } }
+@keyframes v-chart-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes v-chart-fade { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .v-chart-pre .v-bar, .v-chart-pre .v-hbar, .v-spark-pre .v-spark-bar { transform: none; }
+  .v-chart-pre .v-line, .v-spark-pre .v-spark-line { stroke-dasharray: none; }
+  .v-chart-pre .v-area, .v-chart-pre .v-dot, .v-spark-pre .v-spark-fill, .v-spark-pre .v-spark-dot { opacity: 1; }
+  .v-chart-play *, .v-spark-play * { animation: none !important; }
+}
+
 @media print {
+  .v-chart-pre .v-bar, .v-chart-pre .v-hbar, .v-spark-pre .v-spark-bar { transform: none; }
+  .v-chart-pre .v-line, .v-spark-pre .v-spark-line { stroke-dasharray: none; }
+  .v-chart-pre .v-area, .v-chart-pre .v-dot, .v-spark-pre .v-spark-fill, .v-spark-pre .v-spark-dot { opacity: 1; }
   .v-chart-figure { break-inside: avoid; }
   .v-chart-figure[hidden], .v-chart-data[hidden] { display: block; }
   .v-chart-bar { display: none; }
