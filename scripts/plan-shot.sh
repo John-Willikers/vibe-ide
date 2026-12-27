@@ -58,7 +58,7 @@ for tool in Xvfb xdotool import convert git python3; do
 done
 
 echo "plan-shot: building vibed + vibe-gui"
-(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui)
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 
 # Short temp path: the daemon socket must fit in sun_path.

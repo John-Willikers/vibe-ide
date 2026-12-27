@@ -22,7 +22,7 @@ for tool in Xvfb xdotool import; do
 done
 
 echo "feedback-shot: building the feedback_preview example"
-(cd "$ROOT" && cargo build -q -p vibe-gui --example feedback_preview)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibe-gui --example feedback_preview)
 BIN="$ROOT/target/debug/examples/feedback_preview"
 
 TMP=$(mktemp -d /tmp/vfb.XXXXXX)

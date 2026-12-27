@@ -30,7 +30,7 @@ for tool in Xvfb xdotool import git; do
 done
 
 echo "filetabs-shot: building vibed + vibe-gui"
-(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui)
 BIN="$ROOT/target/debug"
 
 # Short temp path: the daemon socket must fit in sun_path.

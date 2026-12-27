@@ -39,7 +39,7 @@ for tool in Xvfb xdotool import git; do
 done
 
 echo "telemetry-shot: building vibed, vibe-gui"
-(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui --example create_session)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui --example create_session)
 BIN="$ROOT/target/debug"
 
 TMP=$(mktemp -d /tmp/vtl.XXXXXX)

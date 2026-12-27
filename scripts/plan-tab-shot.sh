@@ -21,7 +21,7 @@ for tool in Xvfb xdotool import; do
 done
 
 echo "plan-tab-shot: building the plan_preview example"
-(cd "$ROOT" && cargo build -q -p vibe-gui --example plan_preview)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibe-gui --example plan_preview)
 BIN="$ROOT/target/debug/examples/plan_preview"
 
 TMP=$(mktemp -d /tmp/vpt.XXXXXX)
