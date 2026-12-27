@@ -3,10 +3,12 @@
 //! - what the GUI reports about itself (`StartFeedback`'s version and OS);
 //! - which session the view resumes, and which reports are its own;
 //! - the preview card: its kind chip, the body as shown (without the
-//!   hidden marker) and its state (waiting, draft, sending, sent).
+//!   hidden marker) and its state (waiting, draft, sending, sent);
+//! - a failed Send: its message, and whether it needs GitHub connected
+//!   (the Settings link).
 
 use vibe_proto::{
-    BuildInfo, FeedbackKind, FeedbackReport, SessionInfo, SessionKind, SessionStatus,
+    BuildInfo, ErrorCode, FeedbackKind, FeedbackReport, SessionInfo, SessionKind, SessionStatus,
 };
 
 /// Where Send files the report, as the card names it.
@@ -73,15 +75,47 @@ pub enum Card {
     Draft,
     /// `SendFeedback` in flight.
     Sending,
+    /// Filed: "Filed as #N" with its link; Send is gone.
+    Sent { number: u64, url: String },
 }
 
 /// The card's state for `report` (the latest one received) while a Send
 /// is (or isn't) in flight.
 pub fn card(report: Option<&FeedbackReport>, sending: bool) -> Card {
+    if let Some(sent) = report.and_then(|r| r.sent.as_ref()) {
+        return Card::Sent {
+            number: sent.number,
+            url: sent.url.clone(),
+        };
+    }
     match report.and_then(|r| r.issue.as_ref()) {
         None => Card::Waiting,
         Some(_) if sending => Card::Sending,
         Some(_) => Card::Draft,
+    }
+}
+
+/// A Send that didn't go through, as the card shows it (in red).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendFailure {
+    pub message: String,
+    /// GitHub (gh) is missing or logged out on the server: the card links
+    /// to Settings → Accounts, where GitHub is connected.
+    pub connect_github: bool,
+}
+
+/// What a failed `SendFeedback` (error `code`, `message`) tells the user.
+/// The daemon answers `Conflict` when gh is missing or logged out, and
+/// `Conflict` too for a report already sent, which needs no fix.
+pub fn send_failure(code: Option<ErrorCode>, message: &str) -> SendFailure {
+    let gh = code == Some(ErrorCode::Conflict) && !message.contains("already sent");
+    SendFailure {
+        message: if message.trim().is_empty() {
+            "Sending failed.".into()
+        } else {
+            format!("Not sent: {}", message.trim())
+        },
+        connect_github: gh,
     }
 }
 
@@ -178,5 +212,45 @@ mod tests {
         assert_eq!(card(Some(&report(false)), true), Card::Waiting);
         assert_eq!(card(Some(&report(true)), false), Card::Draft);
         assert_eq!(card(Some(&report(true)), true), Card::Sending);
+        let mut sent = report(true);
+        sent.sent = Some(vibe_proto::FeedbackSent {
+            number: 131,
+            url: "https://github.com/John-Willikers/vibe-ide/issues/131".into(),
+        });
+        let filed = Card::Sent {
+            number: 131,
+            url: "https://github.com/John-Willikers/vibe-ide/issues/131".into(),
+        };
+        assert_eq!(card(Some(&sent), false), filed);
+        assert_eq!(
+            card(Some(&sent), true),
+            filed,
+            "sent wins over a Send in flight"
+        );
+    }
+
+    #[test]
+    fn send_failures_link_to_settings_when_github_is_not_connected() {
+        let logged_out = send_failure(
+            Some(ErrorCode::Conflict),
+            "GitHub isn't connected on the server: connect it in Settings.",
+        );
+        assert!(logged_out.connect_github);
+        assert_eq!(
+            logged_out.message,
+            "Not sent: GitHub isn't connected on the server: connect it in Settings."
+        );
+        let no_gh = "The GitHub CLI (gh) is not installed on the server: \
+                     install it and connect GitHub in Settings.";
+        assert!(send_failure(Some(ErrorCode::Conflict), no_gh).connect_github);
+        let twice = send_failure(
+            Some(ErrorCode::Conflict),
+            "this report was already sent as #3: https://x",
+        );
+        assert!(!twice.connect_github);
+        let io = send_failure(Some(ErrorCode::Io), "gh: HTTP 502");
+        assert!(!io.connect_github);
+        assert_eq!(io.message, "Not sent: gh: HTTP 502");
+        assert_eq!(send_failure(None, " ").message, "Sending failed.");
     }
 }

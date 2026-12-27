@@ -922,8 +922,9 @@ pub enum ClientMsg {
     /// repository. Nothing is filed without it, and only once: a report
     /// already sent is refused (`Conflict`). Replies
     /// [`ServerMsg::Feedback`] with [`FeedbackReport::sent`] set (also
-    /// pushed); gh missing or logged out is an `Unavailable` error and the
-    /// report stays, to be sent again.
+    /// pushed); gh missing or logged out is a `Conflict` error (its message
+    /// says to connect GitHub in Settings) and the report stays, to be
+    /// sent again.
     SendFeedback {
         session_id: String,
     },

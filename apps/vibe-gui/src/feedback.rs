@@ -37,7 +37,7 @@ use gpui::{
     Subscription, Window, div, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     spinner::Spinner,
@@ -60,6 +60,8 @@ const CARD_WIDTH: f32 = 400.;
 pub enum FeedbackEvent {
     /// Escape, a click on ×: hide the view (its state is kept).
     Close,
+    /// "Connect GitHub": hide the view and open Settings → Accounts.
+    OpenAccounts,
 }
 
 pub struct FeedbackView {
@@ -82,6 +84,12 @@ pub struct FeedbackView {
     report_rev: u64,
     /// Live Feedback sessions were looked for on this connection.
     resume_checked: bool,
+    /// `SendFeedback` in flight.
+    sending: bool,
+    /// Why the last Send didn't go through (the report is kept).
+    send_error: Option<rules::SendFailure>,
+    /// `EndSession` of a sent report in flight ("New feedback").
+    ending: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -140,6 +148,9 @@ impl FeedbackView {
             report: None,
             report_rev: 0,
             resume_checked: false,
+            sending: false,
+            send_error: None,
+            ending: false,
             _subs: vec![sub],
         }
     }
@@ -149,6 +160,8 @@ impl FeedbackView {
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         self.generation.bump();
         self.starting = false;
+        self.sending = false;
+        self.ending = false;
         self.resume_checked = false;
         let connected = backend.is_some();
         self.backend = backend.clone();
@@ -239,6 +252,9 @@ impl FeedbackView {
         self.session = None;
         self.chat = None;
         self.report = None;
+        self.sending = false;
+        self.send_error = None;
+        self.ending = false;
         self.composer.update(cx, |c, cx| c.request_focus(cx));
         cx.notify();
     }
@@ -304,6 +320,7 @@ impl FeedbackView {
         self.chat = Some(chat);
         self.report = None;
         self.notice = None;
+        self.send_error = None;
         match report {
             Some(r) => self.apply_report(r, cx),
             None => self.load_report(id, cx),
@@ -382,6 +399,88 @@ impl FeedbackView {
             self.report_rev += 1;
             cx.notify();
         }
+    }
+
+    // ---- send ---------------------------------------------------------------
+
+    /// **Send**: file the report on the Vibe IDE repository. A failure
+    /// (gh logged out, say) shows on the card and the report stays.
+    fn send(&mut self, cx: &mut Context<Self>) {
+        let (Some(b), Some(sid)) = (&self.backend, self.session_id()) else {
+            return;
+        };
+        if self.sending || rules::card(self.report.as_ref(), false) != Card::Draft {
+            return;
+        }
+        self.sending = true;
+        self.send_error = None;
+        let fut = b.request(ClientMsg::SendFeedback {
+            session_id: sid.clone(),
+        });
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                this.sending = false;
+                match reply {
+                    Ok(ServerMsg::Feedback(r)) => {
+                        if let Some(sent) = &r.sent {
+                            log::info!("feedback {sid}: filed as {}", sent.url);
+                        }
+                        this.apply_report(*r, cx);
+                    }
+                    Ok(other) => {
+                        let msg = format!("unexpected reply {other:?}");
+                        this.send_error = Some(rules::send_failure(None, &msg));
+                    }
+                    Err(e) => {
+                        let msg = error_text(&e);
+                        log::warn!("feedback {sid}: Send: {msg}");
+                        this.send_error = Some(rules::send_failure(e.code(), &msg));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// **New feedback** after a Send: end the sent conversation (its
+    /// scratch folder goes) and start over.
+    fn new_feedback(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.session_id() else {
+            return;
+        };
+        let Some(b) = &self.backend else {
+            self.forget_session(cx);
+            return;
+        };
+        if self.ending {
+            return;
+        }
+        self.ending = true;
+        let fut = b.request(ClientMsg::EndSession {
+            session_id: sid.clone(),
+            cleanup: true,
+            keep_branch: false,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = fut.await {
+                // Filed already: a leftover session only costs a folder.
+                log::warn!("feedback {sid}: ending: {}", error_text(&e));
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.session_id().as_deref() == Some(sid.as_str()) {
+                    this.forget_session(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // ---- drawing ------------------------------------------------------------
@@ -483,7 +582,7 @@ impl FeedbackView {
 
     /// The preview card: the issue as Send would file it.
     fn render_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let state = rules::card(self.report.as_ref(), false);
+        let state = rules::card(self.report.as_ref(), self.sending);
         let theme = cx.theme();
         let head = v_flex()
             .flex_shrink_0()
@@ -569,20 +668,121 @@ impl FeedbackView {
             .bg(theme.secondary.opacity(0.35))
             .child(head)
             .child(body)
-            .when(state == Card::Draft, |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_4()
-                        .py_2()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("To change it, ask in the chat (\"make the title shorter\")."),
-                )
-            })
+            .children(self.render_footer(&state, cx))
             .into_any_element()
+    }
+
+    /// Under the issue: Send (and what went wrong), or where it was filed.
+    fn render_footer(&self, state: &Card, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let footer = v_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border);
+        let hint = |text: &'static str| {
+            div()
+                .flex_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let el = match state {
+            Card::Waiting => return None,
+            Card::Draft | Card::Sending => {
+                let sending = *state == Card::Sending;
+                let error = self.send_error.clone().map(|f| {
+                    v_flex()
+                        .gap_1()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(f.message.clone())
+                        .when(f.connect_github, |el| {
+                            el.child(
+                                Button::new("feedback-connect-github")
+                                    .link()
+                                    .xsmall()
+                                    .icon(Lucide::Github)
+                                    .label("Connect GitHub in Settings → Accounts")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(FeedbackEvent::OpenAccounts)
+                                    })),
+                            )
+                        })
+                });
+                footer.children(error).child(
+                    h_flex()
+                        .gap_2()
+                        .child(hint(
+                            "To change it, ask in the chat (\"make the title shorter\").",
+                        ))
+                        .child(
+                            Button::new("feedback-send")
+                                .primary()
+                                .small()
+                                .icon(Lucide::Send)
+                                .label("Send")
+                                .loading(sending)
+                                .disabled(sending || self.backend.is_none())
+                                .tooltip("Post this issue publicly on John-Willikers/vibe-ide")
+                                .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                        ),
+                )
+            }
+            Card::Sent { number, url } => {
+                let link = url.clone();
+                footer
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                Icon::new(Lucide::CircleCheck)
+                                    .small()
+                                    .text_color(theme.success),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Filed as #{number}")),
+                            )
+                            .child(
+                                Button::new("feedback-open-issue")
+                                    .link()
+                                    .xsmall()
+                                    .icon(Lucide::ExternalLink)
+                                    .label("Open on GitHub")
+                                    .tooltip(SharedString::from(url.clone()))
+                                    .on_click(move |_, _, cx| cx.open_url(&link)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(hint("Thanks! It's filed, and can't be sent twice."))
+                            .child(
+                                Button::new("feedback-send")
+                                    .small()
+                                    .icon(Lucide::Send)
+                                    .label("Sent")
+                                    .disabled(true),
+                            )
+                            .child(
+                                Button::new("feedback-new")
+                                    .outline()
+                                    .small()
+                                    .icon(Lucide::Plus)
+                                    .label("New feedback")
+                                    .loading(self.ending)
+                                    .disabled(self.ending)
+                                    .on_click(cx.listener(|this, _, _, cx| this.new_feedback(cx))),
+                            ),
+                    )
+            }
+        };
+        Some(el.into_any_element())
     }
 }
 

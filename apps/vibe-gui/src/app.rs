@@ -1435,6 +1435,11 @@ impl VibeApp {
                     window,
                     |this, _, ev: &FeedbackEvent, window, cx| match ev {
                         FeedbackEvent::Close => this.close_feedback(window, cx),
+                        FeedbackEvent::OpenAccounts => {
+                            // Its report stays: reopen it to Send again.
+                            this.close_feedback(window, cx);
+                            this.open_settings(Section::Accounts, window, cx);
+                        }
                     },
                 ));
                 self.feedback = Some(view.clone());
