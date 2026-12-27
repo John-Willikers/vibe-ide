@@ -576,6 +576,12 @@ impl VibeApp {
             self.setup
                 .update(cx, |s, cx| s.on_server_msgs(&batch.server, cx));
         }
+        // The Feedback view's chat and report (its session is no tab).
+        if let Some(f) = &self.feedback
+            && !batch.server.is_empty()
+        {
+            f.update(cx, |f, cx| f.on_server_msgs(&batch.server, cx));
+        }
         // Branches, session counts and "last opened" may have changed.
         let refresh_projects = batch.server.iter().any(|m| {
             matches!(
@@ -1423,7 +1429,7 @@ impl VibeApp {
             Some(v) => v.clone(),
             None => {
                 let backend = self.backend.clone();
-                let view = cx.new(|cx| FeedbackView::new(backend, cx));
+                let view = cx.new(|cx| FeedbackView::new(backend, window, cx));
                 self._feedback_sub = Some(cx.subscribe_in(
                     &view,
                     window,
