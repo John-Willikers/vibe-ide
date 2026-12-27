@@ -4045,6 +4045,12 @@ pub struct Schedule {
     /// as [`ScheduleRunStatus::TimedOut`]. 0 means the default (30 min,
     /// [`crate::schedule::DEFAULT_TIMEOUT_SECS`]).
     pub timeout_secs: u32,
+    /// "Notify me": its finished runs post a [`NotifyKind::ScheduleRun`]
+    /// notification to the host's hub (protocol 49). On by default (also
+    /// for schedules saved before it existed); off keeps a noisy
+    /// every-few-minutes job silent.
+    #[serde(default = "crate::schedule::notify_default")]
+    pub notify: bool,
 }
 
 /// One schedule as [`ServerMsg::Schedules`] lists it.
@@ -4123,8 +4129,8 @@ pub struct FiledIssue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleDraft {
     /// Valid as it is (it passed the same checks as `UpsertSchedule`), but
-    /// not saved: `id` empty, `enabled`, `created_at` and `timeout_secs`
-    /// 0.
+    /// not saved: `id` empty, `enabled` and `notify` on, `created_at` and
+    /// `timeout_secs` 0.
     pub schedule: Schedule,
     /// What the request left open and was filled in, in words ("in the
     /// morning" taken as 7:00), for the user to check.

@@ -780,6 +780,8 @@ fn schedule() -> Schedule {
         project_id: Some("p1".into()),
         created_at: 1_767_000_000,
         timeout_secs: 0,
+        // Off, so the round trip shows it travels.
+        notify: false,
     }
 }
 
@@ -2526,8 +2528,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_48() {
-    assert_eq!(PROTOCOL_VERSION, 48);
+fn protocol_version_is_49() {
+    assert_eq!(PROTOCOL_VERSION, 49);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

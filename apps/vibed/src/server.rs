@@ -733,6 +733,13 @@ impl Server {
                     st.publish(id);
                 }
             }));
+            // Finished schedule runs go to the notification hub.
+            let weak = Arc::downgrade(&state);
+            state.schedules.set_notifier(Box::new(move |schedule, run| {
+                if let Some(st) = weak.upgrade() {
+                    st.notify.schedule_ran(schedule, run);
+                }
+            }));
         }
         let hook_task = tokio::spawn(hooks::serve(Arc::clone(&state), hook_listener));
         let chat_task = tokio::spawn(forward_chat(
