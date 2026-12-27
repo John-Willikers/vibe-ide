@@ -203,18 +203,55 @@ fn scheme(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The folder under the temp dir holding "Open in browser" pages.
+/// The folder under [`temp_base`] holding "Open in browser" pages.
 const TEMP_FOLDER: &str = "vibe-html";
 /// Pages older than this are removed when another one is written.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Write `page` to a new file `<temp>/vibe-html/page-<uuid>.html` (only
-/// the user can read it on unix) and return its path. Removes the pages
+/// A per-user folder for "Open in browser" pages: `$XDG_RUNTIME_DIR` on
+/// Linux, else the user's cache dir (`~/.cache`, `%LOCALAPPDATA%`,
+/// `~/Library/Caches`), else a `vibe-<uid>` folder in the shared temp dir
+/// ([`write_temp_page`] checks we own it).
+pub fn temp_base() -> PathBuf {
+    if let Some(d) = dirs::runtime_dir().or_else(dirs::cache_dir) {
+        return d;
+    }
+    // SAFETY: getuid has no preconditions.
+    #[cfg(unix)]
+    let name = format!("vibe-{}", unsafe { libc::getuid() });
+    #[cfg(not(unix))]
+    let name = "vibe".to_string();
+    std::env::temp_dir().join(name)
+}
+
+/// Write `page` to a new file `<base>/vibe-html/page-<uuid>.html` and
+/// return its path. On unix the folder is `0700` and must be ours (not a
+/// symlink, not another user's), the file `0600`. Removes the pages
 /// written more than a day ago (the browser has long read them).
-pub fn write_temp_page(temp: &Path, page: &str) -> std::io::Result<PathBuf> {
+pub fn write_temp_page(base: &Path, page: &str) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
-    let dir = temp.join(TEMP_FOLDER);
-    std::fs::create_dir_all(&dir)?;
+    let dir = base.join(TEMP_FOLDER);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = std::fs::symlink_metadata(&dir)?;
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        if !meta.is_dir() || meta.uid() != me {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} isn't a folder of this user's", dir.display()),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
     prune_temp_pages(&dir, SystemTime::now());
     let path = dir.join(format!("page-{}.html", uuid::Uuid::new_v4().simple()));
     let mut opts = std::fs::OpenOptions::new();
@@ -372,7 +409,7 @@ impl HtmlView {
     /// Write the page to a temp file and open it with the system's default
     /// app for `.html` (the browser). The page keeps its CSP there too.
     pub fn open_in_browser(&mut self, cx: &mut Context<Self>) {
-        match write_temp_page(&std::env::temp_dir(), &self.page) {
+        match write_temp_page(&temp_base(), &self.page) {
             Ok(path) => {
                 self.open_error = None;
                 cx.open_with_system(&path);
@@ -806,6 +843,33 @@ mod tests {
             let mode = std::fs::metadata(&a).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_page_folder_is_private_and_not_a_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder someone left open gets tightened to 0700.
+        let dir = tmp.path().join(TEMP_FOLDER);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        write_temp_page(tmp.path(), "x").unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // A symlink planted in its place is refused.
+        let other = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), base.path().join(TEMP_FOLDER)).unwrap();
+        let err = write_temp_page(base.path(), "x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_page_folder_is_per_user() {
+        let base = temp_base();
+        assert_ne!(base, std::env::temp_dir());
     }
 
     #[test]
