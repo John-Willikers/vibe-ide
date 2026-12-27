@@ -81,6 +81,24 @@ Godot MCP server and skill, and editor/play/export/import/git-setup Run
 targets), and its README has the manual test. **Update** fetches its
 `master` again.
 
+**Example: the Bevy plugin.** [John-Willikers/vibe-bevy](https://github.com/John-Willikers/vibe-bevy)
+(Bevy 0.20) installs the same way, as `bevy`, from
+`https://github.com/John-Willikers/vibe-bevy`. It shows how one plugin
+serves both the desktop and a remote server through `run_on`: its `dev`
+(hot-patched `dx serve --hot-patch`), `run`, `build` and `dev-setup`
+modules are `host`, so the GUI offers them only when it talks to a daemon
+on the same computer, while its `web` module is `server`, a
+`rust:1-bookworm` container that builds the wasm game with cargo's home
+and target dir under `/cache` and serves it with
+`ports = [{ port = 4000, label = "Game" }]` (see
+[`[[run_module]]`](#run_module)). Connected over ssh, ▶ Run therefore lists
+only `web`, with a **Game** link. Its `[detect]` is `Cargo.toml` (so every
+Rust project gets the hint; its checks look for a `bevy` dependency), its
+Server setup checks read each enabling project's `Cargo.lock` from
+`VIBE_PROJECTS` to install the matching `dx` and `bevy_brp_mcp`, and its
+Claude plugin, `vibe-bevy`, runs `bevy_brp_mcp` so Claude can query,
+mutate and screenshot the running game over the Bevy Remote Protocol.
+
 `vibed` clones (shallow, with `git` from the agent `PATH`, prompts off) or
 copies the source into a dot-folder of `<state_dir>/plugins/`, checks it
 exactly as the loader does, and only then moves it into place as
