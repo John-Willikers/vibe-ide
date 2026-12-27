@@ -1413,6 +1413,52 @@ pub struct NotifySettings {
     /// Phone quiet hours, `HH:MM-HH:MM` in the host's local time (may
     /// wrap midnight: `22:00-07:00`); high priority still goes through.
     pub quiet: Option<String>,
+    /// The phone channel, `[notifications.ntfy]` (protocol 44).
+    pub phone: PhoneSettings,
+    /// How phone delivery has gone (protocol 44). Read only: ignored by
+    /// [`ClientMsg::SetNotifySettings`].
+    pub phone_status: PhoneStatus,
+}
+
+/// Public ntfy, [`PhoneSettings::server`]'s default.
+pub const NTFY_SERVER: &str = "https://ntfy.sh";
+
+/// Phone push through ntfy: every host posts to the same topic, which the
+/// ntfy app subscribes to once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneSettings {
+    /// On (and a topic set). Turning it on without a topic has the daemon
+    /// generate one (`vibe-` + 24 random URL-safe chars); off keeps it.
+    pub enabled: bool,
+    /// The ntfy server, default [`NTFY_SERVER`].
+    pub server: String,
+    /// The topic posted to; whoever knows it can read it.
+    pub topic: Option<String>,
+    /// An ntfy access token (`Authorization: Bearer`), for reserved topics.
+    pub token: Option<String>,
+}
+
+impl Default for PhoneSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server: NTFY_SERVER.to_string(),
+            topic: None,
+            token: None,
+        }
+    }
+}
+
+/// How phone delivery has gone, for Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneStatus {
+    /// Unix seconds of the last post that went through.
+    pub last_sent_at: Option<i64>,
+    /// The last delivery's failure (after its retries); a success clears
+    /// it.
+    pub last_error: Option<String>,
+    /// Unix seconds.
+    pub last_error_at: Option<i64>,
 }
 
 impl Default for NotifySettings {
@@ -1429,6 +1475,8 @@ impl Default for NotifySettings {
                 })
                 .collect(),
             quiet: None,
+            phone: PhoneSettings::default(),
+            phone_status: PhoneStatus::default(),
         }
     }
 }

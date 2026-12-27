@@ -18,6 +18,10 @@
 //! The feed ([`Feed`]) keeps the last [`NOTIFICATION_FEED_CAP`] in
 //! `<state>/notifications.jsonl`, one JSON [`Notification`] per line,
 //! oldest first, with its read flag.
+//!
+//! The phone channel is ntfy ([`ntfy`], `[notifications.ntfy]`): one
+//! topic every host posts to. Turning it on generates the topic
+//! ([`generate_topic`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -25,11 +29,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
-use vibe_config::NotificationsConfig;
+use vibe_config::{NotificationsConfig, NtfyConfig};
 use vibe_proto::{
     ActionList, ActionRun, AgentEvent, NOTIFICATION_FEED_CAP, Notification, NotificationFeed,
-    NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, SessionInfo,
-    SessionKind, SessionStatus, ViewMode,
+    NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, PhoneSettings,
+    PhoneStatus, SessionInfo, SessionKind, SessionStatus, ViewMode,
 };
 
 use crate::server::Push;
@@ -48,6 +52,8 @@ pub(crate) trait Channel: Send + Sync {
         self.deliver(n);
         Ok(())
     }
+    /// The host's settings are now `s` (and when the channel is added).
+    fn configure(&self, _s: &NotifySettings) {}
 }
 
 /// Connected clients: `ServerMsg::NotificationPosted` on the broadcast.
@@ -148,12 +154,65 @@ pub(crate) fn settings_from_config(c: &NotificationsConfig) -> NotifySettings {
             },
         })
         .collect();
+    let n = &c.ntfy;
+    let topic = n
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
     NotifySettings {
         enabled: c.enabled,
         muted_projects: c.muted_projects.clone(),
         routes,
         quiet: c.quiet.clone(),
+        phone: PhoneSettings {
+            enabled: n.enabled && topic.is_some(),
+            server: n.server.trim().to_string(),
+            topic,
+            token: n
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        },
+        phone_status: PhoneStatus::default(),
     }
+}
+
+/// A fresh topic: `vibe-` and 24 random URL-safe chars (144 bits), too
+/// long to guess.
+pub(crate) fn generate_topic() -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    // A v4 UUID's bytes are random except the version (6) and variant (8).
+    let bytes: Vec<u8> = (0..2)
+        .flat_map(|_| {
+            let u = uuid::Uuid::new_v4().into_bytes();
+            u.into_iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 6 && *i != 8)
+                .map(|(_, b)| b)
+                .collect::<Vec<_>>()
+        })
+        .take(24)
+        .collect();
+    let tail: String = bytes
+        .iter()
+        .map(|b| ALPHABET[usize::from(b & 63)] as char)
+        .collect();
+    format!("vibe-{tail}")
+}
+
+/// The ntfy target `s` posts to (`None`: phone push off).
+pub(crate) fn ntfy_target(s: &PhoneSettings) -> Option<ntfy::NtfyTarget> {
+    let topic = s.topic.as_deref().map(str::trim).filter(|t| !t.is_empty())?;
+    s.enabled.then(|| ntfy::NtfyTarget {
+        server: s.server.trim().to_string(),
+        topic: topic.to_string(),
+        token: s.token.clone().filter(|t| !t.trim().is_empty()),
+    })
 }
 
 /// The wire's settings as `[notifications]`: every kind's channels
@@ -182,6 +241,8 @@ pub(crate) fn config_from_settings(s: &NotifySettings) -> NotificationsConfig {
             (kind.as_str().to_string(), to)
         })
         .collect();
+    let p = &s.phone;
+    let server = p.server.trim();
     NotificationsConfig {
         enabled: s.enabled,
         muted_projects: muted,
@@ -192,6 +253,16 @@ pub(crate) fn config_from_settings(s: &NotifySettings) -> NotificationsConfig {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_string),
+        ntfy: NtfyConfig {
+            enabled: p.enabled,
+            server: if server.is_empty() {
+                vibe_config::NTFY_SERVER.to_string()
+            } else {
+                server.to_string()
+            },
+            topic: p.topic.clone(),
+            token: p.token.clone(),
+        },
     }
 }
 
@@ -200,8 +271,12 @@ pub(crate) fn config_from_settings(s: &NotifySettings) -> NotificationsConfig {
 /// the hub to it. Returns the settings as stored.
 pub(crate) fn save_settings(
     state: &crate::server::State,
-    s: NotifySettings,
+    mut s: NotifySettings,
 ) -> Result<NotifySettings, crate::agents::EditError> {
+    // Turned on without a topic: one nobody can guess.
+    if s.phone.enabled && s.phone.topic.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        s.phone.topic = Some(generate_topic());
+    }
     let c = config_from_settings(&s);
     let _guard = state.config_edit.lock().unwrap_or_else(|e| e.into_inner());
     let config = vibe_config::edit::edit_config_file(&state.config.state_dir, |text| {
@@ -539,15 +614,34 @@ impl Hub {
     }
 
     pub fn add_channel(&self, channel: Arc<dyn Channel>) {
+        channel.configure(&lock(&self.settings));
         lock(&self.channels).push(channel);
     }
 
+    /// The rules, with how phone delivery has gone.
     pub fn settings(&self) -> NotifySettings {
-        lock(&self.settings).clone()
+        let mut s = lock(&self.settings).clone();
+        let d = lock(&self.delivery).clone();
+        s.phone_status = PhoneStatus {
+            last_sent_at: d.last_sent_at,
+            last_error: d.last_error,
+            last_error_at: d.last_error_at,
+        };
+        s
     }
 
     pub fn set_settings(&self, s: NotifySettings) {
-        *lock(&self.settings) = s;
+        let phone_changed = lock(&self.settings).phone != s.phone;
+        *lock(&self.settings) = s.clone();
+        if phone_changed {
+            // An error of the old target says nothing about the new one.
+            let mut d = lock(&self.delivery);
+            d.last_error = None;
+            d.last_error_at = None;
+        }
+        for c in lock(&self.channels).iter() {
+            c.configure(&s);
+        }
     }
 
     /// Post a notification: `None` when the rules dropped it, else it as
@@ -737,6 +831,64 @@ mod tests {
         // Kinds the config leaves out go everywhere.
         let empty = settings_from_config(&NotificationsConfig::default());
         assert_eq!(empty, NotifySettings::default());
+    }
+
+    #[test]
+    fn phone_settings_round_trip_and_target() {
+        let mut s = NotifySettings::default();
+        assert!(!s.phone.enabled && ntfy_target(&s.phone).is_none());
+        s.phone = PhoneSettings {
+            enabled: true,
+            server: " https://ntfy.sh ".into(),
+            topic: Some("vibe-x".into()),
+            token: Some(" ".into()),
+        };
+        let t = ntfy_target(&s.phone).unwrap();
+        assert_eq!(t.url(), "https://ntfy.sh/vibe-x");
+        assert_eq!(t.token, None, "a blank token is none");
+        let back = settings_from_config(&config_from_settings(&s));
+        assert!(back.phone.enabled);
+        assert_eq!(back.phone.topic.as_deref(), Some("vibe-x"));
+        assert_eq!(back.phone.server, "https://ntfy.sh");
+        // Off keeps the topic but posts nowhere.
+        s.phone.enabled = false;
+        assert!(ntfy_target(&s.phone).is_none());
+        let back = settings_from_config(&config_from_settings(&s));
+        assert!(!back.phone.enabled);
+        assert_eq!(back.phone.topic.as_deref(), Some("vibe-x"));
+        // `enabled` without a topic (hand-written config) is off.
+        let c = NotificationsConfig::default();
+        assert!(c.ntfy.enabled && !settings_from_config(&c).phone.enabled);
+    }
+
+    #[test]
+    fn generated_topics_are_long_random_and_valid() {
+        let a = generate_topic();
+        let b = generate_topic();
+        assert_ne!(a, b);
+        assert!(a.starts_with("vibe-"), "{a}");
+        assert_eq!(a.len(), 5 + 24, "{a}");
+        assert!(vibe_config::valid_ntfy_topic(&a), "{a}");
+    }
+
+    #[test]
+    fn delivery_errors_show_in_the_settings() {
+        let hub = Hub::new("box".into(), NotifySettings::default(), None);
+        lock(&hub.delivery()).last_error = Some("ntfy.sh answered 429".into());
+        assert_eq!(
+            hub.settings().phone_status.last_error.as_deref(),
+            Some("ntfy.sh answered 429")
+        );
+        // Unchanged phone settings keep it; a new target clears it.
+        hub.set_settings(NotifySettings {
+            quiet: Some("22:00-07:00".into()),
+            ..NotifySettings::default()
+        });
+        assert!(hub.settings().phone_status.last_error.is_some());
+        let mut s = NotifySettings::default();
+        s.phone.topic = Some("vibe-new".into());
+        hub.set_settings(s);
+        assert!(hub.settings().phone_status.last_error.is_none());
     }
 
     struct Spy(NotifyChannel, Mutex<Vec<String>>);

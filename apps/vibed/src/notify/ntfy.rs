@@ -27,9 +27,6 @@ use vibe_proto::{Notification, NotifyChannel, NotifyKind, NotifyPriority};
 
 use super::{Channel, lock};
 
-/// Public ntfy.
-pub(crate) const DEFAULT_SERVER: &str = "https://ntfy.sh";
-
 /// The longest body posted, in chars.
 pub(crate) const MAX_BODY: usize = 300;
 
@@ -387,6 +384,10 @@ impl NtfyChannel {
 impl Channel for NtfyChannel {
     fn channel(&self) -> NotifyChannel {
         NotifyChannel::Phone
+    }
+
+    fn configure(&self, s: &vibe_proto::NotifySettings) {
+        self.set_target(super::ntfy_target(&s.phone));
     }
 
     fn deliver(&self, n: &Notification) {

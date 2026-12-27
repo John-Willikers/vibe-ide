@@ -76,6 +76,9 @@ pub struct Config {
 /// [notifications.channels]
 /// session_done = ["gui"]
 /// session_input = ["gui", "phone"]
+///
+/// [notifications.ntfy]    # the phone channel
+/// topic = "vibe-…"
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -91,6 +94,8 @@ pub struct NotificationsConfig {
     /// Phone quiet hours, `HH:MM-HH:MM` in the host's local time (see
     /// [`parse_quiet`]).
     pub quiet: Option<String>,
+    /// `[notifications.ntfy]`: the phone channel.
+    pub ntfy: NtfyConfig,
 }
 
 impl Default for NotificationsConfig {
@@ -100,8 +105,70 @@ impl Default for NotificationsConfig {
             muted_projects: Vec::new(),
             channels: BTreeMap::new(),
             quiet: None,
+            ntfy: NtfyConfig::default(),
         }
     }
+}
+
+/// Public ntfy, the default `[notifications.ntfy] server`.
+pub const NTFY_SERVER: &str = "https://ntfy.sh";
+
+/// `[notifications.ntfy]`: phone push through an ntfy server. On while
+/// `enabled` (default `true`) and a `topic` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct NtfyConfig {
+    /// Off keeps the topic (the phone's subscription) for later.
+    pub enabled: bool,
+    /// Default [`NTFY_SERVER`]; a self-hosted one works the same.
+    pub server: String,
+    /// Anyone who knows it can read it: vibed generates a long random one.
+    pub topic: Option<String>,
+    /// An access token, for a reserved topic on an ntfy.sh account.
+    pub token: Option<String>,
+}
+
+impl Default for NtfyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            server: NTFY_SERVER.to_string(),
+            topic: None,
+            token: None,
+        }
+    }
+}
+
+/// `topic` is one ntfy accepts: 1 to 64 of `A-Z a-z 0-9 _ -`.
+pub fn valid_ntfy_topic(topic: &str) -> bool {
+    (1..=64).contains(&topic.len())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `server` is an `http(s)://` URL.
+pub fn valid_ntfy_server(server: &str) -> bool {
+    let s = server.trim();
+    ["https://", "http://"].iter().any(|p| {
+        s.strip_prefix(p)
+            .is_some_and(|rest| !rest.trim_matches('/').is_empty())
+    })
+}
+
+/// What's wrong with `[notifications.ntfy]`, if anything.
+pub fn check_ntfy(n: &NtfyConfig) -> std::result::Result<(), String> {
+    if !valid_ntfy_server(&n.server) {
+        return Err(format!("ntfy server {:?} is not an http(s):// URL", n.server));
+    }
+    if let Some(t) = &n.topic
+        && !valid_ntfy_topic(t.trim())
+    {
+        return Err(format!(
+            "ntfy topic {t:?}: use 1 to 64 letters, digits, _ or -"
+        ));
+    }
+    Ok(())
 }
 
 /// A quiet range `HH:MM-HH:MM` (24 h, spaces allowed around the dash) as
@@ -469,6 +536,8 @@ impl Config {
                     "[notifications] quiet {q:?} is not HH:MM-HH:MM"
                 )));
             }
+            check_ntfy(&n.ntfy)
+                .map_err(|e| ConfigError::Invalid(format!("[notifications.ntfy] {e}")))?;
             config.notifications = n;
         }
         if !config.agents.contains_key(&config.default_agent) {
