@@ -115,6 +115,16 @@ pub fn parse_denied_methods(stderr: &str) -> Option<AuthMethods> {
     let start = line.find("Permission denied (")? + "Permission denied (".len();
     let list = &line[start..];
     let list = &list[..list.find(')')?];
+    // ssh method names only (`publickey,gssapi-with-mic`), not an OS error
+    // such as `Permission denied (os error 13)`.
+    let is_method = |m: &str| {
+        !m.is_empty()
+            && m.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-@.".contains(c))
+    };
+    if !list.split(',').all(is_method) {
+        return None;
+    }
     let mut methods = AuthMethods::default();
     for m in list.split(',').map(str::trim) {
         match m {
@@ -307,6 +317,22 @@ pub fn verify_hint(stderr: &str) -> String {
     }
 }
 
+/// ssh's stderr says the host couldn't be reached at all (bad name,
+/// refused, timed out, no route), so asking it for its auth methods is
+/// pointless.
+pub fn is_unreachable(stderr: &str) -> bool {
+    const SIGNS: [&str; 7] = [
+        "Could not resolve hostname",
+        "Name or service not known",
+        "Connection refused",
+        "Connection timed out",
+        "Operation timed out",
+        "No route to host",
+        "Network is unreachable",
+    ];
+    SIGNS.iter().any(|s| stderr.contains(s))
+}
+
 /// The last non-empty line of ssh's stderr (its actual error; earlier
 /// lines are warnings and banners).
 pub fn last_line(stderr: &str) -> &str {
@@ -328,6 +354,35 @@ pub fn proxy_unsupported(host: &str, proxy: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_errors_are_not_a_method_list() {
+        assert_eq!(
+            parse_denied_methods("could not open /x: Permission denied (os error 13)"),
+            None
+        );
+        assert_eq!(parse_denied_methods("Permission denied ()"), None);
+        assert!(
+            parse_denied_methods("me@box: Permission denied (publickey,gssapi-with-mic).")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn unreachable_hosts() {
+        for e in [
+            "ssh: Could not resolve hostname nope: Name or service not known",
+            "ssh: connect to host 10.0.0.9 port 22: Connection timed out",
+            "ssh: connect to host box port 22: Connection refused",
+            "ssh: connect to host box port 22: No route to host",
+        ] {
+            assert!(is_unreachable(e), "{e}");
+        }
+        assert!(!is_unreachable(
+            "me@box: Permission denied (publickey,password)."
+        ));
+        assert!(!is_unreachable("Host key verification failed."));
+    }
 
     const LINUX_G: &str = "\
 user ubuntu

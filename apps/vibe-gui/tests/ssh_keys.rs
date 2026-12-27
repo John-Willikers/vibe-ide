@@ -16,8 +16,9 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use vibe_gui::logic::key_setup::SetupStep;
 use vibe_gui::logic::ssh_keys::AuthMethods;
-use vibe_gui::ssh_keys::{KeySetup, KeySetupError, Password, Probe};
+use vibe_gui::ssh_keys::{KeySetup, KeySetupError, Password, PlannedKey, Probe};
 
 const IMAGE: &str = "vibe-test-sshd:1";
 const PASSWORD: &str = "Corr3ct-horse-vibe";
@@ -262,12 +263,33 @@ fn installs_a_key_on_a_password_only_sshd() {
         "no key made before a successful login"
     );
 
-    // The real install, twice: the key is added exactly once.
-    let first = ks.install_key("pw", &password, None, &no).unwrap();
+    // The real install, twice: the key is added exactly once. The dialog
+    // shows the planned key first, and the steps as they run.
+    assert_eq!(
+        ks.planned_key("pw", &no).unwrap(),
+        PlannedKey::New(home.join(".ssh/id_ed25519"))
+    );
+    let steps = Mutex::new(Vec::new());
+    let record = |s: SetupStep| steps.lock().unwrap().push(s);
+    let first = ks
+        .install_key_with("pw", &password, None, &no, &record)
+        .unwrap();
     assert!(first.added && first.key.created, "{first:?}");
     assert_eq!(first.key.path, home.join(".ssh/id_ed25519"));
-    let second = ks.install_key("pw", &password, None, &no).unwrap();
+    assert_eq!(*steps.lock().unwrap(), SetupStep::all(true));
+    assert_eq!(
+        ks.planned_key("pw", &no).unwrap(),
+        PlannedKey::Existing(vibe_gui::ssh_keys::KeyInfo {
+            created: false,
+            ..first.key.clone()
+        })
+    );
+    steps.lock().unwrap().clear();
+    let second = ks
+        .install_key_with("pw", &password, None, &no, &record)
+        .unwrap();
     assert!(!second.added && !second.key.created, "{second:?}");
+    assert_eq!(*steps.lock().unwrap(), SetupStep::all(false));
     assert_eq!(second.key.public, first.key.public);
     let keys = container.authorized_keys("vibe");
     assert_eq!(
