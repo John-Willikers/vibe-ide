@@ -450,17 +450,24 @@ fn client_samples() -> Vec<ClientMsg> {
             to_hour: 499_744,
         },
         ClientMsg::GetRunProfile {
-            session_id: "s1".into(),
+            scope: RunScope::session("s1"),
+        },
+        ClientMsg::GetRunProfile {
+            scope: RunScope::project("p1"),
         },
         ClientMsg::SaveRunProfile {
-            session_id: "s1".into(),
+            scope: RunScope::session("s1"),
         },
         ClientMsg::StartRun {
-            session_id: "s1".into(),
+            scope: RunScope::session("s1"),
+            target: "web".into(),
+        },
+        ClientMsg::StartRun {
+            scope: RunScope::project("p1"),
             target: "web".into(),
         },
         ClientMsg::StopRun {
-            session_id: "s1".into(),
+            scope: RunScope::project("p1"),
         },
         ClientMsg::ListRuns,
         ClientMsg::DownloadArtifact {
@@ -1353,7 +1360,8 @@ fn server_samples() -> Vec<ServerMsg> {
         scanned_at: 1_798_000_700,
     })));
     v.push(ServerMsg::RunProfile(Box::new(RunProfileInfo {
-        session_id: "s1".into(),
+        scope: RunScope::project("p1"),
+        branch: Some("master".into()),
         targets: vec![RunTargetInfo {
             name: "gui".into(),
             module: "cargo".into(),
@@ -1387,7 +1395,7 @@ fn server_samples() -> Vec<ServerMsg> {
     })));
     let run = RunInfo {
         id: "run-abc".into(),
-        session_id: "s1".into(),
+        scope: RunScope::session("s1"),
         target: "web".into(),
         run_on: RunPlace::Server,
         phase: RunPhase::Failed { code: Some(2) },
@@ -2160,8 +2168,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_39() {
-    assert_eq!(PROTOCOL_VERSION, 39);
+fn protocol_version_is_40() {
+    assert_eq!(PROTOCOL_VERSION, 40);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
