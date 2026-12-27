@@ -514,15 +514,6 @@ impl Server {
                 json: vibe_core::claude_trust::default_config_file(),
             }),
         });
-        {
-            // A session a schedule starts shows in the session list at once.
-            let weak = Arc::downgrade(&state);
-            state.schedules.set_publisher(Box::new(move |id| {
-                if let Some(st) = weak.upgrade() {
-                    st.publish(id);
-                }
-            }));
-        }
         Ok(Self {
             state,
             watch_events,
@@ -616,7 +607,9 @@ impl Server {
     /// Turn the worktree watcher off: changed files then only come from
     /// polling (see [`with_files_refresh`](Self::with_files_refresh)).
     pub fn without_watcher(mut self) -> Self {
-        if let Some(state) = Arc::get_mut(&mut self.state) {
+        let state = Arc::get_mut(&mut self.state);
+        debug_assert!(state.is_some(), "the state is shared before run()");
+        if let Some(state) = state {
             state.watcher = None;
         }
         self.watch_events = None;
@@ -626,7 +619,9 @@ impl Server {
     /// Fetch app updates with `opts` (see [`crate::updates`]); replaces
     /// the default, which only serves builds already on disk.
     pub fn with_updates(mut self, opts: crate::updates::UpdaterOptions) -> Self {
-        if let Some(state) = Arc::get_mut(&mut self.state) {
+        let state = Arc::get_mut(&mut self.state);
+        debug_assert!(state.is_some(), "the state is shared before run()");
+        if let Some(state) = state {
             let path = state.sessions.agent_path().map(|p| p.to_os_string());
             state.updater = crate::updates::Updater::new(opts, path);
         }
@@ -696,6 +691,17 @@ impl Server {
             hook_socket_path,
             lock,
         } = self;
+        {
+            // A session a schedule starts shows in the session list at
+            // once. Installed here, not in `bind`: a `Weak` taken there
+            // would make `Arc::get_mut` in the `with_*` builders fail.
+            let weak = Arc::downgrade(&state);
+            state.schedules.set_publisher(Box::new(move |id| {
+                if let Some(st) = weak.upgrade() {
+                    st.publish(id);
+                }
+            }));
+        }
         let hook_task = tokio::spawn(hooks::serve(Arc::clone(&state), hook_listener));
         let chat_task = tokio::spawn(forward_chat(
             Arc::clone(&state),
