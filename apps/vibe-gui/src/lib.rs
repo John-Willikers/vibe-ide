@@ -26,6 +26,7 @@
 //!   [`key_setup_dialog`]: its Set up key login dialog.
 
 pub mod actions_view;
+pub mod add_host_dialog;
 pub mod app;
 pub mod app_icon;
 pub mod app_settings;

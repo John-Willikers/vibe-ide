@@ -34,12 +34,12 @@ use crate::logic::key_setup::{
 use crate::modal;
 use crate::ssh_keys::{KeySetup, KeySetupError, Password, PlannedKey};
 
-/// How long "Key login works" shows before connecting.
+/// How long "Key login works" shows before [`KeySetupEvent::Done`].
 const DONE_PAUSE: Duration = Duration::from_millis(900);
 
 #[derive(Debug, Clone)]
 pub enum KeySetupEvent {
-    /// Key login to the host works now: connect.
+    /// Key login to the host works now (the Connect screen connects).
     Done(String),
     /// Closed without key login.
     Cancelled(String),
@@ -77,13 +77,15 @@ pub struct KeySetupDialog {
     running: Option<Running>,
     key_task: Option<Task<()>>,
     done_task: Option<Task<()>>,
+    /// The owner connects on Done (the Connect screen), so Done says so.
+    connects: bool,
     _sub: Subscription,
 }
 
 impl EventEmitter<KeySetupEvent> for KeySetupDialog {}
 
 /// `path` with the home folder shown as `~`.
-fn tilde(path: &std::path::Path) -> String {
+pub(crate) fn tilde(path: &std::path::Path) -> String {
     let home = dirs::home_dir();
     let home = home.as_deref().and_then(|h| h.to_str());
     crate::logic::tilde_path(&path.display().to_string(), home)
@@ -127,8 +129,16 @@ impl KeySetupDialog {
             running: None,
             key_task: Some(key_task),
             done_task: None,
+            connects: true,
             _sub: sub,
         }
+    }
+
+    /// For an owner that doesn't connect on [`KeySetupEvent::Done`]
+    /// (Settings → Connection): Done says only that key login works.
+    pub fn without_connect(mut self) -> Self {
+        self.connects = false;
+        self
     }
 
     pub fn host(&self) -> &str {
@@ -454,7 +464,11 @@ impl Render for KeySetupDialog {
                             .small()
                             .text_color(theme.success),
                     )
-                    .child("Key login works. Connecting…"),
+                    .child(if self.connects {
+                        "Key login works. Connecting…"
+                    } else {
+                        "Key login works."
+                    }),
             ),
             Stage::HostKeyChanged(msg) => card.child(modal::error_line(msg.into(), cx)).child(
                 modal::footer().child(
