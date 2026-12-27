@@ -541,6 +541,19 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::DraftScheduleFromText { text, project_hint } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // Seconds of `claude -p`: never in the request loop.
+                self.tasks.spawn(async move {
+                    let reply = crate::schedule_draft::draft(st, text, project_hint)
+                        .await
+                        .map(|d| ServerMsg::ScheduleDraft(Box::new(d)))
+                        .map_err(|(code, e)| Fail::new(code, e));
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             other => {
                 if let ClientMsg::EndSession { session_id, .. } = &other {
                     self.retire_input(session_id);

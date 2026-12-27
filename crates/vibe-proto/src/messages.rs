@@ -984,6 +984,18 @@ pub enum ClientMsg {
     /// read-only "Other cron jobs" list; protocol 44). Replies
     /// [`ServerMsg::ForeignSchedules`].
     ListForeignSchedules,
+    /// Turn a spoken or typed request ("every weekday at seven, give me
+    /// the tech news") into a schedule with the server's agent CLI, to
+    /// pre-fill the builder; nothing is saved (protocol 45). A project
+    /// named in `text` is matched against the host's projects; when it
+    /// names none the draft gets `project_hint` (a project id, e.g. the
+    /// one picked in the builder). Replies [`ServerMsg::ScheduleDraft`];
+    /// `InvalidRequest` when the text doesn't describe a schedule or the
+    /// answer couldn't be used, `Internal` when the CLI couldn't run.
+    DraftScheduleFromText {
+        text: String,
+        project_hint: Option<String>,
+    },
 }
 
 /// Which task [`ClientMsg::SetPlanTask`] means.
@@ -1298,6 +1310,8 @@ pub enum ServerMsg {
         status: SchedulerStatus,
         entries: Vec<ForeignSchedule>,
     },
+    /// Reply to [`ClientMsg::DraftScheduleFromText`] (protocol 45).
+    ScheduleDraft(Box<ScheduleDraft>),
 }
 
 /// The plugins on the daemon host and what each project enables. See
@@ -3737,6 +3751,19 @@ pub struct ScheduleRun {
     pub output: String,
     /// The job's exit status, when it exited by itself.
     pub exit_code: Option<i32>,
+}
+
+/// A schedule drafted from a spoken or typed request, for the builder to
+/// show; see [`ClientMsg::DraftScheduleFromText`] (protocol 45).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDraft {
+    /// Valid as it is (it passed the same checks as `UpsertSchedule`), but
+    /// not saved: `id` empty, `enabled`, `created_at` and `timeout_secs`
+    /// 0.
+    pub schedule: Schedule,
+    /// What the request left open and was filled in, in words ("in the
+    /// morning" taken as 7:00), for the user to check.
+    pub assumptions: Vec<String>,
 }
 
 /// A job of the host's scheduler that Vibe doesn't manage (a line of the
