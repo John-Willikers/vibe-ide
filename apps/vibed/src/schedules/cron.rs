@@ -408,3 +408,199 @@ impl SchedulerBackend for Cron {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibe_proto::{Cadence, Job, TimeOfDay, Weekday};
+
+    fn schedule(id: &str, name: &str, enabled: bool, cadence: Cadence) -> Schedule {
+        Schedule {
+            id: id.into(),
+            name: name.into(),
+            enabled,
+            cadence,
+            job: Job::Shell {
+                command: "true".into(),
+                cwd: None,
+            },
+            project_id: None,
+            created_at: 0,
+            timeout_secs: 0,
+        }
+    }
+
+    fn weekdays() -> Cadence {
+        Cadence::Weekly {
+            days: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            at: TimeOfDay::new(7, 0),
+        }
+    }
+
+    fn default_markers() -> Markers {
+        Markers::for_state_dir(None)
+    }
+
+    const VIBED: &str = "/home/u/.vibe/bin/vibed";
+
+    fn lines(schedules: &[Schedule]) -> Vec<String> {
+        block_lines(schedules, Path::new(VIBED), None)
+    }
+
+    #[test]
+    fn lines_are_cron_spec_vibed_fire_id_and_name() {
+        let l = lines(&[
+            schedule("abc", "News digest", true, weekdays()),
+            schedule("off", "Off", false, Cadence::EveryHours(1)),
+            schedule("m5", "Ping", true, Cadence::EveryMinutes(5)),
+        ]);
+        assert_eq!(
+            l,
+            vec![
+                "0 7 * * 1-5 /home/u/.vibe/bin/vibed schedule fire abc # News digest".to_string(),
+                "*/5 * * * * /home/u/.vibe/bin/vibed schedule fire m5 # Ping".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_quote_paths_pass_the_state_dir_and_escape_percent() {
+        let l = block_lines(
+            &[schedule("a", "50% done\nnow", true, Cadence::EveryHours(2))],
+            Path::new("/home/u/my apps/vibed"),
+            Some(Path::new("/home/u/.vibe-dev")),
+        );
+        assert_eq!(
+            l,
+            vec![
+                "0 */2 * * * '/home/u/my apps/vibed' --state-dir /home/u/.vibe-dev \
+                 schedule fire a # 50\\% done now"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_crontab_gets_just_the_block() {
+        let l = lines(&[schedule("abc", "News", true, weekdays())]);
+        let out = splice("", &default_markers(), &l);
+        assert_eq!(
+            out,
+            format!(
+                "{BEGIN}\n0 7 * * 1-5 /home/u/.vibe/bin/vibed schedule fire abc # News\n{END}\n"
+            )
+        );
+        // Nothing enabled and nothing there: still nothing.
+        assert_eq!(splice("", &default_markers(), &[]), "");
+    }
+
+    #[test]
+    fn user_lines_are_kept_byte_for_byte() {
+        let user = "# my jobs\r\nMAILTO=me@example.com\n\n  15 3 * * *   /usr/bin/backup  --all \t\n@reboot ~/start.sh\n";
+        let l = lines(&[schedule("abc", "News", true, weekdays())]);
+        let out = splice(user, &default_markers(), &l);
+        assert!(out.starts_with(user), "{out:?}");
+        assert_eq!(&out[user.len()..], splice("", &default_markers(), &l));
+        // Removing the block again gives the user's text back exactly.
+        assert_eq!(splice(&out, &default_markers(), &[]), user);
+    }
+
+    #[test]
+    fn a_last_line_without_newline_gets_one_before_the_block() {
+        let l = lines(&[schedule("abc", "News", true, weekdays())]);
+        let out = splice("0 1 * * * a", &default_markers(), &l);
+        assert!(out.starts_with("0 1 * * * a\n# >>> vibe-ide"), "{out:?}");
+    }
+
+    #[test]
+    fn an_existing_block_is_replaced_in_place() {
+        let before = "0 1 * * * first\n";
+        let after = "0 2 * * * last\n";
+        let old_block = format!("{BEGIN}\n0 0 * * * old schedule fire x # Old\n{END}\n");
+        let crontab = format!("{before}{old_block}{after}");
+        let l = lines(&[schedule("abc", "News", true, weekdays())]);
+        let out = splice(&crontab, &default_markers(), &l);
+        assert_eq!(
+            out,
+            format!("{before}{}{after}", splice("", &default_markers(), &l))
+        );
+        assert!(!out.contains("fire x"));
+        // Unchanged schedules: the same text, so sync writes nothing.
+        assert_eq!(splice(&out, &default_markers(), &l), out);
+    }
+
+    #[test]
+    fn all_disabled_removes_the_block() {
+        let crontab = format!("0 1 * * * first\n{BEGIN}\n0 0 * * * x\n{END}\n0 2 * * * last\n");
+        let l = lines(&[schedule("abc", "News", false, weekdays())]);
+        assert!(l.is_empty());
+        assert_eq!(
+            splice(&crontab, &default_markers(), &l),
+            "0 1 * * * first\n0 2 * * * last\n"
+        );
+    }
+
+    #[test]
+    fn a_begin_marker_without_end_never_eats_user_lines() {
+        let crontab = format!("{BEGIN}\n0 1 * * * mine\n");
+        assert_eq!(
+            splice(&crontab, &default_markers(), &[]),
+            "0 1 * * * mine\n"
+        );
+    }
+
+    #[test]
+    fn another_state_dirs_block_is_left_alone() {
+        let dev = Markers::for_state_dir(Some(Path::new("/home/u/.vibe-dev")));
+        assert_ne!(dev, default_markers());
+        let crontab = format!("{}\n0 0 * * * dev\n{}\n", dev.begin, dev.end);
+        let l = lines(&[schedule("abc", "News", true, weekdays())]);
+        let out = splice(&crontab, &default_markers(), &l);
+        assert!(out.starts_with(&crontab));
+        assert_eq!(splice(&out, &default_markers(), &[]), crontab);
+    }
+
+    #[test]
+    fn foreign_entries_skip_vibe_blocks_comments_and_settings() {
+        let dev = Markers::for_state_dir(Some(Path::new("/d")));
+        let text = format!(
+            "SHELL=/bin/bash\n# comment\n\n15 3 * * * /usr/bin/backup --all\n\
+             {BEGIN}\n0 7 * * * vibed schedule fire a # A\n{END}\n\
+             {}\n0 8 * * * vibed schedule fire b # B\n{}\n\
+             @reboot   ~/start.sh\nbroken\n",
+            dev.begin, dev.end
+        );
+        let e = parse_entries(&text, "crontab", false);
+        assert_eq!(
+            e,
+            vec![
+                ForeignSchedule {
+                    when: "15 3 * * *".into(),
+                    command: "/usr/bin/backup --all".into(),
+                    source: "crontab".into(),
+                    user: None,
+                },
+                ForeignSchedule {
+                    when: "@reboot".into(),
+                    command: "~/start.sh".into(),
+                    source: "crontab".into(),
+                    user: None,
+                },
+            ]
+        );
+        let sys = parse_entries(
+            "PATH=/usr/bin\n*/10 * * * * root /usr/lib/sysstat/sa1 1 1\n",
+            "/etc/cron.d/sysstat",
+            true,
+        );
+        assert_eq!(sys.len(), 1);
+        assert_eq!(sys[0].user.as_deref(), Some("root"));
+        assert_eq!(sys[0].command, "/usr/lib/sysstat/sa1 1 1");
+    }
+}
