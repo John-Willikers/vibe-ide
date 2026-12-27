@@ -7,7 +7,8 @@
 //! folder (Unix and Windows) and the host. The test plays Claude through
 //! the tool server named in the agent's `--mcp-config`: `read_logs`, then
 //! `propose_issue` quoting from it. Unticking must take the logs out of
-//! the report and off the disk.
+//! the report and off the disk; once sent, none of it may show up
+//! unredacted in `report.json` or in what gh was asked to post.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, FeedbackReport, ServerMsg, SessionInfo};
+use vibe_proto::{ClientMsg, ErrorCode, FeedbackReport, ServerMsg, SessionInfo};
 use vibe_transport::{Client, Events};
 
 const T: Duration = Duration::from_secs(20);
@@ -388,6 +389,73 @@ async fn included_logs_are_redacted_quoted_and_removed_on_untick() {
     );
     assert_eq!(again.logs, None);
     assert!(dirs.gh_log().is_empty());
+
+    // Ticked again, then sent: nothing secret in report.json or in what
+    // gh is asked to post, even from a careless Claude that pastes a raw
+    // line of its own into ## Logs.
+    c.request(ClientMsg::AttachFeedbackLogs {
+        session_id: sid.clone(),
+        gui_log: None,
+    })
+    .await
+    .unwrap();
+    let (logs_text, _) = tool(&args, "read_logs", json!({}));
+    let mut quoted = body_quoting(&logs_text);
+    let close = quoted.rfind("\n```").unwrap();
+    quoted.insert_str(close, &format!("\nraw: {TOKEN} /home/{USER}/y on {host}"));
+    let (text, is_err) = tool(
+        &args,
+        "propose_issue",
+        json!({"kind": "bug", "title": "Crash on opening a diff", "body": quoted}),
+    );
+    assert!(!is_err, "{text}");
+    let sent = report(
+        c.request(ClientMsg::SendFeedback {
+            session_id: sid.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sent.sent.unwrap().number, 43);
+    let report_json = std::fs::read_to_string(dir.join("report.json")).unwrap();
+    let gh_log = dirs.gh_log();
+    let posted: Value = serde_json::from_str(gh_log.lines().nth(1).unwrap()).unwrap();
+    let posted_body = posted["body"].as_str().unwrap();
+    // The relevant lines made it, redacted.
+    assert!(posted_body.contains("## Logs\n\n```\n"), "{posted_body}");
+    assert!(
+        posted_body.contains("GH_TOKEN=<redacted> (https://<redacted>@github.com, from <ip>)"),
+        "{posted_body}"
+    );
+    assert!(posted_body.contains("raw: <redacted> ~/y"), "{posted_body}");
+    let mut leaks = vec![
+        "ghp_FAKE",
+        "FAKEtoken",
+        USER,
+        "hunter2",
+        "203.0.113.7",
+        "/home/",
+        "C:\\Users",
+        "C:\\\\Users",
+    ];
+    if host.len() >= 3 {
+        leaks.push(&host);
+    }
+    for leak in &leaks {
+        assert!(!on_disk.contains(leak), "{leak} in logs.txt");
+        assert!(!report_json.contains(leak), "{leak} in report.json");
+        assert!(!posted_body.contains(leak), "{leak} in the posted body");
+        assert!(!gh_log.contains(leak), "{leak} in the gh call");
+    }
+
+    // Once sent, the logs can't change.
+    let err = c
+        .request(ClientMsg::DetachFeedbackLogs {
+            session_id: sid.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Conflict));
 
     daemon.shutdown().await;
 }
