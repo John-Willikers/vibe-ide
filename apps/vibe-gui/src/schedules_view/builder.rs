@@ -509,12 +509,7 @@ impl SchedulesView {
                 )
                 .child(Textarea::new(&b.body).disabled(busy))
                 .when_some(kind_note(b.kind), |el, note| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(note),
-                    )
+                    el.child(div().text_xs().text_color(muted).child(note))
                 }),
             cx,
         ))

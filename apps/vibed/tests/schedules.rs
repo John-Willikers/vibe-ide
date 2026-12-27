@@ -2,6 +2,10 @@
 //! script) run when asked, their runs are recorded and pushed to every
 //! client; overlapping fires are skipped, timeouts kill, old runs are
 //! pruned; and `vibed schedule fire <id>` starts a daemon to run one.
+//! Session jobs start a session the run names; issue jobs (the fake
+//! claude playing Claude's MCP client against the real
+//! `vibed schedule-issues-mcp`) file issues through a fake `gh`, and the
+//! run lists them.
 #![cfg(unix)] // drives `sh` scripts
 
 use std::ffi::OsString;
@@ -14,9 +18,9 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vibe_proto::{
-    Cadence, ClientMsg, ErrorCode, ForeignSchedule, Job, ProjectInfo, Schedule, ScheduleInfo,
-    ScheduleRun, ScheduleRunStatus, ScheduleTrigger, SchedulerStatus, ServerMsg, TimeOfDay,
-    Weekday,
+    Cadence, ClientMsg, ErrorCode, FiledIssue, ForeignSchedule, Job, ProjectInfo, Schedule,
+    ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger, SchedulerStatus, ServerMsg,
+    TimeOfDay, Weekday,
 };
 use vibe_transport::{Client, ClientEvent, Events};
 use vibed::schedules::SchedulerBackend;
@@ -26,6 +30,7 @@ const T: Duration = Duration::from_secs(20);
 /// A fake `claude`: insists on the prompt-job flags, answers the prompt
 /// from stdin, and fails on demand.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
+case "$*" in *--mcp-config=*) exec python3 "$(dirname "$0")/fake-claude-issues.py" "$@" ;; esac
 case "$*" in
   "-p --output-format text --no-session-persistence --allowedTools=WebSearch,WebFetch") ;;
   *) echo "unexpected args: $*" >&2; exit 9 ;;
@@ -34,6 +39,75 @@ prompt=$(cat)
 case "$prompt" in *FAIL*) echo "partial answer"; echo "boom" >&2; exit 2 ;; esac
 echo "DIGEST: $prompt"
 echo "in $(pwd)"
+"#;
+
+/// The fake claude of an issue job: checks the flags, starts the tool
+/// server named in `--mcp-config` the way Claude does, and calls
+/// `file_issue` once per `ISSUE: <title>` line of the prompt (stdin),
+/// printing each tool result.
+const FAKE_CLAUDE_ISSUES: &str = r#"
+import json, subprocess, sys
+args = sys.argv[1:]
+for want in ["-p", "--no-session-persistence", "--disallowedTools=Bash(gh:*)",
+             "--allowedTools=Read,Grep,Glob,WebSearch,WebFetch,mcp__vibe-schedule",
+             "--append-system-prompt"]:
+    if want not in args:
+        print("missing flag " + want, file=sys.stderr)
+        sys.exit(9)
+cfg = json.loads(next(a for a in args if a.startswith("--mcp-config="))[len("--mcp-config="):])
+srv = cfg["mcpServers"]["vibe-schedule"]
+p = subprocess.Popen([srv["command"]] + srv["args"], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, text=True)
+def rpc(i, method, params):
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+    p.stdin.flush()
+    return json.loads(p.stdout.readline())
+rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
+p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+n = 1
+for line in sys.stdin.read().splitlines():
+    if line.startswith("ISSUE: "):
+        n += 1
+        title = line[len("ISSUE: "):]
+        r = rpc(n, "tools/call", {"name": "file_issue", "arguments":
+                {"title": title, "body": "Found by the sweep: " + title, "labels": ["todo"]}})
+        print(r["result"]["content"][0]["text"])
+p.stdin.close()
+p.wait()
+print("Done.")
+"#;
+
+/// A fake `gh` for `acme/widgets`: logs `METHOD endpoint` and request
+/// bodies, has no labels, creates labels, and numbers new issues from
+/// 1; while `gh-logged-out` exists it fails like a logged-out gh (which
+/// the connector reports as GitHub not connected).
+const FAKE_GH: &str = r#"#!/bin/sh
+D=$(dirname "$0")
+M=GET; E=""; IN=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) M="$2"; shift ;;
+    -H|--hostname) shift ;;
+    --input) IN=1; shift ;;
+    repos/*) E="$1" ;;
+  esac
+  shift
+done
+if [ -f "$D/gh-logged-out" ]; then
+  echo "To get started with GitHub CLI, please run:  gh auth login" >&2
+  exit 4
+fi
+echo "$M $E" >> "$D/gh.log"
+if [ -n "$IN" ]; then cat >> "$D/gh.log"; echo >> "$D/gh.log"; fi
+case "$M $E" in
+  "GET repos/acme/widgets/labels"*) echo '[]' ;;
+  "POST repos/acme/widgets/labels") echo '{"name":"todo"}' ;;
+  "POST repos/acme/widgets/issues")
+    n=$(( $(cat "$D/gh-count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$D/gh-count"
+    echo '{"number":'$n',"id":'$((9000+n))',"html_url":"https://github.com/acme/widgets/issues/'$n'"}' ;;
+  *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
 "#;
 
 /// The `plain` agent a session job starts: logs its arguments, then
@@ -71,6 +145,8 @@ fn setup(tmp: &Path) -> PathBuf {
     write_exe(&bin.join("fake-claude"), FAKE_CLAUDE);
     write_exe(&bin.join("sched-helper"), HELPER);
     write_exe(&bin.join("fake-session"), FAKE_SESSION_AGENT);
+    write_exe(&bin.join("fake-claude-issues.py"), FAKE_CLAUDE_ISSUES);
+    write_exe(&bin.join("gh"), FAKE_GH);
     std::fs::write(
         state.join("config.toml"),
         format!(
@@ -110,7 +186,10 @@ impl Daemon {
         let server = vibed::Server::bind_with_agent_path(&state, move || Some(path))
             .await
             .unwrap();
-        let server = server.with_scheduler(backend);
+        let server = server
+            .with_scheduler(backend)
+            // The real `vibed` for the issue jobs' tool server.
+            .with_hook_exe(Some(PathBuf::from(env!("CARGO_BIN_EXE_vibed"))));
         let sock = server.socket_path().to_path_buf();
         let (stop, rx) = oneshot::channel();
         let join = tokio::spawn(server.run(async {
@@ -519,6 +598,135 @@ async fn a_session_job_starts_a_session_the_run_links_to() {
     )
     .await
     .unwrap();
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issue_job_files_issues_through_the_connector_and_lists_them() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let p = project(&c).await;
+    let git = std::process::Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widgets.git",
+        ])
+        .current_dir(&p.path)
+        .status()
+        .unwrap();
+    assert!(git.success());
+    let bin = d.tmp.path().join("bin");
+    let gh_log = || std::fs::read_to_string(bin.join("gh.log")).unwrap_or_default();
+    let sweep = |prompt: &str| Job::FileIssues {
+        prompt: prompt.into(),
+    };
+
+    // It needs a project.
+    let e = req(
+        &c,
+        ClientMsg::UpsertSchedule {
+            schedule: new_schedule("Sweep", sweep("x"), None),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), Some(ErrorCode::InvalidRequest), "{e}");
+
+    let s = upsert(
+        &c,
+        new_schedule(
+            "Sweep",
+            sweep("Look for TODOs.\nISSUE: Flaky login test\nISSUE: Retry the upload on a 503"),
+            Some(p.id.clone()),
+        ),
+    )
+    .await;
+    let run = fire(&c, &s.id, ScheduleTrigger::Timer).await;
+    assert!(run.issues.is_empty());
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.status, ScheduleRunStatus::Succeeded, "{done:?}");
+    assert_eq!(
+        done.issues,
+        vec![
+            FiledIssue {
+                number: 1,
+                title: "Flaky login test".into(),
+                url: "https://github.com/acme/widgets/issues/1".into(),
+            },
+            FiledIssue {
+                number: 2,
+                title: "Retry the upload on a 503".into(),
+                url: "https://github.com/acme/widgets/issues/2".into(),
+            },
+        ]
+    );
+    assert!(
+        done.output
+            .contains("Filed #1: https://github.com/acme/widgets/issues/1"),
+        "{:?}",
+        done.output
+    );
+    assert!(
+        done.output.ends_with("[vibe: filed 2 issues: #1, #2]"),
+        "{:?}",
+        done.output
+    );
+    let log = gh_log();
+    assert_eq!(
+        log.matches("POST repos/acme/widgets/issues").count(),
+        2,
+        "{log}"
+    );
+    assert!(log.contains("\"title\":\"Flaky login test\""), "{log}");
+    assert!(log.contains("\"labels\":[\"todo\"]"), "{log}");
+    assert!(log.contains("POST repos/acme/widgets/labels"), "{log}");
+    assert_eq!(runs(&c, &s.id).await[0], done);
+    assert_eq!(list(&c).await[0].last_run.as_ref().unwrap().issues.len(), 2);
+
+    // Nothing to file is a fine result.
+    upsert(
+        &c,
+        Schedule {
+            job: sweep("Look for TODOs; there are none."),
+            ..s.clone()
+        },
+    )
+    .await;
+    let run = fire(&c, &s.id, ScheduleTrigger::Manual).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert_eq!(done.status, ScheduleRunStatus::Succeeded, "{done:?}");
+    assert!(done.issues.is_empty());
+    assert!(
+        done.output.ends_with("[vibe: nothing filed]"),
+        "{:?}",
+        done.output
+    );
+
+    // GitHub unreachable: the tool says why, nothing is recorded.
+    std::fs::write(bin.join("gh-logged-out"), "").unwrap();
+    upsert(
+        &c,
+        Schedule {
+            job: sweep("ISSUE: Never filed"),
+            ..s.clone()
+        },
+    )
+    .await;
+    let run = fire(&c, &s.id, ScheduleTrigger::Manual).await;
+    let done = finished(&mut ev, &run.id).await;
+    assert!(done.issues.is_empty(), "{done:?}");
+    assert!(
+        done.output.contains("GitHub isn't connected"),
+        "{:?}",
+        done.output
+    );
+    assert_eq!(
+        gh_log().matches("POST repos/acme/widgets/issues").count(),
+        2
+    );
+
     d.shutdown().await;
 }
 
