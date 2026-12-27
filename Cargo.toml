@@ -79,6 +79,21 @@ dirs = "=7.0.0"
 libc = "=0.2.192"
 clap = { version = "=4.6.10", features = ["derive"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
+# vibe-gui's key setup (ssh_keys.rs) logs in once with a password to
+# install the public key. ring, not the default aws-lc-rs: no cmake/nasm
+# for the Windows build, and ring is already in the tree.
+russh = { version = "=0.67.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-ecdh",
+    "kex-dh",
+    "key-ecdsa",
+    "key-rsa",
+    "hash-sha1",
+] }
+# Wipes the one-time password from memory (already in the tree).
+zeroize = "=1.9.2"
 
 # Needed only for old software Vulkan (Mesa 21 lavapipe): clamps the device
 # limits gpui requests to what the adapter offers. Safe on real GPUs.

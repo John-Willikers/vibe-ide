@@ -62,6 +62,9 @@ pub use conn::PRE_AUTH_MAX_FRAME;
 pub use hooks::{MAX_RECORD as MAX_HOOK_RECORD, TITLE_TIMEOUT, WAKE_WAIT};
 pub use lock::{DaemonLock, LOCK_FILE, LockError, Stopped};
 pub use server::{HOOK_SUBCOMMAND, Server};
+/// The password-off setup script, for its tests.
+#[doc(hidden)]
+pub use setup::DISABLE_PASSWORD_LOGIN;
 /// `vibed --version` prints `vibed <VERSION> (protocol <N>)`; the GUI's
 /// remote bootstrap parses it to decide whether to upgrade the server.
 /// A CI build carries its build number and commit as SemVer build
