@@ -97,8 +97,9 @@ fn propose_issue_writes_the_report_until_it_is_sent() {
 
     let tools = mcp.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "propose_issue");
+    assert_eq!(tools[1]["name"], "read_logs");
     assert_eq!(
         tools[0]["inputSchema"]["required"],
         json!(["kind", "title", "body"])
@@ -157,6 +158,38 @@ fn propose_issue_writes_the_report_until_it_is_sent() {
     assert_eq!(
         store.load().unwrap().proposal.unwrap().title,
         "Calmer diffs"
+    );
+}
+
+#[test]
+fn read_logs_returns_logs_txt_only_while_logs_are_included() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ReportStore::open(tmp.path()).unwrap();
+    let mut mcp = Mcp::start(tmp.path());
+
+    let (text, err) = mcp.call("read_logs", json!({}));
+    assert!(err && text.contains("No logs are included"), "{text}");
+
+    store
+        .write_logs("===== server (vibed.log): 1 lines =====\nERROR at ~/x\n")
+        .unwrap();
+    let (text, err) = mcp.call("read_logs", json!({}));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "===== server (vibed.log): 1 lines =====\nERROR at ~/x\n"
+    );
+
+    // A ## Logs section is scrubbed again, whatever Claude put there.
+    let (_, err) = mcp.call(
+        "propose_issue",
+        json!({"kind": "bug", "title": "Crash", "body": "It crashes.\n\n## Logs\n\n```\nERROR token=ghp_abcdefghij0123456789 in /home/someone/x from 10.2.3.4\n```"}),
+    );
+    assert!(!err);
+    let body = store.load().unwrap().proposal.unwrap().body;
+    assert_eq!(
+        body,
+        "It crashes.\n\n## Logs\n\n```\nERROR token=<redacted> in ~/x from <ip>\n```"
     );
 }
 
