@@ -29,12 +29,33 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use vibe_core::{ProjectManager, SessionManager};
 use vibe_proto::{
-    ErrorCode, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger,
+    ErrorCode, ForeignSchedule, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus,
+    ScheduleTrigger, SchedulerStatus,
 };
 
 use crate::agents::EditError;
 use crate::schedule_jobs::{self, Outcome, Spec};
 use crate::server::Push;
+
+#[cfg(unix)]
+pub mod cron;
+
+/// The host's scheduler, which fires the schedules when neither the GUI
+/// nor `vibed` is running (by running `vibed schedule fire <id>`): cron on
+/// Linux ([`cron::Cron`]), Task Scheduler on Windows.
+pub trait SchedulerBackend: Send + Sync {
+    /// `cron`: [`SchedulerStatus::backend`].
+    fn name(&self) -> &'static str;
+    /// Make the host's scheduler fire exactly the enabled ones of
+    /// `schedules` (all of the daemon's), each on its cadence.
+    fn sync(&self, schedules: &[Schedule]) -> Result<(), String>;
+    /// The host's other scheduled jobs, for the read-only "Other cron
+    /// jobs" list.
+    fn foreign_entries(&self) -> Vec<ForeignSchedule>;
+    /// Whether anything keeps the scheduler from firing (the last sync's
+    /// failure aside: [`Schedules`] adds that).
+    fn status(&self) -> SchedulerStatus;
+}
 
 /// `<state>/schedules`.
 pub const SCHEDULES_DIR: &str = "schedules";

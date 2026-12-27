@@ -3729,6 +3729,34 @@ pub struct ScheduleRun {
     pub exit_code: Option<i32>,
 }
 
+/// A job of the host's scheduler that Vibe doesn't manage (a line of the
+/// user's crontab outside the Vibe block, or of `/etc/cron.d`), listed
+/// read-only by [`ServerMsg::ForeignSchedules`] (protocol 44).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSchedule {
+    /// When it runs, as the scheduler writes it: `0 7 * * 1-5`,
+    /// `@reboot`.
+    pub when: String,
+    /// What it runs.
+    pub command: String,
+    /// Where it is: `crontab` (the user's), `/etc/cron.d/<file>`.
+    pub source: String,
+    /// The user it runs as, when the source says (`/etc/cron.d`).
+    pub user: Option<String>,
+}
+
+/// Whether the host's scheduler will fire the schedules (protocol 44).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SchedulerStatus {
+    /// `cron`, or empty when this daemon has no OS scheduler (schedules
+    /// then run only with "Run now").
+    pub backend: String,
+    /// Why schedules may not fire on their own, if anything stands in the
+    /// way: no `crontab` command, the cron service not running, the last
+    /// sync failing, no OS scheduler.
+    pub problem: Option<String>,
+}
+
 #[cfg(test)]
 mod token_counts_tests {
     use super::TokenCounts;

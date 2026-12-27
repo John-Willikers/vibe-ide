@@ -1,0 +1,410 @@
+//! The Linux (unix) [`SchedulerBackend`]: the user's crontab.
+//!
+//! [`Cron::sync`] reads `crontab -l`, replaces only the text between the
+//! Vibe markers ([`Markers`]) with one line per enabled schedule:
+//!
+//! ```text
+//! # >>> vibe-ide schedules (managed, do not edit) >>>
+//! 0 7 * * 1-5 /home/u/.vibe/bin/vibed schedule fire 3f2a9c01d4e7 # News digest
+//! # <<< vibe-ide schedules <<<
+//! ```
+//!
+//! and writes the result back with `crontab -`. Lines outside the block are
+//! never touched (a last line without a newline gets one). With no enabled
+//! schedule the block goes away. A daemon in another state dir than the
+//! default `~/.vibe` (a development one) has its own block, named after
+//! its state dir, and its lines pass `--state-dir`, so the two never
+//! overwrite each other's.
+//!
+//! The `vibed` on the lines is `<state dir>/bin/vibed` (`~/.vibe/bin/vibed`,
+//! where the GUI installs it) when it exists, not the running exe, so an
+//! in-app update doesn't break them.
+
+use std::ffi::OsString;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use vibe_proto::{ForeignSchedule, Schedule, SchedulerStatus};
+
+use super::SchedulerBackend;
+
+/// The default block's first line.
+pub const BEGIN: &str = "# >>> vibe-ide schedules (managed, do not edit) >>>";
+/// The default block's last line.
+pub const END: &str = "# <<< vibe-ide schedules <<<";
+/// Any Vibe block's first and last lines start so (whatever the state
+/// dir); [`parse_entries`] skips them all.
+const BEGIN_PREFIX: &str = "# >>> vibe-ide schedules";
+const END_PREFIX: &str = "# <<< vibe-ide schedules";
+
+/// `/etc/cron.d`, read for [`Cron::foreign_entries`] when readable.
+const CRON_D: &str = "/etc/cron.d";
+
+/// The marker lines of one daemon's block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Markers {
+    pub begin: String,
+    pub end: String,
+}
+
+impl Markers {
+    /// The block of the daemon in `state_dir`: [`BEGIN`] / [`END`] for the
+    /// default one (`None`), else with the dir in both lines.
+    pub fn for_state_dir(state_dir: Option<&Path>) -> Self {
+        match state_dir {
+            None => Self {
+                begin: BEGIN.into(),
+                end: END.into(),
+            },
+            Some(dir) => {
+                let dir = one_line(&dir.to_string_lossy());
+                Self {
+                    begin: format!("{BEGIN_PREFIX} {dir} (managed, do not edit) >>>"),
+                    end: format!("{END_PREFIX} {dir} <<<"),
+                }
+            }
+        }
+    }
+}
+
+/// `text` on one line: control characters (newlines) as spaces.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// `text` for a crontab command: cron turns an unescaped `%` into a
+/// newline (the rest becoming the command's stdin), so each gets a `\`.
+fn escape_percent(text: &str) -> String {
+    text.replace('%', "\\%")
+}
+
+/// `word` quoted for `/bin/sh` (cron runs the command through it) when it
+/// needs it.
+fn sh_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:,@=".contains(&b));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The block's lines (without the markers) for `schedules`: one per
+/// enabled schedule, `<cron spec> <vibed> [--state-dir <dir>] schedule
+/// fire <id> # <name>`. Empty when none is enabled.
+pub fn block_lines(schedules: &[Schedule], vibed: &Path, state_dir: Option<&Path>) -> Vec<String> {
+    let mut program = sh_quote(&vibed.to_string_lossy());
+    if let Some(dir) = state_dir {
+        program.push_str(" --state-dir ");
+        program.push_str(&sh_quote(&dir.to_string_lossy()));
+    }
+    let program = escape_percent(&program);
+    schedules
+        .iter()
+        .filter(|s| s.enabled && super::valid_id(&s.id) && s.cadence.validate().is_ok())
+        .map(|s| {
+            format!(
+                "{} {program} schedule fire {} # {}",
+                s.cadence.to_cron(),
+                s.id,
+                escape_percent(&one_line(&s.name))
+            )
+        })
+        .collect()
+}
+
+/// `crontab` with the Vibe block of `markers` replaced by `lines` (removed
+/// when `lines` is empty). An existing block is replaced where it is; a new
+/// one goes at the end. Every other line is kept byte for byte (a last
+/// line without a newline gets one before a new block). A begin marker
+/// without its end marker is dropped on its own, so a broken block never
+/// eats the user's lines after it.
+pub fn splice(crontab: &str, markers: &Markers, lines: &[String]) -> String {
+    let mut block = String::new();
+    if !lines.is_empty() {
+        block.push_str(&markers.begin);
+        block.push('\n');
+        for l in lines {
+            block.push_str(l);
+            block.push('\n');
+        }
+        block.push_str(&markers.end);
+        block.push('\n');
+    }
+    let is = |line: &str, marker: &str| line.trim_end() == marker;
+
+    // Lines with their line endings, so the rest is copied as it was.
+    let all: Vec<&str> = crontab.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(crontab.len() + block.len());
+    let mut placed = false;
+    let mut i = 0;
+    while i < all.len() {
+        let line = all[i];
+        if is(line, &markers.begin) {
+            let end = all[i + 1..]
+                .iter()
+                .position(|l| is(l, &markers.end))
+                .map(|p| i + 1 + p);
+            match end {
+                Some(end) => {
+                    if !placed {
+                        out.push_str(&block);
+                        placed = true;
+                    }
+                    i = end + 1;
+                }
+                // No end marker: drop the begin line alone.
+                None => i += 1,
+            }
+            continue;
+        }
+        out.push_str(line);
+        i += 1;
+    }
+    if !placed && !block.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    out
+}
+
+/// The crontab's jobs outside every Vibe block: not blank, not comments,
+/// not `NAME=value` settings. `system` lines (`/etc/cron.d`) have a user
+/// field after the time.
+pub fn parse_entries(text: &str, source: &str, system: bool) -> Vec<ForeignSchedule> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with(BEGIN_PREFIX) {
+            in_block = true;
+            continue;
+        }
+        if line.starts_with(END_PREFIX) {
+            in_block = false;
+            continue;
+        }
+        if in_block || line.is_empty() || line.starts_with('#') || is_setting(line) {
+            continue;
+        }
+        if let Some(entry) = parse_line(line, source, system) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// `NAME=value` (cron's environment settings), `NAME = value` too.
+fn is_setting(line: &str) -> bool {
+    let Some(eq) = line.find('=') else {
+        return false;
+    };
+    let name = line[..eq].trim();
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+/// One job line: `@word [user] command` or five time fields, `[user]`,
+/// then the command.
+fn parse_line(line: &str, source: &str, system: bool) -> Option<ForeignSchedule> {
+    let fields = if line.starts_with('@') { 1 } else { 5 };
+    let mut rest = line;
+    let mut when = Vec::with_capacity(fields);
+    for _ in 0..fields {
+        let (word, tail) = split_word(rest)?;
+        when.push(word);
+        rest = tail;
+    }
+    let user = if system {
+        let (user, tail) = split_word(rest)?;
+        rest = tail;
+        Some(user.to_string())
+    } else {
+        None
+    };
+    let command = rest.trim();
+    if command.is_empty() {
+        return None;
+    }
+    Some(ForeignSchedule {
+        when: when.join(" "),
+        command: command.to_string(),
+        source: source.to_string(),
+        user,
+    })
+}
+
+/// The first whitespace-separated word of `text` and what follows it.
+fn split_word(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    Some((&text[..end], &text[end..]))
+}
+
+/// The cron backend (see the module docs).
+pub struct Cron {
+    /// The `crontab` program (`crontab`, found on `PATH`).
+    crontab: OsString,
+    /// What the lines run.
+    vibed: PathBuf,
+    /// `Some` for a daemon outside the default state dir.
+    state_dir: Option<PathBuf>,
+    markers: Markers,
+    /// `/etc/cron.d`, read for the foreign entries.
+    cron_d: PathBuf,
+    /// One sync at a time (read, splice, write).
+    lock: Mutex<()>,
+}
+
+impl Cron {
+    /// The backend for the daemon in `state_dir` (`default`: it is the
+    /// default `~/.vibe`). `running_vibed` is this process's `vibed`, used
+    /// when `<state_dir>/bin/vibed` doesn't exist.
+    pub fn new(state_dir: &Path, default: bool, running_vibed: PathBuf) -> Self {
+        let stable = state_dir.join("bin").join("vibed");
+        let vibed = if stable.is_file() {
+            stable
+        } else {
+            running_vibed
+        };
+        let state_dir = (!default).then(|| state_dir.to_path_buf());
+        Self {
+            crontab: "crontab".into(),
+            markers: Markers::for_state_dir(state_dir.as_deref()),
+            vibed,
+            state_dir,
+            cron_d: PathBuf::from(CRON_D),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Use `program` for `crontab` (tests).
+    pub fn with_crontab(mut self, program: impl Into<OsString>) -> Self {
+        self.crontab = program.into();
+        self
+    }
+
+    /// Read the foreign system entries from `dir` instead of `/etc/cron.d`
+    /// (tests).
+    pub fn with_cron_d(mut self, dir: PathBuf) -> Self {
+        self.cron_d = dir;
+        self
+    }
+
+    /// The `vibed` the lines run.
+    pub fn vibed(&self) -> &Path {
+        &self.vibed
+    }
+
+    /// `crontab -l`; empty when the user has no crontab yet.
+    fn read(&self) -> Result<String, String> {
+        let out = Command::new(&self.crontab)
+            .arg("-l")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("running crontab -l: {e}"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.to_ascii_lowercase().contains("no crontab") {
+            return Ok(String::new());
+        }
+        Err(format!("crontab -l failed: {}", err.trim()))
+    }
+
+    /// `crontab -` with `text`.
+    fn write(&self, text: &str) -> Result<(), String> {
+        let run = || -> io::Result<std::process::Output> {
+            let mut child = Command::new(&self.crontab)
+                .arg("-")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes())?;
+            }
+            child.wait_with_output()
+        };
+        let out = run().map_err(|e| format!("running crontab -: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "crontab - failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+impl SchedulerBackend for Cron {
+    fn name(&self) -> &'static str {
+        "cron"
+    }
+
+    fn sync(&self, schedules: &[Schedule]) -> Result<(), String> {
+        let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.read()?;
+        let lines = block_lines(schedules, &self.vibed, self.state_dir.as_deref());
+        let new = splice(&old, &self.markers, &lines);
+        if new == old {
+            return Ok(());
+        }
+        self.write(&new)
+    }
+
+    fn foreign_entries(&self) -> Vec<ForeignSchedule> {
+        let mut out = match self.read() {
+            Ok(text) => parse_entries(&text, "crontab", false),
+            Err(e) => {
+                eprintln!("vibed: schedules: {e}");
+                Vec::new()
+            }
+        };
+        let Ok(dir) = std::fs::read_dir(&self.cron_d) else {
+            return out;
+        };
+        let mut files: Vec<PathBuf> = dir
+            .flatten()
+            .filter(|e| {
+                // cron skips names with dots (`*.dpkg-old`) and backups.
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                !name.contains('.') && !name.ends_with('~')
+            })
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        for path in files {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                out.extend(parse_entries(&text, &path.to_string_lossy(), true));
+            }
+        }
+        out
+    }
+
+    fn status(&self) -> SchedulerStatus {
+        SchedulerStatus {
+            backend: self.name().into(),
+            problem: None,
+        }
+    }
+}
