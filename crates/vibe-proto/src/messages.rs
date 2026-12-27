@@ -3622,11 +3622,19 @@ pub enum Cadence {
     EveryMinutes(u32),
     /// Every `n` hours (1-23), on the hour, at the hours divisible by `n`.
     EveryHours(u32),
-    Daily { at: TimeOfDay },
+    Daily {
+        at: TimeOfDay,
+    },
     /// On each of `days` (at least one).
-    Weekly { days: Vec<Weekday>, at: TimeOfDay },
+    Weekly {
+        days: Vec<Weekday>,
+        at: TimeOfDay,
+    },
     /// On day `day` (1-31) of each month; months without it are skipped.
-    Monthly { day: u8, at: TimeOfDay },
+    Monthly {
+        day: u8,
+        at: TimeOfDay,
+    },
 }
 
 /// What a schedule runs.

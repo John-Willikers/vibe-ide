@@ -43,6 +43,7 @@ mod platform;
 mod plugins;
 pub mod run_launch;
 mod runs;
+pub mod schedules;
 pub mod server;
 pub mod session_mcp;
 mod session_plan;
