@@ -1,0 +1,31 @@
+<v-divider label="Components"></v-divider>
+
+<v-hero title="Components" eyebrow="Vibe page kit">
+A handful of <code>v-*</code> tags for everything plain HTML can't say: page headers, cards, stats, timelines, tabs and code.
+</v-hero>
+
+<v-toc></v-toc>
+
+<v-section title="Page and layout" icon="package">
+<p>A <code>v-section</code> is a titled block with a heading anchor; the contents box above lists every section and heading, and follows you as you scroll.</p>
+<v-hero title="A smaller hero" eyebrow="Size sm" tone="info" size="sm">The hero takes a tone and a size like everything else.</v-hero>
+<h3>Grid</h3>
+<v-grid cols="3">
+<v-card title="Fast" icon="zap" tone="warn">Cards lift on hover.<footer>Footer line</footer></v-card>
+<v-card title="Safe" icon="lock" tone="ok">Content goes in child markup.</v-card>
+<v-card title="Linked" icon="link" href="#page-and-layout">With <code>href</code>, the whole card is a link.</v-card>
+</v-grid>
+<v-grid cols="auto">
+<v-card size="sm">An auto grid fits tracks of about 260px.</v-card>
+<v-card size="sm">However wide the page is.</v-card>
+<v-card size="sm">Narrow pages stack them.</v-card>
+<v-card size="sm">Like this one.</v-card>
+</v-grid>
+<h3>Split</h3>
+<v-split ratio="1:2">
+<v-card title="One part">The narrow side.</v-card>
+<v-card title="Two parts" icon="file" size="lg">The wide side. Splits stack when the page is narrow.</v-card>
+</v-split>
+<v-divider></v-divider>
+<v-divider label="A labelled rule" tone="accent"></v-divider>
+</v-section>
