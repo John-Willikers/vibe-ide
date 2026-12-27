@@ -83,7 +83,7 @@ pub struct KeySetupDialog {
 impl EventEmitter<KeySetupEvent> for KeySetupDialog {}
 
 /// `path` with the home folder shown as `~`.
-fn tilde(path: &std::path::Path) -> String {
+pub(crate) fn tilde(path: &std::path::Path) -> String {
     let home = dirs::home_dir();
     let home = home.as_deref().and_then(|h| h.to_str());
     crate::logic::tilde_path(&path.display().to_string(), home)

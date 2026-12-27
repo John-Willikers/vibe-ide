@@ -253,6 +253,28 @@ pub fn parse_public_key(text: &str) -> Option<String> {
     (ok_kind && ok_data).then(|| line.to_string())
 }
 
+/// A key line's type, short (`ssh-ed25519` → `ED25519`,
+/// `ecdsa-sha2-nistp256` → `ECDSA`, `sk-ssh-ed25519@openssh.com` →
+/// `ED25519-SK`), and its comment (empty when it has none).
+pub fn key_summary(line: &str) -> (String, String) {
+    let mut parts = line.split_whitespace();
+    let kind = parts.next().unwrap_or_default();
+    let _data = parts.next();
+    let comment = parts.collect::<Vec<_>>().join(" ");
+    let (sk, base) = match kind.strip_prefix("sk-") {
+        Some(rest) => (true, rest.split('@').next().unwrap_or(rest)),
+        None => (false, kind),
+    };
+    let short = match base {
+        "ssh-ed25519" => "ED25519".to_string(),
+        "ssh-rsa" => "RSA".to_string(),
+        "ssh-dss" => "DSA".to_string(),
+        b if b.starts_with("ecdsa-") => "ECDSA".to_string(),
+        b => b.strip_prefix("ssh-").unwrap_or(b).to_uppercase(),
+    };
+    (if sk { format!("{short}-SK") } else { short }, comment)
+}
+
 /// `<type> <base64>` of a key line (no comment): what the install script
 /// looks for, so the same key under another comment is not added twice.
 pub fn key_body(line: &str) -> String {
@@ -657,5 +679,26 @@ proxycommand none\r\n";
         );
         assert_eq!(last_line("a\n\nb\n\n"), "b");
         assert!(proxy_unsupported("box", "proxyjump bastion").contains("ssh-copy-id box"));
+    }
+
+    #[test]
+    fn key_summary_shortens_the_type_and_keeps_the_comment() {
+        assert_eq!(
+            key_summary("ssh-ed25519 AAAA me@pc"),
+            ("ED25519".into(), "me@pc".into())
+        );
+        assert_eq!(key_summary("ssh-rsa AAAA"), ("RSA".into(), String::new()));
+        assert_eq!(
+            key_summary("ecdsa-sha2-nistp256 AAAA= a b"),
+            ("ECDSA".into(), "a b".into())
+        );
+        assert_eq!(
+            key_summary("sk-ssh-ed25519@openssh.com AAAA yubi"),
+            ("ED25519-SK".into(), "yubi".into())
+        );
+        assert_eq!(
+            key_summary("sk-ecdsa-sha2-nistp256@openssh.com AAAA"),
+            ("ECDSA-SK".into(), String::new())
+        );
     }
 }

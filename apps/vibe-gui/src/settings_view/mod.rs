@@ -17,6 +17,7 @@ mod claude_mcp;
 mod claude_memory;
 mod claude_plugins;
 mod claude_profile;
+mod connection;
 mod keys;
 mod plugins;
 mod setup;
@@ -185,6 +186,8 @@ pub struct SettingsView {
     claude: claude::ClaudePane,
     /// Settings → Plugins.
     plugins: plugins::PluginsPane,
+    /// Settings → Connection.
+    connection: connection::ConnectionPane,
     updates: Entity<crate::updates::UpdateCenter>,
     /// Plan limits and token history (Usage).
     usage: Entity<crate::usage::UsageCenter>,
@@ -342,7 +345,7 @@ impl SettingsView {
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let mut this = Self {
             section,
             focus,
             font_select,
@@ -357,6 +360,7 @@ impl SettingsView {
             agents: agents::AgentsPane::new(backend),
             claude: Default::default(),
             plugins: Default::default(),
+            connection: Default::default(),
             updates,
             usage,
             usage_pane,
@@ -364,7 +368,11 @@ impl SettingsView {
             setup_form,
             welcome,
             _subs: subs,
+        };
+        if section == Section::Connection {
+            this.connection_opened(cx);
         }
+        this
     }
 
     pub fn section(&self) -> Section {
@@ -385,6 +393,9 @@ impl SettingsView {
         if section != self.section {
             let open = section == Section::Usage;
             self.usage.update(cx, |u, cx| u.set_settings_open(open, cx));
+        }
+        if section == Section::Connection && self.section != section {
+            self.connection_opened(cx);
         }
         self.section = section;
         self.stop_capture(cx);
@@ -813,113 +824,6 @@ impl SettingsView {
                 }),
                 cx,
             ))
-            .into_any_element()
-    }
-
-    fn render_connection(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = app_settings::get(cx).clone();
-        let this = cx.entity().downgrade();
-        let theme = cx.theme();
-        let mut list = v_flex()
-            .mt_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden();
-        if s.recent_hosts.is_empty() {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_3()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        "No recent hosts yet. Hosts you connect to over ssh (or WSL) show up here.",
-                    ),
-            );
-        }
-        // The connected ssh host's "Password login is on" tip.
-        let (tip_host, tip_item) = {
-            let c = self.setup.read(cx);
-            (c.ssh_host().map(str::to_string), c.password_item(cx))
-        };
-        let theme = cx.theme();
-        for (ix, host) in s.recent_hosts.iter().enumerate() {
-            let h = host.clone();
-            let tip = tip_item
-                .as_ref()
-                .filter(|_| tip_host.as_deref() == Some(host.as_str()))
-                .map(|item| self.render_password_tip(host, item, this.clone(), cx));
-            list = list.child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .when(ix > 0, |el| el.border_t_1().border_color(theme.border))
-                    .child(
-                        Icon::new(Lucide::Server)
-                            .small()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .font_family(crate::workspace::mono())
-                            .child(crate::settings::HostChoice::from_recent(host).label()),
-                    )
-                    .when(
-                        s.last_host == Some(crate::settings::HostChoice::from_recent(host)),
-                        |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("last used"),
-                            )
-                        },
-                    )
-                    .children(tip)
-                    .child(
-                        Button::new(("forget-host", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Trash)
-                            .tooltip("Remove from recent hosts")
-                            .on_click(move |_, _, cx| {
-                                let h = h.clone();
-                                app_settings::change(cx, move |s| s.forget_host(&h));
-                            }),
-                    ),
-            );
-        }
-        v_flex()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Recent hosts"),
-                    )
-                    .when(!s.recent_hosts.is_empty(), |el| {
-                        el.child(
-                            Button::new("forget-all-hosts")
-                                .ghost()
-                                .xsmall()
-                                .label("Clear all")
-                                .on_click(|_, _, cx| {
-                                    app_settings::change(cx, |s| {
-                                        for h in s.recent_hosts.clone() {
-                                            s.forget_host(&h);
-                                        }
-                                    })
-                                }),
-                        )
-                    }),
-            )
-            .child(list)
             .into_any_element()
     }
 

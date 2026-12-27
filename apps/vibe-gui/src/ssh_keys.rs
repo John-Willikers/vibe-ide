@@ -341,6 +341,14 @@ impl KeySetup {
         self.planned_key_in(&cfg.identity_files)
     }
 
+    /// The key used for hosts with no `IdentityFile` of their own (the
+    /// first of `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` with a `.pub`),
+    /// or where [`ensure_key`](Self::ensure_key) would make one. Creates
+    /// nothing.
+    pub fn default_key(&self) -> Result<PlannedKey> {
+        self.planned_key_in(&[])
+    }
+
     fn planned_key_in(&self, identity_files: &[String]) -> Result<PlannedKey> {
         let candidates = logic::key_candidates(identity_files, &self.home);
         let exists = |p: &Path| p.exists();
@@ -879,6 +887,11 @@ pub fn password_check(host: &str, cancel: &AtomicBool) -> Result<Option<Password
     KeySetup::system()?.password_check(host, cancel)
 }
 
+/// [`KeySetup::default_key`] with the system's home dir.
+pub fn default_key() -> Result<PlannedKey> {
+    KeySetup::system()?.default_key()
+}
+
 /// [`KeySetup::ensure_key`] with the system's ssh-keygen and home dir.
 pub fn ensure_key(cancel: &AtomicBool) -> Result<KeyInfo> {
     KeySetup::system()?.ensure_key(cancel)
@@ -931,6 +944,22 @@ mod tests {
         assert!(!again.created);
         assert_eq!(again.public, made.public);
         assert_eq!(std::fs::read(&made.path).unwrap(), private, "untouched");
+    }
+
+    #[test]
+    fn default_key_looks_without_creating() {
+        let dir = tempfile::tempdir().unwrap();
+        let ks = setup(dir.path());
+        let path = dir.path().join(".ssh/id_ed25519");
+        assert_eq!(ks.default_key().unwrap(), PlannedKey::New(path.clone()));
+        assert!(!dir.path().join(".ssh").exists(), "nothing made");
+        let made = ks.ensure_key(&AtomicBool::new(false)).unwrap();
+        let PlannedKey::Existing(found) = ks.default_key().unwrap() else {
+            panic!("the key made just now");
+        };
+        assert_eq!(found.path, path);
+        assert_eq!(found.public, made.public);
+        assert!(!found.created);
     }
 
     #[test]
