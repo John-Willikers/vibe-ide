@@ -827,6 +827,13 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Open sub-agent `id`'s thread in the Agents tab.
+    pub fn preview_open_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.agents.open = Some(id.to_string());
+        self.agents.jump = true;
+        cx.notify();
+    }
+
     pub fn preview_attach(&mut self, name: &str, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.composer
             .update(cx, |c, cx| c.add_attachment(name.to_string(), bytes, cx));

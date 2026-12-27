@@ -4,7 +4,7 @@
 //! block, then a second turn still streaming. Used by the unit tests and
 //! by `examples/chat_preview.rs` (screenshots without a daemon).
 
-use vibe_proto::{ChatEntry, ChatEvent, ContentBlock, TurnResult};
+use vibe_proto::{AgentUsage, ChatEntry, ChatEvent, ContentBlock, TurnResult};
 
 /// The demo worktree path (tool paths are made relative to it).
 pub const WORKTREE: &str = "/home/dev/.worktrees/demo/session-1";
@@ -229,6 +229,247 @@ pub fn second_turn_streaming() -> Vec<ChatEvent> {
 }
 
 /// Events as history entries (seq from 1).
+/// A turn that fans out to four sub-agents (for the Agents tab): an
+/// Explore agent that finished, one that failed, and two background
+/// agents still at work after the turn's result. `now_ms`: unix ms, for
+/// their start times.
+pub fn agents_turn(now_ms: u64) -> Vec<ChatEvent> {
+    let w = WORKTREE;
+    let started = |tid: &str, agent: &str, kind: &str, desc: &str, bg: bool, ago_s: u64| {
+        ChatEvent::AgentStarted {
+            tool_use_id: tid.into(),
+            agent_id: agent.into(),
+            kind: kind.into(),
+            description: desc.into(),
+            background: bg,
+            prompt: format!(
+                "{desc}.\n\nWork in the current worktree. Report what you changed and \
+                 anything you could not finish, in a few lines."
+            ),
+            started_at_ms: now_ms.saturating_sub(ago_s * 1_000),
+        }
+    };
+    let usage = |tool_uses: u32, secs: u64| AgentUsage {
+        tool_uses,
+        total_tokens: 20_000 + u64::from(tool_uses) * 3_000,
+        duration_ms: secs * 1_000,
+    };
+    let agent_call = |tid: &str, kind: &str, desc: &str, bg: bool| {
+        tool(
+            "a1",
+            tid,
+            "Agent",
+            serde_json::json!({"description": desc, "prompt": desc, "subagent_type": kind, "run_in_background": bg}),
+            None,
+        )
+    };
+    vec![
+        ChatEvent::UserMessage {
+            id: "ua".into(),
+            blocks: vec![ContentBlock::Text(
+                "Split the config work up: map the callers, port the parser, and update the docs."
+                    .into(),
+            )],
+        },
+        start("a1", None),
+        text("a1", "I'll fan this out to a few agents."),
+        agent_call(
+            "ag-map",
+            "Explore",
+            "Map the callers of Config::parse",
+            false,
+        ),
+        started(
+            "ag-map",
+            "a64e6126903c9713b",
+            "Explore",
+            "Map the callers of Config::parse",
+            false,
+            240,
+        ),
+        agent_call(
+            "ag-port",
+            "general-purpose",
+            "Port the include parser to Path",
+            true,
+        ),
+        started(
+            "ag-port",
+            "a43a53c5ffd936172",
+            "general-purpose",
+            "Port the include parser to Path",
+            true,
+            200,
+        ),
+        result("ag-port", false, "Async agent launched successfully.", None),
+        agent_call("ag-docs", "docs-writer", "Update the config docs", true),
+        started(
+            "ag-docs",
+            "aae5c54cc6d687efd",
+            "docs-writer",
+            "Update the config docs",
+            true,
+            190,
+        ),
+        result("ag-docs", false, "Async agent launched successfully.", None),
+        agent_call(
+            "ag-bench",
+            "general-purpose",
+            "Benchmark the old parser",
+            false,
+        ),
+        started(
+            "ag-bench",
+            "ad67b8bc3c2bfc6a4",
+            "general-purpose",
+            "Benchmark the old parser",
+            false,
+            230,
+        ),
+        // The Explore agent.
+        start("sm1", Some("ag-map")),
+        text("sm1", "Searching for callers."),
+        tool(
+            "sm1",
+            "sm-grep",
+            "Grep",
+            serde_json::json!({"pattern": "Config::parse", "path": w}),
+            Some("ag-map"),
+        ),
+        end("sm1"),
+        result(
+            "sm-grep",
+            false,
+            "src/app.rs:12\nsrc/cli.rs:40\ncrates/vibe-config/src/lib.rs:88",
+            Some("ag-map"),
+        ),
+        start("sm2", Some("ag-map")),
+        text(
+            "sm2",
+            "Three callers: `app.rs`, `cli.rs` and the config crate itself.",
+        ),
+        end("sm2"),
+        ChatEvent::AgentFinished {
+            tool_use_id: "ag-map".into(),
+            status: "completed".into(),
+            summary: "Three callers: app.rs, cli.rs and vibe-config's own loader.".into(),
+            usage: usage(1, 38),
+        },
+        result("ag-map", false, "[Subagent hand-back] Three callers.", None),
+        // The benchmark agent fails.
+        start("sb1", Some("ag-bench")),
+        tool(
+            "sb1",
+            "sb-bash",
+            "Bash",
+            serde_json::json!({"command": "cargo bench -p vibe-config", "description": "Run the benchmarks"}),
+            Some("ag-bench"),
+        ),
+        end("sb1"),
+        result(
+            "sb-bash",
+            true,
+            "error: no benchmarks in vibe-config",
+            Some("ag-bench"),
+        ),
+        ChatEvent::AgentFinished {
+            tool_use_id: "ag-bench".into(),
+            status: "failed".into(),
+            summary: "The crate has no benchmarks to run.".into(),
+            usage: usage(1, 12),
+        },
+        result("ag-bench", true, "The crate has no benchmarks.", None),
+        text(
+            "a1",
+            "Two agents are still working in the background; I'll report when they finish.",
+        ),
+        end("a1"),
+        ChatEvent::TurnResult(TurnResult {
+            is_error: false,
+            subtype: "success".into(),
+            interrupted: false,
+            duration_ms: 61_000,
+            cost_usd_micros: Some(310_000),
+            input_tokens: 40,
+            output_tokens: 900,
+            cache_read_tokens: 12_000,
+            cache_creation_tokens: 800,
+            num_turns: 3,
+            text: String::new(),
+        }),
+        // The background agents keep going after the result.
+        start("sp1", Some("ag-port")),
+        text("sp1", "Reading the parser first."),
+        tool(
+            "sp1",
+            "sp-read",
+            "Read",
+            serde_json::json!({"file_path": format!("{w}/crates/vibe-config/src/lib.rs")}),
+            Some("ag-port"),
+        ),
+        end("sp1"),
+        result(
+            "sp-read",
+            false,
+            "pub fn include_path(dir: &str, name: &str) -> String {\n    format!(\"{dir}/{name}\")\n}",
+            Some("ag-port"),
+        ),
+        ChatEvent::AgentProgress {
+            tool_use_id: "ag-port".into(),
+            activity: "Reading lib.rs".into(),
+            usage: usage(1, 30),
+        },
+        start("sp2", Some("ag-port")),
+        text(
+            "sp2",
+            "`include_path` joins with a `/`. Switching it to `Path::join` and canonicalizing both sides.",
+        ),
+        tool(
+            "sp2",
+            "sp-edit",
+            "Edit",
+            serde_json::json!({"file_path": format!("{w}/crates/vibe-config/src/lib.rs"), "old_string": "format!(\"{dir}/{name}\")", "new_string": "dir.join(name)"}),
+            Some("ag-port"),
+        ),
+        end("sp2"),
+        result("sp-edit", false, "The file was updated.", Some("ag-port")),
+        start("sp3", Some("ag-port")),
+        tool(
+            "sp3",
+            "sp-test",
+            "Bash",
+            serde_json::json!({"command": "cargo test -p vibe-config", "description": "Run the config tests"}),
+            Some("ag-port"),
+        ),
+        ChatEvent::AgentProgress {
+            tool_use_id: "ag-port".into(),
+            activity: "Running the config tests".into(),
+            usage: usage(3, 120),
+        },
+        start("sd1", Some("ag-docs")),
+        text("sd1", "Looking for the config docs."),
+        tool(
+            "sd1",
+            "sd-glob",
+            "Glob",
+            serde_json::json!({"pattern": "docs/**/*.md"}),
+            Some("ag-docs"),
+        ),
+        end("sd1"),
+        result(
+            "sd-glob",
+            false,
+            "docs/config.md\ndocs/install.md",
+            Some("ag-docs"),
+        ),
+        ChatEvent::AgentProgress {
+            tool_use_id: "ag-docs".into(),
+            activity: "Reading docs/config.md".into(),
+            usage: usage(2, 60),
+        },
+    ]
+}
+
 pub fn entries(events: Vec<ChatEvent>) -> Vec<ChatEntry> {
     events
         .into_iter()

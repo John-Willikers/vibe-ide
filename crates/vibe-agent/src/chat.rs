@@ -155,10 +155,23 @@ impl StreamParser {
         (out, info)
     }
 
-    /// Close whatever is still open (e.g. the process died mid-message).
+    /// Close whatever is still open (e.g. the process died mid-message, or
+    /// was stopped): messages, and sub-agents (background ones would else
+    /// look busy forever) as `stopped`.
     pub fn finish(&mut self) -> Vec<ChatEvent> {
         let mut out = Vec::new();
         self.close_all(&mut out);
+        let mut left: Vec<String> = self.agents.drain().map(|(_, t)| t).collect();
+        left.sort();
+        out.extend(
+            left.into_iter()
+                .map(|tool_use_id| ChatEvent::AgentFinished {
+                    tool_use_id,
+                    status: "stopped".into(),
+                    summary: String::new(),
+                    usage: AgentUsage::default(),
+                }),
+        );
         out
     }
 
@@ -1226,6 +1239,23 @@ mod tests {
             )
             .unwrap();
         assert!(c_done > first_result);
+    }
+
+    #[test]
+    fn finish_stops_agents_still_running() {
+        let mut p = StreamParser::new();
+        p.feed(r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"t1","task_type":"local_agent","is_backgrounded":true}"#);
+        p.feed(r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"t2","task_type":"local_bash","owned_by_subagent":true}"#);
+        assert_eq!(
+            p.finish(),
+            [ChatEvent::AgentFinished {
+                tool_use_id: "t1".into(),
+                status: "stopped".into(),
+                summary: String::new(),
+                usage: AgentUsage::default(),
+            }]
+        );
+        assert!(p.finish().is_empty());
     }
 
     #[test]
