@@ -39,8 +39,8 @@ pub(crate) fn dir_of(state: &State, session_id: &str) -> PathBuf {
 pub(crate) fn start(
     state: &State,
     first_message: &str,
-    _client_version: &str,
-    _client_os: &str,
+    client_version: &str,
+    client_os: &str,
 ) -> Result<SessionInfo> {
     if first_message.trim().is_empty() {
         return Err(PlanFail::new(
@@ -52,6 +52,18 @@ pub(crate) fn start(
     let dir = dir_of(state, &id);
     std::fs::create_dir_all(&dir)
         .map_err(|e| PlanFail::new(ErrorCode::Io, format!("creating {}: {e}", dir.display())))?;
+    // The Environment block is the daemon's, never Claude's: written
+    // before the agent starts.
+    let written = ReportStore::open(&dir).and_then(|store| {
+        store.update(|f| {
+            f.environment = Some(environment(client_version, client_os));
+            Ok::<_, std::io::Error>(())
+        })
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(io_fail(e));
+    }
     let opts = CreateOpts {
         id: Some(id.clone()),
         kind: SessionKind::Feedback,
@@ -191,6 +203,18 @@ mod tests {
         );
         let long = "x".repeat(70);
         assert_eq!(title_of(&long), format!("Feedback: {}…", "x".repeat(60)));
+    }
+
+    #[test]
+    fn the_environment_is_this_daemons_and_the_clients() {
+        let e = environment(" 0.1.0+build.57 ", "windows x86_64");
+        assert_eq!(e.client_version, "0.1.0+build.57");
+        assert_eq!(e.client_os, "windows x86_64");
+        assert_eq!(e.vibed_version, crate::vibe_build_info().semver());
+        assert!(e.vibed_version.starts_with(env!("CARGO_PKG_VERSION")));
+        assert_eq!(e.protocol, vibe_proto::PROTOCOL_VERSION);
+        assert_eq!(e.server_os, std::env::consts::OS);
+        assert_eq!(e.server_arch, std::env::consts::ARCH);
     }
 
     #[test]
