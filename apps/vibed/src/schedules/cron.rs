@@ -256,6 +256,57 @@ fn split_word(text: &str) -> Option<(&str, &str)> {
     Some((&text[..end], &text[end..]))
 }
 
+/// What keeps cron from firing the schedules: no `crontab` command
+/// (`found`), or the service not running (`running`; `None`: unknown,
+/// taken as fine).
+pub fn problem(found: bool, running: Option<bool>) -> Option<String> {
+    if !found {
+        return Some(
+            "the crontab command isn't installed, so schedules don't fire on their own \
+             (install cron, e.g. `sudo apt install cron`)"
+                .into(),
+        );
+    }
+    (running == Some(false)).then(|| {
+        "the cron service isn't running, so schedules don't fire on their own \
+         (start it, e.g. `sudo systemctl enable --now cron`)"
+            .into()
+    })
+}
+
+/// Whether a cron daemon runs: `pgrep -x cron|crond`, else `systemctl
+/// is-active cron|crond`; `None` when neither can tell.
+pub fn cron_running() -> Option<bool> {
+    let quiet = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+    };
+    // pgrep: 0 found, 1 none found, else an error.
+    let mut pgrep_says_none = false;
+    for name in ["cron", "crond"] {
+        match quiet("pgrep", &["-x", name]) {
+            Some(0) => return Some(true),
+            Some(1) => pgrep_says_none = true,
+            _ => {}
+        }
+    }
+    let mut systemd_answered = false;
+    for unit in ["cron", "crond"] {
+        match quiet("systemctl", &["is-active", "--quiet", unit]) {
+            Some(0) => return Some(true),
+            Some(_) => systemd_answered = true,
+            None => {}
+        }
+    }
+    (pgrep_says_none || systemd_answered).then_some(false)
+}
+
 /// The cron backend (see the module docs).
 pub struct Cron {
     /// The `crontab` program (`crontab`, found on `PATH`).
@@ -269,6 +320,8 @@ pub struct Cron {
     cron_d: PathBuf,
     /// One sync at a time (read, splice, write).
     lock: Mutex<()>,
+    /// Whether the cron service runs (`None`: can't tell).
+    probe: Box<dyn Fn() -> Option<bool> + Send + Sync>,
 }
 
 impl Cron {
@@ -290,6 +343,7 @@ impl Cron {
             state_dir,
             cron_d: PathBuf::from(CRON_D),
             lock: Mutex::new(()),
+            probe: Box::new(cron_running),
         }
     }
 
@@ -304,6 +358,20 @@ impl Cron {
     pub fn with_cron_d(mut self, dir: PathBuf) -> Self {
         self.cron_d = dir;
         self
+    }
+
+    /// Use `probe` to tell whether the cron service runs (tests).
+    pub fn with_probe(mut self, probe: impl Fn() -> Option<bool> + Send + Sync + 'static) -> Self {
+        self.probe = Box::new(probe);
+        self
+    }
+
+    /// Whether the `crontab` program is there: on `PATH`, or the file
+    /// when it is a path.
+    fn crontab_found(&self) -> bool {
+        let program = self.crontab.to_string_lossy();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        vibe_core::agent_env::find_in_path(&program, &path).is_some_and(|p| p.is_file())
     }
 
     /// The `vibed` the lines run.
@@ -402,9 +470,11 @@ impl SchedulerBackend for Cron {
     }
 
     fn status(&self) -> SchedulerStatus {
+        let found = self.crontab_found();
+        let running = if found { (self.probe)() } else { None };
         SchedulerStatus {
             backend: self.name().into(),
-            problem: None,
+            problem: problem(found, running),
         }
     }
 }
@@ -451,6 +521,46 @@ mod tests {
 
     fn lines(schedules: &[Schedule]) -> Vec<String> {
         block_lines(schedules, Path::new(VIBED), None)
+    }
+
+    #[test]
+    fn status_problems_say_why_nothing_fires() {
+        assert!(
+            problem(false, None)
+                .unwrap()
+                .contains("crontab command isn't installed")
+        );
+        assert!(
+            problem(true, Some(false))
+                .unwrap()
+                .contains("cron service isn't running")
+        );
+        assert_eq!(problem(true, Some(true)), None);
+        assert_eq!(problem(true, None), None);
+    }
+
+    #[test]
+    fn status_checks_the_crontab_program_and_the_service() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cron = |crontab: &Path, running: Option<bool>| {
+            Cron::new(dir.path(), false, PathBuf::from("/x/vibed"))
+                .with_crontab(crontab)
+                .with_probe(move || running)
+        };
+        let missing = dir.path().join("no-crontab");
+        let s = cron(&missing, Some(true)).status();
+        assert_eq!(s.backend, "cron");
+        assert!(s.problem.unwrap().contains("isn't installed"));
+        let fake = dir.path().join("crontab");
+        std::fs::write(&fake, "").unwrap();
+        assert!(
+            cron(&fake, Some(false))
+                .status()
+                .problem
+                .unwrap()
+                .contains("isn't running")
+        );
+        assert_eq!(cron(&fake, Some(true)).status().problem, None);
     }
 
     #[test]
