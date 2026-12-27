@@ -25,8 +25,8 @@ mod set;
 use std::path::PathBuf;
 
 pub use manifest::{
-    AgentPreset, Check, CheckSpec, Detect, Install, Manifest, Plugin, Requirement, RunModule,
-    RunOn, Template, is_valid_name, is_valid_param, is_valid_target_name,
+    AgentPreset, Check, CheckSpec, Detect, Install, Manifest, Plugin, PortSpec, Requirement,
+    RunModule, RunOn, Template, is_valid_name, is_valid_param, is_valid_target_name,
 };
 pub use project::{
     Pin, ProjectFile, enabled_for, parse_enabled, parse_project, plugins_root, project_for,

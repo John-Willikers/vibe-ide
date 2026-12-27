@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use vibe_plugin::{
-    Check, Plugin, PluginError, PluginSet, RunOn, SCHEMA_VERSION, Template, enabled_for,
+    Check, Plugin, PluginError, PluginSet, PortSpec, RunOn, SCHEMA_VERSION, Template, enabled_for,
     parse_enabled,
 };
 
@@ -415,6 +415,79 @@ fn refuses_bad_run_modules() {
         &module("name = \"play\"\ndescribe = \"d\"\nrun = \"r\"\ndefaults = { \"a.b\" = \"x\" }"),
         "invalid",
         "default \"a.b\"",
+    );
+}
+
+#[test]
+fn run_modules_take_ports() {
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"web\"\ndescribe = \"d\"\nrun = \"serve\"\n\
+         ports = [{{ port = 4000, label = \"Game\" }}, {{ port = 4001, path = \"/admin\" }}]\n",
+        minimal("p")
+    ))
+    .unwrap();
+    let ports = &p.manifest.run_modules[0].ports;
+    assert_eq!(
+        ports,
+        &[
+            PortSpec {
+                port: 4000,
+                path: "/".into(),
+                label: Some("Game".into()),
+            },
+            PortSpec {
+                port: 4001,
+                path: "/admin".into(),
+                label: None,
+            },
+        ]
+    );
+    // None by default.
+    let p = load_str(&format!(
+        "{}[[run_module]]\nname = \"web\"\ndescribe = \"d\"\nrun = \"serve\"\n",
+        minimal("p")
+    ))
+    .unwrap();
+    assert!(p.manifest.run_modules[0].ports.is_empty());
+}
+
+#[test]
+fn refuses_bad_run_module_ports() {
+    let module = |body: &str| {
+        format!(
+            "{}[[run_module]]\nname = \"web\"\ndescribe = \"d\"\nrun = \"r\"\n{body}\n",
+            minimal("a")
+        )
+    };
+    expect_err(
+        &module("ports = [{ port = 4000 }, { port = 4000 }]"),
+        "invalid",
+        "port 4000 is zero or listed twice",
+    );
+    expect_err(
+        &module("ports = [{ port = 0 }]"),
+        "invalid",
+        "port 0 is zero or listed twice",
+    );
+    expect_err(
+        &module("ports = [{ port = 1, path = \"x\" }]"),
+        "invalid",
+        "must start with '/'",
+    );
+    expect_err(
+        &module("ports = [{ port = 1, host = 2 }]"),
+        "syntax",
+        "host",
+    );
+    expect_err(
+        &module("run_on = \"host\"\nports = [{ port = 1 }]"),
+        "invalid",
+        "runs on the host, so it has no ports to publish",
+    );
+    expect_err(
+        &module("run_on = \"client\"\nports = [{ port = 1 }]"),
+        "invalid",
+        "runs on the client, so it can't publish ports",
     );
 }
 
