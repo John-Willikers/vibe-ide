@@ -449,6 +449,8 @@ pub(crate) struct Schedules {
     /// Announces a session a schedule started (see
     /// [`Schedules::set_publisher`]).
     publisher: std::sync::OnceLock<Publisher>,
+    /// Hears every finished run (see [`Schedules::set_notifier`]).
+    notifier: std::sync::OnceLock<RunNotifier>,
 }
 
 /// Takes a schedule's entry out of [`Schedules::running`] when its run
@@ -500,6 +502,7 @@ impl Schedules {
             sync_error: Mutex::new(None),
             sync_lock: Mutex::new(()),
             publisher: std::sync::OnceLock::new(),
+            notifier: std::sync::OnceLock::new(),
         })
     }
 
@@ -766,7 +769,11 @@ impl Schedules {
             run.finished = Some(now_secs());
             let st = Arc::clone(&this);
             let rec = run.clone();
-            let _ = tokio::task::spawn_blocking(move || st.record(&rec)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                st.record(&rec);
+                st.notify_finished(&rec);
+            })
+            .await;
             // Not running any more before anyone hears it ended, so a fire
             // right after `ScheduleRunFinished` isn't skipped.
             drop(guard);
@@ -817,6 +824,24 @@ impl Schedules {
     /// `State::publish`, so the session list sees them at once).
     pub fn set_publisher(&self, publish: Publisher) {
         let _ = self.publisher.set(publish);
+    }
+
+    /// Tell the notification hub about finished runs with `notify` (the
+    /// daemon's `Hub::schedule_ran`).
+    pub fn set_notifier(&self, notify: RunNotifier) {
+        let _ = self.notifier.set(notify);
+    }
+
+    /// Hand finished `run` to the notifier, with its schedule as it is now
+    /// (an edit of "Notify me" mid-run counts); a run of a schedule
+    /// deleted meanwhile, which isn't recorded either, isn't told.
+    fn notify_finished(&self, run: &ScheduleRun) {
+        let Some(notify) = self.notifier.get() else {
+            return;
+        };
+        if let Ok(Some(s)) = self.store.get(&run.schedule_id) {
+            notify(&s, run);
+        }
     }
 
     /// Run a [`Job::StartSession`] (blocking): the new session's id and
@@ -954,6 +979,9 @@ impl Schedules {
 
 /// Announces a session to every client (see [`Schedules::set_publisher`]).
 pub type Publisher = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Hears a schedule's finished run (see [`Schedules::set_notifier`]).
+pub type RunNotifier = Box<dyn Fn(&Schedule, &ScheduleRun) + Send + Sync>;
 
 /// How a run's job is carried out.
 enum Prepared {

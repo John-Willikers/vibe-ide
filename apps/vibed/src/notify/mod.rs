@@ -5,6 +5,10 @@
 //! to each [`Channel`] its kind is routed to.
 //!
 //! Rules, in order ([`evaluate`]):
+//! Sources: session status changes ([`Hub::session_changed`]), Actions
+//! runs as polled ([`Hub::actions_fetched`]) and finished schedule runs
+//! ([`Hub::schedule_ran`], unless the schedule's "Notify me" is off).
+//!
 //! 1. host: `enabled = false` drops everything;
 //! 2. project: a project in `muted_projects` drops its notifications;
 //! 3. kind: `[notifications.channels]` says which channels it goes to (a
@@ -36,7 +40,8 @@ use vibe_config::{NotificationsConfig, NtfyConfig, PhonePolicy};
 use vibe_proto::{
     ActionList, ActionRun, AgentEvent, NOTIFICATION_FEED_CAP, Notification, NotificationFeed,
     NotifyChannel, NotifyKind, NotifyPriority, NotifyRoute, NotifySettings, PhoneSettings,
-    PhoneStatus, PresenceReport, PresenceState, SessionInfo, SessionKind, SessionStatus, ViewMode,
+    PhoneStatus, PresenceReport, PresenceState, Schedule, ScheduleRun, ScheduleRunStatus,
+    SessionInfo, SessionKind, SessionStatus, ViewMode,
 };
 
 use crate::server::Push;
@@ -471,6 +476,79 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// The notification a finished run of `s` posts, `None` when it posts
+/// none: "Notify me" off, or a `Skipped` run (nothing ran). Title: the
+/// schedule's name. Body: the first [`MAX_NOTICE`] chars of the output;
+/// for a failure after its status ("Failed (exit 3): ..."), or with the
+/// reason vibe noted instead of the output (a timeout, the job stopped).
+/// It carries the schedule's project, so project mute applies. Failures
+/// are high priority (through the phone's quiet hours). It links to the
+/// session a [`vibe_proto::Job::StartSession`] run started, else to the
+/// schedule (`vibe://schedule/<id>`).
+pub(crate) fn schedule_draft(s: &Schedule, run: &ScheduleRun) -> Option<Draft> {
+    if !s.notify {
+        return None;
+    }
+    let (status, priority) = match run.status {
+        ScheduleRunStatus::Succeeded => (None, NotifyPriority::Normal),
+        ScheduleRunStatus::Failed => (
+            Some(match run.exit_code {
+                Some(code) => format!("Failed (exit {code})"),
+                None => "Failed".to_string(),
+            }),
+            NotifyPriority::High,
+        ),
+        ScheduleRunStatus::TimedOut => (Some("Timed out".to_string()), NotifyPriority::High),
+        ScheduleRunStatus::Skipped | ScheduleRunStatus::Running => return None,
+    };
+    let output = run_output(&run.output);
+    let body = match status {
+        None if output.is_empty() => "Succeeded, no output".to_string(),
+        None => clip(output, MAX_NOTICE),
+        Some(status) => match failure_note(&run.output) {
+            // vibe's own note says why ("killed after 30 min"), which the
+            // start of the output doesn't.
+            Some(why) => clip(&format!("{status}: {why}"), MAX_NOTICE),
+            None if output.is_empty() => status,
+            None => clip(&format!("{status}: {output}"), MAX_NOTICE),
+        },
+    };
+    let link = match &run.session_id {
+        Some(sid) => format!("vibe://session/{sid}"),
+        None => format!("vibe://schedule/{}", s.id),
+    };
+    Some(Draft {
+        project_id: s.project_id.clone().filter(|p| !p.is_empty()),
+        kind: NotifyKind::ScheduleRun,
+        title: s.name.clone(),
+        body,
+        link: Some(link),
+        priority: Some(priority),
+    })
+}
+
+/// A run's output, trimmed, without the "earlier output cut" line a long
+/// one starts with.
+fn run_output(output: &str) -> &str {
+    let t = output.trim();
+    match t.split_once('\n') {
+        Some((first, rest)) if first.starts_with("[... ") && first.ends_with(" cut ...]") => {
+            rest.trim()
+        }
+        _ => t,
+    }
+}
+
+/// Why a failed run failed, from the `[vibe: ...]` note its output ends
+/// with ("killed after 30 min", "the job was stopped (signal: 9)"), if
+/// it has one (not an issue job's "filed ..." note, which says no why).
+fn failure_note(output: &str) -> Option<&str> {
+    let last = output.trim_end().lines().last()?.trim();
+    let why = last.strip_prefix("[vibe: ")?.strip_suffix(']')?.trim();
+    let filed = why.starts_with("filed ") || why == "nothing filed";
+    (!why.is_empty() && !filed).then_some(why)
+}
+
 /// The run finished (`completed`).
 fn run_active(r: &ActionRun) -> bool {
     r.status != "completed"
@@ -693,6 +771,13 @@ impl Hub {
                 })
             })
             .collect()
+    }
+
+    /// Schedule `s`'s run `run` finished: post a
+    /// [`NotifyKind::ScheduleRun`] (see [`schedule_draft`]), unless the
+    /// schedule's "Notify me" is off or the run was skipped.
+    pub fn schedule_ran(&self, s: &Schedule, run: &ScheduleRun) -> Option<Notification> {
+        self.post(schedule_draft(s, run)?)
     }
 
     #[cfg(test)]
@@ -1444,5 +1529,147 @@ mod tests {
             ..actions(vec![])
         };
         assert!(hub.actions_fetched(&failed).is_empty());
+    }
+
+    fn sched(project: Option<&str>, notify: bool) -> Schedule {
+        Schedule {
+            id: "nightly".into(),
+            name: "Nightly backup".into(),
+            enabled: true,
+            cadence: vibe_proto::Cadence::EveryMinutes(5),
+            job: vibe_proto::Job::Shell {
+                command: "make backup".into(),
+                cwd: None,
+            },
+            project_id: project.map(str::to_string),
+            created_at: 0,
+            timeout_secs: 0,
+            notify,
+        }
+    }
+
+    fn sched_run(status: ScheduleRunStatus, output: &str, exit_code: Option<i32>) -> ScheduleRun {
+        ScheduleRun {
+            id: "0001".into(),
+            schedule_id: "nightly".into(),
+            trigger: vibe_proto::ScheduleTrigger::Timer,
+            started: 1,
+            finished: Some(2),
+            status,
+            output: output.into(),
+            exit_code,
+            session_id: None,
+            issues: vec![],
+        }
+    }
+
+    #[test]
+    fn schedule_runs_post_their_output_preview() {
+        let s = sched(Some("app"), true);
+        let ok = schedule_draft(
+            &s,
+            &sched_run(
+                ScheduleRunStatus::Succeeded,
+                "\n  backed up 3 files\n",
+                Some(0),
+            ),
+        )
+        .unwrap();
+        assert_eq!(ok.kind, NotifyKind::ScheduleRun);
+        assert_eq!(ok.title, "Nightly backup");
+        assert_eq!(ok.body, "backed up 3 files");
+        assert_eq!(ok.project_id.as_deref(), Some("app"));
+        assert_eq!(ok.priority, Some(NotifyPriority::Normal));
+        assert_eq!(ok.link.as_deref(), Some("vibe://schedule/nightly"));
+
+        // A long output: its first ~300 chars, without the cut note.
+        let long = format!("[... 3 KB of earlier output cut ...]\n{}", "x".repeat(1000));
+        let body = schedule_draft(&s, &sched_run(ScheduleRunStatus::Succeeded, &long, Some(0)))
+            .unwrap()
+            .body;
+        assert_eq!(body, format!("{}…", "x".repeat(MAX_NOTICE)));
+        let empty = schedule_draft(&s, &sched_run(ScheduleRunStatus::Succeeded, " ", Some(0)));
+        assert_eq!(empty.unwrap().body, "Succeeded, no output");
+
+        // A session job's run links to its session.
+        let mut started = sched_run(ScheduleRunStatus::Succeeded, "Started", None);
+        started.session_id = Some("s9".into());
+        let n = schedule_draft(&s, &started).unwrap();
+        assert_eq!(n.link.as_deref(), Some("vibe://session/s9"));
+    }
+
+    #[test]
+    fn failed_schedule_runs_are_high_priority_with_the_reason() {
+        let s = sched(None, true);
+        let failed = schedule_draft(
+            &s,
+            &sched_run(ScheduleRunStatus::Failed, "disk full\n", Some(3)),
+        )
+        .unwrap();
+        assert_eq!(failed.priority, Some(NotifyPriority::High));
+        assert_eq!(failed.body, "Failed (exit 3): disk full");
+        assert_eq!(failed.project_id, None);
+        let timed_out = schedule_draft(
+            &s,
+            &sched_run(
+                ScheduleRunStatus::TimedOut,
+                "working...\n[vibe: killed after 30 min]",
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(timed_out.priority, Some(NotifyPriority::High));
+        assert_eq!(timed_out.body, "Timed out: killed after 30 min");
+        // Couldn't start: the output is the reason.
+        let unstarted = schedule_draft(
+            &s,
+            &sched_run(
+                ScheduleRunStatus::Failed,
+                "the schedule's project: no such project",
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            unstarted.body,
+            "Failed: the schedule's project: no such project"
+        );
+        // An issue job's "filed" note isn't a reason.
+        let issues = schedule_draft(
+            &s,
+            &sched_run(
+                ScheduleRunStatus::Failed,
+                "oops\n[vibe: nothing filed]",
+                Some(1),
+            ),
+        )
+        .unwrap();
+        assert_eq!(issues.body, "Failed (exit 1): oops\n[vibe: nothing filed]");
+    }
+
+    #[test]
+    fn silent_schedules_skips_and_muted_projects_post_nothing() {
+        let run = sched_run(ScheduleRunStatus::Failed, "boom", Some(1));
+        assert!(schedule_draft(&sched(Some("app"), false), &run).is_none());
+        let skipped = sched_run(ScheduleRunStatus::Skipped, "[vibe: skipped]", None);
+        assert!(schedule_draft(&sched(Some("app"), true), &skipped).is_none());
+
+        let hub = Hub::new(
+            "box".into(),
+            NotifySettings {
+                muted_projects: vec!["noisy".into()],
+                ..NotifySettings::default()
+            },
+            None,
+        );
+        assert!(
+            hub.schedule_ran(&sched(Some("noisy"), true), &run)
+                .is_none()
+        );
+        assert!(hub.feed().items.is_empty());
+        let n = hub.schedule_ran(&sched(Some("app"), true), &run).unwrap();
+        assert_eq!(n.host, "box");
+        assert_eq!(n.priority, NotifyPriority::High);
+        assert_eq!(hub.feed().items.len(), 1);
     }
 }
