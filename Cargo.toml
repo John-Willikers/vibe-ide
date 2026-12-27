@@ -18,6 +18,11 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11
 gpui-component = "=1.0.0"
 # Lucide icon SVGs for gpui-component (`application().with_assets(Assets)`).
 gpui-kit-assets = "=1.0.0"
+# vibe-gui's HTML viewer (html_view.rs, `webview` feature): a native webview
+# (WebView2 / WKWebView / WebKitGTK) in a gpui element. 1.0.0, not 1.1: 1.1
+# wants gpui-component ^1.1. It doesn't re-export wry, whose builder we need.
+gpui-webview = "=1.0.0"
+wry = "=0.57.4"
 async-channel = "=2.5.0"
 chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
 env_logger = "=0.11.13"
