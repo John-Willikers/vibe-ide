@@ -42,28 +42,33 @@ fn csp_meta() -> String {
 /// - a fragment (`<p>…`): wrapped in a whole document;
 /// - plain text (no tags at all): escaped, in a `<pre>`.
 ///
-/// When a `<script>` comes before the `<head>` (or a document has neither
-/// `<head>` nor `<html>` but starts with a doctype), the meta goes in front
-/// of everything instead: the HTML parser moves it into the head anyway.
+/// When a `<script>` or the `<body>` comes before the `<head>` (or a
+/// document has neither `<head>` nor `<html>` but starts with a doctype),
+/// the meta goes in front of everything instead (after the doctype): the
+/// HTML parser moves it into the head anyway.
 pub fn sandboxed(html: &str) -> String {
     let meta = csp_meta();
     let lower = html.to_ascii_lowercase();
+    // Content before the tag we'd inject after: a script ran already, or
+    // the parser left the head (a CSP meta in the body is ignored).
+    let late =
+        |at: usize| lower[..at].contains("<script") || find_tag(&lower[..at], "body").is_some();
     if let Some(at) = find_tag(&lower, "head") {
         let end = tag_end(html, at);
-        if !lower[..at].contains("<script") {
+        if !late(at) {
             return format!("{}{meta}{}", &html[..end], &html[end..]);
         }
-        return format!("{meta}{html}");
+        return at_top(html, &lower, &meta);
     }
     if let Some(at) = find_tag(&lower, "html") {
         let end = tag_end(html, at);
-        if !lower[..at].contains("<script") {
+        if !late(at) {
             return format!("{}<head>{meta}</head>{}", &html[..end], &html[end..]);
         }
-        return format!("{meta}{html}");
+        return at_top(html, &lower, &meta);
     }
     if lower.trim_start().starts_with("<!doctype") {
-        return format!("{meta}{html}");
+        return at_top(html, &lower, &meta);
     }
     let body = if looks_like_html(html) {
         html.to_string()
@@ -77,6 +82,18 @@ pub fn sandboxed(html: &str) -> String {
         "<!doctype html><html><head><meta charset=\"utf-8\">{meta}\
          <meta name=\"color-scheme\" content=\"light dark\"></head><body>{body}</body></html>"
     )
+}
+
+/// `meta` in front of `html`, after its doctype if it starts with one (a
+/// tag before the doctype would put the page in quirks mode).
+fn at_top(html: &str, lower: &str, meta: &str) -> String {
+    let lead = lower.len() - lower.trim_start().len();
+    let at = if lower[lead..].starts_with("<!doctype") {
+        tag_end(html, lead)
+    } else {
+        0
+    };
+    format!("{}{meta}{}", &html[..at], &html[at..])
 }
 
 /// Byte offset of the first `<name` start tag in `lower` (already
@@ -589,6 +606,118 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `page` with the CSP meta taken out (to compare the rest).
+    fn without_csp(page: &str) -> String {
+        page.replacen(&csp_meta(), "", 1)
+    }
+
+    #[test]
+    fn csp_goes_first_in_the_head() {
+        let html = "<!DOCTYPE html><html lang=en><HEAD data-x=1><title>t</title>\
+                    <script>go()</script></head><body>hi</body></html>";
+        let page = sandboxed(html);
+        let after_head = page.find("<HEAD data-x=1>").unwrap() + "<HEAD data-x=1>".len();
+        assert_eq!(page[after_head..].find(&csp_meta()), Some(0));
+        assert!(page.find(&csp_meta()) < page.find("<script>"));
+        assert_eq!(without_csp(&page), html);
+        assert!(page.contains("default-src 'none'"));
+    }
+
+    #[test]
+    fn header_is_not_head() {
+        let html = "<html><header>top</header><HEAD><title>t</title></HEAD></html>";
+        let page = sandboxed(html);
+        assert!(page.contains(&format!("<HEAD>{}<title>", csp_meta())));
+        assert_eq!(page.matches(&csp_meta()).count(), 1);
+        // Only a <header>, no <head>: a new head after <html>.
+        let page = sandboxed("<html><header>top</header></html>");
+        assert!(page.starts_with(&format!("<html><head>{}</head><header>", csp_meta())));
+    }
+
+    #[test]
+    fn a_page_without_head_gets_one() {
+        let html = "<html><body><p>x</p></body></html>";
+        assert_eq!(
+            sandboxed(html),
+            format!(
+                "<html><head>{}</head><body><p>x</p></body></html>",
+                csp_meta()
+            )
+        );
+    }
+
+    #[test]
+    fn a_script_before_the_head_still_comes_after_the_csp() {
+        for html in [
+            "<html><script>early()</script><head></head><body></body></html>",
+            "<script>early()</script><html><body></body></html>",
+            "<!doctype html><title>t</title><script>x()</script><p>y",
+            // A <head> after the body: the parser ignores it.
+            "<html><body><p>x</p><head></head></body></html>",
+        ] {
+            let page = sandboxed(html);
+            let meta = page.find(&csp_meta()).unwrap();
+            assert!(meta < page.find("<script").unwrap_or(usize::MAX), "{page}");
+            assert!(meta < page.find("<title").unwrap_or(usize::MAX), "{page}");
+            assert!(meta < page.find("<p>").unwrap_or(usize::MAX), "{page}");
+            assert_eq!(without_csp(&page), html);
+            // In front of everything but a doctype.
+            assert!(meta == 0 || page[..meta].eq_ignore_ascii_case("<!doctype html>"));
+        }
+        assert!(sandboxed("  <!DOCTYPE html><p>x").starts_with("  <!DOCTYPE html><meta"));
+    }
+
+    #[test]
+    fn fragments_are_wrapped_in_a_document() {
+        let page = sandboxed("<table><tr><td>1 < 2</td></tr></table>");
+        assert!(page.starts_with("<!doctype html><html><head><meta charset=\"utf-8\">"));
+        assert!(page.contains(&csp_meta()));
+        assert!(page.ends_with("<body><table><tr><td>1 < 2</td></tr></table></body></html>"));
+    }
+
+    #[test]
+    fn plain_text_is_escaped_in_a_pre() {
+        let page = sandboxed("a < b && c > \"d\"\nline 2");
+        assert!(page.contains(&csp_meta()));
+        assert!(
+            page.contains(">a &lt; b &amp;&amp; c &gt; &quot;d&quot;\nline 2</pre></body></html>")
+        );
+        assert!(page.contains("<pre style=\"white-space:pre-wrap"));
+        // Empty text is a valid (empty) page too.
+        assert!(sandboxed("").contains("<body><pre"));
+    }
+
+    #[test]
+    fn non_ascii_text_keeps_its_bytes() {
+        let html = "<html><head><title>Ça va? ✓</title></head></html>";
+        assert_eq!(without_csp(&sandboxed(html)), html);
+        assert!(sandboxed("naïve ✓").contains("naïve ✓"));
+    }
+
+    #[test]
+    fn navigation_rules() {
+        for url in [
+            "about:blank",
+            "about:blank#top",
+            "data:text/html,x",
+            "DATA:x",
+        ] {
+            assert_eq!(navigation(url), Nav::Allow, "{url}");
+        }
+        for url in ["https://example.com/", "HTTP://x", "mailto:a@b.c"] {
+            assert_eq!(navigation(url), Nav::External, "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "vibe://x",
+            "",
+            "x",
+        ] {
+            assert_eq!(navigation(url), Nav::Block, "{url}");
+        }
+    }
 
     #[test]
     fn temp_pages_are_new_files_with_the_page() {
