@@ -18,9 +18,14 @@
 //! hides by itself in a frame where the [`HtmlView`] isn't drawn (another
 //! tab, a closed panel).
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
 use gpui::prelude::*;
-use gpui::{App, Context, SharedString, Window, div};
-use gpui_component::ActiveTheme;
+use gpui::{App, Context, SharedString, Window, div, px};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme, Sizable as _, v_flex};
+use gpui_kit_assets::IconName as Lucide;
 
 /// The policy [`sandboxed`] puts in every page.
 pub const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
@@ -142,6 +147,50 @@ pub fn navigation(url: &str) -> Nav {
     }
 }
 
+/// The folder under the temp dir holding "Open in browser" pages.
+const TEMP_FOLDER: &str = "vibe-html";
+/// Pages older than this are removed when another one is written.
+const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Write `page` to a new file `<temp>/vibe-html/page-<uuid>.html` (only
+/// the user can read it on unix) and return its path. Removes the pages
+/// written more than a day ago (the browser has long read them).
+pub fn write_temp_page(temp: &Path, page: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    let dir = temp.join(TEMP_FOLDER);
+    std::fs::create_dir_all(&dir)?;
+    prune_temp_pages(&dir, SystemTime::now());
+    let path = dir.join(format!("page-{}.html", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(&path)?.write_all(page.as_bytes())?;
+    Ok(path)
+}
+
+/// Remove the `page-*.html` files in `dir` last written before
+/// `now - TEMP_MAX_AGE`.
+fn prune_temp_pages(dir: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("page-") && name.ends_with(".html")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > TEMP_MAX_AGE));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// The gpui application for this platform. With the `webview` feature on
 /// Linux the app runs on X11 (XWayland under a Wayland desktop) when there
 /// is an X display: WebKitGTK can only be embedded in an X11 window.
@@ -210,6 +259,8 @@ pub struct HtmlView {
     web: Option<native::Native>,
     /// Why there is no webview, when there isn't.
     unavailable: Option<SharedString>,
+    /// "Open in browser" failed.
+    open_error: Option<SharedString>,
 }
 
 impl HtmlView {
@@ -238,6 +289,7 @@ impl HtmlView {
             #[cfg(feature = "webview")]
             web,
             unavailable,
+            open_error: None,
         }
     }
 
@@ -259,6 +311,22 @@ impl HtmlView {
     /// Whether the page renders inside the panel (else: the fallback).
     pub fn embedded(&self) -> bool {
         self.unavailable.is_none()
+    }
+
+    /// Write the page to a temp file and open it with the system's default
+    /// app for `.html` (the browser). The page keeps its CSP there too.
+    pub fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        match write_temp_page(&std::env::temp_dir(), &self.page) {
+            Ok(path) => {
+                self.open_error = None;
+                cx.open_with_system(&path);
+            }
+            Err(e) => {
+                log::warn!("html view: can't write the page: {e}");
+                self.open_error = Some(format!("Couldn't write the page: {e}").into());
+            }
+        }
+        cx.notify();
     }
 
     /// Hide the native webview while something of the owner's (a modal, a
@@ -288,12 +356,39 @@ impl Render for HtmlView {
         }
         let _ = covered;
         let reason = self.unavailable.clone().unwrap_or_default();
+        let error = self.open_error.clone();
         base.flex()
             .items_center()
             .justify_center()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child(reason)
+            .p_4()
+            .child(
+                v_flex()
+                    .max_w(px(420.))
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(theme.foreground)
+                            .child("This page can't be shown inside Vibe."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_center()
+                            .text_color(theme.muted_foreground)
+                            .child(reason),
+                    )
+                    .child(
+                        Button::new("html-view-open-browser")
+                            .small()
+                            .primary()
+                            .icon(Lucide::ExternalLink)
+                            .label("Open in browser")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
+                    )
+                    .children(error.map(|e| div().text_xs().text_color(theme.danger).child(e))),
+            )
             .into_any_element()
     }
 }
@@ -488,5 +583,49 @@ mod native {
             _: &mut App,
         ) {
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_pages_are_new_files_with_the_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = write_temp_page(tmp.path(), "<p>a</p>").unwrap();
+        let b = write_temp_page(tmp.path(), "<p>b</p>").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.parent().unwrap(), tmp.path().join(TEMP_FOLDER));
+        assert_eq!(a.extension().unwrap(), "html");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "<p>b</p>");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn old_temp_pages_are_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page = write_temp_page(tmp.path(), "x").unwrap();
+        let dir = tmp.path().join(TEMP_FOLDER);
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, "keep").unwrap();
+        // Just under a day later the page stays...
+        prune_temp_pages(
+            &dir,
+            SystemTime::now() + TEMP_MAX_AGE - Duration::from_secs(60),
+        );
+        assert!(page.exists());
+        // ...past that it goes; other files stay.
+        prune_temp_pages(
+            &dir,
+            SystemTime::now() + TEMP_MAX_AGE + Duration::from_secs(60),
+        );
+        assert!(!page.exists());
+        assert!(other.exists());
     }
 }
