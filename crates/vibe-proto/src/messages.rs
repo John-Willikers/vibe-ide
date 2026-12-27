@@ -4009,7 +4009,15 @@ pub enum Job {
     /// A headless `claude -p` run of `prompt` in the project's checkout
     /// (the home folder when the schedule has no project), with the user's
     /// settings and MCP servers. Output is Claude's answer.
-    ClaudePrompt { prompt: String },
+    ClaudePrompt {
+        prompt: String,
+        /// Ask Claude to answer with a Vibe page-kit fragment, which the
+        /// run keeps as [`OutputFormat::Html`] (protocol 50). On for new
+        /// schedules; off for schedules saved before it existed, which
+        /// keep their Markdown answers.
+        #[serde(default)]
+        html: bool,
+    },
     /// Start a Vibe session in the schedule's project (required) with
     /// `prompt` as its first prompt, the way [`ClientMsg::CreateSession`]
     /// does; `agent` as there (`None`: the project's default agent). The
@@ -4113,6 +4121,21 @@ pub struct ScheduleRun {
     /// The issues a [`Job::FileIssues`] run filed, in order (protocol 46).
     #[serde(default)]
     pub issues: Vec<FiledIssue>,
+    /// What `output` holds (protocol 50): [`OutputFormat::Html`] is a bare
+    /// page-kit fragment, never cut off, for a client to wrap with its
+    /// own copy of the kit. Runs saved before it read as `Text`.
+    #[serde(default)]
+    pub format: OutputFormat,
+}
+
+/// What a [`ScheduleRun::output`] holds (protocol 50).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputFormat {
+    /// Plain text or Markdown, as the job printed it.
+    #[default]
+    Text,
+    /// A page-kit fragment from a [`Job::ClaudePrompt`] with `html` on.
+    Html,
 }
 
 /// A GitHub issue a [`Job::FileIssues`] run filed (protocol 46).
