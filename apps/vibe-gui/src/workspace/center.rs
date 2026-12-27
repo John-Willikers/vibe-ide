@@ -94,6 +94,9 @@ pub(super) enum Center {
     Plan(Entity<PlanTabView>),
     /// The selected chat session's sub-agents.
     Agents(Entity<AgentsView>),
+    /// The project's Run view: its main checkout, no session (see
+    /// [`Workspace::project_run_view`]).
+    ProjectRun,
 }
 
 /// Which file tab (row 2) the center shows.
@@ -120,7 +123,7 @@ impl Workspace {
             },
             Center::Plan(v) => Some(v.read(cx).session_id().to_string()),
             Center::Agents(v) => Some(v.read(cx).session_id(cx).to_string()),
-            Center::Session => None,
+            Center::Session | Center::ProjectRun => None,
         }
     }
 
@@ -388,6 +391,7 @@ impl Workspace {
             Center::Image(v) => return v.clone().into_any_element(),
             Center::Plan(v) => return v.clone().into_any_element(),
             Center::Agents(v) => return v.clone().into_any_element(),
+            Center::ProjectRun => return self.project_run_view(cx).into_any_element(),
             Center::Session => {}
         }
         let theme = cx.theme();

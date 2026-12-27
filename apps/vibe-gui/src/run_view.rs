@@ -1,5 +1,7 @@
-//! The Run view of a session: build and run the session's worktree with
-//! one click (see `vibed`'s `runs` and `.vibe/run.toml`).
+//! The Run view of a session, or of a project: build and run the session's
+//! worktree (or the project's main checkout) with one click (see `vibed`'s
+//! `runs` and `.vibe/run.toml`). A project's view has no chat: no **Send
+//! to agent**, and nothing is ever written to the main checkout.
 //!
 //! - A toolbar: the target picker, ▶ Run / ↻ Run again, ■ Stop, the status,
 //!   and **Send to agent** (pastes the end of the log into the chat).
@@ -27,13 +29,13 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, ServerMsg};
+use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope, ServerMsg};
 
 use crate::backend::error_text;
 use crate::logic::run::{self as logic, ClientPhase, Tone};
 use crate::terminal::{TerminalRouter, TerminalView};
 
-/// Emitted to the session view.
+/// Emitted to the session view (or the workspace, for a project's).
 #[derive(Debug, Clone)]
 pub enum RunViewEvent {
     /// Put this text in the session's chat composer.
@@ -49,7 +51,7 @@ struct Tunnel {
 }
 
 pub struct RunView {
-    session_id: String,
+    scope: RunScope,
     router: TerminalRouter,
     profile: Option<RunProfileInfo>,
     loading: bool,
@@ -79,10 +81,10 @@ pub struct RunView {
 impl EventEmitter<RunViewEvent> for RunView {}
 
 impl RunView {
-    pub fn new(session_id: String, router: TerminalRouter, cx: &mut Context<Self>) -> Self {
+    pub fn new(scope: RunScope, router: TerminalRouter, cx: &mut Context<Self>) -> Self {
         let client_log = cx.new(|cx| TerminalView::log(router.clone(), cx));
         let mut v = Self {
-            session_id,
+            scope,
             router,
             profile: None,
             loading: false,
@@ -103,6 +105,11 @@ impl RunView {
         v
     }
 
+    /// Whose run this view shows.
+    pub fn scope(&self) -> &RunScope {
+        &self.scope
+    }
+
     /// The run, as the daemon last said.
     pub fn run(&self) -> Option<&RunInfo> {
         self.run.as_ref()
@@ -120,7 +127,7 @@ impl RunView {
         };
         self.loading = true;
         let profile = b.request(ClientMsg::GetRunProfile {
-            session_id: self.session_id.clone(),
+            scope: self.scope.clone(),
         });
         let runs = b.request(ClientMsg::ListRuns);
         // Host targets start on the daemon's machine: only offered when
@@ -140,7 +147,7 @@ impl RunView {
                     Err(e) => cx.emit(RunViewEvent::Error(format!("Run: {}", error_text(&e)))),
                 }
                 if let Ok(ServerMsg::Runs(all)) = runs {
-                    match all.into_iter().find(|r| r.session_id == this.session_id) {
+                    match all.into_iter().find(|r| r.scope == this.scope) {
                         Some(r) => this.on_run(r, cx),
                         // The daemon has none (it restarted): forget ours,
                         // unless the program still runs here.
@@ -163,9 +170,9 @@ impl RunView {
         self.refresh(cx);
     }
 
-    /// The daemon pushed (or replied) this run of our session.
+    /// The daemon pushed (or replied) this run of our scope.
     pub fn on_run(&mut self, info: RunInfo, cx: &mut Context<Self>) {
-        if info.session_id != self.session_id {
+        if info.scope != self.scope {
             return;
         }
         // Replies and pushes travel separately: never go back to Running.
@@ -209,14 +216,14 @@ impl RunView {
             ));
             return;
         };
-        log::info!("run: starting {target} for session {}", self.session_id);
+        log::info!("run: starting {target} for {:?}", self.scope);
         self.kill_local();
         self.client = ClientPhase::Idle;
         self.show_build_log = false;
         self.client_log = cx.new(|cx| TerminalView::log(self.router.clone(), cx));
         self.starting = true;
         let fut = b.request(ClientMsg::StartRun {
-            session_id: self.session_id.clone(),
+            scope: self.scope.clone(),
             target,
         });
         cx.spawn(async move |this, cx| {
@@ -252,13 +259,17 @@ impl RunView {
     /// into the session's worktree (a change in its diff) and replies with
     /// the profile, now the repo's own.
     pub fn save_profile(&mut self, cx: &mut Context<Self>) {
+        if !logic::has_agent(&self.scope) {
+            // The daemon refuses it: the main checkout is never written to.
+            return;
+        }
         let Some(b) = self.router.backend() else {
             cx.emit(RunViewEvent::Error("Not connected to vibed.".into()));
             return;
         };
         self.saving = true;
         let fut = b.request(ClientMsg::SaveRunProfile {
-            session_id: self.session_id.clone(),
+            scope: self.scope.clone(),
         });
         let local = b.ssh_host().is_none();
         cx.spawn(async move |this, cx| {
@@ -303,7 +314,7 @@ impl RunView {
             return;
         };
         let fut = b.request(ClientMsg::StopRun {
-            session_id: self.session_id.clone(),
+            scope: self.scope.clone(),
         });
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
@@ -582,6 +593,11 @@ impl RunView {
                 .profile
                 .as_ref()
                 .is_some_and(|p| p.disabled.is_none() && p.error.is_none());
+        let agent = logic::has_agent(&self.scope);
+        let header = logic::scope_header(
+            &self.scope,
+            self.profile.as_ref().and_then(|p| p.branch.as_deref()),
+        );
         let run_label = match (&self.run, &selected) {
             (Some(r), Some(s)) if &r.target == s => "Run again",
             _ => "Run",
@@ -634,6 +650,21 @@ impl RunView {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
+            .when_some(header, |el, h| {
+                el.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(
+                            Icon::new(Lucide::GitBranch)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(h),
+                )
+            })
             .child(picker)
             .when(live, |el| {
                 el.child(
@@ -689,7 +720,8 @@ impl RunView {
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .when(
-                logic::ask_agent(self.profile.as_ref()) == Some(logic::AskAgent::AddTarget),
+                agent
+                    && logic::ask_agent(self.profile.as_ref()) == Some(logic::AskAgent::AddTarget),
                 |el| {
                     el.child(
                         Button::new("run-add-target")
@@ -709,20 +741,22 @@ impl RunView {
                     )
                 },
             )
-            .child(
-                Button::new("run-send-agent")
-                    .small()
-                    .outline()
-                    .icon(Lucide::SendHorizontal)
-                    .label("Send to agent")
-                    .tooltip("Paste what was run and the end of its output into the chat")
-                    .disabled(self.run.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(m) = this.agent_message(cx) {
-                            cx.emit(RunViewEvent::SendToAgent(m));
-                        }
-                    })),
-            )
+            .when(agent, |el| {
+                el.child(
+                    Button::new("run-send-agent")
+                        .small()
+                        .outline()
+                        .icon(Lucide::SendHorizontal)
+                        .label("Send to agent")
+                        .tooltip("Paste what was run and the end of its output into the chat")
+                        .disabled(self.run.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(m) = this.agent_message(cx) {
+                                cx.emit(RunViewEvent::SendToAgent(m));
+                            }
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -738,6 +772,7 @@ impl RunView {
                 .child(Icon::new(icon).small())
                 .child(div().flex_1().min_w_0().child(text))
         };
+        let agent = logic::has_agent(&self.scope);
         if let Some(p) = &self.profile {
             if let Some(why) = &p.disabled {
                 rows.push(
@@ -753,30 +788,32 @@ impl RunView {
                         "This repo has no .vibe/run.toml yet, so there's nothing to run.".into(),
                         theme.muted_foreground,
                     )
-                    .child(
-                        Button::new("run-setup")
-                            .small()
-                            .primary()
-                            .icon(Lucide::Sparkles)
-                            .label("Ask the agent to set it up")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &this.profile {
-                                    cx.emit(RunViewEvent::SendToAgent(logic::setup_prompt(p)))
-                                }
-                            })),
-                    )
+                    .when(agent, |el| {
+                        el.child(
+                            Button::new("run-setup")
+                                .small()
+                                .primary()
+                                .icon(Lucide::Sparkles)
+                                .label("Ask the agent to set it up")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(p) = &this.profile {
+                                        cx.emit(RunViewEvent::SendToAgent(logic::setup_prompt(p)))
+                                    }
+                                })),
+                        )
+                    })
                     .into_any_element(),
                 );
             } else if p.detected {
                 let connected = self.router.backend().is_some();
+                let text = if agent {
+                    "Suggested targets (no .vibe/run.toml yet). Save them as one and commit it to make them yours."
+                } else {
+                    "Suggested targets (the main checkout has no .vibe/run.toml). Commit one from a session to make them yours."
+                };
                 rows.push(
-                    note(
-                        Lucide::Sparkles,
-                        "Suggested targets (no .vibe/run.toml yet). Save them as one and commit it to make them yours."
-                            .into(),
-                        theme.muted_foreground,
-                    )
-                    .when(logic::can_save_profile(p), |el| {
+                    note(Lucide::Sparkles, text.into(), theme.muted_foreground)
+                    .when(agent && logic::can_save_profile(p), |el| {
                         el.child(
                             Button::new("run-save-profile")
                                 .small()
@@ -909,7 +946,7 @@ impl Render for RunView {
                 .justify_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Press Run to build and run this session's worktree.")
+                .child(logic::idle_hint(&self.scope))
                 .into_any_element()
         };
         v_flex()

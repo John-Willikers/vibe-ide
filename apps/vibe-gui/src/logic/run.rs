@@ -1,6 +1,6 @@
 //! The Run view, GUI-free: what its status line says, which target the
 //! ▶ button runs, where client artifacts go, and the message **Send to
-//! agent** pastes into the chat.
+//! agent** pastes into the chat; the Run view's header and Run button dot.
 //!
 //! A session's run lives on the daemon ([`RunInfo`]); for client targets
 //! the app then downloads the artifacts and runs the program here
@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vibe_proto::{RunInfo, RunPhase, RunPlace, RunProfileInfo};
+use vibe_proto::{RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope};
 
 /// Lines of the log quoted by **Send to agent**.
 pub const AGENT_TAIL_LINES: usize = 60;
@@ -170,6 +170,44 @@ pub fn plugins_from_main_note(profile: &RunProfileInfo) -> Option<String> {
 /// there are some.
 pub fn can_save_profile(profile: &RunProfileInfo) -> bool {
     profile.detected && profile.error.is_none() && !profile.targets.is_empty()
+}
+
+/// What the Run view's header says is being run: a project scope runs
+/// the main checkout ("Main checkout (master)", or just "Main checkout"
+/// when the daemon sent no branch); a session's view has no header.
+pub fn scope_header(scope: &RunScope, branch: Option<&str>) -> Option<String> {
+    match scope {
+        RunScope::Session { .. } => None,
+        RunScope::Project { .. } => Some(match branch.map(str::trim).filter(|b| !b.is_empty()) {
+            Some(b) => format!("Main checkout ({b})"),
+            None => "Main checkout".into(),
+        }),
+    }
+}
+
+/// The scope has a chat to paste into (**Send to agent**, the "Ask the
+/// agent" buttons) and a worktree to write `.vibe/run.toml` into: a
+/// session. A project's main checkout has neither.
+pub fn has_agent(scope: &RunScope) -> bool {
+    matches!(scope, RunScope::Session { .. })
+}
+
+/// The Run view's text while nothing has run yet.
+pub fn idle_hint(scope: &RunScope) -> &'static str {
+    match scope {
+        RunScope::Session { .. } => "Press Run to build and run this session's worktree.",
+        RunScope::Project { .. } => "Press Run to build and run the project's main checkout.",
+    }
+}
+
+/// The header Run button's dot: green while live, red when the last run
+/// failed, none otherwise.
+pub fn button_dot(live: bool, tone: Tone) -> Option<Tone> {
+    match (live, tone) {
+        (true, _) => Some(Tone::Good),
+        (false, Tone::Bad) => Some(Tone::Bad),
+        _ => None,
+    }
 }
 
 /// Where a client run's artifacts are saved: `<base>/runs/<run id>/`.
@@ -447,12 +485,12 @@ pub fn add_target_prompt(profile: &RunProfileInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{RunArtifact, RunModuleInfo, RunPort, RunTargetInfo};
+    use vibe_proto::{RunArtifact, RunModuleInfo, RunPort, RunScope, RunTargetInfo};
 
     fn run(phase: RunPhase, on: RunPlace) -> RunInfo {
         RunInfo {
             id: "run-1".into(),
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
             target: "web".into(),
             run_on: on,
             phase,
@@ -519,7 +557,8 @@ mod tests {
             error: err.then(|| "broken".into()),
         };
         let p = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: vec![t("bad", true), t("a", false), t("b", false)],
             detected: false,
             error: None,
@@ -543,7 +582,8 @@ mod tests {
             error: None,
         };
         let profile = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: vec![t("play", RunPlace::Host), t("web", RunPlace::Server)],
             detected: true,
             error: None,
@@ -573,7 +613,8 @@ mod tests {
     #[test]
     fn names_the_plugins_taken_from_the_main_checkout() {
         let mut p = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: Vec::new(),
             detected: true,
             error: None,
@@ -603,7 +644,8 @@ mod tests {
             error: None,
         };
         let suggested = RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: vec![target],
             detected: true,
             error: None,
@@ -700,7 +742,8 @@ mod tests {
 
     fn profile(targets: &[&str], detected: bool, modules: Vec<RunModuleInfo>) -> RunProfileInfo {
         RunProfileInfo {
-            session_id: "s".into(),
+            scope: RunScope::session("s"),
+            branch: None,
             targets: targets
                 .iter()
                 .map(|n| RunTargetInfo {
@@ -794,5 +837,38 @@ mod tests {
         let mut off = mine.clone();
         off.disabled = Some("no docker".into());
         assert_eq!(ask_agent(Some(&off)), None);
+    }
+
+    #[test]
+    fn project_header_names_the_main_checkout_and_its_branch() {
+        let p = RunScope::project("demo");
+        assert_eq!(
+            scope_header(&p, Some("master")).as_deref(),
+            Some("Main checkout (master)")
+        );
+        assert_eq!(scope_header(&p, None).as_deref(), Some("Main checkout"));
+        // A blank branch is no branch.
+        assert_eq!(
+            scope_header(&p, Some("  ")).as_deref(),
+            Some("Main checkout")
+        );
+        assert_eq!(scope_header(&RunScope::session("s"), Some("vibe/x")), None);
+    }
+
+    #[test]
+    fn only_a_session_has_an_agent() {
+        assert!(has_agent(&RunScope::session("s")));
+        assert!(!has_agent(&RunScope::project("demo")));
+        assert!(idle_hint(&RunScope::project("demo")).contains("main checkout"));
+        assert!(idle_hint(&RunScope::session("s")).contains("session"));
+    }
+
+    #[test]
+    fn button_dot_is_green_while_live_red_after_a_failure() {
+        assert_eq!(button_dot(true, Tone::Busy), Some(Tone::Good));
+        assert_eq!(button_dot(true, Tone::Bad), Some(Tone::Good));
+        assert_eq!(button_dot(false, Tone::Bad), Some(Tone::Bad));
+        assert_eq!(button_dot(false, Tone::Muted), None);
+        assert_eq!(button_dot(false, Tone::Good), None);
     }
 }

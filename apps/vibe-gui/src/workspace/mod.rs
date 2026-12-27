@@ -61,6 +61,7 @@ use crate::logic::explorer::ExplorerTree;
 use crate::logic::sessions::{SessionNumbers, UpdateClock};
 use crate::logic::{self, Debounce, Generation};
 use crate::plan_view::{IssuesView, PlanView};
+use crate::run_view::{RunView, RunViewEvent};
 use crate::session_view::{SessionView, SessionViewEvent};
 use crate::terminal::TerminalRouter;
 
@@ -115,6 +116,9 @@ pub struct Workspace {
     /// One lazily loaded tree per scope.
     trees: HashMap<FileScope, ExplorerTree>,
     session_views: HashMap<String, Entity<SessionView>>,
+    /// The project's Run view (its main checkout, no session), made the
+    /// first time it is needed (see [`Self::project_run_view`]).
+    project_run: Option<Entity<RunView>>,
     /// The app's PTY router; the session views' terminals register here.
     terminals: TerminalRouter,
     dialog: Option<Dialog>,
@@ -255,6 +259,7 @@ impl Workspace {
             pending_open: None,
             trees: HashMap::new(),
             session_views: HashMap::new(),
+            project_run: None,
             dialog: None,
             next_dialog_id: 0,
             creating: false,
@@ -327,6 +332,9 @@ impl Workspace {
         // shared router to the new connection); chats re-sync.
         for v in self.session_views.values() {
             v.update(cx, |v, cx| v.set_backend(cx));
+        }
+        if let Some(r) = &self.project_run {
+            r.update(cx, |r, cx| r.set_backend(cx));
         }
         self.center_set_backend(cx);
         self.resync_task = None;
@@ -442,7 +450,17 @@ impl Workspace {
                     }
                 }
                 ServerMsg::RunUpdated(run) => {
-                    if let Some(v) = self.session_views.get(&run.session_id) {
+                    if run.scope.project_id() == Some(self.project.id.as_str()) {
+                        // The header's Run dot follows it, view open or not.
+                        let run = run.clone();
+                        self.project_run_view(cx)
+                            .update(cx, |r, cx| r.on_run(run, cx));
+                        cx.notify();
+                    } else if let Some(v) = run
+                        .scope
+                        .session_id()
+                        .and_then(|sid| self.session_views.get(sid))
+                    {
                         let run = run.clone();
                         v.update(cx, |v, cx| {
                             v.run_view().update(cx, |r, cx| r.on_run(run, cx))
@@ -740,6 +758,11 @@ impl Workspace {
             self.center = Center::Session;
             self.ensure_explorer(cx);
         }
+        if self.selected.is_none() {
+            // The header offers the project's Run: its dot needs the view
+            // (and a run already live on the daemon).
+            self.project_run_view(cx);
+        }
         self.forward_files(cx);
         self.schedule_refresh(cx);
         self.sync_issue_labels(cx);
@@ -841,6 +864,48 @@ impl Workspace {
         view
     }
 
+    /// The project's Run view (its main checkout), made on first use.
+    pub(super) fn project_run_view(&mut self, cx: &mut Context<Self>) -> Entity<RunView> {
+        if let Some(v) = &self.project_run {
+            return v.clone();
+        }
+        let scope = vibe_proto::RunScope::project(self.project.id.clone());
+        let router = self.terminals.clone();
+        let view = cx.new(|cx| RunView::new(scope, router, cx));
+        cx.subscribe(&view, |this, _, ev: &RunViewEvent, cx| match ev {
+            RunViewEvent::Error(m) => this.toast_later(m.clone(), cx),
+            // No chat to send to (the view offers none).
+            RunViewEvent::SendToAgent(_) => {}
+        })
+        .detach();
+        // The header's Run dot.
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.project_run = Some(view.clone());
+        view
+    }
+
+    /// The center shows the project's Run view.
+    pub(super) fn project_run_shown(&self) -> bool {
+        matches!(self.center, Center::ProjectRun)
+    }
+
+    /// Show the project's Run view in the center (re-reading its profile,
+    /// like a session's Run view does when shown), or leave it.
+    pub(super) fn show_project_run(&mut self, show: bool, cx: &mut Context<Self>) {
+        if show == self.project_run_shown() {
+            return;
+        }
+        self.follow_user_moved(None, cx);
+        if show {
+            let view = self.project_run_view(cx);
+            view.update(cx, |r, cx| r.refresh(cx));
+            self.center = Center::ProjectRun;
+        } else {
+            self.center = Center::Session;
+        }
+        cx.notify();
+    }
+
     /// Console ⇄ Chat for the selected session (Ctrl+Shift+J, the header
     /// toggle, the palette). The center goes back to the session.
     pub(super) fn toggle_selected_view(
@@ -887,7 +952,8 @@ impl Workspace {
     }
 
     /// Show or hide the selected session's Run view (the header's Run
-    /// button, the palette). `start`: also run its target.
+    /// button, the palette); with no session selected, the project's (its
+    /// main checkout). `start`: also run its target.
     pub(super) fn toggle_run_view(&mut self, start: bool, cx: &mut Context<Self>) {
         let Some(v) = self
             .selected
@@ -895,8 +961,17 @@ impl Workspace {
             .and_then(|id| self.session_views.get(id))
             .cloned()
         else {
+            if start {
+                self.show_project_run(true, cx);
+                self.project_run_view(cx).update(cx, |r, cx| r.start(cx));
+            } else {
+                let shown = self.project_run_shown();
+                self.show_project_run(!shown, cx);
+            }
             return;
         };
+        // From the project's Run view: to the session's, not away from it.
+        let from_project = self.project_run_shown();
         if !matches!(self.center, Center::Session) {
             self.follow_user_moved(None, cx);
         }
@@ -906,21 +981,25 @@ impl Workspace {
                 v.set_run_shown(true, cx);
                 v.run_view().update(cx, |r, cx| r.start(cx));
             } else {
-                let shown = v.run_shown();
+                let shown = v.run_shown() && !from_project;
                 v.set_run_shown(!shown, cx);
             }
         });
         cx.notify();
     }
 
-    /// Stop the selected session's run.
+    /// Stop the selected session's run; with no session selected, or the
+    /// project's Run view shown, the project's.
     pub(super) fn stop_selected_run(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self
+        let session = self
             .selected
             .as_ref()
             .and_then(|id| self.session_views.get(id))
-        {
+            .filter(|_| !self.project_run_shown());
+        if let Some(v) = session {
             v.update(cx, |v, cx| v.run_view().update(cx, |r, cx| r.stop(cx)));
+        } else if let Some(r) = &self.project_run {
+            r.update(cx, |r, cx| r.stop(cx));
         }
     }
 

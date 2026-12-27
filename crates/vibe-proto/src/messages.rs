@@ -428,32 +428,35 @@ pub enum ClientMsg {
         from_hour: u64,
         to_hour: u64,
     },
-    /// The session's run targets: its `.vibe/run.toml`, or suggestions
-    /// when it has none. Replies [`ServerMsg::RunProfile`].
+    /// The run targets of a session's worktree or a project's main
+    /// checkout: its `.vibe/run.toml`, or suggestions when it has none.
+    /// Replies [`ServerMsg::RunProfile`].
     GetRunProfile {
-        session_id: String,
+        scope: RunScope,
     },
     /// Write the suggested targets the session's profile shows (it has no
     /// `.vibe/run.toml`) into its worktree as `.vibe/run.toml`, an
     /// ordinary change in the session's diff. Replies
     /// [`ServerMsg::RunProfile`] with the fresh profile; `Conflict` when
     /// the worktree has a `.vibe/run.toml` already or nothing is
-    /// suggested.
+    /// suggested. `InvalidRequest` for a [`RunScope::Project`]: the main
+    /// checkout is never written to.
     SaveRunProfile {
-        session_id: String,
+        scope: RunScope,
     },
-    /// Build and run `target` of the session's profile, replacing the
-    /// session's current run. Replies [`ServerMsg::RunUpdated`]; attach to
+    /// Build and run `target` of the scope's profile, replacing the
+    /// scope's current run. Replies [`ServerMsg::RunUpdated`]; attach to
     /// [`RunInfo::id`] for the live log. Changes are pushed.
     StartRun {
-        session_id: String,
+        scope: RunScope,
         target: String,
     },
-    /// Stop the session's run. Replies [`ServerMsg::RunUpdated`].
+    /// Stop the scope's run. Replies [`ServerMsg::RunUpdated`].
     StopRun {
-        session_id: String,
+        scope: RunScope,
     },
-    /// Every session's current run. Replies [`ServerMsg::Runs`].
+    /// Every current run (sessions' and projects'). Replies
+    /// [`ServerMsg::Runs`].
     ListRuns,
     /// `index` of [`RunInfo::artifacts`] from `offset`. Replies
     /// [`ServerMsg::ArtifactChunk`] (at most [`UPDATE_CHUNK`] bytes).
@@ -2485,6 +2488,45 @@ pub enum RunPlace {
     Host,
 }
 
+/// Whose run it is: a session's (in its worktree) or a project's (in its
+/// main checkout, as it sits on disk). Each scope has at most one run, and
+/// a session's run never replaces its project's or the other way round.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RunScope {
+    Session { session_id: String },
+    Project { project_id: String },
+}
+
+impl RunScope {
+    pub fn session(session_id: impl Into<String>) -> Self {
+        Self::Session {
+            session_id: session_id.into(),
+        }
+    }
+
+    pub fn project(project_id: impl Into<String>) -> Self {
+        Self::Project {
+            project_id: project_id.into(),
+        }
+    }
+
+    /// The session, for a session scope.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Session { session_id } => Some(session_id),
+            Self::Project { .. } => None,
+        }
+    }
+
+    /// The project, for a project scope.
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::Project { project_id } => Some(project_id),
+            Self::Session { .. } => None,
+        }
+    }
+}
+
 /// One target of a session's run profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTargetInfo {
@@ -2500,7 +2542,10 @@ pub struct RunTargetInfo {
 /// Reply to [`ClientMsg::GetRunProfile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunProfileInfo {
-    pub session_id: String,
+    pub scope: RunScope,
+    /// A project scope: the main checkout's current branch (`None` when
+    /// detached or unknown). Always `None` for a session.
+    pub branch: Option<String>,
     pub targets: Vec<RunTargetInfo>,
     /// The targets are suggestions: the worktree has no `.vibe/run.toml`.
     pub detected: bool,
@@ -2572,12 +2617,12 @@ pub struct RunArtifact {
     pub sha256: String,
 }
 
-/// A session's run.
+/// A session's or a project's run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunInfo {
     /// Attach to this (like a session id) for the build/run log.
     pub id: String,
-    pub session_id: String,
+    pub scope: RunScope,
     pub target: String,
     pub run_on: RunPlace,
     pub phase: RunPhase,

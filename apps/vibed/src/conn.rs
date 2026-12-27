@@ -55,10 +55,12 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use vibe_core::tools::{is_run_id, is_tool_id};
 use vibe_core::{Attachment, CoreError, CreateOpts};
+use vibe_git::GitBackend as _;
 use vibe_ipc::Stream;
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
-    MergeResult, Message, PROTOCOL_VERSION, ProtoError, ServerMsg, SessionInfo, check_version,
+    MergeResult, Message, PROTOCOL_VERSION, ProtoError, RunScope, ServerMsg, SessionInfo,
+    check_version,
 };
 
 use crate::claude_marketplaces::MarketVerb;
@@ -1015,51 +1017,51 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             files::delete_path(&root, &path)?;
             ServerMsg::Ok
         }
-        ClientMsg::GetRunProfile { session_id } => {
-            let info = sessions.get(&session_id)?;
-            // Its `.vibe/plugins.toml` applies when the worktree has none.
-            let main = sessions.project_path(&session_id).ok();
-            ServerMsg::RunProfile(Box::new(state.runs.profile(
-                &session_id,
-                std::path::Path::new(&info.worktree_path),
-                main.as_deref(),
-            )))
+        ClientMsg::GetRunProfile { scope } => {
+            let at = run_place(state, &scope)?;
+            let mut profile = state.runs.profile(&scope, &at.worktree, at.main.as_deref());
+            if scope.project_id().is_some() {
+                // Cheap, and lets the GUI say "main checkout (master)".
+                profile.branch = vibe_git::CliGit.current_branch(&at.worktree).ok().flatten();
+            }
+            ServerMsg::RunProfile(Box::new(profile))
         }
-        ClientMsg::SaveRunProfile { session_id } => {
-            let info = sessions.get(&session_id)?;
+        ClientMsg::SaveRunProfile { scope } => {
+            if scope.project_id().is_some() {
+                // It would write into the main checkout behind the user's back.
+                return Err(Fail::new(
+                    ErrorCode::InvalidRequest,
+                    "Save .vibe/run.toml from a session",
+                ));
+            }
+            let at = run_place(state, &scope)?;
             // Saves what the Run view shows, main checkout's plugins included.
-            let main = sessions.project_path(&session_id).ok();
             ServerMsg::RunProfile(Box::new(
                 state
                     .runs
-                    .save_profile(
-                        &session_id,
-                        std::path::Path::new(&info.worktree_path),
-                        main.as_deref(),
-                    )
+                    .save_profile(&scope, &at.worktree, at.main.as_deref())
                     .map_err(|(code, m)| Fail::new(code, m))?,
             ))
         }
-        ClientMsg::StartRun { session_id, target } => {
-            let info = sessions.get(&session_id)?;
-            let main = sessions.project_path(&session_id).ok();
+        ClientMsg::StartRun { scope, target } => {
+            let at = run_place(state, &scope)?;
             ServerMsg::RunUpdated(
                 state
                     .runs
                     .start(
-                        &session_id,
-                        &info.project_id,
-                        std::path::Path::new(&info.worktree_path),
-                        main.as_deref(),
+                        &scope,
+                        &at.project_id,
+                        &at.worktree,
+                        at.main.as_deref(),
                         &target,
                     )
                     .map_err(|(code, m)| Fail::new(code, m))?,
             )
         }
-        ClientMsg::StopRun { session_id } => ServerMsg::RunUpdated(
+        ClientMsg::StopRun { scope } => ServerMsg::RunUpdated(
             state
                 .runs
-                .stop(&session_id)
+                .stop(&scope)
                 .map_err(|(code, m)| Fail::new(code, m))?,
         ),
         ClientMsg::ListRuns => ServerMsg::Runs(state.runs.list()),
@@ -1442,6 +1444,36 @@ fn scope_root(state: &State, scope: &FileScope) -> Result<std::path::PathBuf, Fa
     Ok(match scope {
         FileScope::Project { project_id } => state.projects.path_of(project_id)?,
         FileScope::Session { session_id } => state.sessions.get(session_id)?.worktree_path.into(),
+    })
+}
+
+/// Where a run scope's run happens.
+struct RunAt {
+    project_id: String,
+    /// The session's worktree, or the project's main checkout.
+    worktree: std::path::PathBuf,
+    /// The project's main checkout, whose `.vibe/plugins.toml` applies
+    /// when the worktree has none; `None` when `worktree` is it.
+    main: Option<std::path::PathBuf>,
+}
+
+/// Resolve a run scope. A project runs its main checkout as it sits on
+/// disk (no git operations).
+fn run_place(state: &State, scope: &RunScope) -> Result<RunAt, Fail> {
+    Ok(match scope {
+        RunScope::Session { session_id } => {
+            let info = state.sessions.get(session_id)?;
+            RunAt {
+                main: state.sessions.project_path(session_id).ok(),
+                project_id: info.project_id,
+                worktree: info.worktree_path.into(),
+            }
+        }
+        RunScope::Project { project_id } => RunAt {
+            worktree: state.projects.path_of(project_id)?,
+            project_id: project_id.clone(),
+            main: None,
+        },
     })
 }
 

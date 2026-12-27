@@ -1145,9 +1145,6 @@ impl VibeApp {
             | Command::Merge
             | Command::RestartSession
             | Command::StopSession
-            | Command::StartRun
-            | Command::StopRun
-            | Command::ToggleRunView
             | Command::ToggleFollow
             | Command::EndSession => session,
             Command::ToggleExplorer
@@ -1165,6 +1162,10 @@ impl VibeApp {
             | Command::NewIdea
             | Command::ShowIssues
             | Command::ShowActions
+            // No session: they act on the project's run (its main checkout).
+            | Command::StartRun
+            | Command::StopRun
+            | Command::ToggleRunView
             | Command::CreateGitHubRepo => ws.is_some(),
             Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
                 ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
