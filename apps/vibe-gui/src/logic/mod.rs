@@ -26,6 +26,7 @@ pub mod fuzzy;
 pub mod hosts;
 pub mod keymap;
 pub mod merge;
+pub mod notify;
 pub mod plan;
 pub mod plugins;
 pub mod run;

@@ -42,6 +42,7 @@ pub mod logging;
 pub mod logic;
 pub mod modal;
 pub mod model_downloads;
+pub mod notify;
 pub mod palette;
 pub mod plan_tab;
 pub mod plan_view;

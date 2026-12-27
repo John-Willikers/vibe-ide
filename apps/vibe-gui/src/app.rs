@@ -42,6 +42,7 @@ use crate::feedback::{FeedbackEvent, FeedbackView};
 use crate::host_picker::{HostPicker, HostPickerEvent};
 use crate::logic::hosts;
 use crate::logic::keymap::Command;
+use crate::notify::{NotifyCenter, NotifyEvent};
 use crate::palette::{self, CommandPalette, Mode as PaletteMode, PaletteEvent, Pick};
 use crate::project_list::{ProjectList, ProjectListEvent};
 use crate::settings::HostChoice;
@@ -147,6 +148,9 @@ pub struct VibeApp {
     _feedback_sub: Option<gpui::Subscription>,
     /// The Send feedback view is shown.
     feedback_open: bool,
+    /// The host's notification feed and mute rules (the bell, Settings →
+    /// Notifications, project mute toggles).
+    notify: Entity<NotifyCenter>,
 }
 
 impl VibeApp {
@@ -211,6 +215,16 @@ impl VibeApp {
                     SetupEvent::Open => this.open_settings(Section::Setup, window, cx),
                 },
             );
+        let notify = cx.new(NotifyCenter::new);
+        NotifyCenter::install(&notify, cx);
+        let notify_seen = cx.observe(&notify, |_, _, cx| cx.notify());
+        let notify_sub = cx.subscribe_in(
+            &notify,
+            window,
+            |this, _, ev: &NotifyEvent, window, cx| match ev {
+                NotifyEvent::Posted(n) => this.on_notification(n, window, cx),
+            },
+        );
         let mut app = Self {
             rt,
             target: None,
@@ -249,6 +263,8 @@ impl VibeApp {
                 system_seen,
                 setup_seen,
                 setup_sub,
+                notify_seen,
+                notify_sub,
             ],
             _ws_sub: None,
             updates,
@@ -262,6 +278,7 @@ impl VibeApp {
             feedback: None,
             _feedback_sub: None,
             feedback_open: false,
+            notify,
         };
         // Back from an in-app update: reconnect to the host it was on.
         let resume = app_settings::get(cx).resume_after_update.clone();
@@ -344,6 +361,7 @@ impl VibeApp {
         self.set_system_panel(false, cx);
         self.terminals.set_backend(None, cx);
         self.setup.update(cx, |s, cx| s.set_backend(None, cx));
+        self.notify.update(cx, |n, cx| n.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
@@ -478,6 +496,8 @@ impl VibeApp {
                 self.terminals.set_backend(Some(backend.clone()), cx);
                 let b = Some(backend.clone());
                 self.setup.update(cx, |s, cx| s.set_backend(b, cx));
+                let b = Some(backend.clone());
+                self.notify.update(cx, |n, cx| n.set_backend(b, cx));
                 if let Some(f) = &self.feedback {
                     let b = Some(backend.clone());
                     f.update(cx, |f, cx| f.set_backend(b, cx));
@@ -564,6 +584,10 @@ impl VibeApp {
                     let stats = (**stats).clone();
                     self.system.update(cx, |s, cx| s.on_stats(stats, cx));
                 }
+                ServerMsg::NotificationPosted(n) => {
+                    let n = (**n).clone();
+                    self.notify.update(cx, |c, cx| c.on_posted(n, cx));
+                }
                 _ => {}
             }
         }
@@ -613,6 +637,7 @@ impl VibeApp {
                 .update(cx, |s, cx| s.set_backend(None, false, cx));
             self.terminals.set_backend(None, cx);
             self.setup.update(cx, |s, cx| s.set_backend(None, cx));
+            self.notify.update(cx, |n, cx| n.set_backend(None, cx));
             if let Some(f) = &self.feedback {
                 f.update(cx, |f, cx| f.set_backend(None, cx));
             }
@@ -622,6 +647,16 @@ impl VibeApp {
             self.schedule_reconnect(cx);
             cx.notify();
         }
+    }
+
+    /// The hub posted a notification (new to the feed).
+    fn on_notification(
+        &mut self,
+        n: &vibe_proto::Notification,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        log::debug!("notification {:?}: {}", n.kind, n.title);
     }
 
     /// Reconnect automatically after the next backoff delay; the banner
