@@ -9,6 +9,8 @@ description = "Wire protocol (messages + framing) between vibed and its clients"
 [dependencies]
 bytes.workspace = true
 postcard.workspace = true
+# Log redaction (`redact`); already in the tree.
+regex = "=1.13.2"
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true

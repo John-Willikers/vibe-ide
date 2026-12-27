@@ -23,6 +23,13 @@
 //! - **Preview.** The card on the right follows `FeedbackUpdated`: the kind
 //!   chip, the title, the body as Send files it (Environment block
 //!   included) and where it goes. Editing happens by chatting.
+//! - **Include logs.** A checkbox on the card, off by default. Ticking it
+//!   reads the tail of the GUI's own log (Windows release builds; it logs
+//!   to stderr elsewhere), redacts it here, before anything leaves the
+//!   machine, and uploads it (`AttachFeedbackLogs`); the daemon adds its
+//!   own `vibed.log` and Claude quotes only the relevant lines in a
+//!   `## Logs` section of the preview. Unticking (`DetachFeedbackLogs`)
+//!   deletes them and that section. Nothing is read while it is off.
 //! - **Resume.** A view opened with no conversation looks for the newest
 //!   live Feedback session (after an app restart, say) and picks it up
 //!   unless its report was already sent.
@@ -39,6 +46,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     h_flex,
     spinner::Spinner,
     text::TextView,
@@ -90,6 +98,11 @@ pub struct FeedbackView {
     send_error: Option<rules::SendFailure>,
     /// `EndSession` of a sent report in flight ("New feedback").
     ending: bool,
+    /// `AttachFeedbackLogs` / `DetachFeedbackLogs` in flight: the box's
+    /// state as asked for.
+    logs_pending: Option<bool>,
+    /// Why the last "Include logs" change didn't go through.
+    logs_error: Option<SharedString>,
     /// Drawn as connected without a daemon (the preview example).
     preview_online: bool,
     _subs: Vec<Subscription>,
@@ -153,6 +166,8 @@ impl FeedbackView {
             sending: false,
             send_error: None,
             ending: false,
+            logs_pending: None,
+            logs_error: None,
             preview_online: false,
             _subs: vec![sub],
         }
@@ -165,6 +180,7 @@ impl FeedbackView {
         self.starting = false;
         self.sending = false;
         self.ending = false;
+        self.logs_pending = None;
         self.resume_checked = false;
         let connected = backend.is_some();
         self.backend = backend.clone();
@@ -263,6 +279,8 @@ impl FeedbackView {
         self.sending = false;
         self.send_error = None;
         self.ending = false;
+        self.logs_pending = None;
+        self.logs_error = None;
         self.composer.update(cx, |c, cx| c.request_focus(cx));
         cx.notify();
     }
@@ -329,6 +347,8 @@ impl FeedbackView {
         self.report = None;
         self.notice = None;
         self.send_error = None;
+        self.logs_pending = None;
+        self.logs_error = None;
         match report {
             Some(r) => self.apply_report(r, cx),
             None => self.load_report(id, cx),
@@ -407,6 +427,106 @@ impl FeedbackView {
             self.report_rev += 1;
             cx.notify();
         }
+    }
+
+    // ---- include logs -------------------------------------------------------
+
+    /// Whether "Include logs" shows as ticked: as asked while a change is
+    /// in flight, else as the report says.
+    fn logs_checked(&self) -> bool {
+        self.logs_pending
+            .unwrap_or_else(|| self.report.as_ref().is_some_and(|r| r.logs.is_some()))
+    }
+
+    /// "Include logs" ticked: read, redact and upload the GUI's log tail
+    /// (the daemon adds its own); unticked: drop them from the report.
+    fn set_logs(&mut self, include: bool, cx: &mut Context<Self>) {
+        let (Some(b), Some(sid)) = (&self.backend, self.session_id()) else {
+            return;
+        };
+        if self.logs_pending.is_some() || self.report.as_ref().is_some_and(|r| r.sent.is_some()) {
+            return;
+        }
+        let msg = if include {
+            // Only now is the log read, and it is redacted before it goes.
+            let path = rules::gui_log_path();
+            let gui_log =
+                rules::gui_log_tail(path.as_deref(), &vibe_proto::redact::RedactCtx::current());
+            ClientMsg::AttachFeedbackLogs {
+                session_id: sid.clone(),
+                gui_log,
+            }
+        } else {
+            ClientMsg::DetachFeedbackLogs {
+                session_id: sid.clone(),
+            }
+        };
+        self.logs_pending = Some(include);
+        self.logs_error = None;
+        let fut = b.request(msg);
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                this.logs_pending = None;
+                match reply {
+                    Ok(ServerMsg::Feedback(r)) => this.apply_report(*r, cx),
+                    Ok(other) => {
+                        this.logs_error = Some(format!("Unexpected reply {other:?}").into());
+                    }
+                    Err(e) => {
+                        let msg = error_text(&e);
+                        log::warn!("feedback {sid}: include logs = {include}: {msg}");
+                        this.logs_error = Some(msg.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The "Include logs" box and what it attached.
+    fn render_logs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let busy = self.logs_pending.is_some();
+        let note = match (
+            &self.logs_error,
+            self.report.as_ref().and_then(|r| r.logs.as_ref()),
+        ) {
+            (Some(e), _) => Some((SharedString::from(format!("Logs: {e}")), theme.danger)),
+            (None, Some(logs)) if !busy => {
+                Some((rules::logs_note(logs).into(), theme.muted_foreground))
+            }
+            _ => None,
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Checkbox::new("feedback-include-logs")
+                            .label("Include logs")
+                            .tooltip(
+                                "Attach the end of the GUI's and the server's logs, with \
+                                 paths, names, addresses and secrets removed. Claude puts \
+                                 only the relevant lines in the issue.",
+                            )
+                            .checked(self.logs_checked())
+                            .disabled(busy || !self.online())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_logs(*checked, cx)
+                            })),
+                    )
+                    .when(busy, |el| el.child(Spinner::new().xsmall())),
+            )
+            .children(note.map(|(text, color)| div().text_xs().text_color(color).child(text)))
+            .into_any_element()
     }
 
     // ---- send ---------------------------------------------------------------
@@ -656,6 +776,7 @@ impl FeedbackView {
             );
         let body: AnyElement = match (&state, self.report.as_ref().and_then(|r| r.issue.clone())) {
             (Card::Waiting, _) | (_, None) => div()
+                .flex_1()
                 .p_4()
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -739,7 +860,8 @@ impl FeedbackView {
                 .child(text)
         };
         let el = match state {
-            Card::Waiting => return None,
+            Card::Waiting if self.session.is_none() => return None,
+            Card::Waiting => footer.child(self.render_logs(cx)),
             Card::Draft | Card::Sending => {
                 let sending = *state == Card::Sending;
                 let error = self.send_error.clone().map(|f| {
@@ -762,7 +884,16 @@ impl FeedbackView {
                             )
                         })
                 });
-                footer.children(error).child(
+                let logs = self.render_logs(cx);
+                let theme = cx.theme();
+                let hint = |text: &'static str| {
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                };
+                footer.child(logs).children(error).child(
                     h_flex()
                         .gap_2()
                         .child(hint(

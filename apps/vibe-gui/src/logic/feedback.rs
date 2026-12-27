@@ -5,10 +5,16 @@
 //! - the preview card: its kind chip, the body as shown (without the
 //!   hidden marker) and its state (waiting, draft, sending, sent);
 //! - a failed Send: its message, and whether it needs GitHub connected
-//!   (the Settings link).
+//!   (the Settings link);
+//! - "Include logs": the GUI's own log tail, redacted before it leaves
+//!   the machine, and the line saying what is attached.
 
+use std::path::{Path, PathBuf};
+
+use vibe_proto::redact::{self, RedactCtx};
 use vibe_proto::{
-    BuildInfo, ErrorCode, FeedbackKind, FeedbackReport, SessionInfo, SessionKind, SessionStatus,
+    BuildInfo, ErrorCode, FeedbackKind, FeedbackLogs, FeedbackReport, SessionInfo, SessionKind,
+    SessionStatus,
 };
 
 /// Where Send files the report, as the card names it.
@@ -119,6 +125,55 @@ pub fn send_failure(code: Option<ErrorCode>, message: &str) -> SendFailure {
     }
 }
 
+/// The GUI's log file when it writes one: Windows release builds not
+/// started by Run (see [`crate::logging`]); elsewhere it logs to stderr
+/// and there is nothing to read.
+pub fn gui_log_path() -> Option<PathBuf> {
+    if cfg!(all(windows, not(debug_assertions))) && !crate::logging::under_run() {
+        crate::logging::log_file_path()
+    } else {
+        None
+    }
+}
+
+/// What "Include logs" uploads of the GUI's log at `path`: its tail
+/// ([`redact::TAIL_LINES`] lines, [`redact::TAIL_BYTES`] bytes at most),
+/// redacted with `ctx`. `None` without a log file (or an empty one).
+pub fn gui_log_tail(path: Option<&Path>, ctx: &RedactCtx) -> Option<String> {
+    let path = path?;
+    match redact::tail_file(path, redact::TAIL_LINES, redact::TAIL_BYTES) {
+        Ok(Some(tail)) if !tail.trim().is_empty() => Some(redact::redact(&tail, ctx)),
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("feedback: reading {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Under the "Include logs" box: what is attached.
+pub fn logs_note(logs: &FeedbackLogs) -> String {
+    let part = |n: u32, what: &str| match n {
+        0 => None,
+        1 => Some(format!("1 line of the {what} log")),
+        n => Some(format!("{n} lines of the {what} log")),
+    };
+    let parts: Vec<String> = [
+        part(logs.gui_lines, "GUI"),
+        part(logs.vibed_lines, "server"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        return "No logs were found to attach.".into();
+    }
+    format!(
+        "Redacted {} attached; Claude quotes only the relevant lines.",
+        parts.join(" and ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use vibe_proto::{FeedbackEnvironment, FeedbackIssue, FeedbackProposal};
@@ -156,6 +211,7 @@ mod tests {
                 labels: vec!["bug".into()],
             }),
             sent: None,
+            logs: None,
         }
     }
 
@@ -252,5 +308,53 @@ mod tests {
         assert!(!io.connect_github);
         assert_eq!(io.message, "Not sent: gh: HTTP 502");
         assert_eq!(send_failure(None, " ").message, "Sending failed.");
+    }
+
+    #[test]
+    fn the_gui_log_is_tailed_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vibe-gui.log");
+        let ctx = RedactCtx {
+            user: Some("jdoe".into()),
+            host: Some("DESKTOP-JD".into()),
+            home: Some(r"C:\Users\jdoe".into()),
+        };
+        assert_eq!(gui_log_tail(None, &ctx), None);
+        assert_eq!(gui_log_tail(Some(&path), &ctx), None, "no file");
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(gui_log_tail(Some(&path), &ctx), None, "empty");
+        let mut log: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        log.push_str(
+            "[WARN vibe_gui] ssh jdoe@DESKTOP-JD failed: C:\\Users\\jdoe\\.ssh token=ghp_abcdefghij0123456789\n",
+        );
+        std::fs::write(&path, &log).unwrap();
+        let tail = gui_log_tail(Some(&path), &ctx).unwrap();
+        assert_eq!(tail.lines().count(), redact::TAIL_LINES);
+        assert!(tail.starts_with("line 101\n"), "{tail}");
+        let last = tail.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "[WARN vibe_gui] ssh <user>@<host> failed: ~\\.ssh token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn the_logs_note_says_what_is_attached() {
+        let note = |g, v| {
+            logs_note(&FeedbackLogs {
+                gui_lines: g,
+                vibed_lines: v,
+            })
+        };
+        assert_eq!(
+            note(120, 300),
+            "Redacted 120 lines of the GUI log and 300 lines of the server log attached; \
+             Claude quotes only the relevant lines."
+        );
+        assert_eq!(
+            note(0, 1),
+            "Redacted 1 line of the server log attached; Claude quotes only the relevant lines."
+        );
+        assert_eq!(note(0, 0), "No logs were found to attach.");
     }
 }

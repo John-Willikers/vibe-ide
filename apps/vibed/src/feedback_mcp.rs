@@ -1,9 +1,10 @@
 //! `vibed feedback-mcp`: the reporter tool server, an MCP server on stdio
-//! that Claude starts for a Feedback session (see `crate::feedback`). Its
-//! one tool, `propose_issue`, writes the proposed issue into the session's
+//! that Claude starts for a Feedback session (see `crate::feedback`).
+//! `propose_issue` writes the proposed issue into the session's
 //! `report.json` (under the store's lock); the daemon sees the call
-//! through its PostToolUse hook and pushes the new preview. Nothing here
-//! files anything: the user does, with Send.
+//! through its PostToolUse hook and pushes the new preview. `read_logs`
+//! returns the redacted `logs.txt` while the user includes logs. Nothing
+//! here files anything: the user does, with Send.
 //!
 //! ```text
 //! vibed feedback-mcp --dir <state>/feedback/<session_id>
@@ -17,11 +18,15 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use vibe_proto::redact::RedactCtx;
+
 use crate::feedback_store::{self, ReportStore};
 use crate::plan_mcp::{LATEST, SUPPORTED, error, ok};
 
 /// The tool's name (`mcp__vibe-feedback__propose_issue` to Claude).
 pub const PROPOSE_ISSUE: &str = "propose_issue";
+/// The logs tool (`mcp__vibe-feedback__read_logs`).
+pub const READ_LOGS: &str = "read_logs";
 
 /// Run the server until stdin closes, then exit.
 pub fn run_and_exit() -> ! {
@@ -107,22 +112,24 @@ impl Server {
                             "title": "Vibe IDE feedback reporter",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": "Propose the Vibe IDE issue with propose_issue (again to revise it). The user files it with Send.",
+                        "instructions": "Propose the Vibe IDE issue with propose_issue (again to revise it). The user files it with Send. read_logs returns redacted logs, only once the user includes them.",
                     }),
                 )
             }
             "ping" => ok(id, json!({})),
-            "tools/list" => ok(id, json!({"tools": [tool()]})),
+            "tools/list" => ok(id, json!({"tools": [tool(), read_logs_tool()]})),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
-                if name != PROPOSE_ISSUE {
-                    return Some(error(id, -32602, &format!("unknown tool {name:?}")));
-                }
                 let args = match &params["arguments"] {
                     Value::Null => json!({}),
                     v => v.clone(),
                 };
-                let (text, is_error) = match self.propose(&args) {
+                let result = match name {
+                    PROPOSE_ISSUE => self.propose(&args),
+                    READ_LOGS => self.read_logs(),
+                    _ => return Some(error(id, -32602, &format!("unknown tool {name:?}"))),
+                };
+                let (text, is_error) = match result {
                     Ok(t) => (t, false),
                     Err(t) => (t, true),
                 };
@@ -143,7 +150,10 @@ impl Server {
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("{key} (a string) is required"))
         };
-        let p = feedback_store::proposal(text("kind")?, text("title")?, text("body")?)?;
+        let mut p = feedback_store::proposal(text("kind")?, text("title")?, text("body")?)?;
+        // Log lines were redacted before Claude saw them; a pasted error
+        // wasn't. Either way the section is scrubbed once more here.
+        p.body = feedback_store::redact_logs_section(&p.body, &RedactCtx::current());
         self.store
             .update(|f| {
                 if let Some(sent) = &f.sent {
@@ -164,6 +174,21 @@ impl Server {
     }
 }
 
+impl Server {
+    /// `read_logs`: the redacted log tails, while the user includes them.
+    fn read_logs(&self) -> Result<String, String> {
+        match self.store.read_logs() {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => Err(
+                "No logs are included: the user hasn't ticked \"Include logs\" \
+                 (or unticked it). Don't add a ## Logs section of your own."
+                    .into(),
+            ),
+            Err(e) => Err(format!("reading the logs: {e}")),
+        }
+    }
+}
+
 impl From<io::Error> for StoreFail {
     fn from(e: io::Error) -> Self {
         StoreFail(e.to_string())
@@ -173,7 +198,21 @@ impl From<io::Error> for StoreFail {
 /// A store error as tool text.
 struct StoreFail(String);
 
-/// The `tools/list` entry.
+/// `read_logs`'s `tools/list` entry.
+fn read_logs_tool() -> Value {
+    json!({
+        "name": READ_LOGS,
+        "title": "Read the included logs",
+        "description": "The end of the Vibe IDE GUI's and server's logs, already redacted, once the user ticks Include logs (an error otherwise). Quote only the few lines that matter (at most about 40) in a fenced block under ## Logs in the body; never the whole log.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// `propose_issue`'s `tools/list` entry.
 fn tool() -> Value {
     json!({
         "name": PROPOSE_ISSUE,

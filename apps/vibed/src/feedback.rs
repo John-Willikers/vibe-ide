@@ -20,6 +20,13 @@
 //!   issue is then remembered as `sent` and later Sends are refused.
 //!   Labels aren't created (outside users can't); the title prefix and
 //!   the hidden marker carry the kind when GitHub drops the label.
+//! - **Logs.** Off unless the user ticks "Include logs": then
+//!   ([`attach_logs`]) the GUI's log tail it uploaded and the tail of
+//!   `<state>/vibed.log` are cut, redacted ([`vibe_proto::redact`]) and
+//!   written to `logs.txt`, and Claude is told to quote only the relevant
+//!   lines (its `read_logs` tool). Unticking ([`detach_logs`]) deletes
+//!   the file and the proposal's `## Logs` section. Nothing reads a log
+//!   while it is off.
 
 use std::path::PathBuf;
 
@@ -27,6 +34,7 @@ use serde_json::Value;
 use vibe_connect::ConnectorError;
 use vibe_connect::issues::GhIssues;
 use vibe_core::CreateOpts;
+use vibe_proto::redact::{self, RedactCtx};
 use vibe_proto::{
     ContentBlock, ErrorCode, FeedbackEnvironment, FeedbackReport, FeedbackSent, SessionInfo,
     SessionKind,
@@ -233,6 +241,103 @@ pub(crate) fn send(state: &State, session_id: &str) -> Result<FeedbackReport> {
         eprintln!("vibed: telling feedback {session_id} it was sent: {e}");
     }
     Ok(report)
+}
+
+/// `ClientMsg::AttachFeedbackLogs`: write `logs.txt` from the GUI's log
+/// tail (`gui_log`) and this daemon's `vibed.log`, both cut and redacted
+/// here (again, for the GUI's), and tell Claude it may quote from them.
+/// Refused once sent. Pushed.
+pub(crate) fn attach_logs(
+    state: &State,
+    session_id: &str,
+    gui_log: Option<&str>,
+) -> Result<FeedbackReport> {
+    let store = store(state, session_id)?;
+    let vibed_log = state.config.state_dir.join(crate::bridge::LOG_FILE);
+    let vibed = redact::tail_file(&vibed_log, redact::TAIL_LINES, redact::TAIL_BYTES)
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "vibed: feedback {session_id}: reading {}: {e}",
+                vibed_log.display()
+            );
+            None
+        });
+    let (text, logs) = feedback_store::logs_text(gui_log, vibed.as_deref(), &RedactCtx::current());
+    let (_, file) = store.update(|f| {
+        refuse_if_sent(f)?;
+        store.write_logs(&text)?;
+        f.logs = Some(logs.clone());
+        Ok::<_, PlanFail>(())
+    })?;
+    eprintln!(
+        "vibed: feedback {session_id}: logs included ({} GUI, {} vibed lines)",
+        logs.gui_lines, logs.vibed_lines
+    );
+    let report = report(session_id, &file);
+    push(state, &report);
+    tell_claude(
+        state,
+        session_id,
+        "[Vibe] The user ticked \"Include logs\": the end of the GUI's and the server's logs, \
+         already redacted, are available with read_logs. Read them and quote only the lines \
+         that explain this report (at most about 40) in a fenced code block under ## Logs, \
+         then propose_issue again. If nothing in them is relevant, say so briefly and leave \
+         the section out.",
+    );
+    Ok(report)
+}
+
+/// `ClientMsg::DetachFeedbackLogs`: delete `logs.txt` and, when logs were
+/// included, the proposal's `## Logs` section; Claude is told. Refused
+/// once sent. Pushed.
+pub(crate) fn detach_logs(state: &State, session_id: &str) -> Result<FeedbackReport> {
+    let store = store(state, session_id)?;
+    let (had_logs, file) = store.update(|f| {
+        refuse_if_sent(f)?;
+        store.remove_logs()?;
+        let had = f.logs.take().is_some();
+        if had && let Some(p) = &mut f.proposal {
+            p.body = feedback_store::strip_logs_section(&p.body);
+        }
+        Ok::<_, PlanFail>(had)
+    })?;
+    let report = report(session_id, &file);
+    push(state, &report);
+    if had_logs {
+        eprintln!("vibed: feedback {session_id}: logs removed");
+        tell_claude(
+            state,
+            session_id,
+            "[Vibe] The user unticked \"Include logs\": the logs and the ## Logs section are \
+             gone from the report. Don't quote logs again unless they include them again; \
+             no need to answer beyond a short acknowledgement.",
+        );
+    }
+    Ok(report)
+}
+
+/// `Conflict` for a report that was filed.
+fn refuse_if_sent(f: &ReportFile) -> Result<()> {
+    match &f.sent {
+        Some(sent) => Err(PlanFail::new(
+            ErrorCode::Conflict,
+            format!(
+                "this report was already sent as #{}: {}",
+                sent.number, sent.url
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A note from Vibe in the Feedback session's chat.
+fn tell_claude(state: &State, session_id: &str, note: &str) {
+    if let Err(e) = state
+        .sessions
+        .chat_send(session_id, vec![ContentBlock::Text(note.to_string())])
+    {
+        eprintln!("vibed: feedback {session_id}: telling Claude: {e}");
+    }
 }
 
 /// The fixed repository through the server's gh.
