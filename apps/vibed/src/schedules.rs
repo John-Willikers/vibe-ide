@@ -9,12 +9,32 @@
 //!   runs `vibed schedule fire <id>`, which connects to the daemon
 //!   (starting it if needed) and sends `RunScheduleNow`; the GUI's "Run
 //!   now" sends the same request. So every run happens here, and is pushed
-//!   live to the connected clients.
+//!   live to the connected clients ([`Schedules::fire`]).
+//! - **Jobs**: a shell job runs `$SHELL -c <command>` (`cmd.exe /C` on
+//!   Windows) with the agent PATH, so cron's bare environment doesn't
+//!   matter; a Claude prompt job is a headless `claude -p` (the prompt on
+//!   stdin) in the project's checkout or the home folder, with the user's
+//!   settings and MCP servers (a news digest needs web tools). Every run
+//!   has a timeout (the schedule's, default 30 min), output is capped at
+//!   [`schedule_jobs::MAX_OUTPUT`](crate::schedule_jobs::MAX_OUTPUT), and
+//!   a schedule fired while its last run is still going gets a `Skipped`
+//!   run instead of a second one.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use vibe_proto::{Job, Schedule, ScheduleRun};
+use tokio::sync::broadcast;
+use vibe_core::{ProjectManager, SessionManager};
+use vibe_proto::{
+    ErrorCode, Job, Schedule, ScheduleInfo, ScheduleRun, ScheduleRunStatus, ScheduleTrigger,
+};
+
+use crate::agents::EditError;
+use crate::schedule_jobs::{self, Outcome, Spec};
+use crate::server::Push;
 
 /// `<state>/schedules`.
 pub const SCHEDULES_DIR: &str = "schedules";
@@ -264,6 +284,400 @@ impl Store {
     }
 }
 
+/// Longest timeout a schedule may set: a day.
+const MAX_TIMEOUT_SECS: u32 = 24 * 60 * 60;
+/// [`ScheduleInfo::last_run`]'s output: its last 4 KB.
+const LAST_RUN_OUTPUT: usize = 4 * 1024;
+/// Output in a [`vibe_proto::ServerMsg::ScheduleRuns`] reply, all runs
+/// together; older runs are cut to their end ([`MIN_RUN_OUTPUT`] at least)
+/// once it is spent.
+const RUNS_REPLY_OUTPUT: usize = 6 * 1024 * 1024;
+const MIN_RUN_OUTPUT: usize = 4 * 1024;
+
+/// Unix seconds now.
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// "45 s", "30 min", "2 h", "1 h 30 min".
+pub(crate) fn duration_words(d: Duration) -> String {
+    let s = d.as_secs();
+    match (s / 3600, (s % 3600) / 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, 0) => format!("{m} min"),
+        (h, 0, 0) => format!("{h} h"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
+    }
+}
+
+/// The run timeout of `s`.
+pub fn timeout_of(s: &Schedule) -> Duration {
+    let secs = match s.timeout_secs {
+        0 => vibe_proto::schedule::DEFAULT_TIMEOUT_SECS,
+        n => n.min(MAX_TIMEOUT_SECS),
+    };
+    Duration::from_secs(u64::from(secs))
+}
+
+/// The daemon's schedules: the store, the runs going now, and the job
+/// runner (see the module docs).
+pub(crate) struct Schedules {
+    store: Store,
+    /// Schedule id -> id of its run going now.
+    running: Mutex<HashMap<String, String>>,
+    updates: broadcast::Sender<Push>,
+    sessions: Arc<SessionManager>,
+    projects: Arc<ProjectManager>,
+    /// Runs are spawned on it (requests are handled on blocking threads).
+    rt: tokio::runtime::Handle,
+}
+
+/// Takes a schedule's entry out of [`Schedules::running`] when its run
+/// task ends, however it ends.
+struct RunningGuard {
+    schedules: Arc<Schedules>,
+    id: String,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.schedules.running().remove(&self.id);
+    }
+}
+
+impl Schedules {
+    /// The schedules in `dir` (`<state>/schedules`). Must be called inside
+    /// the daemon's runtime. A run left `Running` by a daemon that stopped
+    /// mid-run is marked `Failed`.
+    pub fn new(
+        dir: PathBuf,
+        sessions: Arc<SessionManager>,
+        projects: Arc<ProjectManager>,
+        updates: broadcast::Sender<Push>,
+    ) -> Arc<Self> {
+        let store = Store::new(dir);
+        for id in store.ids_with_runs() {
+            for mut run in store.runs(&id) {
+                if run.status == ScheduleRunStatus::Running {
+                    run.status = ScheduleRunStatus::Failed;
+                    run.finished = Some(now_secs());
+                    if !run.output.is_empty() && !run.output.ends_with('\n') {
+                        run.output.push('\n');
+                    }
+                    run.output
+                        .push_str("[vibe: vibed stopped before the run ended]");
+                    let _ = store.save_run(&run);
+                }
+            }
+        }
+        Arc::new(Self {
+            store,
+            running: Mutex::new(HashMap::new()),
+            updates,
+            sessions,
+            projects,
+            rt: tokio::runtime::Handle::current(),
+        })
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every schedule with its newest run, for `ServerMsg::Schedules`.
+    pub fn infos(&self) -> Vec<ScheduleInfo> {
+        let running = self.running().clone();
+        self.store
+            .list()
+            .into_iter()
+            .map(|schedule| {
+                let last_run = self.store.last_run(&schedule.id).map(|mut r| {
+                    r.output = schedule_jobs::tail_text(&r.output, LAST_RUN_OUTPUT);
+                    r
+                });
+                ScheduleInfo {
+                    describe: schedule.cadence.describe(),
+                    running: running.contains_key(&schedule.id),
+                    last_run,
+                    schedule,
+                }
+            })
+            .collect()
+    }
+
+    /// Tell every client the schedules changed; returns the list.
+    fn changed(&self) -> Vec<ScheduleInfo> {
+        let list = self.infos();
+        let _ = self.updates.send(Push::Schedules(list.clone()));
+        list
+    }
+
+    /// `ClientMsg::UpsertSchedule`.
+    pub fn upsert(&self, mut s: Schedule) -> Result<Vec<ScheduleInfo>, EditError> {
+        let invalid = |m: String| (ErrorCode::InvalidRequest, m);
+        s.name = s.name.trim().to_string();
+        if let Job::Shell { cwd, .. } = &mut s.job
+            && cwd.as_deref().is_some_and(|c| c.trim().is_empty())
+        {
+            *cwd = None;
+        }
+        validate(&s).map_err(invalid)?;
+        if s.id.is_empty() {
+            s.id = new_id();
+            s.created_at = now_secs();
+        } else if !valid_id(&s.id) {
+            return Err(invalid(format!("{:?} is not a schedule id", s.id)));
+        } else {
+            let old = self.store.get(&s.id).map_err(io_fail)?;
+            match old {
+                Some(old) => s.created_at = old.created_at,
+                None if s.created_at == 0 => s.created_at = now_secs(),
+                None => {}
+            }
+        }
+        if let Some(p) = &s.project_id {
+            self.projects
+                .path_of(p)
+                .map_err(|e| (crate::server::error_code(&e), e.to_string()))?;
+        }
+        s.timeout_secs = s.timeout_secs.min(MAX_TIMEOUT_SECS);
+        self.store.save(&s).map_err(io_fail)?;
+        Ok(self.changed())
+    }
+
+    /// `ClientMsg::DeleteSchedule`. A run going on finishes, unrecorded.
+    pub fn delete(&self, id: &str) -> Result<Vec<ScheduleInfo>, EditError> {
+        if !self.store.delete(id).map_err(io_fail)? {
+            return Err(not_found(id));
+        }
+        Ok(self.changed())
+    }
+
+    /// `ClientMsg::ListScheduleRuns`: newest first, with the output of
+    /// older runs cut once the reply holds [`RUNS_REPLY_OUTPUT`].
+    pub fn runs(&self, id: &str) -> Result<Vec<ScheduleRun>, EditError> {
+        let mut runs = self.store.runs(id);
+        if runs.is_empty() && self.store.get(id).map_err(io_fail)?.is_none() {
+            return Err(not_found(id));
+        }
+        let mut budget = RUNS_REPLY_OUTPUT;
+        for r in &mut runs {
+            let cap = budget.max(MIN_RUN_OUTPUT);
+            if r.output.len() > cap {
+                r.output = schedule_jobs::tail_text(&r.output, cap);
+            }
+            budget = budget.saturating_sub(r.output.len());
+        }
+        Ok(runs)
+    }
+
+    /// `ClientMsg::RunScheduleNow`: start the schedule's job (or record a
+    /// `Skipped` run when one is still going) and return that run. The job
+    /// goes on in the background; `ScheduleRunStarted` and
+    /// `ScheduleRunFinished` are pushed to every client.
+    pub fn fire(
+        self: &Arc<Self>,
+        id: &str,
+        trigger: ScheduleTrigger,
+    ) -> Result<ScheduleRun, EditError> {
+        let schedule = self
+            .store
+            .get(id)
+            .map_err(io_fail)?
+            .ok_or_else(|| not_found(id))?;
+        if trigger == ScheduleTrigger::Timer && !schedule.enabled {
+            return Err((
+                ErrorCode::Conflict,
+                format!("schedule {:?} is turned off", schedule.name),
+            ));
+        }
+        let now = now_secs();
+        let mut running = self.running();
+        let mut run = ScheduleRun {
+            id: self.store.new_run_id(id, now_ms()),
+            schedule_id: id.to_string(),
+            trigger,
+            started: now,
+            finished: None,
+            status: ScheduleRunStatus::Running,
+            output: String::new(),
+            exit_code: None,
+        };
+        if let Some(going) = running.get(id) {
+            run.status = ScheduleRunStatus::Skipped;
+            run.finished = Some(now);
+            run.output = format!("[vibe: skipped, run {going} is still going]");
+            drop(running);
+            self.record(&run);
+            let _ = self
+                .updates
+                .send(Push::ScheduleRunFinished(Box::new(run.clone())));
+            return Ok(run);
+        }
+        running.insert(id.to_string(), run.id.clone());
+        drop(running);
+        let guard = RunningGuard {
+            schedules: Arc::clone(self),
+            id: id.to_string(),
+        };
+        self.record(&run);
+        let _ = self
+            .updates
+            .send(Push::ScheduleRunStarted(Box::new(run.clone())));
+
+        let spec = self.prepare(&schedule);
+        let timeout = timeout_of(&schedule);
+        let this = Arc::clone(self);
+        let started = run.clone();
+        self.rt.spawn(async move {
+            let outcome = match spec {
+                Ok(spec) => schedule_jobs::execute(spec, timeout).await,
+                Err(why) => Outcome::failed(why),
+            };
+            let mut run = started;
+            run.status = outcome.status;
+            run.output = outcome.output;
+            run.exit_code = outcome.exit_code;
+            run.finished = Some(now_secs());
+            let st = Arc::clone(&this);
+            let rec = run.clone();
+            let _ = tokio::task::spawn_blocking(move || st.record(&rec)).await;
+            // Not running any more before anyone hears it ended, so a fire
+            // right after `ScheduleRunFinished` isn't skipped.
+            drop(guard);
+            let _ = this.updates.send(Push::ScheduleRunFinished(Box::new(run)));
+        });
+        Ok(run)
+    }
+
+    /// Save `run` and prune the schedule's old runs, unless the schedule
+    /// was deleted meanwhile.
+    fn record(&self, run: &ScheduleRun) {
+        if !matches!(self.store.get(&run.schedule_id), Ok(Some(_))) {
+            return;
+        }
+        if let Err(e) = self.store.save_run(run) {
+            eprintln!(
+                "vibed: saving run {} of schedule {}: {e}",
+                run.id, run.schedule_id
+            );
+        }
+        self.store.prune_runs(&run.schedule_id, KEEP_RUNS);
+    }
+
+    /// The folder a schedule runs in: its project's checkout, else home.
+    fn workdir(&self, s: &Schedule) -> Result<PathBuf, String> {
+        match &s.project_id {
+            Some(p) => self
+                .projects
+                .path_of(p)
+                .map_err(|e| format!("the schedule's project: {e}")),
+            None => {
+                crate::platform::home_dir().ok_or_else(|| "no home folder to run in".to_string())
+            }
+        }
+    }
+
+    /// What to run for `s`, or why it can't run.
+    fn prepare(&self, s: &Schedule) -> Result<Spec, String> {
+        let path = self.sessions.agent_path().map(|p| p.to_os_string());
+        match &s.job {
+            Job::Shell { command, cwd } => {
+                let cwd = match cwd {
+                    Some(c) => PathBuf::from(c),
+                    None => self.workdir(s)?,
+                };
+                if !cwd.is_dir() {
+                    return Err(format!("the folder {} doesn't exist", cwd.display()));
+                }
+                let (program, args, raw_args) = shell_argv(command);
+                Ok(Spec {
+                    program,
+                    args,
+                    raw_args,
+                    cwd,
+                    path,
+                    stdin: None,
+                    merge_stderr: true,
+                })
+            }
+            Job::ClaudePrompt { prompt } => {
+                let program = self
+                    .sessions
+                    .claude_command()
+                    .map_err(|e| format!("the claude CLI was not found: {e}"))?;
+                let opts = self.sessions.claude_options();
+                Ok(Spec {
+                    program,
+                    args: claude_args(opts.skip_permissions, opts.model.as_deref()),
+                    raw_args: false,
+                    cwd: self.workdir(s)?,
+                    path,
+                    stdin: Some(prompt.clone()),
+                    merge_stderr: false,
+                })
+            }
+        }
+    }
+}
+
+/// `claude -p` for a prompt job: the answer as plain text on stdout, the
+/// prompt on stdin, not saved as a resumable session. The user's settings,
+/// hooks and MCP servers stay on. Without `skip_permissions` only the web
+/// tools are let through (nobody is there to answer a prompt).
+pub(crate) fn claude_args(skip_permissions: bool, model: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "text".into(),
+        "--no-session-persistence".into(),
+    ];
+    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        args.push("--model".into());
+        args.push(m.trim().into());
+    }
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions".into());
+    } else {
+        // `--flag=value`: the list flags are variadic.
+        args.push("--allowedTools=WebSearch,WebFetch".into());
+    }
+    args
+}
+
+/// The user's shell running `command`: `$SHELL -c` (`/bin/sh` without a
+/// usable `$SHELL`), or `cmd.exe /C` on Windows (verbatim arguments).
+fn shell_argv(command: &str) -> (PathBuf, Vec<String>, bool) {
+    if cfg!(windows) {
+        let cmd = std::env::var_os("ComSpec")
+            .filter(|c| !c.is_empty())
+            .map_or_else(|| PathBuf::from("cmd.exe"), PathBuf::from);
+        return (cmd, vec!["/C".into(), command.into()], true);
+    }
+    let shell = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|s| s.is_absolute() && s.is_file())
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    (shell, vec!["-c".into(), command.into()], false)
+}
+
+fn io_fail(e: io::Error) -> EditError {
+    (ErrorCode::Io, format!("schedules: {e}"))
+}
+
+fn not_found(id: &str) -> EditError {
+    (ErrorCode::NotFound, format!("schedule {id} not found"))
+}
+
 /// Write `bytes` to a temp file in `dir` (created if needed) and rename it
 /// over `target`.
 fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -425,6 +839,47 @@ mod tests {
         // A later clock wins over the bump.
         assert_eq!(store.new_run_id("aaa", 5_000), format!("{:016}", 5_000));
         assert!(store.save_run(&run("aaa", "../../x")).is_err());
+    }
+
+    #[test]
+    fn claude_jobs_keep_settings_and_only_open_the_web_tools() {
+        let args = claude_args(false, None);
+        assert_eq!(
+            args,
+            [
+                "-p",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--allowedTools=WebSearch,WebFetch"
+            ]
+        );
+        let args = claude_args(true, Some(" opus "));
+        assert!(args.ends_with(&[
+            "--model".into(),
+            "opus".into(),
+            "--dangerously-skip-permissions".into()
+        ]));
+        // The user's settings and MCP servers stay on.
+        for a in &args {
+            assert!(!a.contains("strict-mcp") && !a.contains("setting-sources"));
+        }
+    }
+
+    #[test]
+    fn timeouts_default_to_30_minutes_and_read_well() {
+        let mut s = schedule("a", "x");
+        assert_eq!(timeout_of(&s), Duration::from_secs(1800));
+        s.timeout_secs = 90;
+        assert_eq!(timeout_of(&s), Duration::from_secs(90));
+        s.timeout_secs = u32::MAX;
+        assert_eq!(timeout_of(&s), Duration::from_secs(86_400));
+        let words = |s| duration_words(Duration::from_secs(s));
+        assert_eq!(words(45), "45 s");
+        assert_eq!(words(1800), "30 min");
+        assert_eq!(words(90), "1 min 30 s");
+        assert_eq!(words(7200), "2 h");
+        assert_eq!(words(5400), "1 h 30 min");
     }
 
     #[test]
