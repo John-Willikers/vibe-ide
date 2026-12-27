@@ -11,7 +11,9 @@
 # usage: scripts/schedules-shot.sh [OUT_DIR]     (default: ./shots/schedules)
 #
 # Shots: the project list with the panel (00), a card's run history (01),
-# the builder: a new schedule, then a shell command weekly on Mon and Wed
+# the builder's "Describe it" box with a request typed, and the form it
+# filled in (02a-02b; the fake claude answers the draft), the builder: a
+# new schedule, then a shell command weekly on Mon and Wed
 # (02-03), created (04), the All schedules list (05), Run now on the backup:
 # running, then finished live with a toast (06-07), an edit (08), the
 # delete confirmation and the list after it (09-10), the backup switched
@@ -81,6 +83,14 @@ export RUST_LOG=${RUST_LOG:-warn}
 cat >"$TMP/bin/claude" <<'CLAUDE'
 #!/bin/sh
 cat >/dev/null
+# "Describe it" in the builder: DraftScheduleFromText's system prompt.
+case "$*" in
+  *"recurring job into a schedule"*)
+    cat <<'DRAFT'
+<schedule>{"name": "Stale PR check", "cadence": {"kind": "weekly", "days": ["mon"], "at": "09:00"}, "job": {"kind": "file_issues", "prompt": "Find pull requests that have had no activity for over two weeks and file an issue for each one, saying what it is waiting on."}, "project": "demo", "assumptions": ["'Stale' taken as no activity for two weeks."]}</schedule>
+DRAFT
+    exit 0 ;;
+esac
 cat <<'ANSWER'
 Morning digest for demo:
 - 3 commits landed on master overnight (settings screen, CI cache, README).
@@ -226,22 +236,35 @@ shot 01-history.png
 xdotool key Escape
 sleep 1
 
+# The builder's "Describe it" box (it has the focus): the request, then
+# Enter fills in the form from the fake claude's draft. Closed unsaved.
+click "${NEW_X:-1545}" "${NEW_Y:-90}"
+sleep "$WAIT"
+xdotool type --delay 10 "every Monday at 9 check my repos for stale PRs and file issues for them in demo"
+shot 02a-describe.png
+xdotool key Return
+sleep "$WAIT"
+shot 02b-drafted.png
+xdotool key Escape
+sleep 1
+
 # The builder: a new schedule (Claude prompt, weekdays at 9:00)...
 click "${NEW_X:-1545}" "${NEW_Y:-90}"
 sleep "$WAIT"
+click "${NAME_X:-800}" "${NAME_Y:-412}"
 xdotool type --delay 15 "Inbox triage"
 shot 02-builder.png
 # ...as a shell command, weekly on picked days.
-click "${SHELL_X:-690}" "${SHELL_Y:-399}"
+click "${SHELL_X:-687}" "${SHELL_Y:-486}"
 sleep 0.5
-click "${BODY_X:-800}" "${BODY_Y:-470}"
+click "${BODY_X:-800}" "${BODY_Y:-560}"
 xdotool type --delay 10 "echo triaged 12 mails"
-click "${WEEKLY_X:-818}" "${WEEKLY_Y:-661}"
+click "${WEEKLY_X:-817}" "${WEEKLY_Y:-748}"
 sleep 0.5
-click "${DAY_X:-603}" "${DAY_Y:-707}"          # + Wed (Mon is on)
+click "${DAY_X:-603}" "${DAY_Y:-793}"          # + Wed (Mon is on)
 sleep 0.5
 shot 03-builder-weekly.png
-click "${CREATE_X:-1052}" "${CREATE_Y:-856}"
+click "${CREATE_X:-1052}" "${CREATE_Y:-944}"
 sleep "$WAIT"
 shot 04-created.png
 

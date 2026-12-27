@@ -26,8 +26,8 @@ use anyhow::Context as _;
 use tokio::process::Command;
 use tokio::runtime::{Handle, Runtime};
 use vibe_proto::{
-    AgentInfo, ClientMsg, ForeignSchedule, ProjectInfo, Schedule, ScheduleInfo, ScheduleRun,
-    ScheduleTrigger, SchedulerStatus, ServerMsg,
+    AgentInfo, ClientMsg, ForeignSchedule, ProjectInfo, Schedule, ScheduleDraft, ScheduleInfo,
+    ScheduleRun, ScheduleTrigger, SchedulerStatus, ServerMsg,
 };
 use vibe_transport::{Client, ClientEvent, TransportError};
 
@@ -428,6 +428,23 @@ impl Backend {
         async move {
             match reply.await {
                 Ok(ServerMsg::ForeignSchedules { status, entries }) => Ok((status, entries)),
+                Ok(other) => Err(unexpected(&other)),
+                Err(e) => Err(error_text(&e)),
+            }
+        }
+    }
+
+    /// `DraftScheduleFromText` (protocol 45): a schedule made from a spoken
+    /// or typed request, to pre-fill the builder (not saved).
+    pub fn draft_schedule(
+        &self,
+        text: String,
+        project_hint: Option<String>,
+    ) -> impl Future<Output = Result<ScheduleDraft, String>> + Send + 'static {
+        let reply = self.request(ClientMsg::DraftScheduleFromText { text, project_hint });
+        async move {
+            match reply.await {
+                Ok(ServerMsg::ScheduleDraft(d)) => Ok(*d),
                 Ok(other) => Err(unexpected(&other)),
                 Err(e) => Err(error_text(&e)),
             }
