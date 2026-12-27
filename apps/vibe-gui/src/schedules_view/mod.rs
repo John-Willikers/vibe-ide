@@ -348,6 +348,9 @@ impl SchedulesView {
         cx.notify();
     }
 
+    /// Close the run history. Its page goes with it: dropping the last
+    /// handle on the [`HtmlView`] destroys the native webview (gpui drops
+    /// the last frame's copy when the next frame draws without it).
     fn close_history(&mut self, cx: &mut Context<Self>) {
         if self.history.take().is_some() {
             cx.notify();
@@ -720,6 +723,9 @@ impl SchedulesView {
         let page = vibe_page::render(&fragment, &theme);
         match &h.page {
             Some(view) => view.update(cx, |v, cx| v.set_html(&page, cx)),
+            // Not made in Source mode, where it wouldn't be drawn (and
+            // so never placed). Source is only reachable from a page.
+            None if h.source => return,
             None => h.page = Some(cx.new(|cx| HtmlView::new(&page, window, cx))),
         }
         h.page_of = Some((fragment, theme));

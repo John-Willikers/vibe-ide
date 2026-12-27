@@ -14,7 +14,8 @@
 //! menus, tooltips) and can't be clipped. So keep [`HtmlView`] in a panel
 //! with nothing popping over it, and hide it while something does: the
 //! owner calls [`HtmlView::set_covered`] around its own modals and menus,
-//! and app-wide overlays call [`set_window_covered`]. The native view also
+//! and app-wide overlays call [`set_window_covered`]; gpui-component's
+//! dialogs, sheets and toasts hide it by themselves. The native view also
 //! hides by itself in a frame where the [`HtmlView`] isn't drawn (another
 //! tab, a closed panel).
 
@@ -337,6 +338,16 @@ pub fn window_covered(window: &Window, cx: &App) -> bool {
         .is_some_and(|c| c.0.contains_key(&window.window_handle().window_id()))
 }
 
+/// Whether gpui-component's own overlays are up in `window`: a dialog, a
+/// sheet, or a toast (a toast may land on the page; the native view would
+/// hide it, so the page steps aside until the toasts are gone).
+fn component_overlays(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    window.has_active_dialog(cx)
+        || window.has_active_sheet(cx)
+        || !window.notifications(cx).is_empty()
+}
+
 // ---- the view ----------------------------------------------------------------
 
 /// Shows an HTML string. With the `webview` feature and a webview available
@@ -434,7 +445,7 @@ impl HtmlView {
 
 impl Render for HtmlView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let covered = self.covered || window_covered(window, cx);
+        let covered = self.covered || window_covered(window, cx) || component_overlays(window, cx);
         let theme = cx.theme();
         let base = div()
             .id("html-view")
