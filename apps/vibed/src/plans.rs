@@ -918,7 +918,7 @@ pub(crate) fn on_hook(state: &State, sid: &str, payload: &Value) {
         return;
     };
     let (thread_id, spike_id) = match &info.kind {
-        SessionKind::Code => return,
+        SessionKind::Code | SessionKind::Feedback => return,
         SessionKind::Plan => (sid.to_string(), None),
         SessionKind::Spike {
             thread_id,
