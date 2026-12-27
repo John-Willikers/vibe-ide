@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::agents::{AgentProtocol, AgentSpec, HookFlavor, builtin_agents};
-use crate::config::{ClaudeConfig, Config, NotificationsConfig, parse_quiet, valid_model};
+use crate::config::{
+    ClaudeConfig, Config, NTFY_SERVER, NotificationsConfig, check_ntfy, parse_quiet, valid_model,
+};
 use crate::error::{ConfigError, Result};
 
 /// File name of the daemon config in its state dir.
@@ -257,8 +259,9 @@ fn root_table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut Table>
 
 /// `config.toml` text with `[notifications]` set to `n`: `enabled`,
 /// `muted_projects` and `[notifications.channels]` are always written,
-/// `quiet` is removed when `None`. Other keys of the table (and their
-/// comments) stay.
+/// `quiet` is removed when `None`; `[notifications.ntfy]` is written once
+/// it says anything (a topic, a token, another server, off). Other keys
+/// of the tables (and their comments) stay.
 pub fn save_notifications(text: &str, n: &NotificationsConfig) -> Result<String> {
     if let Some(q) = &n.quiet
         && parse_quiet(q).is_none()
@@ -281,6 +284,48 @@ pub fn save_notifications(text: &str, n: &NotificationsConfig) -> Result<String>
         .expect("inserted above");
     for (kind, to) in &n.channels {
         set(channels, kind, Some(strings(to)));
+    }
+    check_ntfy(&n.ntfy).map_err(ConfigError::Invalid)?;
+    let ntfy = &n.ntfy;
+    let given = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(value)
+    };
+    let says_something = given(&ntfy.topic).is_some()
+        || given(&ntfy.token).is_some()
+        || ntfy.server.trim() != NTFY_SERVER
+        || !ntfy.enabled;
+    if t.contains_key("ntfy") || says_something {
+        if !matches!(t.get("ntfy"), Some(Item::Table(_))) {
+            t.insert("ntfy", Item::Table(Table::new()));
+        }
+        let nt = t
+            .get_mut("ntfy")
+            .and_then(Item::as_table_mut)
+            .expect("inserted above");
+        set(nt, "enabled", Some(value(ntfy.enabled)));
+        set(nt, "server", Some(value(ntfy.server.trim())));
+        set(nt, "topic", given(&ntfy.topic));
+        set(nt, "token", given(&ntfy.token));
+    }
+    let phone = &n.phone;
+    if t.contains_key("phone") || *phone != crate::config::PhonePolicy::default() {
+        if !matches!(t.get("phone"), Some(Item::Table(_))) {
+            t.insert("phone", Item::Table(Table::new()));
+        }
+        let pt = t
+            .get_mut("phone")
+            .and_then(Item::as_table_mut)
+            .expect("inserted above");
+        set(pt, "away_only", Some(value(phone.away_only)));
+        set(pt, "idle_secs", Some(value(i64::from(phone.idle_secs))));
+        set(
+            pt,
+            "unanswered_secs",
+            Some(value(i64::from(phone.unanswered_secs))),
+        );
     }
     Ok(doc.to_string())
 }
@@ -600,10 +645,12 @@ args = ["--yes"]
             "[notifications] # mine\nenabled = false\n\n[notifications.ntfy]\ntopic = \"t\"\n";
         let parsed = Config::parse(Path::new("/s"), text).unwrap().notifications;
         assert!(!parsed.enabled);
+        assert_eq!(parsed.ntfy.topic.as_deref(), Some("t"));
         let mut n = NotificationsConfig {
             enabled: true,
             muted_projects: vec!["noisy".into()],
             quiet: Some("22:00-07:00".into()),
+            ntfy: parsed.ntfy.clone(),
             ..Default::default()
         };
         n.channels.insert("session_done".into(), vec!["gui".into()]);
@@ -625,6 +672,52 @@ args = ["--yes"]
         assert!(
             Config::parse(Path::new("/s"), "[notifications]\nquiet = \"25:00-01:00\"").is_err()
         );
+    }
+
+    #[test]
+    fn ntfy_round_trip() {
+        let mut n = NotificationsConfig::default();
+        // Nothing to say: no table.
+        let out = save_notifications("", &n).unwrap();
+        assert!(!out.contains("ntfy"), "{out}");
+        n.ntfy.topic = Some(" vibe-abc_DEF-123 ".into());
+        n.ntfy.token = Some("tk_1".into());
+        let out = save_notifications(&out, &n).unwrap();
+        let back = Config::parse(Path::new("/s"), &out).unwrap().notifications;
+        assert_eq!(back.ntfy.topic.as_deref(), Some("vibe-abc_DEF-123"));
+        assert_eq!(back.ntfy.token.as_deref(), Some("tk_1"));
+        assert_eq!(back.ntfy.server, NTFY_SERVER);
+        assert!(back.ntfy.enabled);
+        // Off keeps the topic; the token can go.
+        n.ntfy.enabled = false;
+        n.ntfy.token = None;
+        n.ntfy.server = "https://ntfy.example.org/".into();
+        let out = save_notifications(&out, &n).unwrap();
+        let back = Config::parse(Path::new("/s"), &out).unwrap().notifications;
+        assert!(!back.ntfy.enabled);
+        assert_eq!(back.ntfy.topic.as_deref(), Some("vibe-abc_DEF-123"));
+        assert_eq!(back.ntfy.token, None);
+        assert_eq!(back.ntfy.server, "https://ntfy.example.org/");
+        // Bad topics and servers are refused, saved or loaded.
+        for (topic, server) in [
+            ("has space", NTFY_SERVER),
+            ("slash/es", NTFY_SERVER),
+            ("ok", "ntfy.sh"),
+            ("ok", "https://"),
+        ] {
+            n.ntfy.topic = Some(topic.into());
+            n.ntfy.server = server.into();
+            assert!(save_notifications(&out, &n).is_err(), "{topic} {server}");
+        }
+        assert!(Config::parse(Path::new("/s"), "[notifications.ntfy]\ntopic = \"a b\"").is_err());
+        // The away policy: written once it differs from the defaults.
+        let mut n = NotificationsConfig::default();
+        assert!(!save_notifications("", &n).unwrap().contains("phone"));
+        n.phone.away_only = false;
+        n.phone.idle_secs = 300;
+        let out = save_notifications("", &n).unwrap();
+        let back = Config::parse(Path::new("/s"), &out).unwrap().notifications;
+        assert_eq!(back.phone, n.phone);
     }
 
     #[test]

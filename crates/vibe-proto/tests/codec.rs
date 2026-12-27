@@ -698,6 +698,13 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "p".into(),
             muted: true,
         },
+        ClientMsg::SendTestNotification,
+        ClientMsg::ReportPresence(Box::new(PresenceReport {
+            client: "c-1".into(),
+            idle_secs: 42,
+            locked: false,
+        })),
+        ClientMsg::SetAway { away: true },
     ]
 }
 
@@ -1860,7 +1867,27 @@ fn server_samples() -> Vec<ServerMsg> {
             phone: true,
         }],
         quiet: Some("22:00-07:00".into()),
+        phone: PhoneSettings {
+            enabled: true,
+            server: "https://ntfy.sh".into(),
+            topic: Some("vibe-abcdefghijklmnopqrstuvwx".into()),
+            token: Some("tk_1".into()),
+            away_only: false,
+            idle_secs: 300,
+            unanswered_secs: 90,
+        },
+        phone_status: PhoneStatus {
+            last_sent_at: Some(1_766_000_000),
+            last_error: Some("ntfy.sh answered 429".into()),
+            last_error_at: Some(1_766_000_100),
+            presence: PresenceState {
+                away: true,
+                manual_away: true,
+                held: 2,
+            },
+        },
     })));
+    v.push(ServerMsg::Presence(PresenceState::default()));
     v
 }
 
@@ -2301,8 +2328,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_43() {
-    assert_eq!(PROTOCOL_VERSION, 43);
+fn protocol_version_is_44() {
+    assert_eq!(PROTOCOL_VERSION, 44);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

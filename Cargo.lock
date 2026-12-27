@@ -5554,6 +5554,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8012,7 +8018,9 @@ dependencies = [
  "gpui-kit-assets",
  "gpui_platform",
  "image",
+ "libc",
  "log",
+ "qrcodegen",
  "resvg",
  "serde",
  "serde_json",
@@ -8022,6 +8030,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "usvg",
+ "uuid",
  "vibe-config",
  "vibe-diff",
  "vibe-launch",
@@ -8174,6 +8183,7 @@ dependencies = [
  "jiff 1.1.1",
  "libc",
  "postcard",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -8183,6 +8193,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "ureq",
  "uuid",
  "vibe-agent",
  "vibe-config",

@@ -11,11 +11,12 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Global, Hsla, SharedString, Window,
-    div, px,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Global, Hsla, SharedString, Task,
+    Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
@@ -24,7 +25,8 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{
-    ClientMsg, Notification, NotificationFeed, NotifyKind, NotifySettings, ServerMsg,
+    ClientMsg, Notification, NotificationFeed, NotifyKind, NotifySettings, PresenceReport,
+    PresenceState, ServerMsg,
 };
 use vibe_transport::TransportError;
 
@@ -32,12 +34,35 @@ use crate::app_settings;
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
 use crate::logic::notify as rules;
+use crate::presence;
+use crate::settings::HostChoice;
+
+/// A presence host that couldn't be reached is tried again after this.
+const PRESENCE_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// A second connection, to another host phone push was copied to, that
+/// gets this computer's presence too.
+#[derive(Default)]
+struct Sibling {
+    backend: Option<Backend>,
+    connecting: bool,
+    retry_at: Option<Instant>,
+}
 
 /// Emitted to the app shell.
 #[derive(Debug, Clone)]
 pub enum NotifyEvent {
     /// The hub posted this (it wasn't in the feed yet): show it.
     Posted(Box<Notification>),
+}
+
+/// How Copy to other hosts went on one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Working,
+    /// Set (or it already was).
+    Done,
+    Failed(SharedString),
 }
 
 /// The app's [`NotifyCenter`], for views that aren't handed it.
@@ -67,12 +92,36 @@ pub struct NotifyCenter {
     /// Project names by id (from the project list), for the bell's items
     /// and Settings' muted list.
     project_names: HashMap<String, String>,
+    /// Send test is in flight.
+    testing: bool,
+    /// The last Send test: `Ok` or why it failed.
+    test_result: Option<Result<(), SharedString>>,
+    /// Copy to other hosts, per host label.
+    copies: Vec<(String, CopyOutcome)>,
+    /// The connected host's view of the user (its last `Presence` reply).
+    presence: Option<PresenceState>,
+    /// When to report presence ([`presence::Tracker`]).
+    tracker: presence::Tracker,
+    /// This app run, to the hosts.
+    client_id: String,
+    started: Instant,
+    /// The other hosts that get the heartbeat, by presence key.
+    siblings: HashMap<String, Sibling>,
+    _presence_task: Task<()>,
 }
 
 impl EventEmitter<NotifyEvent> for NotifyCenter {}
 
 impl NotifyCenter {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let presence_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(presence::SAMPLE).await;
+                if this.update(cx, |this, cx| this.presence_tick(cx)).is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             backend: None,
             feed: NotificationFeed::default(),
@@ -84,6 +133,15 @@ impl NotifyCenter {
             host: None,
             migrate_pending: false,
             project_names: HashMap::new(),
+            testing: false,
+            test_result: None,
+            copies: Vec::new(),
+            presence: None,
+            tracker: presence::Tracker::default(),
+            client_id: presence::client_id(),
+            started: Instant::now(),
+            siblings: HashMap::new(),
+            _presence_task: presence_task,
         }
     }
 
@@ -115,6 +173,12 @@ impl NotifyCenter {
         self.backend = backend;
         self.busy = false;
         self.error = None;
+        self.testing = false;
+        self.test_result = None;
+        self.copies.clear();
+        self.presence = None;
+        // The new connection hears at once.
+        self.tracker.reset();
         let Some(host) = host.filter(|_| self.backend.is_some()) else {
             // Kept while reconnecting: the bell still shows the history.
             self.migrate_pending = false;
@@ -367,6 +431,230 @@ impl NotifyCenter {
         );
     }
 
+    pub fn testing(&self) -> bool {
+        self.testing
+    }
+
+    pub fn test_result(&self) -> Option<&Result<(), SharedString>> {
+        self.test_result.as_ref()
+    }
+
+    pub fn copies(&self) -> &[(String, CopyOutcome)] {
+        &self.copies
+    }
+
+    /// The connected host's view of the user.
+    pub fn presence(&self) -> Option<&PresenceState> {
+        self.presence.as_ref()
+    }
+
+    /// Sample this computer; report when it's due.
+    fn presence_tick(&mut self, cx: &mut Context<Self>) {
+        let idle_limit = Duration::from_secs(u64::from(
+            self.settings
+                .as_ref()
+                .map_or(vibe_proto::DEFAULT_IDLE_SECS, |s| s.phone.idle_secs),
+        ));
+        let sample = presence::sample(self.started);
+        if let Some(r) = self
+            .tracker
+            .step(sample, Instant::now(), SystemTime::now(), idle_limit)
+        {
+            let report = PresenceReport {
+                client: self.client_id.clone(),
+                idle_secs: r.idle_secs,
+                locked: r.locked,
+            };
+            self.send_to_presence_hosts(ClientMsg::ReportPresence(Box::new(report)), cx);
+        }
+    }
+
+    /// Send `msg` (a presence request) to the connected host (its reply
+    /// is the presence shown) and to every other presence host,
+    /// connecting to them as needed.
+    fn send_to_presence_hosts(&mut self, msg: ClientMsg, cx: &mut Context<Self>) {
+        let Some(here) = self.backend.clone() else {
+            return;
+        };
+        self.send(
+            msg.clone(),
+            |this, reply, _| match reply {
+                Ok(ServerMsg::Presence(p)) => this.presence = Some(p),
+                Ok(_) => {}
+                // An older daemon, or a blip: the next heartbeat tries again.
+                Err(e) => log::debug!("presence: {}", error_text(&e)),
+            },
+            cx,
+        );
+        let settings = app_settings::get(cx);
+        let current = settings.last_host.as_ref().map(HostChoice::presence_key);
+        let wanted: Vec<String> = settings
+            .sessions
+            .presence_hosts
+            .iter()
+            .filter(|k| Some(*k) != current.as_ref())
+            .cloned()
+            .collect();
+        self.siblings.retain(|k, _| wanted.contains(k));
+        let now = Instant::now();
+        for key in wanted {
+            let sib = self.siblings.entry(key.clone()).or_default();
+            if let Some(b) = sib.backend.clone() {
+                let reply = b.request(msg.clone());
+                let k = key.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Err(e) = reply.await {
+                        log::info!("presence: {k}: {}; reconnecting later", error_text(&e));
+                        let _ = this.update(cx, |this, _| {
+                            if let Some(s) = this.siblings.get_mut(&k) {
+                                s.backend = None;
+                            }
+                        });
+                    }
+                })
+                .detach();
+                continue;
+            }
+            if sib.connecting || sib.retry_at.is_some_and(|t| now < t) {
+                continue;
+            }
+            let Ok(target) = crate::cli::target_of(&HostChoice::from_presence_key(&key)) else {
+                continue;
+            };
+            sib.connecting = true;
+            let connect = here.connect_sibling(target);
+            let msg = msg.clone();
+            cx.spawn(async move |this, cx| {
+                let result = connect.await;
+                let _ = this.update(cx, |this, _| {
+                    let Some(s) = this.siblings.get_mut(&key) else {
+                        return;
+                    };
+                    s.connecting = false;
+                    match result {
+                        Ok(conn) => {
+                            let b = conn.backend;
+                            // This heartbeat too (already on its way on the
+                            // backend runtime; the reply doesn't matter).
+                            let _sent = b.request(msg);
+                            s.backend = Some(b);
+                            s.retry_at = None;
+                        }
+                        Err(e) => {
+                            log::info!("presence: connecting to {key}: {e:#}");
+                            s.retry_at = Some(Instant::now() + PRESENCE_RETRY);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The "I'm away" switch, on every presence host.
+    pub fn set_away(&mut self, away: bool, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.presence {
+            p.manual_away = away;
+            p.away = away || p.away;
+        }
+        cx.notify();
+        self.send_to_presence_hosts(ClientMsg::SetAway { away }, cx);
+    }
+
+    /// Settings' Send test: one post to this host's phone channel.
+    pub fn send_test(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() || self.testing {
+            return;
+        }
+        self.testing = true;
+        self.test_result = None;
+        cx.notify();
+        self.send(
+            ClientMsg::SendTestNotification,
+            |this, reply, _| {
+                this.testing = false;
+                match reply {
+                    Ok(ServerMsg::NotifySettings(s)) => {
+                        this.settings = Some(*s);
+                        this.test_result = Some(Ok(()));
+                    }
+                    Ok(other) => {
+                        this.test_result = Some(Err(format!("unexpected reply {other:?}").into()))
+                    }
+                    Err(e) => {
+                        log::warn!("notifications: test: {}", error_text(&e));
+                        this.test_result = Some(Err(error_text(&e).into()));
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Copy to other hosts: set each of `targets`' phone channel to this
+    /// host's (on, same server, topic and token), through a second
+    /// connection to it, so they all post to the one topic.
+    pub fn copy_phone_to(
+        &mut self,
+        targets: Vec<crate::settings::HostChoice>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(here), Some(source)) = (
+            self.backend.clone(),
+            self.settings.as_ref().map(|s| s.phone.clone()),
+        ) else {
+            return;
+        };
+        if rules::phone_topic(&source).is_none() {
+            return;
+        }
+        self.copies = targets
+            .iter()
+            .map(|t| (t.label(), CopyOutcome::Working))
+            .collect();
+        let keys: HashMap<String, String> = targets
+            .iter()
+            .map(|t| (t.label(), t.presence_key()))
+            .collect();
+        cx.notify();
+        let token = self.generation.current();
+        for choice in targets {
+            let label = choice.label();
+            let keys = keys.clone();
+            let source = source.clone();
+            let connect = crate::cli::target_of(&choice).map(|t| here.connect_sibling(t));
+            cx.spawn(async move |this, cx| {
+                let outcome = match connect {
+                    Err(e) => CopyOutcome::Failed(format!("{e:#}").into()),
+                    Ok(connect) => match copy_to(connect, source).await {
+                        Ok(()) => CopyOutcome::Done,
+                        Err(e) => CopyOutcome::Failed(e.into()),
+                    },
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if !this.generation.is_current(token) {
+                        return;
+                    }
+                    if outcome == CopyOutcome::Done
+                        && let Some(key) = keys.get(&label).cloned()
+                    {
+                        // That host gets this computer's presence from now on.
+                        app_settings::change(cx, |s| {
+                            if !s.sessions.presence_hosts.contains(&key) {
+                                s.sessions.presence_hosts.push(key);
+                            }
+                        });
+                    }
+                    if let Some(slot) = this.copies.iter_mut().find(|(l, _)| *l == label) {
+                        slot.1 = outcome;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// The daemon pushed a notification: into the feed, and out to the
     /// app shell to show (once: a repeat is ignored).
     pub fn on_posted(&mut self, n: Notification, cx: &mut Context<Self>) {
@@ -387,6 +675,37 @@ impl NotifyCenter {
         self.feed_loaded = true;
         self.settings = settings;
         cx.notify();
+    }
+}
+
+/// Connect (`connect`), then set that host's phone channel to `source`.
+async fn copy_to(
+    connect: impl std::future::Future<Output = anyhow::Result<crate::backend::Connection>>,
+    source: vibe_proto::PhoneSettings,
+) -> Result<(), String> {
+    let conn = connect.await.map_err(|e| {
+        if crate::backend::is_version_mismatch(&e) {
+            format!("{e:#}. Connect to it once from the host picker to update it.")
+        } else {
+            format!("{e:#}")
+        }
+    })?;
+    let backend = conn.backend;
+    let mut s = match backend.request(ClientMsg::GetNotifySettings).await {
+        Ok(ServerMsg::NotifySettings(s)) => *s,
+        Ok(other) => return Err(format!("unexpected reply {other:?}")),
+        Err(e) => return Err(error_text(&e)),
+    };
+    if !rules::copy_phone(&mut s, &source) {
+        return Ok(());
+    }
+    match backend
+        .request(ClientMsg::SetNotifySettings(Box::new(s)))
+        .await
+    {
+        Ok(ServerMsg::NotifySettings(_)) => Ok(()),
+        Ok(other) => Err(format!("unexpected reply {other:?}")),
+        Err(e) => Err(error_text(&e)),
     }
 }
 
@@ -529,6 +848,64 @@ pub fn render_panel(
     let weak = center.downgrade();
     let unread = c.unread();
     let off = c.settings.as_ref().is_some_and(|s| !s.enabled);
+    // The phone row, with "I'm away": only with phone push on.
+    let phone_on = c.settings.as_ref().is_some_and(|s| s.phone.enabled);
+    let away_only = c.settings.as_ref().is_some_and(|s| s.phone.away_only);
+    let presence = c.presence.clone().unwrap_or_default();
+    let manual_away = presence.manual_away;
+    let away_weak = center.downgrade();
+    let phone_row = phone_on.then(|| {
+        let text: SharedString = if manual_away {
+            "I'm away: everything goes to your phone until you're back at the keyboard.".into()
+        } else if !away_only {
+            "Phone push: on for everything.".into()
+        } else if presence.away {
+            "You're away: pushes go to your phone.".into()
+        } else if presence.held > 0 {
+            format!(
+                "At the computer: {} phone push{} waiting.",
+                presence.held,
+                if presence.held == 1 { "" } else { "es" }
+            )
+            .into()
+        } else {
+            "At the computer: phone pushes wait until you leave.".into()
+        };
+        h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(if manual_away {
+                theme.primary.opacity(0.12)
+            } else {
+                theme.secondary
+            })
+            .text_xs()
+            .child(
+                Icon::new(Lucide::Smartphone)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(div().flex_1().min_w_0().child(text))
+            .child(
+                Button::new("notify-away")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Footprints)
+                    .label(if manual_away { "I'm back" } else { "I'm away" })
+                    .selected(manual_away)
+                    .disabled(!c.connected())
+                    .tooltip(if manual_away {
+                        "Stop pushing everything to the phone"
+                    } else {
+                        "Push everything to my phone now, until I'm back at the keyboard"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = away_weak.update(cx, |c, cx| c.set_away(!manual_away, cx));
+                    }),
+            )
+    });
     let header = h_flex()
         .justify_between()
         .gap_2()
@@ -689,6 +1066,7 @@ pub fn render_panel(
         .shadow_lg()
         .occlude()
         .child(header)
+        .children(phone_row)
         .when(off, |el| {
             el.child(
                 h_flex()

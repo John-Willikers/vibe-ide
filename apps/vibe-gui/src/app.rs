@@ -2225,6 +2225,11 @@ impl Render for VibeApp {
         let root = v_flex()
             .id("vibe-app")
             .track_focus(&self.focus)
+            // Presence where the OS can't tell the idle time: this app's
+            // own input.
+            .capture_key_down(|_, _, _| crate::presence::touch())
+            .capture_any_mouse_down(|_, _, _| crate::presence::touch())
+            .on_mouse_move(|_, _, _| crate::presence::touch())
             .size_full()
             .relative()
             .bg(theme.background)

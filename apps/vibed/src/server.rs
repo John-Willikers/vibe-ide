@@ -493,6 +493,14 @@ impl Server {
         notify.add_channel(Arc::new(crate::notify::GuiChannel {
             updates: updates.clone(),
         }));
+        let names: crate::notify::ntfy::Names = {
+            let projects = Arc::clone(&projects);
+            Arc::new(move |id: &str| projects.get(id).ok().map(|p| p.name))
+        };
+        notify.add_channel(Arc::new(crate::notify::ntfy::NtfyChannel::new(
+            notify.delivery(),
+            names,
+        )));
         let state = Arc::new(State {
             notify,
             config,
@@ -708,6 +716,7 @@ impl Server {
         let syncer = tokio::spawn(sync_watches(Arc::clone(&state), poll_interval));
         let update_task = state.updater.spawn_loop();
         let probe_task = tokio::spawn(probe_runs(Arc::clone(&state)));
+        let presence_task = tokio::spawn(tick_notifications(Arc::clone(&state)));
         {
             // Leftovers of an earlier daemon (only if runs were ever used).
             let runs = Arc::clone(&state.runs);
@@ -765,6 +774,7 @@ impl Server {
         poller.abort();
         syncer.abort();
         probe_task.abort();
+        presence_task.abort();
         if let Some(t) = update_task {
             t.abort();
         }
@@ -911,6 +921,17 @@ async fn forward_acp(state: Arc<State>, mut rx: mpsc::UnboundedReceiver<AcpNotic
 /// (changes the watcher can't see, e.g. past its watch budget, or with the
 /// watcher off). Sessions that aren't running keep their last view unless
 /// the watcher reports a change.
+/// Send the phone pushes held while the user was at the computer once
+/// they are due (see `crate::notify::presence`).
+async fn tick_notifications(state: Arc<State>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        state.notify.tick();
+    }
+}
+
 /// Probe live runs' ports every second until each accepts connections
 /// (see `crate::runs::Runs::probe`).
 async fn probe_runs(state: Arc<State>) {

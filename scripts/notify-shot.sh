@@ -74,6 +74,10 @@ quiet = "22:00-07:00"
 
 [notifications.channels]
 schedule_run = ["gui"]
+
+# Phone push on: Settings shows the QR code and the topic.
+[notifications.ntfy]
+topic = "vibe-Q3xk9_TmR2pLw7Vb-Ze4NcYh"
 EOF
 
 # The feed, oldest first: a mix of kinds, two read.
