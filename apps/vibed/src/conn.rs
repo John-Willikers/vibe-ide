@@ -1180,6 +1180,18 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::DetachFeedbackLogs { session_id } => {
             ServerMsg::Feedback(Box::new(crate::feedback::detach_logs(state, &session_id)?))
         }
+        ClientMsg::ListSchedules => ServerMsg::Schedules(state.schedules.infos()),
+        ClientMsg::UpsertSchedule { schedule } => {
+            ServerMsg::Schedules(state.schedules.upsert(schedule)?)
+        }
+        ClientMsg::DeleteSchedule { id } => ServerMsg::Schedules(state.schedules.delete(&id)?),
+        ClientMsg::RunScheduleNow { id, trigger } => {
+            ServerMsg::ScheduleFired(Box::new(state.schedules.fire(&id, trigger)?))
+        }
+        ClientMsg::ListScheduleRuns { id } => ServerMsg::ScheduleRuns {
+            runs: state.schedules.runs(&id)?,
+            id,
+        },
         ClientMsg::ListIssues {
             project_id,
             refresh,
@@ -1779,6 +1791,9 @@ where
             Ok(Push::SessionPlan(plan)) => ServerMsg::SessionPlanChanged(plan),
             Ok(Push::Plugins(list)) => ServerMsg::PluginsChanged(list),
             Ok(Push::Feedback(report)) => ServerMsg::FeedbackUpdated(report),
+            Ok(Push::Schedules(list)) => ServerMsg::Schedules(list),
+            Ok(Push::ScheduleRunStarted(run)) => ServerMsg::ScheduleRunStarted(run),
+            Ok(Push::ScheduleRunFinished(run)) => ServerMsg::ScheduleRunFinished(run),
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

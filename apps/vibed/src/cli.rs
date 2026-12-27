@@ -1,6 +1,7 @@
 //! `vibed` CLI: `serve` (default) runs the daemon in the foreground,
 //! `attach` bridges stdio to it (starting it if needed), `stop` shuts the
-//! running daemon down gracefully. `vibed hook` (the agent hook) is
+//! running daemon down gracefully, `schedule fire <id>` runs a schedule
+//! (what cron and Task Scheduler call). `vibed hook` (the agent hook) is
 //! handled in `main` before this parser ever runs.
 
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ struct Cli {
     command: Option<Cmd>,
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 enum Cmd {
     /// Run the daemon in the foreground (the default).
     Serve,
@@ -33,6 +34,23 @@ enum Cmd {
     /// Agent command hook: forward a Claude Code hook's stdin to the
     /// daemon (registered by the daemon itself; not for interactive use).
     Hook,
+    /// Schedules (recurring jobs the daemon runs).
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCmd,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum ScheduleCmd {
+    /// Run schedule <ID> now, as its timer: connect to the daemon
+    /// (starting it if needed), ask it to run the job, and exit. The daemon
+    /// runs the job and keeps its result. This is what the OS scheduler
+    /// (cron, Task Scheduler) runs; prints nothing when it worked.
+    Fire {
+        /// The schedule's id (the name of its file in <state>/schedules).
+        id: String,
+    },
 }
 
 pub fn main() -> ExitCode {
@@ -52,6 +70,9 @@ pub fn main() -> ExitCode {
         Cmd::Attach => vibed::bridge::run(&dir),
         Cmd::Stop => stop(&dir),
         Cmd::Hook => vibe_hook::run_and_exit(),
+        Cmd::Schedule {
+            command: ScheduleCmd::Fire { id },
+        } => fire(&dir, id),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -76,6 +97,21 @@ fn stop(state_dir: &std::path::Path) -> anyhow::Result<()> {
         vibed::Stopped::Stopped(pid) => eprintln!("vibed: stopped (pid {pid})"),
     }
     Ok(())
+}
+
+/// `vibed schedule fire <id>`: the daemon owns the run (it pushes it live
+/// to connected clients); this only asks for it.
+fn fire(state_dir: &std::path::Path, id: String) -> anyhow::Result<()> {
+    let stream = vibed::bridge::connect_or_start(state_dir)?;
+    let msg = vibe_proto::ClientMsg::RunScheduleNow {
+        id: id.clone(),
+        trigger: vibe_proto::ScheduleTrigger::Timer,
+    };
+    match vibed::session_mcp::request_on(stream, msg) {
+        Ok(vibe_proto::ServerMsg::ScheduleFired(_)) => Ok(()),
+        Ok(other) => anyhow::bail!("schedule {id}: unexpected reply {other:?}"),
+        Err(e) => anyhow::bail!("{e}"),
+    }
 }
 
 fn serve(state_dir: PathBuf) -> anyhow::Result<()> {

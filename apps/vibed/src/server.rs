@@ -109,6 +109,8 @@ pub(crate) struct State {
     /// Server load for the system pill, sampled while watched (see
     /// `crate::sysstats`).
     pub sysstats: crate::sysstats::SysStats,
+    /// Recurring jobs and their runs (see `crate::schedules`).
+    pub schedules: Arc<crate::schedules::Schedules>,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -158,6 +160,12 @@ pub(crate) enum Push {
     Plugins(Box<vibe_proto::PluginList>),
     /// `ServerMsg::FeedbackUpdated`.
     Feedback(Box<vibe_proto::FeedbackReport>),
+    /// `ServerMsg::Schedules`.
+    Schedules(Vec<vibe_proto::ScheduleInfo>),
+    /// `ServerMsg::ScheduleRunStarted`.
+    ScheduleRunStarted(Box<vibe_proto::ScheduleRun>),
+    /// `ServerMsg::ScheduleRunFinished`.
+    ScheduleRunFinished(Box<vibe_proto::ScheduleRun>),
 }
 
 impl State {
@@ -470,6 +478,12 @@ impl Server {
             runs: Arc::clone(&runs),
             projects_root: config.projects_root.clone(),
         }));
+        let schedules = crate::schedules::Schedules::new(
+            config.state_dir.join(crate::schedules::SCHEDULES_DIR),
+            Arc::clone(&sessions),
+            Arc::clone(&projects),
+            updates.clone(),
+        );
         let state = Arc::new(State {
             config,
             projects,
@@ -494,6 +508,7 @@ impl Server {
             session_plans,
             permissions: Default::default(),
             sysstats,
+            schedules,
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),
