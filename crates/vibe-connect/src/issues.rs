@@ -1,7 +1,8 @@
 //! GitHub issues of one repository, through `gh api` (REST): labels,
 //! creating and editing issues, sub-issues, "blocked by" dependencies and
 //! the open-issue list. Used by the issue planner to publish drafts and
-//! fill the Issues view.
+//! fill the Issues view. Several issues at once are read with one GraphQL
+//! query ([`GhIssues::get_issues`], for the session plans).
 //!
 //! The repository is worked out from the project's checkout: its `origin`
 //! remote when that is on github.com, else whatever `gh repo view` picks
@@ -27,6 +28,11 @@ const MAX_PAGES: u32 = 10;
 /// Epics whose sub-issues are fetched one by one, at most (the rest get
 /// theirs from the children's `parent_issue_url`).
 const MAX_EPICS: usize = 30;
+/// Issues asked for in one GraphQL query, at most.
+const GRAPHQL_BATCH: usize = 50;
+/// What [`GhIssues::get_issues`] reads of each issue.
+const ISSUE_FIELDS: &str = "fragment F on Issue { number databaseId title body url state \
+     updatedAt labels(first: 50) { nodes { name } } parent { number } }";
 /// Labels the planner uses, with GitHub's default colours.
 const KNOWN_LABELS: [(&str, &str, &str); 3] = [
     (
@@ -254,6 +260,70 @@ impl GhIssues {
             .ok_or_else(|| ConnectorError::Failed(format!("GitHub has no issue #{number}")))
     }
 
+    /// Issues `numbers` as they are now, in one `gh api graphql` call (per
+    /// [`GRAPHQL_BATCH`]). An issue GitHub doesn't have is left out. When
+    /// GraphQL fails for something other than auth (an older GitHub
+    /// Enterprise without `parent`, say), they are read one by one.
+    pub fn get_issues(&self, numbers: &[u64]) -> CResult<Vec<RemoteIssue>> {
+        let mut out = Vec::new();
+        for chunk in numbers.chunks(GRAPHQL_BATCH) {
+            match self.graphql_issues(chunk) {
+                Ok(found) => out.extend(found),
+                Err(e @ ConnectorError::Unavailable(_)) => return Err(e),
+                Err(_) => {
+                    for n in chunk {
+                        out.push(self.get_issue(*n)?);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn graphql_issues(&self, numbers: &[u64]) -> CResult<Vec<RemoteIssue>> {
+        let fields: String = numbers
+            .iter()
+            .map(|n| format!(" i{n}: issue(number: {n}) {{ ...F }}"))
+            .collect();
+        let query = format!(
+            "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) \
+             {{{fields} }} }} {ISSUE_FIELDS}"
+        );
+        let (owner, name) = self.repo.split_once('/').unwrap_or((&self.repo, ""));
+        let (query, owner, name) = (
+            format!("query={query}"),
+            format!("owner={owner}"),
+            format!("name={name}"),
+        );
+        let args = [
+            "api",
+            "graphql",
+            "--hostname",
+            &self.host,
+            "-f",
+            &query,
+            "-f",
+            &owner,
+            "-f",
+            &name,
+        ];
+        // gh exits with an error when the reply has any (a missing issue
+        // is one): the data that came is still used.
+        let out = self.output(None, &args, None)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let reply: Option<Value> = serde_json::from_str(stdout.trim()).ok();
+        match reply
+            .as_ref()
+            .and_then(|v| parse_graphql_issues(v, numbers))
+        {
+            Some(found) => Ok(found),
+            None if out.status.success() => Err(ConnectorError::Failed(
+                "could not read GitHub's GraphQL reply".into(),
+            )),
+            None => Err(classify(&String::from_utf8_lossy(&out.stderr), &stdout)),
+        }
+    }
+
     /// The database id of issue `number`.
     pub fn issue_id(&self, number: u64) -> CResult<u64> {
         let v = self.api("GET", &format!("repos/{}/issues/{number}", self.repo), None)?;
@@ -440,19 +510,61 @@ impl GhIssues {
         args: &[&str],
         stdin: Option<Vec<u8>>,
     ) -> CResult<String> {
-        let mut cmd = self.command(self.gh.clone());
-        cmd.args(args);
-        if let Some(d) = dir {
-            cmd.current_dir(d);
-        }
-        let out = run_with_timeout(cmd, stdin, GH_TIMEOUT)
-            .map_err(|e| ConnectorError::Failed(format!("could not run gh: {e}")))?;
+        let out = self.output(dir, args, stdin)?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         if out.status.success() {
             return Ok(stdout);
         }
         Err(classify(&String::from_utf8_lossy(&out.stderr), &stdout))
     }
+
+    /// Run gh (in `dir`), feeding `stdin`, whatever its exit status.
+    fn output(&self, dir: Option<&Path>, args: &[&str], stdin: Option<Vec<u8>>) -> CResult<Output> {
+        let mut cmd = self.command(self.gh.clone());
+        cmd.args(args);
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        run_with_timeout(cmd, stdin, GH_TIMEOUT)
+            .map_err(|e| ConnectorError::Failed(format!("could not run gh: {e}")))
+    }
+}
+
+/// The issues of a GraphQL reply to [`GhIssues::graphql_issues`], in the
+/// order of `numbers` (missing ones left out). `None` when it has no
+/// repository data.
+fn parse_graphql_issues(v: &Value, numbers: &[u64]) -> Option<Vec<RemoteIssue>> {
+    let repo = v["data"]["repository"].as_object()?;
+    Some(
+        numbers
+            .iter()
+            .filter_map(|n| repo.get(&format!("i{n}")))
+            .filter_map(parse_graphql_issue)
+            .collect(),
+    )
+}
+
+/// One `issue { ...F }` node as a [`RemoteIssue`], like [`parse_issue`].
+fn parse_graphql_issue(v: &Value) -> Option<RemoteIssue> {
+    Some(RemoteIssue {
+        number: v["number"].as_u64()?,
+        id: v["databaseId"].as_u64().unwrap_or(0),
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        body: v["body"].as_str().unwrap_or_default().to_string(),
+        url: v["url"].as_str().unwrap_or_default().to_string(),
+        open: v["state"].as_str() != Some("CLOSED"),
+        labels: v["labels"]["nodes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|l| l["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        parent: v["parent"]["number"].as_u64(),
+        children: Vec::new(),
+        updated_at: v["updatedAt"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 /// A gh failure as the user should hear it.
@@ -845,6 +957,93 @@ esac
             assert!(log.contains(part), "{part} in {log}");
         }
         assert_eq!(log.matches("POST repos/o/r/labels").count(), 2);
+    }
+
+    #[test]
+    fn graphql_issues_map_like_rest_ones() {
+        let reply = json!({"data": {"repository": {
+            "i12": {"number": 12, "databaseId": 9012, "title": "Child", "body": "- [ ] a",
+                    "url": "u12", "state": "CLOSED", "updatedAt": "t",
+                    "labels": {"nodes": [{"name": "bug"}, {"name": "epic"}]},
+                    "parent": {"number": 11}},
+            "i11": {"number": 11, "databaseId": 9011, "title": "Epic", "body": null,
+                    "url": "u11", "state": "OPEN", "updatedAt": "t2",
+                    "labels": {"nodes": []}, "parent": null},
+            "i99": null,
+        }}, "errors": [{"type": "NOT_FOUND"}]});
+        let got = parse_graphql_issues(&reply, &[12, 99, 11]).unwrap();
+        assert_eq!(got.len(), 2, "the missing issue is left out");
+        let (c, e) = (&got[0], &got[1]);
+        assert_eq!(
+            (c.number, c.id, c.open, c.parent),
+            (12, 9012, false, Some(11))
+        );
+        assert_eq!(
+            (c.title.as_str(), c.body.as_str(), c.url.as_str()),
+            ("Child", "- [ ] a", "u12")
+        );
+        assert_eq!(c.labels, ["bug", "epic"]);
+        assert_eq!(c.updated_at, "t");
+        assert_eq!((e.number, e.open, e.parent), (11, true, None));
+        assert_eq!(e.body, "");
+        assert!(e.labels.is_empty());
+        // No repository data: not a reply to use.
+        assert!(parse_graphql_issues(&json!({"errors": [{"message": "x"}]}), &[1]).is_none());
+    }
+
+    #[test]
+    fn get_issues_is_one_graphql_call_and_falls_back_to_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let gh = dir.path().join("gh");
+        let reply = r#"{"data":{"repository":{"i12":{"number":12,"databaseId":9012,"title":"Child","body":"b","url":"u12","state":"OPEN","updatedAt":"t","labels":{"nodes":[]},"parent":{"number":11}},"i99":null}},"errors":[{"type":"NOT_FOUND"}]}"#;
+        crate::write_script(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+for a in "$@"; do echo "$a" >> '{log}'; done
+case "$2" in
+  graphql)
+    if [ -f '{dir}/old' ]; then echo "gh: Field 'parent' doesn't exist on type 'Issue'" >&2; exit 1; fi
+    if [ -f '{dir}/out' ]; then echo "gh: HTTP 401: Bad credentials" >&2; exit 1; fi
+    echo '{reply}'; echo "gh: Could not resolve to an issue with the number of 99." >&2; exit 1 ;;
+  *) echo '{{"number":12,"id":9012,"title":"Child","body":"b","html_url":"u12","state":"open"}}' ;;
+esac
+"#,
+                log = log.display(),
+                dir = dir.path().display(),
+            ),
+        );
+        let issues = GhIssues::new(gh, None, "github.com", "o/r");
+        let got = issues.get_issues(&[12, 99]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].number, got[0].parent), (12, Some(11)));
+        let args = fs::read_to_string(&log).unwrap();
+        assert_eq!(args.matches("graphql").count(), 1, "{args}");
+        assert!(args.contains("i12: issue(number: 12)"), "{args}");
+        assert!(args.contains("\nowner=o\n"), "{args}");
+        assert!(args.contains("\nname=r\n"), "{args}");
+
+        // GraphQL without `parent`: read one by one.
+        fs::write(dir.path().join("old"), "").unwrap();
+        fs::remove_file(&log).unwrap();
+        let got = issues.get_issues(&[12]).unwrap();
+        assert_eq!((got.len(), got[0].parent), (1, None));
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("repos/o/r/issues/12")
+        );
+
+        // Logged out: no fallback.
+        fs::remove_file(dir.path().join("old")).unwrap();
+        fs::write(dir.path().join("out"), "").unwrap();
+        fs::remove_file(&log).unwrap();
+        assert!(matches!(
+            issues.get_issues(&[12]),
+            Err(ConnectorError::Unavailable(_))
+        ));
+        assert!(!fs::read_to_string(&log).unwrap().contains("repos/"));
     }
 
     #[test]
