@@ -128,12 +128,23 @@ impl Daemon {
         poll: Duration,
         agent_path: impl FnOnce(&Dirs) -> Option<std::ffi::OsString>,
     ) -> Self {
+        Self::start_configured(poll, agent_path, |server, _| server).await
+    }
+
+    /// [`start_custom`](Self::start_custom), with `configure` applied to
+    /// the bound server before it runs.
+    async fn start_configured(
+        poll: Duration,
+        agent_path: impl FnOnce(&Dirs) -> Option<std::ffi::OsString>,
+        configure: impl FnOnce(vibed::Server, &Dirs) -> vibed::Server,
+    ) -> Self {
         let dirs = Dirs::new();
         let path = agent_path(&dirs);
         let server = vibed::Server::bind_with_agent_path(&dirs.state(), move || path)
             .await
             .unwrap()
             .with_poll_interval(poll);
+        let server = configure(server, &dirs);
         let sock = server.socket_path().to_path_buf();
         let stats = server.stats();
         let (stop, rx) = oneshot::channel();
@@ -3134,6 +3145,171 @@ async fn preview_counts_commits_not_pushed_to_the_remote() {
         git_out(wt, &["log", "-1", "--format=%s"]),
         "Follow-up changes"
     );
+    d.shutdown().await;
+}
+
+/// A Claude-like transcript for session `id` under `root` (in a made-up
+/// project folder, as `find_transcript` looks in any of them).
+fn write_transcript(root: &Path, id: &str, cwd: &str) {
+    let dir = root.join("-some-worktree");
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = |uuid: &str, ty: &str, text: &str| {
+        serde_json::json!({
+            "type": ty, "uuid": uuid, "sessionId": id, "cwd": cwd,
+            "message": {"role": ty, "id": format!("m-{uuid}"), "content": [{"type": "text", "text": text}]},
+        })
+        .to_string()
+    };
+    let text = [
+        line(
+            "u1",
+            "user",
+            "Add the feature; token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        ),
+        line("a1", "assistant", "Added it."),
+    ]
+    .join("\n");
+    std::fs::write(dir.join(format!("{id}.jsonl")), text + "\n").unwrap();
+}
+
+async fn set_share(c: &Client, project: &str, share: bool) {
+    let r = c
+        .request(ClientMsg::SetProjectShareTranscripts {
+            project_id: project.into(),
+            share,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::Ok), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_pushes_share_the_transcript_only_when_the_project_says_so() {
+    let d = Daemon::start_configured(
+        vibed::server::POLL_INTERVAL,
+        |d| Some(fake_gh(d)),
+        |server, d| server.with_transcript_root(Some(d.tmp.path().join("claude-projects"))),
+    )
+    .await;
+    let transcripts = d.dirs.tmp.path().join("claude-projects");
+    let (c, _ev) = d.client().await;
+    let (repo, info) = merge_fixture(&d, &c, "demo").await;
+    let bare = d.dirs.tmp.path().join("origin.git");
+    git(
+        d.dirs.tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    let wt = Path::new(&info.worktree_path);
+    write_transcript(&transcripts, &info.id, &info.worktree_path);
+    let hidden_refs = || git_out(&bare, &["for-each-ref", "--format=%(refname)", "refs/vibe"]);
+    let pr = |title: &str| MergeStrategy::PullRequest {
+        title: title.into(),
+        body: String::new(),
+    };
+
+    // Off by default: a new PR pushes the branch and nothing else.
+    let ServerMsg::Projects(list) = c.request(ClientMsg::ListProjects).await.unwrap() else {
+        panic!("expected Projects");
+    };
+    assert!(!list[0].share_transcripts);
+    std::fs::write(wt.join("feature.txt"), "feature\n").unwrap();
+    let r = merge(&c, &info.id, pr("Add feature")).await;
+    assert!(r.ok, "{r:?}");
+    assert!(!r.message.contains("conversation"), "{}", r.message);
+    assert_eq!(hidden_refs(), "");
+
+    // On: the push to the existing PR shares it.
+    set_share(&c, "demo", true).await;
+    let ServerMsg::ProjectOpened(p) = c
+        .request(ClientMsg::OpenProject {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected ProjectOpened");
+    };
+    assert!(p.share_transcripts);
+    std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+    let r = merge(&c, &info.id, pr("More")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.message,
+        "Pushed the new commits to the existing pull request. Shared the Claude conversation with the team (redacted)."
+    );
+    let refname = format!("refs/vibe/transcripts/{}/{}", info.branch, info.id);
+    assert_eq!(hidden_refs(), refname);
+    let shared = git_out(&bare, &["show", &format!("{refname}:transcript.jsonl")]);
+    assert!(
+        shared.contains("Add the feature; token <redacted>"),
+        "{shared}"
+    );
+    assert!(!shared.contains("ghp_"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&git_out(&bare, &["show", &format!("{refname}:meta.json")])).unwrap();
+    assert_eq!(meta["session_id"], info.id.as_str());
+    assert_eq!(meta["branch"], info.branch.as_str());
+    // The branch, its log and the PR diff don't carry it.
+    assert_eq!(
+        git_out(&bare, &["rev-parse", &info.branch]),
+        git_out(wt, &["rev-parse", "HEAD"])
+    );
+    let files = git_out(
+        &bare,
+        &["diff", "--name-only", "master", info.branch.as_str()],
+    );
+    assert_eq!(files, "feature.txt\nmore.txt");
+    assert!(!git_out(&bare, &["log", "--format=%s", info.branch.as_str()]).contains("transcript"));
+    let first = git_out(&bare, &["rev-parse", &refname]);
+
+    // The next push adds a commit on top (a fast-forward).
+    std::fs::write(wt.join("again.txt"), "again\n").unwrap();
+    assert!(merge(&c, &info.id, pr("Again")).await.ok);
+    assert_eq!(
+        git_out(&bare, &["rev-parse", &format!("{refname}^")]),
+        first
+    );
+
+    // A new PR shares too; a session without a transcript gets a note.
+    let other = create_session(&c, "demo", None).await;
+    let owt = Path::new(&other.worktree_path);
+    std::fs::write(owt.join("other.txt"), "other\n").unwrap();
+    let r = merge(&c, &other.id, pr("Other")).await;
+    assert!(r.ok, "{r:?}");
+    assert!(
+        r.message.ends_with(
+            "The Claude conversation was not shared: no Claude transcript was found for this session."
+        ),
+        "{}",
+        r.message
+    );
+    let third = create_session(&c, "demo", None).await;
+    write_transcript(&transcripts, &third.id, &third.worktree_path);
+    std::fs::write(Path::new(&third.worktree_path).join("third.txt"), "3\n").unwrap();
+    let r = merge(&c, &third.id, pr("Third")).await;
+    assert!(r.ok, "{r:?}");
+    assert!(
+        r.message
+            .ends_with("Shared the Claude conversation with the team (redacted)."),
+        "{}",
+        r.message
+    );
+    assert!(hidden_refs().contains(&format!("{}/{}", third.branch, third.id)));
+
+    // Off again: nothing more is pushed.
+    set_share(&c, "demo", false).await;
+    let before = hidden_refs();
+    let tip = git_out(&bare, &["rev-parse", &refname]);
+    std::fs::write(wt.join("last.txt"), "last\n").unwrap();
+    let r = merge(&c, &info.id, pr("Last")).await;
+    assert_eq!(
+        r.message,
+        "Pushed the new commits to the existing pull request."
+    );
+    assert_eq!(hidden_refs(), before);
+    assert_eq!(git_out(&bare, &["rev-parse", &refname]), tip);
     d.shutdown().await;
 }
 
