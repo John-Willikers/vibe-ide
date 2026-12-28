@@ -689,6 +689,9 @@ mod tests {
             branch_mismatch: false,
             nothing_to_merge: false,
             merged_before: false,
+            pr_author: None,
+            pr_adopted: false,
+            behind_remote: 0,
         }
     }
 

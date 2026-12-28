@@ -1172,6 +1172,9 @@ fn server_samples() -> Vec<ServerMsg> {
         branch_mismatch: true,
         nothing_to_merge: false,
         merged_before: true,
+        pr_author: Some("mate".into()),
+        pr_adopted: true,
+        behind_remote: 3,
     })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),

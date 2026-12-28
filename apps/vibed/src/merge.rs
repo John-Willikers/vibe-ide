@@ -277,6 +277,12 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let c = ctx(state, session_id)?;
     let git = CliGit;
     let head = Head::of(&git, &c.worktree)?;
+    let merge = state.sessions.merge_state(session_id)?;
+    let remote_url = git.remote_url(&c.repo, REMOTE)?.map(|u| redact_url(&u));
+    if remote_url.is_some() {
+        fetch_head_branch(&git, &c, &head, merge.pr_adopted);
+    }
+    let behind_remote = behind_remote(&git, &c, &head);
     let files = git.changed_files(&c.worktree, &c.base)?;
     let ahead_commits = git.count_commits(&c.worktree, &c.base, &head.commit)?;
     let unpushed_commits = unpushed_commits(&git, &c, &head, ahead_commits)?;
@@ -284,8 +290,6 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
     let uncommitted_files = u32::try_from(uncommitted.len()).unwrap_or(u32::MAX);
     let snapshot = git.snapshot_commit(&c.worktree)?;
     let check = git.merge_check(&c.repo, &c.base, &snapshot)?;
-    let remote_url = git.remote_url(&c.repo, REMOTE)?.map(|u| redact_url(&u));
-    let merge = state.sessions.merge_state(session_id)?;
     // Work after a merge can be merged again: new commits since the merged
     // HEAD (sessions merged before it was recorded: commits not on the
     // base), or uncommitted changes.
@@ -323,7 +327,50 @@ pub(crate) fn preview(state: &State, session_id: &str) -> Result<MergePreview> {
         branch_mismatch: head.mismatch(&c.info.branch),
         nothing_to_merge: ahead_commits == 0 && uncommitted.is_empty(),
         head_branch: head.branch,
+        // Once their PR is merged, new work opens a PR of our own.
+        pr_adopted: merge.pr_adopted && !merged_before,
+        pr_author: merge.pr_author.filter(|_| !merged_before),
+        behind_remote,
     })
+}
+
+/// Longest the preview waits for its fetch of the session's branch.
+const PREVIEW_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Best effort: `git fetch origin <branch>` of the branch the worktree is
+/// on, so `origin/<branch>` shows what others pushed since. Only for a
+/// branch that was pushed (its remote-tracking ref exists) or a picked-up
+/// PR's: a never-pushed branch has nothing to fetch.
+fn fetch_head_branch(git: &CliGit, c: &Ctx, head: &Head, adopted: bool) {
+    let Some(branch) = &head.branch else {
+        return;
+    };
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    if !adopted && git.rev_parse(&c.worktree, &tracking).is_err() {
+        return;
+    }
+    if let Err(e) = git.fetch(&c.worktree, REMOTE, branch, PREVIEW_FETCH_TIMEOUT) {
+        eprintln!(
+            "vibed: could not fetch {branch} for session {}: {}",
+            c.info.id,
+            git_error_text(&e)
+        );
+    }
+}
+
+/// Commits on `origin/<branch>` (the branch the worktree has checked out)
+/// that HEAD doesn't have; 0 when detached or never pushed. As of the
+/// last fetch: call [`fetch_head_branch`] first for a fresh count.
+fn behind_remote(git: &CliGit, c: &Ctx, head: &Head) -> u32 {
+    let Some(branch) = &head.branch else {
+        return 0;
+    };
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    if git.rev_parse(&c.worktree, &tracking).is_err() {
+        return 0;
+    }
+    git.count_commits(&c.worktree, &head.commit, &tracking)
+        .unwrap_or(0)
 }
 
 /// Commits on HEAD that aren't on `origin/<branch>` (the branch the

@@ -1225,9 +1225,15 @@ impl SessionManager {
         })
     }
 
-    /// Remember the session's pull request (persisted).
+    /// Remember the session's pull request (persisted). One opened from
+    /// the session is its own: a picked-up PR it replaces (merged, so new
+    /// work got a new PR) is forgotten with its author.
     pub fn set_pr(&self, session_id: &str, url: &str, number: Option<u64>) -> Result<()> {
         self.update_record(session_id, |r| {
+            if r.pr_url.as_deref() != Some(url) {
+                r.pr_author = None;
+                r.pr_adopted = false;
+            }
             r.pr_url = Some(url.to_string());
             r.pr_number = number;
         })

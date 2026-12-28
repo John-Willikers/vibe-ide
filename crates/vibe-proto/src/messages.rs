@@ -3775,6 +3775,21 @@ pub struct MergePreview {
     /// Merged before, and there is new work since: it can be merged again
     /// (`merged` is then false, and a merged PR's `pr_url` is dropped).
     pub merged_before: bool,
+    /// GitHub login of who opened the session's PR, when the session
+    /// picked up a teammate's PR (`ClientMsg::StartPrSession`).
+    #[serde(default)]
+    pub pr_author: Option<String>,
+    /// The session's PR is someone else's that it picked up (and it isn't
+    /// merged and done with): a PR push adds commits to it, never opens
+    /// one, and `MergePr` merges *their* PR.
+    #[serde(default)]
+    pub pr_adopted: bool,
+    /// Commits on `origin/<branch>` the worktree's HEAD doesn't have (the
+    /// remote branch is fetched first, best effort): a teammate pushed
+    /// since. A PR push is refused until they are pulled
+    /// (`ClientMsg::PullSessionBranch`).
+    #[serde(default)]
+    pub behind_remote: u32,
 }
 
 /// Uncommitted file size above which [`MergePreview::large_files`] warns.
