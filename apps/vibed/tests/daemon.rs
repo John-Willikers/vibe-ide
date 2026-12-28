@@ -2610,7 +2610,9 @@ fn git_out(dir: &Path, args: &[&str]) -> String {
 
 /// A fake `gh` in `<tmp>/bin`: logs each call's argv (one `[arg]` per
 /// argument, one call per line) to `<tmp>/gh.log`; `pr create` prints a
-/// PR url, `pr view` prints `<tmp>/pr.json`, `pr merge` flips that
+/// PR url, `pr view` prints `<tmp>/pr.json` (`<tmp>/pr-<n>.json` when
+/// asked for `headRefName`), `pr list` prints `<tmp>/pr-list.json`,
+/// `pr merge` flips that
 /// fixture's state to MERGED. Anything else fails. Never reaches GitHub.
 fn fake_gh(dirs: &Dirs) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
@@ -2634,7 +2636,12 @@ echo >> '{log}'
 [ -f '{delay}' ] && sleep "$(cat '{delay}')"
 case "$1 $2" in
   "pr create") echo "https://github.com/example/demo/pull/7" ;;
-  "pr view") cat '{json}' ;;
+  "pr list") cat '{tmp}/pr-list.json' ;;
+  "pr view")
+    case "$*" in
+      *headRefName*) cat "{tmp}/pr-$3.json" ;;
+      *) cat '{json}' ;;
+    esac ;;
   "pr merge") sed -i 's/"OPEN"/"MERGED"/' '{json}' ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
@@ -2642,6 +2649,7 @@ esac
         log = tmp.join("gh.log").display(),
         json = tmp.join("pr.json").display(),
         delay = tmp.join("gh.delay").display(),
+        tmp = tmp.display(),
     );
     let gh = bin.join("gh");
     std::fs::write(&gh, script).unwrap();
@@ -3059,6 +3067,181 @@ async fn pull_request_flow_with_fake_gh() {
     assert_eq!(archived[0].title.as_deref(), Some("Add feature"));
     assert!(archived[0].merged_at.is_some());
     assert_eq!(archived[0].files_changed, 2);
+    d.shutdown().await;
+}
+
+async fn list_prs(c: &Client, project: &str, refresh: bool) -> Vec<vibe_proto::PullRequestInfo> {
+    match c
+        .request(ClientMsg::ListPullRequests {
+            project_id: project.into(),
+            refresh,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::PullRequests { project_id, prs } => {
+            assert_eq!(project_id, project);
+            prs
+        }
+        other => panic!("expected PullRequests, got {other:?}"),
+    }
+}
+
+fn start_pr(project: &str, number: u64) -> ClientMsg {
+    ClientMsg::StartPrSession {
+        project_id: project.into(),
+        number,
+        agent: None,
+        chat: false,
+        resume: false,
+    }
+}
+
+/// A teammate's PR (#42, branch `feature/thing` on a bare origin) and a
+/// fork's (#43): list them, start a session on #42, commit, and merge as
+/// PR: the commit lands on the teammate's branch, no new PR is opened, and
+/// ending the session leaves the remote branch alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_on_a_teammates_pull_request() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let tmp = d.dirs.tmp.path();
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    std::fs::write(repo.join("shared.txt"), "one\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let bare = tmp.join("origin.git");
+    git(tmp, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    // The teammate pushes their branch.
+    let mate = tmp.join("mate");
+    git(
+        tmp,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            mate.to_str().unwrap(),
+        ],
+    );
+    git(&mate, &["checkout", "-q", "-b", "feature/thing"]);
+    std::fs::write(mate.join("theirs.txt"), "theirs\n").unwrap();
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-q", "-m", "teammate work"]);
+    git(&mate, &["push", "-q", "origin", "feature/thing"]);
+    let tip = git_out(&mate, &["rev-parse", "HEAD"]);
+
+    let url = "https://github.com/example/demo/pull/42";
+    let pr42 = format!(
+        r#"{{"number":42,"title":"Add the thing","url":"{url}","author":{{"login":"mate"}},
+"headRefName":"feature/thing","baseRefName":"master","isCrossRepository":false,
+"isDraft":false,"updatedAt":"2026-12-28T10:00:00Z",
+"closingIssuesReferences":[{{"number":5,"url":"https://github.com/example/demo/issues/5"}}]}}"#
+    );
+    let pr43 = r#"{"number":43,"title":"From a fork","url":"https://github.com/example/demo/pull/43",
+"author":{"login":"stranger"},"headRefName":"patch-1","baseRefName":"master",
+"isCrossRepository":true,"isDraft":false,"updatedAt":"2026-12-27T10:00:00Z",
+"closingIssuesReferences":[]}"#;
+    std::fs::write(tmp.join("pr-42.json"), &pr42).unwrap();
+    std::fs::write(tmp.join("pr-43.json"), pr43).unwrap();
+    std::fs::write(tmp.join("pr-list.json"), format!("[{pr42},{pr43}]")).unwrap();
+
+    let prs = list_prs(&c, "demo", false).await;
+    assert_eq!(prs.len(), 2);
+    assert_eq!(prs[0].number, 42);
+    assert_eq!(prs[0].author, "mate");
+    assert_eq!(prs[0].head, "feature/thing");
+    assert_eq!(prs[0].closing_issues, [5]);
+    assert_eq!(prs[0].session_id, None);
+    assert!(prs[1].cross_repo);
+    assert_eq!(gh_calls(&d).len(), 1);
+
+    // A fork's PR is out of scope.
+    assert_eq!(
+        server_code(c.request(start_pr("demo", 43)).await),
+        ErrorCode::InvalidRequest
+    );
+
+    let info = match c.request(start_pr("demo", 42)).await.unwrap() {
+        ServerMsg::Sessions(mut s) => {
+            assert_eq!(s.len(), 1);
+            s.remove(0)
+        }
+        other => panic!("expected Sessions, got {other:?}"),
+    };
+    assert_eq!(info.branch, "feature/thing");
+    assert_eq!(info.title.as_deref(), Some("Add the thing"));
+    assert_eq!(info.issues, [5]);
+    let wt = PathBuf::from(&info.worktree_path);
+    assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git_out(&wt, &["rev-parse", "--abbrev-ref", "HEAD@{upstream}"]),
+        "origin/feature/thing"
+    );
+    assert!(wt.join("theirs.txt").exists());
+    // The merge panel shows the PR already.
+    let p = preview(&c, &info.id).await;
+    assert_eq!(p.pr_url.as_deref(), Some(url));
+
+    // The cached list (gh not called again) now names the session.
+    let prs = list_prs(&c, "demo", false).await;
+    assert_eq!(prs[0].session_id.as_deref(), Some(info.id.as_str()));
+    assert_eq!(prs[1].session_id, None);
+    assert_eq!(
+        gh_calls(&d)
+            .iter()
+            .filter(|l| l.starts_with("[pr][list]"))
+            .count(),
+        1
+    );
+    // A second session on it is refused.
+    assert_eq!(
+        server_code(c.request(start_pr("demo", 42)).await),
+        ErrorCode::Conflict
+    );
+
+    // Commit and merge as PR: pushed onto the teammate's branch.
+    std::fs::write(wt.join("mine.txt"), "mine\n").unwrap();
+    let r = merge(
+        &c,
+        &info.id,
+        MergeStrategy::PullRequest {
+            title: "Follow-up".into(),
+            body: String::new(),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.pr_url.as_deref(), Some(url));
+    let head = git_out(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(head, tip);
+    assert_eq!(git_out(&bare, &["rev-parse", "feature/thing"]), head);
+    assert_eq!(
+        git_out(&bare, &["rev-parse", "feature/thing~1"]),
+        tip,
+        "on top of the teammate's work"
+    );
+    let calls = gh_calls(&d);
+    assert!(
+        !calls.iter().any(|l| l.starts_with("[pr][create]")),
+        "{calls:?}"
+    );
+
+    // Ending with cleanup deletes the worktree and local branch only.
+    c.request(ClientMsg::EndSession {
+        session_id: info.id.clone(),
+        cleanup: true,
+        keep_branch: false,
+    })
+    .await
+    .unwrap();
+    assert!(!wt.exists());
+    assert_eq!(git_out(&repo, &["branch", "--list", "feature/thing"]), "");
+    assert_eq!(git_out(&bare, &["rev-parse", "feature/thing"]), head);
+    let prs = list_prs(&c, "demo", true).await;
+    assert_eq!(prs[0].session_id, None);
     d.shutdown().await;
 }
 
