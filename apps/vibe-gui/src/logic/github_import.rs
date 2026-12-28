@@ -146,6 +146,7 @@ mod tests {
             last_opened: None,
             external,
             default_agent: None,
+            share_transcripts: false,
         }
     }
 
