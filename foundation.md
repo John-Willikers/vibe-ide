@@ -2,7 +2,6 @@ So i've been using vscode to connect to this server and run the claude code CLI.
 
 I find myself taking terminals making those my main windows and just talking to them verbatim. I then have a file explorer open on the left. and I have some plugins that let me view photos and shit like that.
 
-wefwefwef
 I think it's time for a custom IDE that is built around my vibe coding practices. I like that we can run locally or connect to a server and run a server that allows us to connect and get Bash access, file access, and all that jazz.
 
 ![filettabs example](filetabs.png) so looking at this example I think it would be cool to have the viewport in the middle with tabs on the top. It should have 2 rows. The top row is the different claude code sessions. For now we should do Console view, but it would be nice to have a conversation view like online for claude.ai. We can talk back and forth. I should be able to send images, files, use voice, all that jazz. Then Send my message and then watch its output as it works. Below on the second row will be the files that current worktree is on.
