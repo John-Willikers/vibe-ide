@@ -498,6 +498,15 @@ impl VibeApp {
                     backend.welcome().host
                 );
                 self.welcome = Some(backend.welcome().clone());
+                // The picker shows the machine's own name from now on.
+                if let Some(choice) = self.target_choice() {
+                    let name = backend.welcome().host.clone();
+                    if app_settings::get(cx).is_new_host_name(&choice, &name) {
+                        app_settings::change(cx, |s| {
+                            s.record_host_name(&choice, &name);
+                        });
+                    }
+                }
                 self.backend = Some(backend.clone());
                 if let Some(v) = &self.settings {
                     let b = Some(backend.clone());
@@ -838,12 +847,7 @@ impl VibeApp {
     /// relaunched app reconnects to it, then quit (the installer closes
     /// and replaces the exe, then starts the new one).
     fn quit_for_update(&mut self, cx: &mut Context<Self>) {
-        let resume = match &self.target {
-            Some(Target::Remote { host }) => Some(HostChoice::Remote(host.clone())),
-            Some(Target::Local { .. }) => Some(HostChoice::Local),
-            Some(Target::Wsl { distro }) => Some(HostChoice::Wsl(distro.clone())),
-            None => None,
-        };
+        let resume = self.target_choice();
         app_settings::change(cx, |s| s.resume_after_update = resume);
         // A moment to show "Installing…" before the window goes.
         cx.spawn(async move |_, cx| {
@@ -853,6 +857,16 @@ impl VibeApp {
             cx.update(|cx| cx.quit());
         })
         .detach();
+    }
+
+    /// The host picker's entry for the current target.
+    fn target_choice(&self) -> Option<HostChoice> {
+        match &self.target {
+            Some(Target::Remote { host }) => Some(HostChoice::Remote(host.clone())),
+            Some(Target::Local { .. }) => Some(HostChoice::Local),
+            Some(Target::Wsl { distro }) => Some(HostChoice::Wsl(distro.clone())),
+            None => None,
+        }
     }
 
     fn host_label(&self) -> String {

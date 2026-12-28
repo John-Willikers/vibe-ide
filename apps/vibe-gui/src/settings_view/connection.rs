@@ -637,13 +637,33 @@ impl SettingsView {
                             .small()
                             .text_color(theme.muted_foreground),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let choice = crate::settings::HostChoice::from_recent(host);
+                        let name = s.host_name(&choice).map(str::to_string);
+                        h_flex()
                             .flex_1()
+                            .min_w_0()
+                            .gap_2()
                             .text_sm()
-                            .font_family(crate::workspace::mono())
-                            .child(crate::settings::HostChoice::from_recent(host).label()),
-                    )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .when(name.is_none(), |el| {
+                                        el.font_family(crate::workspace::mono())
+                                    })
+                                    .child(s.host_label(&choice)),
+                            )
+                            .when(name.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_family(crate::workspace::mono())
+                                        .text_color(theme.muted_foreground)
+                                        .child(choice.label()),
+                                )
+                            })
+                    })
                     .when(
                         s.last_host == Some(crate::settings::HostChoice::from_recent(host)),
                         |el| {

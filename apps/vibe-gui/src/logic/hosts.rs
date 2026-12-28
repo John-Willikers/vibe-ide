@@ -79,12 +79,13 @@ pub fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
 /// The picker's entries: "This computer" first when `local` is offered,
 /// then recent hosts (most recent first), then the other WSL distros, then
 /// the other ssh config hosts. A recent WSL distro is listed only while it
-/// is installed (in `wsl`).
+/// is installed (in `wsl`); hosts in `hidden` (recent keys) are left out.
 pub fn picker_entries(
     local: bool,
     recent: &[String],
     wsl: &[String],
     config: &[String],
+    hidden: &[String],
 ) -> Vec<HostChoice> {
     let mut out = Vec::new();
     if local {
@@ -97,7 +98,8 @@ pub fn picker_entries(
     let wsl = wsl.iter().map(|d| HostChoice::Wsl(d.clone()));
     let config = config.iter().map(|h| HostChoice::Remote(h.clone()));
     for c in recent.chain(wsl).chain(config) {
-        if !out.contains(&c) {
+        let hide = c.recent_key().is_some_and(|k| hidden.contains(&k));
+        if !hide && !out.contains(&c) {
             out.push(c);
         }
     }
@@ -159,10 +161,10 @@ Match host foo
     fn entries_and_preselection() {
         let recent = vec!["b".to_string(), "a".to_string()];
         let config = vec!["a".to_string(), "c".to_string()];
-        let e = picker_entries(true, &recent, &[], &config);
+        let e = picker_entries(true, &recent, &[], &config, &[]);
         let r = |h: &str| HostChoice::Remote(h.into());
         assert_eq!(e, [HostChoice::Local, r("b"), r("a"), r("c")]);
-        assert_eq!(picker_entries(false, &recent, &[], &[])[0], r("b"));
+        assert_eq!(picker_entries(false, &recent, &[], &[], &[])[0], r("b"));
         assert_eq!(preselect(&e, Some(&r("a"))), 2);
         assert_eq!(preselect(&e, Some(&r("gone"))), 0);
         assert_eq!(preselect(&e, None), 0);
@@ -175,7 +177,7 @@ Match host foo
         let recent = ["wsl:Debian", "box", "wsl:Gone"].map(String::from);
         let wsl = ["Ubuntu", "Debian"].map(String::from);
         let config = ["box", "gpu"].map(String::from);
-        let e = picker_entries(true, &recent, &wsl, &config);
+        let e = picker_entries(true, &recent, &wsl, &config, &[]);
         // The uninstalled `Gone` is dropped; Debian stays where recents put it.
         assert_eq!(
             e,
@@ -190,8 +192,14 @@ Match host foo
         assert_eq!(preselect(&e, Some(&w("Ubuntu"))), 3);
         // No WSL (or not listed yet): no WSL entries at all.
         assert_eq!(
-            picker_entries(true, &recent, &[], &[]),
+            picker_entries(true, &recent, &[], &[], &[]),
             [HostChoice::Local, r("box")]
+        );
+        // Hidden ones are left out, wherever they come from.
+        let hidden = ["box", "wsl:Ubuntu"].map(String::from);
+        assert_eq!(
+            picker_entries(true, &recent, &wsl, &config, &hidden),
+            [HostChoice::Local, w("Debian"), r("gpu")]
         );
     }
 
