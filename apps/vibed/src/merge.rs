@@ -74,7 +74,7 @@ pub struct MergeFail {
 }
 
 impl MergeFail {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -767,7 +767,7 @@ pub(crate) fn gh_path(state: &State) -> Option<PathBuf> {
 }
 
 /// Run `gh` in `dir` with prompts off, killed after [`GH_TIMEOUT`].
-fn run_gh<S: AsRef<OsStr>>(
+pub(crate) fn run_gh<S: AsRef<OsStr>>(
     state: &State,
     gh: &Path,
     dir: &Path,

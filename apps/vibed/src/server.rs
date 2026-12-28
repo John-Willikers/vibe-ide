@@ -113,6 +113,9 @@ pub(crate) struct State {
     pub notify: crate::notify::Hub,
     /// Recurring jobs and their runs (see `crate::schedules`).
     pub schedules: Arc<crate::schedules::Schedules>,
+    /// Open pull requests per project, as last listed (see
+    /// `crate::pull_requests`).
+    pub pull_requests: crate::pull_requests::PrCache,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -541,6 +544,7 @@ impl Server {
             permissions: Default::default(),
             sysstats,
             schedules,
+            pull_requests: Default::default(),
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),
@@ -1192,6 +1196,8 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
             | GitError::DirtyWorktree(_)
             | GitError::BranchExists(_)
             | GitError::BranchNotMerged(_)
+            | GitError::BranchCheckedOut { .. }
+            | GitError::BranchDiverged { .. }
             | GitError::WrongBranch { .. } => ErrorCode::Conflict,
             GitError::NotARepo(_) | GitError::RelativePath(_) | GitError::InvalidRef(_) => {
                 ErrorCode::InvalidRequest

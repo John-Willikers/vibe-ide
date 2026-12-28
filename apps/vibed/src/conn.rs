@@ -1223,6 +1223,27 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 refresh,
             )))
         }
+        ClientMsg::ListPullRequests {
+            project_id,
+            refresh,
+        } => ServerMsg::PullRequests {
+            prs: crate::pull_requests::list(state, &project_id, refresh)?,
+            project_id,
+        },
+        ClientMsg::StartPrSession {
+            project_id,
+            number,
+            agent,
+            chat,
+            resume,
+        } => ServerMsg::Sessions(crate::pull_requests::start(
+            state,
+            &project_id,
+            number,
+            agent,
+            chat,
+            resume,
+        )?),
         ClientMsg::CreateGitHubRepo {
             project_id,
             name,
