@@ -1214,3 +1214,186 @@ fn status_snapshot_sees_renames_both_ways() {
     paths.sort();
     assert_eq!(paths, ["keep.txt", "moved.txt"]);
 }
+
+/// A repo with one commit on master and a bare `origin` it was pushed to.
+fn repo_with_origin() -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, repo) = new_repo();
+    write(&repo, "a.txt", "a\n");
+    commit_all(&repo, "base");
+    let bare = tmp.path().join("origin.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    (tmp, repo, bare)
+}
+
+#[test]
+fn write_commit_builds_nested_trees_without_touching_anything() {
+    let (_tmp, repo) = new_repo();
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let files = vec![
+        ("meta.json".to_string(), b"{}\n".to_vec()),
+        ("subagents/agent-1.jsonl".to_string(), b"one\n".to_vec()),
+        ("subagents/agent-2.jsonl".to_string(), b"two\n".to_vec()),
+        ("a.jsonl".to_string(), b"main\n".to_vec()),
+    ];
+    let c1 = CliGit.write_commit(&repo, &files, None, "first").unwrap();
+    assert_eq!(
+        git(&repo, &["show", &format!("{c1}:subagents/agent-2.jsonl")]),
+        "two\n"
+    );
+    assert_eq!(git(&repo, &["show", &format!("{c1}:a.jsonl")]), "main\n");
+    let tree = git(&repo, &["ls-tree", "-r", "--name-only", &c1]);
+    assert_eq!(
+        tree.lines().collect::<Vec<_>>(),
+        [
+            "a.jsonl",
+            "meta.json",
+            "subagents/agent-1.jsonl",
+            "subagents/agent-2.jsonl"
+        ]
+    );
+    // No parent; HEAD, index and status untouched.
+    assert_eq!(git(&repo, &["rev-list", "--count", &c1]).trim(), "1");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    assert!(CliGit.is_clean(&repo).unwrap());
+
+    let c2 = CliGit
+        .write_commit(&repo, &files[..1], Some(&c1), "second")
+        .unwrap();
+    assert_eq!(git(&repo, &["rev-parse", &format!("{c2}^")]).trim(), c1);
+
+    for bad in ["", "a//b", "../x", "./x", ".git/config", "x/", "a\\b"] {
+        let err = CliGit
+            .write_commit(&repo, &[(bad.to_string(), Vec::new())], None, "m")
+            .unwrap_err();
+        assert!(matches!(err, GitError::InvalidRef(_)), "{bad:?}: {err:?}");
+    }
+    // A file and a folder with one name.
+    let clash = vec![
+        ("x".to_string(), Vec::new()),
+        ("x/y".to_string(), Vec::new()),
+    ];
+    assert!(CliGit.write_commit(&repo, &clash, None, "m").is_err());
+}
+
+#[test]
+fn push_ref_list_and_fetch_remote_refs() {
+    let (_tmp, repo, bare) = repo_with_origin();
+    let files = vec![("t.jsonl".to_string(), b"x\n".to_vec())];
+    let c1 = CliGit.write_commit(&repo, &files, None, "one").unwrap();
+    let r1 = "refs/vibe/transcripts/feature/x/s1";
+    CliGit
+        .push_ref(&repo, "origin", &c1, r1, NETWORK_TIMEOUT)
+        .unwrap();
+    assert_eq!(git(&bare, &["rev-parse", r1]).trim(), c1);
+    // Branches don't show it.
+    assert!(!git(&bare, &["branch", "-a"]).contains("transcripts"));
+
+    // Fast-forward: a child is accepted, an unrelated commit is not.
+    let c2 = CliGit
+        .write_commit(&repo, &files, Some(&c1), "two")
+        .unwrap();
+    CliGit
+        .push_ref(&repo, "origin", &c2, r1, NETWORK_TIMEOUT)
+        .unwrap();
+    assert_eq!(git(&bare, &["rev-parse", r1]).trim(), c2);
+    let other = CliGit.write_commit(&repo, &files, None, "other").unwrap();
+    assert!(
+        CliGit
+            .push_ref(&repo, "origin", &other, r1, NETWORK_TIMEOUT)
+            .is_err()
+    );
+
+    let r2 = "refs/vibe/transcripts/feature/x/s2";
+    let deeper = "refs/vibe/transcripts/feature/x/y/s3";
+    for r in [r2, deeper] {
+        CliGit
+            .push_ref(&repo, "origin", &c1, r, NETWORK_TIMEOUT)
+            .unwrap();
+    }
+    let listed = CliGit
+        .ls_remote_refs(
+            &repo,
+            "origin",
+            "refs/vibe/transcripts/feature/x",
+            NETWORK_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(
+        listed,
+        vec![(r1.to_string(), c2.clone()), (r2.to_string(), c1.clone())]
+    );
+    assert!(
+        CliGit
+            .ls_remote_refs(
+                &repo,
+                "origin",
+                "refs/vibe/transcripts/none",
+                NETWORK_TIMEOUT
+            )
+            .unwrap()
+            .is_empty()
+    );
+
+    // A fresh clone doesn't get them; fetch_refs mirrors them.
+    let clone = bare.with_file_name("clone");
+    git(
+        bare.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    assert!(CliGit.rev_parse(&clone, r1).is_err());
+    CliGit
+        .fetch_refs(
+            &clone,
+            "origin",
+            "refs/vibe/transcripts/feature/x",
+            "refs/vibe/remote-transcripts/feature/x",
+            NETWORK_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(
+        CliGit
+            .rev_parse(&clone, "refs/vibe/remote-transcripts/feature/x/s1")
+            .unwrap(),
+        c2
+    );
+    // Nothing to fetch is fine.
+    CliGit
+        .fetch_refs(
+            &clone,
+            "origin",
+            "refs/vibe/transcripts/none",
+            "refs/vibe/remote-transcripts/none",
+            NETWORK_TIMEOUT,
+        )
+        .unwrap();
+
+    CliGit.update_ref(&repo, r1, &c2).unwrap();
+    assert_eq!(CliGit.rev_parse(&repo, r1).unwrap(), c2);
+
+    for bad in [
+        "heads/x",
+        "refs/a b",
+        "refs/x:y",
+        "refs/*",
+        "-refs/x",
+        "refs/a..b",
+    ] {
+        assert!(
+            matches!(
+                CliGit.push_ref(&repo, "origin", &c1, bad, NETWORK_TIMEOUT),
+                Err(GitError::InvalidRef(_))
+            ),
+            "{bad}"
+        );
+    }
+}
