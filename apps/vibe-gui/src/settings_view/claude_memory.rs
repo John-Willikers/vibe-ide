@@ -4,7 +4,8 @@
 //!
 //! Left, the files grouped as Global / per project, memories by their
 //! frontmatter name and description; right, the open file rendered as
-//! markdown, with Edit switching to the text editor. Saves carry the sha
+//! markdown ("Source") or as a kit page in a webview ("Page", remembered
+//! per file), with Edit switching to the text editor. Saves carry the sha
 //! the file was read with, so an edit an agent made meanwhile is never
 //! overwritten (the daemon answers `Conflict`, and the page offers to
 //! reload). Deleting a memory also drops its `MEMORY.md` line.
@@ -12,7 +13,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, px, relative};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, GlobalState, Icon, Selectable as _, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Editor, EditorState, Input, InputState},
@@ -25,6 +26,7 @@ use vibe_proto::{ClientMsg, ErrorCode, MemoryFileInfo, MemoryKind, MemoryList, S
 
 use super::SettingsView;
 use crate::backend::error_text;
+use crate::html_view::HtmlView;
 use crate::logic::claude as logic;
 
 /// The file on the right.
@@ -54,6 +56,12 @@ pub struct MemoryPane {
     open: Option<OpenFile>,
     /// "New memory" name field, for the memory folder it goes in.
     new_in: Option<(String, Entity<InputState>)>,
+    /// "Page" or "Source" per file.
+    page_modes: crate::logic::files::PageModes,
+    /// The open file's kit page, built the first time one shows.
+    page: Option<Entity<HtmlView>>,
+    /// The text and theme `page` was rendered from.
+    page_src: Option<(String, vibe_page::Theme)>,
 }
 
 impl MemoryPane {
@@ -63,6 +71,18 @@ impl MemoryPane {
         self.error = None;
         self.open = None;
         self.new_in = None;
+        self.page = None;
+        self.page_src = None;
+    }
+
+    /// Whether the open file shows as a page (read, not being edited).
+    fn shows_page(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            o.editor.is_none()
+                && !o.loading
+                && !o.text.trim().is_empty()
+                && self.page_modes.shows_page(&o.path)
+        })
     }
 }
 
@@ -287,6 +307,46 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Build or refresh the open file's page when it shows one, and hide
+    /// it while a menu of this page (a picker) pops up: the native webview
+    /// would draw over it.
+    fn sync_memory_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &self.claude.memory;
+        if !m.shows_page() {
+            return;
+        }
+        let text = m.open.as_ref().map(|o| o.text.clone()).unwrap_or_default();
+        let theme = crate::html_view::theme_from(cx.theme());
+        let fresh = m
+            .page_src
+            .as_ref()
+            .is_some_and(|(t, th)| *t == text && *th == theme);
+        if !fresh {
+            let html = logic::memory_page(&text, &theme);
+            match m.page.clone() {
+                Some(page) => page.update(cx, |p, cx| p.set_html(&html, cx)),
+                None => {
+                    let page =
+                        cx.new(|cx| HtmlView::new(&html, window, cx).in_overlay(super::OVERLAY));
+                    self.claude.memory.page = Some(page);
+                }
+            }
+            self.claude.memory.page_src = Some((text, theme));
+        }
+        let menu_open = cx.has_global::<GlobalState>() && GlobalState::is_in_deferred_context(cx);
+        if let Some(page) = &self.claude.memory.page {
+            page.update(cx, |p, cx| p.set_covered(menu_open, cx));
+        }
+    }
+
+    fn set_memory_page_mode(&mut self, page: bool, cx: &mut Context<Self>) {
+        let m = &mut self.claude.memory;
+        if let Some(o) = &m.open {
+            m.page_modes.set(&o.path, page);
+        }
+        cx.notify();
+    }
+
     fn render_memory_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let open_path = self.claude.memory.open.as_ref().map(|o| o.path.clone());
@@ -437,7 +497,31 @@ impl SettingsView {
                         .on_click(cx.listener(|this, _, _, cx| this.save_memory(cx))),
                 );
         } else {
+            let viewable = !o.loading && !o.text.trim().is_empty();
+            let page = self.claude.memory.shows_page();
             actions = actions
+                .when(viewable, |el| {
+                    el.child(
+                        Button::new("memory-page")
+                            .ghost()
+                            .xsmall()
+                            .label("Page")
+                            .selected(page)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_memory_page_mode(true, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("memory-source")
+                            .ghost()
+                            .xsmall()
+                            .label("Source")
+                            .selected(!page)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_memory_page_mode(false, cx)),
+                            ),
+                    )
+                })
                 .child(
                     Button::new("memory-edit")
                         .outline()
@@ -571,37 +655,60 @@ impl SettingsView {
                 .child("Empty.")
                 .into_any_element()
         } else {
-            // The YAML frontmatter as it is; the rest as markdown.
+            // The YAML frontmatter as it is; the rest as markdown or as
+            // the page.
             let (front, body) = logic::split_frontmatter(&o.text);
             let (front, body) = (front.map(str::to_string), body.to_string());
-            div()
-                .id("memory-preview")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px_4()
-                .pb_4()
-                .text_sm()
-                .line_height(relative(1.5))
-                .when_some(front, |el, f| {
-                    el.child(
+            let front = front.map(|f| {
+                div()
+                    .mb_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .font_family(crate::workspace::mono())
+                    .text_color(theme.muted_foreground)
+                    .child(f)
+            });
+            let page = self
+                .claude
+                .memory
+                .page
+                .clone()
+                .filter(|_| self.claude.memory.shows_page());
+            match page {
+                Some(page) => v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pb_4()
+                    .children(front)
+                    .child(
                         div()
-                            .mb_2()
-                            .px_2()
-                            .py_1()
+                            .flex_1()
+                            .min_h_0()
                             .rounded_md()
-                            .bg(theme.secondary)
-                            .text_xs()
-                            .font_family(crate::workspace::mono())
-                            .text_color(theme.muted_foreground)
-                            .child(f),
+                            .overflow_hidden()
+                            .child(page),
                     )
-                })
-                .child(
-                    TextView::markdown(SharedString::from(format!("memory-{}", o.path)), body)
-                        .selectable(true),
-                )
-                .into_any_element()
+                    .into_any_element(),
+                None => div()
+                    .id("memory-preview")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pb_4()
+                    .text_sm()
+                    .line_height(relative(1.5))
+                    .children(front)
+                    .child(
+                        TextView::markdown(SharedString::from(format!("memory-{}", o.path)), body)
+                            .selectable(true),
+                    )
+                    .into_any_element(),
+            }
         };
         v_flex()
             .flex_1()
@@ -645,7 +752,6 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = window;
         let m = &self.claude.memory;
         if m.list.is_none() && !m.loading && m.error.is_none() {
             self.load_memory(cx);
@@ -665,6 +771,7 @@ impl SettingsView {
                 })
                 .into_any_element()
         } else {
+            self.sync_memory_page(window, cx);
             let tree = self.render_memory_tree(cx);
             let file = self.render_memory_file(cx);
             h_flex()
