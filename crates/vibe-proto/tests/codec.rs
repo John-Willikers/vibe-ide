@@ -762,6 +762,10 @@ fn client_samples() -> Vec<ClientMsg> {
             locked: false,
         })),
         ClientMsg::SetAway { away: true },
+        ClientMsg::BrowseHost { path: None },
+        ClientMsg::BrowseHost {
+            path: Some("C:\\Users\\me".into()),
+        },
     ]
 }
 
@@ -2046,6 +2050,31 @@ fn server_samples() -> Vec<ServerMsg> {
         read: false,
     };
     v.push(ServerMsg::NotificationPosted(Box::new(posted.clone())));
+    v.push(ServerMsg::HostDirListing {
+        path: "/home/me".into(),
+        parent: Some("/home".into()),
+        roots: vec!["/".into()],
+        entries: vec![
+            HostDirEntry {
+                name: "repo".into(),
+                is_dir: true,
+                size: 0,
+                is_git_repo: true,
+            },
+            HostDirEntry {
+                name: ".bashrc".into(),
+                is_dir: false,
+                size: 3771,
+                is_git_repo: false,
+            },
+        ],
+    });
+    v.push(ServerMsg::HostDirListing {
+        path: "C:\\".into(),
+        parent: None,
+        roots: vec!["C:\\".into(), "D:\\".into()],
+        entries: Vec::new(),
+    });
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2536,8 +2565,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_51() {
-    assert_eq!(PROTOCOL_VERSION, 51);
+fn protocol_version_is_52() {
+    assert_eq!(PROTOCOL_VERSION, 52);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

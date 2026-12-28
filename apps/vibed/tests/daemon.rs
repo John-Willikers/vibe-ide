@@ -958,6 +958,67 @@ async fn list_dir_and_read_file_stay_inside_the_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn browse_host_lists_folders_outside_the_projects_root() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("app/.git")).unwrap();
+    std::fs::create_dir(outside.path().join("docs")).unwrap();
+    std::fs::write(outside.path().join("notes.txt"), "hi").unwrap();
+    let canon = vibe_core::fsutil::canonicalize(outside.path()).unwrap();
+
+    let ServerMsg::HostDirListing {
+        path,
+        parent,
+        roots,
+        entries,
+    } = c
+        .request(ClientMsg::BrowseHost {
+            path: Some(outside.path().display().to_string()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(path, canon.display().to_string());
+    assert_eq!(parent, canon.parent().map(|p| p.display().to_string()));
+    assert!(!roots.is_empty());
+    let got: Vec<_> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.is_dir, e.is_git_repo))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("app", true, true),
+            ("docs", true, false),
+            ("notes.txt", false, false)
+        ]
+    );
+
+    // A missing folder or a file is an error reply; the connection lives on.
+    let r = c
+        .request(ClientMsg::BrowseHost {
+            path: Some(outside.path().join("gone").display().to_string()),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::NotFound);
+    let r = c
+        .request(ClientMsg::BrowseHost {
+            path: Some(outside.path().join("notes.txt").display().to_string()),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    let r = c
+        .request(ClientMsg::BrowseHost { path: None })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::HostDirListing { .. }), "{r:?}");
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn file_edits_in_a_session_and_never_in_the_checkout() {
     let d = Daemon::start().await;
     let (c, _ev) = d.client().await;
