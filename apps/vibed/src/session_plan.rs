@@ -12,9 +12,19 @@
 //! change "not synced" with the error shown, and is retried (after
 //! [`RETRY`] runs out, it is dropped and the issue shows GitHub's state).
 //!
-//! Issues are re-read from GitHub when a client asks with `refresh` (the
-//! Plan tab does on opening and every few minutes) or the copy is older
-//! than [`STALE`]. Blocking (`gh` calls): run from `handle_blocking`.
+//! A plan is served from the copy at once; the issues that are due are
+//! re-read from GitHub in the background (one reader per session, all of
+//! its due issues in one `gh api graphql` call) and the plan is pushed if
+//! that changed it. Only a session none of whose issues is known yet (the
+//! first ask after the daemon starts) waits for GitHub. An issue being
+//! worked on ([`ACTIVE_EVERY`]: an Epic session's `Building` sub-issues, a
+//! plain session's open issues) is due about every minute, the rest
+//! ([`IDLE_EVERY`]) every quarter hour, and all of them when a client
+//! asks with `refresh` (the Plan tab's ↻). The Plan tab asks every minute
+//! while it is shown; changes made through the daemon are pushed anyway,
+//! the reads only catch edits made on GitHub. An issue with changes on
+//! their way is left to its writer, which reads it anyway. Blocking (`gh`
+//! calls): run from `handle_blocking`.
 //!
 //! The ticks each session makes are kept (in [`TICKS_FILE`], so a
 //! restart doesn't lose them): a session ended with its work thrown away
@@ -39,9 +49,10 @@ use vibe_proto::{IssueStage, PlanIssue, PlanTask, PlanTaskRef, SessionInfo, Sess
 
 use crate::server::Push;
 
-/// A copy of the issues older than this is read again before it is
-/// served.
-pub(crate) const STALE: Duration = Duration::from_secs(60);
+/// How often an issue being worked on is re-read from GitHub.
+pub(crate) const ACTIVE_EVERY: Duration = Duration::from_secs(60);
+/// How often the other issues (waiting, merged, closed, the epic) are.
+pub(crate) const IDLE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The Epic sessions' sub-issue stages, in the state dir.
 pub(crate) const STAGES_FILE: &str = "session-stages.json";
 /// The tasks each session ticked, in the state dir.
@@ -61,6 +72,8 @@ pub(crate) const RETRY: [Duration; 6] = [
 pub(crate) trait PlanGh: Send + Sync {
     /// The issue as it is now.
     fn get_issue(&self, project_id: &str, number: u64) -> Result<RemoteIssue, String>;
+    /// The issues as they are now, in one call (missing ones left out).
+    fn get_issues(&self, project_id: &str, numbers: &[u64]) -> Result<Vec<RemoteIssue>, String>;
     /// Replace the issue's body.
     fn edit_body(&self, project_id: &str, number: u64, body: &str) -> Result<(), String>;
 }
@@ -70,6 +83,8 @@ pub(crate) struct SessionPlans {
     gh: Arc<dyn PlanGh>,
     updates: broadcast::Sender<Push>,
     retry: Vec<Duration>,
+    /// [`ACTIVE_EVERY`] and [`IDLE_EVERY`] (shorter in tests).
+    every: (Duration, Duration),
     /// Where [`Inner::epics`] is saved (`None`: kept in memory only).
     store: Option<PathBuf>,
     /// Where [`Inner::ticks`] is saved: [`TICKS_FILE`] next to `store`.
@@ -124,7 +139,8 @@ type Key = (String, u64);
 struct Tracked {
     project_id: String,
     issues: Vec<u64>,
-    read_at: Option<Instant>,
+    /// Reads of its issues running.
+    readers: u32,
     error: Option<String>,
     /// The plan last served or pushed (`updated_at` moves only when the
     /// rest changes).
@@ -134,6 +150,8 @@ struct Tracked {
 /// One issue: GitHub's last copy and the changes on their way there.
 struct IssueState {
     remote: RemoteIssue,
+    /// When `remote` was read from GitHub.
+    read_at: Instant,
     pending: VecDeque<Op>,
     /// Its writer thread is running.
     writing: bool,
@@ -204,6 +222,7 @@ impl SessionPlans {
             gh,
             updates,
             retry,
+            every: (ACTIVE_EVERY, IDLE_EVERY),
             store,
             ticks_file,
             inner: Mutex::new(Inner {
@@ -218,36 +237,97 @@ impl SessionPlans {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The session's plan: read from GitHub first with `refresh`, the
-    /// first time, or when the copy is [`STALE`]. A failed read is the
-    /// plan's `error` (the last copy is kept).
-    pub(crate) fn get(&self, s: &SessionRef, refresh: bool) -> SessionPlan {
-        let fresh = {
+    /// The session's plan, from the copy; its issues that are due (all
+    /// with `refresh`) are read in the background and the plan pushed if
+    /// it changed. Waits for the read when none of them is known yet. A
+    /// failed read is the plan's `error` (the last copy is kept).
+    pub(crate) fn get(self: &Arc<Self>, s: &SessionRef, refresh: bool) -> SessionPlan {
+        let read = {
             let mut inner = self.lock();
             let t = inner.sessions.entry(s.id.clone()).or_insert(Tracked {
                 project_id: s.project_id.clone(),
                 issues: Vec::new(),
-                read_at: None,
+                readers: 0,
                 error: None,
                 last: None,
             });
-            let same = t.issues == s.issues;
             t.project_id = s.project_id.clone();
             t.issues = s.issues.clone();
-            same && t.read_at.is_some_and(|at| at.elapsed() < STALE)
+            let busy = t.readers > 0;
+            let due = self.due(&inner, s, refresh);
+            let wait = s
+                .issues
+                .iter()
+                .all(|n| !inner.issues.contains_key(&(s.project_id.clone(), *n)));
+            // A first read waits even when another one runs: there's
+            // nothing to answer with.
+            if due.is_empty() || (busy && !wait) {
+                None
+            } else {
+                inner.sessions.get_mut(&s.id).expect("just added").readers += 1;
+                Some((due, wait))
+            }
         };
-        if refresh || !fresh {
-            self.read(s);
+        match read {
+            Some((due, true)) => self.read(s, &due),
+            Some((due, false)) => {
+                let (me, s2) = (Arc::clone(self), s.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("plan-read".into())
+                    .spawn(move || me.read(&s2, &due));
+                if let Err(e) = spawned {
+                    let mut inner = self.lock();
+                    if let Some(t) = inner.sessions.get_mut(&s.id) {
+                        t.readers -= 1;
+                        t.error = Some(format!("Couldn't read from GitHub: {e}"));
+                    }
+                }
+            }
+            None => {}
         }
         let mut inner = self.lock();
         self.publish(&mut inner, &s.id, false)
     }
 
-    /// Read the session's issues from GitHub.
-    fn read(&self, s: &SessionRef) {
+    /// The session's issues to read now: those not known, and those whose
+    /// copy is older than their tier's [`ACTIVE_EVERY`] / [`IDLE_EVERY`]
+    /// (any with `refresh`). Issues with changes on their way are left to
+    /// their writer.
+    fn due(&self, inner: &Inner, s: &SessionRef, refresh: bool) -> Vec<u64> {
+        let epic = inner.epics.get(&s.id);
+        s.issues
+            .iter()
+            .copied()
+            .filter(|n| {
+                let Some(i) = inner.issues.get(&(s.project_id.clone(), *n)) else {
+                    return true;
+                };
+                if i.writing || !i.pending.is_empty() {
+                    return false;
+                }
+                let active = match epic {
+                    Some(e) => {
+                        i.remote.parent.is_some_and(|p| s.issues.contains(&p))
+                            && e.stages
+                                .get(n)
+                                .is_some_and(|st| st.stage == IssueStage::Building)
+                    }
+                    None => i.remote.open,
+                };
+                let every = if active { self.every.0 } else { self.every.1 };
+                // A little early (5 s a minute), so a poll every
+                // [`ACTIVE_EVERY`] doesn't just miss it.
+                refresh || i.read_at.elapsed() + every / 12 >= every
+            })
+            .collect()
+    }
+
+    /// Read issues `numbers` of the session from GitHub (one of its
+    /// readers, counted in [`Tracked::readers`]), and push the plan.
+    fn read(&self, s: &SessionRef, numbers: &[u64]) {
         let versions: Vec<Option<u64>> = {
             let inner = self.lock();
-            s.issues
+            numbers
                 .iter()
                 .map(|n| {
                     inner
@@ -257,34 +337,52 @@ impl SessionPlans {
                 })
                 .collect()
         };
-        let mut read = Vec::new();
-        let mut error = None;
-        for n in &s.issues {
-            match self.gh.get_issue(&s.project_id, *n) {
-                Ok(r) => read.push(r),
-                Err(e) => {
-                    error = Some(format!("Couldn't read #{n} from GitHub: {e}"));
-                    // Logged out, offline...: the rest would fail the same.
-                    break;
-                }
-            }
-        }
+        let started = Instant::now();
+        let result = self.gh.get_issues(&s.project_id, numbers);
         let mut inner = self.lock();
-        for (r, version) in read.into_iter().zip(versions) {
-            let key = (s.project_id.clone(), r.number);
-            match inner.issues.get_mut(&key) {
-                // A write landed meanwhile: its body is newer.
-                Some(i) if Some(i.version) != version => {}
-                Some(i) => i.remote = r,
-                None => {
-                    inner.issues.insert(key, IssueState::new(r));
+        let error = match result {
+            Ok(read) => {
+                let missing: Vec<u64> = numbers
+                    .iter()
+                    .copied()
+                    .filter(|n| !read.iter().any(|r| r.number == *n))
+                    .collect();
+                for r in read {
+                    let version = numbers
+                        .iter()
+                        .position(|n| *n == r.number)
+                        .and_then(|k| versions[k]);
+                    let key = (s.project_id.clone(), r.number);
+                    match inner.issues.get_mut(&key) {
+                        // A write landed meanwhile: its body is newer.
+                        Some(i) if Some(i.version) != version => {}
+                        Some(i) => {
+                            i.remote = r;
+                            i.read_at = started;
+                        }
+                        None => {
+                            inner.issues.insert(key, IssueState::new(r, started));
+                        }
+                    }
                 }
+                (!missing.is_empty()).then(|| {
+                    format!(
+                        "Couldn't read {} from GitHub: no such issue.",
+                        self::numbers(&missing)
+                    )
+                })
             }
-        }
+            // Logged out, offline...
+            Err(e) => Some(format!(
+                "Couldn't read {} from GitHub: {e}",
+                self::numbers(numbers)
+            )),
+        };
         if let Some(t) = inner.sessions.get_mut(&s.id) {
-            t.read_at = Some(Instant::now());
+            t.readers = t.readers.saturating_sub(1);
             t.error = error;
         }
+        self.publish(&mut inner, &s.id, true);
     }
 
     /// Tick (or untick) a task of `issue`: applied now, written to GitHub
@@ -456,7 +554,7 @@ impl SessionPlans {
                         self.lock()
                             .issues
                             .entry(key.clone())
-                            .or_insert_with(|| IssueState::new(r));
+                            .or_insert_with(|| IssueState::new(r, Instant::now()));
                     }
                     Err(e) => {
                         let what = match ticks.len() {
@@ -533,6 +631,7 @@ impl SessionPlans {
             match result {
                 Ok(remote) => {
                     state.remote = remote;
+                    state.read_at = Instant::now();
                     state.pending.pop_front();
                     state.error = None;
                     state.version += 1;
@@ -540,6 +639,7 @@ impl SessionPlans {
                 }
                 Err(Failed::Gone(remote, why)) => {
                     state.remote = *remote;
+                    state.read_at = Instant::now();
                     state.pending.pop_front();
                     state.error = Some(why);
                     state.version += 1;
@@ -604,7 +704,10 @@ impl SessionPlans {
         let t = inner.sessions.get_mut(session_id).expect("just read");
         let changed = match &t.last {
             Some(last) => {
-                last.items != plan.items || last.error != plan.error || last.epic != plan.epic
+                last.items != plan.items
+                    || last.error != plan.error
+                    || last.epic != plan.epic
+                    || last.reading != plan.reading
             }
             None => true,
         };
@@ -641,7 +744,7 @@ impl SessionPlans {
 
     /// Set where sub-issue `issue` of an Epic session stands; pushed.
     pub(crate) fn set_stage(
-        &self,
+        self: &Arc<Self>,
         s: &SessionRef,
         issue: u64,
         stage: IssueStage,
@@ -695,9 +798,10 @@ impl SessionPlans {
 }
 
 impl IssueState {
-    fn new(remote: RemoteIssue) -> Self {
+    fn new(remote: RemoteIssue, read_at: Instant) -> Self {
         Self {
             remote,
+            read_at,
             pending: VecDeque::new(),
             writing: false,
             error: None,
@@ -800,6 +904,7 @@ fn build(
         updated_at: 0,
         error: t.error.clone(),
         epic: epic.is_some(),
+        reading: t.readers > 0,
     }
 }
 
@@ -945,6 +1050,12 @@ impl PlanGh for ServerGh {
             .map_err(|e| e.to_string())
     }
 
+    fn get_issues(&self, project_id: &str, numbers: &[u64]) -> Result<Vec<RemoteIssue>, String> {
+        crate::issues::client_in(&self.projects, self.sessions.agent_path(), project_id)
+            .and_then(|gh| gh.get_issues(numbers))
+            .map_err(|e| e.to_string())
+    }
+
     fn edit_body(&self, project_id: &str, number: u64, body: &str) -> Result<(), String> {
         crate::issues::client_in(&self.projects, self.sessions.agent_path(), project_id)
             .and_then(|gh| gh.edit_body(number, body))
@@ -964,40 +1075,62 @@ mod tests {
 
     const T: Duration = Duration::from_secs(10);
 
-    /// A fake gh keeping each issue's JSON in `<dir>/issue-<n>.json`: GET
-    /// prints it; PATCH (body only) logs the input and rewrites the file
-    /// with the new body. A file `<dir>/fail` makes calls fail (one call
-    /// per line in it, removed as used).
+    /// A fake gh keeping each issue's JSON in `<dir>/issue-<n>.json` (and
+    /// as GraphQL has it in `gql-<n>.json`): GET prints it (logged `GET
+    /// <n>`); `api graphql` answers with those its query asks for (logged
+    /// `GRAPHQL <n>...`); PATCH (body only) logs the input and rewrites the
+    /// files with the new body. A file `<dir>/fail` makes calls fail (one
+    /// call per line in it, removed as used); with `<dir>/slow` each call
+    /// takes a second.
     fn fake_gh(dir: &Path) -> PathBuf {
         let gh = dir.join("gh");
         let script = format!(
             r#"#!/bin/sh
 D="{dir}"
-M=GET; E=""; IN=""
+M=GET; E=""; IN=""; G=""; Q=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -X) M="$2"; shift ;;
     -H|--hostname) shift ;;
     --input) IN=1; shift ;;
+    -f) case "$2" in query=*) Q="${{2#query=}}" ;; esac; shift ;;
+    graphql) G=1 ;;
     repos/*) E="$1" ;;
   esac
   shift
 done
+[ -f "$D/slow" ] && sleep 1
 if [ -s "$D/fail" ]; then
   tail -n +2 "$D/fail" > "$D/fail.new"; mv "$D/fail.new" "$D/fail"
   echo "gh: Service Unavailable (HTTP 503)" >&2; exit 1
+fi
+if [ -n "$G" ]; then
+  NS=$(printf '%s' "$Q" | grep -oE 'issue\(number: [0-9]+\)' | grep -oE '[0-9]+')
+  echo "GRAPHQL" $NS >> "$D/log"
+  MISS=""; SEP=""
+  printf '{{"data":{{"repository":{{'
+  for N in $NS; do
+    printf '%s"i%s":' "$SEP" "$N"; SEP=","
+    if [ -f "$D/gql-$N.json" ]; then cat "$D/gql-$N.json"; else printf null; MISS=1; fi
+  done
+  printf '}}}}}}\n'
+  [ -z "$MISS" ] || {{ echo "gh: Could not resolve to an Issue" >&2; exit 1; }}
+  exit 0
 fi
 N=${{E##*/}}
 F="$D/issue-$N.json"
 [ -f "$F" ] || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }}
 case "$M" in
-  GET) cat "$F" ;;
+  GET) echo "GET $N" >> "$D/log"; cat "$F" ;;
   PATCH)
     cat > "$D/patch"
     {{ echo "PATCH $N"; cat "$D/patch"; echo; }} >> "$D/log"
     cat "$D/head-$N" > "$F"
     printf ',' >> "$F"
     tail -c +2 "$D/patch" >> "$F"
+    cat "$D/gqlhead-$N" > "$D/gql-$N.json"
+    printf ',' >> "$D/gql-$N.json"
+    tail -c +2 "$D/patch" >> "$D/gql-$N.json"
     echo '{{}}' ;;
 esac
 "#,
@@ -1021,9 +1154,34 @@ esac
 
         /// Put issue `n` on the fake GitHub.
         fn issue(&self, n: u64, title: &str, parent: Option<u64>, body: &str) {
+            self.issue_in(n, title, parent, body, true);
+        }
+
+        /// [`Self::issue`], open or closed.
+        fn issue_in(&self, n: u64, title: &str, parent: Option<u64>, body: &str, open: bool) {
+            let url = format!("https://github.com/o/r/issues/{n}");
+            let gql = serde_json::json!({
+                "number": n, "databaseId": 9000 + n, "title": title,
+                "state": if open { "OPEN" } else { "CLOSED" }, "url": url,
+                "labels": {"nodes": []}, "updatedAt": "t",
+                "parent": parent.map(|p| serde_json::json!({"number": p})),
+            })
+            .to_string();
+            fs::write(
+                self.dir.path().join(format!("gqlhead-{n}")),
+                &gql[..gql.len() - 1],
+            )
+            .unwrap();
+            let mut gql: serde_json::Value = serde_json::from_str(&gql).unwrap();
+            gql["body"] = body.into();
+            fs::write(
+                self.dir.path().join(format!("gql-{n}.json")),
+                gql.to_string(),
+            )
+            .unwrap();
             let mut head = serde_json::json!({
-                "number": n, "id": 9000 + n, "title": title, "state": "open",
-                "html_url": format!("https://github.com/o/r/issues/{n}"),
+                "number": n, "id": 9000 + n, "title": title,
+                "state": if open { "open" } else { "closed" }, "html_url": url,
             });
             if let Some(p) = parent {
                 head["parent_issue_url"] =
@@ -1057,6 +1215,26 @@ esac
         fn log(&self) -> String {
             fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
         }
+
+        /// The issues each GitHub read asked for, since the last call.
+        fn reads(&self) -> Vec<String> {
+            let path = self.dir.path().join("log");
+            let log = fs::read_to_string(&path).unwrap_or_default();
+            let _ = fs::remove_file(&path);
+            log.lines()
+                .filter(|l| l.starts_with("GRAPHQL") || l.starts_with("GET"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn slow(&self, slow: bool) {
+            let path = self.dir.path().join("slow");
+            if slow {
+                fs::write(path, "").unwrap();
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     impl PlanGh for Fake {
@@ -1064,9 +1242,21 @@ esac
             self.gh.get_issue(number).map_err(|e| e.to_string())
         }
 
+        fn get_issues(&self, _: &str, numbers: &[u64]) -> Result<Vec<RemoteIssue>, String> {
+            self.gh.get_issues(numbers).map_err(|e| e.to_string())
+        }
+
         fn edit_body(&self, _: &str, number: u64, body: &str) -> Result<(), String> {
             self.gh.edit_body(number, body).map_err(|e| e.to_string())
         }
+    }
+
+    /// [`plans`] with issues being worked on due after `active`, the rest
+    /// after an hour.
+    fn quick(fake: &Arc<Fake>, active: Duration) -> (Arc<SessionPlans>, broadcast::Receiver<Push>) {
+        let (mut p, rx) = plans(fake);
+        Arc::get_mut(&mut p).unwrap().every = (active, Duration::from_secs(3600));
+        (p, rx)
     }
 
     fn plans(fake: &Arc<Fake>) -> (Arc<SessionPlans>, broadcast::Receiver<Push>) {
@@ -1115,6 +1305,11 @@ esac
                 Err(e) => panic!("{e}"),
             }
         }
+    }
+
+    /// Forget what was pushed so far.
+    fn drain(rx: &mut broadcast::Receiver<Push>) {
+        while rx.try_recv().is_ok() {}
     }
 
     fn texts(tasks: &[PlanTask]) -> Vec<(&str, bool)> {
@@ -1169,8 +1364,11 @@ esac
         // Applied at once, not synced yet.
         let t = &plan.items[0].tasks[1];
         assert!(t.done && !t.synced, "{t:?}");
-        let synced = pushed(&mut rx, |p| p.items[0].tasks[1].synced);
-        assert!(synced.items[0].tasks[1].done);
+        // (The first read was pushed too.)
+        let synced = pushed(&mut rx, |p| {
+            p.items[0].tasks[1].synced && p.items[0].tasks[1].done
+        });
+        assert_eq!(synced.items[0].sync_error, None);
         assert_eq!(
             fake.body(12),
             BODY.replace("  - [ ] One a", "  - [x] One a")
@@ -1319,7 +1517,7 @@ esac
     fn refresh_reads_edits_made_on_github() {
         let fake = Arc::new(Fake::new());
         fake.issue(12, "Child", None, BODY);
-        let (p, _rx) = plans(&fake);
+        let (p, mut rx) = plans(&fake);
         let s = session(&[12]);
         assert!(!p.get(&s, false).items[0].tasks[0].done);
         fake.issue(
@@ -1330,14 +1528,124 @@ esac
         );
         // A recent copy is served without refresh.
         assert_eq!(p.get(&s, false).items[0].title, "Child");
-        let plan = p.get(&s, true);
-        assert_eq!(plan.items[0].title, "Renamed");
+        p.get(&s, true);
+        let plan = pushed(&mut rx, |p| p.items[0].title == "Renamed");
+        assert!(!plan.reading);
         assert!(plan.items[0].tasks[0].done);
-        // A failed read keeps the copy and says why.
-        fake.fail_next(1);
-        let plan = p.get(&s, true);
+        // A failed read keeps the copy and says why (GraphQL failing, then
+        // the REST read it falls back to).
+        fake.fail_next(2);
+        p.get(&s, true);
+        let plan = pushed(&mut rx, |p| p.error.is_some());
         assert!(plan.error.as_ref().unwrap().contains("Couldn't read #12"));
         assert_eq!(plan.items.len(), 1);
+        // A missing issue too.
+        let plan = p.get(&session(&[12, 99]), false);
+        assert_eq!(plan.items.len(), 1);
+        let plan = pushed(&mut rx, |p| {
+            p.error.as_ref().is_some_and(|e| e.contains("#99"))
+        });
+        assert!(plan.error.as_ref().unwrap().contains("#99"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_refresh_answers_at_once_and_pushes_what_changed() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        let (p, mut rx) = plans(&fake);
+        let s = session(&[12]);
+        // The very first read waits for GitHub.
+        fake.slow(true);
+        let started = Instant::now();
+        let first = p.get(&s, false);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!((first.items.len(), first.reading), (1, false));
+        fake.reads();
+
+        fake.issue(12, "Renamed", None, BODY);
+        let started = Instant::now();
+        let plan = p.get(&s, true);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(plan.reading);
+        assert_eq!(plan.items[0].title, "Child", "the copy, at once");
+        // One reader at a time.
+        assert!(p.get(&s, true).reading);
+        let plan = pushed(&mut rx, |p| p.items[0].title == "Renamed");
+        assert!(!plan.reading);
+        assert_eq!(fake.reads(), ["GRAPHQL 12"]);
+        // Nothing changed on GitHub: just the end of the read is pushed.
+        fake.slow(false);
+        p.get(&s, true);
+        let again = pushed(&mut rx, |p| !p.reading);
+        assert_eq!(again.items, plan.items);
+    }
+
+    #[test]
+    fn one_github_call_reads_every_issue() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(10, "Epic", None, "- [ ] e");
+        fake.issue(11, "One", Some(10), "- [ ] a");
+        fake.issue(12, "Two", Some(10), "- [ ] b");
+        let (p, _rx) = plans(&fake);
+        let plan = p.get(&session(&[11, 12, 10]), false);
+        assert_eq!(plan.items.len(), 3);
+        assert_eq!(fake.reads(), ["GRAPHQL 11 12 10"]);
+    }
+
+    #[test]
+    fn issues_being_worked_on_are_read_more_often() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Open", None, BODY);
+        fake.issue_in(13, "Closed", None, BODY, false);
+        let (p, mut rx) = quick(&fake, Duration::from_millis(300));
+        let s = session(&[12, 13]);
+        p.get(&s, false);
+        assert_eq!(fake.reads(), ["GRAPHQL 12 13"]);
+        // Not due yet.
+        assert!(!p.get(&s, false).reading);
+        std::thread::sleep(Duration::from_millis(400));
+        drain(&mut rx);
+        // A plain session: its open issues are active, closed ones idle.
+        assert!(p.get(&s, false).reading);
+        pushed(&mut rx, |p| !p.reading);
+        assert_eq!(fake.reads(), ["GRAPHQL 12"]);
+        // ↻ reads them all.
+        drain(&mut rx);
+        p.get(&s, true);
+        pushed(&mut rx, |p| !p.reading);
+        assert_eq!(fake.reads(), ["GRAPHQL 12 13"]);
+
+        // An Epic session: its Building sub-issues only.
+        fake.issue(10, "Epic", None, "- [ ] e");
+        fake.issue(11, "Built", Some(10), "- [ ] a");
+        fake.issue(14, "Waiting", Some(10), "- [ ] b");
+        fake.issue(15, "Merged", Some(10), "- [ ] c");
+        let e = named("e", &[11, 14, 15, 10]);
+        p.mark_epic("e");
+        p.get(&e, false);
+        p.set_stage(&e, 11, IssueStage::Building, None).unwrap();
+        p.set_stage(&e, 15, IssueStage::Merged, None).unwrap();
+        fake.reads();
+        std::thread::sleep(Duration::from_millis(400));
+        drain(&mut rx);
+        p.get(&e, false);
+        pushed(&mut rx, |p| p.session_id == "e" && !p.reading);
+        assert_eq!(fake.reads(), ["GRAPHQL 11"]);
+
+        // An issue with a change on its way is left to its writer.
+        p.lock()
+            .issues
+            .get_mut(&("p".into(), 14))
+            .unwrap()
+            .pending
+            .push_back(Op::Add {
+                text: "x".into(),
+                done: false,
+            });
+        drain(&mut rx);
+        p.get(&e, true);
+        pushed(&mut rx, |p| p.session_id == "e" && !p.reading);
+        assert_eq!(fake.reads(), ["GRAPHQL 11 15 10"]);
     }
 
     #[test]
