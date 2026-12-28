@@ -887,6 +887,46 @@ fn unity_plugin_loads() {
             );
         }
     }
+    // The Hub: Windows asks the script where it is (the registry), macOS
+    // and Linux look at its install path. The winget installs go through
+    // the script, which counts "already installed" as done.
+    let hub = &m.requires[5];
+    assert_eq!(
+        hub.checks(),
+        [
+            Check::Command(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    "scripts/unity.ps1",
+                    "hub-check"
+                ]
+                .map(String::from)
+                .to_vec()
+            ),
+            Check::Path("/Applications/Unity Hub.app".into()),
+            Check::Path("/opt/unityhub/unityhub".into()),
+        ]
+    );
+    for (r, install) in [
+        (&m.requires[0], "cli-install"),
+        (&m.requires[4], "lfs-install"),
+        (hub, "hub-install"),
+    ] {
+        assert_eq!(
+            r.install.for_os("windows"),
+            Some(format!("& ./scripts/unity.ps1 {install}").as_str()),
+            "{}",
+            r.id
+        );
+    }
+    let ps1 = fs::read_to_string(unity.dir.join("scripts/unity.ps1")).unwrap();
+    for cmd in ["hub-check", "hub-install", "cli-install", "lfs-install"] {
+        assert!(ps1.contains(&format!("'{cmd}' {{")), "unity.ps1 {cmd}");
+    }
     for t in ["templates/unity.gitignore", "templates/unity.gitattributes"] {
         assert!(unity.dir.join(t).is_file(), "{t}");
     }
