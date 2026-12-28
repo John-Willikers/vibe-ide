@@ -153,17 +153,35 @@ pub enum Nav {
     Block,
 }
 
-/// The navigation rule. A `data:` URL is allowed only while our own load
-/// is pending ([`NavGate::expect_load`]): the first navigation allowed
-/// after that ends it, so a page can't navigate to a `data:` document of
-/// its own (`location.href = "data:text/html,<script>…"`) and escape the
-/// CSP.
-#[derive(Debug, Default)]
+/// The navigation rule. WebView2 loads our HTML string as a `data:` URL,
+/// WebKit as `about:blank`. So a `data:` URL is allowed only where the
+/// engine loads ours that way, and only while that load is pending
+/// ([`NavGate::expect_load`]): a page can't navigate to a `data:` document
+/// of its own (`location.href = "data:text/html,<script>…"`) and escape the
+/// CSP. `about:blank` (WebView2 may report one before our load) doesn't end
+/// the pending load.
+#[derive(Debug)]
 pub struct NavGate {
     own_load: std::cell::Cell<bool>,
+    /// The engine loads our page as a `data:` URL (WebView2).
+    data_loads: bool,
+}
+
+impl Default for NavGate {
+    fn default() -> Self {
+        Self::for_engine(cfg!(windows))
+    }
 }
 
 impl NavGate {
+    /// A gate for an engine that loads our page as a `data:` URL or not.
+    pub fn for_engine(data_loads: bool) -> Self {
+        Self {
+            own_load: std::cell::Cell::new(false),
+            data_loads,
+        }
+    }
+
     /// We are about to load a page (build, [`HtmlView::set_html`]).
     pub fn expect_load(&self) {
         self.own_load.set(true);
@@ -171,7 +189,7 @@ impl NavGate {
 
     /// The rule for a navigation to `url`.
     pub fn decide(&self, url: &str) -> Nav {
-        let nav = match scheme(url).as_str() {
+        match scheme(url).as_str() {
             "about" => {
                 let page = url.split_once('#').map_or(url, |(p, _)| p);
                 if page.eq_ignore_ascii_case("about:blank") {
@@ -180,14 +198,10 @@ impl NavGate {
                     Nav::Block
                 }
             }
-            "data" if self.own_load.get() => Nav::Allow,
+            "data" if self.data_loads && self.own_load.replace(false) => Nav::Allow,
             "http" | "https" | "mailto" => Nav::External,
             _ => Nav::Block,
-        };
-        if nav == Nav::Allow {
-            self.own_load.set(false);
         }
-        nav
     }
 }
 
@@ -195,6 +209,15 @@ impl NavGate {
 /// `window.open`) goes to the system browser: web and mail links only.
 pub fn opens_externally(url: &str) -> bool {
     matches!(scheme(url).as_str(), "http" | "https" | "mailto")
+}
+
+/// `url` for the log: a `data:` URL holds the whole page, so only its start.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+fn short_url(url: &str) -> String {
+    match url.char_indices().nth(80) {
+        Some((at, _)) => format!("{}… ({} bytes)", &url[..at], url.len()),
+        None => url.to_string(),
+    }
 }
 
 /// `url`'s scheme, lowercased ("" without one).
@@ -463,7 +486,16 @@ impl Render for HtmlView {
                 });
             }));
         }
-        let covered = self.covered || layers || window_covered(window, cx);
+        // What covers the page (named for the log), if anything.
+        let covered_by = if self.covered {
+            Some("its owner's overlay")
+        } else if layers {
+            Some("a toast or dialog")
+        } else if window_covered(window, cx) {
+            Some("an app overlay")
+        } else {
+            None
+        };
         let theme = cx.theme();
         let base = div()
             .id("html-view")
@@ -473,10 +505,10 @@ impl Render for HtmlView {
             .bg(theme.background);
         #[cfg(feature = "webview")]
         if let Some(web) = &self.web {
-            web.set_shown(!covered, cx);
+            web.set_shown(covered_by, cx);
             return base.child(web.element()).into_any_element();
         }
-        let _ = covered;
+        let _ = covered_by;
         let reason = self.unavailable.clone().unwrap_or_default();
         let error = self.open_error.clone();
         base.flex()
@@ -528,7 +560,7 @@ mod native {
     use gpui_component::ActiveTheme;
     use gpui_webview::{WebView, WebViewHandle};
 
-    use super::{HtmlView, Nav, NavGate, opens_externally};
+    use super::{HtmlView, Nav, NavGate, opens_externally, short_url};
 
     pub(super) struct Native {
         web: Entity<WebView>,
@@ -561,13 +593,16 @@ mod native {
                 .with_devtools(cfg!(debug_assertions))
                 .with_background_color((byte(bg.r), byte(bg.g), byte(bg.b), 255))
                 .with_navigation_handler(move |url| match handler_gate.decide(&url) {
-                    Nav::Allow => true,
+                    Nav::Allow => {
+                        log::info!("html view: loading {}", short_url(&url));
+                        true
+                    }
                     Nav::External => {
                         let _ = tx.try_send(url);
                         false
                     }
                     Nav::Block => {
-                        log::info!("html view: blocked navigation to {url}");
+                        log::info!("html view: blocked navigation to {}", short_url(&url));
                         false
                     }
                 })
@@ -579,6 +614,7 @@ mod native {
                     wry::NewWindowResponse::Deny
                 });
             let web = WebView::build(builder, window, cx)?;
+            log::info!("html view: webview built ({} byte page)", page.len());
             let handle = Rc::new(web.handle());
             let web = cx.new(|_| web);
             let links = cx.spawn(async move |_, cx| {
@@ -603,9 +639,15 @@ mod native {
             }
         }
 
-        /// Show or hide the native view (a no-op when it already is).
-        pub(super) fn set_shown(&self, shown: bool, cx: &mut App) {
+        /// Show the native view, or hide it while `covered_by` something
+        /// (a no-op when it already is).
+        pub(super) fn set_shown(&self, covered_by: Option<&str>, cx: &mut App) {
+            let shown = covered_by.is_none();
             if self.web.read(cx).visible() != shown {
+                match covered_by {
+                    None => log::info!("html view: shown"),
+                    Some(by) => log::info!("html view: hidden under {by}"),
+                }
                 self.web
                     .update(cx, |w, _| if shown { w.show() } else { w.hide() });
             }
@@ -865,11 +907,13 @@ mod tests {
 
     #[test]
     fn only_our_own_load_may_be_a_data_url() {
-        let gate = NavGate::default();
         // WebView2 loads the HTML string as a data: URL.
+        let gate = NavGate::for_engine(true);
         gate.expect_load();
+        // An about:blank first doesn't use up the pending load.
+        assert_eq!(gate.decide("about:blank"), Nav::Allow);
         assert_eq!(
-            gate.decide("data:text/html;charset=utf-8,<p>page"),
+            gate.decide("data:text/html;charset=utf-8;base64,PHA+"),
             Nav::Allow
         );
         // A data: document the page opens later has no CSP: blocked.
@@ -878,15 +922,16 @@ mod tests {
             Nav::Block
         );
         assert_eq!(gate.decide("DATA:text/html,x"), Nav::Block);
-        // WebKit loads it as about:blank, which ends the pending load too.
-        gate.expect_load();
-        assert_eq!(gate.decide("about:blank"), Nav::Allow);
-        assert_eq!(gate.decide("data:text/html,x"), Nav::Block);
         // A blocked or external navigation doesn't end it.
         gate.expect_load();
         assert_eq!(gate.decide("https://example.com/"), Nav::External);
         assert_eq!(gate.decide("javascript:x()"), Nav::Block);
         assert_eq!(gate.decide("data:text/html,page"), Nav::Allow);
+        // WebKit loads it as about:blank: data: is never ours there.
+        let gate = NavGate::for_engine(false);
+        gate.expect_load();
+        assert_eq!(gate.decide("about:blank"), Nav::Allow);
+        assert_eq!(gate.decide("data:text/html,x"), Nav::Block);
     }
 
     #[test]

@@ -188,6 +188,20 @@ pub fn answer_as_page_default(editing: Option<&Job>) -> bool {
     }
 }
 
+/// The run history dialog's size in a `w` × `h` window: the card's width
+/// and the height of its runs / output row. It fills the window but a
+/// margin (so pages get room to read without scrolling sideways), and
+/// never shrinks below the old fixed 980 × 440.
+pub fn history_size(w: f32, h: f32) -> (f32, f32) {
+    /// Around the card, on each side.
+    const MARGIN: f32 = 32.;
+    /// The card's padding, title, prompt box, footer and gaps.
+    const CHROME: f32 = 260.;
+    let card_w = (w - 2. * MARGIN).max(980.);
+    let body_h = (h - 2. * MARGIN - CHROME).max(440.);
+    (card_w, body_h)
+}
+
 /// The toast for a finished run of `schedule`: "Schedule “Nightly”
 /// succeeded in 4s" and whether it went well. `None` for a skipped run
 /// (nothing ran), and for a timer run that succeeded on an every-N-minutes
@@ -889,6 +903,13 @@ mod tests {
         r.output = "  \n".into();
         assert!(!shows_page(&r));
         assert_eq!(run_preview(&r, 4), (Vec::<String>::new(), false));
+    }
+
+    #[test]
+    fn the_history_fills_the_window_but_never_shrinks() {
+        assert_eq!(history_size(1920., 1080.), (1856., 756.));
+        // Small windows keep the old size.
+        assert_eq!(history_size(800., 600.), (980., 440.));
     }
 
     #[test]

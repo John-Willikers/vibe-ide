@@ -700,7 +700,11 @@ impl SchedulesView {
     /// Load the selected run's page into the history's [`HtmlView`] (made
     /// on first use) when it is an `Html` run and the page isn't already
     /// it, in the current theme.
-    fn sync_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Load the selected run's page into the history's [`HtmlView`]. The
+    /// view itself is made only with `build`, outside rendering: WebView2
+    /// pumps window messages while it starts, which mustn't happen in the
+    /// middle of a frame.
+    fn sync_page(&mut self, build: bool, window: &mut Window, cx: &mut Context<Self>) {
         let theme = crate::html_view::theme_from(cx.theme());
         let Some(h) = &mut self.history else {
             return;
@@ -726,7 +730,14 @@ impl SchedulesView {
             // Not made in Source mode, where it wouldn't be drawn (and
             // so never placed). Source is only reachable from a page.
             None if h.source => return,
-            None => h.page = Some(cx.new(|cx| HtmlView::new(&page, window, cx))),
+            None if build => h.page = Some(cx.new(|cx| HtmlView::new(&page, window, cx))),
+            None => {
+                cx.defer_in(window, |this, window, cx| {
+                    this.sync_page(true, window, cx);
+                    cx.notify();
+                });
+                return;
+            }
         }
         h.page_of = Some((fragment, theme));
     }
@@ -746,20 +757,27 @@ impl SchedulesView {
         {
             return Some(self.render_confirm_delete(&info, cx));
         }
-        self.sync_page(window, cx);
+        self.sync_page(false, window, cx);
         let h = self.history.as_ref()?;
         let info = self
             .list
             .iter()
             .find(|i| i.schedule.id == h.schedule_id)?
             .clone();
-        Some(self.render_history(h, &info, cx))
+        let size = rules::history_size(
+            f32::from(window.viewport_size().width),
+            f32::from(window.viewport_size().height),
+        );
+        Some(self.render_history(h, &info, size, cx))
     }
 
+    /// `size`: the card's width and its runs / output row's height
+    /// ([`rules::history_size`]).
     fn render_history(
         &self,
         h: &History,
         info: &ScheduleInfo,
+        (card_w, body_h): (f32, f32),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = h
@@ -948,7 +966,7 @@ impl SchedulesView {
                 .child(output)
                 .into_any_element(),
         };
-        let card = modal::card(980., s.name.clone(), Some(what.join(" · ").into()), cx)
+        let card = modal::card(card_w, s.name.clone(), Some(what.join(" · ").into()), cx)
             .id("schedule-history")
             .track_focus(&self.focus)
             .child(
@@ -965,13 +983,14 @@ impl SchedulesView {
             )
             .child(
                 h_flex()
-                    .h(px(440.))
+                    .h(px(body_h))
                     .gap_3()
                     .items_start()
                     .child(
                         div()
                             .id("schedule-history-runs")
-                            .w(px(280.))
+                            .w(px(240.))
+                            .flex_shrink_0()
                             .h_full()
                             .overflow_y_scroll()
                             .child(runs_col),
