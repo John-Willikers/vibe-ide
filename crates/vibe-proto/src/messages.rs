@@ -1843,6 +1843,11 @@ pub struct SessionPlan {
     /// [`PlanIssue::stage`] set by the coordinator.
     #[serde(default)]
     pub epic: bool,
+    /// Its issues are being read from GitHub in the background (protocol
+    /// 51): the items are the last copy, an update is pushed if they
+    /// change.
+    #[serde(default)]
+    pub reading: bool,
 }
 
 /// One issue of a [`SessionPlan`].

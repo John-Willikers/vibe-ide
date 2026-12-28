@@ -1592,6 +1592,7 @@ fn server_samples() -> Vec<ServerMsg> {
         updated_at: 1_700_000_000,
         error: None,
         epic: true,
+        reading: true,
     };
     v.push(ServerMsg::SessionPlan(Box::new(plan.clone())));
     v.push(ServerMsg::SessionPlanChanged(Box::new(plan)));
@@ -2535,8 +2536,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_50() {
-    assert_eq!(PROTOCOL_VERSION, 50);
+fn protocol_version_is_51() {
+    assert_eq!(PROTOCOL_VERSION, 51);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
@@ -2668,6 +2669,19 @@ fn claude_prompt_html_and_run_format_defaults() {
     assert!(text.contains("\"format\":\"Html\""), "{text}");
     assert_eq!(serde_json::from_str::<ScheduleRun>(&text).unwrap(), html);
     assert_eq!(OutputFormat::default(), OutputFormat::Text);
+}
+
+#[test]
+fn session_plan_reading_defaults_to_false() {
+    let old = r#"{"session_id": "s", "items": [], "updated_at": 0, "error": null, "epic": true}"#;
+    let plan = serde_json::from_str::<SessionPlan>(old).unwrap();
+    assert!(plan.epic && !plan.reading);
+    let reading = SessionPlan {
+        reading: true,
+        ..plan
+    };
+    let bytes = postcard::to_stdvec(&reading).unwrap();
+    assert_eq!(postcard::from_bytes::<SessionPlan>(&bytes).unwrap(), reading);
 }
 
 #[test]

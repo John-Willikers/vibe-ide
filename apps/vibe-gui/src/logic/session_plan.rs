@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use vibe_proto::{IssueStage, PlanIssue, PlanTask, SessionPlan};
 
-/// While the tab is open, the issues are re-read from GitHub this often
-/// (so edits made on github.com show up).
-pub const REFRESH_EVERY: Duration = Duration::from_secs(3 * 60);
+/// While the tab is shown, the plan is asked for this often: the daemon
+/// re-reads the issues that are due from GitHub (so edits made on
+/// github.com show up), the ones being worked on about this often.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// How long a flipped row stays highlighted.
 pub const FLASH: Duration = Duration::from_millis(1600);
 
@@ -251,6 +252,7 @@ mod tests {
             updated_at: 1,
             error: None,
             epic: false,
+            reading: false,
         }
     }
 

@@ -116,6 +116,13 @@ pub struct Workspace {
     /// One lazily loaded tree per scope.
     trees: HashMap<FileScope, ExplorerTree>,
     session_views: HashMap<String, Entity<SessionView>>,
+    /// Each session's Plan tab once opened, kept so reopening it draws the
+    /// last plan at once (dropped when the session goes).
+    plan_views: HashMap<String, Entity<crate::plan_tab::PlanTabView>>,
+    /// Asks the shown Plan tab for its plan every
+    /// [`REFRESH_EVERY`](crate::logic::session_plan::REFRESH_EVERY)
+    /// (started with the first Plan tab).
+    plan_poll: Option<Task<()>>,
     /// The project's Run view (its main checkout, no session), made the
     /// first time it is needed (see [`Self::project_run_view`]).
     project_run: Option<Entity<RunView>>,
@@ -262,6 +269,8 @@ impl Workspace {
             pending_open: None,
             trees: HashMap::new(),
             session_views: HashMap::new(),
+            plan_views: HashMap::new(),
+            plan_poll: None,
             project_run: None,
             dialog: None,
             next_dialog_id: 0,
@@ -337,6 +346,10 @@ impl Workspace {
         for v in self.session_views.values() {
             v.update(cx, |v, cx| v.set_backend(cx));
         }
+        for v in self.plan_views.values() {
+            let b = self.backend.clone();
+            v.update(cx, |v, cx| v.set_backend(b, cx));
+        }
         if let Some(r) = &self.project_run {
             r.update(cx, |r, cx| r.set_backend(cx));
         }
@@ -402,7 +415,7 @@ impl Workspace {
         // Inbox, plans, issues and the planner chats.
         self.plan.update(cx, |p, cx| p.on_server_msgs(msgs, cx));
         self.issues.update(cx, |v, cx| v.on_server_msgs(msgs, cx));
-        if let Center::Plan(v) = &self.center {
+        for v in self.plan_views.values() {
             v.update(cx, |v, cx| v.on_server_msgs(msgs, cx));
         }
         for msg in msgs {
@@ -683,6 +696,7 @@ impl Workspace {
 
     fn forget_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.session_views.remove(id);
+        self.plan_views.remove(id);
         self.known_prs.remove(id);
         if self
             .merge_panel
