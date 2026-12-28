@@ -25,11 +25,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vibe_git::{CliGit, GitBackend, GitError, NETWORK_TIMEOUT};
+use vibe_proto::SessionInfo;
 use vibe_proto::redact::{RedactCtx, redact};
+
+use crate::server::State;
 
 /// Transcripts (main thread plus subagents) bigger than this are skipped.
 pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 25 * 1024 * 1024;
@@ -227,6 +231,113 @@ pub(crate) fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// `refs/vibe/transcripts/<branch>/<session_id>`.
+pub(crate) fn ref_name(branch: &str, session_id: &str) -> String {
+    format!("{REF_PREFIX}/{branch}/{session_id}")
+}
+
+/// What to share and where.
+pub(crate) struct Share<'a> {
+    /// Where git runs (the session's worktree).
+    pub dir: &'a Path,
+    pub remote: &'a str,
+    pub transcript: &'a Path,
+    pub meta: SharedTranscriptMeta,
+    pub ctx: &'a RedactCtx,
+    pub timeout: Duration,
+}
+
+/// Bundle the transcript and push it as a new commit on its ref (parent:
+/// the local copy of the ref, the last one shared from here). When the
+/// remote has moved on (shared from another clone), its ref is fetched and
+/// the push retried once on top of it. Returns the ref name.
+pub(crate) fn share(git: &impl GitBackend, s: &Share<'_>) -> Result<String, String> {
+    let refname = ref_name(&s.meta.branch, &s.meta.session_id);
+    let bundle = build_bundle(s.transcript, &s.meta, s.ctx).map_err(|e| e.to_string())?;
+    let message = format!("vibe: transcript of session {}", s.meta.session_id);
+    let push = || -> Result<String, GitError> {
+        let parent = git.rev_parse(s.dir, &refname).ok();
+        let commit = git.write_commit(s.dir, &bundle.files, parent.as_deref(), &message)?;
+        git.push_ref(s.dir, s.remote, &commit, &refname, s.timeout)?;
+        git.update_ref(s.dir, &refname, &commit)?;
+        Ok(commit)
+    };
+    let pushed = push().or_else(|first| {
+        // Mirror the remote's refs of this branch over the local ones.
+        let prefix = format!("{REF_PREFIX}/{}", s.meta.branch);
+        if git
+            .fetch_refs(s.dir, s.remote, &prefix, &prefix, s.timeout)
+            .is_err()
+        {
+            return Err(first);
+        }
+        push()
+    });
+    pushed.map(|_| refname).map_err(|e| e.to_string())
+}
+
+/// The git `user.name` in `dir` (empty when unset).
+fn git_user_name(dir: &Path) -> String {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--get", "user.name"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// After a successful push of `branch` for `session`: share its transcript
+/// if the project has sharing on. `None` when it's off; otherwise a
+/// sentence for the merge result ("Shared..." or why it wasn't). Never
+/// fails the merge.
+pub(crate) fn share_after_push(
+    state: &State,
+    session: &SessionInfo,
+    worktree: &Path,
+    remote: &str,
+    branch: &str,
+) -> Option<String> {
+    if !state.projects.share_transcripts(&session.project_id) {
+        return None;
+    }
+    let not_shared = |why: &str| Some(format!("The Claude conversation was not shared: {why}."));
+    let Some(transcript) = state.sessions.find_transcript(&session.id) else {
+        return not_shared(&Skip::Missing.to_string());
+    };
+    let meta = SharedTranscriptMeta {
+        session_id: session.id.clone(),
+        branch: branch.to_string(),
+        author: git_user_name(worktree),
+        title: session.title.clone(),
+        vibe_version: crate::vibe_build_info().semver(),
+        shared_at: now(),
+        cwd: session.worktree_path.clone(),
+    };
+    let ctx = RedactCtx::current();
+    let share_req = Share {
+        dir: worktree,
+        remote,
+        transcript: &transcript,
+        meta,
+        ctx: &ctx,
+        timeout: NETWORK_TIMEOUT,
+    };
+    match share(&CliGit, &share_req) {
+        Ok(_) => Some("Shared the Claude conversation with the team (redacted).".to_string()),
+        Err(e) => {
+            eprintln!(
+                "vibed: transcript of session {} not shared: {e}",
+                session.id
+            );
+            not_shared(&e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +477,88 @@ mod tests {
         let err = build_bundle(&path, &meta(), &ctx()).unwrap_err();
         assert_eq!(err, Skip::TooLarge(MAX_TRANSCRIPT_BYTES + 1));
         assert!(err.to_string().contains("over the 25 MB sharing limit"));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A clone of `bare` at `dir`, with signing off and an identity.
+    fn clone(bare: &Path, dir: &Path) {
+        git(
+            bare.parent().unwrap(),
+            &["clone", "-q", bare.to_str().unwrap(), dir.to_str().unwrap()],
+        );
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        git(dir, &["config", "user.name", "Alice"]);
+        git(dir, &["config", "user.email", "alice@example.com"]);
+    }
+
+    #[test]
+    fn share_pushes_a_commit_chain_and_recovers_from_another_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        let a = tmp.path().join("a");
+        clone(&bare, &a);
+        let transcript = tmp.path().join("s.jsonl");
+        fs::write(&transcript, FIXTURE).unwrap();
+        let ctx = ctx();
+        let req = |dir| Share {
+            dir,
+            remote: "origin",
+            transcript: &transcript,
+            meta: meta(),
+            ctx: &ctx,
+            timeout: NETWORK_TIMEOUT,
+        };
+        let refname = share(&CliGit, &req(&a)).unwrap();
+        assert_eq!(
+            refname,
+            "refs/vibe/transcripts/vibe/abc/11111111-2222-3333-4444-555555555555"
+        );
+        let first = git(&bare, &["rev-parse", &refname]);
+        let shown = git(&bare, &["show", &format!("{refname}:transcript.jsonl")]);
+        assert!(!shown.contains("ghp_"), "{shown}");
+        assert!(git(&bare, &["show", &format!("{refname}:meta.json")]).contains("Fix the parser"));
+        // No branch on the remote; nothing in the clone's status.
+        assert_eq!(git(&bare, &["branch", "-a"]), "");
+        assert_eq!(git(&a, &["status", "--porcelain"]), "");
+
+        share(&CliGit, &req(&a)).unwrap();
+        let second = git(&bare, &["rev-parse", &refname]);
+        assert_ne!(second, first);
+        assert_eq!(git(&bare, &["rev-parse", &format!("{refname}^")]), first);
+
+        // Another clone without the local ref: rejected, fetched, retried.
+        let b = tmp.path().join("b");
+        clone(&bare, &b);
+        share(&CliGit, &req(&b)).unwrap();
+        let third = git(&bare, &["rev-parse", &refname]);
+        assert_eq!(git(&bare, &["rev-parse", &format!("{refname}^")]), second);
+        assert_eq!(git(&b, &["rev-parse", &refname]), third);
+
+        // A push error comes back as text.
+        let mut bad = req(&b);
+        bad.remote = "nowhere";
+        assert!(share(&CliGit, &bad).is_err());
+        let mut missing = req(&b);
+        let gone = tmp.path().join("gone.jsonl");
+        missing.transcript = &gone;
+        assert_eq!(
+            share(&CliGit, &missing).unwrap_err(),
+            Skip::Missing.to_string()
+        );
     }
 }

@@ -6,10 +6,11 @@
 //! ```json
 //! { "external": [{ "id": "ext-foo", "path": "/home/me/foo" }],
 //!   "last_opened": { "my-app": 1766300000 },
-//!   "default_agents": { "my-app": "gemini" } }
+//!   "default_agents": { "my-app": "gemini" },
+//!   "share_transcripts": ["my-app"] }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,6 +39,10 @@ struct Registry {
     /// Project id -> agent its new sessions use by default.
     #[serde(default)]
     default_agents: BTreeMap<String, String>,
+    /// Projects that share their sessions' Claude transcripts on PR
+    /// pushes (off unless listed).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    share_transcripts: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +245,29 @@ impl ProjectManager {
                 Some(a) => next.default_agents.insert(id.to_string(), a.to_string()),
                 None => next.default_agents.remove(id),
             };
+            self.persist(&next)?;
+            *reg = next;
+        }
+        self.get(id)
+    }
+
+    /// Whether the project shares its sessions' Claude transcripts with the
+    /// team on PR pushes (off by default).
+    pub fn share_transcripts(&self, id: &str) -> bool {
+        self.lock().share_transcripts.contains(id)
+    }
+
+    /// Turn transcript sharing on or off for the project (persisted).
+    pub fn set_share_transcripts(&self, id: &str, share: bool) -> Result<ProjectInfo> {
+        {
+            let mut reg = self.lock();
+            self.resolve(id, &reg)?;
+            let mut next = reg.clone();
+            if share {
+                next.share_transcripts.insert(id.to_string());
+            } else {
+                next.share_transcripts.remove(id);
+            }
             self.persist(&next)?;
             *reg = next;
         }
