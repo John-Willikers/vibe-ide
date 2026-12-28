@@ -217,6 +217,14 @@ pub trait GitBackend: Send + Sync {
     /// `git pull --ff-only <remote> <branch>` in `repo`, with a timeout like
     /// [`push_branch`](Self::push_branch).
     fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
+    /// `git pull --rebase <remote> <branch>` in `dir` (identity fallback
+    /// applied, no autostash), with a timeout like
+    /// [`push_branch`](Self::push_branch). Never forces anything: local
+    /// commits are replayed on top of the remote branch. When the rebase
+    /// stops on conflicts it's left in progress for the user to resolve
+    /// (or abort), and the error is [`GitError::Conflicts`].
+    fn pull_rebase(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration)
+    -> Result<()>;
     /// `git fetch <remote> <branch>` (updates `<remote>/<branch>`), with a
     /// timeout like [`push_branch`](Self::push_branch).
     fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
@@ -1468,6 +1476,33 @@ impl GitBackend for CliGit {
         check_ref(branch)?;
         let args = ["pull", "-q", "--ff-only", "--no-rebase", remote, branch];
         run_network(repo, &args, timeout)
+    }
+
+    fn pull_rebase(
+        &self,
+        dir: &Path,
+        remote: &str,
+        branch: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(branch)?;
+        let mut args = identity_fallback_args(dir)?;
+        args.extend(
+            ["pull", "-q", "--rebase", "--no-autostash", remote, branch].map(str::to_string),
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_network(dir, &args, timeout) {
+            Err(e @ GitError::Command { .. }) => {
+                let conflicts = unmerged_paths(dir).unwrap_or_default();
+                Err(if conflicts.is_empty() {
+                    e
+                } else {
+                    GitError::Conflicts(conflicts)
+                })
+            }
+            other => other,
+        }
     }
 
     fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {

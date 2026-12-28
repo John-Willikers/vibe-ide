@@ -27,6 +27,11 @@
 //!   origin <branch>`, then `gh pr create --base --head --title --body` in
 //!   the worktree. The PR url and number are stored on the session.
 //!   `PrStatus` / `MergePr` drive `gh pr view` / `gh pr merge` by url.
+//!   A session on a teammate's PR (`pr_adopted`) pushes onto it. Nothing
+//!   is ever force-pushed: when `origin/<branch>` has commits HEAD lacks
+//!   (the teammate pushed since), the push is refused before committing,
+//!   and `PullSessionBranch` brings them in (fast-forward, or a rebase of
+//!   the session's commits when the worktree is clean).
 //!
 //! `gh` is looked up on the agent `PATH` (the login shell's, see
 //! `vibe_core::agent_env`) and runs with prompts disabled and a timeout.
@@ -561,12 +566,35 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         ));
     };
     // After a merge, new work gets a new pull request.
-    let was_merged = state.sessions.merge_state(sid)?.merged_at.is_some();
-    let existing = state
-        .sessions
-        .merge_state(sid)?
-        .pr_url
-        .filter(|_| !was_merged);
+    let merge_state = state.sessions.merge_state(sid)?;
+    let was_merged = merge_state.merged_at.is_some();
+    let existing = merge_state.pr_url.clone().filter(|_| !was_merged);
+    // Someone (the teammate whose PR this is) pushed since: a plain push
+    // would be rejected, and it's never forced. Checked before committing
+    // so a pull can still fast-forward.
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    if merge_state.pr_adopted || git.rev_parse(&c.worktree, &tracking).is_ok() {
+        if let Err(e) = git.fetch(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
+            eprintln!(
+                "vibed: could not fetch {branch} before pushing session {sid}: {}",
+                git_error_text(&e)
+            );
+        }
+        if git.rev_parse(&c.worktree, &tracking).is_ok() {
+            let behind = git.count_commits(&c.worktree, "HEAD", &tracking)?;
+            if behind > 0 {
+                return Ok(result(
+                    sid,
+                    false,
+                    format!(
+                        "{} pushed {behind} new commit{} to {branch}; pull them first.",
+                        pusher(&merge_state).unwrap_or_else(|| "Someone".into()),
+                        plural(behind as usize)
+                    ),
+                ));
+            }
+        }
+    }
     let message = commit_message(title, body);
     if let Err(e) = git.commit_all(&c.worktree, &message) {
         return Ok(result(
@@ -587,13 +615,16 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         ));
     }
     if let Some(url) = existing {
+        let message = match (&merge_state.pr_author, merge_state.pr_adopted) {
+            (Some(author), true) => format!(
+                "Pushed your commits to #{} (@{author}'s pull request).",
+                merge_state.pr_number.or_else(|| pr_number(&url)).unwrap_or(0)
+            ),
+            _ => "Pushed the new commits to the existing pull request.".to_string(),
+        };
         return Ok(MergeResult {
             pr_url: Some(url),
-            ..result(
-                sid,
-                true,
-                "Pushed the new commits to the existing pull request.",
-            )
+            ..result(sid, true, message)
         });
     }
     // `--flag=value`, so a title or body starting with '-' is never read
@@ -749,6 +780,116 @@ pub(crate) fn merge_pr(
         pr_url: Some(url),
         ..result(session_id, true, message)
     })
+}
+
+/// Who pushes to a session's branch besides it, for messages: "@mate"
+/// for a picked-up PR; `None` when unknown.
+fn pusher(merge: &vibe_core::MergeState) -> Option<String> {
+    match (&merge.pr_author, merge.pr_adopted) {
+        (Some(author), true) => Some(format!("@{author}")),
+        _ => None,
+    }
+}
+
+/// `ClientMsg::PullSessionBranch`: fetch `origin/<branch>` (the branch
+/// the worktree is on), then fast-forward to it, or rebase the session's
+/// commits onto it when they diverged and the worktree is clean. Never
+/// forces; a rebase stopped on conflicts is left in progress.
+pub(crate) fn pull_session_branch(state: &State, session_id: &str) -> Result<MergeResult> {
+    let _guard = state.merging.session(session_id)?;
+    let c = ctx(state, session_id)?;
+    let git = CliGit;
+    let sid = session_id;
+    if git.remote_url(&c.repo, REMOTE)?.is_none() {
+        return Ok(result(
+            sid,
+            false,
+            format!("The project has no '{REMOTE}' remote to pull from."),
+        ));
+    }
+    let Some(branch) = git.current_branch(&c.worktree)? else {
+        return Ok(result(
+            sid,
+            false,
+            "The worktree is on a detached HEAD; check out a branch to pull it.",
+        ));
+    };
+    if let Some(op) = git.operation_in_progress(&c.worktree)? {
+        return Ok(result(
+            sid,
+            false,
+            format!("The worktree is in the middle of {op}; finish or abort it first."),
+        ));
+    }
+    if let Err(e) = git.fetch(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
+        return Ok(result(
+            sid,
+            false,
+            format!("git fetch failed: {}", git_error_text(&e)),
+        ));
+    }
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    let behind = git.count_commits(&c.worktree, "HEAD", &tracking)?;
+    if behind == 0 {
+        return Ok(result(
+            sid,
+            true,
+            format!("{branch} is already up to date with {REMOTE}."),
+        ));
+    }
+    let ahead = git.count_commits(&c.worktree, &tracking, "HEAD")?;
+    let from = pusher(&state.sessions.merge_state(sid)?)
+        .unwrap_or_else(|| format!("{REMOTE}/{branch}"));
+    let pulled = format!(
+        "Pulled {behind} new commit{} from {from}",
+        plural(behind as usize)
+    );
+    if ahead == 0 {
+        return Ok(match git.pull_ff(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
+            Ok(()) => result(sid, true, format!("{pulled}.")),
+            Err(e) => result(
+                sid,
+                false,
+                format!("git pull --ff-only failed: {}", git_error_text(&e)),
+            ),
+        });
+    }
+    if !git.is_clean(&c.worktree)? {
+        return Ok(result(
+            sid,
+            false,
+            format!(
+                "The session's commits and {REMOTE}/{branch} diverged, and the worktree has \
+                 uncommitted changes: commit them, then pull again to rebase onto {from}'s work."
+            ),
+        ));
+    }
+    Ok(
+        match git.pull_rebase(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
+            Ok(()) => result(
+                sid,
+                true,
+                format!(
+                    "{pulled}, and rebased the session's {ahead} commit{} on top.",
+                    plural(ahead as usize)
+                ),
+            ),
+            Err(GitError::Conflicts(conflicts)) => MergeResult {
+                message: format!(
+                    "Rebasing onto {REMOTE}/{branch} stopped on conflicts in {}. Resolve them \
+                     in the worktree and run `git rebase --continue` (or `git rebase --abort`).",
+                    conflicts.join(", ")
+                ),
+                conflicts,
+                ..result(sid, false, "")
+            },
+            Err(e) => result(
+                sid,
+                false,
+                format!("git pull --rebase failed: {}", git_error_text(&e)),
+            ),
+        },
+    )
 }
 
 /// `ClientMsg::ListArchived`.

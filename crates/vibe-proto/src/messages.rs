@@ -239,6 +239,15 @@ pub enum ClientMsg {
         session_id: String,
         method: PrMergeMethod,
     },
+    /// Bring in what others pushed to the session's branch on `origin`
+    /// ([`MergePreview::behind_remote`]): `git pull --ff-only`, or
+    /// `git pull --rebase` when the branches diverged and the worktree is
+    /// clean. Never forces. A rebase that stops on conflicts is left for
+    /// the agent or user to resolve (`conflicts` lists them). Replies
+    /// [`ServerMsg::MergeResult`] (`ok: false` with why, when it can't).
+    PullSessionBranch {
+        session_id: String,
+    },
     /// Sessions of `project_id` that were ended, newest first. Replies
     /// [`ServerMsg::Archived`].
     ListArchived {
@@ -3787,7 +3796,7 @@ pub struct MergePreview {
     /// Commits on `origin/<branch>` the worktree's HEAD doesn't have (the
     /// remote branch is fetched first, best effort): a teammate pushed
     /// since. A PR push is refused until they are pulled
-    /// (`ClientMsg::PullSessionBranch`).
+    /// ([`ClientMsg::PullSessionBranch`]).
     #[serde(default)]
     pub behind_remote: u32,
 }
