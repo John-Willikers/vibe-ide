@@ -1049,6 +1049,31 @@ pub enum ClientMsg {
     BrowseHost {
         path: Option<String>,
     },
+    // ---- Teammates' pull requests (protocol 53) ----
+    /// The project's open GitHub pull requests (cached; `refresh` fetches
+    /// first). Replies [`ServerMsg::PullRequests`].
+    ListPullRequests {
+        project_id: String,
+        refresh: bool,
+    },
+    /// Start a session on an open pull request's head branch: the branch
+    /// is fetched from `origin` and the worktree made on it (tracking
+    /// `origin/<head>`), the session titled with the PR's title and linked
+    /// to its closing issues, and the PR attached so a merge as PR pushes
+    /// onto it. PRs from forks are refused (`InvalidRequest`); a head
+    /// branch checked out in another worktree is a `Conflict`. `agent` and
+    /// `chat` as in [`ClientMsg::CreateSession`] /
+    /// [`ClientMsg::StartIssueSession`]. `resume` (continue a teammate's
+    /// shared Claude conversation) is accepted but not used yet: the
+    /// session always starts a fresh conversation. Replies
+    /// [`ServerMsg::Sessions`] with the new session.
+    StartPrSession {
+        project_id: String,
+        number: u64,
+        agent: Option<String>,
+        chat: bool,
+        resume: bool,
+    },
 }
 
 /// One client's [`ClientMsg::ReportPresence`].
@@ -1414,6 +1439,11 @@ pub enum ServerMsg {
         roots: Vec<String>,
         /// Folders first, then by name; hidden entries included.
         entries: Vec<HostDirEntry>,
+    },
+    /// Reply to [`ClientMsg::ListPullRequests`] (protocol 53).
+    PullRequests {
+        project_id: String,
+        prs: Vec<PullRequestInfo>,
     },
 }
 
@@ -3562,6 +3592,31 @@ pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+}
+
+/// An open GitHub pull request, as [`ServerMsg::PullRequests`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestInfo {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// The author's GitHub login.
+    pub author: String,
+    /// The PR's branch.
+    pub head: String,
+    /// The branch it merges into.
+    pub base: String,
+    /// Opened from a fork (a session can't be started on it).
+    pub cross_repo: bool,
+    pub draft: bool,
+    /// ISO 8601.
+    pub updated_at: String,
+    /// Issues the PR closes when merged.
+    pub closing_issues: Vec<u64>,
+    /// The open session already on this PR, if any.
+    pub session_id: Option<String>,
+    /// A teammate shared a Claude transcript for this PR's branch.
+    pub has_transcript: bool,
 }
 
 /// One entry of a [`ServerMsg::HostDirListing`].

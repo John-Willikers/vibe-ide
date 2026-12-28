@@ -766,6 +766,17 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::BrowseHost {
             path: Some("C:\\Users\\me".into()),
         },
+        ClientMsg::ListPullRequests {
+            project_id: "p".into(),
+            refresh: true,
+        },
+        ClientMsg::StartPrSession {
+            project_id: "p".into(),
+            number: 42,
+            agent: Some("claude".into()),
+            chat: true,
+            resume: false,
+        },
     ]
 }
 
@@ -2125,6 +2136,27 @@ fn server_samples() -> Vec<ServerMsg> {
         },
     })));
     v.push(ServerMsg::Presence(PresenceState::default()));
+    v.push(ServerMsg::PullRequests {
+        project_id: "p".into(),
+        prs: vec![],
+    });
+    v.push(ServerMsg::PullRequests {
+        project_id: "p".into(),
+        prs: vec![PullRequestInfo {
+            number: 42,
+            title: "Add the thing".into(),
+            url: "https://github.com/o/r/pull/42".into(),
+            author: "teammate".into(),
+            head: "feature/thing".into(),
+            base: "master".into(),
+            cross_repo: false,
+            draft: true,
+            updated_at: "2026-12-28T10:00:00Z".into(),
+            closing_issues: vec![7, 9],
+            session_id: Some("s-1".into()),
+            has_transcript: true,
+        }],
+    });
     v
 }
 
