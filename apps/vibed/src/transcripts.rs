@@ -289,6 +289,70 @@ pub(crate) fn shared_transcripts_with(
     Ok(out)
 }
 
+/// A teammate's shared transcript, read out of the ref
+/// [`shared_transcripts`] fetched it to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SharedBundle {
+    pub meta: SharedTranscriptMeta,
+    /// `transcript.jsonl`.
+    pub transcript: String,
+    /// `subagents/agent-*.jsonl`: (file name, contents), sorted by name.
+    pub subagents: Vec<(String, String)>,
+}
+
+/// The shared transcript to use of `list` (newest first, as
+/// [`shared_transcripts`] returns it): the one of session `wanted` when
+/// given and there, else the newest.
+pub(crate) fn pick_transcript<'a>(
+    list: &'a [SharedTranscriptMeta],
+    wanted: Option<&str>,
+) -> Option<&'a SharedTranscriptMeta> {
+    wanted
+        .and_then(|id| list.iter().find(|m| m.session_id == id))
+        .or_else(|| list.first())
+}
+
+/// Read the shared transcript of session `session_id` on `branch` out of
+/// its fetched ref ([`remote_ref_name`], see [`shared_transcripts`]):
+/// `meta.json` and `transcript.jsonl` (both required) and the subagents'
+/// threads.
+pub(crate) fn read_bundle(
+    git: &impl GitBackend,
+    repo: &Path,
+    branch: &str,
+    session_id: &str,
+) -> Result<SharedBundle, String> {
+    let rev = remote_ref_name(branch, session_id);
+    let read = |path: &str| -> Result<Vec<u8>, String> {
+        git.file_at(repo, &rev, path)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("the shared transcript has no {path}"))
+    };
+    let meta: SharedTranscriptMeta = serde_json::from_slice(&read(META_FILE)?)
+        .map_err(|e| format!("the shared transcript's {META_FILE} is unreadable: {e}"))?;
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    let transcript = text(read(TRANSCRIPT_FILE)?);
+    let mut subagents = Vec::new();
+    for name in git
+        .files_at(repo, &rev, SUBAGENTS_DIR)
+        .map_err(|e| e.to_string())?
+    {
+        let usable = name.starts_with("agent-")
+            && name.ends_with(".jsonl")
+            && !name.contains(['/', '\\']);
+        if !usable {
+            continue;
+        }
+        let body = read(&format!("{SUBAGENTS_DIR}/{name}"))?;
+        subagents.push((name, text(body)));
+    }
+    Ok(SharedBundle {
+        meta,
+        transcript,
+        subagents,
+    })
+}
+
 /// What to share and where.
 pub(crate) struct Share<'a> {
     /// Where git runs (the session's worktree).
@@ -680,5 +744,71 @@ mod tests {
             shared_transcripts(&b, "main").unwrap()[0].session_id,
             "s-elsewhere"
         );
+    }
+
+    #[test]
+    fn reads_a_bundle_out_of_a_fetched_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        let a = tmp.path().join("a");
+        clone(&bare, &a);
+        let id = "11111111-2222-3333-4444-555555555555";
+        let dir = tmp.path().join("projects").join("-home-alice-app");
+        fs::create_dir_all(dir.join(id).join("subagents")).unwrap();
+        let transcript = dir.join(format!("{id}.jsonl"));
+        fs::write(&transcript, FIXTURE).unwrap();
+        fs::write(
+            dir.join(id).join("subagents").join("agent-a1.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/home/alice/x\"}\n",
+        )
+        .unwrap();
+        let ctx = ctx();
+        let req = Share {
+            dir: &a,
+            remote: "origin",
+            transcript: &transcript,
+            meta: meta(),
+            ctx: &ctx,
+            timeout: NETWORK_TIMEOUT,
+        };
+        share(&CliGit, &req).unwrap();
+
+        let b = tmp.path().join("b");
+        clone(&bare, &b);
+        let list =
+            shared_transcripts_with(&CliGit, &b, "origin", "vibe/abc", NETWORK_TIMEOUT).unwrap();
+        let picked = pick_transcript(&list, None).unwrap();
+        let bundle = read_bundle(&CliGit, &b, "vibe/abc", &picked.session_id).unwrap();
+        assert_eq!(bundle.meta, list[0]);
+        assert_eq!(bundle.meta.cwd, "~/vibed/app/.worktrees/abc");
+        assert_eq!(bundle.transcript, redact_jsonl(FIXTURE, &ctx));
+        assert_eq!(bundle.subagents.len(), 1);
+        assert_eq!(bundle.subagents[0].0, "agent-a1.jsonl");
+        assert!(bundle.subagents[0].1.contains("\"cwd\":\"~/x\""));
+        // Not fetched: an error, not a panic.
+        assert!(read_bundle(&CliGit, &b, "vibe/abc", "nope").is_err());
+    }
+
+    #[test]
+    fn picks_the_wanted_transcript_else_the_newest() {
+        let m = |id: &str| SharedTranscriptMeta {
+            session_id: id.into(),
+            ..meta()
+        };
+        let list = [m("new"), m("old")];
+        assert_eq!(pick_transcript(&list, None).unwrap().session_id, "new");
+        assert_eq!(
+            pick_transcript(&list, Some("old")).unwrap().session_id,
+            "old"
+        );
+        assert_eq!(
+            pick_transcript(&list, Some("gone")).unwrap().session_id,
+            "new"
+        );
+        assert!(pick_transcript(&[], Some("old")).is_none());
     }
 }
