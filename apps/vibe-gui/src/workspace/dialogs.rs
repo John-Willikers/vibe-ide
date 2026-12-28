@@ -14,6 +14,7 @@ use gpui_component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    radio::Radio,
     select::{Select, SelectItem, SelectState},
     tag::Tag,
     tooltip::Tooltip,
@@ -27,7 +28,9 @@ use crate::logic::agents;
 use crate::logic::editor as edit;
 use crate::logic::merge as merge_rules;
 use crate::logic::plan as plan_rules;
-use crate::logic::pull_requests::{self as pr_rules, ListState, PrPicker, RowAction};
+use crate::logic::pull_requests::{
+    self as pr_rules, ListState, PrPicker, RowAction, TranscriptChoice,
+};
 use crate::modal;
 
 use super::center::FileKey;
@@ -975,7 +978,79 @@ impl Workspace {
                 }
             }
         };
-        card.child(search).child(body)
+        let starting =
+            d.pr.selected_pr()
+                .filter(|p| pr_rules::row_action(p, &self.sessions) == RowAction::Start);
+        let transcript = starting
+            .filter(|p| p.has_transcript)
+            .map(|_| self.render_transcript_choice(d, cx));
+        let open_in = starting.map(|_| self.render_open_in(d, cx));
+        card.child(search)
+            .child(body)
+            .children(transcript)
+            .children(open_in)
+    }
+
+    /// "Their Claude conversation": resume it, show it and start fresh, or
+    /// ignore it (only for a PR with a shared transcript).
+    fn render_transcript_choice(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Div {
+        let radios = TranscriptChoice::ALL.into_iter().enumerate().fold(
+            v_flex().gap_1p5(),
+            |list, (ix, choice)| {
+                list.child(
+                    Radio::new(("ns-pr-transcript", ix))
+                        .label(choice.label())
+                        .checked(d.pr.transcript == choice)
+                        .disabled(d.busy)
+                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                            if let Some(Dialog::NewSession(d)) = &mut this.dialog {
+                                d.pr.transcript = choice;
+                                cx.notify();
+                            }
+                        })),
+                )
+            },
+        );
+        modal::field("Their Claude conversation", radios, cx)
+    }
+
+    /// "Open in: Console | Chat", as in the epic dialog.
+    fn render_open_in(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Open in"),
+            )
+            .child(
+                ButtonGroup::new("ns-pr-open-in")
+                    .outline()
+                    .small()
+                    .disabled(d.busy)
+                    .child(
+                        Button::new("ns-pr-open-console")
+                            .icon(Lucide::SquareTerminal)
+                            .label("Console")
+                            .tooltip("Claude Code's own terminal UI")
+                            .selected(!d.pr.open_in_chat),
+                    )
+                    .child(
+                        Button::new("ns-pr-open-chat")
+                            .icon(Lucide::MessageSquare)
+                            .label("Chat")
+                            .tooltip("Vibe IDE's chat view (you can switch later)")
+                            .selected(d.pr.open_in_chat),
+                    )
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                        if let Some(Dialog::NewSession(d)) = &mut this.dialog {
+                            d.pr.open_in_chat = clicks.contains(&1);
+                            cx.notify();
+                        }
+                    })),
+            )
     }
 
     /// One PR: `#N title`, draft and 💬 markers, `@author · ⎇ head ·
