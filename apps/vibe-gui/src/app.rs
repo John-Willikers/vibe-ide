@@ -2276,6 +2276,16 @@ impl Render for VibeApp {
                 cx,
             )
         });
+        // An HTML viewer's native webview would draw over these: hide it
+        // while one is open (set before the children render).
+        let overlay_open = settings.is_some()
+            || feedback.is_some()
+            || palette.is_some()
+            || update_panel.is_some()
+            || usage_panel.is_some()
+            || system_panel.is_some()
+            || notify_panel.is_some();
+        crate::html_view::set_window_covered("app-overlays", overlay_open, window, cx);
         let theme = cx.theme();
         let root = v_flex()
             .id("vibe-app")
@@ -2480,7 +2490,7 @@ fn register_global_commands(
 
 /// Start the gpui app and open the main window. Blocks until the app quits.
 pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
-    gpui_platform::application()
+    crate::html_view::application()
         // Every Lucide icon: the chat uses some beyond the default set.
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx: &mut App| {

@@ -1,0 +1,15 @@
+[package]
+name = "vibe-page"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Vibe page kit: turns short HTML fragments (and Markdown) into polished, sandboxed, self-contained pages"
+
+[dependencies]
+ammonia.workspace = true
+pulldown-cmark.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

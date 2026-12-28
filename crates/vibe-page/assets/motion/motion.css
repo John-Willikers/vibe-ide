@@ -1,0 +1,89 @@
+/* Vibe page kit, motion module: scroll reveal, staggered children, the
+   back-to-top button, the off switches and the print styles for the
+   components' chrome. motion.js only adds .v-reveal / .v-stagger when the
+   element is about to animate, so without it (or with motion off) content
+   simply shows. Only transform and opacity are animated. */
+
+/* ---------- Reveal ---------- */
+.v-reveal {
+  opacity: 0;
+  transform: translate3d(0, 18px, 0);
+  transition: opacity .6s var(--v-ease), transform .7s var(--v-ease);
+}
+.v-reveal.v-in { opacity: 1; transform: none; }
+
+/* ---------- Staggered children (v-grid, v-stats, v-timeline, v-steps) ---------- */
+.v-stagger > * {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+  transition: opacity .5s var(--v-ease), transform .6s var(--v-ease);
+  transition-delay: var(--v-delay, 0ms);
+}
+.v-stagger.v-in > * { opacity: 1; transform: none; }
+v-timeline.v-stagger > * { transform: translate3d(-10px, 0, 0); }
+v-timeline.v-stagger.v-in > * { transform: none; }
+
+/* ---------- Back to top ---------- */
+.v-to-top {
+  position: fixed;
+  z-index: 40;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  display: grid;
+  place-items: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  font: 700 1.1rem/1 var(--v-font);
+  color: var(--v-fg);
+  background: color-mix(in srgb, var(--v-surface) 90%, transparent);
+  border: 1px solid var(--v-border);
+  border-radius: 50%;
+  box-shadow: var(--v-shadow);
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  animation: v-top-in .25s var(--v-ease);
+  transition: transform var(--v-fast) var(--v-ease);
+}
+.v-to-top[hidden] { display: none; }
+.v-to-top:hover { transform: translateY(-2px); color: var(--v-accent); }
+.v-to-top:focus-visible { outline: 2px solid var(--v-accent); outline-offset: 2px; }
+@keyframes v-top-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* ---------- Off switches ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .v-reveal, .v-stagger > * { opacity: 1 !important; transform: none !important; transition: none !important; }
+}
+html[data-motion="none"] :is(.v-reveal, .v-stagger > *),
+v-page[motion="none"] :is(.v-reveal, .v-stagger > *) { opacity: 1 !important; transform: none !important; }
+
+/* ---------- Print: everything shows, motion and chrome go ---------- */
+@media print {
+  .v-reveal, .v-stagger > * { opacity: 1 !important; transform: none !important; transition: none !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .v-to-top, .v-copy, .v-anchor, v-filter, .v-tabs-bar, .v-dropdown-button,
+  .v-carousel-prev, .v-carousel-next, .v-carousel-dots, v-toc { display: none !important; }
+  /* Tabs: every panel, under its label. */
+  v-tab[hidden] { display: block !important; }
+  v-tab[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin: 1rem 0 .4rem;
+    font-weight: 700;
+    border-bottom: 1px solid var(--v-border);
+  }
+  /* Dropdowns and carousels lay their content out flat. */
+  v-dropdown > .v-dropdown-menu { display: block !important; position: static; box-shadow: none; animation: none; }
+  v-dropdown { display: block; }
+  .v-carousel-track { display: block; overflow: visible; }
+  .v-slide { margin-bottom: .75rem; break-inside: avoid; }
+  /* Collapsed folders open. */
+  v-tree li[aria-expanded="false"] > :is(ul, ol) { display: block !important; }
+  /* Final states for the drawn lines (fills and count-ups are finished by
+     the scripts' beforeprint handlers). */
+  v-timeline.v-draw::before, v-flow.v-draw > .v-flow-arrow { transform: none !important; opacity: 1 !important; }
+  v-hero { box-shadow: none; }
+  v-hero::before { display: none; }
+  v-card, v-stat, v-node, .v-code, v-diff, v-terminal { box-shadow: none !important; break-inside: avoid; }
+  v-card:hover { transform: none; }
+}

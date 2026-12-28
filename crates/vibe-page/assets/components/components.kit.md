@@ -1,0 +1,8 @@
+## Components
+Any v- tag takes tone and size="sm|lg"; content goes in children; icon= is a v-icon name.
+- Layout: <v-hero title eyebrow>subtitle, badges, buttons</v-hero> <v-section title icon> <v-toc></v-toc> <v-grid cols="2|3|4|auto"> <v-split ratio="1:2"> <v-card title icon href>…<footer>…</footer></v-card> <v-divider label>
+- Inline: <v-badge variant="solid|soft|outline" pill size="sm"> <v-button href variant="solid|soft|ghost"> <v-delta value="-3%" invert> <v-avatars><v-avatar name="Jane Doe"></v-avatars> <v-tooltip tip="…">text</v-tooltip>
+- Data: <v-stats><v-stat label value="42" unit delta="+5%" invert icon></v-stats> <v-kv><v-kv-item key value></v-kv> <v-progress value max label> <v-ring value max label> <v-steps current="2"><v-step title>…</v-steps> <v-timeline><v-event when title icon>…</v-event></v-timeline> <v-checklist title><li done>…</li></v-checklist> <v-compare>two v-cards</v-compare>
+- Interactive: <v-tabs><v-tab label icon>…</v-tab></v-tabs> <v-accordion multi><details>…</v-accordion> <v-dropdown label>links</v-dropdown> <v-carousel>slides</v-carousel> <v-filter for="grid-id">: chips from its children's data-tag
+- Code: <pre data-lines data-highlight="3,5-7"><code class="language-rust"> (the one class; rust ts py go bash json toml yaml sql html css) <v-diff>unified diff</v-diff> <v-terminal title>$ cmd + output</v-terminal> <v-tree><ul><li>src/<ul><li>main.rs</ul></ul></v-tree> <v-flow><v-node title icon>caption</v-node></v-flow>
+- <v-icon name>: check x alert info star clock calendar user users git-branch git-commit git-pull-request bug rocket zap flame chart database server cloud lock key file folder link search settings terminal code package cpu globe mail bell heart thumbs-up trending-up trending-down arrow-right external

@@ -1,0 +1,269 @@
+<v-divider label="Components"></v-divider>
+
+<v-hero title="Components" eyebrow="Vibe page kit">
+A handful of <code>v-*</code> tags for everything plain HTML can't say: page headers, cards, stats, timelines, tabs and code.
+<v-badge tone="ok" variant="soft" pill>Stable</v-badge>
+<v-badge tone="info" variant="outline" pill>40 icons</v-badge>
+<v-button href="#page-and-layout">Take the tour</v-button>
+<v-button href="https://lucide.dev" variant="ghost">Icons by Lucide</v-button>
+</v-hero>
+
+<v-toc></v-toc>
+
+<v-section title="Page and layout" icon="package">
+<p>A <code>v-section</code> is a titled block with a heading anchor; the contents box above lists every section and heading, and follows you as you scroll.</p>
+<v-hero title="A smaller hero" eyebrow="Size sm" tone="info" size="sm">The hero takes a tone and a size like everything else.</v-hero>
+<h3>Grid</h3>
+<v-grid cols="3">
+<v-card title="Fast" icon="zap" tone="warn">Cards lift on hover.<footer>Footer line</footer></v-card>
+<v-card title="Safe" icon="lock" tone="ok">Content goes in child markup.</v-card>
+<v-card title="Linked" icon="link" href="#page-and-layout">With <code>href</code>, the whole card is a link.</v-card>
+</v-grid>
+<v-grid cols="auto">
+<v-card size="sm">An auto grid fits tracks of about 260px.</v-card>
+<v-card size="sm">However wide the page is.</v-card>
+<v-card size="sm">Narrow pages stack them.</v-card>
+<v-card size="sm">Like this one.</v-card>
+</v-grid>
+<h3>Split</h3>
+<v-split ratio="1:2">
+<v-card title="One part">The narrow side.</v-card>
+<v-card title="Two parts" icon="file" size="lg">The wide side. Splits stack when the page is narrow.</v-card>
+</v-split>
+<v-divider></v-divider>
+<v-divider label="A labelled rule" tone="accent"></v-divider>
+</v-section>
+
+<v-section title="Small inline pieces" icon="star">
+<h3>Badges and pills</h3>
+<p><v-badge>Default</v-badge> <v-badge tone="ok" variant="solid">Solid</v-badge> <v-badge tone="warn">Soft</v-badge> <v-badge tone="bad" variant="outline">Outline</v-badge> <v-badge tone="info" variant="soft" pill>A pill</v-badge> <v-badge tone="muted" pill size="sm">small</v-badge> <v-badge tone="accent" variant="solid" pill size="lg"><v-icon name="rocket"></v-icon> Large</v-badge></p>
+<h3>Buttons</h3>
+<p><v-button href="#small-inline-pieces">Solid</v-button> <v-button href="#small-inline-pieces" tone="ok" variant="soft">Soft</v-button> <v-button href="#small-inline-pieces" tone="info" variant="ghost">Ghost</v-button> <v-button href="https://example.com" tone="bad" size="sm">Small, external</v-button></p>
+<h3>Deltas, avatars and tooltips</h3>
+<p>Revenue <v-delta value="+12%"></v-delta>, churn <v-delta value="-3.1%"></v-delta>, latency <v-delta value="+40 ms" invert></v-delta> (up is bad there), errors <v-delta value="0"></v-delta>.</p>
+<p><v-avatar name="Jane Doe"></v-avatar> <v-avatar name="Ravi Patel" tone="ok" size="lg"></v-avatar> <v-avatars><v-avatar name="Ana Lima"></v-avatar><v-avatar name="Bo Chen"></v-avatar><v-avatar name="Cy Twombly"></v-avatar><v-avatar name="Dee Snider"></v-avatar></v-avatars> and a <v-tooltip tip="Tooltips show on hover and on keyboard focus.">word with a tooltip</v-tooltip>.</p>
+<h3>Icons</h3>
+<p><v-badge tone="muted" variant="outline"><v-icon name="check" size="lg" tone="accent"></v-icon> check</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="x" size="lg" tone="accent"></v-icon> x</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="alert" size="lg" tone="accent"></v-icon> alert</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="info" size="lg" tone="accent"></v-icon> info</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="star" size="lg" tone="accent"></v-icon> star</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="clock" size="lg" tone="accent"></v-icon> clock</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="calendar" size="lg" tone="accent"></v-icon> calendar</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="user" size="lg" tone="accent"></v-icon> user</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="users" size="lg" tone="accent"></v-icon> users</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="git-branch" size="lg" tone="accent"></v-icon> git-branch</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="git-commit" size="lg" tone="accent"></v-icon> git-commit</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="git-pull-request" size="lg" tone="accent"></v-icon> git-pull-request</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="bug" size="lg" tone="accent"></v-icon> bug</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="rocket" size="lg" tone="accent"></v-icon> rocket</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="zap" size="lg" tone="accent"></v-icon> zap</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="flame" size="lg" tone="accent"></v-icon> flame</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="chart" size="lg" tone="accent"></v-icon> chart</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="database" size="lg" tone="accent"></v-icon> database</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="server" size="lg" tone="accent"></v-icon> server</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="cloud" size="lg" tone="accent"></v-icon> cloud</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="lock" size="lg" tone="accent"></v-icon> lock</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="key" size="lg" tone="accent"></v-icon> key</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="file" size="lg" tone="accent"></v-icon> file</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="folder" size="lg" tone="accent"></v-icon> folder</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="link" size="lg" tone="accent"></v-icon> link</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="search" size="lg" tone="accent"></v-icon> search</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="settings" size="lg" tone="accent"></v-icon> settings</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="terminal" size="lg" tone="accent"></v-icon> terminal</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="code" size="lg" tone="accent"></v-icon> code</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="package" size="lg" tone="accent"></v-icon> package</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="cpu" size="lg" tone="accent"></v-icon> cpu</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="globe" size="lg" tone="accent"></v-icon> globe</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="mail" size="lg" tone="accent"></v-icon> mail</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="bell" size="lg" tone="accent"></v-icon> bell</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="heart" size="lg" tone="accent"></v-icon> heart</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="thumbs-up" size="lg" tone="accent"></v-icon> thumbs-up</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="trending-up" size="lg" tone="accent"></v-icon> trending-up</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="trending-down" size="lg" tone="accent"></v-icon> trending-down</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="arrow-right" size="lg" tone="accent"></v-icon> arrow-right</v-badge>
+<v-badge tone="muted" variant="outline"><v-icon name="external" size="lg" tone="accent"></v-icon> external</v-badge></p>
+<p>An unknown name renders nothing: [<v-icon name="no-such-icon"></v-icon>].</p>
+</v-section>
+
+<v-section title="Data display" icon="chart">
+<h3>Stats</h3>
+<v-stats>
+<v-stat label="Revenue" value="$48,210" delta="+12.4%" icon="trending-up" tone="ok">vs last month</v-stat>
+<v-stat label="Users" value="12,840" delta="+3.1%" icon="users"></v-stat>
+<v-stat label="p95 latency" value="182" unit="ms" delta="-8%" invert icon="clock" tone="info">down is good</v-stat>
+<v-stat label="Errors" value="0.42" unit="%" delta="+0.1%" icon="bug" tone="bad"></v-stat>
+</v-stats>
+<h3>Key and value</h3>
+<v-split>
+<v-kv>
+<v-kv-item key="Branch" value="main"></v-kv-item>
+<v-kv-item key="Commit"><code>8e8577c</code></v-kv-item>
+<v-kv-item key="Duration" value="4m 12s"></v-kv-item>
+</v-kv>
+<v-kv size="sm">
+<dt>Region</dt><dd>eu-west-1</dd>
+<dt>Nodes</dt><dd>12</dd>
+<dt>Status</dt><dd><v-badge tone="ok" pill>healthy</v-badge></dd>
+</v-kv>
+</v-split>
+<h3>Progress and rings</h3>
+<v-progress value="72" label="Migration"></v-progress>
+<v-progress value="38" max="50" label="Tickets closed" tone="ok" size="lg">12 to go</v-progress>
+<v-progress value="91" label="Disk" tone="bad" size="sm"></v-progress>
+<p><v-ring value="72" label="Coverage"></v-ring> <v-ring value="9" max="12" label="Checks passing" tone="ok"></v-ring> <v-ring value="15" label="Budget used" tone="warn" size="sm"></v-ring> <v-ring value="98" label="Uptime" tone="info" size="lg"></v-ring></p>
+<h3>Steps</h3>
+<v-steps current="3">
+<v-step title="Plan">Scope agreed</v-step>
+<v-step title="Build">Code merged</v-step>
+<v-step title="Test">Running now</v-step>
+<v-step title="Ship"></v-step>
+</v-steps>
+<h3>Timeline</h3>
+<v-timeline>
+<v-event when="09:12" title="Deploy started" icon="rocket">Version 2.4.0 rolled out to the canary.</v-event>
+<v-event when="09:20" title="Error spike" tone="bad" icon="alert">5xx rate hit 4% on the canary.</v-event>
+<v-event when="09:24" title="Rolled back" tone="warn">Traffic moved back to 2.3.9.</v-event>
+<v-event when="10:05" title="Fixed and shipped" tone="ok" icon="check">2.4.1 is live everywhere.</v-event>
+</v-timeline>
+<h3>Checklist and compare</h3>
+<v-checklist title="Release checklist">
+<li done>Changelog written</li>
+<li done>Tests green</li>
+<li>Docs updated</li>
+<li>Announce it</li>
+</v-checklist>
+<v-compare>
+<v-card title="Postgres" icon="database" tone="info"><ul><li>Joins and transactions</li><li>Mature tooling</li></ul></v-card>
+<v-card title="DynamoDB" icon="cloud" tone="warn"><ul><li>Scales without tuning</li><li>Pay per request</li></ul></v-card>
+</v-compare>
+</v-section>
+
+<v-section title="Interactive" icon="zap">
+<h3>Tabs</h3>
+<v-tabs>
+<v-tab label="Overview" icon="info"><p>Tabs get an animated underline; the arrow keys, Home and End move between them.</p></v-tab>
+<v-tab label="Details" icon="file"><v-kv><v-kv-item key="Owner" value="Platform team"></v-kv-item><v-kv-item key="SLA" value="99.9%"></v-kv-item></v-kv></v-tab>
+<v-tab label="History" icon="clock"><p>Printing shows every tab, one after another.</p></v-tab>
+</v-tabs>
+<h3>Accordion</h3>
+<v-accordion>
+<details open><summary>What is an accordion?</summary><p>A group of <code>details</code> where only one is open at a time.</p></details>
+<details><summary>Can several stay open?</summary><p>Yes, with <code>multi</code>.</p></details>
+<details><summary>Does it print?</summary><p>Every item opens for the printout.</p></details>
+</v-accordion>
+<v-accordion multi>
+<details><summary>Multi item one</summary><p>Opening this leaves the others alone.</p></details>
+<details><summary>Multi item two</summary><p>So does this.</p></details>
+</v-accordion>
+<h3>Dropdown</h3>
+<div><v-dropdown label="Environments"><a href="#interactive">Production</a><a href="#interactive">Staging</a><hr><a href="https://example.com">Dashboard</a></v-dropdown> <v-dropdown label="About" tone="info"><p>A dropdown can hold any content. It closes on an outside click or <kbd>Esc</kbd>.</p></v-dropdown></div>
+<h3>Carousel</h3>
+<v-carousel>
+<v-card title="Slide one" icon="rocket" tone="accent"><p>Scroll-snap slides with dots and arrow buttons.</p></v-card>
+<v-card title="Slide two" icon="heart" tone="bad"><p>Swipe, use the arrows, or focus the track and press the arrow keys.</p></v-card>
+<v-card title="Slide three" icon="star" tone="warn"><p>Images work too, as <code>data:</code> URIs.</p></v-card>
+</v-carousel>
+<h3>Filter chips</h3>
+<v-filter for="services"></v-filter>
+<v-grid cols="3" id="services">
+<v-card title="api" icon="server" data-tag="backend prod">Public HTTP API.</v-card>
+<v-card title="web" icon="globe" data-tag="frontend prod">The web app.</v-card>
+<v-card title="worker" icon="cpu" data-tag="backend">Background jobs.</v-card>
+<v-card title="docs" icon="file" data-tag="frontend">Documentation site.</v-card>
+<v-card title="db" icon="database" data-tag="backend prod">Primary database.</v-card>
+</v-grid>
+</v-section>
+
+<v-section title="Code and technical" icon="code">
+<h3>Highlighted code</h3>
+<pre data-lines data-highlight="3,5-6"><code class="language-rust">/// Renders a fragment as a page.
+pub fn render(fragment: &amp;str, theme: &amp;Theme) -&gt; String {
+    let nonce = Uuid::new_v4().simple().to_string();
+    // Every module's CSS and JS goes inline.
+    let page = fill(TEMPLATE, &amp;[("nonce", &amp;nonce)]);
+    println!("{} bytes", page.len());
+    page
+}</code></pre>
+<v-tabs>
+<v-tab label="TypeScript"><pre><code class="language-ts">import { readFile } from 'node:fs/promises';
+export async function load(path: string): Promise&lt;number&gt; {
+  const text = await readFile(path, 'utf8'); // read it all
+  return text.split(`\n`).length * 2.5;
+}</code></pre></v-tab>
+<v-tab label="Python"><pre><code class="language-python">@dataclass
+class Job:
+    name: str
+    retries: int = 3  # default
+    def run(self) -&gt; bool:
+        return self.retries &gt; 0 and print(f"running {self.name}") is None</code></pre></v-tab>
+<v-tab label="Go"><pre><code class="language-go">func main() {
+	for i := 0; i &lt; 3; i++ {
+		fmt.Println("tick", i) // every second
+	}
+}</code></pre></v-tab>
+<v-tab label="Shell"><pre><code class="language-bash"># build and ship
+export PROFILE=release
+cargo build --profile "$PROFILE" &amp;&amp; echo "done in ${SECONDS}s"</code></pre></v-tab>
+<v-tab label="Data"><pre><code class="language-json">{ "name": "vibe-page", "version": 1.2, "private": true, "tags": ["kit", null] }</code></pre>
+<pre><code class="language-toml">[package]
+name = "vibe-page" # the crate
+edition = 2024</code></pre>
+<pre><code class="language-yaml">jobs:
+  build:
+    runs-on: ubuntu-latest  # cheapest
+    steps: [checkout, test]</code></pre></v-tab>
+<v-tab label="SQL, HTML, CSS"><pre><code class="language-sql">SELECT name, count(*) AS runs FROM jobs WHERE status = 'ok' GROUP BY name LIMIT 10; -- top ten</code></pre>
+<pre><code class="language-html">&lt;!-- a card --&gt;
+&lt;v-card title="Hi" tone="ok"&gt;Hello&lt;/v-card&gt;</code></pre>
+<pre><code class="language-css">@media (min-width: 600px) { .grid { gap: 1.5rem; color: #8b93ff !important; } }</code></pre></v-tab>
+</v-tabs>
+<pre><code>Plain text with no language stays plain mono, with a copy button.</code></pre>
+<h3>Diff</h3>
+<v-diff>
+diff --git a/src/render.rs b/src/render.rs
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -10,6 +10,7 @@ pub fn render(fragment: &amp;str) -&gt; String {
+     let content = sanitize(fragment);
+-    let styles = String::new();
++    let mut styles = String::new();
++    let mut scripts = String::new();
+     for m in MODULES {
+         styles.push_str(m.css);
+     }
+</v-diff>
+<h3>Terminal</h3>
+<v-terminal title="zsh: vibe-ide">
+$ cargo test -p vibe-page
+   Compiling vibe-page v0.1.0
+    Finished test profile in 3.2s
+test result: ok. 61 passed; 0 failed
+$ ls crates
+vibe-page  vibe-proto  vibe-gui
+</v-terminal>
+<h3>File tree and flow</h3>
+<v-split ratio="2:3">
+<v-tree>
+<ul>
+<li>crates/
+<ul>
+<li>vibe-page/
+<ul><li>assets/<ul><li>core/</li><li>components/</li></ul></li><li>src/<ul><li>lib.rs</li><li>render.rs</li></ul></li><li>Cargo.toml</li></ul>
+</li>
+</ul>
+</li>
+<li>README.md</li>
+</ul>
+</v-tree>
+<div>
+<v-flow>
+<v-node title="Prompt" icon="terminal">Claude runs</v-node>
+<v-node title="Fragment" icon="code" tone="info">HTML answer</v-node>
+<v-node title="Sanitize" icon="lock" tone="warn"></v-node>
+<v-node title="Page" icon="globe" tone="ok">rendered</v-node>
+</v-flow>
+<v-flow><v-node>Children alone</v-node><v-node>are the label</v-node></v-flow>
+</div>
+</v-split>
+</v-section>

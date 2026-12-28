@@ -32,7 +32,7 @@ pub(super) struct DraftBox {
 /// The builder's job kind and text for `job`.
 fn job_fields(job: &Job) -> (JobKind, String) {
     match job {
-        Job::ClaudePrompt { prompt } => (JobKind::Claude, prompt.clone()),
+        Job::ClaudePrompt { prompt, .. } => (JobKind::Claude, prompt.clone()),
         Job::Shell { command, .. } => (JobKind::Shell, command.clone()),
         Job::StartSession { prompt, .. } => (JobKind::Session, prompt.clone()),
         Job::FileIssues { prompt } => (JobKind::Issues, prompt.clone()),

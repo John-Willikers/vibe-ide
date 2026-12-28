@@ -14,7 +14,7 @@ H=900
 for tool in Xvfb xdotool import; do
   command -v "$tool" >/dev/null || { echo "sketch-shot: $tool is required" >&2; exit 1; }
 done
-(cd "$ROOT" && cargo build -q -p vibe-gui --example sketch_preview)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibe-gui --example sketch_preview)
 BIN="$ROOT/target/debug/examples/sketch_preview"
 TMP=$(mktemp -d /tmp/vsk.XXXXXX)
 mkdir -p "$OUT"

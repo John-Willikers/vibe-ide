@@ -47,6 +47,8 @@ vibe-git.workspace = true
 vibe-proto.workspace = true
 vibe-run.workspace = true
 vibe-plan.workspace = true
+# Kit instructions for Claude prompt schedules, and their answers' fragments.
+vibe-page.workspace = true
 vibe-plugin.workspace = true
 toml.workspace = true
 vibe-launch.workspace = true

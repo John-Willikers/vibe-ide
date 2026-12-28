@@ -21,12 +21,19 @@ cargo zigbuild --profile ci-release --locked -p vibed --target x86_64-unknown-li
 mkdir -p /cache/target/dev-bundle
 cp /cache/target/x86_64-unknown-linux-gnu/ci-release/vibed /cache/target/dev-bundle/vibed-linux-x86_64
 cargo build --profile ci-release --locked -p vibed --target x86_64-pc-windows-gnu
+# The webview: on windows-gnu, webview2-com-sys links WebView2Loader.dll
+# dynamically (MSVC builds link it statically), so ship the crate's copy.
+cargo fetch --locked --target x86_64-pc-windows-gnu
+WV2=$(awk '/^name = "webview2-com-sys"$/{getline; gsub(/[^0-9.]/, ""); print}' Cargo.lock)
+cp "$(ls "$CARGO_HOME"/registry/src/*/webview2-com-sys-"$WV2"/x64/WebView2Loader.dll | head -n1)" /cache/target/dev-bundle/
 """
 # Shipped next to vibe-gui.exe: the sherpa DLLs (vibe-voice's build script
 # puts them there), the server's vibed (the bootstrap looks for it there)
-# and the local daemon, vibed.exe (the GUI starts the one next to it).
+# and the local daemon, vibed.exe (the GUI starts the one next to it), and
+# the webview's WebView2Loader.dll.
 artifacts = [
   "/cache/target/x86_64-pc-windows-gnu/ci-release/sherpa-onnx-c-api.dll",
+  "/cache/target/dev-bundle/WebView2Loader.dll",
   "/cache/target/x86_64-pc-windows-gnu/ci-release/onnxruntime.dll",
   "/cache/target/dev-bundle/vibed-linux-x86_64",
   "/cache/target/x86_64-pc-windows-gnu/ci-release/vibed.exe",

@@ -46,3 +46,12 @@ start_xvfb() {
   cat "$log" >&2
   return 1
 }
+
+# Cargo flags for building vibe-gui here: its default `webview` feature (the
+# HTML viewer) needs WebKitGTK 4.1, which hosts like Ubuntu 20.04 lack, so
+# the shots build without it there (scripts/webview-docker.sh builds with it).
+if pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+  VIBE_GUI_FEATURES=""
+else
+  VIBE_GUI_FEATURES="--no-default-features"
+fi

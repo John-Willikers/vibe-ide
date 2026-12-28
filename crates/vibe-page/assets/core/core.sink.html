@@ -1,0 +1,107 @@
+<h1>Vibe page kit</h1>
+<p>This page is the <strong>kitchen sink</strong>: every element the kit styles, built from plain HTML and a few <code>v-*</code> tags. Nothing here has a class, a <code>style</code> or a script. Press <kbd>Ctrl</kbd> + <kbd>P</kbd> to see the print styles.</p>
+
+<h2>Text</h2>
+<p>Body text sits at a readable measure with generous rhythm. You can <em>emphasise</em>, make things <strong>strong</strong>, <mark>highlight</mark> a phrase, add <small>small print</small>, write H<sub>2</sub>O and E = mc<sup>2</sup>, show <del>removed</del> and <ins>added</ins> text, define an <abbr title="Application Programming Interface">API</abbr>, and link <a href="#tables">inside the page</a> or <a href="https://example.com">out to the web</a>.</p>
+<p tone="muted">A paragraph can take a tone, like this muted one, and so can <span tone="ok">a word</span> or <strong tone="bad">a warning</strong>.</p>
+<h3>A third-level heading</h3>
+<p>Headings step down cleanly; the first <code>h1</code> carries an accent bar.</p>
+<h4>A fourth-level label</h4>
+<blockquote>
+<p>Simplicity is prerequisite for reliability.</p>
+<cite>Edsger W. Dijkstra</cite>
+</blockquote>
+<hr>
+
+<h2>Lists</h2>
+<ul>
+<li>Plain bullets, with nesting
+<ul>
+<li>a second level</li>
+<li>and a third
+<ul><li>deep down</li></ul>
+</li>
+</ul>
+</li>
+<li>Another item</li>
+</ul>
+<ol>
+<li>Numbered steps</li>
+<li>Get accent numbers</li>
+<li>And tabular figures</li>
+</ol>
+<h3>Checklist</h3>
+<ul>
+<li><input type="checkbox" checked> Write the kit</li>
+<li><input type="checkbox" checked> Sanitize every fragment</li>
+<li><input type="checkbox"> Ship it</li>
+</ul>
+<h3>Key and value</h3>
+<dl>
+<dt>Version</dt><dd>2.4.0</dd>
+<dt>Branch</dt><dd><code>vibe/page-kit</code></dd>
+<dt>Status</dt><dd tone="ok">Healthy</dd>
+</dl>
+
+<h2>Blocks</h2>
+<figure>
+<img alt="A soft gradient" width="640" height="200" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='200' viewBox='0 0 640 200'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236d74f7'/%3E%3Cstop offset='1' stop-color='%2333b3a6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='640' height='200' fill='url(%23g)'/%3E%3Ccircle cx='520' cy='60' r='90' fill='white' fill-opacity='.12'/%3E%3Ccircle cx='120' cy='190' r='120' fill='white' fill-opacity='.08'/%3E%3C/svg%3E">
+<figcaption>Images are rounded and fit the column. Only <code>data:</code> URIs load.</figcaption>
+</figure>
+<details>
+<summary>Details open and close smoothly</summary>
+<p>Hidden content lives here. It stays in the markup, so text previews and search still see it.</p>
+</details>
+<details open>
+<summary>This one starts open</summary>
+<pre><code>cargo run -p vibe-page --example kitchen-sink -- --dark &gt; page.html</code></pre>
+</details>
+<p>Build progress <progress value="72" max="100">72%</progress> and disk use <meter value="0.82" min="0" max="1" low="0.6" high="0.8" optimum="0.2">82%</meter></p>
+<p>Deploy <progress tone="ok" value="100" max="100">done</progress></p>
+
+<h2 id="tables">Tables</h2>
+<p>Numbers are detected and right-aligned, headers sort on click, and the change column is coloured because its header has <code>data-delta</code>.</p>
+<table data-filter>
+<thead><tr><th>Service</th><th>Region</th><th>Requests</th><th>Error rate</th><th>p95</th><th>Bundle</th><th>Cost</th><th data-delta>Change</th></tr></thead>
+<tbody>
+<tr><td>api</td><td>us-east</td><td>1,284,113</td><td>0.12%</td><td>120 ms</td><td>4.2 MB</td><td>$1,204.50</td><td>-4.1%</td></tr>
+<tr><td>web</td><td>us-west</td><td>982,040</td><td>0.03%</td><td>86 ms</td><td>1.1 MB</td><td>$642.10</td><td>+2.0%</td></tr>
+<tr><td>search</td><td>eu-central</td><td>410,775</td><td>0.48%</td><td>1m 20s</td><td>12 MB</td><td>$2,318.00</td><td>+12.7%</td></tr>
+<tr tone="warn"><td>billing</td><td>us-east</td><td>55,201</td><td>1.90%</td><td>2.4 s</td><td>860 KB</td><td>$96.40</td><td>-0.6%</td></tr>
+<tr><td>auth</td><td>ap-south</td><td>730,902</td><td>0.00%</td><td>41 ms</td><td>640 KB</td><td>$188.00</td><td>0%</td></tr>
+</tbody>
+<tfoot><tr><td>Total</td><td></td><td>3,463,031</td><td>0.31%</td><td></td><td>18.8 MB</td><td>$4,449.00</td><td>+3.2%</td></tr></tfoot>
+</table>
+<h3>Compact, capped and colour-coded</h3>
+<table data-compact data-max-rows="4">
+<thead><tr><th>Job</th><th>Started</th><th>Took</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>nightly-build</td><td>02:00</td><td>14m 05s</td><td tone="ok">passed</td></tr>
+<tr><td>backup</td><td>03:00</td><td>2h 10m</td><td tone="ok">passed</td></tr>
+<tr><td>lint</td><td>03:15</td><td>45s</td><td tone="bad">failed</td></tr>
+<tr><td>deps-audit</td><td>04:00</td><td>1m 02s</td><td tone="warn">2 warnings</td></tr>
+<tr><td>docs</td><td>04:30</td><td>3m 40s</td><td tone="ok">passed</td></tr>
+<tr><td>release</td><td>05:00</td><td>8m 12s</td><td tone="info">skipped</td></tr>
+</tbody>
+</table>
+<h3>Fixed order</h3>
+<table data-nosort>
+<thead><tr><th>Step</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Claude answers with a fragment</td></tr>
+<tr><td>2</td><td>The kit sanitizes it</td></tr>
+<tr><td>3</td><td>The page renders with the kit's CSS and JS</td></tr>
+</tbody>
+</table>
+
+<h2>Callouts</h2>
+<v-callout title="Note">A plain callout is <code>info</code>: an icon, a tinted surface and a left bar.</v-callout>
+<v-callout tone="ok" title="All clear">Every check passed.</v-callout>
+<v-callout tone="warn" title="Heads up">Back up before you upgrade.</v-callout>
+<v-callout tone="bad" title="Failed">The deploy was rolled back.</v-callout>
+<v-callout tone="accent">An accent callout without a title.</v-callout>
+
+<h2>Motion off</h2>
+<v-page motion="none">
+<p>Wrapping a fragment in <code>&lt;v-page motion="none"&gt;</code> turns the kit's transitions off, like the system's reduced-motion setting does.</p>
+</v-page>

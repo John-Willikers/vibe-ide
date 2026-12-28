@@ -32,7 +32,7 @@ for tool in Xvfb xdotool import git python3; do
 done
 
 echo "usage-shot: building vibed + vibe-gui"
-(cd "$ROOT" && cargo build -q -p vibed -p vibe-gui)
+(cd "$ROOT" && cargo build -q $VIBE_GUI_FEATURES -p vibed -p vibe-gui)
 BIN="$ROOT/target/debug"
 
 TMP=$(mktemp -d /tmp/vusg.XXXXXX)
