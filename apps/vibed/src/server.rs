@@ -113,6 +113,9 @@ pub(crate) struct State {
     pub notify: crate::notify::Hub,
     /// Recurring jobs and their runs (see `crate::schedules`).
     pub schedules: Arc<crate::schedules::Schedules>,
+    /// "Import from GitHub": the cached repo list (see
+    /// `crate::import_github`).
+    pub imports: crate::import_github::Imports,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -541,6 +544,7 @@ impl Server {
             permissions: Default::default(),
             sysstats,
             schedules,
+            imports: Default::default(),
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),

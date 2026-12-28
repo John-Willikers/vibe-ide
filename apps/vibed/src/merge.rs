@@ -767,12 +767,23 @@ pub(crate) fn gh_path(state: &State) -> Option<PathBuf> {
 }
 
 /// Run `gh` in `dir` with prompts off, killed after [`GH_TIMEOUT`].
-fn run_gh<S: AsRef<OsStr>>(
+pub(crate) fn run_gh<S: AsRef<OsStr>>(
     state: &State,
     gh: &Path,
     dir: &Path,
     args: &[S],
 ) -> std::io::Result<Output> {
+    output_with_timeout(gh_command(state, gh, dir, args), GH_TIMEOUT)
+}
+
+/// `gh args` in `dir` with prompts, spinners and colors off, on the agent
+/// `PATH`, not spawned yet.
+pub(crate) fn gh_command<S: AsRef<OsStr>>(
+    state: &State,
+    gh: &Path,
+    dir: &Path,
+    args: &[S],
+) -> Command {
     let mut cmd = Command::new(gh);
     cmd.current_dir(dir)
         .args(args)
@@ -787,7 +798,7 @@ fn run_gh<S: AsRef<OsStr>>(
     if let Some(path) = state.sessions.agent_path() {
         cmd.env("PATH", path);
     }
-    output_with_timeout(cmd, GH_TIMEOUT)
+    cmd
 }
 
 /// Parse `gh pr view --json state,mergeable,statusCheckRollup,url`.

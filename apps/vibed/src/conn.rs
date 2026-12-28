@@ -724,6 +724,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             }
             ServerMsg::ProjectOpened(p)
         }
+        ClientMsg::ListGithubRepos { query } => ServerMsg::GithubRepos {
+            repos: crate::import_github::list(state, query.as_deref())?,
+        },
         ClientMsg::OpenProject { project_id } => {
             let mut p = projects.open(&project_id)?;
             p.active_sessions = sessions.active_count(&p.id);
