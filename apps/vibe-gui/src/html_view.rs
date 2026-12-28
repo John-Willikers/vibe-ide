@@ -14,7 +14,9 @@
 //! menus, tooltips) and can't be clipped. So keep [`HtmlView`] in a panel
 //! with nothing popping over it, and hide it while something does: the
 //! owner calls [`HtmlView::set_covered`] around its own modals and menus,
-//! and app-wide overlays call [`set_window_covered`]; gpui-component's
+//! and app-wide overlays call [`set_window_covered`] (a view that is part
+//! of one, [`HtmlView::in_overlay`], only hides under the others);
+//! gpui-component's
 //! toasts, dialogs and sheets hide it by themselves. The native view also
 //! hides by itself in a frame where the [`HtmlView`] isn't drawn (another
 //! tab, a closed panel).
@@ -355,10 +357,18 @@ pub fn set_window_covered(key: &'static str, covered: bool, window: &mut Window,
     }
 }
 
-/// Whether an app-wide overlay is open in `window` ([`set_window_covered`]).
-pub fn window_covered(window: &Window, cx: &App) -> bool {
+/// Whether an app-wide overlay is open in `window` ([`set_window_covered`])
+/// over a view in `layer` (the overlay it is part of, if any).
+pub fn window_covered(layer: Option<&str>, window: &Window, cx: &App) -> bool {
     cx.try_global::<WindowCovers>()
-        .is_some_and(|c| c.0.contains_key(&window.window_handle().window_id()))
+        .and_then(|c| c.0.get(&window.window_handle().window_id()))
+        .is_some_and(|keys| covers(keys, layer))
+}
+
+/// The layer rule: the open overlay `keys` hide a view in `layer` unless
+/// the only one open is that layer itself.
+fn covers(keys: &std::collections::BTreeSet<&'static str>, layer: Option<&str>) -> bool {
+    keys.iter().any(|k| Some(*k) != layer)
 }
 
 /// Whether gpui-component's own window layers show something: a toast, a
@@ -386,6 +396,8 @@ pub struct HtmlView {
     page: String,
     /// Hidden by the owner ([`HtmlView::set_covered`]).
     covered: bool,
+    /// The app overlay this view is part of ([`HtmlView::in_overlay`]).
+    layer: Option<&'static str>,
     #[cfg(feature = "webview")]
     web: Option<native::Native>,
     /// Why there is no webview, when there isn't.
@@ -420,12 +432,20 @@ impl HtmlView {
         Self {
             page,
             covered: false,
+            layer: None,
             #[cfg(feature = "webview")]
             web,
             unavailable,
             open_error: None,
             recheck: None,
         }
+    }
+
+    /// This view is part of the app overlay `key` (Settings...): that
+    /// overlay's own [`set_window_covered`] doesn't hide it, the others do.
+    pub fn in_overlay(mut self, key: &'static str) -> Self {
+        self.layer = Some(key);
+        self
     }
 
     /// Show another page in place.
@@ -491,7 +511,7 @@ impl Render for HtmlView {
             Some("its owner's overlay")
         } else if layers {
             Some("a toast or dialog")
-        } else if window_covered(window, cx) {
+        } else if window_covered(self.layer, window, cx) {
             Some("an app overlay")
         } else {
             None
@@ -976,6 +996,24 @@ mod tests {
     fn the_page_folder_is_per_user() {
         let base = temp_base();
         assert_ne!(base, std::env::temp_dir());
+    }
+
+    #[test]
+    fn a_view_in_an_overlay_hides_under_the_others_only() {
+        let open = |keys: &[&'static str]| keys.iter().copied().collect();
+        // Not in an overlay: any open one hides it.
+        assert!(covers(&open(&["settings"]), None));
+        assert!(covers(&open(&["app-overlays"]), None));
+        assert!(!covers(&open(&[]), None));
+        // In Settings: not under Settings itself...
+        assert!(!covers(&open(&["settings"]), Some("settings")));
+        assert!(!covers(&open(&[]), Some("settings")));
+        // ...under the others, with Settings open or not.
+        assert!(covers(&open(&["app-overlays"]), Some("settings")));
+        assert!(covers(
+            &open(&["app-overlays", "settings"]),
+            Some("settings")
+        ));
     }
 
     #[test]
