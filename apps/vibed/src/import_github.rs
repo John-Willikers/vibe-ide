@@ -219,10 +219,17 @@ pub(crate) fn clone_repo(
             ErrorCode::AlreadyExists,
             format!("{name} already exists in the projects folder."),
         ),
-        CloneFail::Failed(stderr) => (
-            ErrorCode::Io,
-            crate::updates::gh_error(&format!("Cloning {repo}"), &stderr),
-        ),
+        CloneFail::Failed(stderr) => {
+            // `gh_error` reports the first line: skip git's chatter.
+            let useful: Vec<&str> = stderr
+                .lines()
+                .filter(|l| !l.starts_with("Cloning into"))
+                .collect();
+            (
+                ErrorCode::Io,
+                crate::updates::gh_error(&format!("Cloning {repo}"), &useful.join("\n")),
+            )
+        }
         CloneFail::Other(e) => (ErrorCode::Io, format!("Cloning {repo} failed: {e}")),
     })
 }
