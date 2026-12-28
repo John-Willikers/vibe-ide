@@ -16,6 +16,7 @@ pub mod attach;
 mod build;
 mod error;
 mod frame;
+pub mod github_repo;
 mod messages;
 pub mod redact;
 pub mod schedule;
