@@ -768,12 +768,18 @@ mod tests {
                 cwd: None
             }
         );
-        let d = job(r#"{"kind": "shell", "command": "make", "cwd": "/srv"}"#).unwrap();
+        // An absolute folder on this machine (JSON-escaped on Windows).
+        let srv = if cfg!(windows) { r"C:\srv" } else { "/srv" };
+        let d = job(&format!(
+            r#"{{"kind": "shell", "command": "make", "cwd": "{}"}}"#,
+            srv.replace('\\', r"\\")
+        ))
+        .unwrap();
         assert_eq!(
             d.schedule.job,
             Job::Shell {
                 command: "make".into(),
-                cwd: Some("/srv".into())
+                cwd: Some(srv.into())
             }
         );
         let d = job(r#"{"kind": "start_session", "prompt": "Update the deps", "agent": "gpt"}"#)

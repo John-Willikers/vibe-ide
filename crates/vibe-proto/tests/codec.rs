@@ -2681,7 +2681,10 @@ fn session_plan_reading_defaults_to_false() {
         ..plan
     };
     let bytes = postcard::to_stdvec(&reading).unwrap();
-    assert_eq!(postcard::from_bytes::<SessionPlan>(&bytes).unwrap(), reading);
+    assert_eq!(
+        postcard::from_bytes::<SessionPlan>(&bytes).unwrap(),
+        reading
+    );
 }
 
 #[test]

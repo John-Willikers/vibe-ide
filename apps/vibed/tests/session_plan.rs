@@ -41,9 +41,9 @@ case "$M" in
   GET) cat "$F" ;;
   PATCH)
     cat > "$D/patch"
-    cat "$D/head-$N" > "$F"
-    printf ',' >> "$F"
-    tail -c +2 "$D/patch" >> "$F"
+    # Built aside and moved in: a GET never reads half a file.
+    { cat "$D/head-$N"; printf ','; tail -c +2 "$D/patch"; } > "$F.new"
+    mv "$F.new" "$F"
     echo '{}' ;;
 esac
 "#;
