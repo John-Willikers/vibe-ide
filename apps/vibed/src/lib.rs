@@ -28,6 +28,7 @@ pub mod feedback_mcp;
 pub mod feedback_store;
 pub mod files;
 mod hooks;
+mod import_github;
 mod issues;
 mod limits;
 pub mod lock;

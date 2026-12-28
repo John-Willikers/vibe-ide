@@ -116,6 +116,9 @@ pub(crate) struct State {
     /// Open pull requests per project, as last listed (see
     /// `crate::pull_requests`).
     pub pull_requests: crate::pull_requests::PrCache,
+    /// "Import from GitHub": the cached repo list (see
+    /// `crate::import_github`).
+    pub imports: crate::import_github::Imports,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -545,6 +548,7 @@ impl Server {
             sysstats,
             schedules,
             pull_requests: Default::default(),
+            imports: Default::default(),
             claude_paths: Mutex::new(ClaudePaths {
                 dir: crate::memory::default_claude_dir(),
                 json: vibe_core::claude_trust::default_config_file(),
