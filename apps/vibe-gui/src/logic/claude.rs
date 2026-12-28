@@ -121,6 +121,12 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
+/// A memory file's "Page" view: its body (after the frontmatter, which the
+/// pane shows above it) as a kit page ([`super::files::markdown_page`]).
+pub fn memory_page(text: &str, theme: &vibe_page::Theme) -> String {
+    super::files::markdown_page(split_frontmatter(text).1, theme)
+}
+
 /// What an MCP server runs or reaches: `command args…` or the URL.
 pub fn mcp_target(s: &McpServerInfo) -> String {
     if s.url.is_empty() {
@@ -505,6 +511,21 @@ mod tests {
         );
         assert!(typed_model("a b").is_err());
         assert!(typed_model("--x").is_err());
+    }
+
+    #[test]
+    fn the_memory_page_gets_the_body_without_the_frontmatter() {
+        let theme = vibe_page::Theme::dark();
+        let text = "---\nname: deploy-steps\ndescription: How we ship\n---\n\n# Deploy\n\n\
+                    | step | cmd |\n|---|---|\n| 1 | make |\n";
+        let page = memory_page(text, &theme);
+        assert!(page.contains("Deploy"));
+        assert!(page.contains("<table"));
+        assert!(!page.contains("deploy-steps"));
+        assert!(!page.contains("How we ship"));
+        // No frontmatter (CLAUDE.md): the whole text.
+        let page = memory_page("# Rules\n\n- be kind\n", &theme);
+        assert!(page.contains("Rules") && page.contains("be kind"));
     }
 
     #[test]

@@ -2277,9 +2277,15 @@ impl Render for VibeApp {
             )
         });
         // An HTML viewer's native webview would draw over these: hide it
-        // while one is open (set before the children render).
-        let overlay_open = settings.is_some()
-            || feedback.is_some()
+        // while one is open (set before the children render). Settings has
+        // its own key: a page inside it hides under the others only.
+        crate::html_view::set_window_covered(
+            crate::settings_view::OVERLAY,
+            settings.is_some(),
+            window,
+            cx,
+        );
+        let overlay_open = feedback.is_some()
             || palette.is_some()
             || update_panel.is_some()
             || usage_panel.is_some()

@@ -49,6 +49,10 @@ use crate::logic::keymap::Command;
 use crate::settings::{CursorStyle, DefaultView, DiffLayout, Settings};
 use crate::terminal::{font, settings as term_settings};
 
+/// Settings' key for [`crate::html_view::set_window_covered`]: the pages
+/// inside it ([`crate::html_view::HtmlView::in_overlay`]) stay shown.
+pub const OVERLAY: &str = "settings";
+
 pub use voice::VoiceForm;
 
 /// A page of the settings screen.
