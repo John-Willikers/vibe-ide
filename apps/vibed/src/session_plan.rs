@@ -759,6 +759,7 @@ fn empty(session_id: &str) -> SessionPlan {
         updated_at: 0,
         error: None,
         epic: false,
+        reading: false,
     }
 }
 

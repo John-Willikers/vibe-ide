@@ -132,6 +132,7 @@ fn epic() -> SessionPlan {
         updated_at: 1,
         error: None,
         epic: false,
+        reading: false,
     }
 }
 

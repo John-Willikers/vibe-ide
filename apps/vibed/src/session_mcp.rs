@@ -774,6 +774,7 @@ mod tests {
                 updated_at: 1,
                 error: None,
                 epic: false,
+                reading: false,
             },
             calls: Mutex::new(Vec::new()),
         }))
