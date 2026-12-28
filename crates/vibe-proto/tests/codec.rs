@@ -766,6 +766,20 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::BrowseHost {
             path: Some("C:\\Users\\me".into()),
         },
+        ClientMsg::ListGithubRepos { query: None },
+        ClientMsg::ListGithubRepos {
+            query: Some("vibe".into()),
+        },
+        ClientMsg::ImportGithubProject {
+            repo: "ssh://github.com/octo/hello.git".into(),
+            name: None,
+            trust: true,
+        },
+        ClientMsg::ImportGithubProject {
+            repo: "octo/hello".into(),
+            name: Some("hello-2".into()),
+            trust: false,
+        },
     ]
 }
 
@@ -2075,6 +2089,29 @@ fn server_samples() -> Vec<ServerMsg> {
         roots: vec!["C:\\".into(), "D:\\".into()],
         entries: Vec::new(),
     });
+    v.push(ServerMsg::GithubRepos { repos: Vec::new() });
+    v.push(ServerMsg::GithubRepos {
+        repos: vec![
+            GithubRepoInfo {
+                full_name: "octo/hello".into(),
+                description: "Says hi".into(),
+                private: false,
+                updated_at: "2026-12-28T15:04:05Z".into(),
+                default_branch: Some("main".into()),
+            },
+            GithubRepoInfo {
+                full_name: "acme/empty".into(),
+                description: String::new(),
+                private: true,
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                default_branch: None,
+            },
+        ],
+    });
+    v.push(ServerMsg::ImportProgress {
+        repo: "octo/hello".into(),
+        line: "Receiving objects:  42% (420/1000)".into(),
+    });
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2565,8 +2602,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_52() {
-    assert_eq!(PROTOCOL_VERSION, 52);
+fn protocol_version_is_53() {
+    assert_eq!(PROTOCOL_VERSION, 53);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

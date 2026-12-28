@@ -1049,6 +1049,29 @@ pub enum ClientMsg {
     BrowseHost {
         path: Option<String>,
     },
+    // ---- Import from GitHub (protocol 53) ----
+    /// The GitHub repos the server's `gh` account can reach: its own and
+    /// its organizations', most recently updated first (cached for a few
+    /// minutes). `query`: only those whose name or description contains it
+    /// (case-insensitive). Replies [`ServerMsg::GithubRepos`]; an error
+    /// when `gh` is missing or not logged in.
+    ListGithubRepos {
+        query: Option<String>,
+    },
+    /// Clone a GitHub repo into the projects root and open it as a project.
+    /// `repo`: `owner/repo`, an `https://github.com/owner/repo(.git)` URL
+    /// or an SSH URL. `name`: the folder (and project id), validated like
+    /// [`ClientMsg::CreateProject`]'s; `None` takes the repo's name.
+    /// `trust` as for [`ClientMsg::AddExistingProject`]. While it runs, the
+    /// requesting connection gets [`ServerMsg::ImportProgress`] lines.
+    /// Replies [`ServerMsg::ProjectOpened`] once cloned; `InvalidRequest`
+    /// for input that isn't a GitHub repo, `AlreadyExists` when the folder
+    /// is taken. A failed clone leaves no folder behind.
+    ImportGithubProject {
+        repo: String,
+        name: Option<String>,
+        trust: bool,
+    },
 }
 
 /// One client's [`ClientMsg::ReportPresence`].
@@ -1415,6 +1438,32 @@ pub enum ServerMsg {
         /// Folders first, then by name; hidden entries included.
         entries: Vec<HostDirEntry>,
     },
+    /// Reply to [`ClientMsg::ListGithubRepos`] (protocol 53).
+    GithubRepos {
+        repos: Vec<GithubRepoInfo>,
+    },
+    /// A progress line of a running [`ClientMsg::ImportGithubProject`]
+    /// (git's own, e.g. "Receiving objects:  42% (420/1000)"). Pushed to
+    /// the connection that asked (protocol 53).
+    ImportProgress {
+        /// The canonical `owner/repo` being cloned.
+        repo: String,
+        line: String,
+    },
+}
+
+/// One repo in [`ServerMsg::GithubRepos`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubRepoInfo {
+    /// `owner/repo`.
+    pub full_name: String,
+    /// Empty when the repo has none.
+    pub description: String,
+    pub private: bool,
+    /// ISO 8601 (`2026-12-28T15:04:05Z`), as GitHub gives it; sorts as text.
+    pub updated_at: String,
+    /// `None` for an empty repo.
+    pub default_branch: Option<String>,
 }
 
 /// How many notifications a host's feed keeps.
