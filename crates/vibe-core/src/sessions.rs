@@ -261,6 +261,14 @@ struct SessionRecord {
     pr_url: Option<String>,
     #[serde(default)]
     pr_number: Option<u64>,
+    /// The GitHub login of the PR's author, for a PR the session picked
+    /// up ([`SessionManager::adopt_pr`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_author: Option<String>,
+    /// The PR was picked up (someone else's, adopted) rather than opened
+    /// by this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pr_adopted: bool,
     /// Unix seconds the branch was merged (locally, or its PR).
     #[serde(default)]
     merged_at: Option<i64>,
@@ -340,6 +348,9 @@ pub struct MergeState {
     pub merged_at: Option<i64>,
     /// See [`SessionManager::mark_merged`].
     pub merged_head: Option<String>,
+    /// See [`SessionManager::adopt_pr`].
+    pub pr_author: Option<String>,
+    pub pr_adopted: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -968,6 +979,8 @@ impl SessionManager {
             title: opts.title.clone().filter(|t| !t.trim().is_empty()),
             pr_url: None,
             pr_number: None,
+            pr_author: None,
+            pr_adopted: false,
             merged_at: None,
             merged_files: None,
             merged_head: None,
@@ -1188,6 +1201,27 @@ impl SessionManager {
             pr_number: r.pr_number,
             merged_at: r.merged_at,
             merged_head: r.merged_head.clone(),
+            pr_author: r.pr_author.clone(),
+            pr_adopted: r.pr_adopted,
+        })
+    }
+
+    /// Attach someone else's pull request that the session picked up (its
+    /// worktree is on the PR's branch): like [`set_pr`](Self::set_pr),
+    /// plus the PR's author and that it was adopted, not opened here
+    /// (persisted).
+    pub fn adopt_pr(
+        &self,
+        session_id: &str,
+        url: &str,
+        number: u64,
+        author: Option<&str>,
+    ) -> Result<()> {
+        self.update_record(session_id, |r| {
+            r.pr_url = Some(url.to_string());
+            r.pr_number = Some(number);
+            r.pr_author = author.map(str::to_string);
+            r.pr_adopted = true;
         })
     }
 

@@ -1058,6 +1058,34 @@ fn sessions_with_vanished_worktrees_are_dropped_on_load() {
 }
 
 #[test]
+fn adopted_pr_is_persisted_and_old_records_load_without_it() {
+    let fx = Fixture::new();
+    let (adopted, plain) = {
+        let sm = fx.manager();
+        let a = sm.create("proj", opts("echo")).unwrap().id;
+        let b = sm.create("proj", opts("echo")).unwrap().id;
+        sm.adopt_pr(&a, "https://github.com/o/r/pull/42", 42, Some("mate"))
+            .unwrap();
+        sm.set_pr(&b, "https://github.com/o/r/pull/43", Some(43))
+            .unwrap();
+        (a, b)
+    };
+    // `plain`'s record has no `pr_author` / `pr_adopted` keys at all, as
+    // in a `sessions.json` written before they existed.
+    let text = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
+    assert_eq!(text.matches("pr_adopted").count(), 1);
+    let sm = fx.manager();
+    let m = sm.merge_state(&adopted).unwrap();
+    assert_eq!(m.pr_number, Some(42));
+    assert_eq!(m.pr_author.as_deref(), Some("mate"));
+    assert!(m.pr_adopted);
+    let m = sm.merge_state(&plain).unwrap();
+    assert_eq!(m.pr_number, Some(43));
+    assert_eq!(m.pr_author, None);
+    assert!(!m.pr_adopted);
+}
+
+#[test]
 fn ended_sessions_are_not_persisted() {
     let fx = Fixture::new();
     let id = {
