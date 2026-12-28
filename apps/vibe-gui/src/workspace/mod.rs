@@ -150,6 +150,9 @@ pub struct Workspace {
     file_tabs_menu: bool,
     /// "Page" or "Source" for Markdown files, remembered while the app runs.
     page_modes: logic::files::PageModes,
+    /// The one page chat answers open in ([`Center::Page`]), made on first
+    /// use and reused for the next answer.
+    answer_page: Option<Entity<crate::html_view::HtmlView>>,
     /// The explorer sidebar is shown (Ctrl+B toggles).
     explorer_visible: bool,
     /// The file finder's index per scope.
@@ -277,6 +280,7 @@ impl Workspace {
             file_tabs_scroll: gpui::ScrollHandle::new(),
             file_tabs_menu: false,
             page_modes: Default::default(),
+            answer_page: None,
             explorer_visible: true,
             crawls: HashMap::new(),
             base_sync: None,
@@ -708,8 +712,11 @@ impl Workspace {
         if self.explorer_edit.as_ref().is_some_and(|e| e.scope == key) {
             self.explorer_edit = None;
         }
-        if let Center::Diff(_) | Center::Image(_) | Center::Plan(_) | Center::Agents(_) =
-            &self.center
+        if let Center::Diff(_)
+        | Center::Image(_)
+        | Center::Plan(_)
+        | Center::Agents(_)
+        | Center::Page(_) = &self.center
             && self.center_session(cx).as_deref() == Some(id)
         {
             self.center = Center::Session;
@@ -849,6 +856,11 @@ impl Workspace {
                 }
             }
             SessionViewEvent::Error(msg) => this.toast_later(msg.clone(), cx),
+            SessionViewEvent::OpenPage(id, md) => {
+                if this.selected.as_deref() == Some(id.as_str()) {
+                    this.open_answer_page(id.clone(), md.clone(), cx);
+                }
+            }
         })
         .detach();
         self.session_views.insert(s.id.clone(), view.clone());
@@ -1010,7 +1022,11 @@ impl Render for Workspace {
         let file_tabs = self.render_file_tabs(cx);
         // A Markdown page's native webview would draw over the workspace's
         // own overlays: hide it while one is open (before it renders).
-        if let Some(page) = self.active_file().and_then(|f| f.page.clone()) {
+        let page = match &self.center {
+            Center::Page(_) => self.answer_page.clone(),
+            _ => self.active_file().and_then(|f| f.page.clone()),
+        };
+        if let Some(page) = page {
             let covered = self.dialog.is_some()
                 || self.file_tabs_menu
                 || (self.archived_open && !self.archived.is_empty());

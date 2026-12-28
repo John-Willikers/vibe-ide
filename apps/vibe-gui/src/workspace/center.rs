@@ -1,7 +1,7 @@
 //! The center pane: the selected session, an open file (see [`super::editor`]),
 //! a diff (one changed file or "All changes"), an image (before / after),
-//! the session's Plan tab (see [`crate::plan_tab`]) or its Agents tab (see
-//! [`crate::chat::AgentsView`]).
+//! the session's Plan tab (see [`crate::plan_tab`]), its Agents tab (see
+//! [`crate::chat::AgentsView`]) or a chat answer as a kit page.
 
 use vibe_proto::ViewMode;
 
@@ -10,11 +10,13 @@ use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, SharedString, Subscription, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
+    h_flex,
     input::EditorState,
     v_flex,
 };
+use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::FileScope;
 
 use crate::chat::AgentsView;
@@ -102,6 +104,9 @@ pub(super) enum Center {
     Plan(Entity<PlanTabView>),
     /// The selected chat session's sub-agents.
     Agents(Entity<AgentsView>),
+    /// A chat answer of this session as a kit page, in
+    /// [`Workspace::answer_page`] (one view, reused).
+    Page(String),
     /// The project's Run view: its main checkout, no session (see
     /// [`Workspace::project_run_view`]).
     ProjectRun,
@@ -131,6 +136,7 @@ impl Workspace {
             },
             Center::Plan(v) => Some(v.read(cx).session_id().to_string()),
             Center::Agents(v) => Some(v.read(cx).session_id(cx).to_string()),
+            Center::Page(sid) => Some(sid.clone()),
             Center::Session | Center::ProjectRun => None,
         }
     }
@@ -300,6 +306,77 @@ impl Workspace {
         cx.notify();
     }
 
+    /// "Open as page" on a chat answer of session `sid`: its Markdown
+    /// through the page kit, in the one shared page view.
+    pub(super) fn open_answer_page(&mut self, sid: String, md: String, cx: &mut Context<Self>) {
+        self.follow_user_moved(None, cx);
+        let html =
+            crate::logic::files::markdown_page(&md, &crate::html_view::theme_from(cx.theme()));
+        if let Some(page) = self.answer_page.clone() {
+            page.update(cx, |p, cx| p.set_html(&html, cx));
+            self.center = Center::Page(sid);
+            cx.notify();
+            return;
+        }
+        // The first page needs a window (the webview).
+        let handle = self.window;
+        let ws = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = ws.update(cx, |this, cx| {
+                    let page = cx.new(|cx| HtmlView::new(&html, window, cx));
+                    this.answer_page = Some(page);
+                    this.center = Center::Page(sid);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    /// [`Center::Page`]: Back, Open in browser, and the page.
+    fn render_answer_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(page) = self.answer_page.clone() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let bar = h_flex()
+            .flex_shrink_0()
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.4))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("answer-page-back")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ArrowLeft)
+                            .label("Back")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_file(cx))),
+                    )
+                    .child(div().text_sm().child("Claude's answer")),
+            )
+            .child({
+                let page = page.clone();
+                Button::new("answer-page-browser")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::ExternalLink)
+                    .label("Open in browser")
+                    .on_click(move |_, _, cx| page.update(cx, |p, cx| p.open_in_browser(cx)))
+            });
+        v_flex()
+            .size_full()
+            .child(bar)
+            .child(div().flex_1().min_h_0().child(page))
+            .into_any_element()
+    }
+
     /// The image viewer for `source`; false (nothing opened) when its path
     /// isn't an image.
     pub(super) fn open_image(
@@ -399,6 +476,7 @@ impl Workspace {
             Center::Image(v) => return v.clone().into_any_element(),
             Center::Plan(v) => return v.clone().into_any_element(),
             Center::Agents(v) => return v.clone().into_any_element(),
+            Center::Page(_) => return self.render_answer_page(cx),
             Center::ProjectRun => return self.project_run_view(cx).into_any_element(),
             Center::Session => {}
         }

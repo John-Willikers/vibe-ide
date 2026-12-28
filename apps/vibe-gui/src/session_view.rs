@@ -53,6 +53,8 @@ pub enum SessionViewEvent {
     OpenDiff(String, String),
     /// Show an error toast.
     Error(String),
+    /// Show a chat answer's Markdown as a page (session id, Markdown).
+    OpenPage(String, String),
 }
 
 pub struct SessionView {
@@ -103,6 +105,9 @@ impl SessionView {
         let chat_sub = cx.subscribe(&chat, move |this, _, ev: &ChatViewEvent, cx| match ev {
             ChatViewEvent::OpenDiff(path) => {
                 cx.emit(SessionViewEvent::OpenDiff(id.clone(), path.clone()))
+            }
+            ChatViewEvent::OpenPage(md) => {
+                cx.emit(SessionViewEvent::OpenPage(id.clone(), md.clone()))
             }
             ChatViewEvent::SwitchNow => this.switch_now(cx),
             ChatViewEvent::StayInChat => this.request_view(ViewMode::Chat, cx),

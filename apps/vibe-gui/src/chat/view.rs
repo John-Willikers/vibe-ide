@@ -43,6 +43,8 @@ pub enum ChatViewEvent {
     StayInChat,
     /// A send (uploads + `ChatSend`) finished, taken or not.
     SendFinished,
+    /// "Open as page" on a finished answer: its Markdown.
+    OpenPage(String),
 }
 
 /// An attachment on its way: inline image (`inline` media type) or upload.

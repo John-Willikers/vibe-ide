@@ -91,6 +91,39 @@ pub struct AssistantMsg {
     pub row: usize,
 }
 
+impl AssistantMsg {
+    /// The message's text parts as one Markdown document (tool cards and
+    /// thinking left out): what "Open as page" and dictation context get.
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text(t) => Some(t.trim()),
+                _ => None,
+            })
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The Markdown "Open as page" shows: finished messages with some text.
+    pub fn page_markdown(&self) -> Option<String> {
+        if !self.has_page() {
+            return None;
+        }
+        Some(self.text())
+    }
+
+    /// [`Self::page_markdown`] would be `Some` (without building it).
+    pub fn has_page(&self) -> bool {
+        !self.streaming
+            && self
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Text(t) if !t.trim().is_empty()))
+    }
+}
+
 /// A tool call's result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
@@ -254,17 +287,7 @@ impl Transcript {
                 Row::Assistant { id, .. } => self.messages.get(id),
                 _ => None,
             })
-            .map(|m| {
-                m.parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Text(t) => Some(t.trim()),
-                        _ => None,
-                    })
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            })
+            .map(AssistantMsg::text)
             .unwrap_or_default()
     }
 
@@ -1073,6 +1096,40 @@ mod tests {
             end("a2"),
         ]);
         assert_eq!(t.last_assistant_text(), "Pick A or B?");
+    }
+
+    #[test]
+    fn page_markdown_joins_text_parts_without_tools_or_thinking() {
+        let t = Transcript::from_events(&[
+            user("u1", "hi"),
+            start("m1", None),
+            ChatEvent::ThinkingDelta {
+                id: "m1".into(),
+                text: "secret plan".into(),
+            },
+            text("m1", "## Report\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"),
+            tool("m1", "t1", "Bash", None),
+            result("t1", false),
+            text("m1", "  "),
+            tool("m1", "t2", "Bash", None),
+            text("m1", "Done."),
+        ]);
+        // Still streaming: no page yet.
+        assert_eq!(t.message("m1").unwrap().page_markdown(), None);
+        assert!(!t.message("m1").unwrap().has_page());
+        let mut t = t;
+        t.apply(end("m1"));
+        assert_eq!(
+            t.message("m1").unwrap().page_markdown().as_deref(),
+            Some("## Report\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nDone.")
+        );
+        // Only tools: nothing to show.
+        let t = Transcript::from_events(&[
+            start("m2", None),
+            tool("m2", "t3", "Bash", None),
+            end("m2"),
+        ]);
+        assert_eq!(t.message("m2").unwrap().page_markdown(), None);
     }
 
     #[test]
