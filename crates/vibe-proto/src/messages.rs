@@ -1042,6 +1042,13 @@ pub enum ClientMsg {
     SetAway {
         away: bool,
     },
+    /// List any folder on the daemon's host (protocol 52), for the "Add
+    /// existing folder" browser. Unlike [`ClientMsg::ListDir`] it is not
+    /// locked to a project or session root. `None` lists the daemon user's
+    /// home folder. Replies [`ServerMsg::HostDirListing`].
+    BrowseHost {
+        path: Option<String>,
+    },
 }
 
 /// One client's [`ClientMsg::ReportPresence`].
@@ -1397,6 +1404,17 @@ pub enum ServerMsg {
     /// (protocol 48). Pushed to every connection; clients show it (toast,
     /// OS notification) as they see fit.
     NotificationPosted(Box<Notification>),
+    /// Reply to [`ClientMsg::BrowseHost`] (protocol 52).
+    HostDirListing {
+        /// The absolute, normalized folder that was listed.
+        path: String,
+        /// `None` at a filesystem root.
+        parent: Option<String>,
+        /// The drive roots on Windows (`C:\`, `D:\`...); `["/"]` on Unix.
+        roots: Vec<String>,
+        /// Folders first, then by name; hidden entries included.
+        entries: Vec<HostDirEntry>,
+    },
 }
 
 /// How many notifications a host's feed keeps.
@@ -3544,6 +3562,16 @@ pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+}
+
+/// One entry of a [`ServerMsg::HostDirListing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// A folder with a `.git` entry directly inside it.
+    pub is_git_repo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

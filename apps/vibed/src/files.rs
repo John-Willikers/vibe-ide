@@ -1,6 +1,7 @@
 //! `ListDir` / `ReadFile` / `UploadFile` and the file edits (`WriteFile`,
 //! `CreatePath`, `RenamePath`, `DeletePath`): access below a project or
-//! session root.
+//! session root. [`browse_host`] (`BrowseHost`) is the exception: it lists
+//! any folder, for the "Add existing folder" browser.
 //!
 //! Paths from the client are relative to the root. After joining, the result
 //! is canonicalized (resolving `..` and symlinks) and must still be inside the
@@ -20,7 +21,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use vibe_proto::{DirEntry, ErrorCode};
+use vibe_proto::{DirEntry, ErrorCode, HostDirEntry, ServerMsg};
 
 /// Largest file `ReadFile` returns.
 pub const MAX_READ_FILE: u64 = 8 * 1024 * 1024;
@@ -136,6 +137,83 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>, FileError> {
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
+}
+
+/// `BrowseHost`: list any folder on this host (`None` = the home folder),
+/// with no root restriction: the daemon runs as the user, so this shows
+/// nothing they can't already see. A leading `~` is the home folder.
+/// Folders first, then by name; hidden entries are kept (the GUI decides).
+/// Paths come back canonical and without Windows' `\\?\` prefix.
+pub fn browse_host(path: Option<&str>) -> Result<ServerMsg, FileError> {
+    let home = || {
+        crate::platform::home_dir()
+            .ok_or_else(|| FileError::new(ErrorCode::NotFound, "this host has no home folder set"))
+    };
+    let wanted = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        None => home()?,
+        Some("~") => home()?,
+        Some(p) => match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+            Some(rest) => home()?.join(rest),
+            None => PathBuf::from(p),
+        },
+    };
+    let shown = wanted.display().to_string();
+    if !wanted.is_absolute() {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("not an absolute path: {shown}"),
+        ));
+    }
+    let dir = crate::platform::canonical(&wanted).map_err(|e| FileError::io(&shown, e))?;
+    if !dir.is_dir() {
+        return Err(FileError::new(
+            ErrorCode::InvalidRequest,
+            format!("not a folder: {shown}"),
+        ));
+    }
+    let read = fs::read_dir(&dir).map_err(|e| FileError::io(&shown, e))?;
+    let mut entries = Vec::new();
+    for entry in read {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Follow symlinks for the kind/size; fall back to the link itself
+        // when it dangles.
+        let meta = match fs::metadata(entry.path()) {
+            Ok(m) => m,
+            Err(_) => match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue, // vanished meanwhile
+            },
+        };
+        let is_dir = meta.is_dir();
+        entries.push(HostDirEntry {
+            is_git_repo: is_dir && fs::symlink_metadata(entry.path().join(".git")).is_ok(),
+            name,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(ServerMsg::HostDirListing {
+        parent: dir.parent().map(|p| p.display().to_string()),
+        path: dir.display().to_string(),
+        roots: host_roots(),
+        entries,
+    })
+}
+
+/// The filesystem roots: the drives that exist on Windows, `/` elsewhere.
+fn host_roots() -> Vec<String> {
+    if cfg!(windows) {
+        (b'A'..=b'Z')
+            .map(|d| format!("{}:\\", d as char))
+            .filter(|r| Path::new(r).exists())
+            .collect()
+    } else {
+        vec!["/".into()]
+    }
 }
 
 /// Contents of the file `rel` and whether it looks binary.
@@ -416,6 +494,118 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
         let e = resolve(root.path(), "missing").unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
+    }
+
+    fn browse(path: Option<&str>) -> (String, Option<String>, Vec<String>, Vec<HostDirEntry>) {
+        match browse_host(path).unwrap() {
+            ServerMsg::HostDirListing {
+                path,
+                parent,
+                roots,
+                entries,
+            } => (path, parent, roots, entries),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn browse_host_defaults_to_home() {
+        let home = crate::platform::canonical(&crate::platform::home_dir().unwrap()).unwrap();
+        let (path, parent, roots, _) = browse(None);
+        assert_eq!(path, home.display().to_string());
+        assert_eq!(parent, home.parent().map(|p| p.display().to_string()));
+        assert!(!roots.is_empty());
+        assert_eq!(browse(Some("~")).0, path);
+        assert_eq!(browse(Some("  ")).0, path);
+    }
+
+    #[test]
+    fn browse_host_root_has_no_parent() {
+        let root = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
+        let (path, parent, roots, entries) = browse(Some(&root.display().to_string()));
+        assert_eq!(parent, None, "{path}");
+        assert!(roots.contains(&path), "{roots:?} {path}");
+        assert!(!entries.is_empty());
+        #[cfg(unix)]
+        assert_eq!(roots, vec!["/".to_string()]);
+    }
+
+    #[test]
+    fn browse_host_sorts_shows_hidden_and_marks_repos() {
+        let root = tempfile::tempdir().unwrap();
+        for d in ["zdir", "Adir", "repo/.git", ".hidden", "notrepo/sub/.git"] {
+            fs::create_dir_all(root.path().join(d)).unwrap();
+        }
+        fs::create_dir(root.path().join("worktree")).unwrap();
+        // A worktree's `.git` is a file.
+        fs::write(root.path().join("worktree/.git"), "gitdir: x").unwrap();
+        fs::write(root.path().join("b.txt"), "hello").unwrap();
+        fs::write(root.path().join(".env"), "").unwrap();
+        let (path, parent, _, entries) = browse(Some(&root.path().display().to_string()));
+        let canon = crate::platform::canonical(root.path()).unwrap();
+        assert_eq!(path, canon.display().to_string());
+        assert!(!path.starts_with(r"\\?\"), "{path}");
+        assert_eq!(parent, canon.parent().map(|p| p.display().to_string()));
+        let got: Vec<(&str, bool, bool)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.is_git_repo))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (".hidden", true, false),
+                ("Adir", true, false),
+                ("notrepo", true, false),
+                ("repo", true, true),
+                ("worktree", true, true),
+                ("zdir", true, false),
+                (".env", false, false),
+                ("b.txt", false, false),
+            ]
+        );
+        assert_eq!(entries.iter().find(|e| e.name == "b.txt").unwrap().size, 5);
+        // `..` is normalized away.
+        let up = browse(Some(
+            &root.path().join("zdir").join("..").display().to_string(),
+        ));
+        assert_eq!(up.0, path);
+    }
+
+    #[test]
+    fn browse_host_rejects_missing_files_and_relative_paths() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("f.txt"), "x").unwrap();
+        let missing = root.path().join("nope").display().to_string();
+        let e = browse_host(Some(&missing)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(e.message.contains("nope"), "{}", e.message);
+        let file = root.path().join("f.txt").display().to_string();
+        let e = browse_host(Some(&file)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+        assert!(e.message.contains("not a folder"), "{}", e.message);
+        let e = browse_host(Some("relative/dir")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browse_host_reports_unreadable_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = browse_host(Some(&locked.display().to_string()));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can read anything.
+        if let Err(e) = result {
+            assert_eq!(e.code, ErrorCode::Io);
+            assert!(e.message.contains("locked"), "{}", e.message);
+        }
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! The Project list screen: search, project cards, "+ New project" and
-//! "Add existing folder" dialogs, and the host's Schedules panel
+//! "Add existing folder" dialogs (the latter with a browser of the daemon's
+//! host, [`logic::host_browser`]), and the host's Schedules panel
 //! ([`crate::schedules_view`]) on the right. Emits
 //! [`ProjectListEvent::Open`] once the daemon has opened a project.
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Render, SharedString, Subscription,
-    Task, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    KeyDownEvent, Render, ScrollHandle, SharedString, Subscription, Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt,
@@ -21,15 +22,18 @@ use gpui_component::{
 };
 use std::time::Duration;
 
-use vibe_proto::{ClientMsg, ProjectInfo};
+use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, error_text};
 use crate::logic;
+use crate::logic::host_browser::HostBrowser;
 use crate::modal;
 use crate::schedules_view::{SchedulesEvent, SchedulesView};
 
 /// Width of a project card.
 const CARD_W: f32 = 300.;
+/// Height of the "Add existing folder" browser's list.
+const BROWSER_H: f32 = 300.;
 
 /// Emitted to the app shell.
 #[derive(Debug, Clone)]
@@ -89,7 +93,17 @@ struct Dialog {
     busy: bool,
     /// "Trust this folder for Claude Code" (Add existing only).
     trust: bool,
+    /// The folder browser (Add existing only).
+    browser: Option<Browser>,
     _sub: Subscription,
+}
+
+/// The "Add existing folder" browser's view state.
+struct Browser {
+    state: HostBrowser,
+    /// The entry list, for ↑/↓/Enter/Backspace.
+    focus: FocusHandle,
+    scroll: ScrollHandle,
 }
 
 pub struct ProjectList {
@@ -192,6 +206,9 @@ impl ProjectList {
         self.opening = None;
         if let Some(d) = &mut self.dialog {
             d.busy = false;
+            if let Some(b) = &mut d.browser {
+                b.state.loading = false;
+            }
         }
         self.backend = backend.clone();
         self.schedules
@@ -268,7 +285,7 @@ impl ProjectList {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder()));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
-                InputEvent::PressEnter { .. } => this.submit_dialog(window, cx),
+                InputEvent::PressEnter { .. } => this.input_enter(window, cx),
                 InputEvent::Change => {
                     // Typing again clears a stale validation error.
                     if let Some(d) = &mut this.dialog
@@ -289,9 +306,173 @@ impl ProjectList {
             error: None,
             busy: false,
             trust: true,
+            browser: (kind == DialogKind::AddExisting).then(|| Browser {
+                state: HostBrowser::default(),
+                focus: cx.focus_handle(),
+                scroll: ScrollHandle::new(),
+            }),
             _sub: sub,
         });
+        if kind == DialogKind::AddExisting {
+            // The home folder, filling the path box unless typed in first.
+            self.browse(None, false, window, cx);
+        }
         cx.notify();
+    }
+
+    /// Enter in the dialog's input. Add existing: a path other than the
+    /// folder the browser shows jumps the browser there; the shown folder
+    /// (or a blank box) submits.
+    fn input_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &self.dialog else {
+            return;
+        };
+        let Some(b) = &d.browser else {
+            return self.submit_dialog(window, cx);
+        };
+        let value = d.input.read(cx).value().trim().to_string();
+        if value.is_empty() || logic::host_browser::same_path(&value, &b.state.path) {
+            self.submit_dialog(window, cx);
+        } else {
+            self.browse(Some(value), true, window, cx);
+        }
+    }
+
+    /// List `path` (`None` = the daemon user's home) in the browser. Then
+    /// the path box shows the listed folder: always with `fill`, else only
+    /// while it is still empty. A failure is shown in the browser, which
+    /// keeps its old listing.
+    fn browse(
+        &mut self,
+        path: Option<String>,
+        fill: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(d) = &mut self.dialog else {
+            return;
+        };
+        let Some(b) = &mut d.browser else {
+            return;
+        };
+        let seq = b.state.begin();
+        let id = d.id;
+        let token = self.generation.current();
+        let fut = backend.request(ClientMsg::BrowseHost { path });
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let Some(d) = this.dialog.as_mut().filter(|d| d.id == id) else {
+                    return;
+                };
+                let Some(b) = d.browser.as_mut().filter(|b| b.state.is_current(seq)) else {
+                    return;
+                };
+                match reply {
+                    Ok(ServerMsg::HostDirListing {
+                        path,
+                        parent,
+                        roots,
+                        entries,
+                    }) => {
+                        b.state.set_listing(path, parent, roots, entries);
+                        b.scroll.set_offset(gpui::Point::default());
+                        let empty = d.input.read(cx).value().trim().is_empty();
+                        if fill || empty {
+                            let v = b.state.path.clone();
+                            d.input.update(cx, |s, cx| s.set_value(v, window, cx));
+                        }
+                    }
+                    Ok(other) => b.state.set_error(format!("unexpected reply: {other:?}")),
+                    Err(e) => b.state.set_error(error_text(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Select folder `name` and put its path in the path box.
+    fn browser_select(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.dialog else {
+            return;
+        };
+        let Some(b) = &mut d.browser else {
+            return;
+        };
+        if b.state.select(name) {
+            let v = b.state.chosen_path();
+            d.input.update(cx, |s, cx| s.set_value(v, window, cx));
+            cx.notify();
+        }
+    }
+
+    /// Path of the browser's folder `name`, or of its parent, root...
+    fn browser_target(&self, f: impl FnOnce(&HostBrowser) -> Option<String>) -> Option<String> {
+        self.dialog
+            .as_ref()
+            .and_then(|d| d.browser.as_ref())
+            .and_then(|b| f(&b.state))
+    }
+
+    fn browser_open(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = path {
+            self.browse(Some(p), true, window, cx);
+        }
+    }
+
+    /// ↑/↓ select, Enter opens the selected folder, Backspace goes up.
+    fn browser_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            key @ ("up" | "down") => {
+                let Some(d) = &mut self.dialog else {
+                    return;
+                };
+                let Some(b) = &mut d.browser else {
+                    return;
+                };
+                if b.state.step(key == "down").is_some() {
+                    if let Some(ix) = b.state.selected_index() {
+                        b.scroll.scroll_to_item(ix);
+                    }
+                    let v = b.state.chosen_path();
+                    d.input.update(cx, |s, cx| s.set_value(v, window, cx));
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                let p = self.browser_target(|b| b.selected().map(|s| b.child_path(s)));
+                match p {
+                    Some(p) => self.browser_open(Some(p), window, cx),
+                    // Nothing selected: Enter adds the shown folder.
+                    None => self.submit_dialog(window, cx),
+                }
+            }
+            "backspace" => {
+                let p = self.browser_target(|b| b.parent.clone());
+                self.browser_open(p, window, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        if let Some(b) = self.dialog.as_mut().and_then(|d| d.browser.as_mut()) {
+            b.state.toggle_hidden();
+            cx.notify();
+        }
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -621,12 +802,18 @@ impl ProjectList {
             DialogKind::NewProject => "Creates a folder in your projects root and runs git init.",
             DialogKind::AddExisting => "Registers a folder on the daemon's host as a project.",
         };
-        let card = modal::card(460., kind.title(), Some(description.into()), cx)
+        let width = if dialog.browser.is_some() { 680. } else { 460. };
+        let browser = dialog
+            .browser
+            .as_ref()
+            .map(|b| self.render_browser(b, dialog.busy, cx));
+        let card = modal::card(width, kind.title(), Some(description.into()), cx)
             .id("dialog")
             .child(
                 v_flex()
                     .gap_2()
                     .child(Input::new(&dialog.input).disabled(dialog.busy))
+                    .children(browser)
                     .when(kind == DialogKind::AddExisting, |el| {
                         el.child(
                             Checkbox::new("dialog-trust")
@@ -670,6 +857,204 @@ impl ProjectList {
                     ),
             );
         modal::modal("dialog-scrim", card, Self::close_dialog, cx)
+    }
+
+    /// The Add existing browser: toolbar (Up, Home, drives, breadcrumb,
+    /// Show hidden), then the folder's entries.
+    fn render_browser(&self, b: &Browser, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let st = &b.state;
+        let parent = st.parent.clone();
+        let mut toolbar = h_flex()
+            .gap_1()
+            .child(
+                Button::new("browse-up")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowUp)
+                    .label("Up")
+                    .tooltip("Parent folder (Backspace)")
+                    .disabled(busy || parent.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.browser_open(parent.clone(), window, cx)
+                    })),
+            )
+            .child(
+                Button::new("browse-home")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(gpui_kit_assets::IconName::House))
+                    .tooltip("Home folder")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.browse(None, true, window, cx)),
+                    ),
+            );
+        // Drive chips: only where there is more than one root (Windows).
+        if st.roots.len() > 1 {
+            let current = st.current_root().map(str::to_string);
+            for (i, root) in st.roots.iter().enumerate() {
+                let r = root.clone();
+                let on = current.as_deref() == Some(root.as_str());
+                toolbar = toolbar.child(
+                    Button::new(("browse-drive", i))
+                        .small()
+                        .map(|el| if on { el.outline() } else { el.ghost() })
+                        .icon(IconName::HardDrive)
+                        .label(root.trim_end_matches('\\').to_string())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.browser_open(Some(r.clone()), window, cx)
+                        })),
+                );
+            }
+        }
+        let mut crumbs = h_flex()
+            .id("browse-crumbs")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap_0p5()
+            .text_sm();
+        let all = st.crumbs();
+        let last = all.len().saturating_sub(1);
+        for (i, (label, path)) in all.into_iter().enumerate() {
+            if i > 0 {
+                crumbs = crumbs.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                );
+            }
+            crumbs = crumbs.child(
+                div()
+                    .id(("browse-crumb", i))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_sm()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(i == last, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .when(i != last, |el| el.text_color(theme.muted_foreground))
+                    .hover(|s| s.bg(theme.secondary_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.browser_open(Some(path.clone()), window, cx)
+                    }))
+                    .child(label),
+            );
+        }
+        toolbar = toolbar
+            .child(div().w(px(6.)))
+            .child(crumbs)
+            .when(st.loading, |el| el.child(Spinner::new().small()))
+            .child(
+                Checkbox::new("browse-hidden")
+                    .label("Show hidden")
+                    .checked(st.show_hidden)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_hidden(cx))),
+            );
+
+        let selected = st.selected();
+        let mut rows = Vec::new();
+        for (i, e) in st.visible().enumerate() {
+            let name = e.name.clone();
+            let row = h_flex()
+                .id(("browse-entry", i))
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_2()
+                .gap_2()
+                .rounded_md()
+                .text_sm()
+                .child(
+                    Icon::new(if e.is_dir {
+                        IconName::Folder
+                    } else {
+                        IconName::File
+                    })
+                    .small()
+                    .text_color(theme.muted_foreground),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                .when(e.is_git_repo, |el| {
+                    el.child(Tag::info().outline().xsmall().child("git"))
+                });
+            rows.push(if e.is_dir {
+                let is_sel = selected == Some(e.name.as_str());
+                let focus = b.focus.clone();
+                row.cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .when(is_sel, |el| {
+                        el.bg(theme.list_active)
+                            .border_color(theme.list_active_border)
+                    })
+                    .when(!is_sel, |el| el.hover(|s| s.bg(theme.secondary_hover)))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        window.focus(&focus, cx);
+                        if ev.click_count() >= 2 {
+                            let p = this.browser_target(|b| Some(b.child_path(&name)));
+                            this.browser_open(p, window, cx);
+                        } else {
+                            this.browser_select(&name, window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            } else {
+                // Files are context only: dimmed, not selectable.
+                row.border_1()
+                    .border_color(gpui::transparent_black())
+                    .text_color(theme.muted_foreground.opacity(0.7))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground.opacity(0.7))
+                            .child(logic::files::size_label(e.size)),
+                    )
+                    .into_any_element()
+            });
+        }
+        let empty = rows.is_empty();
+        let list = div()
+            .id("browse-list")
+            .track_focus(&b.focus)
+            .on_key_down(cx.listener(Self::browser_key))
+            .h(px(BROWSER_H))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .focus(|s| s.border_color(theme.ring))
+            .child(
+                v_flex()
+                    .id("browse-rows")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&b.scroll)
+                    .children(rows)
+                    .when(empty && !st.loading && !st.path.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(if st.hides_some() {
+                                    "Only hidden entries here (turn on Show hidden)."
+                                } else {
+                                    "This folder is empty."
+                                }),
+                        )
+                    }),
+            );
+        v_flex()
+            .gap_1()
+            .child(toolbar)
+            .when_some(st.error.clone(), |el, err| {
+                el.child(modal::error_line(err.into(), cx))
+            })
+            .child(list)
+            .into_any_element()
     }
 }
 

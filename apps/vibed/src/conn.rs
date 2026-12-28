@@ -791,6 +791,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let entries = files::list_dir(&root, &path)?;
             ServerMsg::DirListing { path, entries }
         }
+        ClientMsg::BrowseHost { path } => files::browse_host(path.as_deref())?,
         ClientMsg::ReadFile { scope, path } => {
             let root = scope_root(state, &scope)?;
             let (bytes, is_binary) = files::read_file(&root, &path)?;

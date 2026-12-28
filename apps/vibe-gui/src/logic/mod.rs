@@ -12,7 +12,7 @@
 //! (the system-resources pill), [`follow`] (Follow mode), [`feedback`]
 //! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts),
 //! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
-//! Schedules panel).
+//! Schedules panel), [`host_browser`] (the "Add existing folder" browser).
 
 pub mod actions;
 pub mod agents;
@@ -25,6 +25,7 @@ pub mod feedback;
 pub mod files;
 pub mod follow;
 pub mod fuzzy;
+pub mod host_browser;
 pub mod hosts;
 pub mod key_setup;
 pub mod keymap;

@@ -15,7 +15,9 @@
 #      GUI_SHOT_WAIT (seconds per step, default 3),
 #      GUI_SHOT_KEEP=1 keeps the temp dir (logs) for debugging,
 #      GUI_SHOT_EXTRA=1 adds: validation error in the dialog (04), Escape,
-#      "Add existing folder" with an external repo (05), search (06).
+#      "Add existing folder": its browser on the home folder (05a), a
+#      selected folder (05a2), one opened by double-click (05a3), jumped
+#      to a typed path (05b), then the added external repo (05), search (06).
 set -euo pipefail
 # The throwaway daemon never polls GitHub for app updates.
 export VIBED_UPDATES=off
@@ -126,7 +128,7 @@ click() { # x y (window coordinates)
 shot 01-empty.png
 
 # "+ New project" button (top right of the list header).
-click 1330 126
+click 1099 126
 sleep 1
 xdotool type --delay 60 demo
 xdotool key Return
@@ -189,8 +191,14 @@ sleep "$WAIT"
 if [ "${GUI_SHOT_EXTRA:-0}" = 1 ]; then
   EXT="$TMP/elsewhere/side-project"
   mkdir -p "$EXT" && git -C "$EXT" init -q -b main
+  # Something to browse in the home folder: a repo (git badge), a plain
+  # folder, a hidden one, and a file (dimmed).
+  mkdir -p "$HOME/code/app" "$HOME/Documents" "$HOME/.cache"
+  git -C "$HOME/code/app" init -q -b main
+  printf 'notes\n' >"$HOME/notes.txt"
+  printf 'readme\n' >"$EXT/README.md"
 
-  click 1330 126            # + New project
+  click 1099 126            # + New project
   sleep 1
   xdotool type --delay 40 '../bad'
   xdotool key Return
@@ -199,16 +207,35 @@ if [ "${GUI_SHOT_EXTRA:-0}" = 1 ]; then
   xdotool key Escape        # closes the dialog
   sleep 1
 
-  click 1175 126            # Add existing folder
+  click 946 126             # Add existing folder
+  sleep "$WAIT"
+  shot 05a-add-browser.png  # home listed, its path in the box
+  click 540 453             # "code": selects it, fills the path
+  xdotool key Down          # next folder: "vibed"
   sleep 1
+  shot 05a2-add-selected.png
+  xdotool mousemove --window "$WID" 540 425 click --repeat 2 --delay 80 1
+  sleep "$WAIT"             # double-click opens "Documents" (empty)
+  shot 05a3-add-opened.png
+  xdotool key BackSpace     # back up to home
+  sleep "$WAIT"
+  click 800 353             # the path box
+  xdotool key ctrl+a
+  xdotool type --delay 20 "$TMP/elsewhere"
+  xdotool key Return        # jumps the browser there
+  sleep "$WAIT"
+  shot 05b-add-browsed.png
+  xdotool key ctrl+a
   xdotool type --delay 20 "$EXT"
-  xdotool key Return
+  xdotool key Return        # browse into it...
+  sleep "$WAIT"
+  xdotool key Return        # ...and Enter on the shown folder adds it
   sleep "$WAIT"
   click 52 68               # Back
   sleep "$WAIT"
   shot 05-external.png
 
-  click 800 182             # search box
+  click 600 182             # search box
   xdotool type --delay 60 SIDE
   sleep 1
   shot 06-search.png
