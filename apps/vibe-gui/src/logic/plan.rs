@@ -5,6 +5,7 @@
 //! - the draft tree (epics with their children) and which publish
 //!   buttons show;
 //! - spike labels and cleanup, and what ending a thread takes;
+//! - "Open as page" (drafts, spike plans and findings as kit pages);
 //! - the issue tree (epics expandable with their children) and the
 //!   Start session choice;
 //! - small labels: sizes, `#N` lists, the issue list's age;
@@ -14,8 +15,8 @@
 use std::collections::HashSet;
 
 use vibe_proto::{
-    DraftSize, InboxIdea, IssueDraft, IssueInfo, SessionInfo, SessionKind, SessionStatus, Spike,
-    SpikeStatus,
+    DraftSize, InboxIdea, IssueDraft, IssueInfo, PlanState, SessionInfo, SessionKind,
+    SessionStatus, Spike, SpikeStatus,
 };
 
 use super::sessions::sort_sessions;
@@ -712,6 +713,67 @@ pub fn ordered_spikes(spikes: &[Spike]) -> Vec<&Spike> {
             .then_with(|| a.id.cmp(&b.id))
     });
     v
+}
+
+// ---- open as page ------------------------------------------------------------
+
+/// What an "Open as page" dialog shows: a draft's body, or a spike's plan
+/// or findings (by id, so it follows the plan's updates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageSource {
+    Draft(String),
+    SpikePlan(String),
+    SpikeFindings(String),
+}
+
+/// Whether Markdown `text` gets an "Open as page" button: only when
+/// there is something to show.
+pub fn offers_page(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+/// The spike's plan, when its card shows it (while it waits for an
+/// answer) and it isn't empty.
+pub fn spike_plan_shown(s: &Spike) -> Option<&str> {
+    Some(s.plan.as_str()).filter(|p| s.status == SpikeStatus::Proposed && offers_page(p))
+}
+
+/// The spike's findings, when there are any.
+pub fn spike_findings(s: &Spike) -> Option<&str> {
+    s.findings.as_deref().filter(|f| offers_page(f))
+}
+
+/// The dialog's title and Markdown for `source` in `plan`; `None` once
+/// it's gone or empty.
+pub fn page_content(plan: &PlanState, source: &PageSource) -> Option<(String, String)> {
+    let spike = |id: &str| plan.spikes.iter().find(|s| s.id == id);
+    let (title, text) = match source {
+        PageSource::Draft(id) => {
+            let d = plan.drafts.iter().find(|d| &d.id == id)?;
+            (d.title.clone(), d.body.as_str())
+        }
+        PageSource::SpikePlan(id) => {
+            let s = spike(id)?;
+            (format!("Spike plan: {}", s.goal), s.plan.as_str())
+        }
+        PageSource::SpikeFindings(id) => {
+            let s = spike(id)?;
+            (format!("Findings: {}", s.goal), s.findings.as_deref()?)
+        }
+    };
+    offers_page(text).then(|| (title, text.to_string()))
+}
+
+/// The page dialog's card width and page height in a `w` × `h` window:
+/// wide like the schedule run history, but no wider than a page reads.
+pub fn page_dialog_size(w: f32, h: f32) -> (f32, f32) {
+    /// Around the card, on each side.
+    const MARGIN: f32 = 32.;
+    /// The workspace header, the card's padding, title, footer and gaps.
+    const CHROME: f32 = 240.;
+    let card_w = (w - 2. * MARGIN).clamp(480., 1100.);
+    let page_h = (h - 2. * MARGIN - CHROME).max(320.);
+    (card_w, page_h)
 }
 
 // ---- issues -----------------------------------------------------------------
@@ -1642,6 +1704,80 @@ mod tests {
             files: vec![],
             created_at: at,
         }
+    }
+
+    #[test]
+    fn open_as_page_only_for_text_that_isnt_empty() {
+        assert!(!offers_page(""));
+        assert!(!offers_page("  \n\t "));
+        assert!(offers_page("## Findings\n\n| a | b |"));
+
+        let mut s = spike("s", SpikeStatus::Proposed, 1);
+        assert_eq!(spike_plan_shown(&s), None);
+        assert_eq!(spike_findings(&s), None);
+        s.plan = "Try **wgpu**".into();
+        s.findings = Some(" \n".into());
+        assert_eq!(spike_plan_shown(&s), Some("Try **wgpu**"));
+        assert_eq!(spike_findings(&s), None);
+        // The card shows the plan only while it waits for an answer.
+        s.status = SpikeStatus::Done;
+        s.findings = Some("It works.".into());
+        assert_eq!(spike_plan_shown(&s), None);
+        assert_eq!(spike_findings(&s), Some("It works."));
+    }
+
+    #[test]
+    fn page_content_follows_the_plan() {
+        let mut d = draft("d", None, 0);
+        let mut s = spike("s", SpikeStatus::Done, 1);
+        s.goal = "Try wgpu".into();
+        s.plan = "the plan".into();
+        let mut plan = PlanState {
+            thread_id: "t".into(),
+            project_id: "p".into(),
+            drafts: vec![d.clone()],
+            spikes: vec![s.clone()],
+            publishing: false,
+            error: None,
+            rev: 1,
+        };
+        let draft_src = PageSource::Draft("d".into());
+        let findings_src = PageSource::SpikeFindings("s".into());
+        // Empty body, no findings yet: nothing to show.
+        assert_eq!(page_content(&plan, &draft_src), None);
+        assert_eq!(page_content(&plan, &findings_src), None);
+        assert_eq!(
+            page_content(&plan, &PageSource::SpikePlan("s".into())),
+            Some(("Spike plan: Try wgpu".into(), "the plan".into()))
+        );
+        d.body = "# Why".into();
+        s.findings = Some("| a |".into());
+        plan.drafts = vec![d];
+        plan.spikes = vec![s];
+        assert_eq!(
+            page_content(&plan, &draft_src),
+            Some(("title d".into(), "# Why".into()))
+        );
+        assert_eq!(
+            page_content(&plan, &findings_src),
+            Some(("Findings: Try wgpu".into(), "| a |".into()))
+        );
+        plan.drafts.clear();
+        assert_eq!(page_content(&plan, &draft_src), None);
+        assert_eq!(
+            page_content(&plan, &PageSource::SpikePlan("x".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn page_dialog_is_wide_but_bounded() {
+        assert_eq!(page_dialog_size(1920., 1080.), (1100., 1080. - 64. - 240.));
+        assert_eq!(
+            page_dialog_size(900., 700.),
+            (900. - 64., 700. - 64. - 240.)
+        );
+        assert_eq!(page_dialog_size(300., 200.), (480., 320.));
     }
 
     #[test]

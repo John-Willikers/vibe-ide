@@ -1016,6 +1016,11 @@ impl Render for Workspace {
                 || (self.archived_open && !self.archived.is_empty());
             page.update(cx, |p, cx| p.set_covered(covered, cx));
         }
+        // The same for the Plan tab's page dialog.
+        let plan_covered =
+            self.dialog.is_some() || (self.archived_open && !self.archived.is_empty());
+        self.plan
+            .update(cx, |p, cx| p.set_covered(plan_covered, cx));
         let center = self.render_center(cx);
         let merge_panel = self.render_merge_panel(cx);
         let archived = self.render_archived_dropdown(cx);

@@ -22,8 +22,9 @@ use gpui_component::{
 use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{ClientMsg, DraftSize, IssueDraft, PlanState, Spike, SpikeStatus};
 
-use crate::logic::plan::{self as rules, PublishTarget, RowAction};
+use crate::logic::plan::{self as rules, PageSource, PublishTarget, RowAction};
 
+use super::page::page_button;
 use super::{PlanView, PlanViewEvent};
 
 /// The draft being edited, expanded under its row (or at the top for a
@@ -688,7 +689,8 @@ impl PlanView {
 
     /// Draft `d` of the selected thread in read mode: its body rendered
     /// as markdown, an epic's children in build order (click one to read
-    /// it), and a footer with Publish / Push and ✎ Edit. `inset`: the
+    /// it), and a footer with Open as page, Publish / Push and ✎ Edit.
+    /// `inset`: the
     /// left margin in pixels (the row's indent in the narrow panel, 0 in
     /// a pane of its own).
     pub(super) fn render_reader(
@@ -733,6 +735,13 @@ impl PlanView {
                 .pt_1()
                 .gap_1()
                 .justify_end()
+                .when(rules::offers_page(&d.body), |el| {
+                    el.child(page_button(
+                        "draft-open-page",
+                        PageSource::Draft(d.id.clone()),
+                        cx,
+                    ))
+                })
                 .children(
                     action.map(|a| {
                         publish_button("reader-publish".into(), d, a, blocked.as_deref(), cx)
@@ -1036,18 +1045,40 @@ impl PlanView {
                         s.time_limit_minutes
                     )),
             );
-        if proposed && !s.plan.trim().is_empty() {
-            card = card.child(markdown(format!("spike-plan-{}", s.id), &s.plan));
-        }
-        if let Some(f) = s.findings.as_ref().filter(|f| !f.trim().is_empty()) {
-            card = card
+        let section = |title: &'static str, button: Button| {
+            h_flex()
+                .pt_1()
+                .justify_between()
                 .child(
                     div()
-                        .pt_1()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Findings"),
+                        .child(title),
                 )
+                .child(button)
+        };
+        if let Some(plan) = rules::spike_plan_shown(s) {
+            card = card
+                .child(section(
+                    "Plan",
+                    page_button(
+                        ("spike-plan-page", ix),
+                        PageSource::SpikePlan(s.id.clone()),
+                        cx,
+                    ),
+                ))
+                .child(markdown(format!("spike-plan-{}", s.id), plan));
+        }
+        if let Some(f) = rules::spike_findings(s) {
+            card = card
+                .child(section(
+                    "Findings",
+                    page_button(
+                        ("spike-findings-page", ix),
+                        PageSource::SpikeFindings(s.id.clone()),
+                        cx,
+                    ),
+                ))
                 .child(markdown(format!("spike-findings-{}", s.id), f));
         }
         if !s.files.is_empty() {
