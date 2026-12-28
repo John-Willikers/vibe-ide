@@ -1,6 +1,8 @@
-//! The Project list screen: search, project cards, "+ New project" and
-//! "Add existing folder" dialogs (the latter with a browser of the daemon's
-//! host, [`logic::host_browser`]), and the host's Schedules panel
+//! The Project list screen: search, project cards, "+ New project", "Add
+//! existing folder" (with a browser of the daemon's host,
+//! [`logic::host_browser`]) and "Import from GitHub" (a clone with the
+//! server's `gh`, [`logic::github_import`]) dialogs, and the host's
+//! Schedules panel
 //! ([`crate::schedules_view`]) on the right. Emits
 //! [`ProjectListEvent::Open`] once the daemon has opened a project.
 
@@ -26,6 +28,7 @@ use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg};
 
 use crate::backend::{Backend, error_text};
 use crate::logic;
+use crate::logic::github_import::{self, GithubImport};
 use crate::logic::host_browser::HostBrowser;
 use crate::modal;
 use crate::schedules_view::{SchedulesEvent, SchedulesView};
@@ -34,6 +37,8 @@ use crate::schedules_view::{SchedulesEvent, SchedulesView};
 const CARD_W: f32 = 300.;
 /// Height of the "Add existing folder" browser's list.
 const BROWSER_H: f32 = 300.;
+/// Height of the "Import from GitHub" repo list.
+const REPO_LIST_H: f32 = 240.;
 
 /// Emitted to the app shell.
 #[derive(Debug, Clone)]
@@ -49,6 +54,7 @@ pub enum ProjectListEvent {
 enum DialogKind {
     NewProject,
     AddExisting,
+    ImportGithub,
 }
 
 impl DialogKind {
@@ -56,6 +62,7 @@ impl DialogKind {
         match self {
             DialogKind::NewProject => "New project",
             DialogKind::AddExisting => "Add existing folder",
+            DialogKind::ImportGithub => "Import from GitHub",
         }
     }
 
@@ -63,6 +70,7 @@ impl DialogKind {
         match self {
             DialogKind::NewProject => "my-project",
             DialogKind::AddExisting => "/path/to/folder",
+            DialogKind::ImportGithub => "owner/repo, or a GitHub URL",
         }
     }
 
@@ -70,16 +78,28 @@ impl DialogKind {
         match self {
             DialogKind::NewProject => "Create",
             DialogKind::AddExisting => "Add",
+            DialogKind::ImportGithub => "Import",
         }
     }
 
     /// `trust`: the "Trust this folder for Claude Code" box (adding an
-    /// existing folder; a new project is always trusted).
-    fn request(self, value: String, trust: bool) -> ClientMsg {
+    /// existing folder or importing; a new project is always trusted).
+    /// `name`: the folder name box (importing).
+    fn request(self, value: String, name: String, trust: bool) -> ClientMsg {
         match self {
             DialogKind::NewProject => ClientMsg::CreateProject { name: value },
             DialogKind::AddExisting => ClientMsg::AddExistingProject { path: value, trust },
+            DialogKind::ImportGithub => ClientMsg::ImportGithubProject {
+                repo: value,
+                name: Some(name),
+                trust,
+            },
         }
+    }
+
+    /// Shows the "Trust this folder for Claude Code" box.
+    fn asks_trust(self) -> bool {
+        matches!(self, DialogKind::AddExisting | DialogKind::ImportGithub)
     }
 }
 
@@ -91,10 +111,21 @@ struct Dialog {
     input: Entity<InputState>,
     error: Option<SharedString>,
     busy: bool,
-    /// "Trust this folder for Claude Code" (Add existing only).
+    /// "Trust this folder for Claude Code" (Add existing and Import).
     trust: bool,
     /// The folder browser (Add existing only).
     browser: Option<Browser>,
+    /// The repo list and folder name (Import from GitHub only).
+    import: Option<Import>,
+    _sub: Subscription,
+}
+
+/// The "Import from GitHub" dialog's view state.
+struct Import {
+    state: GithubImport,
+    /// The "Folder name" box.
+    name: Entity<InputState>,
+    scroll: ScrollHandle,
     _sub: Subscription,
 }
 
@@ -209,11 +240,17 @@ impl ProjectList {
             if let Some(b) = &mut d.browser {
                 b.state.loading = false;
             }
+            if let Some(im) = &mut d.import {
+                im.state.loading = false;
+                im.state.finish();
+            }
         }
         self.backend = backend.clone();
         self.schedules
             .update(cx, |s, cx| s.set_backend(backend, cx));
         self.refresh(cx);
+        // An open Import dialog lists from the new connection.
+        self.load_repos(cx);
     }
 
     /// The Schedules panel, for the app to hand it daemon pushes.
@@ -293,11 +330,50 @@ impl ProjectList {
                     {
                         cx.notify();
                     }
+                    // Import: the list filters, the folder name follows.
+                    if let Some(d) = &mut this.dialog
+                        && let Some(im) = &mut d.import
+                    {
+                        im.state.open_instead = None;
+                        let value = d.input.read(cx).value().to_string();
+                        if let Some(name) = im.state.follow_name(&value) {
+                            im.name.update(cx, |s, cx| s.set_value(name, window, cx));
+                        }
+                        im.scroll.set_offset(gpui::Point::default());
+                        cx.notify();
+                    }
                 }
                 _ => {}
             }
         });
         input.update(cx, |state, cx| state.focus(window, cx));
+        let import = (kind == DialogKind::ImportGithub).then(|| {
+            let name = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name"));
+            let sub = cx.subscribe_in(&name, window, |this, _, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::PressEnter { .. } => this.submit_dialog(window, cx),
+                    InputEvent::Change => {
+                        // Typed by the user (`set_value` doesn't emit it):
+                        // the name stops following the repo.
+                        if let Some(d) = &mut this.dialog
+                            && let Some(im) = &mut d.import
+                        {
+                            im.state.name_edited = true;
+                            im.state.open_instead = None;
+                            d.error = None;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            Import {
+                state: GithubImport::loading(),
+                name,
+                scroll: ScrollHandle::new(),
+                _sub: sub,
+            }
+        });
         self.next_dialog_id += 1;
         self.dialog = Some(Dialog {
             id: self.next_dialog_id,
@@ -311,13 +387,86 @@ impl ProjectList {
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
             }),
+            import,
             _sub: sub,
         });
         if kind == DialogKind::AddExisting {
             // The home folder, filling the path box unless typed in first.
             self.browse(None, false, window, cx);
         }
+        if kind == DialogKind::ImportGithub {
+            self.load_repos(cx);
+        }
         cx.notify();
+    }
+
+    /// Ask the daemon for the repos its `gh` account can reach.
+    fn load_repos(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(d) = &mut self.dialog else {
+            return;
+        };
+        let Some(im) = &mut d.import else {
+            return;
+        };
+        im.state.loading = true;
+        let id = d.id;
+        let token = self.generation.current();
+        let fut = backend.request(ClientMsg::ListGithubRepos { query: None });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let Some(im) = this
+                    .dialog
+                    .as_mut()
+                    .filter(|d| d.id == id)
+                    .and_then(|d| d.import.as_mut())
+                else {
+                    return;
+                };
+                im.state.set_repos(match reply {
+                    Ok(ServerMsg::GithubRepos { repos }) => Ok(repos),
+                    Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                    Err(e) => Err(error_text(&e)),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A clicked repo row: its name goes in the repo box (and the folder
+    /// name follows, unless edited).
+    fn pick_repo(&mut self, full_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.dialog else {
+            return;
+        };
+        let Some(im) = &mut d.import else {
+            return;
+        };
+        d.error = None;
+        im.state.open_instead = None;
+        if let Some(name) = im.state.follow_name(&full_name) {
+            im.name.update(cx, |s, cx| s.set_value(name, window, cx));
+        }
+        d.input
+            .update(cx, |s, cx| s.set_value(full_name, window, cx));
+        cx.notify();
+    }
+
+    /// A pushed `ImportProgress` (from the app's event loop).
+    pub fn on_import_progress(&mut self, repo: &str, line: &str, cx: &mut Context<Self>) {
+        if let Some(im) = self.dialog.as_mut().and_then(|d| d.import.as_mut())
+            && im.state.on_progress(repo, line)
+        {
+            cx.notify();
+        }
     }
 
     /// Enter in the dialog's input. Add existing: a path other than the
@@ -495,19 +644,48 @@ impl ProjectList {
             cx.notify();
             return;
         };
-        let value = dialog.input.read(cx).value().trim().to_string();
+        let mut value = dialog.input.read(cx).value().trim().to_string();
         if value.is_empty() {
             dialog.error = Some(match dialog.kind {
                 DialogKind::NewProject => "Enter a project name.".into(),
                 DialogKind::AddExisting => "Enter a folder path.".into(),
+                DialogKind::ImportGithub => "Pick a repo, or type owner/repo or its URL.".into(),
             });
             cx.notify();
             return;
         }
+        let mut name = String::new();
+        if let Some(im) = &mut dialog.import {
+            let typed = im.name.read(cx).value().to_string();
+            let (repo, folder) = match github_import::validate(&value, &typed) {
+                Ok(v) => v,
+                Err(e) => {
+                    dialog.error = Some(e.into());
+                    cx.notify();
+                    return;
+                }
+            };
+            // A clash with a project we know of needs no round trip.
+            if let Some(p) = github_import::existing_project(&self.projects, &folder) {
+                dialog.error = Some(
+                    format!(
+                        "There is already a project named \u{201c}{folder}\u{201d}. \
+                         Pick another folder name, or open that one."
+                    )
+                    .into(),
+                );
+                im.state.open_instead = Some(p.id.clone());
+                cx.notify();
+                return;
+            }
+            im.state.start(repo.clone());
+            (value, name) = (repo, folder);
+        }
         dialog.busy = true;
         dialog.error = None;
         let (id, kind) = (dialog.id, dialog.kind);
-        let fut = backend.project_request(kind.request(value, dialog.trust));
+        let folder = name.clone();
+        let fut = backend.project_request(kind.request(value, name, dialog.trust));
         let token = self.generation.current();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -530,7 +708,18 @@ impl ProjectList {
                     Err(e) if still_open => {
                         if let Some(d) = &mut this.dialog {
                             d.busy = false;
+                            if let Some(im) = &mut d.import {
+                                im.state.finish();
+                                // The folder exists: offer to open it once
+                                // the refresh below shows it is a project.
+                                if e.contains("already exists") {
+                                    im.state.open_instead = Some(folder.clone());
+                                }
+                            }
                             d.error = Some(e.into());
+                        }
+                        if kind == DialogKind::ImportGithub {
+                            this.refresh(cx);
                         }
                         focus_dialog_input(this, window, cx);
                     }
@@ -621,6 +810,16 @@ impl ProjectList {
             .child(
                 h_flex()
                     .gap_2()
+                    .child(
+                        Button::new("import-github")
+                            .outline()
+                            .icon(IconName::Github)
+                            .label("Import from GitHub")
+                            .disabled(!connected)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_dialog(DialogKind::ImportGithub, window, cx)
+                            })),
+                    )
                     .child(
                         Button::new("add-existing")
                             .outline()
@@ -767,7 +966,7 @@ impl ProjectList {
                 cx,
                 IconName::FolderOpen,
                 format!("No projects yet in {projects_root} — create one!").into(),
-                "Use \u{201c}New project\u{201d} to start a fresh git repo, or add a folder you already have."
+                "Use \u{201c}New project\u{201d} to start a fresh git repo, add a folder you already have, or import one from GitHub."
                     .into(),
             )
             .into_any_element();
@@ -801,12 +1000,28 @@ impl ProjectList {
         let description = match kind {
             DialogKind::NewProject => "Creates a folder in your projects root and runs git init.",
             DialogKind::AddExisting => "Registers a folder on the daemon's host as a project.",
+            DialogKind::ImportGithub => {
+                "Clones a GitHub repo into your projects root with the server's gh login."
+            }
         };
-        let width = if dialog.browser.is_some() { 680. } else { 460. };
+        let width = if dialog.browser.is_some() || dialog.import.is_some() {
+            680.
+        } else {
+            460.
+        };
         let browser = dialog
             .browser
             .as_ref()
             .map(|b| self.render_browser(b, dialog.busy, cx));
+        let import = dialog
+            .import
+            .as_ref()
+            .map(|im| self.render_import(dialog, im, cx));
+        let open_instead = dialog
+            .import
+            .as_ref()
+            .and_then(|im| im.state.open_instead.clone())
+            .filter(|id| github_import::existing_project(&self.projects, id).is_some());
         let card = modal::card(width, kind.title(), Some(description.into()), cx)
             .id("dialog")
             .child(
@@ -814,7 +1029,8 @@ impl ProjectList {
                     .gap_2()
                     .child(Input::new(&dialog.input).disabled(dialog.busy))
                     .children(browser)
-                    .when(kind == DialogKind::AddExisting, |el| {
+                    .children(import)
+                    .when(kind.asks_trust(), |el| {
                         el.child(
                             Checkbox::new("dialog-trust")
                                 .label("Trust this folder for Claude Code")
@@ -838,6 +1054,17 @@ impl ProjectList {
             )
             .child(
                 modal::footer()
+                    .when_some(open_instead, |el, id| {
+                        el.child(
+                            Button::new("dialog-open-instead")
+                                .outline()
+                                .label("Open it instead")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dialog = None;
+                                    this.open_project(id.clone(), window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("dialog-cancel")
                             .ghost()
@@ -857,6 +1084,140 @@ impl ProjectList {
                     ),
             );
         modal::modal("dialog-scrim", card, Self::close_dialog, cx)
+    }
+
+    /// Import from GitHub, under the repo box: the account's repos (filtered
+    /// by the box; a click fills it), the folder name box, and the clone's
+    /// progress.
+    fn render_import(&self, dialog: &Dialog, im: &Import, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let st = &im.state;
+        let input = dialog.input.read(cx).value().to_string();
+        let busy = dialog.busy;
+        let mut rows = Vec::new();
+        for (i, (r, m)) in st.visible(&input).into_iter().enumerate() {
+            let full = r.full_name.clone();
+            let name = crate::palette::highlighted(
+                &r.full_name,
+                crate::palette::char_ranges(&r.full_name, &m.positions, 0),
+                theme.primary,
+            );
+            rows.push(
+                h_flex()
+                    .id(("import-repo", i))
+                    .flex_shrink_0()
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .text_sm()
+                    .when(!busy, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme.secondary_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pick_repo(full.clone(), window, cx)
+                            }))
+                    })
+                    .child(
+                        Icon::new(IconName::Github)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(div().flex_shrink_0().child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(r.description.clone()),
+                    )
+                    .when(r.private, |el| {
+                        el.child(Tag::secondary().outline().xsmall().child("private"))
+                    })
+                    .into_any_element(),
+            );
+        }
+        let note: Option<String> = if st.loading {
+            Some("Loading your repos\u{2026}".into())
+        } else if let Some(e) = &st.list_error {
+            Some(format!(
+                "Couldn't list your repos: {e} You can still type owner/repo above."
+            ))
+        } else if st.repos.is_empty() {
+            Some("No repos on this GitHub account. Type owner/repo above.".into())
+        } else if rows.is_empty() {
+            Some("No repo here matches. Importing what you typed works too.".into())
+        } else {
+            None
+        };
+        let list = div()
+            .id("import-list")
+            .h(px(REPO_LIST_H))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                v_flex()
+                    .id("import-rows")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&im.scroll)
+                    .children(rows)
+                    .when_some(note, |el, note| {
+                        el.child(
+                            h_flex()
+                                .p_2()
+                                .gap_2()
+                                .items_start()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .when(st.loading, |el| el.child(Spinner::new().small()))
+                                .child(div().flex_1().min_w_0().child(note)),
+                        )
+                    }),
+            );
+        let progress = busy.then(|| {
+            let line = st.progress.clone().unwrap_or_else(|| {
+                format!(
+                    "Cloning {}\u{2026}",
+                    st.cloning.as_deref().unwrap_or("the repo")
+                )
+            });
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().small())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(crate::fonts::mono())
+                        .child(line),
+                )
+        });
+        v_flex()
+            .gap_2()
+            .child(list)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Folder name"),
+                    )
+                    .child(div().flex_1().child(Input::new(&im.name).disabled(busy))),
+            )
+            .children(progress)
+            .into_any_element()
     }
 
     /// The Add existing browser: toolbar (Up, Home, drives, breadcrumb,

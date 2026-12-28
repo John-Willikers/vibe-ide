@@ -285,7 +285,7 @@ impl CommandPalette {
 
 /// Byte ranges of the chars at `positions` (ascending char indices) in
 /// `text`, offset by `from` chars; merged when adjacent.
-fn char_ranges(text: &str, positions: &[usize], from: usize) -> Vec<Range<usize>> {
+pub(crate) fn char_ranges(text: &str, positions: &[usize], from: usize) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut want = positions.iter().copied().filter(|p| *p >= from).peekable();
     for (ci, (bi, ch)) in text.char_indices().enumerate() {
@@ -302,7 +302,7 @@ fn char_ranges(text: &str, positions: &[usize], from: usize) -> Vec<Range<usize>
     out
 }
 
-fn highlighted(text: &str, ranges: Vec<Range<usize>>, color: Hsla) -> StyledText {
+pub(crate) fn highlighted(text: &str, ranges: Vec<Range<usize>>, color: Hsla) -> StyledText {
     let style = HighlightStyle {
         color: Some(color),
         font_weight: Some(FontWeight::BOLD),

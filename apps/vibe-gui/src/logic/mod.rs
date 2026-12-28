@@ -25,6 +25,7 @@ pub mod feedback;
 pub mod files;
 pub mod follow;
 pub mod fuzzy;
+pub mod github_import;
 pub mod host_browser;
 pub mod hosts;
 pub mod key_setup;
