@@ -176,6 +176,13 @@ pub struct CreateOpts {
     /// there is no branch, diff or plugins. Ending it with cleanup removes
     /// the folder. Used by Feedback sessions.
     pub workdir: Option<PathBuf>,
+    /// Make the worktree on an existing remote branch instead of a new
+    /// one: `branch` (required) tracking this remote-tracking ref (e.g.
+    /// `origin/feature`, fetched by the caller), see
+    /// [`vibe_git::GitBackend::create_worktree_tracking`]. `base` is then
+    /// only recorded (what the branch merges into). A local branch that
+    /// already existed is never deleted by a failed create.
+    pub remote_ref: Option<String>,
 }
 
 impl Default for CreateOpts {
@@ -196,6 +203,7 @@ impl Default for CreateOpts {
             session_mcp_args: Vec::new(),
             chat: false,
             workdir: None,
+            remote_ref: None,
         }
     }
 }
@@ -253,6 +261,14 @@ struct SessionRecord {
     pr_url: Option<String>,
     #[serde(default)]
     pr_number: Option<u64>,
+    /// The GitHub login of the PR's author, for a PR the session picked
+    /// up ([`SessionManager::adopt_pr`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_author: Option<String>,
+    /// The PR was picked up (someone else's, adopted) rather than opened
+    /// by this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pr_adopted: bool,
     /// Unix seconds the branch was merged (locally, or its PR).
     #[serde(default)]
     merged_at: Option<i64>,
@@ -332,6 +348,9 @@ pub struct MergeState {
     pub merged_at: Option<i64>,
     /// See [`SessionManager::mark_merged`].
     pub merged_head: Option<String>,
+    /// See [`SessionManager::adopt_pr`].
+    pub pr_author: Option<String>,
+    pub pr_adopted: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -894,22 +913,40 @@ impl SessionManager {
                 SessionStatus::Starting,
             )?
         };
+        // Whether a failed create may delete the branch: not when it was
+        // there before (an existing branch picked up through `remote_ref`).
+        let mut own_branch = true;
         let (branch, base, worktree) = match &opts.workdir {
             Some(dir) => {
                 fs::create_dir_all(dir)?;
                 (String::new(), String::new(), dir.clone())
             }
             None => {
-                let branch = opts
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| format!("vibe/{}", &id[..8]));
+                let branch = match (&opts.branch, &opts.remote_ref) {
+                    (Some(b), _) => b.clone(),
+                    (None, Some(_)) => {
+                        return Err(CoreError::Invalid(
+                            "a session on a remote branch needs its branch name".into(),
+                        ));
+                    }
+                    (None, None) => format!("vibe/{}", &id[..8]),
+                };
                 let base = match opts.base {
                     Some(b) => b,
                     None => self.git.default_branch(&repo)?,
                 };
                 let worktree = self.config.worktrees_root().join(project_id).join(&id);
-                self.git.create_worktree(&repo, &worktree, &branch, &base)?;
+                match &opts.remote_ref {
+                    Some(remote_ref) => {
+                        own_branch = self
+                            .git
+                            .rev_parse(&repo, &format!("refs/heads/{branch}"))
+                            .is_err();
+                        self.git
+                            .create_worktree_tracking(&repo, &worktree, &branch, remote_ref)?;
+                    }
+                    None => self.git.create_worktree(&repo, &worktree, &branch, &base)?,
+                }
                 (branch, base, worktree)
             }
         };
@@ -918,9 +955,12 @@ impl SessionManager {
                 // The caller's folder: it may hold the caller's files.
                 return;
             }
-            let _ = self
-                .git
-                .remove_worktree(&repo, &worktree, Some(&branch), true);
+            let _ = self.git.remove_worktree(
+                &repo,
+                &worktree,
+                own_branch.then_some(branch.as_str()),
+                true,
+            );
             // Remove the per-project folder too if this was its only session.
             if let Some(parent) = worktree.parent() {
                 let _ = fs::remove_dir(parent);
@@ -939,6 +979,8 @@ impl SessionManager {
             title: opts.title.clone().filter(|t| !t.trim().is_empty()),
             pr_url: None,
             pr_number: None,
+            pr_author: None,
+            pr_adopted: false,
             merged_at: None,
             merged_files: None,
             merged_head: None,
@@ -1159,6 +1201,27 @@ impl SessionManager {
             pr_number: r.pr_number,
             merged_at: r.merged_at,
             merged_head: r.merged_head.clone(),
+            pr_author: r.pr_author.clone(),
+            pr_adopted: r.pr_adopted,
+        })
+    }
+
+    /// Attach someone else's pull request that the session picked up (its
+    /// worktree is on the PR's branch): like [`set_pr`](Self::set_pr),
+    /// plus the PR's author and that it was adopted, not opened here
+    /// (persisted).
+    pub fn adopt_pr(
+        &self,
+        session_id: &str,
+        url: &str,
+        number: u64,
+        author: Option<&str>,
+    ) -> Result<()> {
+        self.update_record(session_id, |r| {
+            r.pr_url = Some(url.to_string());
+            r.pr_number = Some(number);
+            r.pr_author = author.map(str::to_string);
+            r.pr_adopted = true;
         })
     }
 

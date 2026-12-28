@@ -68,6 +68,14 @@ pub enum GitError {
     InvalidRef(String),
     #[error("{command} timed out after {}s", .after.as_secs())]
     TimedOut { command: String, after: Duration },
+    /// The branch is already checked out in another worktree (or the main
+    /// checkout) at `worktree`.
+    #[error("branch {branch} is checked out in {}", .worktree.display())]
+    BranchCheckedOut { branch: String, worktree: PathBuf },
+    /// A local branch has commits the remote branch doesn't, and the
+    /// remote has commits it doesn't: it can't be fast-forwarded.
+    #[error("local branch {branch} has diverged from {remote_ref}")]
+    BranchDiverged { branch: String, remote_ref: String },
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -99,6 +107,25 @@ pub trait GitBackend: Send + Sync {
         branch: &str,
         base: &str,
     ) -> Result<()>;
+    /// New worktree at absolute `worktree_path` on `branch`, tracking the
+    /// remote-tracking ref `remote_ref` (e.g. `origin/feature`, fetched
+    /// first by the caller). Without a local `branch` it is created at
+    /// `remote_ref` (`git worktree add --track -b`). An existing local
+    /// branch is fast-forwarded to `remote_ref` (kept as it is when it is
+    /// already ahead) and used; its upstream is set to `remote_ref`. A
+    /// branch checked out somewhere is [`GitError::BranchCheckedOut`], one
+    /// that diverged is [`GitError::BranchDiverged`]. Parent directories
+    /// are created.
+    fn create_worktree_tracking(
+        &self,
+        repo: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        remote_ref: &str,
+    ) -> Result<()>;
+    /// Where `branch` is checked out (a linked worktree or the main
+    /// checkout), if anywhere.
+    fn branch_worktree(&self, repo: &Path, branch: &str) -> Result<Option<PathBuf>>;
     /// Remove a worktree, prune stale worktree metadata, then optionally
     /// delete its branch (`-D` if `force`, else `-d`). Without `force`, an
     /// unmerged branch is refused up front ([`GitError::BranchNotMerged`])
@@ -796,6 +823,119 @@ impl GitBackend for CliGit {
         ];
         run(repo, &args)?;
         Ok(())
+    }
+
+    fn create_worktree_tracking(
+        &self,
+        repo: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        remote_ref: &str,
+    ) -> Result<()> {
+        if !worktree_path.is_absolute() {
+            return Err(GitError::RelativePath(worktree_path.to_path_buf()));
+        }
+        check_ref(branch)?;
+        check_ref(remote_ref)?;
+        let remote_full = format!("refs/remotes/{remote_ref}");
+        let peeled = format!("{remote_full}^{{commit}}");
+        let verify = run_raw(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &peeled,
+            ],
+        )?;
+        if !verify.status.success() {
+            return Err(GitError::InvalidRef(remote_ref.to_string()));
+        }
+        let remote_oid = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+        if let Some(parent) = worktree_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !branch_exists(repo, branch)? {
+            let args: [&OsStr; 8] = [
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "-q".as_ref(),
+                "--track".as_ref(),
+                "-b".as_ref(),
+                branch.as_ref(),
+                worktree_path.as_os_str(),
+                remote_full.as_ref(),
+            ];
+            run(repo, &args)?;
+            return Ok(());
+        }
+        if let Some(worktree) = self.branch_worktree(repo, branch)? {
+            return Err(GitError::BranchCheckedOut {
+                branch: branch.to_string(),
+                worktree,
+            });
+        }
+        let local_full = format!("refs/heads/{branch}");
+        let is_ancestor = |a: &str, b: &str| -> Result<bool> {
+            let args = ["merge-base", "--is-ancestor", a, b];
+            let out = run_raw(repo, &args)?;
+            match out.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err(command_error(repo, &args, &out)),
+            }
+        };
+        if is_ancestor(&local_full, &remote_oid)? {
+            // Fast-forward (a no-op when they're equal). It isn't checked
+            // out anywhere (checked above), so moving the ref is safe.
+            run(
+                repo,
+                &[
+                    "update-ref",
+                    "-m",
+                    "vibe: fast-forward",
+                    &local_full,
+                    &remote_oid,
+                ],
+            )?;
+        } else if !is_ancestor(&remote_oid, &local_full)? {
+            return Err(GitError::BranchDiverged {
+                branch: branch.to_string(),
+                remote_ref: remote_ref.to_string(),
+            });
+        }
+        let args: [&OsStr; 5] = [
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "-q".as_ref(),
+            worktree_path.as_os_str(),
+            branch.as_ref(),
+        ];
+        run(repo, &args)?;
+        let upstream = format!("--set-upstream-to={remote_ref}");
+        run(repo, &["branch", "-q", &upstream, "--", branch])?;
+        Ok(())
+    }
+
+    fn branch_worktree(&self, repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+        check_ref(branch)?;
+        let want = format!("branch refs/heads/{branch}");
+        let list = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+        let mut current: Option<&str> = None;
+        let lines = split_z(&list);
+        for line in &lines {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                current = Some(p);
+            } else if *line == want {
+                // A registered worktree whose folder is gone (pruned later)
+                // doesn't hold the branch for our purposes.
+                if let Some(p) = current.filter(|p| Path::new(p).exists()) {
+                    return Ok(Some(PathBuf::from(p)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn remove_worktree(

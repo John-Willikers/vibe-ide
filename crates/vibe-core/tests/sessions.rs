@@ -290,6 +290,113 @@ fn create_with_a_chosen_id_branch_and_title() {
     assert_eq!(sm.list(Some("proj")).len(), 1);
 }
 
+/// A bare `origin` for the fixture's project holding branch `feature`
+/// (one commit past master) that the project itself doesn't have locally,
+/// fetched so `origin/feature` exists. Returns the bare repo and the
+/// branch's commit.
+fn remote_feature(fx: &Fixture) -> (PathBuf, String) {
+    let repo = fx.project_path();
+    let bare = fx.root.path().join("origin.git");
+    git(
+        fx.root.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    fs::write(repo.join("feature.txt"), "theirs\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "teammate",
+        ],
+    );
+    git(&repo, &["push", "-q", "origin", "feature"]);
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "master"]);
+    git(&repo, &["branch", "-q", "-D", "feature"]);
+    git(&repo, &["fetch", "-q", "origin", "feature"]);
+    (bare, tip)
+}
+
+#[test]
+fn create_on_an_existing_remote_branch() {
+    let fx = Fixture::new();
+    let (bare, tip) = remote_feature(&fx);
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                branch: Some("feature".into()),
+                base: Some("master".into()),
+                remote_ref: Some("origin/feature".into()),
+                title: Some("Their PR".into()),
+                issues: vec![7],
+                ..opts("echo")
+            },
+        )
+        .unwrap();
+    assert_eq!(info.branch, "feature");
+    let wt = PathBuf::from(&info.worktree_path);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "origin/feature"
+    );
+
+    // A second session can't have the same branch.
+    let err = sm
+        .create(
+            "proj",
+            CreateOpts {
+                branch: Some("feature".into()),
+                remote_ref: Some("origin/feature".into()),
+                ..opts("echo")
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CoreError::Git(vibe_git::GitError::BranchCheckedOut { .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(sm.list(Some("proj")).len(), 1);
+    // A remote ref needs the branch name.
+    let err = sm
+        .create(
+            "proj",
+            CreateOpts {
+                remote_ref: Some("origin/feature".into()),
+                ..opts("echo")
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err:?}");
+
+    // Ending with cleanup removes the local worktree and branch only.
+    sm.end(&info.id, true).unwrap();
+    assert!(!wt.exists());
+    let local = Command::new("git")
+        .arg("-C")
+        .arg(fx.project_path())
+        .args(["show-ref", "--verify", "--quiet", "refs/heads/feature"])
+        .status()
+        .unwrap();
+    assert!(!local.success(), "the local branch is deleted");
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/feature"]), tip);
+}
+
 fn uuid_like(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
@@ -948,6 +1055,34 @@ fn sessions_with_vanished_worktrees_are_dropped_on_load() {
     // The pruned list was written back.
     let text = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
     assert!(!text.contains(&gone.id));
+}
+
+#[test]
+fn adopted_pr_is_persisted_and_old_records_load_without_it() {
+    let fx = Fixture::new();
+    let (adopted, plain) = {
+        let sm = fx.manager();
+        let a = sm.create("proj", opts("echo")).unwrap().id;
+        let b = sm.create("proj", opts("echo")).unwrap().id;
+        sm.adopt_pr(&a, "https://github.com/o/r/pull/42", 42, Some("mate"))
+            .unwrap();
+        sm.set_pr(&b, "https://github.com/o/r/pull/43", Some(43))
+            .unwrap();
+        (a, b)
+    };
+    // `plain`'s record has no `pr_author` / `pr_adopted` keys at all, as
+    // in a `sessions.json` written before they existed.
+    let text = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
+    assert_eq!(text.matches("pr_adopted").count(), 1);
+    let sm = fx.manager();
+    let m = sm.merge_state(&adopted).unwrap();
+    assert_eq!(m.pr_number, Some(42));
+    assert_eq!(m.pr_author.as_deref(), Some("mate"));
+    assert!(m.pr_adopted);
+    let m = sm.merge_state(&plain).unwrap();
+    assert_eq!(m.pr_number, Some(43));
+    assert_eq!(m.pr_author, None);
+    assert!(!m.pr_adopted);
 }
 
 #[test]
