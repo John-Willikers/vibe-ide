@@ -28,6 +28,7 @@ mod drafts;
 mod focus;
 mod issues;
 mod new_idea;
+mod page;
 
 use std::collections::{HashMap, HashSet};
 
@@ -154,6 +155,12 @@ pub struct PlanView {
     focus_handle: FocusHandle,
     /// "End thread?" being asked.
     ending: Option<EndThreadDialog>,
+    /// The **Open as page** dialog, while open.
+    page: Option<page::PageDialog>,
+    /// The page dialog's (it takes Escape).
+    page_focus: FocusHandle,
+    /// The workspace's dialogs or menus are over the tab.
+    covered: bool,
     /// Requests in flight, by key ("spike:<id>", "draft:<id>",
     /// "publish", "cleanup"): their buttons spin.
     busy: HashSet<String>,
@@ -201,6 +208,9 @@ impl PlanView {
             collapsed: HashSet::new(),
             focus_handle: cx.focus_handle(),
             ending: None,
+            page: None,
+            page_focus: cx.focus_handle(),
+            covered: false,
             busy: HashSet::new(),
         }
     }
@@ -1185,6 +1195,8 @@ impl Render for PlanView {
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.view_focus, cx);
         }
+        self.sync_page(cx);
+        let page = self.render_page_dialog(window, cx);
         let new_idea = self.render_new_idea_dialog(cx);
         let viewer = self.render_image_viewer(cx);
         let inbox = self.render_inbox(cx);
@@ -1239,6 +1251,7 @@ impl Render for PlanView {
             .relative()
             .bg(theme.background)
             .child(body)
+            .children(page)
             .children(dialog)
             .children(new_idea)
             .children(viewer)

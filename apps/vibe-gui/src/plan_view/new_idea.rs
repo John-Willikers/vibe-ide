@@ -523,7 +523,7 @@ impl PlanView {
 
     /// A dialog closed: the focus goes to the shown chat, else to the
     /// view itself.
-    fn refocus(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refocus(&mut self, cx: &mut Context<Self>) {
         match self.shown_chat.as_ref().and_then(|id| self.chats.get(id)) {
             Some(c) => c.update(cx, |c, cx| c.request_focus(cx)),
             None => self.focus_pending = true,
