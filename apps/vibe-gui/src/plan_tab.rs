@@ -11,9 +11,13 @@
 //!
 //! The daemon builds the plan from the issues (`GetSessionPlan`) and
 //! pushes every change (`SessionPlanChanged`): a box the agent ticks
-//! flips here at once, with a short highlight. While the tab is open the
-//! issues are re-read from GitHub every
-//! [`REFRESH_EVERY`](rules::REFRESH_EVERY). Editing happens on GitHub.
+//! flips here at once, with a short highlight. The workspace keeps one
+//! view per session, so reopening the tab draws the last plan at once.
+//! While the tab is shown the workspace asks again every
+//! [`REFRESH_EVERY`](rules::REFRESH_EVERY); the daemon answers from its
+//! copy and re-reads the issues that are due in the background (the
+//! header spinner shows while it does, [`SessionPlan::reading`]), pushing
+//! what changed. ↻ has it re-read them all. Editing happens on GitHub.
 
 use std::collections::{HashMap, HashSet};
 
@@ -45,7 +49,8 @@ pub struct PlanTabView {
     loading: bool,
     error: Option<SharedString>,
     generation: Generation,
-    poll: Option<Task<()>>,
+    /// The request in flight.
+    request: Option<Task<()>>,
     /// Rows to highlight, by flip number (a new number replays the
     /// highlight).
     flashes: HashMap<TaskKey, u64>,
@@ -63,12 +68,12 @@ impl PlanTabView {
             loading: false,
             error: None,
             generation: Generation::default(),
-            poll: None,
+            request: None,
             flashes: HashMap::new(),
             flash_seq: 0,
             expanded: HashSet::new(),
         };
-        me.restart(cx);
+        me.fetch(false, cx);
         me
     }
 
@@ -76,12 +81,13 @@ impl PlanTabView {
         &self.session_id
     }
 
+    /// A new connection (the shown tab is then asked again, see
+    /// [`Self::fetch`]).
     pub fn set_backend(&mut self, backend: Option<Backend>, cx: &mut Context<Self>) {
         self.generation.bump();
-        self.poll = None;
+        self.request = None;
         self.loading = false;
         self.backend = backend;
-        self.restart(cx);
         cx.notify();
     }
 
@@ -112,58 +118,39 @@ impl PlanTabView {
         cx.notify();
     }
 
-    /// Read the plan now (from GitHub), then again every
-    /// [`REFRESH_EVERY`](rules::REFRESH_EVERY) while the view lives.
-    fn restart(&mut self, cx: &mut Context<Self>) {
-        let Some(_) = &self.backend else { return };
+    /// Ask the daemon for the plan: its copy comes back at once, and the
+    /// issues that are due (all with `refresh`) are read from GitHub in
+    /// the background, the result pushed.
+    pub fn fetch(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         let token = self.generation.current();
+        let msg = ClientMsg::GetSessionPlan {
+            session_id: self.session_id.clone(),
+            refresh,
+        };
         self.loading = true;
-        self.poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let req = this.update(cx, |this, _| {
-                    if !this.generation.is_current(token) {
-                        return None;
-                    }
-                    let backend = this.backend.clone()?;
-                    let msg = ClientMsg::GetSessionPlan {
-                        session_id: this.session_id.clone(),
-                        refresh: true,
-                    };
-                    Some((backend, msg))
-                });
-                let Ok(Some((backend, msg))) = req else {
-                    return;
-                };
-                let reply = backend.request(msg).await;
-                let go_on = this.update(cx, |this, cx| {
-                    if !this.generation.is_current(token) {
-                        return false;
-                    }
-                    match reply {
-                        Ok(ServerMsg::SessionPlan(p)) => this.apply(*p, cx),
-                        Ok(other) => {
-                            this.loading = false;
-                            this.error = Some(format!("unexpected reply {other:?}").into());
-                        }
-                        Err(e) => {
-                            this.loading = false;
-                            this.error = Some(error_text(&e).into());
-                        }
-                    }
-                    cx.notify();
-                    true
-                });
-                if !matches!(go_on, Ok(true)) {
+        self.request = Some(cx.spawn(async move |this, cx| {
+            let reply = backend.request(msg).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
                     return;
                 }
-                cx.background_executor().timer(rules::REFRESH_EVERY).await;
-            }
+                match reply {
+                    Ok(ServerMsg::SessionPlan(p)) => this.apply(*p, cx),
+                    Ok(other) => {
+                        this.loading = false;
+                        this.error = Some(format!("unexpected reply {other:?}").into());
+                    }
+                    Err(e) => {
+                        this.loading = false;
+                        this.error = Some(error_text(&e).into());
+                    }
+                }
+                cx.notify();
+            });
         }));
-    }
-
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.generation.bump();
-        self.restart(cx);
         cx.notify();
     }
 
@@ -228,14 +215,17 @@ impl PlanTabView {
                     ),
             )
             .child(div().flex_1())
-            .when(self.loading, |el| el.child(Spinner::new().small()))
+            .when(
+                self.loading || self.plan.as_ref().is_some_and(|p| p.reading),
+                |el| el.child(Spinner::new().small()),
+            )
             .child(
                 Button::new("plan-refresh")
                     .ghost()
                     .small()
                     .icon(Icon::new(Lucide::RefreshCw))
                     .tooltip("Read the issues from GitHub again")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.fetch(true, cx))),
             )
             .into_any_element()
     }

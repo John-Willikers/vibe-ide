@@ -255,10 +255,46 @@ impl Workspace {
         {
             return;
         }
-        let backend = self.backend.clone();
-        let view = cx.new(|cx| PlanTabView::new(backend, s.id.clone(), cx));
+        let view = match self.plan_views.get(&s.id) {
+            // Its last plan shows at once; the daemon answers from its copy.
+            Some(v) => {
+                v.update(cx, |v, cx| v.fetch(false, cx));
+                v.clone()
+            }
+            None => {
+                let backend = self.backend.clone();
+                let v = cx.new(|cx| PlanTabView::new(backend, s.id.clone(), cx));
+                self.plan_views.insert(s.id.clone(), v.clone());
+                v
+            }
+        };
         self.center = Center::Plan(view);
+        self.start_plan_poll(cx);
         cx.notify();
+    }
+
+    /// Ask the shown Plan tab for its plan every
+    /// [`REFRESH_EVERY`](crate::logic::session_plan::REFRESH_EVERY); the
+    /// other sessions' tabs aren't asked (pushes keep them current).
+    fn start_plan_poll(&mut self, cx: &mut Context<Self>) {
+        if self.plan_poll.is_some() {
+            return;
+        }
+        self.plan_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(crate::logic::session_plan::REFRESH_EVERY)
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if let Center::Plan(v) = &this.center {
+                        v.update(cx, |v, cx| v.fetch(false, cx));
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// `(running, total)` sub-agents of chat session `id`, for its Agents
@@ -373,7 +409,8 @@ impl Workspace {
         match &self.center {
             Center::Diff(v) => v.update(cx, |v, cx| v.set_backend(b, cx)),
             Center::Image(v) => v.update(cx, |v, cx| v.set_backend(b, cx)),
-            Center::Plan(v) => v.update(cx, |v, cx| v.set_backend(b, cx)),
+            // Its backend is set with the other cached Plan tabs'.
+            Center::Plan(v) => v.update(cx, |v, cx| v.fetch(false, cx)),
             _ => {}
         }
     }
