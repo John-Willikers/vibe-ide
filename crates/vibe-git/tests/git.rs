@@ -1214,3 +1214,169 @@ fn status_snapshot_sees_renames_both_ways() {
     paths.sort();
     assert_eq!(paths, ["keep.txt", "moved.txt"]);
 }
+
+/// A repo whose bare `origin` has a teammate's branch `feature` one commit
+/// past master, fetched (so `origin/feature` exists). Returns the teammate's
+/// clone too.
+fn repo_with_remote_feature() -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, repo) = new_repo();
+    let bare = tmp.path().join("origin.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    let mate = tmp.path().join("mate");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            mate.to_str().unwrap(),
+        ],
+    );
+    git(&mate, &["checkout", "-q", "-b", "feature"]);
+    write(&mate, "feature.txt", "theirs\n");
+    commit_all(&mate, "teammate work");
+    git(&mate, &["push", "-q", "origin", "feature"]);
+    CliGit
+        .fetch(&repo, "origin", "feature", NETWORK_TIMEOUT)
+        .unwrap();
+    (tmp, repo, mate)
+}
+
+fn canonical(p: Option<PathBuf>) -> Option<PathBuf> {
+    p.map(|p| p.canonicalize().unwrap())
+}
+
+#[test]
+fn create_worktree_tracking_makes_a_new_local_branch_on_the_remote_one() {
+    let (tmp, repo, _mate) = repo_with_remote_feature();
+    let wt = tmp.path().join("wts").join("pr");
+    CliGit
+        .create_worktree_tracking(&repo, &wt, "feature", "origin/feature")
+        .unwrap();
+    assert_eq!(
+        CliGit.current_branch(&wt).unwrap().as_deref(),
+        Some("feature")
+    );
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&repo, &["rev-parse", "origin/feature"])
+    );
+    assert!(wt.join("feature.txt").exists());
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]).trim(),
+        "origin/feature"
+    );
+    assert_eq!(
+        canonical(CliGit.branch_worktree(&repo, "feature").unwrap()),
+        Some(wt.canonicalize().unwrap())
+    );
+    // An unknown remote branch is an invalid ref.
+    let err = CliGit
+        .create_worktree_tracking(&repo, &tmp.path().join("x"), "nope", "origin/nope")
+        .unwrap_err();
+    assert!(matches!(err, GitError::InvalidRef(_)), "{err:?}");
+    let err = CliGit
+        .create_worktree_tracking(&repo, &tmp.path().join("x"), "-f", "origin/feature")
+        .unwrap_err();
+    assert!(matches!(err, GitError::InvalidRef(_)), "{err:?}");
+}
+
+#[test]
+fn create_worktree_tracking_fast_forwards_an_existing_local_branch() {
+    let (tmp, repo, mate) = repo_with_remote_feature();
+    // An old local copy of the branch (at the first remote commit).
+    git(&repo, &["branch", "feature", "origin/feature"]);
+    let old = git(&repo, &["rev-parse", "feature"]);
+    // The teammate pushes more.
+    write(&mate, "more.txt", "more\n");
+    commit_all(&mate, "more work");
+    git(&mate, &["push", "-q", "origin", "feature"]);
+    CliGit
+        .fetch(&repo, "origin", "feature", NETWORK_TIMEOUT)
+        .unwrap();
+    let wt = tmp.path().join("wts").join("pr");
+    CliGit
+        .create_worktree_tracking(&repo, &wt, "feature", "origin/feature")
+        .unwrap();
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(head, old);
+    assert_eq!(head, git(&mate, &["rev-parse", "HEAD"]));
+    assert!(wt.join("more.txt").exists());
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]).trim(),
+        "origin/feature"
+    );
+}
+
+#[test]
+fn create_worktree_tracking_keeps_a_local_branch_that_is_ahead() {
+    let (tmp, repo, _mate) = repo_with_remote_feature();
+    let first = tmp.path().join("wts").join("first");
+    CliGit
+        .create_worktree_tracking(&repo, &first, "feature", "origin/feature")
+        .unwrap();
+    write(&first, "mine.txt", "mine\n");
+    commit_all(&first, "local work");
+    let ahead = git(&first, &["rev-parse", "HEAD"]);
+    CliGit.remove_worktree(&repo, &first, None, false).unwrap();
+    let wt = tmp.path().join("wts").join("again");
+    CliGit
+        .create_worktree_tracking(&repo, &wt, "feature", "origin/feature")
+        .unwrap();
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), ahead);
+}
+
+#[test]
+fn create_worktree_tracking_refuses_a_diverged_branch() {
+    let (tmp, repo, _mate) = repo_with_remote_feature();
+    git(&repo, &["branch", "feature", "master"]);
+    let side = tmp.path().join("side");
+    git(
+        &repo,
+        &["worktree", "add", "-q", side.to_str().unwrap(), "feature"],
+    );
+    write(&side, "side.txt", "side\n");
+    commit_all(&side, "side work");
+    git(&repo, &["worktree", "remove", side.to_str().unwrap()]);
+    let wt = tmp.path().join("wts").join("pr");
+    let err = CliGit
+        .create_worktree_tracking(&repo, &wt, "feature", "origin/feature")
+        .unwrap_err();
+    assert!(matches!(err, GitError::BranchDiverged { .. }), "{err:?}");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn create_worktree_tracking_refuses_a_branch_busy_in_another_worktree() {
+    let (tmp, repo, _mate) = repo_with_remote_feature();
+    let first = tmp.path().join("wts").join("first");
+    CliGit
+        .create_worktree_tracking(&repo, &first, "feature", "origin/feature")
+        .unwrap();
+    let wt = tmp.path().join("wts").join("second");
+    let err = CliGit
+        .create_worktree_tracking(&repo, &wt, "feature", "origin/feature")
+        .unwrap_err();
+    match err {
+        GitError::BranchCheckedOut { branch, worktree } => {
+            assert_eq!(branch, "feature");
+            assert_eq!(
+                worktree.canonicalize().unwrap(),
+                first.canonicalize().unwrap()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!wt.exists());
+    // The main checkout counts too.
+    assert_eq!(
+        canonical(CliGit.branch_worktree(&repo, "master").unwrap()),
+        Some(repo.canonicalize().unwrap())
+    );
+    assert_eq!(CliGit.branch_worktree(&repo, "nope").unwrap(), None);
+}
