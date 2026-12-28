@@ -1,0 +1,370 @@
+//! Sharing a session's Claude transcript with the team (issue #176).
+//!
+//! When a project has `share_transcripts` on, every PR push also pushes a
+//! redacted copy of the session's Claude Code transcript to a hidden ref
+//! on `origin`: `refs/vibe/transcripts/<branch>/<session-id>`. The ref
+//! points at a commit (written straight into the object database, no
+//! worktree touched) whose tree holds:
+//!
+//! - `transcript.jsonl`: the main thread, redacted;
+//! - `subagents/agent-*.jsonl`: the subagents' threads, when there are any
+//!   (Claude keeps them in `<project dir>/<session-id>/subagents/`);
+//! - `meta.json`: a [`SharedTranscriptMeta`].
+//!
+//! Each push makes a commit whose parent is the previous one, so the push
+//! is a fast-forward and the history is kept. Branch pushes, the PR diff
+//! and a plain `git fetch` never see these refs.
+//!
+//! **Redaction.** Every JSON string (keys too) of every line goes through
+//! [`vibe_proto::redact::redact`]: tokens, emails, IPs, the user and host
+//! names, and home folders (to `~`; #177 rewrites `cwd` on the way in
+//! anyway). A line that isn't JSON is redacted as text. Strings longer
+//! than [`MAX_INLINE_BYTES`] (inlined tool results) are cut, ending with a
+//! `…[truncated N bytes]` marker. Transcripts over [`MAX_TRANSCRIPT_BYTES`]
+//! (subagents included) are not shared at all.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vibe_proto::redact::{RedactCtx, redact};
+
+/// Transcripts (main thread plus subagents) bigger than this are skipped.
+pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 25 * 1024 * 1024;
+/// JSON strings longer than this (inlined tool results) are truncated.
+pub(crate) const MAX_INLINE_BYTES: usize = 64 * 1024;
+
+/// Where shared transcripts live on the remote.
+pub(crate) const REF_PREFIX: &str = "refs/vibe/transcripts";
+/// Where [`shared_transcripts`]-style lookups fetch them to locally.
+pub(crate) const REMOTE_REF_PREFIX: &str = "refs/vibe/remote-transcripts";
+
+/// The main thread's file in a bundle.
+pub(crate) const TRANSCRIPT_FILE: &str = "transcript.jsonl";
+/// The metadata file in a bundle.
+pub(crate) const META_FILE: &str = "meta.json";
+/// The folder of the subagents' threads in a bundle.
+pub(crate) const SUBAGENTS_DIR: &str = "subagents";
+
+/// `meta.json` of a shared transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedTranscriptMeta {
+    /// The Claude session id (the transcript's file name).
+    pub session_id: String,
+    pub branch: String,
+    /// `git config user.name` of whoever shared it (empty if unset).
+    pub author: String,
+    pub title: Option<String>,
+    pub vibe_version: String,
+    /// Unix seconds.
+    pub shared_at: i64,
+    /// The worktree the conversation ran in, on the sharer's machine,
+    /// redacted like the transcript's own `cwd` fields (`~/...`).
+    pub cwd: String,
+}
+
+/// The files of a shared transcript commit, paths relative to its tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bundle {
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// Why a transcript wasn't bundled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Skip {
+    /// No transcript file for the session.
+    Missing,
+    /// Bigger than [`MAX_TRANSCRIPT_BYTES`] (the size in bytes).
+    TooLarge(u64),
+    /// Reading it failed.
+    Io(String),
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Skip::Missing => write!(f, "no Claude transcript was found for this session"),
+            Skip::TooLarge(n) => write!(
+                f,
+                "the transcript is {} MB, over the {} MB sharing limit",
+                n.div_ceil(1024 * 1024),
+                MAX_TRANSCRIPT_BYTES / (1024 * 1024)
+            ),
+            Skip::Io(e) => write!(f, "could not read the transcript: {e}"),
+        }
+    }
+}
+
+/// The subagent transcripts next to `transcript` (`<dir>/<id>/subagents/
+/// agent-*.jsonl`), sorted by name.
+pub(crate) fn subagent_files(transcript: &Path) -> Vec<PathBuf> {
+    let Some(stem) = transcript.file_stem() else {
+        return Vec::new();
+    };
+    let dir = transcript.with_file_name(stem).join(SUBAGENTS_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Read, redact and bundle the transcript at `transcript` (and its
+/// subagents) with `meta`.
+pub(crate) fn build_bundle(
+    transcript: &Path,
+    meta: &SharedTranscriptMeta,
+    ctx: &RedactCtx,
+) -> Result<Bundle, Skip> {
+    let subagents = subagent_files(transcript);
+    let size = |p: &Path| fs::metadata(p).map(|m| m.len());
+    let mut total = match size(transcript) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Skip::Missing),
+        Err(e) => return Err(Skip::Io(e.to_string())),
+    };
+    for p in &subagents {
+        total += size(p).unwrap_or(0);
+    }
+    if total > MAX_TRANSCRIPT_BYTES {
+        return Err(Skip::TooLarge(total));
+    }
+    let read = |p: &Path| {
+        fs::read(p)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map_err(|e| Skip::Io(e.to_string()))
+    };
+    let mut files = vec![(
+        TRANSCRIPT_FILE.to_string(),
+        redact_jsonl(&read(transcript)?, ctx).into_bytes(),
+    )];
+    for p in &subagents {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        files.push((
+            format!("{SUBAGENTS_DIR}/{name}"),
+            redact_jsonl(&read(p)?, ctx).into_bytes(),
+        ));
+    }
+    // The cwd as the redacted lines have it, so #177 can find and rewrite it.
+    let meta = SharedTranscriptMeta {
+        cwd: redact(&meta.cwd, ctx),
+        ..meta.clone()
+    };
+    let mut meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| Skip::Io(e.to_string()))?;
+    meta_json.push(b'\n');
+    files.push((META_FILE.to_string(), meta_json));
+    Ok(Bundle { files })
+}
+
+/// `text` (JSON lines) with every line redacted: JSON lines value by
+/// value ([`redact_value`]), others as text. Blank lines are dropped.
+pub(crate) fn redact_jsonl(text: &str, ctx: &RedactCtx) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut v) => {
+                redact_value(&mut v, ctx);
+                out.push_str(&v.to_string());
+            }
+            Err(_) => out.push_str(&truncate(redact(line, ctx))),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Redact (then [`truncate`]) every string in `v`, object keys included.
+pub(crate) fn redact_value(v: &mut Value, ctx: &RedactCtx) {
+    match v {
+        Value::String(s) => *s = truncate(redact(s, ctx)),
+        Value::Array(items) => items.iter_mut().for_each(|i| redact_value(i, ctx)),
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut val) in old {
+                redact_value(&mut val, ctx);
+                map.insert(redact(&k, ctx), val);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// `s` cut to [`MAX_INLINE_BYTES`] (on a char boundary) with a
+/// `…[truncated N bytes]` marker, when longer.
+pub(crate) fn truncate(s: String) -> String {
+    if s.len() <= MAX_INLINE_BYTES {
+        return s;
+    }
+    let mut cut = MAX_INLINE_BYTES;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…[truncated {} bytes]", &s[..cut], s.len() - cut)
+}
+
+/// Now, in unix seconds.
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/transcripts/session.jsonl");
+
+    fn ctx() -> RedactCtx {
+        RedactCtx {
+            user: Some("alice".into()),
+            host: Some("devbox".into()),
+            home: Some("/home/alice".into()),
+        }
+    }
+
+    fn meta() -> SharedTranscriptMeta {
+        SharedTranscriptMeta {
+            session_id: "11111111-2222-3333-4444-555555555555".into(),
+            branch: "vibe/abc".into(),
+            author: "Alice".into(),
+            title: Some("Fix the parser".into()),
+            vibe_version: "0.1.0".into(),
+            shared_at: 1_766_900_000,
+            cwd: "/home/alice/vibed/app/.worktrees/abc".into(),
+        }
+    }
+
+    #[test]
+    fn secrets_are_gone_and_structure_kept() {
+        let out = redact_jsonl(FIXTURE, &ctx());
+        for secret in [
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "sk-ant-api03-SECRETSECRETSECRET",
+            "alice@example.com",
+            "203.0.113.7",
+            "hunter2",
+            "/home/alice",
+            "devbox",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        let fixture_lines: Vec<_> = FIXTURE.lines().filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), fixture_lines.len());
+        for (a, b) in fixture_lines.iter().zip(&lines) {
+            let a: Value = serde_json::from_str(a).unwrap();
+            let b: Value = serde_json::from_str(b).unwrap();
+            assert_eq!(a["type"], b["type"]);
+            assert_eq!(a["uuid"], b["uuid"]);
+            assert_eq!(a["sessionId"], b["sessionId"]);
+            assert_eq!(a["timestamp"], b["timestamp"]);
+        }
+        // Paths stay readable.
+        assert!(out.contains("~/vibed/app/.worktrees/abc"), "{out}");
+    }
+
+    #[test]
+    fn redacted_transcript_still_imports() {
+        let before = vibe_agent::chat::import_transcript(FIXTURE.lines());
+        let out = redact_jsonl(FIXTURE, &ctx());
+        let after = vibe_agent::chat::import_transcript(out.lines());
+        assert!(!after.is_empty());
+        assert_eq!(before.len(), after.len());
+        let text = format!("{after:?}");
+        assert!(text.contains("Fix the parser please"), "{text}");
+        assert!(!text.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[test]
+    fn huge_strings_are_truncated() {
+        let big = "x".repeat(MAX_INLINE_BYTES + 1000);
+        let line = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": big}
+            ]}
+        })
+        .to_string();
+        let out = redact_jsonl(&line, &ctx());
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        let s = v["message"]["content"][0]["content"].as_str().unwrap();
+        assert!(
+            s.ends_with("…[truncated 1000 bytes]"),
+            "{}",
+            &s[s.len() - 40..]
+        );
+        assert!(s.len() < MAX_INLINE_BYTES + 100);
+        // Multi-byte chars are cut on a boundary.
+        let wide = "é".repeat(MAX_INLINE_BYTES);
+        assert!(truncate(wide).contains("…[truncated"));
+    }
+
+    #[test]
+    fn non_json_lines_are_redacted_as_text() {
+        let out = redact_jsonl("not json ghp_abcdefghijklmnopqrstuvwxyz0123\n\n", &ctx());
+        assert_eq!(out, "not json <redacted>\n");
+    }
+
+    #[test]
+    fn bundle_has_transcript_subagents_and_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("-home-alice-app");
+        let id = "11111111-2222-3333-4444-555555555555";
+        fs::create_dir_all(dir.join(id).join("subagents")).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(&path, FIXTURE).unwrap();
+        fs::write(
+            dir.join(id).join("subagents").join("agent-a1.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/home/alice/x\"}\n",
+        )
+        .unwrap();
+        fs::write(dir.join(id).join("subagents").join("notes.txt"), "skip me").unwrap();
+        let b = build_bundle(&path, &meta(), &ctx()).unwrap();
+        let names: Vec<_> = b.files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["transcript.jsonl", "subagents/agent-a1.jsonl", "meta.json"]
+        );
+        let sub = String::from_utf8(b.files[1].1.clone()).unwrap();
+        assert!(sub.contains("\"cwd\":\"~/x\""), "{sub}");
+        let m: SharedTranscriptMeta = serde_json::from_slice(&b.files[2].1).unwrap();
+        assert_eq!(
+            m,
+            SharedTranscriptMeta {
+                cwd: "~/vibed/app/.worktrees/abc".into(),
+                ..meta()
+            }
+        );
+    }
+
+    #[test]
+    fn missing_and_oversized_transcripts_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nope.jsonl");
+        assert_eq!(build_bundle(&path, &meta(), &ctx()), Err(Skip::Missing));
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(MAX_TRANSCRIPT_BYTES + 1).unwrap();
+        let err = build_bundle(&path, &meta(), &ctx()).unwrap_err();
+        assert_eq!(err, Skip::TooLarge(MAX_TRANSCRIPT_BYTES + 1));
+        assert!(err.to_string().contains("over the 25 MB sharing limit"));
+    }
+}
