@@ -1125,12 +1125,11 @@ case "$M" in
   PATCH)
     cat > "$D/patch"
     {{ echo "PATCH $N"; cat "$D/patch"; echo; }} >> "$D/log"
-    cat "$D/head-$N" > "$F"
-    printf ',' >> "$F"
-    tail -c +2 "$D/patch" >> "$F"
-    cat "$D/gqlhead-$N" > "$D/gql-$N.json"
-    printf ',' >> "$D/gql-$N.json"
-    tail -c +2 "$D/patch" >> "$D/gql-$N.json"
+    # Built aside and moved in: a GET never reads half a file.
+    {{ cat "$D/head-$N"; printf ','; tail -c +2 "$D/patch"; }} > "$F.new"
+    mv "$F.new" "$F"
+    {{ cat "$D/gqlhead-$N"; printf ','; tail -c +2 "$D/patch"; }} > "$D/gql-$N.new"
+    mv "$D/gql-$N.new" "$D/gql-$N.json"
     echo '{{}}' ;;
 esac
 "#,

@@ -21,7 +21,7 @@ use vibe_proto::ProjectInfo;
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
-use crate::fsutil::write_atomic;
+use crate::fsutil::{self, write_atomic};
 
 const REGISTRY_FILE: &str = "projects.json";
 const EXTERNAL_PREFIX: &str = "ext-";
@@ -69,7 +69,7 @@ impl ProjectManager {
     /// A corrupted `projects.json` is an error; it is never overwritten.
     pub fn new(config: Config, git: Arc<dyn GitBackend>) -> Result<Self> {
         config.ensure_dirs()?;
-        let root = fs::canonicalize(&config.projects_root)?;
+        let root = fsutil::canonicalize(&config.projects_root)?;
         let registry = load_registry(&config.state_dir.join(REGISTRY_FILE))?;
         Ok(Self {
             config,
@@ -156,7 +156,7 @@ impl ProjectManager {
     /// Register a git repo that lives outside the projects root, without
     /// moving it. Paths inside the root resolve to that internal project.
     pub fn add_existing(&self, path: &Path) -> Result<ProjectInfo> {
-        let canon = fs::canonicalize(path).map_err(|e| match e.kind() {
+        let canon = fsutil::canonicalize(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => CoreError::NotFound(path.display().to_string()),
             _ => e.into(),
         })?;
@@ -356,8 +356,15 @@ impl ProjectManager {
 
 fn load_registry(path: &Path) -> Result<Registry> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| CoreError::Registry(format!("{}: {e}", path.display()))),
+        Ok(text) => {
+            let mut reg: Registry = serde_json::from_str(&text)
+                .map_err(|e| CoreError::Registry(format!("{}: {e}", path.display())))?;
+            // Registered before `fsutil::canonicalize` dropped `\\?\`.
+            for e in &mut reg.external {
+                e.path = fsutil::plain(std::mem::take(&mut e.path));
+            }
+            Ok(reg)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
         Err(e) => Err(e.into()),
     }

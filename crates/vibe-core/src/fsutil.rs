@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Atomically replace `path` with `bytes`: write a temp file in the same
 /// directory, fsync it, rename it over `path`, then fsync the directory so
@@ -24,9 +24,33 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// `fs::canonicalize`, minus Windows' `\\?\` prefix on drive paths
+/// (`\\?\C:\x` becomes `C:\x`). cmd.exe can't run in a `\\?\` folder:
+/// it falls back to `C:\Windows`, so programs started there write files
+/// in the wrong place.
+pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(plain)
+}
+
+/// `path` without a `\\?\` drive prefix (UNC `\\?\UNC\` paths are kept).
+pub fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_drops_the_verbatim_drive_prefix_only() {
+        assert_eq!(plain(r"\\?\C:\p\x".into()), PathBuf::from(r"C:\p\x"));
+        let unc = PathBuf::from(r"\\?\UNC\server\share");
+        assert_eq!(plain(unc.clone()), unc);
+        assert_eq!(plain("/tmp/x".into()), PathBuf::from("/tmp/x"));
+    }
 
     #[test]
     fn replaces_contents_and_leaves_no_temp_files() {
