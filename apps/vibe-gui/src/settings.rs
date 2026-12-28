@@ -401,6 +401,16 @@ pub struct Settings {
     pub recent_hosts: Vec<String>,
     /// ssh hosts whose "Password login is on" tip got "Not now".
     pub password_tip_dismissed: Vec<String>,
+    /// The machine's own name (its daemon's Welcome) for each host
+    /// connected to before, by [`HostChoice::presence_key`]: what the host
+    /// picker and the host lists show instead of the address.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_names: BTreeMap<String, String>,
+    /// Hosts removed from the Connect screen ([`HostChoice::recent_key`]):
+    /// `~/.ssh/config` aliases and WSL distros stay off the list until
+    /// connected to (or added) again, or shown again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_hosts: Vec<String>,
     /// Push-to-talk in the chat composer: where speech becomes text.
     pub voice: vibe_voice::VoiceConfig,
     pub appearance: AppearanceSettings,
@@ -541,6 +551,7 @@ impl Settings {
     /// remote host or WSL distro moves to the front of the recent list.
     pub fn remember(&mut self, choice: &HostChoice) {
         if let Some(key) = choice.recent_key() {
+            self.hidden_hosts.retain(|h| *h != key);
             self.recent_hosts.retain(|r| *r != key);
             self.recent_hosts.insert(0, key);
             self.recent_hosts.truncate(MAX_RECENT);
@@ -553,6 +564,7 @@ impl Settings {
     /// oldest dropped past [`MAX_RECENT`]. A host already there keeps its
     /// place, and the last host is left alone. False when it was there.
     pub fn add_host(&mut self, host: &str) -> bool {
+        self.hidden_hosts.retain(|h| h != host);
         if self.recent_hosts.iter().any(|h| h == host) {
             return false;
         }
@@ -566,9 +578,62 @@ impl Settings {
     pub fn forget_host(&mut self, host: &str) {
         self.recent_hosts.retain(|h| h != host);
         self.password_tip_dismissed.retain(|h| h != host);
+        self.host_names.remove(host);
         if self.last_host == Some(HostChoice::from_recent(host)) {
             self.last_host = None;
         }
+    }
+
+    /// Remove `host` (a `recent_hosts` entry) from the Connect screen:
+    /// forgotten, and hidden too when `listed` (it also comes from
+    /// `~/.ssh/config` or is an installed WSL distro).
+    pub fn remove_from_picker(&mut self, host: &str, listed: bool) {
+        self.forget_host(host);
+        if listed && !self.hidden_hosts.iter().any(|h| h == host) {
+            self.hidden_hosts.push(host.to_string());
+        }
+    }
+
+    /// Record the name `choice`'s machine gives itself. False when it was
+    /// known already (nothing to save). WSL distros are left out: they
+    /// carry the Windows PC's name, and the distro name says more.
+    pub fn record_host_name(&mut self, choice: &HostChoice, name: &str) -> bool {
+        if !self.is_new_host_name(choice, name) {
+            return false;
+        }
+        self.host_names
+            .insert(choice.presence_key(), name.trim().to_string());
+        true
+    }
+
+    /// Whether [`record_host_name`](Self::record_host_name) would change
+    /// anything (so a reconnect doesn't rewrite the file).
+    pub fn is_new_host_name(&self, choice: &HostChoice, name: &str) -> bool {
+        let name = name.trim();
+        !name.is_empty()
+            && !matches!(choice, HostChoice::Wsl(_))
+            && self
+                .host_names
+                .get(&choice.presence_key())
+                .map(String::as_str)
+                != Some(name)
+    }
+
+    /// The machine name recorded for `choice`, when it differs from the
+    /// address typed for it.
+    pub fn host_name(&self, choice: &HostChoice) -> Option<&str> {
+        let key = choice.presence_key();
+        self.host_names
+            .get(&key)
+            .map(String::as_str)
+            .filter(|n| !matches!(choice, HostChoice::Remote(h) if h == n))
+    }
+
+    /// What to call `choice`: its machine name once connected to, else
+    /// [`HostChoice::label`] (the address, "This computer", "WSL: …").
+    pub fn host_label(&self, choice: &HostChoice) -> String {
+        self.host_name(choice)
+            .map_or_else(|| choice.label(), str::to_string)
     }
 
     /// "Not now" on `host`'s "Password login is on" tip: it stays hidden
@@ -984,5 +1049,59 @@ mod tests {
         // Forgetting the host forgets the dismissal too.
         s.forget_host("box");
         assert!(!s.password_tip_dismissed("box"));
+    }
+
+    #[test]
+    fn host_names_replace_addresses_once_connected() {
+        let mut s = Settings::default();
+        let server = HostChoice::Remote("jester.net".into());
+        let lan = HostChoice::Remote("192.168.1.13".into());
+        assert_eq!(s.host_label(&server), "jester.net");
+        assert_eq!(s.host_label(&HostChoice::Local), "This computer");
+        assert!(s.record_host_name(&server, "ns1009340"));
+        assert!(!s.record_host_name(&server, "ns1009340"));
+        assert!(s.record_host_name(&HostChoice::Local, "BigRig"));
+        assert!(!s.record_host_name(&lan, " "));
+        // WSL distros keep their distro name.
+        let wsl = HostChoice::Wsl("Ubuntu".into());
+        assert!(!s.record_host_name(&wsl, "BigRig"));
+        assert_eq!(s.host_label(&server), "ns1009340");
+        assert_eq!(s.host_label(&HostChoice::Local), "BigRig");
+        assert_eq!(s.host_label(&lan), "192.168.1.13");
+        assert_eq!(s.host_label(&wsl), "WSL: Ubuntu");
+        // A name that is just the address adds nothing.
+        let named = HostChoice::Remote("devbox".into());
+        s.record_host_name(&named, "devbox");
+        assert_eq!(s.host_name(&named), None);
+        // Saved and read back; forgetting the host forgets its name.
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.host_names, s.host_names);
+        s.forget_host("jester.net");
+        assert_eq!(s.host_label(&server), "jester.net");
+    }
+
+    #[test]
+    fn removed_hosts_stay_hidden_until_used_again() {
+        let mut s = Settings::default();
+        s.remember(&HostChoice::Remote("old".into()));
+        s.remember(&HostChoice::Remote("cfg".into()));
+        s.remove_from_picker("old", false);
+        s.remove_from_picker("cfg", true);
+        s.remove_from_picker("cfg", true);
+        assert!(s.recent_hosts.is_empty());
+        assert_eq!(s.last_host, None);
+        assert_eq!(s.hidden_hosts, ["cfg"]);
+        // Connecting (or adding it) brings it back.
+        s.remember(&HostChoice::Remote("cfg".into()));
+        assert!(s.hidden_hosts.is_empty());
+        s.remove_from_picker("cfg", true);
+        s.add_host("cfg");
+        assert!(s.hidden_hosts.is_empty());
+        // Empty lists are not written.
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(
+            !text.contains("hidden_hosts") && !text.contains("host_names"),
+            "{text}"
+        );
     }
 }

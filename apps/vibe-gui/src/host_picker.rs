@@ -8,6 +8,11 @@
 //! ↑/↓ move the selection; Enter connects to the typed host, or to the
 //! selection when the field is empty.
 //!
+//! A host connected to before shows the name its machine gives itself
+//! ([`Settings::host_label`]), its address beside it; the × on a row takes
+//! it off the list (ssh config and WSL entries stay hidden until used again
+//! or "Show again").
+//!
 //! Before connecting to an ssh host it checks that key login works
 //! ([`crate::ssh_keys::probe`], "Checking…"); a host that only takes a
 //! password gets the Set up key login dialog ([`KeySetupDialog`]) instead,
@@ -87,6 +92,8 @@ pub struct HostPicker {
     error: Option<SharedString>,
     /// What the entries are built from (see [`Self::rebuild`]).
     recent: Vec<String>,
+    /// Removed from the list ([`Settings::hidden_hosts`]).
+    hidden: Vec<String>,
     last: Option<HostChoice>,
     config_hosts: Vec<String>,
     /// Installed WSL distros; `None` until listed (or off Windows).
@@ -122,6 +129,7 @@ impl HostPicker {
             moved: false,
             error: None,
             recent: Vec::new(),
+            hidden: Vec::new(),
             last: None,
             config_hosts: Vec::new(),
             wsl: None,
@@ -141,6 +149,7 @@ impl HostPicker {
             .map(|t| hosts::ssh_config_hosts(&t))
             .unwrap_or_default();
         self.recent = settings.recent_hosts.clone();
+        self.hidden = settings.hidden_hosts.clone();
         self.last = settings.last_host.clone();
         self.moved = false;
         self.rebuild();
@@ -169,12 +178,18 @@ impl HostPicker {
     }
 
     /// The recent hosts changed elsewhere (Settings → Connection → Add
-    /// host): rebuild the list, keeping what is typed and the selection.
+    /// host) or here (×): rebuild the list, keeping what is typed and the
+    /// selection.
     pub fn sync_recent(&mut self, settings: &Settings, cx: &mut Context<Self>) {
-        if self.recent == settings.recent_hosts && self.last == settings.last_host {
+        if self.recent == settings.recent_hosts
+            && self.hidden == settings.hidden_hosts
+            && self.last == settings.last_host
+        {
+            cx.notify();
             return;
         }
         self.recent = settings.recent_hosts.clone();
+        self.hidden = settings.hidden_hosts.clone();
         self.last = settings.last_host.clone();
         self.rebuild();
         cx.notify();
@@ -184,7 +199,13 @@ impl HostPicker {
     /// its entry once the user moved it, else on the last choice.
     fn rebuild(&mut self) {
         let wsl = self.wsl.as_deref().unwrap_or_default();
-        let list = hosts::picker_entries(LOCAL_SUPPORTED, &self.recent, wsl, &self.config_hosts);
+        let list = hosts::picker_entries(
+            LOCAL_SUPPORTED,
+            &self.recent,
+            wsl,
+            &self.config_hosts,
+            &self.hidden,
+        );
         let current = self
             .moved
             .then(|| self.entries.get(self.selected).map(|(c, _)| c.clone()))
@@ -203,6 +224,29 @@ impl HostPicker {
                 (c, src)
             })
             .collect();
+    }
+
+    /// × on a row: off the list (forgotten; hidden when the ssh config or
+    /// WSL would list it again).
+    fn remove(&mut self, choice: &HostChoice, cx: &mut Context<Self>) {
+        let Some(key) = choice.recent_key() else {
+            return;
+        };
+        let listed = match choice {
+            HostChoice::Remote(h) => self.config_hosts.contains(h),
+            HostChoice::Wsl(d) => self.wsl.as_ref().is_some_and(|w| w.contains(d)),
+            HostChoice::Local => false,
+        };
+        crate::app_settings::change(cx, |s| s.remove_from_picker(&key, listed));
+        let settings = crate::app_settings::get(cx).clone();
+        self.sync_recent(&settings, cx);
+    }
+
+    /// "Show again": the removed ssh config hosts and WSL distros.
+    fn unhide_all(&mut self, cx: &mut Context<Self>) {
+        crate::app_settings::change(cx, |s| s.hidden_hosts.clear());
+        let settings = crate::app_settings::get(cx).clone();
+        self.sync_recent(&settings, cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -360,18 +404,31 @@ impl HostPicker {
         source: Source,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let settings = crate::app_settings::get(cx);
+        let name = settings.host_name(choice).map(str::to_string);
+        let label = settings.host_label(choice);
         let theme = cx.theme();
         let selected = ix == self.selected;
-        let (icon, detail) = match (source, choice) {
+        let (icon, source_text) = match (source, choice) {
             (Source::Local, _) => (Icon::new(IconName::HardDrive), "local daemon"),
             (Source::Recent, HostChoice::Wsl(_)) => (Icon::new(Lucide::SquareTerminal), "recent"),
             (Source::Recent, _) => (Icon::new(IconName::Globe), "recent"),
             (Source::Wsl, _) => (Icon::new(Lucide::SquareTerminal), "WSL"),
             (Source::SshConfig, _) => (Icon::new(IconName::Network), "~/.ssh/config"),
         };
+        // Known by its machine name: the address goes beside it.
+        let detail = match (&name, choice) {
+            (Some(_), HostChoice::Local) => "this computer".to_string(),
+            (Some(_), _) => format!("{} · {source_text}", choice.label()),
+            (None, _) => source_text.to_string(),
+        };
+        let removable = !matches!(choice, HostChoice::Local);
+        let group = SharedString::from(format!("host-row-{ix}"));
         let pick = choice.clone();
+        let gone = choice.clone();
         h_flex()
             .id(SharedString::from(format!("host-{ix}")))
+            .group(group.clone())
             .w_full()
             .px_3()
             .py_2()
@@ -400,14 +457,54 @@ impl HostPicker {
                     .min_w_0()
                     .truncate()
                     .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
-                    .child(choice.label().to_string()),
+                    .child(label),
             )
             .child(
                 div()
+                    .flex_shrink_0()
+                    .max_w(px(260.))
+                    .truncate()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(detail),
             )
+            // This computer can't be removed: an empty slot keeps the
+            // details lined up.
+            .when(!removable, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .p_0p5()
+                        .invisible()
+                        .child(Icon::new(IconName::Close).xsmall()),
+                )
+            })
+            .when(removable, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("host-remove-{ix}")))
+                        .flex_shrink_0()
+                        .rounded_sm()
+                        .p_0p5()
+                        .text_color(theme.muted_foreground)
+                        .hover(|st| st.bg(theme.secondary_active).text_color(theme.foreground))
+                        .when(!selected, |el| {
+                            el.invisible().group_hover(group, |st| st.visible())
+                        })
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new("Remove from this list")
+                                .build(window, cx)
+                        })
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.checking.is_none() {
+                                this.remove(&gone, cx);
+                            }
+                        }))
+                        .child(Icon::new(IconName::Close).xsmall()),
+                )
+            })
     }
 }
 
@@ -424,6 +521,16 @@ impl Render for HostPicker {
         let empty = rows.is_empty();
         // Listed, and none there: say how to get one.
         let no_wsl = self.wsl.as_ref().is_some_and(Vec::is_empty);
+        // Only the ones that would still be listed.
+        let hidden = self
+            .hidden
+            .iter()
+            .filter(|k| match HostChoice::from_recent(k) {
+                HostChoice::Remote(h) => self.config_hosts.contains(&h),
+                HostChoice::Wsl(d) => self.wsl.as_ref().is_some_and(|w| w.contains(&d)),
+                HostChoice::Local => false,
+            })
+            .count();
         let checking = self.checking.as_ref().map(|c| c.host.clone());
         let dialog = self.key_setup.as_ref().map(|(d, _)| d.clone());
         let picker = v_flex()
@@ -519,6 +626,28 @@ impl Render for HostPicker {
                          a host that asks for a password can be set up for key login \
                          from here (you type the password once).",
                     ))
+                    .when(hidden > 0, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if hidden == 1 {
+                                    "1 host removed from this list.".to_string()
+                                } else {
+                                    format!("{hidden} hosts removed from this list.")
+                                })
+                                .child(
+                                    Button::new("unhide-hosts")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Show again")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.unhide_all(cx)),
+                                        ),
+                                ),
+                        )
+                    })
                     .when(no_wsl, |el| {
                         el.child(div().text_xs().text_color(theme.muted_foreground).child(
                             "Linux on this PC: run `wsl --install` in a terminal, \

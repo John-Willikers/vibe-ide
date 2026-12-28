@@ -162,7 +162,7 @@ impl SettingsView {
             let choice = t.clone();
             list = list.child(
                 Radio::new(("claude-copy-host", ix))
-                    .label(t.label())
+                    .label(settings.host_label(t))
                     .checked(picked.as_ref() == Some(t))
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _: &bool, _, cx| {
