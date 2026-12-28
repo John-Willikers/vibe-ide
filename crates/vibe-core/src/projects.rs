@@ -132,11 +132,7 @@ impl ProjectManager {
     /// `mkdir <root>/<name>` + `git init -b master` + empty initial commit,
     /// then mark it opened.
     pub fn create(&self, name: &str) -> Result<ProjectInfo> {
-        validate_name(name)?;
-        if self.lock().external.iter().any(|e| e.id == name) {
-            return Err(CoreError::AlreadyExists(name.to_string()));
-        }
-        let path = self.root.join(name);
+        let path = self.new_project_path(name)?;
         // create_dir (not _all) is the atomic existence check.
         match fs::create_dir(&path) {
             Ok(()) => {}
@@ -149,6 +145,36 @@ impl ProjectManager {
             // We just created this directory, so removing it is safe.
             let _ = fs::remove_dir_all(&path);
             return Err(e.into());
+        }
+        self.touch(name)
+    }
+
+    /// Where a new project `name` goes: `<root>/<name>`, once the checks
+    /// [`create`](Self::create) makes pass (a valid name, no external
+    /// project with that id, nothing at that path yet). Creates nothing.
+    pub fn new_project_path(&self, name: &str) -> Result<PathBuf> {
+        validate_name(name)?;
+        if self.lock().external.iter().any(|e| e.id == name) {
+            return Err(CoreError::AlreadyExists(name.to_string()));
+        }
+        let path = self.root.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(CoreError::AlreadyExists(name.to_string()));
+        }
+        Ok(path)
+    }
+
+    /// Register a repo just cloned into `<root>/<name>` (at
+    /// [`new_project_path`](Self::new_project_path)) and mark it opened,
+    /// as [`create`](Self::create) does for a new one.
+    pub fn register_cloned(&self, name: &str) -> Result<ProjectInfo> {
+        validate_name(name)?;
+        let path = self.root.join(name);
+        if !path.is_dir() {
+            return Err(CoreError::NotFound(name.to_string()));
+        }
+        if !self.git.is_repo(&path) {
+            return Err(CoreError::NotAGitRepo(path));
         }
         self.touch(name)
     }
