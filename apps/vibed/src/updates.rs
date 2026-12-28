@@ -692,7 +692,10 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Kill `child` and what it started: its process group (unix) or its job
 /// (Windows).
-fn kill_group(child: &mut std::process::Child, #[cfg(windows)] job: Option<&vibe_launch::Job>) {
+pub(crate) fn kill_group(
+    child: &mut std::process::Child,
+    #[cfg(windows)] job: Option<&vibe_launch::Job>,
+) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: plain syscall on the process group we created.
