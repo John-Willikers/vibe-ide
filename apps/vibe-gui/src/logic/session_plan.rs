@@ -4,6 +4,7 @@
 //! the issues from GitHub, and where an Epic session's sub-issues stand
 //! (a sub-issue is done once merged, not once its boxes are ticked).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use vibe_proto::{IssueStage, PlanIssue, PlanTask, SessionPlan};
@@ -143,22 +144,38 @@ pub fn fraction(done: usize, total: usize) -> f32 {
     }
 }
 
-/// The first task not done, in plan order (an open issue's tasks before
-/// its found tasks; closed issues and merged sub-issues are skipped).
-pub fn up_next(plan: &SessionPlan) -> Option<TaskKey> {
+/// The first task of `i` not done: its tasks before its found tasks.
+fn first_open(i: &PlanIssue) -> Option<TaskKey> {
+    let first = |list: List, tasks: &[PlanTask]| {
+        tasks.iter().position(|t| !t.done).map(|index| TaskKey {
+            issue: i.number,
+            list,
+            index,
+        })
+    };
+    first(List::Tasks, &i.tasks).or_else(|| first(List::Found, &i.found))
+}
+
+/// The tasks "up next". In an Epic session, every building sub-issue's
+/// first task not done (its workers build them side by side). Otherwise,
+/// or when none is building, the first task not done in plan order
+/// (closed issues and merged sub-issues are skipped).
+pub fn up_next(plan: &SessionPlan) -> HashSet<TaskKey> {
+    let building: HashSet<TaskKey> = plan
+        .items
+        .iter()
+        .filter(|i| i.open && stage(plan, i) == Some(Stage::Building))
+        .filter_map(first_open)
+        .collect();
+    if !building.is_empty() {
+        return building;
+    }
     plan.items
         .iter()
         .filter(|i| i.open && stage(plan, i) != Some(Stage::Merged))
-        .find_map(|i| {
-            let first = |list: List, tasks: &[PlanTask]| {
-                tasks.iter().position(|t| !t.done).map(|index| TaskKey {
-                    issue: i.number,
-                    list,
-                    index,
-                })
-            };
-            first(List::Tasks, &i.tasks).or_else(|| first(List::Found, &i.found))
-        })
+        .find_map(first_open)
+        .into_iter()
+        .collect()
 }
 
 /// Tasks whose box changed from `old` to `new` (ticked, unticked, or a
@@ -288,18 +305,30 @@ mod tests {
         assert_eq!(plan_progress(&p), (4, 7));
         assert_eq!(p.progress(), (3, 7));
         assert!(!complete(&p));
-        // Up next skips the merged sub-issue's unticked box.
+        // Every building sub-issue has its own up next (#13 by its ticked
+        // box); the merged one's unticked box is skipped.
+        let key = |issue, list, index| TaskKey { issue, list, index };
+        assert_eq!(up_next(&p), HashSet::from([key(13, List::Tasks, 1)]));
+        let mut two = p.clone();
+        two.items[4].stage = IssueStage::Building;
         assert_eq!(
-            up_next(&p),
-            Some(TaskKey {
-                issue: 10,
-                list: List::Tasks,
-                index: 0
-            })
+            up_next(&two),
+            HashSet::from([key(13, List::Tasks, 1), key(14, List::Tasks, 0)])
         );
-        let mut later = p.clone();
-        later.items[0].tasks[0].done = true;
-        assert_eq!(up_next(&later).map(|k| k.issue), Some(13));
+        // A building sub-issue with only found tasks left.
+        two.items[4].tasks[0].done = true;
+        two.items[4].found = vec![task("side", true), task("more", false)];
+        assert_eq!(
+            up_next(&two),
+            HashSet::from([key(13, List::Tasks, 1), key(14, List::Found, 1)])
+        );
+        // None building: the first open task in plan order, on the epic.
+        let mut idle = p.clone();
+        idle.items[3].tasks[0].done = false;
+        assert_eq!(stage(&idle, &idle.items[3]), Some(Stage::Waiting));
+        assert_eq!(up_next(&idle), HashSet::from([key(10, List::Tasks, 0)]));
+        idle.items[0].tasks[0].done = true;
+        assert_eq!(up_next(&idle), HashSet::from([key(13, List::Tasks, 0)]));
 
         // Everything ticked: still not complete until every sub-issue is
         // merged.
@@ -363,14 +392,28 @@ mod tests {
         ]);
         assert_eq!(
             up_next(&p),
-            Some(TaskKey {
+            HashSet::from([TaskKey {
                 issue: 12,
                 list: List::Found,
                 index: 0
-            })
+            }])
         );
         let done = plan(vec![issue(1, true, vec![task("a", true)], vec![])]);
-        assert_eq!(up_next(&done), None);
+        assert!(up_next(&done).is_empty());
+        // Not an Epic session: still one, even with issues marked building.
+        let mut solo = epic_plan();
+        solo.epic = false;
+        for i in &mut solo.items {
+            i.stage = IssueStage::Building;
+        }
+        assert_eq!(
+            up_next(&solo),
+            HashSet::from([TaskKey {
+                issue: 10,
+                list: List::Tasks,
+                index: 0
+            }])
+        );
     }
 
     #[test]

@@ -244,7 +244,7 @@ impl PlanTabView {
         &self,
         ix: usize,
         i: &PlanIssue,
-        next: Option<TaskKey>,
+        next: &HashSet<TaskKey>,
         nested: bool,
         stage: Option<Stage>,
         cx: &Context<Self>,
@@ -392,7 +392,7 @@ impl PlanTabView {
         &self,
         ix: usize,
         i: &PlanIssue,
-        next: Option<TaskKey>,
+        next: &HashSet<TaskKey>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -414,7 +414,7 @@ impl PlanTabView {
                 list: List::Tasks,
                 index: n,
             };
-            col = col.child(self.render_task(ix, key, t, next == Some(key), cx));
+            col = col.child(self.render_task(ix, key, t, next.contains(&key), cx));
         }
         if !i.found.is_empty() {
             col = col.child(
@@ -435,7 +435,7 @@ impl PlanTabView {
                     list: List::Found,
                     index: n,
                 };
-                col = col.child(self.render_task(ix, key, t, next == Some(key), cx));
+                col = col.child(self.render_task(ix, key, t, next.contains(&key), cx));
             }
         }
         col.into_any_element()
@@ -605,7 +605,7 @@ impl Render for PlanTabView {
                         .parent
                         .is_some_and(|p| plan.items.iter().any(|o| o.number == p));
                     let stage = rules::stage(plan, i);
-                    body = body.child(self.render_issue(ix, i, next, nested, stage, cx));
+                    body = body.child(self.render_issue(ix, i, &next, nested, stage, cx));
                 }
             }
         }
