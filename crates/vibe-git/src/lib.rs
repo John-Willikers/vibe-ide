@@ -227,6 +227,52 @@ pub trait GitBackend: Send + Sync {
     /// merged (into the checkout's HEAD, or its upstream). `Ok(true)` if it
     /// was deleted or didn't exist.
     fn delete_branch_if_merged(&self, repo: &Path, branch: &str) -> Result<bool>;
+    /// Write `files` (`/`-separated paths relative to the tree's root) as
+    /// blobs and trees into `repo`'s object database and commit that tree
+    /// (on `parent` when given, the repo's identity, the Vibe IDE fallback
+    /// only if unset). No index, worktree or ref is touched; returns the
+    /// commit's oid. Paths with empty, `.`, `..` or `.git` parts are
+    /// refused ([`GitError::InvalidRef`]).
+    fn write_commit(
+        &self,
+        repo: &Path,
+        files: &[(String, Vec<u8>)],
+        parent: Option<&str>,
+        message: &str,
+    ) -> Result<String>;
+    /// Point the local ref `refname` (a full `refs/...` name) at `commit`.
+    fn update_ref(&self, dir: &Path, refname: &str, commit: &str) -> Result<()>;
+    /// `git push <remote> <commit>:<refname>`: a fast-forward only (never
+    /// forced), with a timeout like [`push_branch`](Self::push_branch).
+    fn push_ref(
+        &self,
+        dir: &Path,
+        remote: &str,
+        commit: &str,
+        refname: &str,
+        timeout: Duration,
+    ) -> Result<()>;
+    /// The refs on `remote` right under `prefix` (`refs/a/b` lists
+    /// `refs/a/b/x`, not `refs/a/b/x/y`), as `(refname, oid)` sorted by
+    /// name, with a timeout like [`push_branch`](Self::push_branch).
+    fn ls_remote_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>>;
+    /// Fetch every ref under `prefix` on `remote` into the same names
+    /// under `local_prefix` (forced: a local mirror), with a timeout like
+    /// [`push_branch`](Self::push_branch). Nothing under `prefix` is fine.
+    fn fetch_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        local_prefix: &str,
+        timeout: Duration,
+    ) -> Result<()>;
 }
 
 /// A file's contents at some revision, see [`GitBackend::file_at_limited`].
@@ -1492,16 +1538,199 @@ impl GitBackend for CliGit {
             .status
             .success())
     }
+
+    fn write_commit(
+        &self,
+        repo: &Path,
+        files: &[(String, Vec<u8>)],
+        parent: Option<&str>,
+        message: &str,
+    ) -> Result<String> {
+        if let Some(p) = parent {
+            check_ref(p)?;
+        }
+        let mut root = TreeNode::default();
+        for (path, bytes) in files {
+            root.insert(path, path, bytes)?;
+        }
+        let tree = root.write(repo)?;
+        let mut args = identity_fallback_args(repo)?;
+        args.extend(["commit-tree".to_string(), tree]);
+        if let Some(p) = parent {
+            args.extend(["-p".to_string(), p.to_string()]);
+        }
+        args.extend(["-m".to_string(), message.to_string()]);
+        let out = run_raw(repo, &args)?;
+        if !out.status.success() {
+            return Err(command_error(repo, &args, &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn update_ref(&self, dir: &Path, refname: &str, commit: &str) -> Result<()> {
+        check_full_ref(refname)?;
+        check_ref(commit)?;
+        run(dir, &["update-ref", refname, commit])?;
+        Ok(())
+    }
+
+    fn push_ref(
+        &self,
+        dir: &Path,
+        remote: &str,
+        commit: &str,
+        refname: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(commit)?;
+        check_full_ref(refname)?;
+        let refspec = format!("{commit}:{refname}");
+        run_network(dir, &["push", "--porcelain", remote, &refspec], timeout)
+    }
+
+    fn ls_remote_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        let pattern = format!("{prefix}/*");
+        let args = ["ls-remote", "--refs", remote, pattern.as_str()];
+        let out = run_network_output(dir, &args, timeout)?;
+        let mut refs: Vec<(String, String)> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let (oid, name) = l.split_once('\t')?;
+                let rest = name.strip_prefix(prefix)?.strip_prefix('/')?;
+                (!rest.is_empty() && !rest.contains('/'))
+                    .then(|| (name.to_string(), oid.to_string()))
+            })
+            .collect();
+        refs.sort();
+        Ok(refs)
+    }
+
+    fn fetch_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        local_prefix: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        let local_prefix = local_prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        check_full_ref(local_prefix)?;
+        let refspec = format!("+{prefix}/*:{local_prefix}/*");
+        let args = ["fetch", "-q", "--no-tags", remote, refspec.as_str()];
+        run_network(dir, &args, timeout)
+    }
+}
+
+/// A full ref name (`refs/...`) git accepts, with no glob or refspec
+/// characters in it.
+fn check_full_ref(r: &str) -> Result<()> {
+    check_ref(r)?;
+    let bad = !r.starts_with("refs/")
+        || r.contains("..")
+        || r.contains("//")
+        || r.contains("@{")
+        || r.ends_with('/')
+        || r.ends_with(".lock")
+        || r.chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'));
+    if bad {
+        return Err(GitError::InvalidRef(r.to_string()));
+    }
+    Ok(())
+}
+
+/// A tree being built by [`GitBackend::write_commit`].
+#[derive(Default)]
+struct TreeNode<'a> {
+    blobs: Vec<(&'a str, &'a [u8])>,
+    dirs: Vec<(&'a str, TreeNode<'a>)>,
+}
+
+impl<'a> TreeNode<'a> {
+    /// Add the file at `rest` (`full`: the whole path, for errors).
+    fn insert(&mut self, full: &str, rest: &'a str, bytes: &'a [u8]) -> Result<()> {
+        let invalid = || GitError::InvalidRef(full.to_string());
+        let (name, below) = match rest.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.eq_ignore_ascii_case(".git")
+            || name.contains(['\0', '\\'])
+        {
+            return Err(invalid());
+        }
+        let is_blob = self.blobs.iter().any(|(n, _)| *n == name);
+        let dir = self.dirs.iter().position(|(n, _)| *n == name);
+        match below {
+            None if is_blob || dir.is_some() => Err(invalid()),
+            None => {
+                self.blobs.push((name, bytes));
+                Ok(())
+            }
+            Some(_) if is_blob => Err(invalid()),
+            Some(below) => {
+                let ix = dir.unwrap_or_else(|| {
+                    self.dirs.push((name, TreeNode::default()));
+                    self.dirs.len() - 1
+                });
+                self.dirs[ix].1.insert(full, below, bytes)
+            }
+        }
+    }
+
+    /// Hash the blobs, write the subtrees and then this tree; its oid.
+    fn write(&self, repo: &Path) -> Result<String> {
+        let mut listing = Vec::new();
+        for (name, bytes) in &self.blobs {
+            let oid = write_object(repo, &["hash-object", "-w", "--stdin"], bytes)?;
+            listing.extend_from_slice(format!("100644 blob {oid}\t{name}\0").as_bytes());
+        }
+        for (name, node) in &self.dirs {
+            let oid = node.write(repo)?;
+            listing.extend_from_slice(format!("040000 tree {oid}\t{name}\0").as_bytes());
+        }
+        write_object(repo, &["mktree", "-z"], &listing)
+    }
+}
+
+/// Run a git command that reads `stdin` and prints one oid.
+fn write_object(repo: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
+    let out = run_with_stdin(repo, args, stdin, &[])?;
+    if !out.status.success() {
+        return Err(command_error(repo, args, &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// A network git command: no ssh prompts, killed after `timeout`.
 fn run_network(dir: &Path, args: &[&str], timeout: Duration) -> Result<()> {
+    run_network_output(dir, args, timeout).map(|_| ())
+}
+
+/// [`run_network`], returning stdout.
+fn run_network_output(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let mut cmd = git_cmd(dir, args);
     for (k, v) in no_prompt_ssh(dir) {
         cmd.env(k, v);
     }
     match output_with_timeout(cmd, timeout) {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => Ok(out.stdout),
         Ok(out) => Err(command_error(dir, args, &out)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(GitError::TimedOut {
             command: format!("git {}", args.join(" ")),

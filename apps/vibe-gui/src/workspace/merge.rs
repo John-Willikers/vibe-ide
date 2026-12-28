@@ -761,6 +761,62 @@ impl Workspace {
         self.refresh_pr_status(cx);
     }
 
+    /// The project's "Share Claude conversations" setting
+    /// (`SetProjectShareTranscripts`): shown ticked right away, put back
+    /// (with an error toast) if the daemon refuses.
+    pub(super) fn set_share_transcripts(&mut self, share: bool, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let before = self.project.share_transcripts;
+        self.project.share_transcripts = share;
+        let fut = b.request(ClientMsg::SetProjectShareTranscripts {
+            project_id: self.project.id.clone(),
+            share,
+        });
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let error = match reply {
+                    Ok(ServerMsg::Ok) => return,
+                    Ok(other) => format!("unexpected reply: {other:?}"),
+                    Err(e) => error_text(&e),
+                };
+                this.project.share_transcripts = before;
+                this.toast_later(format!("Could not change the sharing setting: {error}"), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The project's transcript sharing checkbox, for the PR form and the
+    /// push row.
+    fn render_share_checkbox(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .gap_0p5()
+            .child(
+                Checkbox::new(id)
+                    .label(rules::SHARE_TRANSCRIPTS_LABEL)
+                    .checked(self.project.share_transcripts)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_share_transcripts(*checked, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .pl_6()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(rules::SHARE_TRANSCRIPTS_HINT),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn set_end_after(&mut self, end: bool, cx: &mut Context<Self>) {
         if let Some(p) = &mut self.merge_panel {
             p.end_after = end;
@@ -1150,9 +1206,10 @@ impl Workspace {
         preview: &MergePreview,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let local = p.strategy == Strategy::Local;
+        let share = (!local).then(|| self.render_share_checkbox("merge-share-transcripts", cx));
         let theme = cx.theme();
         let pr_block = rules::pr_disabled_reason(preview);
-        let local = p.strategy == Strategy::Local;
         let strategy_button = |id: &'static str, label: &'static str, icon: IconName, on: bool| {
             let b = Button::new(id).small().icon(icon).label(label);
             if on { b.primary() } else { b.outline() }
@@ -1231,6 +1288,7 @@ impl Workspace {
                     .child(field_label(body_label, cx))
                     .child(Textarea::new(&p.body).disabled(p.busy)),
             )
+            .children(share)
             .child(
                 h_flex()
                     .gap_3()
@@ -1543,6 +1601,7 @@ impl Workspace {
                             .child(Input::new(&p.push_message).small().disabled(p.busy)),
                     )
                 })
+                .child(self.render_share_checkbox("merge-push-share-transcripts", cx))
                 .child(
                     h_flex().justify_end().child(
                         Button::new("merge-pr-push")

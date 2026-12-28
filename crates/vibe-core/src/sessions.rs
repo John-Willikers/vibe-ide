@@ -1881,7 +1881,7 @@ impl SessionManager {
 
     /// The session's transcript: `<root>/<any project dir>/<id>.jsonl`.
     /// `None` if not found or no root is set.
-    fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
+    pub fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
         let root = self
             .transcript_root
             .read()

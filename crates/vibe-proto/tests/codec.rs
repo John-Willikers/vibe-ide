@@ -38,6 +38,7 @@ fn project() -> ProjectInfo {
         last_opened: Some(1_766_300_000),
         external: false,
         default_agent: Some("gemini".into()),
+        share_transcripts: false,
     }
 }
 
@@ -777,6 +778,10 @@ fn client_samples() -> Vec<ClientMsg> {
             chat: true,
             resume: false,
         },
+        ClientMsg::SetProjectShareTranscripts {
+            project_id: "my-app".into(),
+            share: true,
+        },
     ]
 }
 
@@ -893,6 +898,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 branch: None,
                 last_opened: None,
                 default_agent: None,
+                share_transcripts: true,
                 ..project()
             },
         ]),
@@ -2597,8 +2603,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_53() {
-    assert_eq!(PROTOCOL_VERSION, 53);
+fn protocol_version_is_54() {
+    assert_eq!(PROTOCOL_VERSION, 54);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol

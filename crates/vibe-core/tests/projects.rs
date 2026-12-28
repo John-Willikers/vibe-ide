@@ -437,6 +437,39 @@ fn registry_written_atomically_without_leftovers() {
 }
 
 #[test]
+fn share_transcripts_is_off_by_default_and_persisted() {
+    let f = Fixture::new();
+    let m = f.manager();
+    let p = m.create("p").unwrap();
+    assert!(!p.share_transcripts);
+    assert!(!m.share_transcripts("p"));
+    assert!(
+        m.set_share_transcripts("p", true)
+            .unwrap()
+            .share_transcripts
+    );
+    assert!(m.get("p").unwrap().share_transcripts);
+    assert!(m.list().unwrap()[0].share_transcripts);
+
+    // Survives a restart; off again removes it from the file.
+    let m = f.manager();
+    assert!(m.share_transcripts("p"));
+    assert!(m.open("p").unwrap().share_transcripts);
+    assert!(
+        !m.set_share_transcripts("p", false)
+            .unwrap()
+            .share_transcripts
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(f.registry_path()).unwrap()).unwrap();
+    assert!(v.get("share_transcripts").is_none(), "{v}");
+    assert!(matches!(
+        m.set_share_transcripts("nope", true),
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+#[test]
 fn manager_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ProjectManager>();

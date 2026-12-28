@@ -57,6 +57,7 @@ mod setup;
 mod shells;
 mod sysstats;
 mod tool_summaries;
+pub mod transcripts;
 pub mod updates;
 mod usage;
 

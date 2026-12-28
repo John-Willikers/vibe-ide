@@ -539,13 +539,20 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
             format!("git push failed: {}", git_error_text(&e)),
         ));
     }
+    // Best effort: a note on whatever the result is, never a failure.
+    let share_note =
+        crate::transcripts::share_after_push(state, &c.info, &c.worktree, REMOTE, &branch);
+    let noted = |message: String| match &share_note {
+        Some(note) => format!("{message} {note}"),
+        None => message,
+    };
     if let Some(url) = existing {
         return Ok(MergeResult {
             pr_url: Some(url),
             ..result(
                 sid,
                 true,
-                "Pushed the new commits to the existing pull request.",
+                noted("Pushed the new commits to the existing pull request.".to_string()),
             )
         });
     }
@@ -561,7 +568,13 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
     ];
     let out = match run_gh(state, &gh, &c.worktree, &args) {
         Ok(out) => out,
-        Err(e) => return Ok(result(sid, false, format!("gh pr create failed: {e}"))),
+        Err(e) => {
+            return Ok(result(
+                sid,
+                false,
+                noted(format!("gh pr create failed: {e}")),
+            ));
+        }
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -579,7 +592,11 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         } else {
             stderr.trim().to_string()
         };
-        return Ok(result(sid, false, format!("gh pr create failed: {detail}")));
+        return Ok(result(
+            sid,
+            false,
+            noted(format!("gh pr create failed: {detail}")),
+        ));
     };
     state.sessions.set_pr(sid, &url, pr_number(&url))?;
     if was_merged {
@@ -588,7 +605,7 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
     remember_title(state, sid, title);
     Ok(MergeResult {
         pr_url: Some(url.clone()),
-        ..result(sid, true, format!("Opened pull request {url}"))
+        ..result(sid, true, noted(format!("Opened pull request {url}")))
     })
 }
 

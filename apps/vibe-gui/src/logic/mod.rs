@@ -223,6 +223,7 @@ mod tests {
             last_opened: None,
             external: false,
             default_agent: None,
+            share_transcripts: false,
         }
     }
 
