@@ -12,7 +12,8 @@
 //! (the system-resources pill), [`follow`] (Follow mode), [`feedback`]
 //! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts),
 //! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
-//! Schedules panel), [`host_browser`] (the "Add existing folder" browser).
+//! Schedules panel), [`host_browser`] (the "Add existing folder" browser),
+//! [`pull_requests`] (the New session dialog's Pull request mode).
 
 pub mod actions;
 pub mod agents;
@@ -33,6 +34,7 @@ pub mod merge;
 pub mod notify;
 pub mod plan;
 pub mod plugins;
+pub mod pull_requests;
 pub mod run;
 pub mod schedules;
 pub mod session_plan;
