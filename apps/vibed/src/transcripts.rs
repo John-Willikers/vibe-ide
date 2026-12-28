@@ -42,7 +42,7 @@ pub(crate) const MAX_INLINE_BYTES: usize = 64 * 1024;
 
 /// Where shared transcripts live on the remote.
 pub(crate) const REF_PREFIX: &str = "refs/vibe/transcripts";
-/// Where [`shared_transcripts`]-style lookups fetch them to locally.
+/// Where [`shared_transcripts`] fetches them to locally.
 pub(crate) const REMOTE_REF_PREFIX: &str = "refs/vibe/remote-transcripts";
 
 /// The main thread's file in a bundle.
@@ -234,6 +234,59 @@ pub(crate) fn now() -> i64 {
 /// `refs/vibe/transcripts/<branch>/<session_id>`.
 pub(crate) fn ref_name(branch: &str, session_id: &str) -> String {
     format!("{REF_PREFIX}/{branch}/{session_id}")
+}
+
+/// `refs/vibe/remote-transcripts/<branch>/<session_id>`: where
+/// [`shared_transcripts`] fetched a teammate's shared transcript to.
+pub(crate) fn remote_ref_name(branch: &str, session_id: &str) -> String {
+    format!("{REMOTE_REF_PREFIX}/{branch}/{session_id}")
+}
+
+/// The transcripts shared on `origin` for `branch`, newest first: `git
+/// ls-remote` of `refs/vibe/transcripts/<branch>/*`, then (when there are
+/// any) a fetch of them into `refs/vibe/remote-transcripts/<branch>/*`
+/// ([`remote_ref_name`]), and each one's `meta.json`. A ref whose
+/// `meta.json` is missing or unreadable is left out. Network errors come
+/// back as they are; callers that only want to know (`has_transcript`)
+/// can treat them as "none".
+pub fn shared_transcripts(
+    repo: &Path,
+    branch: &str,
+) -> Result<Vec<SharedTranscriptMeta>, GitError> {
+    shared_transcripts_with(&CliGit, repo, crate::merge::REMOTE, branch, NETWORK_TIMEOUT)
+}
+
+/// [`shared_transcripts`] with its git, remote and timeout spelled out.
+pub(crate) fn shared_transcripts_with(
+    git: &impl GitBackend,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<Vec<SharedTranscriptMeta>, GitError> {
+    let prefix = format!("{REF_PREFIX}/{branch}");
+    let refs = git.ls_remote_refs(repo, remote, &prefix, timeout)?;
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let local = format!("{REMOTE_REF_PREFIX}/{branch}");
+    git.fetch_refs(repo, remote, &prefix, &local, timeout)?;
+    let mut out: Vec<SharedTranscriptMeta> = refs
+        .iter()
+        .filter_map(|(name, _)| {
+            let id = name.rsplit('/').next()?;
+            let bytes = git
+                .file_at(repo, &remote_ref_name(branch, id), META_FILE)
+                .ok()??;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.shared_at
+            .cmp(&a.shared_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    Ok(out)
 }
 
 /// What to share and where.
@@ -559,6 +612,73 @@ mod tests {
         assert_eq!(
             share(&CliGit, &missing).unwrap_err(),
             Skip::Missing.to_string()
+        );
+    }
+
+    #[test]
+    fn shared_transcripts_lists_and_fetches_a_branchs_transcripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        let a = tmp.path().join("a");
+        clone(&bare, &a);
+        let transcript = tmp.path().join("s.jsonl");
+        fs::write(&transcript, FIXTURE).unwrap();
+        let ctx = ctx();
+        let shared = |id: &str, branch: &str, at: i64| {
+            let req = Share {
+                dir: &a,
+                remote: "origin",
+                transcript: &transcript,
+                meta: SharedTranscriptMeta {
+                    session_id: id.into(),
+                    branch: branch.into(),
+                    shared_at: at,
+                    ..meta()
+                },
+                ctx: &ctx,
+                timeout: NETWORK_TIMEOUT,
+            };
+            share(&CliGit, &req).unwrap();
+        };
+        shared("s-old", "vibe/abc", 100);
+        shared("s-new", "vibe/abc", 200);
+        shared("s-other", "vibe/abc/deeper", 300);
+        shared("s-elsewhere", "main", 400);
+
+        let b = tmp.path().join("b");
+        clone(&bare, &b);
+        let list =
+            shared_transcripts_with(&CliGit, &b, "origin", "vibe/abc", NETWORK_TIMEOUT).unwrap();
+        let ids: Vec<_> = list.iter().map(|m| m.session_id.as_str()).collect();
+        assert_eq!(ids, ["s-new", "s-old"]);
+        assert_eq!(list[0].branch, "vibe/abc");
+        assert_eq!(list[0].author, "Alice");
+        assert_eq!(list[0].cwd, "~/vibed/app/.worktrees/abc");
+        // Fetched for #177 to read.
+        let bundle = CliGit
+            .file_at(&b, &remote_ref_name("vibe/abc", "s-new"), TRANSCRIPT_FILE)
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bundle).contains("Fix the parser please"));
+        // Not in the clone's branches.
+        assert!(!git(&b, &["branch", "-a"]).contains("transcripts"));
+
+        assert!(
+            shared_transcripts_with(&CliGit, &b, "origin", "nothing", NETWORK_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            shared_transcripts_with(&CliGit, &b, "nowhere", "vibe/abc", NETWORK_TIMEOUT).is_err()
+        );
+        // The public helper uses origin.
+        assert_eq!(
+            shared_transcripts(&b, "main").unwrap()[0].session_id,
+            "s-elsewhere"
         );
     }
 }
