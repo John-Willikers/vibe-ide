@@ -1049,6 +1049,16 @@ pub enum ClientMsg {
     BrowseHost {
         path: Option<String>,
     },
+    /// Turn sharing of the project's sessions' Claude transcripts on or off
+    /// (protocol 53; off by default). While on, every PR push from Vibe
+    /// also pushes a redacted copy of the session's transcript to the
+    /// hidden ref `refs/vibe/transcripts/<branch>/<session-id>` on
+    /// `origin`. Replies `Ok`; `ListProjects` / `OpenProject` then show it
+    /// in [`ProjectInfo::share_transcripts`].
+    SetProjectShareTranscripts {
+        project_id: String,
+        share: bool,
+    },
 }
 
 /// One client's [`ClientMsg::ReportPresence`].
@@ -3347,6 +3357,9 @@ pub struct ProjectInfo {
     /// Agent for this project's new sessions (see
     /// [`ClientMsg::SetProjectAgent`]); `None`: the daemon's default.
     pub default_agent: Option<String>,
+    /// PR pushes also share the session's redacted Claude transcript (see
+    /// [`ClientMsg::SetProjectShareTranscripts`], protocol 53).
+    pub share_transcripts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

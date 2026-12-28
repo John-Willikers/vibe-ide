@@ -249,6 +249,12 @@ pub fn end_untick_note(ticks: u32, can_keep: bool) -> Option<String> {
 /// Default commit message for work pushed to an open PR.
 pub const FOLLOW_UP_MESSAGE: &str = "Follow-up changes";
 
+/// The project's transcript sharing checkbox (`SetProjectShareTranscripts`).
+pub const SHARE_TRANSCRIPTS_LABEL: &str =
+    "Share Claude conversations with the team on pushed PR branches (redacted)";
+/// Under it: what it does and that it's per project.
+pub const SHARE_TRANSCRIPTS_HINT: &str = "A project setting. Each push also pushes the session's transcript, with secrets, emails and home folders scrubbed, to a hidden ref on origin; branches and the PR diff don't show it.";
+
 /// "2 commits and 3 changed files not on the PR", or `None` when the open
 /// PR already has everything (nothing to push).
 pub fn not_on_pr_label(unpushed_commits: u32, uncommitted_files: u32) -> Option<String> {

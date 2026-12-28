@@ -122,7 +122,8 @@ impl ProjectManager {
             .map(|r| {
                 let last = reg.last_opened.get(&r.id).copied();
                 let agent = reg.default_agents.get(&r.id).cloned();
-                self.info(r, last, agent)
+                let share = reg.share_transcripts.contains(&r.id);
+                self.info(r, last, agent, share)
             })
             .collect();
         infos.sort_by(|a, b| {
@@ -218,7 +219,7 @@ impl ProjectManager {
             }
         };
         // Git runs outside the lock.
-        Ok(self.info(resolved, last, None))
+        Ok(self.info(resolved, last, None, false))
     }
 
     pub fn get(&self, id: &str) -> Result<ProjectInfo> {
@@ -226,7 +227,8 @@ impl ProjectManager {
         let r = self.resolve(id, &reg)?;
         let last = reg.last_opened.get(&r.id).copied();
         let agent = reg.default_agents.get(&r.id).cloned();
-        Ok(self.info(r, last, agent))
+        let share = reg.share_transcripts.contains(&r.id);
+        Ok(self.info(r, last, agent, share))
     }
 
     /// The agent the project's new sessions use when they name none.
@@ -327,6 +329,7 @@ impl ProjectManager {
         r: Resolved,
         last_opened: Option<i64>,
         default_agent: Option<String>,
+        share_transcripts: bool,
     ) -> ProjectInfo {
         // Non-repos and broken repos still show up, just without a branch.
         let branch = self.git.current_branch(&r.path).ok().flatten();
@@ -339,6 +342,7 @@ impl ProjectManager {
             active_sessions: 0,
             external: r.external,
             default_agent,
+            share_transcripts,
         }
     }
 
@@ -355,7 +359,8 @@ impl ProjectManager {
         };
         let r = self.resolve(id, &snapshot)?;
         let agent = snapshot.default_agents.get(id).cloned();
-        Ok(self.info(r, Some(ts), agent))
+        let share = snapshot.share_transcripts.contains(id);
+        Ok(self.info(r, Some(ts), agent, share))
     }
 
     /// `ext-<basename>`, then `-2`, `-3`, ... until it clashes with neither a

@@ -911,6 +911,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             projects.set_default_agent(&project_id, agent.as_deref())?;
             ServerMsg::Ok
         }
+        ClientMsg::SetProjectShareTranscripts { project_id, share } => {
+            projects.set_share_transcripts(&project_id, share)?;
+            ServerMsg::Ok
+        }
         ClientMsg::PermissionReply {
             session_id,
             request_id,
