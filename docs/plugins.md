@@ -534,15 +534,29 @@ the one before:
 
 | Requirement | Button | After | Check | Install (Windows / macOS / Linux) |
 |---|---|---|---|---|
-| Unity CLI | Install | | `unity --version` | `winget install --id Unity.CLI` / `brew install --cask unity-cli` / `curl -fsSL https://unity.com/install.sh \| bash` |
+| Unity CLI | Install | | `unity --version` | `unity.ps1 cli-install` (winget) / `brew install --cask unity-cli` / `curl -fsSL https://unity.com/install.sh \| bash` |
 | Unity Editor (the versions your projects use) | Install Unity Editor | Unity CLI | `scripts/unity.ps1 check` (PowerShell) or `scripts/unity.sh check` (sh), whichever runs | `unity.ps1 install` / `unity.sh install` |
 | Unity account (signed in) | Sign in to Unity | Unity Editor | `unity.ps1 auth-check` / `unity.sh auth-check` | `unity.ps1 auth-login` / `unity.sh auth-login` |
 | Unity Personal license (terms accepted) | Get a free license | Unity account | `unity.ps1 license-check` / `unity.sh license-check` | `unity.ps1 license-activate` / `unity.sh license-activate` |
-| Git LFS | Install | | `git lfs version` | `winget install --id GitHub.GitLFS` / `brew install git-lfs` / `apt-get install git-lfs` |
-| Unity Hub (optional) | Install | | its install path | `winget install --id Unity.UnityHub` / `brew install --cask unity-hub` / `unity hub install` |
+| Git LFS | Install | | `git lfs version` | `unity.ps1 lfs-install` (winget) / `brew install git-lfs` / `apt-get install git-lfs` |
+| Unity Hub (optional) | Install | | `unity.ps1 hub-check` on Windows (the registry, then the usual folders); its install path on macOS/Linux | `unity.ps1 hub-install` (winget) / `brew install --cask unity-hub` / `unity hub install` |
 
 The Hub isn't needed: the steps above sign in and get the license through
 the Unity CLI. It's there for people who like Unity's own app.
+
+On Windows the Hub can be anywhere (winget and Unity's installer choose),
+so `unity.ps1 hub-check` asks Windows: the "Unity Hub" uninstall entry in
+the registry (`HKLM`, its `WOW6432Node` and `HKCU` `...\Uninstall\*`),
+from its `InstallLocation` or the folder of its `DisplayIcon` /
+`UninstallString`, then `Unity Hub` under Program Files (both) and
+`%LOCALAPPDATA%\Programs`. It prints the `Unity Hub.exe` it found, which
+the row shows. The three winget installs (`cli-install`, `lfs-install`,
+`hub-install`) count winget's "already installed" answers as done
+(`APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED` 0x8A150061 and
+`APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE` 0x8A15002B, which a plain
+`winget install` of an installed package exits with): pressing Install
+on something Setup couldn't see ends with exit code 0 and a re-check,
+not "Exited with code 1". Other winget exit codes pass through.
 
 The Editor check is why checks get `VIBE_PROJECTS`: it reads
 `m_EditorVersion` from each enabled project's `ProjectVersion.txt`, asks
@@ -787,6 +801,9 @@ local mode ("This computer"):
      Personal license terms (with the link), activates, and the row shows
      "Unity license active".
    Install Git LFS (and the Hub, if you want it): the card ends all green.
+   With the Hub already installed, its row is green with the path to
+   `Unity Hub.exe`; pressing Install anyway ends "Unity.UnityHub is
+   already installed." and exit code 0.
    Note what `unity auth status --json` and `unity license --json` print
    in PowerShell now (signed in, licensed), for the checks' JSON parsing.
 5. Start a Claude session on the project. `/mcp` lists

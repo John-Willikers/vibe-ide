@@ -9,6 +9,10 @@
 #   unity.ps1 auth-login                 Setup: sign in (opens the browser)
 #   unity.ps1 license-check              Setup: does this computer have a Unity license?
 #   unity.ps1 license-activate           Setup: get the free Personal license
+#   unity.ps1 hub-check                  Setup: where is Unity Hub? (prints the exe)
+#   unity.ps1 hub-install                Setup: install Unity Hub (winget)
+#   unity.ps1 cli-install                Setup: install the Unity CLI (winget)
+#   unity.ps1 lfs-install                Setup: install Git LFS (winget)
 #   unity.ps1 open <project>             Run: open the project in its Editor
 #   unity.ps1 play <project> [scene]     Run: open <scene> (if given) in the
 #                                        running Editor, then enter Play mode
@@ -262,6 +266,115 @@ function Invoke-LicenseActivate {
     exit $code
 }
 
+# winget's exit codes for "nothing to do": the package is already there
+# (APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED, 0x8A150061) or has no
+# newer version (APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE, 0x8A15002B,
+# what `winget install` of an installed package usually says).
+$WingetAlreadyInstalled = -1978335135
+$WingetNoUpgrade = -1978335189
+
+# `winget install` package $Id, with "already installed" counted as done:
+# sets $script:WingetExit to 0 then, else to winget's exit code. (Not a
+# return value: winget's output would end up in it.)
+$script:WingetExit = 0
+function Invoke-Winget([string]$Id) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Write-Output 'winget is not on this computer: install "App Installer" from the Microsoft Store, then press Install again.'
+        $script:WingetExit = 1
+        return
+    }
+    & winget install --id $Id --exact --source winget --accept-package-agreements --accept-source-agreements
+    $code = $LASTEXITCODE
+    if ($code -eq $WingetAlreadyInstalled -or $code -eq $WingetNoUpgrade) {
+        Write-Output "$Id is already installed."
+        $code = 0
+    }
+    $script:WingetExit = $code
+}
+
+# The exe a registry path value points at: `"C:\x\a.exe",0` or
+# `"C:\x\Uninstall a.exe" /S` -> C:\x\a.exe / C:\x\Uninstall a.exe.
+function Get-ExeFromValue([string]$Value) {
+    if (-not $Value) { return $null }
+    $v = $Value.Trim()
+    if ($v.StartsWith('"')) {
+        $end = $v.IndexOf('"', 1)
+        if ($end -gt 0) { return $v.Substring(1, $end - 1) }
+        return $v.Trim('"')
+    }
+    $i = $v.ToLower().IndexOf('.exe')
+    if ($i -gt 0) { return $v.Substring(0, $i + 4) }
+    return $v
+}
+
+# Unity Hub.exe wherever Windows has it, or $null: first the uninstall
+# entries in the registry (machine-wide, 32-bit and per-user installs, as
+# winget or Unity's installer left them), then the usual folders.
+function Find-UnityHub {
+    $dirs = @()
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($k in $keys) {
+        $entries = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSObject.Properties['DisplayName'] -and "$($_.DisplayName)" -like 'Unity Hub*' }
+        foreach ($e in @($entries)) {
+            if ($e.PSObject.Properties['InstallLocation'] -and $e.InstallLocation) {
+                $dirs += "$($e.InstallLocation)".Trim().Trim('"')
+            }
+            foreach ($name in 'DisplayIcon', 'UninstallString') {
+                if (-not $e.PSObject.Properties[$name]) { continue }
+                $exe = Get-ExeFromValue "$($e.$name)"
+                if ($exe) {
+                    try { $dirs += Split-Path -Parent $exe } catch { }
+                }
+            }
+        }
+    }
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432)) {
+        if ($base) { $dirs += Join-Path $base 'Unity Hub' }
+    }
+    if ($env:LOCALAPPDATA) { $dirs += Join-Path $env:LOCALAPPDATA 'Programs\Unity Hub' }
+    if ($env:USERPROFILE) { $dirs += Join-Path $env:USERPROFILE 'AppData\Local\Programs\Unity Hub' }
+    foreach ($d in $dirs) {
+        if (-not $d) { continue }
+        $exe = Join-Path $d 'Unity Hub.exe'
+        if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    }
+    return $null
+}
+
+# Setup: Unity Hub found prints its exe (the item's detail) and exits 0.
+function Invoke-HubCheck {
+    $exe = Find-UnityHub
+    if ($exe) {
+        Write-Output $exe
+        exit 0
+    }
+    Write-Output 'Unity Hub not found'
+    exit 1
+}
+
+function Invoke-HubInstall {
+    Invoke-Winget 'Unity.UnityHub'
+    if ($script:WingetExit -ne 0) { exit $script:WingetExit }
+    $exe = Find-UnityHub
+    if ($exe) {
+        Write-Output "Unity Hub is at ${exe}: done."
+    } else {
+        Write-Output "winget says Unity Hub is installed, but it isn't in the registry or the usual folders yet."
+    }
+    exit 0
+}
+
+function Invoke-WingetInstall([string]$Id) {
+    Invoke-Winget $Id
+    if ($script:WingetExit -eq 0) { Write-Output 'Done.' }
+    exit $script:WingetExit
+}
+
 # Unity.exe of Editor $Version: from the CLI's install folder, else the
 # Hub's default place; $null when not found.
 function Get-EditorExe([string]$Version) {
@@ -491,9 +604,13 @@ switch ($Command) {
     'auth-login' { Invoke-AuthLogin }
     'license-check' { Invoke-LicenseCheck }
     'license-activate' { Invoke-LicenseActivate }
+    'hub-check' { Invoke-HubCheck }
+    'hub-install' { Invoke-HubInstall }
+    'cli-install' { Invoke-WingetInstall 'Unity.CLI' }
+    'lfs-install' { Invoke-WingetInstall 'GitHub.GitLFS' }
     'open' { Invoke-Open }
     'play' { Invoke-Play }
     'build' { Invoke-Build }
     'git-setup' { Invoke-GitSetup }
-    default { Fail 'usage: unity.ps1 check|install|auth-check|auth-login|license-check|license-activate|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>' }
+    default { Fail 'usage: unity.ps1 check|install|auth-check|auth-login|license-check|license-activate|hub-check|hub-install|cli-install|lfs-install|open <project>|play <project> [scene]|build <project> <target> <output>|git-setup <project>' }
 }

@@ -8,7 +8,7 @@
 # then Git LFS and (optional) the Hub.
 schema = 1
 name = "unity"
-version = "0.2.0"
+version = "0.3.0"
 description = "Unity game projects: the Editor through Unity MCP, and Open, Play, Build and Tests in Run"
 homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity"
 # Top-level keys go before the first [table], or TOML puts them in that table.
@@ -24,7 +24,8 @@ files = ["ProjectSettings/ProjectVersion.txt"]
 id = "unity-cli"
 label = "Unity CLI"
 check = ["unity", "--version"]
-install.windows = "winget install --id Unity.CLI --exact --source winget --accept-package-agreements --accept-source-agreements"
+# The script counts winget's "already installed" as done.
+install.windows = "& ./scripts/unity.ps1 cli-install"
 install.macos = "brew install --cask unity-cli"
 install.linux = "curl -fsSL https://unity.com/install.sh | bash"
 
@@ -82,22 +83,23 @@ after = ["unity-account"]
 id = "git-lfs"
 label = "Git LFS (large binary assets)"
 check = ["git", "lfs", "version"]
-install.windows = "winget install --id GitHub.GitLFS --exact --source winget --accept-package-agreements --accept-source-agreements"
+install.windows = "& ./scripts/unity.ps1 lfs-install"
 install.macos = "brew install git-lfs"
 install.linux = "sudo apt-get install -y git-lfs"
 
 # Unity Hub: optional. The steps above sign in and get the license without
 # it; it's Unity's own app for managing Editors, accounts and licenses.
+# On Windows the script asks the registry (the Hub's uninstall entry) where
+# it is, then looks in the usual folders; the paths are macOS and Linux.
 [[requires]]
 id = "unity-hub"
 label = "Unity Hub (optional)"
 any_of = [
-  "C:/Program Files/Unity Hub/Unity Hub.exe",
-  "~/AppData/Local/Programs/Unity Hub/Unity Hub.exe",
+  ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/unity.ps1", "hub-check"],
   "/Applications/Unity Hub.app",
   "/opt/unityhub/unityhub",
 ]
-install.windows = "winget install --id Unity.UnityHub --exact --source winget --accept-package-agreements --accept-source-agreements"
+install.windows = "& ./scripts/unity.ps1 hub-install"
 install.macos = "brew install --cask unity-hub"
 install.linux = "unity hub install"
 
