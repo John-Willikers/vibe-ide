@@ -253,13 +253,36 @@ impl ChatView {
                     )
                 })
         });
+        let has_page = m.has_page();
         let body = self.render_message_body(t, m, 0, window, cx);
+        let actions = has_page.then(|| {
+            let mid = id.to_string();
+            h_flex().child(
+                Button::new(SharedString::from(format!("open-page-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::FileText)
+                    .label("Open as page")
+                    .tooltip("Read this answer as a page (tables sort, callouts, charts)")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let md = this
+                            .log
+                            .transcript()
+                            .message(&mid)
+                            .and_then(|m| m.page_markdown());
+                        if let Some(md) = md {
+                            cx.emit(ChatViewEvent::OpenPage(md))
+                        }
+                    })),
+            )
+        });
         v_flex()
             .w_full()
             .gap_2()
             .when(continued, |el| el.mt(px(-16.)))
             .children(header)
             .child(body)
+            .children(actions)
             .into_any_element()
     }
 
