@@ -14,6 +14,12 @@
 //! with **Fix with AI** (the failed jobs' log tails via `ActionLog`, sent
 //! as a message right away).
 //!
+//! On a teammate's PR the session picked up (`MergePreview::pr_adopted`)
+//! the push reads "Push to #N (@author's PR)", only the commit message
+//! applies, and "Merge PR" asks first. When origin has commits the
+//! worktree lacks (`behind_remote`), a **Pull N new commits** row
+//! (`PullSessionBranch`) comes ahead of the push, which waits for it.
+//!
 //! Every async result checks the workspace generation and the panel's
 //! own id, so a reply for a closed (or reopened) panel is dropped.
 
@@ -93,6 +99,10 @@ pub(super) struct MergePanel {
     pub(super) rerunning: Vec<u64>,
     /// **Fix with AI** in flight (reading logs, then sending).
     pub(super) fixing: bool,
+    /// `PullSessionBranch` in flight.
+    pub(super) pulling: bool,
+    /// "Merge PR" pressed on someone else's PR: asking first.
+    pub(super) confirm_merge: bool,
 }
 
 impl MergePanel {
@@ -157,6 +167,8 @@ impl Workspace {
             poll: None,
             rerunning: Vec::new(),
             fixing: false,
+            pulling: false,
+            confirm_merge: false,
         });
         self.load_merge_preview(cx);
         cx.notify();
@@ -308,10 +320,17 @@ impl Workspace {
         if rules::submit_blocker(preview, p.strategy, &title, p.busy).is_some() {
             return;
         }
-        let (title, body) = rules::trimmed_message(&title, &body);
+        let (title, mut body) = rules::trimmed_message(&title, &body);
         let strategy = match p.strategy {
             Strategy::Local => MergeStrategy::LocalWithMessage { title, body },
-            Strategy::PullRequest => MergeStrategy::PullRequest { title, body },
+            Strategy::PullRequest => {
+                // Onto someone else's PR the (hidden) description doesn't
+                // apply: the title is just the commit message.
+                if rules::adopted_push_label(preview).is_some() {
+                    body.clear();
+                }
+                MergeStrategy::PullRequest { title, body }
+            }
         };
         let base = preview.base.clone();
         let local = p.strategy == Strategy::Local;
@@ -381,12 +400,18 @@ impl Workspace {
             self.merge_failed(id, "the daemon reported a PR but sent no link".into());
             return;
         };
+        let mut opened = true;
         if let Some(p) = self.panel_mut(id) {
             p.busy = false;
+            opened = p.preview.as_ref().is_none_or(|pv| pv.pr_url.is_none());
             let sid = p.session_id.clone();
             self.known_prs.insert(sid, url.clone());
         }
-        self.toast_success_later("Pull request opened", cx);
+        if opened {
+            self.toast_success_later("Pull request opened", cx);
+        } else {
+            self.toast_success_later(r.message, cx);
+        }
         self.enter_pr_stage(id, url, cx);
         // The work was committed and pushed: refresh the summary.
         self.load_merge_preview(cx);
@@ -632,6 +657,84 @@ impl Workspace {
         .detach();
     }
 
+    /// "Merge PR": asks first when it's someone else's PR
+    /// ([`rules::merge_confirm`]), then [`merge_pr`](Self::merge_pr).
+    pub(super) fn ask_merge_pr(&mut self, cx: &mut Context<Self>) {
+        let ask = self
+            .merge_panel
+            .as_ref()
+            .and_then(|p| p.preview.as_ref())
+            .is_some_and(|preview| rules::merge_confirm(preview).is_some());
+        if ask {
+            if let Some(p) = &mut self.merge_panel {
+                p.confirm_merge = true;
+            }
+            cx.notify();
+        } else {
+            self.merge_pr(cx);
+        }
+    }
+
+    pub(super) fn cancel_merge_pr(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.merge_panel {
+            p.confirm_merge = false;
+        }
+        cx.notify();
+    }
+
+    /// **Pull N new commits**: `PullSessionBranch`, then a fresh preview
+    /// (and PR status). Conflicts and refusals land in the error line.
+    pub(super) fn pull_session_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.clone() else {
+            self.toast_later("Not connected to vibed.", cx);
+            return;
+        };
+        let Some(p) = &mut self.merge_panel else {
+            return;
+        };
+        if p.pulling || p.busy {
+            return;
+        }
+        p.pulling = true;
+        p.error = None;
+        let id = p.id;
+        let fut = b.request(ClientMsg::PullSessionBranch {
+            session_id: p.session_id.clone(),
+        });
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let result = match reply {
+                    Ok(ServerMsg::MergeResult(r)) if r.ok => Ok(r.message),
+                    Ok(ServerMsg::MergeResult(r)) => Err(r.message),
+                    Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                    Err(e) => Err(error_text(&e)),
+                };
+                let Some(p) = this.panel_mut(id) else { return };
+                p.pulling = false;
+                let pr_stage = matches!(p.stage, Stage::Pr { .. });
+                match result {
+                    Ok(message) => {
+                        this.toast_success_later(message, cx);
+                    }
+                    Err(e) => p.error = Some(e.into()),
+                }
+                // Either way the worktree may have moved (a stopped rebase).
+                this.load_merge_preview(cx);
+                if pr_stage {
+                    this.refresh_pr_status(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn merge_pr(&mut self, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else {
             self.toast_later("Not connected to vibed.", cx);
@@ -640,6 +743,7 @@ impl Workspace {
         let Some(p) = &mut self.merge_panel else {
             return;
         };
+        p.confirm_merge = false;
         let id = p.id;
         let session_id = p.session_id.clone();
         let Stage::Pr {
@@ -704,7 +808,10 @@ impl Workspace {
             return;
         }
         let Some(preview) = &p.preview else { return };
-        if rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files).is_none() {
+        if rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files).is_none()
+            || preview.behind_remote > 0
+            || p.pulling
+        {
             return;
         }
         let typed = p.push_message.read(cx).value().trim().to_string();
@@ -970,7 +1077,12 @@ impl Workspace {
                 .child(self.render_conflicts(preview, &p.conflicts, cx))
                 .children(rules::bulk_warning(preview).map(|w| bulk_box(w, cx)));
             col = match &p.stage {
-                Stage::Form => col.child(self.render_merge_form(p, preview, cx)),
+                Stage::Form => col
+                    .children(
+                        self.render_pull_row(p, preview, cx)
+                            .filter(|_| p.strategy == Strategy::PullRequest),
+                    )
+                    .child(self.render_merge_form(p, preview, cx)),
                 Stage::LocalMerged { message } => {
                     let col = col.child(success_box(message.clone(), cx));
                     let col = if preview.has_remote {
@@ -1002,7 +1114,8 @@ impl Workspace {
                     ));
                     let open = status.as_ref().is_none_or(|s| s.state == PrState::Open);
                     let col = if open && !preview.merged {
-                        col.children(self.render_push_row(p, preview, *merging, cx))
+                        col.children(self.render_pull_row(p, preview, cx))
+                            .children(self.render_push_row(p, preview, *merging, cx))
                     } else {
                         col
                     };
@@ -1173,10 +1286,20 @@ impl Workspace {
         };
         let title = p.title.read(cx).value().to_string();
         let blocker = rules::submit_blocker(preview, p.strategy, &title, p.busy);
-        let (title_label, body_label) = if local {
+        // Pushing onto someone else's open PR: its title and description
+        // are theirs; only the commit message applies.
+        let adopted_push = (!local)
+            .then(|| rules::adopted_push_label(preview))
+            .flatten();
+        let (title_label, body_label) = if local || adopted_push.is_some() {
             ("Commit message", "Details")
         } else {
             ("Pull request title", "Description")
+        };
+        let submit_label = match (&adopted_push, local) {
+            (Some(l), _) => l.clone(),
+            (None, true) => "Merge".into(),
+            (None, false) => "Create pull request".into(),
         };
         v_flex()
             .gap_3()
@@ -1211,6 +1334,11 @@ impl Workspace {
                                     "Commits any uncommitted work, then merges into {} in the main checkout.",
                                     preview.base
                                 ),
+                                (false, _) if adopted_push.is_some() => format!(
+                                    "Commits any uncommitted work and pushes {} to origin: your \
+                                     commits go onto the existing pull request.",
+                                    rules::merge_source(preview),
+                                ),
                                 (false, _) => format!(
                                     "Pushes {} to origin and opens a pull request into {}.",
                                     rules::merge_source(preview),
@@ -1225,12 +1353,14 @@ impl Workspace {
                     .child(field_label(title_label, cx))
                     .child(Input::new(&p.title).disabled(p.busy)),
             )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(field_label(body_label, cx))
-                    .child(Textarea::new(&p.body).disabled(p.busy)),
-            )
+            .when(adopted_push.is_none(), |el| {
+                el.child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(field_label(body_label, cx))
+                        .child(Textarea::new(&p.body).disabled(p.busy)),
+                )
+            })
             .child(
                 h_flex()
                     .gap_3()
@@ -1246,9 +1376,9 @@ impl Workspace {
                     .child(
                         Button::new("merge-submit")
                             .primary()
-                            .label(if local { "Merge" } else { "Create pull request" })
+                            .label(submit_label)
                             .loading(p.busy)
-                            .disabled(blocker.is_some())
+                            .disabled(blocker.is_some() || p.pulling)
                             .on_click(cx.listener(|this, _, _, cx| this.submit_merge(cx))),
                     ),
             )
@@ -1477,7 +1607,55 @@ impl Workspace {
             col = col.child(crate::modal::error_line(e, cx));
         }
         let open = status.is_none_or(|s| s.state == PrState::Open);
-        if open {
+        let confirm = self
+            .merge_panel
+            .as_ref()
+            .filter(|p| p.confirm_merge)
+            .and_then(|p| p.preview.as_ref())
+            .and_then(rules::merge_confirm);
+        if open && let Some(question) = confirm {
+            col = col.child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.warning.opacity(0.12))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .small()
+                                    .text_color(theme.warning),
+                            )
+                            .child(div().flex_1().min_w_0().child(question)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("merge-pr-confirm-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.cancel_merge_pr(cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("merge-pr-confirm")
+                                    .primary()
+                                    .small()
+                                    .label("Merge it (squash)")
+                                    .loading(merging)
+                                    .disabled(!rules::can_merge_pr(status, merging))
+                                    .on_click(cx.listener(|this, _, _, cx| this.merge_pr(cx))),
+                            ),
+                    ),
+            );
+        } else if open {
             col = col.child(
                 h_flex()
                     .gap_2()
@@ -1497,7 +1675,7 @@ impl Workspace {
                             .label("Merge PR (squash)")
                             .loading(merging)
                             .disabled(!rules::can_merge_pr(status, merging))
-                            .on_click(cx.listener(|this, _, _, cx| this.merge_pr(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.ask_merge_pr(cx))),
                     ),
             );
         }
@@ -1517,6 +1695,9 @@ impl Workspace {
         let label = rules::not_on_pr_label(preview.unpushed_commits, preview.uncommitted_files)?;
         let theme = cx.theme();
         let needs_message = preview.uncommitted_files > 0;
+        let behind = preview.behind_remote > 0;
+        let button_label =
+            rules::adopted_push_label(preview).unwrap_or_else(|| "Push changes".into());
         Some(
             v_flex()
                 .gap_2()
@@ -1549,15 +1730,66 @@ impl Workspace {
                             .primary()
                             .small()
                             .icon(IconName::ArrowUp)
-                            .label("Push changes")
-                            .tooltip(if needs_message {
+                            .label(button_label)
+                            .tooltip(if behind {
+                                "Pull the new commits on origin first"
+                            } else if needs_message {
                                 "Commit the changes and push them to the pull request"
                             } else {
                                 "Push the new commits to the pull request"
                             })
                             .loading(p.busy)
-                            .disabled(p.busy || merging)
+                            .disabled(p.busy || merging || p.pulling || behind)
                             .on_click(cx.listener(|this, _, _, cx| this.push_pr_changes(cx))),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// "@mate pushed 1 new commit to feature/x" with **Pull 1 new commit
+    /// from @mate**, ahead of any push; `None` when origin has nothing new.
+    fn render_pull_row(
+        &self,
+        p: &MergePanel,
+        preview: &MergePreview,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let note = rules::behind_note(preview)?;
+        let label = rules::pull_label(preview)?;
+        let theme = cx.theme();
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.warning.opacity(0.5))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(IconName::ArrowDown)
+                                .small()
+                                .text_color(theme.warning),
+                        )
+                        .child(div().flex_1().min_w_0().child(note)),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("merge-pull-branch")
+                            .primary()
+                            .small()
+                            .icon(IconName::ArrowDown)
+                            .label(label)
+                            .tooltip(
+                                "Fast-forward to them, or rebase this session's commits on top \
+                                 (never force-pushes)",
+                            )
+                            .loading(p.pulling)
+                            .disabled(p.pulling || p.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.pull_session_branch(cx))),
                     ),
                 )
                 .into_any_element(),

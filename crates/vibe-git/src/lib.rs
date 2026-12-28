@@ -223,8 +223,7 @@ pub trait GitBackend: Send + Sync {
     /// commits are replayed on top of the remote branch. When the rebase
     /// stops on conflicts it's left in progress for the user to resolve
     /// (or abort), and the error is [`GitError::Conflicts`].
-    fn pull_rebase(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration)
-    -> Result<()>;
+    fn pull_rebase(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
     /// `git fetch <remote> <branch>` (updates `<remote>/<branch>`), with a
     /// timeout like [`push_branch`](Self::push_branch).
     fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
@@ -1478,13 +1477,7 @@ impl GitBackend for CliGit {
         run_network(repo, &args, timeout)
     }
 
-    fn pull_rebase(
-        &self,
-        dir: &Path,
-        remote: &str,
-        branch: &str,
-        timeout: Duration,
-    ) -> Result<()> {
+    fn pull_rebase(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
         check_ref(remote)?;
         check_ref(branch)?;
         let mut args = identity_fallback_args(dir)?;

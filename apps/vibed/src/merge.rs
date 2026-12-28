@@ -618,7 +618,10 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
         let message = match (&merge_state.pr_author, merge_state.pr_adopted) {
             (Some(author), true) => format!(
                 "Pushed your commits to #{} (@{author}'s pull request).",
-                merge_state.pr_number.or_else(|| pr_number(&url)).unwrap_or(0)
+                merge_state
+                    .pr_number
+                    .or_else(|| pr_number(&url))
+                    .unwrap_or(0)
             ),
             _ => "Pushed the new commits to the existing pull request.".to_string(),
         };
@@ -838,21 +841,23 @@ pub(crate) fn pull_session_branch(state: &State, session_id: &str) -> Result<Mer
         ));
     }
     let ahead = git.count_commits(&c.worktree, &tracking, "HEAD")?;
-    let from = pusher(&state.sessions.merge_state(sid)?)
-        .unwrap_or_else(|| format!("{REMOTE}/{branch}"));
+    let from =
+        pusher(&state.sessions.merge_state(sid)?).unwrap_or_else(|| format!("{REMOTE}/{branch}"));
     let pulled = format!(
         "Pulled {behind} new commit{} from {from}",
         plural(behind as usize)
     );
     if ahead == 0 {
-        return Ok(match git.pull_ff(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
-            Ok(()) => result(sid, true, format!("{pulled}.")),
-            Err(e) => result(
-                sid,
-                false,
-                format!("git pull --ff-only failed: {}", git_error_text(&e)),
-            ),
-        });
+        return Ok(
+            match git.pull_ff(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
+                Ok(()) => result(sid, true, format!("{pulled}.")),
+                Err(e) => result(
+                    sid,
+                    false,
+                    format!("git pull --ff-only failed: {}", git_error_text(&e)),
+                ),
+            },
+        );
     }
     if !git.is_clean(&c.worktree)? {
         return Ok(result(

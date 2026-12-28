@@ -1162,7 +1162,11 @@ fn pull_rebase_replays_local_commits_on_the_remote_branch() {
     write(&wt, "mine.txt", "m\n");
     commit_all(&wt, "mine");
     // Diverged: no fast-forward.
-    assert!(CliGit.pull_ff(&wt, "origin", "s1", NETWORK_TIMEOUT).is_err());
+    assert!(
+        CliGit
+            .pull_ff(&wt, "origin", "s1", NETWORK_TIMEOUT)
+            .is_err()
+    );
     CliGit
         .pull_rebase(&wt, "origin", "s1", NETWORK_TIMEOUT)
         .unwrap();
@@ -1188,10 +1192,7 @@ fn pull_rebase_stops_on_conflicts_and_leaves_them() {
         GitError::Conflicts(paths) => assert_eq!(paths, ["keep.txt"]),
         other => panic!("expected Conflicts, got {other:?}"),
     }
-    assert_eq!(
-        CliGit.operation_in_progress(&wt).unwrap(),
-        Some("a rebase")
-    );
+    assert_eq!(CliGit.operation_in_progress(&wt).unwrap(), Some("a rebase"));
 }
 
 #[test]
