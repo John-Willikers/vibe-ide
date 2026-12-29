@@ -173,6 +173,9 @@ struct Entry {
     artifact_files: Vec<PathBuf>,
     /// A user stopped it (so its exit is `Stopped`, not `Failed`).
     stopping: bool,
+    /// `Some(code)` once `vibed run-launch` exited while what it started
+    /// still runs: the run stays `Running` until that is gone too.
+    launcher_exit: Option<Option<i32>>,
 }
 
 impl Entry {
@@ -573,6 +576,7 @@ impl Runs {
                 cache,
                 artifact_files: Vec::new(),
                 stopping: false,
+                launcher_exit: None,
             },
         );
         // One lock at a time: guards in format arguments live to the end of
@@ -673,6 +677,7 @@ impl Runs {
                 cache: PathBuf::new(),
                 artifact_files: Vec::new(),
                 stopping: false,
+                launcher_exit: None,
             },
         );
         self.publish(&info);
@@ -857,9 +862,16 @@ impl Runs {
         }
     }
 
-    /// The run terminal changed (it exited): settle the run's phase.
+    /// The run terminal changed. Its launcher exited while what it started
+    /// runs on (the terminal is held open, see
+    /// [`ToolSpec::hold_while_tree`]): the run stays `Running`, noting it.
+    /// The terminal exited (its whole process tree is gone): settle the
+    /// run's phase.
     fn on_terminal(&self, t: ToolTerminal) {
         let SessionStatus::Exited { code } = t.status else {
+            if let Ok(Some(code)) = self.terms.root_exit(&t.id) {
+                self.on_launcher_exit(&t.id, code);
+            }
             return;
         };
         // A built client target: copy its artifacts out first, without
@@ -909,8 +921,13 @@ impl Runs {
             }
         };
         eprintln!(
-            "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}",
+            "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}{}",
             t.id,
+            if e.launcher_exit.is_some() {
+                " (its program outlived the launcher, now gone too)"
+            } else {
+                ""
+            },
             if e.info.artifacts.is_empty() && e.artifact_files.is_empty() {
                 ""
             } else {
@@ -928,6 +945,32 @@ impl Runs {
         }
         e.info.phase = ended;
         self.publish(&e.info);
+    }
+
+    /// Run `id`'s launcher exited with `code` while the rest of its process
+    /// tree runs on: keep it `Running`, and log what is left (so we learn
+    /// why the launcher went away early).
+    fn on_launcher_exit(&self, id: &str, code: Option<i32>) {
+        {
+            let mut table = self.table();
+            let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
+                return;
+            };
+            if e.info.phase != RunPhase::Running || e.launcher_exit.is_some() {
+                return;
+            }
+            e.launcher_exit = Some(code);
+            self.publish(&e.info);
+        }
+        let pids = self.terms.tree_pids(id).unwrap_or_default();
+        eprintln!(
+            "vibed: run {id}: the launcher exited ({code:?}) but its program runs on: {}",
+            if pids.is_empty() {
+                "no process left to name".to_string()
+            } else {
+                describe_processes(&pids)
+            }
+        );
     }
 
     /// Stop and forget the run under `key`: its terminal (with its process
@@ -974,6 +1017,38 @@ impl Runs {
     fn publish(&self, info: &RunInfo) {
         let _ = self.push.send(Push::Run(info.clone()));
     }
+}
+
+/// `pid 12 (dx), pid 34 (game)`: the live processes among `pids`, named
+/// (blocking: reads the process table).
+fn describe_processes(pids: &[u32]) -> String {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let wanted: Vec<Pid> = pids.iter().map(|&p| Pid::from_u32(p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&wanted),
+        ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
+    );
+    wanted
+        .iter()
+        .map(|pid| match sys.process(*pid) {
+            Some(p) => {
+                let cmd: Vec<String> = p
+                    .cmd()
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let name = p.name().to_string_lossy();
+                if cmd.is_empty() {
+                    format!("pid {pid} ({name})")
+                } else {
+                    format!("pid {pid} ({name}: {})", cmd.join(" "))
+                }
+            }
+            None => format!("pid {pid}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Copy a finished client run's artifacts out of the shared cache into
