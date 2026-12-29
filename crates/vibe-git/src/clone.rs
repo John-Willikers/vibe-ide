@@ -135,7 +135,7 @@ pub enum TreeOutcome {
 /// `dst_root` with [`clone_tree`], one after the other, on a background
 /// thread. Waits at most `timeout`: what isn't done by then is cancelled
 /// (the thread stops at its next entry and removes the partial folder;
-/// the caller doesn't wait for that) and reported
+/// this doesn't wait for that, [`clone_trees_joinable`] lets the caller) and reported
 /// [`TreeOutcome::TimedOut`]. Paths whose source leads outside `src_root`
 /// through a symlink count as missing; ones whose destination parent does
 /// so out of `dst_root` (a branch can commit such a symlink) fail with
@@ -146,6 +146,33 @@ pub fn clone_trees(
     rels: &[String],
     timeout: Duration,
 ) -> Vec<(String, TreeOutcome)> {
+    clone_trees_joinable(src_root, dst_root, rels, timeout).0
+}
+
+/// The thread of a [`clone_trees_joinable`] walk that ran past its time
+/// limit. It has been told to stop; [`join`](Self::join) waits until it
+/// has (at its next entry, partial folder removed), which whoever removes
+/// the destination should do first.
+#[derive(Debug)]
+pub struct CloneStraggler {
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl CloneStraggler {
+    /// Wait for the cancelled walk to stop.
+    pub fn join(self) {
+        let _ = self.handle.join();
+    }
+}
+
+/// [`clone_trees`], also handing back the walk's thread when it timed out
+/// and is still stopping.
+pub fn clone_trees_joinable(
+    src_root: &Path,
+    dst_root: &Path,
+    rels: &[String],
+    timeout: Duration,
+) -> (Vec<(String, TreeOutcome)>, Option<CloneStraggler>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (src_root, dst_root, list) = (
@@ -173,17 +200,21 @@ pub fn clone_trees(
                 }
             }
         });
-    if let Err(e) = spawned {
-        return rels
-            .iter()
-            .map(|r| {
-                (
-                    r.clone(),
-                    TreeOutcome::Failed(io::Error::other(e.to_string())),
-                )
-            })
-            .collect();
-    }
+    let handle = match spawned {
+        Ok(h) => h,
+        Err(e) => {
+            let failed = rels
+                .iter()
+                .map(|r| {
+                    (
+                        r.clone(),
+                        TreeOutcome::Failed(io::Error::other(e.to_string())),
+                    )
+                })
+                .collect();
+            return (failed, None);
+        }
+    };
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     while out.len() < rels.len() {
@@ -198,8 +229,10 @@ pub fn clone_trees(
         for rel in &rels[out.len()..] {
             out.push((rel.clone(), TreeOutcome::TimedOut));
         }
+        return (out, Some(CloneStraggler { handle }));
     }
-    out
+    // Every result is in: the thread is done (or just returning).
+    (out, None)
 }
 
 fn clone_one(
@@ -619,13 +652,19 @@ mod tests {
         let main = tmp.path().join("main");
         cache_fixture(&main);
         let wt = tmp.path().join("wt");
-        let out = clone_trees(&main, &wt, &["Library".to_string()], Duration::ZERO);
+        fs::create_dir_all(&wt).unwrap();
+        let (out, straggler) =
+            clone_trees_joinable(&main, &wt, &["Library".to_string()], Duration::ZERO);
         // Either it won the race with a zero timeout, or it timed out.
         assert_eq!(out.len(), 1);
-        if matches!(out[0].1, TreeOutcome::TimedOut) {
+        assert_eq!(
+            straggler.is_some(),
+            matches!(out[0].1, TreeOutcome::TimedOut)
+        );
+        if let Some(s) = straggler {
             // The thread notices the cancel at its next entry and cleans
             // up; only a folder it had just finished may stay, whole.
-            std::thread::sleep(Duration::from_millis(500));
+            s.join();
             let lib = wt.join("Library");
             if lib.exists() {
                 assert!(lib.join("ArtifactDB").is_file());
