@@ -1122,6 +1122,17 @@ pub enum ClientMsg {
         name: Option<String>,
         trust: bool,
     },
+    // ---- Run processes (protocol 58) ----
+    /// Start (`on`) or stop receiving [`ServerMsg::RunProcesses`] for run
+    /// `run_id` ([`RunInfo::id`]) every few seconds: every live process of
+    /// its tree (orphans whose parent exited included) and, for a
+    /// container run, its container. The daemon samples only while some
+    /// connection watches; disconnecting stops it too. Replies `Ok` (an
+    /// unknown or finished run is sampled as empty).
+    WatchRun {
+        run_id: String,
+        on: bool,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1520,6 +1531,9 @@ pub enum ServerMsg {
         repo: String,
         line: String,
     },
+    /// A sample of a run's processes, pushed every few seconds while the
+    /// connection watches the run ([`ClientMsg::WatchRun`], protocol 58).
+    RunProcesses(Box<RunProcesses>),
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].
@@ -1962,6 +1976,65 @@ pub struct ContainerStat {
     pub mem: u64,
     /// Its memory limit (the host's memory when it has none), bytes.
     pub mem_limit: u64,
+}
+
+/// A sample of a run's processes ([`ServerMsg::RunProcesses`]). CPU is in
+/// basis points of the whole machine, like [`SystemStats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunProcesses {
+    /// The run ([`RunInfo::id`]).
+    pub run_id: String,
+    /// When it was sampled (unix milliseconds).
+    pub sampled_at: u64,
+    /// Totals: [`Self::procs`] plus the container's.
+    pub cpu_bp: u32,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    /// How many processes: [`Self::procs`] plus the container's (its
+    /// [`RunContainer::procs`], or 1 when they couldn't be listed).
+    pub count: u32,
+    /// The live processes of the run's tree on the daemon's host, by pid.
+    /// For a container run that's the launcher and the `docker` client.
+    pub procs: Vec<RunProc>,
+    /// A container run's container, once it's up.
+    pub container: Option<RunContainer>,
+}
+
+/// One process of a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunProc {
+    pub pid: u32,
+    /// Its parent's pid (possibly not one of the run's: an orphan's
+    /// parent is gone, the run's root's is the daemon).
+    pub parent: Option<u32>,
+    pub name: String,
+    /// Its command line, arguments joined by spaces, truncated to
+    /// [`RUN_PROC_COMMAND_MAX`] bytes (with a trailing `…`).
+    pub command: String,
+    pub cpu_bp: u32,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    /// Unix seconds (0 when unknown).
+    pub started_at: u64,
+}
+
+/// The longest [`RunProc::command`], in bytes.
+pub const RUN_PROC_COMMAND_MAX: usize = 1024;
+
+/// A container run's container (`docker stats`, `docker top`), sampled on
+/// a slower cadence than the host processes (a few seconds old at most).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunContainer {
+    pub name: String,
+    pub cpu_bp: u32,
+    /// The container's memory use (its cgroup's), bytes.
+    pub mem: u64,
+    /// Its memory limit (the host's memory when it has none), bytes.
+    pub mem_limit: u64,
+    /// Its processes (`docker top`; pids as Docker reports them). Their
+    /// CPU is `ps`'s average over each process's life, not a live
+    /// figure. Empty when they couldn't be listed.
+    pub procs: Vec<RunProc>,
 }
 
 /// The plan of a session started from GitHub issues, built from them: the
