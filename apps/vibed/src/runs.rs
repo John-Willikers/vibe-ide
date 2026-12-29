@@ -685,28 +685,45 @@ impl Runs {
     }
 
     /// Stop the scope's run (blocking). `NotFound` when it has none.
+    ///
+    /// A run is live, and gets stopped, while anything of it runs: its
+    /// phase is `Running`, or its terminal's process tree or its container
+    /// is still up. Returns once all of it is gone; an error naming what
+    /// survived if not.
     pub fn stop(&self, scope: &RunScope) -> Result<RunInfo, Fail> {
         let key = run_key(scope);
         eprintln!("vibed: stopping the run of {key}");
         let none = || fail(ErrorCode::NotFound, no_run(scope));
-        let (id, container, live) = {
-            let mut t = self.table();
-            let e = t.get_mut(&key).ok_or_else(none)?;
-            let live = e.info.phase == RunPhase::Running;
-            if live {
+        let (id, container, running) = {
+            let t = self.table();
+            let e = t.get(&key).ok_or_else(none)?;
+            (
+                e.info.id.clone(),
+                e.container().map(str::to_string),
+                e.info.phase == RunPhase::Running,
+            )
+        };
+        let live = running
+            || self.terms.tree_alive(&id).unwrap_or(false)
+            || container
+                .as_deref()
+                .is_some_and(|c| self.container_up(c) == Some(true));
+        if live {
+            if let Some(e) = self.table().get_mut(&key) {
                 e.stopping = true;
             }
-            (e.info.id.clone(), e.container().map(str::to_string), live)
-        };
-        if live {
             // The script first, so it can't start the container after the
             // `rm`. A host run is its terminal's process tree: stopping the
             // terminal kills all of it.
-            let _ = self.terms.stop(&id);
+            let killed = self.kill_tree(&id);
             if let Some(container) = container
                 && let Ok(docker) = self.docker()
             {
                 docker_quiet(&docker, &["rm", "-f", &container]);
+            }
+            if let Err(why) = killed {
+                eprintln!("vibed: {why}");
+                return Err(fail(ErrorCode::Internal, why));
             }
             let info = {
                 let mut t = self.table();
@@ -973,6 +990,35 @@ impl Runs {
         );
     }
 
+    /// Kill run `id`'s terminal with its whole process tree, even after its
+    /// launcher exited; returns once the tree is gone, else an error
+    /// naming the survivors (blocking).
+    fn kill_tree(&self, id: &str) -> Result<(), String> {
+        let stopped = self.terms.stop(id);
+        if self.terms.tree_alive(id).unwrap_or(false) {
+            let pids = self.terms.tree_pids(id).unwrap_or_default();
+            return Err(format!(
+                "run {id}: these processes survived Stop: {}",
+                if pids.is_empty() {
+                    "(unnamed)".to_string()
+                } else {
+                    describe_processes(&pids)
+                }
+            ));
+        }
+        stopped.map_err(|e| format!("run {id}: {e}"))
+    }
+
+    /// Whether container `name` is up: `None` when Docker can't say
+    /// (blocking).
+    fn container_up(&self, name: &str) -> Option<bool> {
+        let docker = self.docker().ok()?;
+        // A regex; names may show with a leading `/`.
+        let filter = format!("name=^/?{name}$");
+        let ids = docker_output(&docker, &["ps", "-q", "--filter", &filter])?;
+        Some(!ids.trim().is_empty())
+    }
+
     /// Stop and forget the run under `key`: its terminal (with its process
     /// tree) and its container (blocking).
     fn remove(&self, key: &str) {
@@ -981,7 +1027,9 @@ impl Runs {
             (e.info.id.clone(), e.container().map(str::to_string))
         });
         if let Some((id, container)) = old {
-            let _ = self.terms.stop(&id);
+            if let Err(why) = self.kill_tree(&id) {
+                eprintln!("vibed: {why}");
+            }
             if let Some(container) = container
                 && let Ok(docker) = self.docker()
             {
