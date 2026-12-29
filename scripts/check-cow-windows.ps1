@@ -1,0 +1,392 @@
+<#
+.SYNOPSIS
+  Check that Vibe's projects root is on a ReFS / Dev Drive volume and that
+  session worktrees there really share blocks with their main checkout.
+
+.DESCRIPTION
+  Read-only except for one scratch folder it makes and removes again
+  (`<projects root>\.vibe-cow-check-*`). No admin needed. Steps:
+
+    1. Where the projects root is (config.toml, junctions resolved).
+    2. That volume: filesystem, Dev Drive state, block-cloning support.
+    3. A live block clone there (FSCTL_DUPLICATE_EXTENTS_TO_FILE, what
+       vibed uses through reflink-copy), proven two ways: the clone's
+       clusters are the source's, and free space barely moves.
+    4. Every git worktree of every project: does it sit on the project's
+       volume, and do its biggest files share clusters with the main
+       checkout's copies? Vibe sessions (`.worktrees`, `.vibe-worktrees`)
+       should; Claude Code's own `.claude\worktrees\agent-*` are made by
+       Claude Code with a plain `git worktree add` and don't.
+    5. What vibed.log said about the last worktrees it made.
+
+  A copy of everything printed is saved to %TEMP% for pasting back.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\check-cow-windows.ps1
+  powershell -ExecutionPolicy Bypass -File .\check-cow-windows.ps1 -Project MyBevyGame -Sample 20
+#>
+param(
+    # Defaults to projects_root in %USERPROFILE%\.vibe\config.toml.
+    [string]$ProjectsRoot,
+    # Only check this project's worktrees (folder name under the root).
+    [string]$Project,
+    # Biggest tracked files compared per worktree.
+    [int]$Sample = 8,
+    # Size of the live clone test file, MiB.
+    [int]$TestMiB = 256
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+
+$tz = [TimeZoneInfo]::FindSystemTimeZoneById('Central Standard Time')
+$now = [TimeZoneInfo]::ConvertTime([DateTimeOffset]::Now, $tz)
+$report = Join-Path $env:TEMP ("vibe-cow-check-{0}.txt" -f $now.ToString('yyyyMMdd-HHmmss'))
+Start-Transcript -Path $report -Force | Out-Null
+
+$script:fails = 0
+$script:warns = 0
+function Pass($msg) { Write-Host "  [PASS] $msg" -ForegroundColor Green }
+function Warn($msg) { $script:warns++; Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
+function Fail($msg) { $script:fails++; Write-Host "  [FAIL] $msg" -ForegroundColor Red }
+function Info($msg) { Write-Host "         $msg" }
+function Section($title) { Write-Host ""; Write-Host "== $title ==" -ForegroundColor Cyan }
+function ErrMsg($err) {
+    $e = $err.Exception
+    if ($e.InnerException) { $e.InnerException.Message } else { $e.Message }
+}
+function MiB($bytes) { '{0:N1} MiB' -f ($bytes / 1MB) }
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class VibeCow {
+    const uint FSCTL_DUPLICATE_EXTENTS_TO_FILE = 0x00098344;
+    const uint FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073;
+    const int ERROR_MORE_DATA = 234;
+    const int ERROR_HANDLE_EOF = 38;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DUPLICATE_EXTENTS_DATA {
+        public IntPtr FileHandle;
+        public long SourceFileOffset;
+        public long TargetFileOffset;
+        public long ByteCount;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code,
+        ref DUPLICATE_EXTENTS_DATA inBuf, int inSize,
+        IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code,
+        ref long startingVcn, int inSize,
+        byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceW(string root, out uint sectorsPerCluster,
+        out uint bytesPerSector, out uint freeClusters, out uint totalClusters);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceExW(string dir, out ulong freeToCaller,
+        out ulong total, out ulong totalFree);
+
+    public static long FreeBytes(string dir) {
+        ulong free, total, totalFree;
+        if (!GetDiskFreeSpaceExW(dir, out free, out total, out totalFree))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return (long)free;
+    }
+
+    public static long ClusterSize(string root) {
+        uint spc, bps, f, t;
+        if (!GetDiskFreeSpaceW(root, out spc, out bps, out f, out t))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return (long)spc * bps;
+    }
+
+    // Block-clone src to the new file dst. src's length must be a whole
+    // number of clusters (the test file is made so).
+    public static void Clone(string src, string dst) {
+        using (var s = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var d = new FileStream(dst, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
+            d.SetLength(s.Length);
+            var data = new DUPLICATE_EXTENTS_DATA();
+            data.FileHandle = s.SafeFileHandle.DangerousGetHandle();
+            data.SourceFileOffset = 0;
+            data.TargetFileOffset = 0;
+            data.ByteCount = s.Length;
+            int ret;
+            if (!DeviceIoControl(d.SafeFileHandle, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                    ref data, Marshal.SizeOf(typeof(DUPLICATE_EXTENTS_DATA)),
+                    IntPtr.Zero, 0, out ret, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    // The file's allocated clusters as "lcn:count" runs (unallocated runs
+    // left out). Empty for a file with no clusters of its own.
+    public static List<long[]> Extents(string path) {
+        var runs = new List<long[]>();
+        using (var f = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete)) {
+            long vcn = 0;
+            var buf = new byte[64 * 1024];
+            while (true) {
+                int ret;
+                bool ok = DeviceIoControl(f.SafeFileHandle, FSCTL_GET_RETRIEVAL_POINTERS,
+                    ref vcn, 8, buf, buf.Length, out ret, IntPtr.Zero);
+                int err = ok ? 0 : Marshal.GetLastWin32Error();
+                if (!ok && err == ERROR_HANDLE_EOF) return runs;
+                if (!ok && err != ERROR_MORE_DATA) throw new Win32Exception(err);
+                int count = BitConverter.ToInt32(buf, 0);
+                long prev = BitConverter.ToInt64(buf, 8);
+                for (int i = 0; i < count; i++) {
+                    long next = BitConverter.ToInt64(buf, 16 + i * 16);
+                    long lcn = BitConverter.ToInt64(buf, 24 + i * 16);
+                    if (lcn >= 0) runs.Add(new long[] { lcn, next - prev });
+                    prev = next;
+                }
+                if (ok || count == 0) return runs;
+                vcn = prev;
+            }
+        }
+    }
+
+    // Clusters of a that b uses too.
+    public static long SharedClusters(List<long[]> a, List<long[]> b) {
+        long shared = 0;
+        foreach (var x in a)
+            foreach (var y in b) {
+                long lo = Math.Max(x[0], y[0]);
+                long hi = Math.Min(x[0] + x[1], y[0] + y[1]);
+                if (hi > lo) shared += hi - lo;
+            }
+        return shared;
+    }
+
+    public static long Total(List<long[]> runs) {
+        long n = 0;
+        foreach (var r in runs) n += r[1];
+        return n;
+    }
+}
+'@
+
+function Resolve-Link([string]$path) {
+    # Follow junctions/symlinks at every level, as vibed does.
+    $full = [IO.Path]::GetFullPath($path)
+    $parts = $full.Split([IO.Path]::DirectorySeparatorChar)
+    $cur = $parts[0] + '\'
+    for ($i = 1; $i -lt $parts.Length; $i++) {
+        if ($parts[$i] -eq '') { continue }
+        $cur = Join-Path $cur $parts[$i]
+        $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+        if ($item -and $item.LinkType -and $item.Target) {
+            $t = @($item.Target)[0]
+            if (-not [IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path $cur) $t }
+            Info "$cur is a $($item.LinkType) -> $t"
+            $cur = Resolve-Link $t
+        }
+    }
+    $cur
+}
+
+function Volume-Key([string]$path) {
+    # Volume GUID path: two drive letters / mount points of one volume match.
+    $root = [IO.Path]::GetPathRoot($path)
+    $vol = Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -and $path.StartsWith($_.Name, 'OrdinalIgnoreCase') } |
+        Sort-Object { $_.Name.Length } -Descending | Select-Object -First 1
+    if ($vol) { $vol } else { [pscustomobject]@{ Name = $root; DeviceID = $root; FileSystem = '?' } }
+}
+
+try {
+    Write-Host "Vibe copy-on-write check, $($now.ToString('yyyy-MM-dd HH:mm:ss')) Central"
+    $os = Get-CimInstance Win32_OperatingSystem
+    Info "$($os.Caption) build $($os.BuildNumber)"
+
+    # -------------------------------------------------------------------
+    Section 'Projects root'
+    $stateDir = Join-Path $env:USERPROFILE '.vibe'
+    $configFile = Join-Path $stateDir 'config.toml'
+    if (-not $ProjectsRoot) {
+        $ProjectsRoot = Join-Path $env:USERPROFILE 'vibed'
+        if (Test-Path -LiteralPath $configFile) {
+            $line = Select-String -LiteralPath $configFile -Pattern '^\s*projects_root\s*=\s*(.+)$' |
+                Select-Object -First 1
+            if ($line) {
+                $raw = $line.Matches[0].Groups[1].Value.Trim()
+                if ($raw -match "^'(.*)'") { $ProjectsRoot = $Matches[1] }           # TOML literal string
+                elseif ($raw -match '^"(.*)"') { $ProjectsRoot = $Matches[1] -replace '\\\\', '\' }
+                Info "config.toml: projects_root = $raw"
+            } else {
+                Info 'config.toml has no projects_root: using the default'
+            }
+        } else {
+            Info "no $configFile : using the default"
+        }
+    }
+    Info "projects root: $ProjectsRoot"
+    if (-not (Test-Path -LiteralPath $ProjectsRoot)) { Fail "$ProjectsRoot doesn't exist"; throw 'stop' }
+    $root = Resolve-Link $ProjectsRoot
+    Info "resolved:      $root"
+
+    # -------------------------------------------------------------------
+    Section 'Volume'
+    $vol = Volume-Key $root
+    $letter = [IO.Path]::GetPathRoot($root).TrimEnd('\')
+    Info "volume $($vol.Name) ($($vol.DeviceID))"
+    $fs = $vol.FileSystem
+    if ($letter -match '^[A-Za-z]:$') {
+        $gv = Get-Volume -DriveLetter $letter[0] -ErrorAction SilentlyContinue
+        if ($gv) {
+            $fs = $gv.FileSystem
+            Info ("label '{0}', {1} free of {2}, health {3}" -f $gv.FileSystemLabel,
+                (MiB $gv.SizeRemaining), (MiB $gv.Size), $gv.HealthStatus)
+        }
+    }
+    if ($fs -eq 'ReFS') { Pass "filesystem is ReFS" } else { Fail "filesystem is '$fs', not ReFS: no block cloning here" }
+    Info ("cluster size {0} bytes" -f [VibeCow]::ClusterSize($vol.Name))
+
+    $vi = (& fsutil fsinfo volumeinfo $letter 2>&1) -join "`n"
+    if ($vi -match 'Block Refcounting') { Pass 'volume reports "Supports Block Refcounting" (block cloning)' }
+    else { Warn 'fsutil volumeinfo does not list "Block Refcounting"'; Info $vi }
+    $ri = (& fsutil fsinfo refsinfo $letter 2>&1) | Select-String -Pattern 'REFS Version'
+    if ($ri) { Info ($ri.Line.Trim()) }
+
+    $dd = (& fsutil devdrv query $letter 2>&1) -join "`n"
+    Info 'fsutil devdrv query:'
+    $dd.Split("`n") | Where-Object { $_.Trim() } | ForEach-Object { Info "  $($_.Trim())" }
+    if ($dd -match 'not a developer volume|is not a dev') { Warn 'not a Dev Drive (cloning still works on plain ReFS)' }
+    elseif ($dd -match 'untrusted|not trusted') { Warn 'Dev Drive is untrusted: Defender scans it in full (slower), cloning unaffected' }
+    elseif ($dd -match 'trusted') { Pass 'trusted Dev Drive' }
+
+    # -------------------------------------------------------------------
+    Section "Live clone test ($TestMiB MiB, 4 clones)"
+    $scratch = Join-Path $root ('.vibe-cow-check-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    try {
+        $src = Join-Path $scratch 'source.bin'
+        $buf = New-Object byte[] (1MB)
+        $rng = New-Object Random
+        $fsw = [IO.File]::Create($src)
+        try {
+            for ($i = 0; $i -lt $TestMiB; $i++) { $rng.NextBytes($buf); $fsw.Write($buf, 0, $buf.Length) }
+            $fsw.Flush($true)
+        } finally { $fsw.Dispose() }
+        $before = [VibeCow]::FreeBytes($scratch)
+        $clonedOk = $true
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($n in 1..4) {
+            try { [VibeCow]::Clone($src, (Join-Path $scratch "clone$n.bin")) }
+            catch { $clonedOk = $false; Fail "block clone failed: $(ErrMsg $_)"; break }
+        }
+        $sw.Stop()
+        if ($clonedOk) {
+            Pass ("4 clones of {0} MiB made in {1:N0} ms" -f $TestMiB, $sw.Elapsed.TotalMilliseconds)
+            $a = [VibeCow]::Extents($src)
+            $b = [VibeCow]::Extents((Join-Path $scratch 'clone1.bin'))
+            $shared = [VibeCow]::SharedClusters($a, $b)
+            $total = [VibeCow]::Total($a)
+            if ($total -gt 0 -and $shared -eq $total) { Pass "clone1 uses the very same $total clusters as the source" }
+            else { Fail "clone1 shares $shared of the source's $total clusters" }
+            Start-Sleep -Milliseconds 500
+            $used = $before - [VibeCow]::FreeBytes($scratch)
+            $copies = 4 * $TestMiB * 1MB
+            if ($used -lt $copies / 8) { Pass ("free space dropped {0} for 4 clones (full copies: {1})" -f (MiB $used), (MiB $copies)) }
+            else { Warn ("free space dropped {0} for 4 clones (full copies: {1}); other writes on the drive may skew this" -f (MiB $used), (MiB $copies)) }
+        }
+    } finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # -------------------------------------------------------------------
+    Section 'Existing worktrees'
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Warn 'git not on PATH: skipped' }
+    else {
+        $projects = Get-ChildItem -LiteralPath $root -Directory -Force |
+            Where-Object { -not $_.Name.StartsWith('.') -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git')) }
+        if ($Project) { $projects = $projects | Where-Object { $_.Name -eq $Project } }
+        if (-not $projects) { Warn "no git projects under $root" }
+        foreach ($p in $projects) {
+            $main = $p.FullName
+            Write-Host ""
+            Write-Host "  Project $($p.Name)  ($main)"
+            $porcelain = & git -C $main worktree list --porcelain 2>$null
+            $wts = @($porcelain | Where-Object { $_ -like 'worktree *' } | ForEach-Object { $_.Substring(9) -replace '/', '\' }) |
+                Where-Object { $_ -ne ($main -replace '/', '\') }
+            if (-not $wts) { Info 'no other worktrees'; continue }
+
+            # The main checkout's biggest tracked files, by size and mtime.
+            $tracked = & git -C $main ls-files 2>$null
+            $big = $tracked | ForEach-Object {
+                $f = Join-Path $main ($_ -replace '/', '\')
+                $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+                if ($it -and -not $it.PSIsContainer -and -not $it.LinkType) { [pscustomobject]@{ Rel = $_; Item = $it } }
+            } | Sort-Object { $_.Item.Length } -Descending | Select-Object -First ([Math]::Max($Sample * 3, 24))
+            $mainVol = (Volume-Key (Resolve-Link $main)).DeviceID
+
+            foreach ($wt in $wts) {
+                $kind = 'other'
+                if ($wt -match '\\\.claude\\worktrees\\') { $kind = 'Claude Code agent' }
+                elseif ($wt -match '\\\.vibe-worktrees\\|\\\.worktrees\\') { $kind = 'Vibe session' }
+                Write-Host "    [$kind] $wt"
+                if (-not (Test-Path -LiteralPath $wt)) { Info '      missing on disk (stale; git worktree prune clears it)'; continue }
+                $wtVol = (Volume-Key (Resolve-Link $wt)).DeviceID
+                if ($wtVol -ne $mainVol) { Fail '      on another volume than the main checkout: it can never share blocks'; continue }
+
+                $checked = 0; $sharing = 0; $same = 0; $bytesShared = 0
+                foreach ($f in $big) {
+                    if ($checked -ge $Sample) { break }
+                    $other = Get-Item -LiteralPath (Join-Path $wt ($f.Rel -replace '/', '\')) -Force -ErrorAction SilentlyContinue
+                    if (-not $other -or $other.Length -ne $f.Item.Length) { continue }
+                    $checked++
+                    # Vibe's clones keep main's mtime: a different one means either side rewrote it since.
+                    if ($other.LastWriteTimeUtc -eq $f.Item.LastWriteTimeUtc) { $same++ }
+                    try {
+                        $ea = [VibeCow]::Extents($f.Item.FullName)
+                        $eb = [VibeCow]::Extents($other.FullName)
+                        $s = [VibeCow]::SharedClusters($ea, $eb)
+                        if ($s -gt 0 -and $s -ge [VibeCow]::Total($ea) / 2) { $sharing++; $bytesShared += $f.Item.Length }
+                    } catch { Info "      $($f.Rel): can't read clusters: $(ErrMsg $_)" }
+                }
+                if ($checked -eq 0) { Info '      no comparable files (none of the biggest match in size)'; continue }
+                $msg = "$sharing of $checked biggest files share blocks with main ($(MiB $bytesShared)); $same have main's mtime"
+                if ($sharing -eq $checked) { Pass "      cloned: $msg" }
+                elseif ($sharing -gt 0) { Warn "      partly cloned: $msg (files rewritten since, by either side, stop sharing)" }
+                elseif ($kind -eq 'Claude Code agent') { Info "      full copy, as expected: Claude Code makes these with a plain git worktree add ($msg)" }
+                else { Fail "      full copy: $msg" }
+            }
+        }
+    }
+
+    # -------------------------------------------------------------------
+    Section 'vibed.log'
+    $log = Join-Path $stateDir 'vibed.log'
+    if (Test-Path -LiteralPath $log) {
+        $lines = Select-String -LiteralPath $log -Pattern 'worktree .*(cloned|plain checkout|cloning failed|plugin cache)' |
+            Select-Object -Last 12
+        if ($lines) { $lines | ForEach-Object { Info $_.Line.Trim() } }
+        else { Info 'no worktree lines yet (vibed logs one per session it creates)' }
+        if ($lines | Where-Object { $_.Line -match 'plain checkout|cloning failed' } | Select-Object -Last 1) {
+            Warn 'vibed made a plain (non-cloned) checkout recently: see the lines above'
+        }
+    } else { Info "no $log" }
+}
+catch {
+    if ($_.Exception.Message -ne 'stop') { Fail "check stopped: $($_.Exception.Message)" }
+}
+finally {
+    Section 'Summary'
+    if ($script:fails -eq 0 -and $script:warns -eq 0) { Write-Host '  All good: block cloning works and the worktrees use it.' -ForegroundColor Green }
+    else { Write-Host "  $($script:fails) failure(s), $($script:warns) warning(s)." -ForegroundColor Yellow }
+    Write-Host "  Saved to $report"
+    Stop-Transcript | Out-Null
+}
