@@ -208,6 +208,10 @@ homepage = "https://github.com/..."
 # of projects that enable the plugin.
 claude_plugin = "claude"
 
+# Git-ignored cache folders, relative to the project root, that new session
+# worktrees get as block clones of the main checkout's (see below).
+worktree_clone = ["Library"]
+
 # Which projects it suits; drives the "enable for this project?" hint.
 [detect]
 files = ["ProjectSettings/ProjectVersion.txt"]
@@ -236,7 +240,7 @@ command = "my-agent"
 > `[[array]]` header belongs to that table. `claude_plugin = "claude"` placed
 > after `[[requires]]` becomes a key of the requirement, which is then
 > refused as unknown. Keep `schema`, `name`, `version`, `description`,
-> `homepage` and `claude_plugin` above the first header.
+> `homepage`, `claude_plugin` and `worktree_clone` above the first header.
 
 ### Rules
 
@@ -252,7 +256,9 @@ The loader refuses a manifest (and says why, naming the file) when:
   plugin name is a folder name, so it must be safe as one on every OS;
 - a **path** is absolute (`/x`, `\x`, `C:\x`), uses `..`, or is empty.
   `claude_plugin` must also exist as a folder inside the plugin folder, and
-  may not lead out of it through a symlink;
+  may not lead out of it through a symlink. A `worktree_clone` path also
+  may not be the project root itself (`.`), be inside `.git`, or be listed
+  twice;
 - `version` is empty, or two requirements/run modules share a name;
 - a requirement's `action` is empty, longer than 40 characters or not one
   line, or its `after` names an unknown id or itself, or requirements
@@ -388,6 +394,33 @@ The [`hello`](../examples/plugins/hello/) example ships a `hello` skill and
 a tiny dependency-free MCP server (`claude/mcp/hello-server.js`, run with
 `node`) with one tool, `say_hello`: enable it for a project, start a
 Claude session there, and `/mcp` lists `plugin:hello:hello`.
+
+### `worktree_clone`
+
+Git-ignored cache folders, relative to the project root, that a fresh
+session worktree would otherwise rebuild from scratch: Unity's `Library`,
+Godot's `.godot`. When a session is created in a project that enables the
+plugin, and the worktree's volume can block-clone files from the main
+checkout (Btrfs, XFS, APFS, ReFS or a Windows Dev Drive; the same check
+that makes the worktree itself out of clones), each listed folder is cloned
+from the main checkout into the worktree before the agent starts. The clone
+shares the main checkout's blocks, so it takes next to no disk space and
+the engine opens without a full re-import.
+
+- Folders are walked: sub-folders are recreated, regular files cloned
+  (keeping their times), symlinks and anything else left out. A folder the
+  main checkout doesn't have, or that already exists in the worktree, is
+  skipped.
+- **Nothing is ever copied.** Where cloning isn't possible (ext4, NTFS,
+  another volume, `VIBE_NO_CLONE=1`) the folders are left out and the
+  daemon log says so: a full copy of a cache costs more than the engine
+  rebuilding it. A folder that fails partway is removed again, so a
+  worktree never holds half a cache.
+- The cloning runs on a background thread, and the session waits for it at
+  most two minutes; what isn't done by then is cancelled and left out. The
+  log names each folder with its file count and size.
+- The caches are cloned once, when the worktree is made; they aren't kept in
+  sync afterwards.
 
 ### `[[run_module]]`
 
@@ -617,6 +650,12 @@ next to it. Tools are `mcp__plugin_vibe-unity_unity__<group>`. The
 the Pipeline package, never hand-edit `.meta` files or scenes/prefabs (use
 the tools), one `MonoBehaviour` per file, assembly definitions, recompile
 and read the Console, Play mode and tests.
+
+**`worktree_clone`**: `["Library"]`. On a Dev Drive (or another volume that
+can block-clone), a new session's worktree starts with the main checkout's
+`Library` as clones, so the Editor opens it without a full re-import and
+the cache barely costs disk space. Elsewhere the worktree starts without
+one, as before.
 
 **`[[run_module]]`**, all `run_on = "host"` (offered when Vibe IDE is
 connected to a daemon on the same computer). Projects without a

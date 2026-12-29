@@ -518,6 +518,7 @@ impl Workspace {
         let scope = self.current_scope();
         let on_master = matches!(scope, FileScope::Project { .. });
         let sync_row = on_master.then(|| self.render_sync_row("explorer-sync", cx));
+        let storage_line = on_master.then(|| self.render_storage_line(cx));
         let scope_label = match &scope {
             FileScope::Project { .. } => format!("{} (read-only)", self.master_label()),
             FileScope::Session { .. } => self.scope_label(&scope),
@@ -704,6 +705,7 @@ impl Workspace {
             .child(header)
             .child(picker)
             .children(sync_row.map(|row| div().flex_shrink_0().px_3().pb_2().child(row)))
+            .children(storage_line.map(|line| div().flex_shrink_0().px_3().pb_2().child(line)))
             .child(
                 div()
                     .id("explorer-body")

@@ -1133,6 +1133,71 @@ pub enum ClientMsg {
         run_id: String,
         on: bool,
     },
+    // ---- Windows Dev Drive wizard (protocol 60) ----
+    /// Check whether this host can make a VHDX Dev Drive, and with what:
+    /// Windows 11 build 22621 or later, `Format-Volume -DevDrive`, and for
+    /// `spec` (or, when `None`, a suggested one) a valid VHDX path on a
+    /// fixed NTFS/ReFS drive with room for the size, a free letter and a
+    /// valid label. Replies [`ServerMsg::DevDrivePreflight`]; on a host
+    /// that isn't native Windows it says so (`windows: false`), it never
+    /// fails for that.
+    DevDrivePreflight {
+        spec: Option<crate::DevDriveSpec>,
+    },
+    /// Make the Dev Drive: the spec is checked as in
+    /// [`ClientMsg::DevDrivePreflight`] (`InvalidRequest` with the failing
+    /// checks' reasons), then a PowerShell script runs as administrator
+    /// (the user gets one UAC prompt) that creates and attaches the
+    /// growable VHDX with diskpart, initializes it as GPT, makes the
+    /// partition with the letter, formats it with `Format-Volume
+    /// -DevDrive`, and registers a startup task that re-attaches it after
+    /// a reboot. While it runs the requesting connection gets
+    /// [`ServerMsg::DevDriveProgress`] lines. Replies
+    /// [`ServerMsg::DevDriveCreated`]; on failure an `Io` error naming the
+    /// step that failed, its error and what was undone (a half-made drive
+    /// is detached and deleted, the startup task removed). A declined UAC
+    /// prompt is an `Io` error saying so. `InvalidRequest` off Windows,
+    /// `Conflict` while another one is being made.
+    CreateDevDrive {
+        spec: crate::DevDriveSpec,
+    },
+    /// Make `path` (absolute; made when missing) the folder new projects
+    /// go in, e.g. a new Dev Drive's `X:\vibed` (protocol 60). Written to
+    /// `config.toml` as `projects_root`; it takes effect the next time the
+    /// daemon starts. The projects in the current folder stay where they
+    /// are and stay listed under the same ids (registered as external
+    /// ones). Replies [`ServerMsg::ProjectsRootSet`]; `InvalidRequest` for
+    /// a relative path, `Io` when the folder can't be made.
+    SetProjectsRoot {
+        path: String,
+    },
+    // ---- Move a project (protocol 60) ----
+    /// Move project `project_id`'s folder (its git data included) to
+    /// `dest`: the new project folder itself, which must not exist yet, in
+    /// a folder that does, outside the projects root. Refused (`Conflict`,
+    /// naming them) while the project has live sessions. The folder is
+    /// copied (robocopy on Windows), the copy checked (`git status` works,
+    /// `HEAD` matches), then the project re-registered there under the same
+    /// id (so its history, plans and settings stay), and `git worktree
+    /// prune` run in it. The original stays until
+    /// [`ClientMsg::DeleteOldProjectCopy`]; a failed move removes the
+    /// partial copy and changes nothing else. While it runs, the requesting
+    /// connection gets [`ServerMsg::MoveProgress`]. Replies
+    /// [`ServerMsg::ProjectMoved`].
+    MoveProject {
+        project_id: String,
+        dest: String,
+    },
+    /// Delete `old_path`, a folder a [`ClientMsg::MoveProject`] of
+    /// `project_id` left behind (its [`ProjectMove::old_path`]). Only such
+    /// a folder can be deleted this way, and only while it is no project's
+    /// folder (nor holds or is inside one): else `Invalid`, and it is no
+    /// longer recorded as an old copy. Old copies the user kept stay
+    /// recorded. Replies `Ok`; `NotFound` when `old_path` isn't recorded.
+    DeleteOldProjectCopy {
+        project_id: String,
+        old_path: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1534,6 +1599,51 @@ pub enum ServerMsg {
     /// A sample of a run's processes, pushed every few seconds while the
     /// connection watches the run ([`ClientMsg::WatchRun`], protocol 58).
     RunProcesses(Box<RunProcesses>),
+    /// Reply to [`ClientMsg::DevDrivePreflight`] (protocol 60).
+    DevDrivePreflight(Box<crate::DevDrivePreflight>),
+    /// A line of a running [`ClientMsg::CreateDevDrive`]'s log, pushed to
+    /// the connection that asked (protocol 60).
+    DevDriveProgress {
+        line: String,
+    },
+    /// Reply to [`ClientMsg::CreateDevDrive`] (protocol 60).
+    DevDriveCreated(Box<crate::DevDriveCreated>),
+    /// Reply to [`ClientMsg::SetProjectsRoot`] (protocol 60).
+    ProjectsRootSet {
+        /// The new projects folder, used from the next daemon start.
+        path: String,
+        /// Projects of the old folder registered now so they stay listed.
+        kept: Vec<String>,
+    },
+    /// A project's [`ProjectStorage`] was (re)probed, pushed to every
+    /// client (protocol 60). `ListProjects` / `OpenProject` carry the
+    /// last probe, or `None` while the first one runs; this follows.
+    ProjectStorage {
+        project_id: String,
+        storage: ProjectStorage,
+    },
+    /// Progress of a running [`ClientMsg::MoveProject`]: bytes copied so
+    /// far out of the folder's total. Pushed to the connection that asked,
+    /// a few times a second at most (protocol 60).
+    MoveProgress {
+        project_id: String,
+        copied: u64,
+        total: u64,
+    },
+    /// Reply to [`ClientMsg::MoveProject`] (protocol 60).
+    ProjectMoved(Box<ProjectMove>),
+}
+
+/// A finished [`ClientMsg::MoveProject`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMove {
+    /// The project at its new path, same id as before.
+    pub project: ProjectInfo,
+    /// The original folder, still there: delete it with
+    /// [`ClientMsg::DeleteOldProjectCopy`].
+    pub old_path: String,
+    /// Its size in bytes (what deleting it frees).
+    pub old_bytes: u64,
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].
@@ -3574,6 +3684,29 @@ pub struct ProjectInfo {
     /// PR pushes also share the session's redacted Claude transcript (see
     /// [`ClientMsg::SetProjectShareTranscripts`], protocol 54).
     pub share_transcripts: bool,
+    /// The project's disk as last probed (protocol 60); `None` until the
+    /// daemon's first background probe of it finishes, then
+    /// [`ServerMsg::ProjectStorage`] brings it.
+    pub storage: Option<ProjectStorage>,
+}
+
+/// What a project's disk costs per session: each session's worktree is a
+/// full copy of the checkout unless the volume can clone files
+/// (copy-on-write: Btrfs, XFS, APFS, ReFS / a Windows Dev Drive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStorage {
+    /// The volume's filesystem as the OS names it (`NTFS`, `ReFS`,
+    /// `ext4`, `btrfs`, `apfs`, ...); empty when it couldn't be found.
+    pub filesystem: String,
+    /// The volume's mount point (`E:\`, `/`, `/mnt/data`); empty when
+    /// it couldn't be found.
+    pub volume: String,
+    /// Files on the volume can be cloned, so sessions share their data.
+    pub can_clone: bool,
+    /// Bytes of the checkout (the repo's tracked files).
+    pub checkout_bytes: u64,
+    /// Free bytes on the volume, when known.
+    pub free_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

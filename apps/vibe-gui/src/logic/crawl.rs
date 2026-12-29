@@ -17,6 +17,9 @@ pub const SKIPPED_DIRS: &[&str] = &[
     ".cache",
     ".next",
     ".worktrees",
+    // External projects' worktrees, next to them (vibe-config's
+    // EXTERNAL_WORKTREES_DIR).
+    ".vibe-worktrees",
 ];
 /// Files indexed per scope at most.
 pub const MAX_FILES: usize = 20_000;

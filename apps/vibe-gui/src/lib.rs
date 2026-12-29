@@ -8,7 +8,8 @@
 //! - [`chat`]: the conversation view (chat instead of the terminal);
 //! - [`app`]: window, top bar, screens;
 //! - [`events`]: batching daemon events into one UI update;
-//! - [`project_list`]: the Project list screen; [`schedules_view`]: its
+//! - [`project_list`]: the Project list screen; [`move_project`]: its
+//!   Move to… dialog (also opened from other views); [`schedules_view`]: its
 //!   Schedules panel (recurring jobs on the host);
 //! - [`plan_view`]: the issue planner's Plan tab and Issues view;
 //! - [`plan_tab`]: a session's live plan (its issues' task lists);
@@ -39,6 +40,7 @@ pub mod bootstrap;
 pub mod chat;
 pub mod cli;
 pub mod commands;
+pub mod dev_drive_dialog;
 pub mod diff_view;
 pub mod events;
 pub mod feedback;
@@ -51,6 +53,7 @@ pub mod logging;
 pub mod logic;
 pub mod modal;
 pub mod model_downloads;
+pub mod move_project;
 pub mod notify;
 pub mod palette;
 pub mod plan_tab;

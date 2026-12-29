@@ -28,6 +28,15 @@ fn agent(id: &str) -> AgentRef {
     }
 }
 
+fn dev_drive_spec() -> DevDriveSpec {
+    DevDriveSpec {
+        vhdx_path: "E:\\Vibe Drives\\VibeDevDrive.vhdx".into(),
+        size_gb: 120,
+        letter: 'X',
+        label: "Vibe".into(),
+    }
+}
+
 fn project() -> ProjectInfo {
     ProjectInfo {
         id: "my-app".into(),
@@ -39,6 +48,13 @@ fn project() -> ProjectInfo {
         external: false,
         default_agent: Some("gemini".into()),
         share_transcripts: false,
+        storage: Some(ProjectStorage {
+            filesystem: "NTFS".into(),
+            volume: "E:\\".into(),
+            can_clone: false,
+            checkout_bytes: 30 << 30,
+            free_bytes: Some(1 << 40),
+        }),
     }
 }
 
@@ -662,6 +678,16 @@ fn client_samples() -> Vec<ClientMsg> {
             run_id: "t-1".into(),
             on: false,
         },
+        ClientMsg::DevDrivePreflight { spec: None },
+        ClientMsg::DevDrivePreflight {
+            spec: Some(dev_drive_spec()),
+        },
+        ClientMsg::CreateDevDrive {
+            spec: dev_drive_spec(),
+        },
+        ClientMsg::SetProjectsRoot {
+            path: "X:\\vibed".into(),
+        },
         ClientMsg::ListPlugins,
         ClientMsg::InstallPlugin {
             source: "https://github.com/o/r#main:plugins/unity".into(),
@@ -814,6 +840,14 @@ fn client_samples() -> Vec<ClientMsg> {
             name: Some("hello-2".into()),
             trust: false,
         },
+        ClientMsg::MoveProject {
+            project_id: "my-game".into(),
+            dest: "X:\\MyGame".into(),
+        },
+        ClientMsg::DeleteOldProjectCopy {
+            project_id: "my-game".into(),
+            old_path: "C:\\Users\\me\\vibed\\my-game".into(),
+        },
     ]
 }
 
@@ -931,6 +965,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 last_opened: None,
                 default_agent: None,
                 share_transcripts: true,
+                storage: None,
                 ..project()
             },
         ]),
@@ -1923,6 +1958,40 @@ fn server_samples() -> Vec<ServerMsg> {
         }],
     })));
     v.push(ServerMsg::RunProcesses(Box::default()));
+    v.push(ServerMsg::DevDrivePreflight(Box::default()));
+    v.push(ServerMsg::DevDrivePreflight(Box::new(DevDrivePreflight {
+        windows: true,
+        ready: false,
+        checks: vec![DevDriveCheck {
+            id: "letter".into(),
+            title: "Drive letter".into(),
+            ok: false,
+            detail: "X: is taken".into(),
+        }],
+        volumes: vec![DevDriveVolume {
+            root: "E:\\".into(),
+            label: "Data".into(),
+            filesystem: "NTFS".into(),
+            free_bytes: 400 << 30,
+            size_bytes: 1 << 40,
+        }],
+        free_letters: vec!['D', 'X', 'Z'],
+        spec: Some(dev_drive_spec()),
+        largest_project_bytes: 12 << 30,
+    })));
+    v.push(ServerMsg::DevDriveProgress {
+        line: "Formatting it as a Dev Drive (ReFS)...".into(),
+    });
+    v.push(ServerMsg::DevDriveCreated(Box::new(DevDriveCreated {
+        spec: dev_drive_spec(),
+        root: "X:\\".into(),
+        reattach_task: "\\Vibe\\Attach Dev Drive X".into(),
+        log: vec!["Creating...".into(), "Done".into()],
+    })));
+    v.push(ServerMsg::ProjectsRootSet {
+        path: "X:\\vibed".into(),
+        kept: vec!["my-app".into()],
+    });
     v.push(ServerMsg::RunProcesses(Box::new(RunProcesses {
         run_id: "t-1".into(),
         sampled_at: 1_766_400_000_000,
@@ -2198,6 +2267,26 @@ fn server_samples() -> Vec<ServerMsg> {
         repo: "octo/hello".into(),
         line: "Receiving objects:  42% (420/1000)".into(),
     });
+    v.push(ServerMsg::ProjectStorage {
+        project_id: "my-app".into(),
+        storage: ProjectStorage {
+            filesystem: "ReFS".into(),
+            volume: "D:\\".into(),
+            can_clone: true,
+            checkout_bytes: 5,
+            free_bytes: None,
+        },
+    });
+    v.push(ServerMsg::MoveProgress {
+        project_id: "my-game".into(),
+        copied: 12 << 30,
+        total: 30 << 30,
+    });
+    v.push(ServerMsg::ProjectMoved(Box::new(ProjectMove {
+        project: project(),
+        old_path: "E:\\Games\\MyGame".into(),
+        old_bytes: 30 << 30,
+    })));
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2709,8 +2798,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_59() {
-    assert_eq!(PROTOCOL_VERSION, 59);
+fn protocol_version_is_60() {
+    assert_eq!(PROTOCOL_VERSION, 60);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

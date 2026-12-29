@@ -12,6 +12,13 @@ use crate::error::{ConfigError, Result};
 /// Name of the folder under the projects root holding session worktrees.
 pub const WORKTREES_DIR: &str = ".worktrees";
 
+/// Name of the folder next to an external project (in the folder holding
+/// it) with its session worktrees, when the project is on another volume
+/// than the projects root and that volume can clone files: the worktrees
+/// then share blocks with the project. `<parent>/.vibe-worktrees/<project
+/// id>/<session id>`.
+pub const EXTERNAL_WORKTREES_DIR: &str = ".vibe-worktrees";
+
 // Not `Eq`: [`UsageConfig`] holds `f64` prices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -462,15 +469,17 @@ impl Config {
         Self::load(&Self::default_state_dir()?)
     }
 
-    /// Read `<state_dir>/config.toml` if present (defaults otherwise) and
+    /// Read `<state_dir>/config.toml` if present (defaults otherwise),
+    /// resolve a projects root that is a link (see [`resolve_links`]) and
     /// make sure the state dir, projects root and worktrees root exist.
     pub fn load(state_dir: &Path) -> Result<Self> {
         let file = state_dir.join("config.toml");
-        let config = match fs::read_to_string(&file) {
+        let mut config = match fs::read_to_string(&file) {
             Ok(text) => Self::parse(state_dir, &text)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::parse(state_dir, "")?,
             Err(e) => return Err(e.into()),
         };
+        config.projects_root = resolve_links(&config.projects_root);
         config.ensure_dirs()?;
         Ok(config)
     }
@@ -630,6 +639,30 @@ fn create_dir_all(dir: &Path) -> std::io::Result<()> {
     })
 }
 
+/// `path` with a link (symlink or Windows junction) at its end replaced by
+/// what it points to, hop by hop; anything else is returned unchanged.
+///
+/// Windows can refuse to go through a junction a non-admin made ("The path
+/// cannot be traversed because it contains an untrusted mount point", os
+/// error 448) while still letting us read where it points, so a projects
+/// root like `C:\Users\me\vibed` -> `E:\vibed` is used as `E:\vibed`.
+fn resolve_links(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    for _ in 0..16 {
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+            break;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            break;
+        };
+        path = match path.parent() {
+            Some(parent) if target.is_relative() => parent.join(target),
+            _ => target,
+        };
+    }
+    path
+}
+
 /// What sits at `path` instead of an openable folder, as "; ..." text.
 fn in_the_way(path: &Path) -> String {
     let opened = match fs::metadata(path) {
@@ -748,6 +781,29 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.ends_with("; a file is in the way"), "{e}");
+    }
+
+    #[test]
+    fn a_linked_projects_root_is_used_by_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        // A link to a relative link to the folder.
+        std::os::unix::fs::symlink("real", tmp.path().join("hop")).unwrap();
+        let projects = tmp.path().join("projects");
+        std::os::unix::fs::symlink(tmp.path().join("hop"), &projects).unwrap();
+        assert_eq!(resolve_links(&projects), real);
+        assert_eq!(resolve_links(&real), real);
+        let missing = tmp.path().join("missing");
+        assert_eq!(resolve_links(&missing), missing);
+
+        let state = tmp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let toml = format!("projects_root = {:?}\n", projects.display().to_string());
+        fs::write(state.join("config.toml"), toml).unwrap();
+        let config = Config::load(&state).unwrap();
+        assert_eq!(config.projects_root, real);
+        assert!(real.join(WORKTREES_DIR).is_dir());
     }
 
     #[test]

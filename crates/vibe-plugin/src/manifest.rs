@@ -30,6 +30,11 @@ pub struct Manifest {
     /// A Claude Code plugin folder (skills, commands, agents, hooks,
     /// `.mcp.json`), relative to the plugin folder.
     pub claude_plugin: Option<String>,
+    /// Git-ignored cache folders (Unity `Library`, Godot `.godot`),
+    /// relative to the project root, that a new session worktree gets as
+    /// block clones of the main checkout's, when its volume can clone.
+    #[serde(default)]
+    pub worktree_clone: Vec<String>,
     /// `[[run_module]]`: Run modules it adds.
     #[serde(default, rename = "run_module")]
     pub run_modules: Vec<RunModule>,
@@ -554,6 +559,28 @@ fn check(m: &Manifest) -> Result<(), String> {
 
     if let Some(p) = &m.claude_plugin {
         check_relative("claude_plugin", p)?;
+    }
+
+    let mut clones = BTreeSet::new();
+    for p in &m.worktree_clone {
+        check_relative("worktree_clone path", p)?;
+        let parts: Vec<&str> = p
+            .split(['/', '\\'])
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        if parts.is_empty() {
+            return Err(format!(
+                "worktree_clone path {p:?} names the project root; list cache folders inside it"
+            ));
+        }
+        if parts[0].eq_ignore_ascii_case(".git") {
+            return Err(format!(
+                "worktree_clone path {p:?} is inside .git, which git manages"
+            ));
+        }
+        if !clones.insert(parts.join("/")) {
+            return Err(format!("worktree_clone lists {p:?} twice"));
+        }
     }
 
     let mut modules = BTreeSet::new();

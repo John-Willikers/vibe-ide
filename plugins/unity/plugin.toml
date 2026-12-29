@@ -8,11 +8,15 @@
 # then Git LFS and (optional) the Hub.
 schema = 1
 name = "unity"
-version = "0.3.0"
+version = "0.4.0"
 description = "Unity game projects: the Editor through Unity MCP, and Open, Play, Build and Tests in Run"
 homepage = "https://github.com/John-Willikers/vibe-ide/tree/master/plugins/unity"
 # Top-level keys go before the first [table], or TOML puts them in that table.
 claude_plugin = "claude"
+# Unity's import cache: a new session's worktree gets the main checkout's as
+# block clones (Dev Drive, ReFS, APFS, Btrfs, XFS), so the Editor opens it
+# without a full re-import. Never copied where cloning isn't possible.
+worktree_clone = ["Library"]
 
 # Every Unity project has this file (it names the Editor version).
 [detect]

@@ -2180,6 +2180,90 @@ fn a_broken_enabled_plugin_is_skipped_with_a_warning() {
     );
 }
 
+/// `<state>/plugins/engine`, declaring cache folders to clone (one the
+/// project never has), enabled for `proj`, whose main checkout then gets a
+/// git-ignored `Library` cache. Returns the main checkout.
+fn engine_project(fx: &Fixture) -> PathBuf {
+    let dir = fx.state.path().join("plugins/engine");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        "schema = 1\nname = \"engine\"\nversion = \"0.1.0\"\n\
+         worktree_clone = [\"Library\", \".godot\", \"Cache/Deep\"]\n",
+    )
+    .unwrap();
+    let main = fx.project_path();
+    fs::write(main.join(".gitignore"), "Library/\nCache/\n").unwrap();
+    git(&main, &["add", ".gitignore"]);
+    enable_plugins(&main, "enabled = [\"engine\"]\n");
+    fs::create_dir_all(main.join("Library/Artifacts/ab")).unwrap();
+    fs::write(main.join("Library/ArtifactDB"), vec![3u8; 70_000]).unwrap();
+    fs::write(main.join("Library/Artifacts/ab/cd"), b"artifact").unwrap();
+    fs::create_dir_all(main.join("Cache/Deep")).unwrap();
+    fs::write(main.join("Cache/Deep/x"), b"deep").unwrap();
+    main
+}
+
+#[test]
+fn enabled_plugins_cache_folders_are_cloned_into_new_worktrees() {
+    let fx = Fixture::new();
+    let main = engine_project(&fx);
+    let sm = fx.manager();
+    let wt_of = |id: &str| sm.worktree_path_for("proj", id);
+    if !vibe_git::clone::can_clone(&main, &wt_of("probe")) {
+        eprintln!("skipped: the temp dir can't reflink (run with TMPDIR on a Btrfs/XFS folder)");
+        return;
+    }
+    let info = sm.create("proj", opts("echo")).unwrap();
+    let wt = PathBuf::from(&info.worktree_path);
+    assert_eq!(
+        fs::read(wt.join("Library/ArtifactDB")).unwrap(),
+        vec![3u8; 70_000]
+    );
+    assert_eq!(
+        fs::read(wt.join("Library/Artifacts/ab/cd")).unwrap(),
+        b"artifact"
+    );
+    // A nested path gets its parents; the rest of `Cache` doesn't come.
+    assert_eq!(fs::read(wt.join("Cache/Deep/x")).unwrap(), b"deep");
+    // Missing in main: ignored, and the session started anyway.
+    assert!(!wt.join(".godot").exists());
+    wait_output(&sm, &info.id, "hello");
+    // The caches are ignored, so the worktree is clean.
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn nothing_is_copied_where_cache_folders_cant_be_cloned() {
+    let fx = Fixture::new();
+    let main = engine_project(&fx);
+    let sm = fx.manager();
+    if vibe_git::clone::can_clone(&main, &sm.worktree_path_for("proj", "probe")) {
+        eprintln!("skipped: the temp dir can reflink, so the caches are cloned there");
+        return;
+    }
+    let info = sm.create("proj", opts("echo")).unwrap();
+    let wt = PathBuf::from(&info.worktree_path);
+    wait_output(&sm, &info.id, "hello");
+    assert!(wt.join(".vibe/plugins.toml").is_file());
+    for p in ["Library", ".godot", "Cache"] {
+        assert!(!wt.join(p).exists(), "{p} must not be copied");
+    }
+}
+
+#[test]
+fn cache_folders_of_plugins_not_enabled_are_left_alone() {
+    let fx = Fixture::new();
+    let main = engine_project(&fx);
+    // Turn it off again (committed).
+    enable_plugins(&main, "enabled = []\n");
+    let sm = fx.manager();
+    let info = sm.create("proj", opts("echo")).unwrap();
+    let wt = PathBuf::from(&info.worktree_path);
+    assert!(!wt.join("Library").exists());
+    assert!(!wt.join("Cache").exists());
+}
+
 #[test]
 fn scratch_session_runs_in_its_folder_without_git() {
     let fx = Fixture::new();

@@ -37,11 +37,13 @@ use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome
 use crate::bootstrap::Step;
 use crate::cli::Target;
 use crate::commands as cmds;
+use crate::dev_drive_dialog::{DevDriveDialog, DevDriveEvent};
 use crate::events::{self, EventBatch};
 use crate::feedback::{FeedbackEvent, FeedbackView};
 use crate::host_picker::{HostPicker, HostPickerEvent};
 use crate::logic::hosts;
 use crate::logic::keymap::Command;
+use crate::move_project::{MoveCenter, MoveEvent};
 use crate::notify::{NotifyCenter, NotifyEvent};
 use crate::palette::{self, CommandPalette, Mode as PaletteMode, PaletteEvent, Pick};
 use crate::project_list::{ProjectList, ProjectListEvent};
@@ -157,6 +159,10 @@ pub struct VibeApp {
     notify: Entity<NotifyCenter>,
     /// The bell's drop-down is open.
     notify_panel: bool,
+    /// The Dev Drive wizard, when open ([`Command::SetUpDevDrive`]).
+    dev_drive: Option<(Entity<DevDriveDialog>, gpui::Subscription)>,
+    /// The "Move to…" dialog ([`crate::move_project::open`]).
+    mover: Entity<MoveCenter>,
 }
 
 impl VibeApp {
@@ -171,6 +177,17 @@ impl VibeApp {
         // First: the views made below find it through the global.
         let notify = cx.new(NotifyCenter::new);
         NotifyCenter::install(&notify, cx);
+        let mover = cx.new(MoveCenter::new);
+        MoveCenter::install(&mover, cx);
+        let mover_seen = cx.observe(&mover, |_, _, cx| cx.notify());
+        let mover_sub =
+            cx.subscribe_in(
+                &mover,
+                window,
+                |this, _, ev: &MoveEvent, window, cx| match ev {
+                    MoveEvent::Moved(p) => this.on_project_moved(p.clone(), window, cx),
+                },
+            );
         let projects = cx.new(|cx| ProjectList::new(window, cx));
         let sub = cx.subscribe_in(
             &projects,
@@ -278,6 +295,8 @@ impl VibeApp {
                 setup_sub,
                 notify_seen,
                 notify_sub,
+                mover_seen,
+                mover_sub,
             ],
             _ws_sub: None,
             updates,
@@ -293,6 +312,8 @@ impl VibeApp {
             feedback_open: false,
             notify,
             notify_panel: false,
+            dev_drive: None,
+            mover,
         };
         // Back from an in-app update: reconnect to the host it was on.
         let resume = app_settings::get(cx).resume_after_update.clone();
@@ -378,6 +399,7 @@ impl VibeApp {
         self.setup.update(cx, |s, cx| s.set_backend(None, cx));
         self.notify
             .update(cx, |n, cx| n.set_backend(None, None, cx));
+        self.mover.update(cx, |m, cx| m.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
@@ -543,9 +565,15 @@ impl VibeApp {
                 let b = Some(backend.clone());
                 let host = Some(self.target_label());
                 self.notify.update(cx, |n, cx| n.set_backend(b, host, cx));
+                let b = Some(backend.clone());
+                self.mover.update(cx, |m, cx| m.set_backend(b, cx));
                 if let Some(f) = &self.feedback {
                     let b = Some(backend.clone());
                     f.update(cx, |f, cx| f.set_backend(b, cx));
+                }
+                if let Some((d, _)) = &self.dev_drive {
+                    let b = Some(backend.clone());
+                    d.update(cx, |d, cx| d.set_backend(b, cx));
                 }
                 if let Screen::Workspace(ws) = &self.screen {
                     ws.update(cx, |ws, cx| ws.set_backend(Some(backend), cx));
@@ -639,9 +667,29 @@ impl VibeApp {
                     let n = (**n).clone();
                     self.notify.update(cx, |c, cx| c.on_posted(n, cx));
                 }
+                ServerMsg::ProjectStorage {
+                    project_id,
+                    storage,
+                } => {
+                    self.projects
+                        .update(cx, |l, cx| l.on_project_storage(project_id, storage, cx));
+                }
                 ServerMsg::ImportProgress { repo, line } => {
                     self.projects
                         .update(cx, |l, cx| l.on_import_progress(repo, line, cx));
+                }
+                ServerMsg::DevDriveProgress { line } => {
+                    if let Some((d, _)) = &self.dev_drive {
+                        d.update(cx, |d, cx| d.on_progress(line, cx));
+                    }
+                }
+                ServerMsg::MoveProgress {
+                    project_id,
+                    copied,
+                    total,
+                } => {
+                    self.mover
+                        .update(cx, |m, cx| m.on_progress(project_id, *copied, *total, cx));
                 }
                 _ => {}
             }
@@ -694,8 +742,12 @@ impl VibeApp {
             self.setup.update(cx, |s, cx| s.set_backend(None, cx));
             self.notify
                 .update(cx, |n, cx| n.set_backend(None, None, cx));
+            self.mover.update(cx, |m, cx| m.set_backend(None, cx));
             if let Some(f) = &self.feedback {
                 f.update(cx, |f, cx| f.set_backend(None, cx));
+            }
+            if let Some((d, _)) = &self.dev_drive {
+                d.update(cx, |d, cx| d.set_backend(None, cx));
             }
             if let Screen::Workspace(ws) = &self.screen {
                 ws.update(cx, |ws, cx| ws.set_backend(None, cx));
@@ -838,6 +890,18 @@ impl VibeApp {
         ));
         self.screen = Screen::Workspace(ws);
         cx.notify();
+    }
+
+    /// A project moved (same id, new path): the list shows the new path,
+    /// and an open workspace on it reloads from there.
+    fn on_project_moved(&mut self, p: ProjectInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects.update(cx, |list, cx| list.refresh(cx));
+        let showing = self
+            .workspace()
+            .is_some_and(|ws| ws.read(cx).project().id == p.id);
+        if showing {
+            self.open_workspace(p, window, cx);
+        }
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
@@ -1390,7 +1454,8 @@ impl VibeApp {
             | Command::StartRun
             | Command::StopRun
             | Command::ToggleRunView
-            | Command::CreateGitHubRepo => ws.is_some(),
+            | Command::CreateGitHubRepo
+            | Command::MoveProject => ws.is_some(),
             Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
                 ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
             }
@@ -1407,6 +1472,7 @@ impl VibeApp {
             | Command::ToggleVoice => true,
             Command::CheckForUpdates => self.backend.is_some(),
             Command::SendFeedback => self.backend.is_some(),
+            Command::SetUpDevDrive => self.dev_drive_offered(),
             Command::SwitchTheme => true,
         }
     }
@@ -1423,6 +1489,7 @@ impl VibeApp {
                 | Command::ToggleDiffLayout
                 | Command::CheckForUpdates
                 | Command::SwitchTheme
+                | Command::SetUpDevDrive
         ) && self.settings.is_some()
         {
             self.close_settings(window, cx);
@@ -1506,6 +1573,12 @@ impl VibeApp {
             Command::NewIdea => {
                 if let Some(ws) = need_ws(self, window, cx) {
                     ws.update(cx, |ws, cx| ws.new_idea(cx));
+                }
+            }
+            Command::MoveProject => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let id = ws.read(cx).project().id.clone();
+                    crate::move_project::open(&id, None, window, cx);
                 }
             }
             Command::CreateGitHubRepo => {
@@ -1598,6 +1671,74 @@ impl VibeApp {
             Command::ToggleVoice => {}
             Command::SwitchTheme => self.open_palette(PaletteMode::Themes, window, cx),
             Command::SendFeedback => self.open_feedback(window, cx),
+            Command::SetUpDevDrive => self.open_dev_drive(window, cx),
+        }
+        cx.notify();
+    }
+
+    // ---- dev drive wizard -----------------------------------------------------
+
+    /// The Dev Drive wizard is offered: connected to native Windows vibed.
+    fn dev_drive_offered(&self) -> bool {
+        self.backend.is_some()
+            && self
+                .welcome
+                .as_ref()
+                .is_some_and(|w| crate::logic::dev_drive::host_is_windows(&w.projects_root))
+    }
+
+    /// Open the Dev Drive wizard (or bring it back to front).
+    fn open_dev_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dev_drive_offered() {
+            self.toast(
+                "Dev Drives are made on a Windows 11 PC running Vibe's server itself.",
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.dev_drive.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| DevDriveDialog::new(backend, window, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, ev: &DevDriveEvent, window, cx| match ev {
+                DevDriveEvent::Closed => {
+                    this.dev_drive = None;
+                    this.restore_focus(window, cx);
+                    cx.notify();
+                }
+                DevDriveEvent::MoveProjectHere(root) => {
+                    let root = root.clone();
+                    this.move_project_to_drive(&root, window, cx);
+                }
+            },
+        );
+        self.dev_drive = Some((view, sub));
+        cx.notify();
+    }
+
+    /// The wizard's "Move a project here…" (`into`: the folder to move
+    /// into, on the new drive): the wizard closes and Move to… opens for
+    /// the open project, starting at `into`. With no project open, the
+    /// project list says how (each card's right-click Move to…).
+    fn move_project_to_drive(&mut self, into: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.dev_drive = None;
+        match self.workspace() {
+            Some(ws) => {
+                let id = ws.read(cx).project().id.clone();
+                crate::move_project::open(&id, Some(into.to_string()), window, cx);
+            }
+            None => window.push_notification(
+                Notification::info(format!(
+                    "Right-click a project, pick Move to… and choose {into} to move it onto \
+                     the Dev Drive."
+                )),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -2197,7 +2338,9 @@ fn command_icon(c: Command) -> Lucide {
         Command::ShowIssues => Lucide::CircleDot,
         Command::ShowActions => Lucide::Workflow,
         Command::CreateGitHubRepo => Lucide::Github,
+        Command::MoveProject => Lucide::FolderInput,
         Command::SendFeedback => Lucide::MessageSquareHeart,
+        Command::SetUpDevDrive => Lucide::HardDrive,
     }
 }
 
@@ -2225,7 +2368,9 @@ impl Render for VibeApp {
         let notice = self.notice.clone().map(|n| self.render_notice(&n, cx));
         let settings = self.settings.clone();
         let feedback = self.feedback.clone().filter(|_| self.feedback_open);
+        let mover = self.mover.read(cx).is_open().then(|| self.mover.clone());
         let palette = self.palette.clone();
+        let dev_drive = self.dev_drive.as_ref().map(|(d, _)| d.clone());
         let update_panel = self.update_panel.then(|| {
             let app = cx.entity().downgrade();
             crate::updates::render_panel(
@@ -2304,6 +2449,8 @@ impl Render for VibeApp {
             cx,
         );
         let overlay_open = feedback.is_some()
+            || dev_drive.is_some()
+            || mover.is_some()
             || palette.is_some()
             || update_panel.is_some()
             || usage_panel.is_some()
@@ -2339,6 +2486,9 @@ impl Render for VibeApp {
             )
             .when_some(feedback, |el, f| {
                 el.child(div().absolute().inset_0().occlude().child(f))
+            })
+            .when_some(mover, |el, m| {
+                el.child(div().absolute().inset_0().occlude().child(m))
             })
             .when_some(update_panel, |el, panel| {
                 el.child(
@@ -2395,6 +2545,7 @@ impl Render for VibeApp {
                         .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
                 )
             })
+            .when_some(dev_drive, |el, d| el.child(d))
             .when_some(palette, |el, p| {
                 el.child(
                     div()
@@ -2461,7 +2612,9 @@ macro_rules! with_command_actions {
             cmds::ShowIssues => ShowIssues,
             cmds::ShowActions => ShowActions,
             cmds::CreateGitHubRepo => CreateGitHubRepo,
+            cmds::MoveProject => MoveProject,
             cmds::SendFeedback => SendFeedback,
+            cmds::SetUpDevDrive => SetUpDevDrive,
         )
     };
 }

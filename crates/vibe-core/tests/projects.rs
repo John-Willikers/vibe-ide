@@ -536,6 +536,42 @@ fn share_transcripts_is_off_by_default_and_persisted() {
 }
 
 #[test]
+fn keep_root_projects_lists_them_from_a_new_root_under_the_same_ids() {
+    let fx = Fixture::new();
+    let m = fx.manager();
+    let app = m.create("app").unwrap();
+    m.create("tool").unwrap();
+    m.set_default_agent("app", Some("gemini")).unwrap();
+    fs::write(fx.root.path().join("notes.txt"), "not a project").unwrap();
+    fs::create_dir(fx.root.path().join(".hidden")).unwrap();
+
+    let kept = m.keep_root_projects().unwrap();
+    assert_eq!(kept, ["app", "tool"]);
+    // Still the same projects while the root stays, listed once.
+    let mut listed = ids(&m);
+    listed.sort();
+    assert_eq!(listed, ["app", "tool"]);
+    assert!(!m.get("app").unwrap().external);
+    // Again: nothing new.
+    assert!(m.keep_root_projects().unwrap().is_empty());
+
+    // A daemon started with another root still has them, as before.
+    let new_root = TempDir::new().unwrap();
+    let moved = ProjectManager::new(
+        Config::for_dirs(new_root.path().to_path_buf(), fx.state.path().to_path_buf()),
+        Arc::new(CliGit),
+    )
+    .unwrap();
+    let mut listed = ids(&moved);
+    listed.sort();
+    assert_eq!(listed, ["app", "tool"]);
+    let again = moved.get("app").unwrap();
+    assert!(again.external);
+    assert_eq!(again.path, app.path);
+    assert_eq!(again.default_agent.as_deref(), Some("gemini"));
+}
+
+#[test]
 fn manager_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ProjectManager>();

@@ -3,7 +3,8 @@
 //! [`logic::host_browser`]) and "Import from GitHub" (a clone with the
 //! server's `gh`, [`logic::github_import`]) dialogs, and the host's
 //! Schedules panel
-//! ([`crate::schedules_view`]) on the right. Emits
+//! ([`crate::schedules_view`]) on the right. A card's right-click menu
+//! opens "Move to…" ([`crate::move_project`]). Emits
 //! [`ProjectListEvent::Open`] once the daemon has opened a project.
 
 use gpui::prelude::*;
@@ -17,9 +18,11 @@ use gpui_component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     notification::Notification,
     spinner::Spinner,
     tag::Tag,
+    tooltip::Tooltip,
     v_flex,
 };
 use std::time::Duration;
@@ -298,6 +301,9 @@ impl ProjectList {
                             .map(|p| (p.id.clone(), p.name.clone()))
                             .collect();
                         this.schedules.update(cx, |s, cx| s.set_projects(names, cx));
+                        let mut projects = projects;
+                        // A probe pushed while this list was on its way.
+                        logic::storage::keep_known(&mut projects, &this.projects);
                         this.projects = projects;
                         this.load_error = None;
                         // The bell and Settings name projects by these.
@@ -458,6 +464,21 @@ impl ProjectList {
         d.input
             .update(cx, |s, cx| s.set_value(full_name, window, cx));
         cx.notify();
+    }
+
+    /// A pushed `ProjectStorage` (from the app's event loop).
+    pub fn on_project_storage(
+        &mut self,
+        project_id: &str,
+        storage: &vibe_proto::ProjectStorage,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id)
+            && p.storage.as_ref() != Some(storage)
+        {
+            p.storage = Some(storage.clone());
+            cx.notify();
+        }
     }
 
     /// A pushed `ImportProgress` (from the app's event loop).
@@ -844,8 +865,9 @@ impl ProjectList {
     }
 
     fn render_card(&self, p: &ProjectInfo, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         let id = p.id.clone();
+        let menu_id = p.id.clone();
+        let weak = cx.entity().downgrade();
         let opening = self.opening.as_deref() == Some(p.id.as_str());
         let branch = logic::branch_label(p.branch.as_deref());
         let has_git = p.branch.is_some();
@@ -855,6 +877,40 @@ impl ProjectList {
             false,
             cx,
         );
+        // "Can clone: no · NTFS on E: · …", warning-coloured while its
+        // per-session cost notice shows.
+        let storage_warn = self.backend.as_ref().is_some_and(|b| {
+            let key = logic::storage::dismiss_key(&b.welcome().host, &p.id);
+            let dismissed = crate::app_settings::get(cx).storage_notice_dismissed(&key);
+            logic::storage::shows_notice(p.storage.as_ref(), dismissed)
+        });
+        let storage_line = p.storage.as_ref().map(|s| {
+            let tip: SharedString = if storage_warn {
+                logic::storage::notice_text(s)
+            } else {
+                logic::storage::clone_line(Some(s))
+            }
+            .into();
+            div()
+                .id(SharedString::from(format!("project-storage-{}", p.id)))
+                .flex_shrink_0()
+                .w(px(CARD_W - 32.))
+                .h(px(16.))
+                .text_xs()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(logic::storage::clone_line(Some(s)))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        });
+        let theme = cx.theme();
+        let storage_line = storage_line.map(|el| {
+            el.text_color(if storage_warn {
+                theme.warning
+            } else {
+                theme.muted_foreground
+            })
+        });
         v_flex()
             .id(SharedString::from(format!("project-{}", p.id)))
             .w(px(CARD_W))
@@ -870,6 +926,20 @@ impl ProjectList {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.open_project(id.clone(), window, cx)),
             )
+            .context_menu(move |menu, _, _| {
+                let (open_id, move_id) = (menu_id.clone(), menu_id.clone());
+                let weak = weak.clone();
+                menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.open_project(open_id.clone(), window, cx)
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new(crate::move_project::ACTION_LABEL).on_click(
+                        move |_, window, cx| crate::move_project::open(&move_id, None, window, cx),
+                    ),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -927,6 +997,7 @@ impl ProjectList {
                         .child(logic::tilde_path(&p.path, logic::home())),
                 )
             })
+            .children(storage_line)
             .child(div().flex_1())
             .child(
                 div()
