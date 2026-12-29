@@ -63,6 +63,10 @@ pub const FIRST_PROMPT_FILE: &str = "first-prompt.md";
 /// longer prompt is written to [`FIRST_PROMPT_FILE`] and the agent is told
 /// to read it.
 pub const MAX_ARG_PROMPT: usize = 8_000;
+/// How long a new session waits for its plugins' cache folders to be
+/// cloned in ([`SessionManager::clone_plugin_caches`]) before starting
+/// without the rest.
+pub const CACHE_CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Environment variables `vibe-hook` reads.
 pub const ENV_HOOK_SOCK: &str = "VIBE_HOOK_SOCK";
 pub const ENV_HOOK_TOKEN: &str = "VIBE_HOOK_TOKEN";
@@ -962,6 +966,7 @@ impl SessionManager {
                     }
                     None => self.git.create_worktree(&repo, &worktree, &branch, &base)?,
                 }
+                self.clone_plugin_caches(&repo, &worktree);
                 (branch, base, worktree)
             }
         };
@@ -1921,6 +1926,65 @@ impl SessionManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Clone the cache folders the project's enabled plugins list in
+    /// `worktree_clone` (Unity's `Library`, Godot's `.godot`) from the main
+    /// checkout `repo` into the new `worktree`, before the agent starts.
+    /// Only where the two can share blocks ([`vibe_git::clone::can_clone`]):
+    /// elsewhere nothing is copied, as a full copy of a cache would cost
+    /// more than the engine rebuilding it. Folders main doesn't have are
+    /// skipped; a folder that fails or isn't done in
+    /// [`CACHE_CLONE_TIMEOUT`] is left out whole. Never fails the create:
+    /// it only logs.
+    pub fn clone_plugin_caches(&self, repo: &Path, worktree: &Path) {
+        let plugins_dir = self.config.state_dir.join(crate::plugins::PLUGINS_DIR);
+        let root = vibe_plugin::plugins_root(worktree, Some(repo));
+        let paths = crate::plugins::worktree_clone_paths(&plugins_dir, root);
+        if paths.is_empty() {
+            return;
+        }
+        let wt = worktree.display();
+        if !vibe_git::clone::can_clone(repo, worktree) {
+            eprintln!(
+                "vibe-core: worktree {wt}: plugin caches {} not cloned (no block cloning \
+                 here, and they are never copied)",
+                paths.join(", ")
+            );
+            return;
+        }
+        let started = Instant::now();
+        let results = vibe_git::clone::clone_trees(repo, worktree, &paths, CACHE_CLONE_TIMEOUT);
+        for (rel, outcome) in results {
+            use vibe_git::clone::TreeOutcome;
+            match outcome {
+                TreeOutcome::Cloned(s) => eprintln!(
+                    "vibe-core: worktree {wt}: cloned plugin cache {rel}: {} files, \
+                     {:.1} MiB ({} symlinks or special files left out)",
+                    s.files,
+                    s.bytes as f64 / (1024.0 * 1024.0),
+                    s.skipped
+                ),
+                // Nothing to clone: quietly so.
+                TreeOutcome::Missing => {}
+                TreeOutcome::Exists => eprintln!(
+                    "vibe-core: worktree {wt}: plugin cache {rel} already exists there, left alone"
+                ),
+                TreeOutcome::Failed(e) => eprintln!(
+                    "vibe-core: worktree {wt}: plugin cache {rel} not cloned (skipped, not \
+                     copied): {e}"
+                ),
+                TreeOutcome::TimedOut => eprintln!(
+                    "vibe-core: worktree {wt}: plugin cache {rel} not cloned within {}s; \
+                     starting without it",
+                    CACHE_CLONE_TIMEOUT.as_secs()
+                ),
+            }
+        }
+        eprintln!(
+            "vibe-core: worktree {wt}: plugin caches done in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     /// Where [`create`](Self::create) puts the worktree of session `id` of

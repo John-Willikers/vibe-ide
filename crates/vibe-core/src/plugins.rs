@@ -111,6 +111,31 @@ impl ClaudePlugins {
     }
 }
 
+/// The `worktree_clone` folders of the installed plugins `worktree`
+/// enables (its `.vibe/plugins.toml`), in the project's order, each once.
+/// Plugins that are missing or broken add nothing (their warnings come
+/// with the session's start, from [`ClaudePlugins::for_worktree`]).
+pub fn worktree_clone_paths(plugins_dir: &Path, worktree: &Path) -> Vec<String> {
+    let Ok(project) = vibe_plugin::project_for(worktree) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for name in project.enabled {
+        let Ok(p) = vibe_plugin::Plugin::load(&plugins_dir.join(&name)) else {
+            continue;
+        };
+        if p.name() != name {
+            continue;
+        }
+        for path in p.manifest.worktree_clone {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 /// The MCP servers of the Claude Code plugin in `dir`, keyed
 /// `plugin_<plugin>_<server>`, with `${CLAUDE_PLUGIN_ROOT}` replaced by
 /// `dir` (Claude only sets it for servers it loads from the plugin).

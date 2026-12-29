@@ -395,6 +395,33 @@ a tiny dependency-free MCP server (`claude/mcp/hello-server.js`, run with
 `node`) with one tool, `say_hello`: enable it for a project, start a
 Claude session there, and `/mcp` lists `plugin:hello:hello`.
 
+### `worktree_clone`
+
+Git-ignored cache folders, relative to the project root, that a fresh
+session worktree would otherwise rebuild from scratch: Unity's `Library`,
+Godot's `.godot`. When a session is created in a project that enables the
+plugin, and the worktree's volume can block-clone files from the main
+checkout (Btrfs, XFS, APFS, ReFS or a Windows Dev Drive; the same check
+that makes the worktree itself out of clones), each listed folder is cloned
+from the main checkout into the worktree before the agent starts. The clone
+shares the main checkout's blocks, so it takes next to no disk space and
+the engine opens without a full re-import.
+
+- Folders are walked: sub-folders are recreated, regular files cloned
+  (keeping their times), symlinks and anything else left out. A folder the
+  main checkout doesn't have, or that already exists in the worktree, is
+  skipped.
+- **Nothing is ever copied.** Where cloning isn't possible (ext4, NTFS,
+  another volume, `VIBE_NO_CLONE=1`) the folders are left out and the
+  daemon log says so: a full copy of a cache costs more than the engine
+  rebuilding it. A folder that fails partway is removed again, so a
+  worktree never holds half a cache.
+- The cloning runs on a background thread, and the session waits for it at
+  most two minutes; what isn't done by then is cancelled and left out. The
+  log names each folder with its file count and size.
+- The caches are cloned once, when the worktree is made; they aren't kept in
+  sync afterwards.
+
 ### `[[run_module]]`
 
 A module for ▶ Run targets (`module = "<name>"` in `.vibe/run.toml`),
