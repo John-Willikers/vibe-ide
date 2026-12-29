@@ -35,7 +35,10 @@ param(
     # Size of the live clone test file, MiB.
     [int]$TestMiB = 256,
     # Don't time a clone of each Rust project's target folder.
-    [switch]$SkipTarget
+    [switch]$SkipTarget,
+    # Clones of each target folder in a row: a first clone of freshly
+    # built files may cost more than the ones after it.
+    [int]$TargetRounds = 2
 )
 
 $ErrorActionPreference = 'Stop'
@@ -554,22 +557,30 @@ try {
             $vol = Volume-Key $real
             $newest = Get-ChildItem -LiteralPath $real -Recurse -File -Force -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            $scratch = Join-Path (Split-Path -Parent (Resolve-Link $main)) ('.vibe-cow-check-target-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-            try {
-                $sw = [Diagnostics.Stopwatch]::StartNew()
-                $st = [VibeCow]::CloneTree($real, $scratch, [VibeCow]::ClusterSize($vol.Name))
-                $sw.Stop()
-                $secs = $sw.Elapsed.TotalSeconds
-                $msg = "{0}: cloned target ({1:N0} files, {2:N0} folders, {3}) in {4:N1}s; last built {5}" -f $p.Name,
-                    $st[0], $st[2], (MiB $st[1]), $secs, $(if ($newest) { $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm') } else { 'never' })
-                if ($secs -lt 60) { Pass $msg } elseif ($secs -lt 120) { Warn "$msg (close to vibed's 120s limit)" }
-                else { Fail "$msg (over vibed's 120s limit: a session would start without it)" }
-            } catch {
-                Warn "$($p.Name): target not cloned: $(ErrMsg $_)"
-            } finally {
-                $sw2 = [Diagnostics.Stopwatch]::StartNew()
-                Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
-                Info ("  (removing the clone again took {0:N1}s)" -f $sw2.Elapsed.TotalSeconds)
+            $all = @(Get-ChildItem -LiteralPath $real -Recurse -File -Force -ErrorAction SilentlyContinue)
+            $fresh = @($all | Where-Object { $_.LastWriteTime -gt (Get-Date).AddHours(-24) })
+            Info ("{0}: target has {1:N0} files, {2:N0} of them ({3}) written in the last 24h; last built {4}" -f $p.Name,
+                $all.Count, $fresh.Count, (MiB (($fresh | Measure-Object Length -Sum).Sum)),
+                $(if ($newest) { $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm') } else { 'never' }))
+            for ($round = 1; $round -le $TargetRounds; $round++) {
+                $cpu = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average
+                $scratch = Join-Path (Split-Path -Parent (Resolve-Link $main)) ('.vibe-cow-check-target-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                try {
+                    $sw = [Diagnostics.Stopwatch]::StartNew()
+                    $st = [VibeCow]::CloneTree($real, $scratch, [VibeCow]::ClusterSize($vol.Name))
+                    $sw.Stop()
+                    $secs = $sw.Elapsed.TotalSeconds
+                    $msg = "  clone {0} of {1}: {2:N0} files, {3:N0} folders, {4} in {5:N1}s (CPU {6}% busy when it started)" -f $round,
+                        $TargetRounds, $st[0], $st[2], (MiB $st[1]), $secs, $cpu
+                    if ($secs -lt 60) { Pass $msg } elseif ($secs -lt 120) { Warn "$msg (close to vibed's 120s limit)" }
+                    else { Fail "$msg (over vibed's 120s limit: a session would start without it)" }
+                } catch {
+                    Warn "  clone $round of ${TargetRounds}: not cloned: $(ErrMsg $_)"
+                } finally {
+                    $sw2 = [Diagnostics.Stopwatch]::StartNew()
+                    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+                    Info ("    (removing it again took {0:N1}s)" -f $sw2.Elapsed.TotalSeconds)
+                }
             }
         }
         if (-not $any) { Info 'no Rust projects' }
