@@ -203,9 +203,10 @@ mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
 
     /// A Job Object that kills its processes when closed.
@@ -279,6 +280,54 @@ mod windows {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(info.ActiveProcesses)
+            }
+        }
+
+        /// The ids of the processes in the job that are still running.
+        pub fn pids(&self) -> io::Result<Vec<u32>> {
+            // The list is a two-u32 header followed by `usize` ids; keep the
+            // buffer `usize`-aligned and grow it until every id fits.
+            let header = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                / std::mem::size_of::<usize>();
+            let mut room = 16usize;
+            loop {
+                let mut buf = vec![0usize; header + room];
+                let bytes = std::mem::size_of_val(buf.as_slice());
+                // SAFETY: `buf` is writable, `usize`-aligned and `bytes` long,
+                // laid out as a JOBOBJECT_BASIC_PROCESS_ID_LIST with room
+                // for `room` ids.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.0,
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr().cast(),
+                        bytes as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                let more = if ok == 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error()
+                        != Some(windows_sys::Win32::Foundation::ERROR_MORE_DATA as i32)
+                    {
+                        return Err(err);
+                    }
+                    true
+                } else {
+                    false
+                };
+                // SAFETY: the buffer starts with the list's header.
+                let list = unsafe { &*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                let (assigned, listed) = (
+                    list.NumberOfAssignedProcesses as usize,
+                    list.NumberOfProcessIdsInList as usize,
+                );
+                if more || assigned > listed {
+                    room = (assigned.max(room) + 16).max(room * 2);
+                    continue;
+                }
+                let ids = &buf[header..header + listed.min(room)];
+                return Ok(ids.iter().map(|&id| id as u32).collect());
             }
         }
     }
