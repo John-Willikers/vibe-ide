@@ -555,9 +555,8 @@ try {
             if (-not (Test-Path -LiteralPath $tgt)) { Info "$($p.Name): no target folder in the main checkout (never built there)"; continue }
             $real = Resolve-Link $tgt
             $vol = Volume-Key $real
-            $newest = Get-ChildItem -LiteralPath $real -Recurse -File -Force -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 1
             $all = @(Get-ChildItem -LiteralPath $real -Recurse -File -Force -ErrorAction SilentlyContinue)
+            $newest = $all | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             $fresh = @($all | Where-Object { $_.LastWriteTime -gt (Get-Date).AddHours(-24) })
             Info ("{0}: target has {1:N0} files, {2:N0} of them ({3}) written in the last 24h; last built {4}" -f $p.Name,
                 $all.Count, $fresh.Count, (MiB (($fresh | Measure-Object Length -Sum).Sum)),
