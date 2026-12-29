@@ -337,9 +337,8 @@ pub(crate) fn read_bundle(
         .files_at(repo, &rev, SUBAGENTS_DIR)
         .map_err(|e| e.to_string())?
     {
-        let usable = name.starts_with("agent-")
-            && name.ends_with(".jsonl")
-            && !name.contains(['/', '\\']);
+        let usable =
+            name.starts_with("agent-") && name.ends_with(".jsonl") && !name.contains(['/', '\\']);
         if !usable {
             continue;
         }
@@ -351,6 +350,153 @@ pub(crate) fn read_bundle(
         transcript,
         subagents,
     })
+}
+
+/// What an image too big to share (its data cut by [`truncate`]) becomes
+/// on the way in, so a resumed conversation never sends a broken image.
+pub(crate) const DROPPED_IMAGE: &str = "[image left out: too big to share]";
+
+/// Claude Code's folder name, under its transcript root, for the
+/// conversations run in `cwd`: every character but ASCII letters and
+/// digits becomes `-` (`/home/a/.x` → `-home-a--x`).
+pub(crate) fn project_dir_name(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The session id a resumed conversation gets: the teammate's own (so the
+/// agent's `--resume <id>` finds it) unless it isn't a UUID or `in_use`
+/// says it's taken here (picked up twice, or shared from this machine),
+/// then a fresh one.
+pub(crate) fn resume_id(theirs: &str, in_use: impl Fn(&str) -> bool) -> String {
+    match uuid::Uuid::parse_str(theirs) {
+        Ok(u) if !in_use(&u.hyphenated().to_string()) => u.hyphenated().to_string(),
+        _ => vibe_core::new_session_id(),
+    }
+}
+
+/// `text` (a shared transcript's JSON lines) made to belong to session
+/// `session_id` run in `to_cwd`: each line's `sessionId` set to it, the
+/// sharer's (redacted) worktree `from_cwd` replaced by `to_cwd` wherever
+/// it starts a path in a string (`cwd`, tool inputs, results), and images
+/// whose data was cut replaced by a [`DROPPED_IMAGE`] text block. Lines
+/// that aren't JSON are kept as they are; blank ones dropped.
+pub(crate) fn rewrite_jsonl(text: &str, from_cwd: &str, to_cwd: &str, session_id: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut v) => {
+                rewrite_value(&mut v, from_cwd, to_cwd);
+                if let Some(obj) = v.as_object_mut()
+                    && obj.contains_key("sessionId")
+                {
+                    obj.insert("sessionId".into(), Value::String(session_id.into()));
+                }
+                out.push_str(&v.to_string());
+            }
+            Err(_) => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn rewrite_value(v: &mut Value, from: &str, to: &str) {
+    match v {
+        Value::String(s) => {
+            if let Some(new) = replace_path(s, from, to) {
+                *s = new;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| rewrite_value(i, from, to)),
+        Value::Object(map) => {
+            if is_cut_image(map) {
+                *v = serde_json::json!({"type": "text", "text": DROPPED_IMAGE});
+                return;
+            }
+            map.values_mut().for_each(|i| rewrite_value(i, from, to));
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// An `{"type":"image","source":{"data":...}}` block whose data was cut.
+fn is_cut_image(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("type").and_then(Value::as_str) == Some("image")
+        && map
+            .get("source")
+            .and_then(|s| s.get("data"))
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.contains("…[truncated "))
+}
+
+/// `s` with each `from` that is a whole path (or a path's leading part:
+/// followed by the end, a separator or a non-path character) replaced by
+/// `to`; `None` when there is none.
+fn replace_path(s: &str, from: &str, to: &str) -> Option<String> {
+    if from.is_empty() || !s.contains(from) {
+        return None;
+    }
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut changed = false;
+    while let Some(i) = rest.find(from) {
+        let after = &rest[i + from.len()..];
+        let whole = !after.chars().next().is_some_and(path_char);
+        out.push_str(&rest[..i]);
+        out.push_str(if whole { to } else { from });
+        changed |= whole;
+        rest = after;
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// Install `bundle` so Claude can `--resume` it as session `session_id`
+/// in `worktree`: [`rewrite_jsonl`] of its main thread to
+/// `<root>/<project_dir_name(worktree)>/<session_id>.jsonl`, and of its
+/// subagents to `<that dir>/<session_id>/subagents/`. Returns the main
+/// thread's path.
+pub(crate) fn install_for_resume(
+    bundle: &SharedBundle,
+    root: &Path,
+    worktree: &Path,
+    session_id: &str,
+) -> std::io::Result<PathBuf> {
+    let dir = root.join(project_dir_name(worktree));
+    fs::create_dir_all(&dir)?;
+    let to = worktree.to_string_lossy();
+    let from = bundle.meta.cwd.as_str();
+    let main = dir.join(format!("{session_id}.jsonl"));
+    fs::write(
+        &main,
+        rewrite_jsonl(&bundle.transcript, from, &to, session_id),
+    )?;
+    if !bundle.subagents.is_empty() {
+        let sub = dir.join(session_id).join(SUBAGENTS_DIR);
+        fs::create_dir_all(&sub)?;
+        for (name, text) in &bundle.subagents {
+            fs::write(sub.join(name), rewrite_jsonl(text, from, &to, session_id))?;
+        }
+    }
+    Ok(main)
+}
+
+/// Undo [`install_for_resume`] (the session couldn't be created).
+pub(crate) fn uninstall(main: &Path) {
+    let _ = fs::remove_file(main);
+    if let Some(stem) = main.file_stem() {
+        let _ = fs::remove_dir_all(main.with_file_name(stem));
+    }
+    if let Some(dir) = main.parent() {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// What to share and where.
@@ -791,6 +937,145 @@ mod tests {
         assert!(bundle.subagents[0].1.contains("\"cwd\":\"~/x\""));
         // Not fetched: an error, not a panic.
         assert!(read_bundle(&CliGit, &b, "vibe/abc", "nope").is_err());
+    }
+
+    #[test]
+    fn project_dirs_are_named_like_claudes() {
+        assert_eq!(
+            project_dir_name(Path::new("/home/ubuntu/.vibe-dev/worktrees/p/ab_c")),
+            "-home-ubuntu--vibe-dev-worktrees-p-ab-c"
+        );
+        assert_eq!(
+            project_dir_name(Path::new(r"C:\Users\me\app")),
+            "C--Users-me-app"
+        );
+    }
+
+    #[test]
+    fn resume_id_keeps_theirs_unless_taken() {
+        let theirs = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(resume_id(theirs, |_| false), theirs);
+        assert_eq!(
+            resume_id("11111111-2222-3333-4444-55555555555A", |_| false),
+            "11111111-2222-3333-4444-55555555555a"
+        );
+        let fresh = resume_id(theirs, |id| id == theirs);
+        assert_ne!(fresh, theirs);
+        assert!(uuid::Uuid::parse_str(&fresh).is_ok());
+        assert_ne!(resume_id("not-a-uuid", |_| false), "not-a-uuid");
+    }
+
+    /// The fixture as #176 shares it.
+    fn shared_bundle() -> SharedBundle {
+        let ctx = ctx();
+        SharedBundle {
+            meta: SharedTranscriptMeta {
+                cwd: redact(&meta().cwd, &ctx),
+                ..meta()
+            },
+            transcript: redact_jsonl(FIXTURE, &ctx),
+            subagents: vec![(
+                "agent-a1.jsonl".into(),
+                redact_jsonl(
+                    "{\"type\":\"user\",\"isSidechain\":true,\"sessionId\":\"11111111-2222-3333-4444-555555555555\",\"cwd\":\"/home/alice/vibed/app/.worktrees/abc\"}\n",
+                    &ctx,
+                ),
+            )],
+        }
+    }
+
+    #[test]
+    fn rewrites_cwd_paths_and_session_ids() {
+        let from = "~/vibed/app/.worktrees/abc";
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "old",
+            "cwd": from,
+            "message": {"content": [
+                {"type": "tool_use", "input": {
+                    "file_path": format!("{from}/src/x.rs"),
+                    "command": format!("cd {from} && ls {from}def"),
+                }},
+            ]},
+        })
+        .to_string();
+        let out = rewrite_jsonl(
+            &format!("{line}\n\nnot json\n"),
+            from,
+            "/srv/wt/new",
+            "new-id",
+        );
+        let mut lines = out.lines();
+        let v: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(v["sessionId"], "new-id");
+        assert_eq!(v["cwd"], "/srv/wt/new");
+        let input = &v["message"]["content"][0]["input"];
+        assert_eq!(input["file_path"], "/srv/wt/new/src/x.rs");
+        // A longer name that only starts like it is left alone.
+        assert_eq!(input["command"], format!("cd /srv/wt/new && ls {from}def"));
+        assert_eq!(lines.next(), Some("not json"));
+        assert_eq!(lines.next(), None);
+        // A line without a sessionId doesn't get one.
+        let plain = rewrite_jsonl("{\"type\":\"summary\"}", from, "/x", "id");
+        assert_eq!(plain, "{\"type\":\"summary\"}\n");
+    }
+
+    #[test]
+    fn cut_images_are_dropped() {
+        let big = "A".repeat(MAX_INLINE_BYTES + 10);
+        let image = |data: &str| serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let line = serde_json::json!({
+            "type": "user",
+            "message": {"content": [
+                image(&big),
+                image("small"),
+                {"type": "tool_result", "content": [image(&big)]},
+            ]},
+        })
+        .to_string();
+        let shared = redact_jsonl(&line, &ctx());
+        let out = rewrite_jsonl(&shared, "~/x", "/y", "id");
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        let content = &v["message"]["content"];
+        assert_eq!(
+            content[0],
+            serde_json::json!({"type": "text", "text": DROPPED_IMAGE})
+        );
+        assert_eq!(content[1]["source"]["data"], "small");
+        assert_eq!(content[2]["content"][0]["text"], DROPPED_IMAGE);
+    }
+
+    #[test]
+    fn installs_under_the_new_worktrees_project_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        let worktree = Path::new("/srv/vibe/worktrees/p1/new-session");
+        let id = "99999999-8888-7777-6666-555555555555";
+        let bundle = shared_bundle();
+        let main = install_for_resume(&bundle, &root, worktree, id).unwrap();
+        let dir = root.join("-srv-vibe-worktrees-p1-new-session");
+        assert_eq!(main, dir.join(format!("{id}.jsonl")));
+        let text = fs::read_to_string(&main).unwrap();
+        assert!(!text.contains("11111111-2222"), "{text}");
+        assert!(!text.contains("~/vibed/app"), "{text}");
+        for l in text.lines() {
+            let v: Value = serde_json::from_str(l).unwrap();
+            assert_eq!(v["sessionId"], id);
+            assert_eq!(v["cwd"], "/srv/vibe/worktrees/p1/new-session");
+        }
+        // Still a conversation the chat view can show.
+        let events = vibe_agent::chat::import_transcript(text.lines());
+        assert!(format!("{events:?}").contains("Fix the parser please"));
+        let sub = dir.join(id).join("subagents").join("agent-a1.jsonl");
+        let sub = fs::read_to_string(sub).unwrap();
+        assert!(
+            sub.contains(id) && sub.contains("/srv/vibe/worktrees/p1/new-session"),
+            "{sub}"
+        );
+        // Rolled back without a trace.
+        uninstall(&main);
+        assert!(!dir.exists());
+        assert!(root.exists());
     }
 
     #[test]
