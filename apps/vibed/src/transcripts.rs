@@ -478,22 +478,41 @@ pub(crate) fn install_for_resume(
     session_id: &str,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(project_dir_name(worktree));
-    fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     let to = worktree.to_string_lossy();
     let from = bundle.meta.cwd.as_str();
     let main = dir.join(format!("{session_id}.jsonl"));
-    fs::write(
+    private_file(
         &main,
-        rewrite_jsonl(&bundle.transcript, from, &to, session_id),
+        &rewrite_jsonl(&bundle.transcript, from, &to, session_id),
     )?;
     if !bundle.subagents.is_empty() {
         let sub = dir.join(session_id).join(SUBAGENTS_DIR);
-        fs::create_dir_all(&sub)?;
+        private_dir(&sub)?;
         for (name, text) in &bundle.subagents {
-            fs::write(sub.join(name), rewrite_jsonl(text, from, &to, session_id))?;
+            private_file(&sub.join(name), &rewrite_jsonl(text, from, &to, session_id))?;
         }
     }
     Ok(main)
+}
+
+/// Create `dir` (and its parents) owner-only on Unix, like Claude's own.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Write `text` to a new owner-only (on Unix) file at `path`.
+fn private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(text.as_bytes())
 }
 
 /// `path` as the agent will see it as its working directory (symlinks
@@ -1181,6 +1200,13 @@ mod tests {
             sub.contains(id) && sub.contains("/srv/vibe/worktrees/p1/new-session"),
             "{sub}"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&main), 0o600);
+            assert_eq!(mode(&dir), 0o700);
+        }
         // Rolled back without a trace.
         uninstall(&main);
         assert!(!dir.exists());
