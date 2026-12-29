@@ -5,7 +5,8 @@ use vibe_proto::{DevDriveSpec, ErrorCode};
 use super::create::{RunOutput, outcome};
 use super::script::{
     DECLINED, LogTail, ScriptPaths, ScriptResult, TASK_FOLDER, create_script, launch_failure,
-    launcher_script, parse_result, ps_quote, reattach_arguments, reattach_script, task_base_name,
+    launcher_script, parse_result, ps_quote, readable_stderr, reattach_arguments, reattach_script,
+    task_base_name,
 };
 
 /// Read a single-quoted PowerShell literal at the start of `s`: its value
@@ -276,15 +277,62 @@ fn result_parsing_and_failure_messages() {
 #[test]
 fn launch_failures_say_why() {
     assert!(
-        launch_failure(Some(DECLINED), "The operation was canceled by the user.")
-            .contains("declined")
+        launch_failure(
+            Some(DECLINED),
+            "The operation was canceled by the user.",
+            None
+        )
+        .contains("declined")
     );
     assert_eq!(
-        launch_failure(Some(2), " boom \n"),
-        "The administrator PowerShell didn't finish: boom"
+        launch_failure(Some(2), " boom \n", None),
+        "The administrator PowerShell didn't finish: boom."
     );
-    assert!(launch_failure(Some(0), "").contains("exit code 0"));
-    assert!(launch_failure(None, "").contains("stopped"));
+    assert!(launch_failure(Some(0), "", None).contains("exit code 0"));
+    assert!(launch_failure(None, "", None).contains("stopped"));
+    assert!(
+        launch_failure(Some(1), "", Some("  Attaching it... "))
+            .ends_with("Its last step logged: \"Attaching it...\"")
+    );
+}
+
+/// What Windows PowerShell put on the launcher's stderr in a real run:
+/// a progress record, nothing wrong.
+const PROGRESS_CLIXML: &str = r#"#< CLIXML
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj></Objs>"#;
+
+#[test]
+fn clixml_progress_is_not_shown_as_the_error() {
+    assert_eq!(readable_stderr(PROGRESS_CLIXML), "");
+    let msg = launch_failure(Some(1), PROGRESS_CLIXML, Some("Attaching it..."));
+    assert!(msg.contains("exit code 1"), "{msg}");
+    assert!(!msg.contains("CLIXML"), "{msg}");
+    let with_error = format!(
+        "{PROGRESS_CLIXML}<Objs><S S=\"Error\">Access &amp; denied_x000D__x000A_</S>\
+         <S S=\"Error\">second</S></Objs>"
+    );
+    assert_eq!(readable_stderr(&with_error), "Access & denied second");
+    assert_eq!(readable_stderr(" plain \n"), "plain");
+}
+
+#[test]
+fn logging_can_not_end_the_script() {
+    let script = create_script(&spec_x(), &paths("C:\\T"));
+    // Add-Content under ErrorActionPreference=Stop threw when the log was
+    // busy, and the catch block's own Say threw again: no undo, no result.
+    assert!(!script.contains("Add-Content"), "{script}");
+    let say =
+        &script[script.find("function Say").unwrap()..script.find("function Finish").unwrap()];
+    assert!(
+        say.contains("'ReadWrite'") && say.contains("catch"),
+        "{say}"
+    );
+    let finish = &script[script.find("function Finish").unwrap()..];
+    assert!(
+        finish[..finish.find("\n}\n").unwrap()].contains("catch"),
+        "{finish}"
+    );
+    assert!(launcher_script("C:\\t\\s.ps1").contains("$ProgressPreference = 'SilentlyContinue'"));
 }
 
 #[test]

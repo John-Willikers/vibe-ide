@@ -136,13 +136,26 @@ $made = $false
 $task = ''
 $taskName = ''
 
+# Never throws: vibed reads the log while it grows and Defender scans it,
+# so a write can find it busy for a moment. A line that still can't be
+# written is dropped rather than ending the script before its undo.
 function Say([string]$m) {
-  Add-Content -LiteralPath $log -Value $m -Encoding UTF8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes("$m`r`n")
+  for ($i = 0; $i -lt 20; $i++) {
+    try {
+      $fs = [System.IO.File]::Open($log, 'Append', 'Write', 'ReadWrite')
+      try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+      return
+    } catch { Start-Sleep -Milliseconds 50 }
+  }
 }
 
 function Finish([bool]$ok, [string]$err) {
   $o = [ordered]@{ ok = $ok; step = $step; error = $err; task = $task; undone = @($undone) }
-  $o | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8
+  $json = $o | ConvertTo-Json -Compress
+  for ($i = 0; $i -lt 40; $i++) {
+    try { [System.IO.File]::WriteAllText($result, $json); return } catch { Start-Sleep -Milliseconds 100 }
+  }
 }
 
 function Run-Diskpart([string[]]$lines) {
@@ -264,6 +277,7 @@ pub(crate) fn launcher_script(script_path: &str) -> String {
         format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{script_path}\"");
     format!(
         "$ErrorActionPreference = 'Stop'\n\
+         $ProgressPreference = 'SilentlyContinue'\n\
          try {{\n\
          \x20 $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru \
          -WindowStyle Hidden -ArgumentList {args}\n\
@@ -284,9 +298,13 @@ pub(crate) fn launcher_script(script_path: &str) -> String {
 /// The launcher's exit code for a declined UAC prompt.
 pub(crate) const DECLINED: i32 = 1223;
 
-/// Why there is no result file, from the launcher's exit and stderr.
-pub(crate) fn launch_failure(code: Option<i32>, stderr: &str) -> String {
-    let stderr = stderr.trim();
+/// Why there is no result file, from the launcher's exit, its stderr and
+/// the last line the script logged.
+pub(crate) fn launch_failure(code: Option<i32>, stderr: &str, last_log: Option<&str>) -> String {
+    let stderr = readable_stderr(stderr);
+    let after = last_log
+        .map(|l| format!(" Its last step logged: \"{}\"", l.trim()))
+        .unwrap_or_default();
     match code {
         Some(DECLINED) => {
             "The administrator prompt was declined, so nothing was made. Making a Dev Drive \
@@ -294,13 +312,44 @@ pub(crate) fn launch_failure(code: Option<i32>, stderr: &str) -> String {
                 .into()
         }
         _ if !stderr.is_empty() => {
-            format!("The administrator PowerShell didn't finish: {stderr}")
+            format!("The administrator PowerShell didn't finish: {stderr}.{after}")
         }
         Some(c) => format!(
-            "The administrator PowerShell ended (exit code {c}) without saying what happened."
+            "The administrator PowerShell ended (exit code {c}) without saying what \
+             happened.{after}"
         ),
-        None => "The administrator PowerShell was stopped before it finished.".into(),
+        None => format!("The administrator PowerShell was stopped before it finished.{after}"),
     }
+}
+
+/// PowerShell's stderr minus its `#< CLIXML` serialization: only the
+/// error records' text is kept (progress records are noise).
+pub(crate) fn readable_stderr(stderr: &str) -> String {
+    let Some(start) = stderr.find("#< CLIXML") else {
+        return stderr.trim().to_string();
+    };
+    let mut out = stderr[..start].trim().to_string();
+    let mut rest = &stderr[start..];
+    while let Some(i) = rest.find("<S S=\"Error\">") {
+        rest = &rest[i + "<S S=\"Error\">".len()..];
+        let end = rest.find("</S>").unwrap_or(rest.len());
+        let text = rest[..end]
+            .replace("_x000D_", "")
+            .replace("_x000A_", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        if !text.trim().is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(text.trim());
+        }
+        rest = &rest[end..];
+    }
+    out
 }
 
 /// The script's result file.

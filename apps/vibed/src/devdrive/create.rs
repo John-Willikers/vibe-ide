@@ -132,7 +132,8 @@ pub(crate) fn outcome(
     run: RunOutput,
 ) -> Result<DevDriveCreated, Fail> {
     let Some(text) = result_text else {
-        return Err((ErrorCode::Io, launch_failure(run.code, &run.stderr)));
+        let last = run.log.last().map(String::as_str);
+        return Err((ErrorCode::Io, launch_failure(run.code, &run.stderr, last)));
     };
     let result: ScriptResult = parse_result(text).map_err(|e| (ErrorCode::Io, e))?;
     if !result.ok {
