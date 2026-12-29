@@ -248,6 +248,8 @@ pub fn list_error_text(e: &str) -> String {
     } else if lower.contains("gh auth login")
         || lower.contains("not logged in")
         || lower.contains("authentication")
+        || lower.contains("bad credentials")
+        || lower.contains("http 401")
     {
         format!(
             "gh is not logged in on the daemon's host. Run `gh auth login` there, then refresh. ({})",
@@ -467,6 +469,12 @@ mod tests {
             logged_out.starts_with("gh is not logged in on the daemon's host"),
             "{logged_out}"
         );
+        let expired = list_error_text("gh pr list failed: HTTP 401: Bad credentials");
+        assert!(
+            expired.starts_with("gh is not logged in on the daemon's host"),
+            "{expired}"
+        );
+        // A branch busy elsewhere, a fork: the daemon's own words.
         assert_eq!(list_error_text(" other "), "other");
     }
 }

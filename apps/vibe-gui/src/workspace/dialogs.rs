@@ -953,9 +953,24 @@ impl Workspace {
         };
         let body: AnyElement = match &d.pr.list {
             ListState::Loading => note("Loading pull requests…"),
-            ListState::Failed(e) => div()
+            ListState::Failed(e) => v_flex()
                 .py_2()
+                .gap_2()
                 .child(modal::error_line(e.clone().into(), cx))
+                .child(
+                    h_flex().child(
+                        Button::new("ns-pr-retry")
+                            .outline()
+                            .small()
+                            .icon(Lucide::RefreshCw)
+                            .label("Try again")
+                            .loading(d.pr.loading)
+                            .disabled(d.busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.load_pull_requests(true, cx)),
+                            ),
+                    ),
+                )
                 .into_any_element(),
             ListState::Loaded(prs) if prs.is_empty() => note("No open pull requests."),
             ListState::Loaded(prs) => {
