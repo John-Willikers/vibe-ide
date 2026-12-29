@@ -178,8 +178,18 @@ pub fn submit_blocker(
             p.base
         ));
     }
+    if strategy == Strategy::PullRequest && p.behind_remote > 0 {
+        return Some(pull_label(p).map_or_else(
+            || "Pull the new commits first".into(),
+            |l| format!("{l} first"),
+        ));
+    }
     if title.trim().is_empty() {
-        return Some("Enter a title".into());
+        return Some(if p.pr_adopted && strategy == Strategy::PullRequest {
+            "Enter a commit message".into()
+        } else {
+            "Enter a title".into()
+        });
     }
     match strategy {
         Strategy::Local if !p.clean => Some("Resolve the conflicts first".into()),
@@ -254,6 +264,69 @@ pub const SHARE_TRANSCRIPTS_LABEL: &str =
     "Share Claude conversations with the team on pushed PR branches (redacted)";
 /// Under it: what it does and that it's per project.
 pub const SHARE_TRANSCRIPTS_HINT: &str = "A project setting. Each push also pushes the session's transcript, with secrets, emails and home folders scrubbed, to a hidden ref on origin; branches and the PR diff don't show it.";
+
+/// "@mate" for a picked-up PR whose author is known.
+fn author(p: &MergePreview) -> Option<String> {
+    p.pr_author
+        .as_deref()
+        .filter(|_| p.pr_adopted)
+        .map(|a| format!("@{a}"))
+}
+
+/// The push button of a picked-up PR: "Push to #42 (@mate's PR)";
+/// `None` for the session's own PR (or none).
+pub fn adopted_push_label(p: &MergePreview) -> Option<String> {
+    if !p.pr_adopted {
+        return None;
+    }
+    let number = p.pr_url.as_deref().and_then(pr_number);
+    Some(match (number, author(p)) {
+        (Some(n), Some(a)) => format!("Push to #{n} ({a}'s PR)"),
+        (Some(n), None) => format!("Push to #{n}"),
+        (None, Some(a)) => format!("Push to {a}'s PR"),
+        (None, None) => "Push to the PR".into(),
+    })
+}
+
+/// "Pull 2 new commits from @mate" (or "from origin") when the branch on
+/// origin has commits the worktree lacks; `None` when it doesn't.
+pub fn pull_label(p: &MergePreview) -> Option<String> {
+    if p.behind_remote == 0 {
+        return None;
+    }
+    let from = author(p).unwrap_or_else(|| "origin".into());
+    Some(format!(
+        "Pull {} from {from}",
+        plural(p.behind_remote, "new commit", "new commits")
+    ))
+}
+
+/// Why the pull row is there: "@mate pushed 1 new commit to feature/x.
+/// Pull it before pushing yours." `None` when nothing is to pull.
+pub fn behind_note(p: &MergePreview) -> Option<String> {
+    if p.behind_remote == 0 {
+        return None;
+    }
+    let who = author(p).unwrap_or_else(|| "Someone".into());
+    let it = if p.behind_remote == 1 { "it" } else { "them" };
+    Some(format!(
+        "{who} pushed {} to {}. Pull {it} before pushing yours.",
+        plural(p.behind_remote, "new commit", "new commits"),
+        merge_source(p)
+    ))
+}
+
+/// Asked before "Merge PR" on someone else's PR: "This is @mate's PR —
+/// merge it?"; `None` for the session's own PR.
+pub fn merge_confirm(p: &MergePreview) -> Option<String> {
+    if !p.pr_adopted {
+        return None;
+    }
+    Some(match author(p) {
+        Some(a) => format!("This is {a}'s PR — merge it?"),
+        None => "This is a teammate's PR — merge it?".into(),
+    })
+}
 
 /// "2 commits and 3 changed files not on the PR", or `None` when the open
 /// PR already has everything (nothing to push).
@@ -695,6 +768,9 @@ mod tests {
             branch_mismatch: false,
             nothing_to_merge: false,
             merged_before: false,
+            pr_author: None,
+            pr_adopted: false,
+            behind_remote: 0,
         }
     }
 
@@ -1083,6 +1159,71 @@ mod tests {
         assert_eq!(
             trimmed_message("  Fix  ", "Body\n\n"),
             ("Fix".to_string(), "Body".to_string())
+        );
+    }
+
+    #[test]
+    fn adopted_pr_wording() {
+        let own = MergePreview {
+            pr_url: Some("https://github.com/u/r/pull/42".into()),
+            ..preview()
+        };
+        assert_eq!(adopted_push_label(&own), None);
+        assert_eq!(merge_confirm(&own), None);
+        assert_eq!(pull_label(&own), None);
+        assert_eq!(behind_note(&own), None);
+
+        let mut p = MergePreview {
+            pr_adopted: true,
+            pr_author: Some("mate".into()),
+            head_branch: Some("feature/thing".into()),
+            ..own.clone()
+        };
+        assert_eq!(
+            adopted_push_label(&p).as_deref(),
+            Some("Push to #42 (@mate's PR)")
+        );
+        assert_eq!(
+            merge_confirm(&p).as_deref(),
+            Some("This is @mate's PR — merge it?")
+        );
+        p.behind_remote = 1;
+        assert_eq!(
+            pull_label(&p).as_deref(),
+            Some("Pull 1 new commit from @mate")
+        );
+        assert_eq!(
+            behind_note(&p).as_deref(),
+            Some("@mate pushed 1 new commit to feature/thing. Pull it before pushing yours.")
+        );
+        assert_eq!(
+            submit_blocker(&p, Strategy::PullRequest, "Fix", false).as_deref(),
+            Some("Pull 1 new commit from @mate first")
+        );
+        // A local merge isn't held up by the remote.
+        assert_eq!(submit_blocker(&p, Strategy::Local, "Fix", false), None);
+        p.behind_remote = 0;
+        assert_eq!(
+            submit_blocker(&p, Strategy::PullRequest, " ", false).as_deref(),
+            Some("Enter a commit message")
+        );
+
+        p.pr_author = None;
+        assert_eq!(adopted_push_label(&p).as_deref(), Some("Push to #42"));
+        assert_eq!(
+            merge_confirm(&p).as_deref(),
+            Some("This is a teammate's PR — merge it?")
+        );
+        // Our own pushed branch, someone pushed to it too.
+        own.clone_into(&mut p);
+        p.behind_remote = 3;
+        assert_eq!(
+            pull_label(&p).as_deref(),
+            Some("Pull 3 new commits from origin")
+        );
+        assert_eq!(
+            behind_note(&p).as_deref(),
+            Some("Someone pushed 3 new commits to vibe/0123abcd. Pull them before pushing yours.")
         );
     }
 

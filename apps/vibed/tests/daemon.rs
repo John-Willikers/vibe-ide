@@ -3256,6 +3256,253 @@ async fn session_on_a_teammates_pull_request() {
     d.shutdown().await;
 }
 
+/// A teammate ("mate") clone of a bare origin, with PR #42 on
+/// `feature/thing` (one commit) for the fake `gh`, and a session started
+/// on it. `(bare, mate clone, session, PR url)`.
+async fn picked_up_pr(d: &Daemon, c: &Client) -> (PathBuf, PathBuf, SessionInfo, String) {
+    let tmp = d.dirs.tmp.path();
+    create_project(c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    std::fs::write(repo.join("shared.txt"), "one\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let bare = tmp.join("origin.git");
+    git(tmp, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    let mate = tmp.join("mate");
+    git(
+        tmp,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            mate.to_str().unwrap(),
+        ],
+    );
+    git(&mate, &["checkout", "-q", "-b", "feature/thing"]);
+    std::fs::write(mate.join("theirs.txt"), "theirs\n").unwrap();
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-q", "-m", "teammate work"]);
+    git(&mate, &["push", "-q", "origin", "feature/thing"]);
+    let url = "https://github.com/example/demo/pull/42".to_string();
+    let pr42 = format!(
+        r#"{{"number":42,"title":"Add the thing","url":"{url}","author":{{"login":"mate"}},
+"headRefName":"feature/thing","baseRefName":"master","isCrossRepository":false,
+"isDraft":false,"updatedAt":"2026-12-28T10:00:00Z","closingIssuesReferences":[]}}"#
+    );
+    std::fs::write(tmp.join("pr-42.json"), &pr42).unwrap();
+    std::fs::write(tmp.join("pr-list.json"), format!("[{pr42}]")).unwrap();
+    let info = match c.request(start_pr("demo", 42)).await.unwrap() {
+        ServerMsg::Sessions(mut s) => s.remove(0),
+        other => panic!("expected Sessions, got {other:?}"),
+    };
+    (bare, mate, info, url)
+}
+
+/// The teammate commits and pushes `file` on their clone.
+fn mate_pushes(mate: &Path, file: &str) -> String {
+    git(
+        mate,
+        &["pull", "-q", "--ff-only", "origin", "feature/thing"],
+    );
+    std::fs::write(mate.join(file), format!("{file}\n")).unwrap();
+    git(mate, &["add", "-A"]);
+    git(mate, &["commit", "-q", "-m", file]);
+    git(mate, &["push", "-q", "origin", "feature/thing"]);
+    git_out(mate, &["rev-parse", "HEAD"])
+}
+
+async fn pull_branch(c: &Client, sid: &str) -> MergeResult {
+    match c
+        .request(ClientMsg::PullSessionBranch {
+            session_id: sid.into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergeResult(r) => r,
+        other => panic!("expected MergeResult, got {other:?}"),
+    }
+}
+
+async fn unmerged(c: &Client, sid: &str) -> u32 {
+    match c
+        .request(ClientMsg::UnmergedCommits {
+            session_id: sid.into(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::UnmergedCommits { count, .. } => count,
+        other => panic!("expected UnmergedCommits, got {other:?}"),
+    }
+}
+
+fn follow_up() -> MergeStrategy {
+    MergeStrategy::PullRequest {
+        title: "Follow-up".into(),
+        body: String::new(),
+    }
+}
+
+/// After picking up a teammate's PR they push again: the preview shows
+/// `behind_remote`, a push is refused (nothing committed, nothing
+/// forced), `PullSessionBranch` fast-forwards (or rebases our commits),
+/// and the push then lands on their PR without `gh pr create`. Once the
+/// PR is merged, new work opens a new PR of the session's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn pushing_onto_a_teammates_pr_pulls_their_new_commits_first() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (bare, mate, info, url) = picked_up_pr(&d, &c).await;
+    let wt = PathBuf::from(&info.worktree_path);
+    let p = preview(&c, &info.id).await;
+    assert!(p.pr_adopted);
+    assert_eq!(p.pr_author.as_deref(), Some("mate"));
+    assert_eq!(p.behind_remote, 0);
+    // Ending would lose nothing: the teammate's commit is on origin.
+    assert_eq!(unmerged(&c, &info.id).await, 0);
+
+    // Our uncommitted work; meanwhile the teammate pushes.
+    std::fs::write(wt.join("mine.txt"), "mine\n").unwrap();
+    let their_tip = mate_pushes(&mate, "more.txt");
+    assert_eq!(preview(&c, &info.id).await.behind_remote, 1);
+    let r = merge(&c, &info.id, follow_up()).await;
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(
+        r.message,
+        "@mate pushed 1 new commit to feature/thing; pull it first."
+    );
+    assert_eq!(git_out(&bare, &["rev-parse", "feature/thing"]), their_tip);
+    assert!(
+        git_out(&wt, &["status", "--porcelain"]).contains("mine.txt"),
+        "refused before committing"
+    );
+
+    // Fast-forward (our work is still uncommitted), then push onto #42.
+    let r = pull_branch(&c, &info.id).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.message, "Pulled 1 new commit from @mate.");
+    assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), their_tip);
+    assert_eq!(preview(&c, &info.id).await.behind_remote, 0);
+    let r = merge(&c, &info.id, follow_up()).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.pr_url.as_deref(), Some(url.as_str()));
+    assert_eq!(
+        r.message,
+        "Pushed your commits to #42 (@mate's pull request)."
+    );
+    let head = git_out(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(git_out(&bare, &["rev-parse", "feature/thing"]), head);
+    assert_eq!(git_out(&bare, &["rev-parse", "feature/thing~1"]), their_tip);
+
+    // Diverged: we committed, they pushed. A clean worktree rebases ours.
+    std::fs::write(wt.join("mine2.txt"), "mine2\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "mine2"]);
+    assert_eq!(unmerged(&c, &info.id).await, 1, "only ours, not pushed yet");
+    let their_tip = mate_pushes(&mate, "third.txt");
+    let r = merge(&c, &info.id, follow_up()).await;
+    assert!(!r.ok && r.message.contains("pull it first"), "{r:?}");
+    let r = pull_branch(&c, &info.id).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.message,
+        "Pulled 1 new commit from @mate, and rebased the session's 1 commit on top."
+    );
+    assert_eq!(git_out(&wt, &["rev-parse", "HEAD~1"]), their_tip);
+    // Up to date: nothing to pull.
+    let r = pull_branch(&c, &info.id).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.message,
+        "feature/thing is already up to date with origin."
+    );
+    let r = merge(&c, &info.id, follow_up()).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        git_out(&bare, &["rev-parse", "feature/thing"]),
+        git_out(&wt, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git_out(&bare, &["rev-parse", "feature/thing~1"]),
+        their_tip,
+        "never force-pushed over their work"
+    );
+    let calls = gh_calls(&d);
+    assert!(
+        !calls.iter().any(|l| l.starts_with("[pr][create]")),
+        "{calls:?}"
+    );
+
+    // Their PR is merged on GitHub: new work gets a PR of our own.
+    let r = match c
+        .request(ClientMsg::MergePr {
+            session_id: info.id.clone(),
+            method: PrMergeMethod::Squash,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergeResult(r) => r,
+        other => panic!("expected MergeResult, got {other:?}"),
+    };
+    assert!(r.ok, "{r:?}");
+    std::fs::write(wt.join("after.txt"), "after\n").unwrap();
+    let p = preview(&c, &info.id).await;
+    assert!(p.merged_before);
+    assert!(!p.pr_adopted);
+    assert_eq!(p.pr_url, None);
+    let r = merge(&c, &info.id, follow_up()).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.pr_url.as_deref(),
+        Some("https://github.com/example/demo/pull/7")
+    );
+    assert!(
+        gh_calls(&d).iter().any(|l| l.starts_with("[pr][create]")),
+        "a new PR"
+    );
+    let p = preview(&c, &info.id).await;
+    assert!(!p.pr_adopted, "the new PR is the session's own");
+    assert_eq!(p.pr_author, None);
+    d.shutdown().await;
+}
+
+/// A rebase onto the teammate's new commits that conflicts is reported
+/// and left in the worktree to resolve.
+#[tokio::test(flavor = "multi_thread")]
+async fn pulling_a_teammates_conflicting_commits_leaves_the_rebase() {
+    let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;
+    let (c, _ev) = d.client().await;
+    let (_bare, mate, info, _url) = picked_up_pr(&d, &c).await;
+    let wt = PathBuf::from(&info.worktree_path);
+    std::fs::write(wt.join("theirs.txt"), "ours\n").unwrap();
+    git(&wt, &["commit", "-q", "-am", "ours"]);
+    std::fs::write(mate.join("theirs.txt"), "theirs again\n").unwrap();
+    git(&mate, &["commit", "-q", "-am", "theirs again"]);
+    git(&mate, &["push", "-q", "origin", "feature/thing"]);
+    let r = pull_branch(&c, &info.id).await;
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(r.conflicts, ["theirs.txt"]);
+    assert!(r.message.contains("git rebase --continue"), "{r:?}");
+    // A second pull says what's in the way.
+    let r = pull_branch(&c, &info.id).await;
+    assert!(!r.ok);
+    assert_eq!(
+        r.message,
+        "The worktree is in the middle of a rebase; finish or abort it first."
+    );
+    // Diverged with uncommitted work: no rebase attempted.
+    git(&wt, &["rebase", "--abort"]);
+    std::fs::write(wt.join("shared.txt"), "dirty\n").unwrap();
+    let r = pull_branch(&c, &info.id).await;
+    assert!(!r.ok);
+    assert!(r.message.contains("uncommitted changes"), "{r:?}");
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn preview_counts_commits_not_pushed_to_the_remote() {
     let d = Daemon::start_custom(vibed::server::POLL_INTERVAL, |d| Some(fake_gh(d))).await;

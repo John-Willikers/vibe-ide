@@ -1125,6 +1125,76 @@ fn remote_url_push_and_pull_ff() {
     assert!(matches!(err, GitError::Command { .. }), "{err:?}");
 }
 
+/// `s1` pushed to a bare origin, plus a clone of it (`other`) on `s1`.
+fn pushed_branch_and_a_clone() -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, repo, wt) = repo_with_worktree();
+    let bare = tmp.path().join("origin.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    CliGit
+        .push_branch(&wt, "origin", "s1", NETWORK_TIMEOUT)
+        .unwrap();
+    let other = tmp.path().join("other");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "s1",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    (tmp, wt, other)
+}
+
+#[test]
+fn pull_rebase_replays_local_commits_on_the_remote_branch() {
+    let (_tmp, wt, other) = pushed_branch_and_a_clone();
+    write(&other, "theirs.txt", "t\n");
+    commit_all(&other, "theirs");
+    git(&other, &["push", "-q", "origin", "s1"]);
+    write(&wt, "mine.txt", "m\n");
+    commit_all(&wt, "mine");
+    // Diverged: no fast-forward.
+    assert!(
+        CliGit
+            .pull_ff(&wt, "origin", "s1", NETWORK_TIMEOUT)
+            .is_err()
+    );
+    CliGit
+        .pull_rebase(&wt, "origin", "s1", NETWORK_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD~1"]),
+        git(&other, &["rev-parse", "HEAD"])
+    );
+    assert!(wt.join("theirs.txt").exists() && wt.join("mine.txt").exists());
+}
+
+#[test]
+fn pull_rebase_stops_on_conflicts_and_leaves_them() {
+    let (_tmp, wt, other) = pushed_branch_and_a_clone();
+    write(&other, "keep.txt", "theirs\n");
+    commit_all(&other, "theirs");
+    git(&other, &["push", "-q", "origin", "s1"]);
+    write(&wt, "keep.txt", "mine\n");
+    commit_all(&wt, "mine");
+    let err = CliGit
+        .pull_rebase(&wt, "origin", "s1", NETWORK_TIMEOUT)
+        .unwrap_err();
+    match err {
+        GitError::Conflicts(paths) => assert_eq!(paths, ["keep.txt"]),
+        other => panic!("expected Conflicts, got {other:?}"),
+    }
+    assert_eq!(CliGit.operation_in_progress(&wt).unwrap(), Some("a rebase"));
+}
+
 #[test]
 fn output_with_timeout_kills_the_whole_group() {
     setup();

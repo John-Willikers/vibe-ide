@@ -868,6 +868,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::MergePr { session_id, method } => {
             ServerMsg::MergeResult(merge::merge_pr(state, &session_id, method)?)
         }
+        ClientMsg::PullSessionBranch { session_id } => {
+            ServerMsg::MergeResult(merge::pull_session_branch(state, &session_id)?)
+        }
         ClientMsg::ListArchived { project_id } => {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
         }

@@ -239,6 +239,15 @@ pub enum ClientMsg {
         session_id: String,
         method: PrMergeMethod,
     },
+    /// Bring in what others pushed to the session's branch on `origin`
+    /// ([`MergePreview::behind_remote`]): `git pull --ff-only`, or
+    /// `git pull --rebase` when the branches diverged and the worktree is
+    /// clean. Never forces. A rebase that stops on conflicts is left for
+    /// the agent or user to resolve (`conflicts` lists them). Replies
+    /// [`ServerMsg::MergeResult`] (`ok: false` with why, when it can't).
+    PullSessionBranch {
+        session_id: String,
+    },
     /// Sessions of `project_id` that were ended, newest first. Replies
     /// [`ServerMsg::Archived`].
     ListArchived {
@@ -3837,6 +3846,21 @@ pub struct MergePreview {
     /// Merged before, and there is new work since: it can be merged again
     /// (`merged` is then false, and a merged PR's `pr_url` is dropped).
     pub merged_before: bool,
+    /// GitHub login of who opened the session's PR, when the session
+    /// picked up a teammate's PR (`ClientMsg::StartPrSession`).
+    #[serde(default)]
+    pub pr_author: Option<String>,
+    /// The session's PR is someone else's that it picked up (and it isn't
+    /// merged and done with): a PR push adds commits to it, never opens
+    /// one, and `MergePr` merges *their* PR.
+    #[serde(default)]
+    pub pr_adopted: bool,
+    /// Commits on `origin/<branch>` the worktree's HEAD doesn't have (the
+    /// remote branch is fetched first, best effort): a teammate pushed
+    /// since. A PR push is refused until they are pulled
+    /// ([`ClientMsg::PullSessionBranch`]).
+    #[serde(default)]
+    pub behind_remote: u32,
 }
 
 /// Uncommitted file size above which [`MergePreview::large_files`] warns.
