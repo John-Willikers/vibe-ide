@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// Set to `1` to never clone (every worktree is a plain checkout).
 pub const NO_CLONE_ENV: &str = "VIBE_NO_CLONE";
@@ -41,6 +43,181 @@ pub fn clone_file_with_times(src: &Path, dst: &Path) -> io::Result<fs::Metadata>
         .open(dst)?
         .set_times(times)?;
     Ok(meta)
+}
+
+/// What [`clone_tree`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeStats {
+    /// Regular files cloned.
+    pub files: u64,
+    /// Their total size (logical bytes, not disk use).
+    pub bytes: u64,
+    /// Folders made.
+    pub dirs: u64,
+    /// Symlinks and other non-regular entries left out.
+    pub skipped: u64,
+}
+
+/// Block-clone the folder `src` to `dst`, which must not exist yet:
+/// folders are recreated, regular files cloned with [`clone_file_with_times`],
+/// symlinks and anything else that isn't a regular file or a folder left
+/// out. Never copies: the first file that can't be cloned fails the whole
+/// walk, and so does `cancel` turning true (checked before each entry,
+/// [`io::ErrorKind::Interrupted`]). On any error, whatever was made under
+/// `dst` is removed again. `src` itself must be a real folder, not a
+/// symlink to one.
+pub fn clone_tree(src: &Path, dst: &Path, cancel: &AtomicBool) -> io::Result<TreeStats> {
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a folder", src.display()),
+        ));
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        ));
+    }
+    let mut stats = TreeStats::default();
+    match clone_dir(src, dst, cancel, &mut stats) {
+        Ok(()) => Ok(stats),
+        Err(e) => {
+            let _ = fs::remove_dir_all(dst);
+            Err(e)
+        }
+    }
+}
+
+fn clone_dir(src: &Path, dst: &Path, cancel: &AtomicBool, stats: &mut TreeStats) -> io::Result<()> {
+    fs::create_dir(dst)?;
+    stats.dirs += 1;
+    for entry in fs::read_dir(src)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let entry = entry?;
+        // Not followed: a symlink's own type.
+        let kind = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if kind.is_dir() {
+            clone_dir(&entry.path(), &to, cancel, stats)?;
+        } else if kind.is_file() {
+            let meta = clone_file_with_times(&entry.path(), &to)?;
+            stats.files += 1;
+            stats.bytes += meta.len();
+        } else {
+            stats.skipped += 1;
+        }
+    }
+    Ok(())
+}
+
+/// How one folder of [`clone_trees`] went.
+#[derive(Debug)]
+pub enum TreeOutcome {
+    /// Cloned whole.
+    Cloned(TreeStats),
+    /// Not there in the source checkout (or not a real folder).
+    Missing,
+    /// The destination already has something at that path; left alone.
+    Exists,
+    /// Cloning failed (nothing was left behind).
+    Failed(io::Error),
+    /// Not reported within the time limit: cancelled. A folder it was
+    /// partway through is removed; one it finished just then stays, whole.
+    TimedOut,
+}
+
+/// Clone each folder `rels` names (relative paths, already checked to stay
+/// inside, see `vibe_plugin`) from the checkout `src_root` into
+/// `dst_root` with [`clone_tree`], one after the other, on a background
+/// thread. Waits at most `timeout`: what isn't done by then is cancelled
+/// (the thread stops at its next entry and removes the partial folder;
+/// the caller doesn't wait for that) and reported
+/// [`TreeOutcome::TimedOut`]. Paths whose source leads outside `src_root`
+/// through a symlink count as missing.
+pub fn clone_trees(
+    src_root: &Path,
+    dst_root: &Path,
+    rels: &[String],
+    timeout: Duration,
+) -> Vec<(String, TreeOutcome)> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let (src_root, dst_root, list) = (
+        src_root.to_path_buf(),
+        dst_root.to_path_buf(),
+        rels.to_vec(),
+    );
+    let stop = Arc::clone(&cancel);
+    let spawned = std::thread::Builder::new()
+        .name("vibe-clone-trees".into())
+        .spawn(move || {
+            let root = src_root.canonicalize().ok();
+            for rel in list {
+                let outcome = clone_one(&src_root, root.as_deref(), &dst_root, &rel, &stop);
+                if tx.send((rel, outcome)).is_err() {
+                    return;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        return rels
+            .iter()
+            .map(|r| {
+                (
+                    r.clone(),
+                    TreeOutcome::Failed(io::Error::other(e.to_string())),
+                )
+            })
+            .collect();
+    }
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    while out.len() < rels.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(done) => out.push(done),
+            Err(_) => break,
+        }
+    }
+    if out.len() < rels.len() {
+        cancel.store(true, Ordering::Relaxed);
+        for rel in &rels[out.len()..] {
+            out.push((rel.clone(), TreeOutcome::TimedOut));
+        }
+    }
+    out
+}
+
+fn clone_one(
+    src_root: &Path,
+    canon_root: Option<&Path>,
+    dst_root: &Path,
+    rel: &str,
+    cancel: &AtomicBool,
+) -> TreeOutcome {
+    let src = src_root.join(rel);
+    let real = match (fs::symlink_metadata(&src), canon_root, src.canonicalize()) {
+        (Ok(m), Some(root), Ok(real)) if m.is_dir() && real.starts_with(root) => real,
+        _ => return TreeOutcome::Missing,
+    };
+    let dst = dst_root.join(rel);
+    if fs::symlink_metadata(&dst).is_ok() {
+        return TreeOutcome::Exists;
+    }
+    if let Some(parent) = dst.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return TreeOutcome::Failed(e);
+    }
+    match clone_tree(&real, &dst, cancel) {
+        Ok(stats) => TreeOutcome::Cloned(stats),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => TreeOutcome::TimedOut,
+        Err(e) => TreeOutcome::Failed(e),
+    }
 }
 
 /// The id of the volume `path` is on (or, if it isn't a folder, its
@@ -222,6 +399,166 @@ mod tests {
         assert_eq!(names, want);
         if !probed {
             eprintln!("skipped the clone half: the temp dir can't reflink");
+        }
+    }
+
+    /// `root/Library` with nested folders, an empty folder, and (on Unix)
+    /// a symlink.
+    fn cache_fixture(root: &Path) -> PathBuf {
+        let lib = root.join("Library");
+        fs::create_dir_all(lib.join("Artifacts/00")).unwrap();
+        fs::create_dir_all(lib.join("Empty")).unwrap();
+        fs::write(lib.join("ArtifactDB"), vec![1u8; 40_000]).unwrap();
+        fs::write(lib.join("Artifacts/00/abc"), vec![2u8; 9_000]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", lib.join("link")).unwrap();
+        lib
+    }
+
+    #[test]
+    fn clone_tree_clones_files_and_folders_and_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = cache_fixture(tmp.path());
+        if !can_clone(tmp.path(), tmp.path()) {
+            eprintln!("skipped: the temp dir can't reflink (set TMPDIR to a Btrfs/XFS folder)");
+            return;
+        }
+        let dst = tmp.path().join("wt/Library");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        let stats = clone_tree(&src, &dst, &AtomicBool::new(false)).unwrap();
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.bytes, 49_000);
+        assert_eq!(stats.dirs, 4); // Library, Artifacts, Artifacts/00, Empty
+        assert_eq!(stats.skipped, u64::from(cfg!(unix)));
+        assert_eq!(fs::read(dst.join("ArtifactDB")).unwrap(), vec![1u8; 40_000]);
+        assert_eq!(
+            fs::read(dst.join("Artifacts/00/abc")).unwrap(),
+            vec![2u8; 9_000]
+        );
+        assert!(dst.join("Empty").is_dir());
+        assert!(fs::symlink_metadata(dst.join("link")).is_err());
+        // Times come along, as with every clone.
+        let mtime = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime(&src.join("ArtifactDB")),
+            mtime(&dst.join("ArtifactDB"))
+        );
+    }
+
+    #[test]
+    fn clone_tree_without_clone_support_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = cache_fixture(tmp.path());
+        if can_clone(tmp.path(), tmp.path()) {
+            eprintln!("skipped: the temp dir can reflink, so nothing fails here");
+            return;
+        }
+        let dst = tmp.path().join("Library2");
+        assert!(clone_tree(&src, &dst, &AtomicBool::new(false)).is_err());
+        assert!(!dst.exists(), "a failed clone must not leave a copy");
+    }
+
+    #[test]
+    fn clone_tree_refuses_an_existing_destination_or_a_non_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = cache_fixture(tmp.path());
+        let dst = tmp.path().join("there");
+        fs::create_dir(&dst).unwrap();
+        fs::write(dst.join("mine"), b"keep").unwrap();
+        let err = clone_tree(&src, &dst, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dst.join("mine")).unwrap(), b"keep");
+        let file = src.join("ArtifactDB");
+        let err = clone_tree(&file, &tmp.path().join("x"), &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_cancelled_clone_tree_stops_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = cache_fixture(tmp.path());
+        let dst = tmp.path().join("Library2");
+        let err = clone_tree(&src, &dst, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn clone_trees_reports_each_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        cache_fixture(&main);
+        fs::create_dir_all(main.join("Assets/Cache")).unwrap();
+        fs::write(main.join("Assets/Cache/c"), b"cached").unwrap();
+        fs::write(main.join("file"), b"not a folder").unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(wt.join("Tracked")).unwrap();
+        fs::create_dir_all(main.join("Tracked")).unwrap();
+        let rels: Vec<String> = ["Library", ".godot", "Assets/Cache", "file", "Tracked"]
+            .map(String::from)
+            .to_vec();
+        let out = clone_trees(&main, &wt, &rels, Duration::from_secs(60));
+        let names: Vec<&str> = out.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Library", ".godot", "Assets/Cache", "file", "Tracked"]
+        );
+        assert!(matches!(out[1].1, TreeOutcome::Missing), "{:?}", out[1]);
+        assert!(matches!(out[3].1, TreeOutcome::Missing), "{:?}", out[3]);
+        assert!(matches!(out[4].1, TreeOutcome::Exists), "{:?}", out[4]);
+        if can_clone(&main, &wt) {
+            assert!(matches!(out[0].1, TreeOutcome::Cloned(s) if s.files == 2));
+            assert!(matches!(out[2].1, TreeOutcome::Cloned(s) if s.files == 1));
+            assert_eq!(fs::read(wt.join("Assets/Cache/c")).unwrap(), b"cached");
+        } else {
+            assert!(matches!(out[0].1, TreeOutcome::Failed(_)), "{:?}", out[0]);
+            assert!(!wt.join("Library").exists());
+            assert!(!wt.join("Assets/Cache").exists());
+            eprintln!("clone half skipped: the temp dir can't reflink");
+        }
+        // Nothing goes to `.godot`, which main doesn't have.
+        assert!(!wt.join(".godot").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_trees_doesnt_follow_a_symlink_out_of_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        cache_fixture(&outside);
+        let main = tmp.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        std::os::unix::fs::symlink(&outside, main.join("Out")).unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let rels = vec!["Out/Library".to_string(), "Out".to_string()];
+        let out = clone_trees(&main, &wt, &rels, Duration::from_secs(60));
+        assert!(
+            out.iter().all(|(_, o)| matches!(o, TreeOutcome::Missing)),
+            "{out:?}"
+        );
+        assert!(!wt.join("Out").exists());
+    }
+
+    #[test]
+    fn clone_trees_times_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        cache_fixture(&main);
+        let wt = tmp.path().join("wt");
+        let out = clone_trees(&main, &wt, &["Library".to_string()], Duration::ZERO);
+        // Either it won the race with a zero timeout, or it timed out.
+        assert_eq!(out.len(), 1);
+        if matches!(out[0].1, TreeOutcome::TimedOut) {
+            // The thread notices the cancel at its next entry and cleans
+            // up; only a folder it had just finished may stay, whole.
+            std::thread::sleep(Duration::from_millis(500));
+            let lib = wt.join("Library");
+            if lib.exists() {
+                assert!(lib.join("ArtifactDB").is_file());
+                assert!(lib.join("Artifacts/00/abc").is_file());
+                assert!(lib.join("Empty").is_dir());
+            }
         }
     }
 
