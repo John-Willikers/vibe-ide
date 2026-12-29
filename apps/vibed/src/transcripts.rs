@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn resolved_paths_keep_the_missing_tail() {
         let tmp = tempfile::tempdir().unwrap();
-        let real = fs::canonicalize(tmp.path()).unwrap();
+        let real = dunce_canonical(tmp.path()).unwrap();
         assert_eq!(
             resolved_path(&tmp.path().join("p").join("id")),
             real.join("p").join("id")

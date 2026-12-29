@@ -610,9 +610,40 @@ impl Config {
     /// is tightened to 0700.
     pub fn ensure_dirs(&self) -> Result<()> {
         ensure_private_dir(&self.state_dir)?;
-        fs::create_dir_all(&self.projects_root)?;
-        fs::create_dir_all(self.worktrees_root())?;
+        create_dir_all(&self.projects_root)?;
+        create_dir_all(&self.worktrees_root())?;
         Ok(())
+    }
+}
+
+/// `fs::create_dir_all`, naming the folder in the error. "Already exists"
+/// means something is there that isn't a folder we can open (a file, a
+/// link to a missing target, a folder being deleted); say what.
+fn create_dir_all(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir).map_err(|e| {
+        let what = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            in_the_way(dir)
+        } else {
+            String::new()
+        };
+        std::io::Error::new(e.kind(), format!("creating {}: {e}{what}", dir.display()))
+    })
+}
+
+/// What sits at `path` instead of an openable folder, as "; ..." text.
+fn in_the_way(path: &Path) -> String {
+    let opened = match fs::metadata(path) {
+        Ok(m) if m.is_dir() => return String::new(),
+        Ok(_) => "it is not a folder".to_string(),
+        Err(e) => format!("it can't be opened: {e}"),
+    };
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_symlink() => match fs::read_link(path) {
+            Ok(target) => format!("; it is a link to {} and {opened}", target.display()),
+            Err(_) => format!("; it is a link and {opened}"),
+        },
+        Ok(m) if m.is_file() => "; a file is in the way".to_string(),
+        _ => format!("; {opened}"),
     }
 }
 
@@ -635,7 +666,7 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// Non-unix: no permission bits to manage; just `mkdir -p`.
 #[cfg(not(unix))]
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    create_dir_all(dir)?;
     Ok(())
 }
 
@@ -686,6 +717,37 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_broken_link_for_a_folder_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &projects).unwrap();
+        let e = Config::for_dirs(projects.clone(), tmp.path().join("state"))
+            .ensure_dirs()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("creating {}", projects.display())),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!(
+                "it is a link to {}",
+                tmp.path().join("gone").display()
+            )),
+            "{e}"
+        );
+        assert!(e.contains("can't be opened"), "{e}");
+
+        fs::remove_file(&projects).unwrap();
+        fs::write(&projects, "").unwrap();
+        let e = Config::for_dirs(projects, tmp.path().join("state"))
+            .ensure_dirs()
+            .unwrap_err()
+            .to_string();
+        assert!(e.ends_with("; a file is in the way"), "{e}");
     }
 
     #[test]
