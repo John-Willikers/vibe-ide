@@ -468,7 +468,7 @@ try {
                         else { Warn "      its git data $gl is gone: git doesn't work in this worktree any more" }
                     }
                 }
-                $status = @(Run-Native git @('-C', $wt, 'status', '--porcelain'))
+                $status = @(Run-Native git @('--no-optional-locks', '-C', $wt, 'status', '--porcelain'))
                 if ($LASTEXITCODE -ne 0) { Info '      git status fails here: uncommitted changes unknown (its files are still on disk)' }
                 elseif ($status.Count -gt 0) { Info "      $($status.Count) uncommitted change(s) in it" }
                 $wtVol = (Volume-Key (Resolve-Link $wt)).DeviceID
