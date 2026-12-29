@@ -209,6 +209,9 @@ pub trait GitBackend: Send + Sync {
     /// True when no tracked file in `dir` differs from HEAD (index or
     /// working tree). Untracked files don't count.
     fn is_clean(&self, dir: &Path) -> Result<bool>;
+    /// `git worktree prune`: drop the admin entries of worktrees whose
+    /// folders are gone.
+    fn prune_worktrees(&self, repo: &Path) -> Result<()>;
     /// Number of commits in `to` that aren't in `from` (`from..to`).
     fn count_commits(&self, dir: &Path, from: &str, to: &str) -> Result<u32>;
     /// URL of `remote`, `None` if there is no such remote.
@@ -397,7 +400,7 @@ const REMOVE_PASSES: u32 = 1;
 /// Delete `path` and everything under it as far as possible, retrying what
 /// is left a few times on Windows. Returns the paths that couldn't be
 /// deleted.
-fn remove_dir_retrying(path: &Path) -> Vec<PathBuf> {
+pub fn remove_dir_retrying(path: &Path) -> Vec<PathBuf> {
     let mut left = Vec::new();
     for pass in 0..REMOVE_PASSES {
         if pass > 0 {
@@ -1540,6 +1543,10 @@ impl GitBackend for CliGit {
             &["status", "--porcelain", "-z", "--untracked-files=no"],
         )?;
         Ok(status.is_empty())
+    }
+
+    fn prune_worktrees(&self, repo: &Path) -> Result<()> {
+        run(repo, &["worktree", "prune"]).map(drop)
     }
 
     fn count_commits(&self, dir: &Path, from: &str, to: &str) -> Result<u32> {

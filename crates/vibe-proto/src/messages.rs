@@ -1133,6 +1133,33 @@ pub enum ClientMsg {
         run_id: String,
         on: bool,
     },
+    // ---- Move a project (protocol 60) ----
+    /// Move project `project_id`'s folder (its git data included) to
+    /// `dest`: the new project folder itself, which must not exist yet, in
+    /// a folder that does, outside the projects root. Refused (`Conflict`,
+    /// naming them) while the project has live sessions. The folder is
+    /// copied (robocopy on Windows), the copy checked (`git status` works,
+    /// `HEAD` matches), then the project re-registered there under the same
+    /// id (so its history, plans and settings stay), and `git worktree
+    /// prune` run in it. The original stays until
+    /// [`ClientMsg::DeleteOldProjectCopy`]; a failed move removes the
+    /// partial copy and changes nothing else. While it runs, the requesting
+    /// connection gets [`ServerMsg::MoveProgress`]. Replies
+    /// [`ServerMsg::ProjectMoved`].
+    MoveProject {
+        project_id: String,
+        dest: String,
+    },
+    /// Delete `old_path`, a folder a [`ClientMsg::MoveProject`] of
+    /// `project_id` left behind (its [`ProjectMove::old_path`]). Only such
+    /// a folder can be deleted this way, and only while it is no project's
+    /// folder (nor holds or is inside one): else `Invalid`, and it is no
+    /// longer recorded as an old copy. Old copies the user kept stay
+    /// recorded. Replies `Ok`; `NotFound` when `old_path` isn't recorded.
+    DeleteOldProjectCopy {
+        project_id: String,
+        old_path: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1541,6 +1568,28 @@ pub enum ServerMsg {
         project_id: String,
         storage: ProjectStorage,
     },
+    /// Progress of a running [`ClientMsg::MoveProject`]: bytes copied so
+    /// far out of the folder's total. Pushed to the connection that asked,
+    /// a few times a second at most (protocol 60).
+    MoveProgress {
+        project_id: String,
+        copied: u64,
+        total: u64,
+    },
+    /// Reply to [`ClientMsg::MoveProject`] (protocol 60).
+    ProjectMoved(Box<ProjectMove>),
+}
+
+/// A finished [`ClientMsg::MoveProject`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMove {
+    /// The project at its new path, same id as before.
+    pub project: ProjectInfo,
+    /// The original folder, still there: delete it with
+    /// [`ClientMsg::DeleteOldProjectCopy`].
+    pub old_path: String,
+    /// Its size in bytes (what deleting it frees).
+    pub old_bytes: u64,
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].

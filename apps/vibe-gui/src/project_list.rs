@@ -3,7 +3,8 @@
 //! [`logic::host_browser`]) and "Import from GitHub" (a clone with the
 //! server's `gh`, [`logic::github_import`]) dialogs, and the host's
 //! Schedules panel
-//! ([`crate::schedules_view`]) on the right. Emits
+//! ([`crate::schedules_view`]) on the right. A card's right-click menu
+//! opens "Move to…" ([`crate::move_project`]). Emits
 //! [`ProjectListEvent::Open`] once the daemon has opened a project.
 
 use gpui::prelude::*;
@@ -17,6 +18,7 @@ use gpui_component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     notification::Notification,
     spinner::Spinner,
     tag::Tag,
@@ -864,6 +866,8 @@ impl ProjectList {
 
     fn render_card(&self, p: &ProjectInfo, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = p.id.clone();
+        let menu_id = p.id.clone();
+        let weak = cx.entity().downgrade();
         let opening = self.opening.as_deref() == Some(p.id.as_str());
         let branch = logic::branch_label(p.branch.as_deref());
         let has_git = p.branch.is_some();
@@ -922,6 +926,20 @@ impl ProjectList {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.open_project(id.clone(), window, cx)),
             )
+            .context_menu(move |menu, _, _| {
+                let (open_id, move_id) = (menu_id.clone(), menu_id.clone());
+                let weak = weak.clone();
+                menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.open_project(open_id.clone(), window, cx)
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new(crate::move_project::ACTION_LABEL).on_click(
+                        move |_, window, cx| crate::move_project::open(&move_id, None, window, cx),
+                    ),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()

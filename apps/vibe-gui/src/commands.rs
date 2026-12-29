@@ -80,6 +80,8 @@ actions!(
         ShowActions,
         /// A GitHub repository for a project without one.
         CreateGitHubRepo,
+        /// Move the open project to another folder or drive.
+        MoveProject,
         /// The Send feedback view (an issue on the Vibe IDE repository).
         SendFeedback
     ]
@@ -130,6 +132,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::ShowIssues => Box::new(ShowIssues),
         Command::ShowActions => Box::new(ShowActions),
         Command::CreateGitHubRepo => Box::new(CreateGitHubRepo),
+        Command::MoveProject => Box::new(MoveProject),
         Command::SendFeedback => Box::new(SendFeedback),
     }
 }

@@ -14,7 +14,8 @@
 //! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
 //! Schedules panel), [`host_browser`] (the "Add existing folder" browser),
 //! [`pull_requests`] (the New session dialog's Pull request mode),
-//! [`storage`] (the per-session disk cost notice).
+//! [`storage`] (the per-session disk cost notice),
+//! [`project_move`] (the Move to… dialog's steps).
 
 pub mod actions;
 pub mod agents;
@@ -36,6 +37,7 @@ pub mod merge;
 pub mod notify;
 pub mod plan;
 pub mod plugins;
+pub mod project_move;
 pub mod pull_requests;
 pub mod run;
 pub mod schedules;

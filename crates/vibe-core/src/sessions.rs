@@ -735,6 +735,23 @@ impl SessionManager {
         Ok(())
     }
 
+    /// A project moved from `old` to `new` stays trusted for Claude Code
+    /// if it was. Failures are logged, never fatal.
+    pub fn carry_trust(&self, old: &Path, new: &Path) {
+        let Some(file) = self.claude_config() else {
+            return;
+        };
+        if !crate::claude_trust::is_trusted(&file, old) {
+            return;
+        }
+        if let Err(e) = crate::claude_trust::trust(&file, &[new.to_path_buf()]) {
+            eprintln!(
+                "vibed: could not mark {} trusted for Claude Code: {e}",
+                new.display()
+            );
+        }
+    }
+
     /// A new worktree of a project whose root Claude already trusts is
     /// trusted too (Claude normally resolves a worktree to its main repo;
     /// this is the fallback), and so is a session's private directory when
@@ -898,6 +915,12 @@ impl SessionManager {
         let chat_only = opts.kind != SessionKind::Code || opts.chat;
         let scratch = opts.workdir.is_some();
         // A scratch session has no repository.
+        // Its worktree would point into the folder being copied: no move
+        // starts until the session is in the map (where a move looks).
+        let _starting = match &opts.workdir {
+            Some(_) => None,
+            None => Some(self.projects.begin_session_start(project_id)?),
+        };
         let repo = match &opts.workdir {
             Some(_) => PathBuf::new(),
             None => self.projects.path_of(project_id)?,
