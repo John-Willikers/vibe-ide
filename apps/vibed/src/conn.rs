@@ -959,6 +959,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::DeleteAgent { name } => {
             crate::agents::delete(state, &name).map_err(Fail::from)?
         }
+        ClientMsg::SetProjectsRoot { path } => {
+            crate::agents::set_projects_root(state, &path).map_err(Fail::from)?
+        }
         ClientMsg::SetDefaultAgent { name } => {
             crate::agents::set_default(state, &name).map_err(Fail::from)?
         }

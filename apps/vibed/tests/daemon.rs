@@ -1079,6 +1079,42 @@ async fn create_dev_drive_is_refused_elsewhere() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn set_projects_root_writes_the_config_and_keeps_projects_listed() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let new_root = d.dirs.tmp.path().join("Dev Drive").join("vibed");
+    let r = c
+        .request(ClientMsg::SetProjectsRoot {
+            path: new_root.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::ProjectsRootSet { path, kept } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(PathBuf::from(path), new_root);
+    assert_eq!(kept, ["demo"]);
+    assert!(new_root.is_dir());
+    let cfg = vibe_config::Config::load(&d.dirs.state()).unwrap();
+    assert_eq!(cfg.projects_root, new_root);
+    // Until the restart, nothing changes.
+    let r = c.request(ClientMsg::ListProjects).await.unwrap();
+    let ServerMsg::Projects(list) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].external);
+    let r = c
+        .request(ClientMsg::SetProjectsRoot {
+            path: "relative/dir".into(),
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn file_edits_in_a_session_and_never_in_the_checkout() {
     let d = Daemon::start().await;
     let (c, _ev) = d.client().await;

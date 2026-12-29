@@ -314,6 +314,43 @@ impl ProjectManager {
         Ok(self.resolve(id, &snapshot)?.path)
     }
 
+    /// Before the projects root changes: register every project folder in
+    /// the current root as an external project under its own id
+    /// (persisted), so it is still listed, with its settings, from the new
+    /// root. Returns the ids registered now. Harmless while the root stays:
+    /// an internal folder shadows an external entry with its id.
+    pub fn keep_root_projects(&self) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if is_listable_name(&name) && entry.path().is_dir() {
+                found.push((name, self.root.join(entry.file_name())));
+            }
+        }
+        found.sort();
+        let mut reg = self.lock();
+        let mut next = reg.clone();
+        let mut kept = Vec::new();
+        for (id, path) in found {
+            if next.external.iter().any(|e| e.id == id || e.path == path) {
+                continue;
+            }
+            next.external.push(ExternalEntry {
+                id: id.clone(),
+                path,
+            });
+            kept.push(id);
+        }
+        if !kept.is_empty() {
+            self.persist(&next)?;
+            *reg = next;
+        }
+        Ok(kept)
+    }
+
     // ------------------------------------------------------------ internals
 
     fn lock(&self) -> MutexGuard<'_, Registry> {

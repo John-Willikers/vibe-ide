@@ -162,6 +162,8 @@ commands! {
     /// Talk a bug, a feature request or feedback through with Claude and
     /// file it as an issue on the Vibe IDE repository.
     SendFeedback = "Send feedback…", "General", App, "", "", true;
+    /// The Dev Drive wizard (native Windows hosts only).
+    SetUpDevDrive = "Dev Drive: set up a Dev Drive (Windows)…", "General", App, "", "", true;
 }
 
 /// Category display order.

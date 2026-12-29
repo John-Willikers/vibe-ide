@@ -13,13 +13,15 @@
 //! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts),
 //! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
 //! Schedules panel), [`host_browser`] (the "Add existing folder" browser),
-//! [`pull_requests`] (the New session dialog's Pull request mode).
+//! [`pull_requests`] (the New session dialog's Pull request mode),
+//! [`dev_drive`] (the Windows Dev Drive wizard).
 
 pub mod actions;
 pub mod agents;
 pub mod claude;
 pub mod claude_profile;
 pub mod crawl;
+pub mod dev_drive;
 pub mod editor;
 pub mod explorer;
 pub mod feedback;

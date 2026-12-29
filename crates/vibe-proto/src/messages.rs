@@ -1161,6 +1161,16 @@ pub enum ClientMsg {
     CreateDevDrive {
         spec: crate::DevDriveSpec,
     },
+    /// Make `path` (absolute; made when missing) the folder new projects
+    /// go in, e.g. a new Dev Drive's `X:\vibed` (protocol 60). Written to
+    /// `config.toml` as `projects_root`; it takes effect the next time the
+    /// daemon starts. The projects in the current folder stay where they
+    /// are and stay listed under the same ids (registered as external
+    /// ones). Replies [`ServerMsg::ProjectsRootSet`]; `InvalidRequest` for
+    /// a relative path, `Io` when the folder can't be made.
+    SetProjectsRoot {
+        path: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1571,6 +1581,13 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::CreateDevDrive`] (protocol 60).
     DevDriveCreated(Box<crate::DevDriveCreated>),
+    /// Reply to [`ClientMsg::SetProjectsRoot`] (protocol 60).
+    ProjectsRootSet {
+        /// The new projects folder, used from the next daemon start.
+        path: String,
+        /// Projects of the old folder registered now so they stay listed.
+        kept: Vec<String>,
+    },
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].

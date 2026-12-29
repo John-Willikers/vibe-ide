@@ -678,6 +678,9 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::CreateDevDrive {
             spec: dev_drive_spec(),
         },
+        ClientMsg::SetProjectsRoot {
+            path: "X:\\vibed".into(),
+        },
         ClientMsg::ListPlugins,
         ClientMsg::InstallPlugin {
             source: "https://github.com/o/r#main:plugins/unity".into(),
@@ -1969,6 +1972,10 @@ fn server_samples() -> Vec<ServerMsg> {
         reattach_task: "\\Vibe\\Attach Dev Drive X".into(),
         log: vec!["Creating...".into(), "Done".into()],
     })));
+    v.push(ServerMsg::ProjectsRootSet {
+        path: "X:\\vibed".into(),
+        kept: vec!["my-app".into()],
+    });
     v.push(ServerMsg::RunProcesses(Box::new(RunProcesses {
         run_id: "t-1".into(),
         sampled_at: 1_766_400_000_000,

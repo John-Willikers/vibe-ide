@@ -354,6 +354,20 @@ pub fn set_default_agent(text: &str, name: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
+/// `config.toml` text with `projects_root = "<path>"`. `path` must be
+/// absolute (it takes effect on the next daemon start).
+pub fn set_projects_root(text: &str, path: &Path) -> Result<String> {
+    let Some(p) = path.to_str().filter(|_| path.is_absolute()) else {
+        return Err(ConfigError::Invalid(format!(
+            "projects folder {}: use a full path",
+            path.display()
+        )));
+    };
+    let mut doc = parse(text)?;
+    set(doc.as_table_mut(), "projects_root", Some(value(p)));
+    Ok(doc.to_string())
+}
+
 /// Read `<state_dir>/config.toml` (empty if missing), apply `edit` to its
 /// text, check that the result is a valid config, and replace the file
 /// atomically (owner-only). Returns the new config.
@@ -504,6 +518,26 @@ args = ["--yes"]
             "aider"
         );
         assert!(set_default_agent(COMMENTED, "bad name").is_err());
+    }
+
+    #[test]
+    fn projects_root_set_with_comments_kept() {
+        let root = std::env::temp_dir().join("Dev Drive").join("vibed");
+        let out = set_projects_root(COMMENTED, &root).unwrap();
+        assert!(out.contains("# The agent I like"));
+        let c = Config::parse(Path::new("/s"), &out).unwrap();
+        assert_eq!(c.projects_root, root);
+        // Again: replaced, not added twice.
+        let other = std::env::temp_dir().join("elsewhere");
+        let again = set_projects_root(&out, &other).unwrap();
+        assert_eq!(again.matches("projects_root").count(), 1);
+        assert_eq!(
+            Config::parse(Path::new("/s"), &again)
+                .unwrap()
+                .projects_root,
+            other
+        );
+        assert!(set_projects_root(COMMENTED, Path::new("relative/dir")).is_err());
     }
 
     #[test]
