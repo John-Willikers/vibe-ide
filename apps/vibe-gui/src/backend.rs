@@ -14,6 +14,7 @@
 //!
 //! Nothing here touches gpui, so it is testable with plain tokio.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::runtime::{Handle, Runtime};
 use vibe_proto::{
@@ -506,13 +508,21 @@ impl Backend {
 
 /// Open and handshake one connection.
 async fn handshaken(rt: &Handle, target: &Target, vibed: &Path) -> anyhow::Result<Connection> {
-    let client = open(target, vibed).await?;
+    let (client, stderr) = open(target, vibed).await?;
     // Drain before anything else: requests (even the handshake) can stall
     // behind an undrained event buffer.
     let events = spawn_drain(&client);
     let welcome = match tokio::time::timeout(HANDSHAKE_TIMEOUT, client.handshake()).await {
         Ok(Ok(msg)) => Welcome::from_msg(msg).context("handshake: no Welcome")?,
-        Ok(Err(e)) => return Err(handshake_error(target, e)),
+        Ok(Err(e)) => {
+            // Why the bridge died is on its stderr (in the GUI's log file
+            // on Windows, where nobody looks): quote it.
+            let why = match stderr {
+                Some(tail) => tail.finish().await,
+                None => String::new(),
+            };
+            return Err(handshake_error(target, e, &why));
+        }
         Err(_) => anyhow::bail!(
             "the daemon did not answer within {}s",
             HANDSHAKE_TIMEOUT.as_secs()
@@ -635,8 +645,10 @@ fn unexpected(msg: &ServerMsg) -> String {
     format!("unexpected reply from the daemon: {msg:?}")
 }
 
-fn handshake_error(target: &Target, e: TransportError) -> anyhow::Error {
-    match (target, &e) {
+/// The error for a handshake that failed with `e`; `stderr` is the end of
+/// the bridge's stderr (may be empty), added to a "closed early" error.
+fn handshake_error(target: &Target, e: TransportError, stderr: &str) -> anyhow::Error {
+    let err = match (target, &e) {
         (Target::Remote { host }, TransportError::Disconnected) => anyhow::anyhow!(
             "ssh to {host} closed before the daemon answered (is vibed installed at {} \
              and key-based ssh login working?)",
@@ -650,12 +662,17 @@ fn handshake_error(target: &Target, e: TransportError) -> anyhow::Error {
         (Target::Local { .. }, TransportError::Disconnected) => {
             anyhow::anyhow!("`vibed attach` exited before the daemon answered")
         }
-        _ => anyhow::Error::new(e).context("handshake failed"),
+        _ => return anyhow::Error::new(e).context("handshake failed"),
+    };
+    match stderr.trim() {
+        "" => err,
+        why => anyhow::anyhow!("{err}:\n{why}"),
     }
 }
 
-/// Open the byte stream to the daemon (no handshake yet).
-async fn open(target: &Target, vibed: &Path) -> anyhow::Result<Client> {
+/// Open the byte stream to the daemon (no handshake yet), with the bridge's
+/// stderr when there is a bridge.
+async fn open(target: &Target, vibed: &Path) -> anyhow::Result<(Client, Option<StderrTail>)> {
     match target {
         // `vibed attach` connects to the daemon's pipe or starts one.
         #[cfg(not(unix))]
@@ -669,7 +686,7 @@ async fn open(target: &Target, vibed: &Path) -> anyhow::Result<Client> {
         Target::Local { state_dir } => {
             match local_socket(state_dir) {
                 Ok(sock) => match Client::connect_unix(&sock).await {
-                    Ok(client) => return Ok(client),
+                    Ok(client) => return Ok((client, None)),
                     Err(e) => log::info!(
                         "no daemon at {} ({e}); starting one via `{} attach`",
                         sock.display(),
@@ -839,13 +856,58 @@ pub fn local_socket(state_dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(config.socket_path()?)
 }
 
-async fn spawn_bridge(argv: &[std::ffi::OsString]) -> io::Result<Client> {
+async fn spawn_bridge(argv: &[std::ffi::OsString]) -> io::Result<(Client, Option<StderrTail>)> {
     let (prog, args) = argv.split_first().expect("argv has a program");
     let mut cmd = Command::new(prog);
-    // stderr stays inherited: the bridge's and ssh's diagnostics go to the
-    // GUI's log/terminal.
-    cmd.args(args).stderr(Stdio::inherit());
-    Client::connect_command(cmd).await
+    // The bridge's and ssh's diagnostics go to the GUI's log line by line,
+    // and the last few are kept for the error if the bridge dies early.
+    cmd.args(args).stderr(Stdio::piped());
+    let (client, stderr) = Client::connect_command_with_stderr(cmd).await?;
+    Ok((client, stderr.map(StderrTail::spawn)))
+}
+
+/// Lines of a bridge's stderr kept for [`StderrTail::finish`].
+const STDERR_TAIL_LINES: usize = 12;
+/// How long [`StderrTail::finish`] waits for the bridge to finish writing.
+const STDERR_EOF_WAIT: Duration = Duration::from_secs(1);
+
+/// Reads a bridge's stderr for as long as it runs: every line is logged,
+/// and the last [`STDERR_TAIL_LINES`] are kept. Dropping this leaves the
+/// reader running (it ends with the bridge).
+struct StderrTail {
+    lines: Arc<std::sync::Mutex<VecDeque<String>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl StderrTail {
+    fn spawn(stderr: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Self {
+        let lines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let kept = Arc::clone(&lines);
+        let reader = tokio::spawn(async move {
+            let mut stderr = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = stderr.next_line().await {
+                log::warn!("bridge: {line}");
+                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                if kept.len() == STDERR_TAIL_LINES {
+                    kept.pop_front();
+                }
+                kept.push_back(line);
+            }
+        });
+        Self { lines, reader }
+    }
+
+    /// The kept lines, once the bridge closed its stderr (or after
+    /// [`STDERR_EOF_WAIT`], since its stdout can close first).
+    async fn finish(mut self) -> String {
+        let _ = tokio::time::timeout(STDERR_EOF_WAIT, &mut self.reader).await;
+        let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// Forward every event to an unbounded channel until the connection ends.
@@ -891,11 +953,13 @@ mod tests {
                 code: vibe_proto::ErrorCode::VersionMismatch,
                 message: "client 3, server 2".into(),
             },
+            "",
         );
         assert!(is_version_mismatch(&e));
         assert!(!is_version_mismatch(&handshake_error(
             &target,
-            TransportError::Disconnected
+            TransportError::Disconnected,
+            ""
         )));
     }
 
@@ -956,5 +1020,33 @@ mod tests {
         assert_eq!(sock, tmp.path().join("vibed.sock"));
         // and nothing was created
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// A bridge that dies before the handshake: what it printed on stderr
+    /// is the error, not just "exited" (on Windows its stderr only reaches
+    /// the GUI's log file).
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_bridge_says_why() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let target = Target::Local {
+            state_dir: "/tmp/s".into(),
+        };
+        let e = rt.block_on(async {
+            let argv: Vec<std::ffi::OsString> = vec![
+                "sh".into(),
+                "-c".into(),
+                "echo 'vibed serve exited (exit code: 1)' >&2; echo 'last line' >&2; exit 1".into(),
+            ];
+            let (client, stderr) = spawn_bridge(&argv).await.unwrap();
+            let _events = spawn_drain(&client);
+            let err = client.handshake().await.unwrap_err();
+            handshake_error(&target, err, &stderr.unwrap().finish().await)
+        });
+        assert_eq!(
+            format!("{e:#}"),
+            "`vibed attach` exited before the daemon answered:\n\
+             vibed serve exited (exit code: 1)\nlast line"
+        );
     }
 }

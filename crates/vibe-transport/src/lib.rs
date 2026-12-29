@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 #[cfg(windows)]
@@ -205,7 +205,17 @@ impl Client {
     /// Spawn `cmd` and speak the protocol over its stdin/stdout (stderr is
     /// left as configured on `cmd`). The child is killed when the last
     /// clone of the client is dropped.
-    pub async fn connect_command(mut cmd: Command) -> io::Result<Self> {
+    pub async fn connect_command(cmd: Command) -> io::Result<Self> {
+        Ok(Self::connect_command_with_stderr(cmd).await?.0)
+    }
+
+    /// [`connect_command`](Self::connect_command), also handing back the
+    /// child's stderr when `cmd` pipes it (`Stdio::piped()`), so the caller
+    /// can read why a bridge died. Read it continuously, or the child may
+    /// block once the pipe fills.
+    pub async fn connect_command_with_stderr(
+        mut cmd: Command,
+    ) -> io::Result<(Self, Option<ChildStderr>)> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
@@ -216,7 +226,8 @@ impl Client {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
-        Ok(Self::build(stdout, stdin, Some(child)))
+        let stderr = child.stderr.take();
+        Ok((Self::build(stdout, stdin, Some(child)), stderr))
     }
 
     /// Wrap an already-connected bidirectional stream. Must be called
