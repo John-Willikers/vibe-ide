@@ -63,6 +63,10 @@ pub const FIRST_PROMPT_FILE: &str = "first-prompt.md";
 /// longer prompt is written to [`FIRST_PROMPT_FILE`] and the agent is told
 /// to read it.
 pub const MAX_ARG_PROMPT: usize = 8_000;
+/// How long a new session waits for its plugins' cache folders to be
+/// cloned in ([`SessionManager::clone_plugin_caches`]) before starting
+/// without the rest.
+pub const CACHE_CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Environment variables `vibe-hook` reads.
 pub const ENV_HOOK_SOCK: &str = "VIBE_HOOK_SOCK";
 pub const ENV_HOOK_TOKEN: &str = "VIBE_HOOK_TOKEN";
@@ -431,6 +435,21 @@ struct Session {
     meta: Arc<Mutex<Meta>>,
     /// Token the running agent's hooks must present; `None` without hooks.
     hook_token: Arc<Mutex<Option<String>>>,
+    /// A plugin cache clone that ran past [`CACHE_CLONE_TIMEOUT`] and is
+    /// still stopping: joined before the worktree is removed.
+    cache_clone: CacheClone,
+}
+
+/// See [`Session::cache_clone`].
+type CacheClone = Arc<Mutex<Option<vibe_git::clone::CloneStraggler>>>;
+
+/// Wait for a timed-out plugin cache clone into a worktree to stop, so it
+/// doesn't recreate files there while (or after) the worktree goes.
+fn join_cache_clone(c: &CacheClone) {
+    let straggler = c.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(s) = straggler {
+        s.join();
+    }
 }
 
 /// The mutable part of a session's record.
@@ -467,6 +486,7 @@ impl Session {
             acp,
             meta: Arc::new(Mutex::new(meta)),
             hook_token: Arc::new(Mutex::new(None)),
+            cache_clone: Arc::default(),
         }
     }
 
@@ -622,12 +642,14 @@ impl SessionManager {
             for s in map.values_mut() {
                 if !s.rt.is_running() {
                     let rt = idle_runtime(&s.record.id, capacity).expect("default size is valid");
-                    *s = Arc::new(Session::new(
+                    let mut fresh = Session::new(
                         s.current_record(),
                         rt,
                         Arc::clone(&s.chat),
                         Arc::clone(&s.acp),
-                    ));
+                    );
+                    fresh.cache_clone = Arc::clone(&s.cache_clone);
+                    *s = Arc::new(fresh);
                 }
             }
         }
@@ -954,6 +976,7 @@ impl SessionManager {
         // Whether a failed create may delete the branch: not when it was
         // there before (an existing branch picked up through `remote_ref`).
         let mut own_branch = true;
+        let cache_clone = CacheClone::default();
         let (branch, base, worktree) = match &opts.workdir {
             Some(dir) => {
                 fs::create_dir_all(dir)?;
@@ -985,6 +1008,8 @@ impl SessionManager {
                     }
                     None => self.git.create_worktree(&repo, &worktree, &branch, &base)?,
                 }
+                *cache_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                    self.clone_plugin_caches(&repo, &worktree);
                 (branch, base, worktree)
             }
         };
@@ -993,6 +1018,7 @@ impl SessionManager {
                 // The caller's folder: it may hold the caller's files.
                 return;
             }
+            join_cache_clone(&cache_clone);
             let _ = self.git.remove_worktree(
                 &repo,
                 &worktree,
@@ -1040,7 +1066,9 @@ impl SessionManager {
             self.session_dir(&id),
             self.acp_notices.clone(),
         );
-        let session = Arc::new(Session::new(record, rt, chat, acp_rt));
+        let mut session = Session::new(record, rt, chat, acp_rt);
+        session.cache_clone = Arc::clone(&cache_clone);
+        let session = Arc::new(session);
         session.meta().sticky_warnings = opts.warnings.clone();
         let launched = if acp {
             self.start_acp(&session, &spec, &command).and_then(|()| {
@@ -1347,6 +1375,7 @@ impl SessionManager {
                 acp: Arc::clone(&old.acp),
                 meta: Arc::clone(&old.meta),
                 hook_token: Arc::clone(&old.hook_token),
+                cache_clone: Arc::clone(&old.cache_clone),
             }),
         );
         if let Err(e) = self.persist(&map) {
@@ -1530,6 +1559,7 @@ impl SessionManager {
             }
         } else if cleanup {
             let repo = self.projects.path_of(&r.project_id)?;
+            join_cache_clone(&s.cache_clone);
             // What the agent left checked out, before the worktree goes.
             let head_branch = match r.worktree_path.is_dir() {
                 true => self
@@ -1944,6 +1974,72 @@ impl SessionManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Clone the cache folders the project's enabled plugins list in
+    /// `worktree_clone` (Unity's `Library`, Godot's `.godot`) from the main
+    /// checkout `repo` into the new `worktree`, before the agent starts.
+    /// Only where the two can share blocks ([`vibe_git::clone::can_clone`]):
+    /// elsewhere nothing is copied, as a full copy of a cache would cost
+    /// more than the engine rebuilding it. Folders main doesn't have are
+    /// skipped; a folder that fails or isn't done in
+    /// [`CACHE_CLONE_TIMEOUT`] is left out whole. Never fails the create:
+    /// it only logs. Returns the clone's thread when it timed out and is
+    /// still stopping: join it before removing `worktree`.
+    pub fn clone_plugin_caches(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+    ) -> Option<vibe_git::clone::CloneStraggler> {
+        let plugins_dir = self.config.state_dir.join(crate::plugins::PLUGINS_DIR);
+        let root = vibe_plugin::plugins_root(worktree, Some(repo));
+        let paths = crate::plugins::worktree_clone_paths(&plugins_dir, root);
+        if paths.is_empty() {
+            return None;
+        }
+        let wt = worktree.display();
+        if !vibe_git::clone::can_clone(repo, worktree) {
+            eprintln!(
+                "vibe-core: worktree {wt}: plugin caches {} not cloned (no block cloning \
+                 here, and they are never copied)",
+                paths.join(", ")
+            );
+            return None;
+        }
+        let started = Instant::now();
+        let (results, straggler) =
+            vibe_git::clone::clone_trees_joinable(repo, worktree, &paths, CACHE_CLONE_TIMEOUT);
+        for (rel, outcome) in results {
+            use vibe_git::clone::TreeOutcome;
+            match outcome {
+                TreeOutcome::Cloned(s) => eprintln!(
+                    "vibe-core: worktree {wt}: cloned plugin cache {rel}: {} files, \
+                     {:.1} MiB ({} symlinks or special files left out)",
+                    s.files,
+                    s.bytes as f64 / (1024.0 * 1024.0),
+                    s.skipped
+                ),
+                // Nothing to clone: quietly so.
+                TreeOutcome::Missing => {}
+                TreeOutcome::Exists => eprintln!(
+                    "vibe-core: worktree {wt}: plugin cache {rel} already exists there, left alone"
+                ),
+                TreeOutcome::Failed(e) => eprintln!(
+                    "vibe-core: worktree {wt}: plugin cache {rel} not cloned (skipped, not \
+                     copied): {e}"
+                ),
+                TreeOutcome::TimedOut => eprintln!(
+                    "vibe-core: worktree {wt}: plugin cache {rel} not cloned within {}s; \
+                     starting without it",
+                    CACHE_CLONE_TIMEOUT.as_secs()
+                ),
+            }
+        }
+        eprintln!(
+            "vibe-core: worktree {wt}: plugin caches done in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        straggler
     }
 
     /// Where [`create`](Self::create) puts the worktree of session `id` of
