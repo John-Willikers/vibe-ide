@@ -183,6 +183,15 @@ pub struct CreateOpts {
     /// only recorded (what the branch merges into). A local branch that
     /// already existed is never deleted by a failed create.
     pub remote_ref: Option<String>,
+    /// The agent's conversation `id` already exists (e.g. a teammate's
+    /// transcript installed under it): the first start uses the agent's
+    /// `resume_args` instead of its `args`. Chat sessions resume by
+    /// themselves when the conversation is there.
+    pub resume_existing: bool,
+    /// Shown in [`SessionInfo::warnings`] for as long as the daemon runs,
+    /// on top of each start's own (not persisted), e.g. why a teammate's
+    /// conversation couldn't be brought in.
+    pub warnings: Vec<String>,
 }
 
 impl Default for CreateOpts {
@@ -204,6 +213,8 @@ impl Default for CreateOpts {
             chat: false,
             workdir: None,
             remote_ref: None,
+            resume_existing: false,
+            warnings: Vec::new(),
         }
     }
 }
@@ -430,6 +441,8 @@ struct Meta {
     /// Warnings from the agent's last start ([`SessionInfo::warnings`]);
     /// not persisted.
     warnings: Vec<String>,
+    /// [`CreateOpts::warnings`]: kept across starts, listed first.
+    sticky_warnings: Vec<String>,
 }
 
 impl Session {
@@ -444,6 +457,7 @@ impl Session {
             touched: record.touched.clone(),
             chat_view: record.chat_view,
             warnings: Vec::new(),
+            sticky_warnings: Vec::new(),
         };
         Self {
             record,
@@ -1005,6 +1019,7 @@ impl SessionManager {
             self.acp_notices.clone(),
         );
         let session = Arc::new(Session::new(record, rt, chat, acp_rt));
+        session.meta().sticky_warnings = opts.warnings.clone();
         let launched = if acp {
             self.start_acp(&session, &spec, &command).and_then(|()| {
                 match opts.prompt.clone().filter(|p| !p.trim().is_empty()) {
@@ -1016,7 +1031,13 @@ impl SessionManager {
             // Started by the first message (below, once it is listed).
             Ok(())
         } else {
-            self.launch(&session, &spec, &command, false, opts.prompt.clone())
+            self.launch(
+                &session,
+                &spec,
+                &command,
+                opts.resume_existing,
+                opts.prompt.clone(),
+            )
         };
         if let Err(e) = launched {
             let _ = session.acp.stop();
@@ -2481,7 +2502,9 @@ fn info(s: &Session) -> SessionInfo {
     // (temporaries live to the end of the statement).
     let (title, warnings) = {
         let meta = s.meta();
-        (meta.title.clone(), meta.warnings.clone())
+        let mut warnings = meta.sticky_warnings.clone();
+        warnings.extend(meta.warnings.iter().cloned());
+        (meta.title.clone(), warnings)
     };
     SessionInfo {
         id: r.id.clone(),
