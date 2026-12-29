@@ -1,29 +1,40 @@
-//! The workspace's dialogs: New session, End session, unsaved changes,
+//! The workspace's dialogs: New session (plain, or on a teammate's pull
+//! request), End session, unsaved changes,
 //! "master is read-only", delete confirmation and Create repo (see
 //! [`super::planner`]).
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window, div};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, SharedString, Stateful,
+    Subscription, Window, div, px,
+};
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable, IndexPath, Selectable, Sizable,
+    button::{Button, ButtonGroup, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    radio::Radio,
     select::{Select, SelectItem, SelectState},
+    tag::Tag,
     tooltip::Tooltip,
+    v_flex,
 };
-use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, FileScope, ServerMsg};
+use gpui_kit_assets::IconName as Lucide;
+use vibe_proto::{AgentInfo, AgentProtocol, ClientMsg, FileScope, PullRequestInfo, ServerMsg};
 
 use crate::backend::error_text;
 use crate::logic::agents;
 use crate::logic::editor as edit;
 use crate::logic::merge as merge_rules;
 use crate::logic::plan as plan_rules;
+use crate::logic::pull_requests::{
+    self as pr_rules, ListState, PrPicker, RowAction, TranscriptChoice,
+};
 use crate::modal;
 
-use super::Workspace;
 use super::center::FileKey;
+use super::{Source, Workspace};
 
 /// One agent in the New session dialog: unavailable ones (not installed
 /// on the daemon's host) are shown greyed out with the reason.
@@ -99,9 +110,24 @@ pub(super) struct NewSessionDialog {
     pub(super) agent: Entity<SelectState<Vec<AgentChoice>>>,
     pub(super) base: Entity<InputState>,
     pub(super) prompt: Entity<TextareaState>,
+    /// A plain new session, or one on a teammate's pull request.
+    pub(super) mode: NewSessionMode,
+    /// The Pull request mode's list and pick.
+    pub(super) pr: PrPicker,
+    /// The Pull request mode's filter box.
+    pub(super) pr_filter: Entity<InputState>,
     pub(super) busy: bool,
     pub(super) error: Option<SharedString>,
     pub(super) _subs: Vec<Subscription>,
+}
+
+/// The New session dialog's two modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NewSessionMode {
+    /// A fresh worktree and branch.
+    Plain,
+    /// The head branch of an open pull request.
+    PullRequest,
 }
 
 pub(super) struct EndSessionDialog {
@@ -202,6 +228,18 @@ impl Workspace {
                 this.submit_new_session(window, cx);
             }
         });
+        let pr_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter by number, title, @author or branch")
+        });
+        let filter_sub = cx.subscribe_in(
+            &pr_filter,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_pr_session(window, cx),
+                _ => {}
+            },
+        );
         base.update(cx, |s, cx| s.focus(window, cx));
         self.next_dialog_id += 1;
         self.dialog = Some(Dialog::NewSession(NewSessionDialog {
@@ -209,9 +247,12 @@ impl Workspace {
             agent,
             base,
             prompt,
+            mode: NewSessionMode::Plain,
+            pr: PrPicker::new(),
+            pr_filter,
             busy: false,
             error: None,
-            _subs: vec![sub],
+            _subs: vec![sub, filter_sub],
         }));
         cx.notify();
     }
@@ -275,6 +316,10 @@ impl Workspace {
         if d.busy {
             return;
         }
+        if d.mode == NewSessionMode::PullRequest {
+            self.submit_pr_session(_window, cx);
+            return;
+        }
         if self.backend.is_none() {
             d.error = Some("Not connected to vibed. Reconnect and try again.".into());
             cx.notify();
@@ -288,6 +333,161 @@ impl Workspace {
         let id = d.id;
         self.creating = false; // the dialog's own request
         self.create_session(agent, base, prompt, Some(id), cx);
+    }
+
+    // ---- Pull request mode ------------------------------------------------
+
+    /// Switch the New session dialog between a plain session and one on a
+    /// pull request; the PR list loads the first time it's shown.
+    pub(super) fn set_new_session_mode(
+        &mut self,
+        mode: NewSessionMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Dialog::NewSession(d)) = &mut self.dialog else {
+            return;
+        };
+        if d.busy || d.mode == mode {
+            return;
+        }
+        d.mode = mode;
+        d.error = None;
+        let load =
+            mode == NewSessionMode::PullRequest && d.pr.list == ListState::Loading && !d.pr.loading;
+        match mode {
+            NewSessionMode::Plain => d.base.update(cx, |s, cx| s.focus(window, cx)),
+            NewSessionMode::PullRequest => d.pr_filter.update(cx, |s, cx| s.focus(window, cx)),
+        }
+        if load {
+            self.load_pull_requests(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// `ListPullRequests` for the dialog (`refresh`: past the daemon's
+    /// cache, the refresh button).
+    pub(super) fn load_pull_requests(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::NewSession(d)) = &mut self.dialog else {
+            return;
+        };
+        let seq = d.pr.begin_request();
+        let Some(b) = &self.backend else {
+            d.pr.apply_reply(
+                seq,
+                Err("Not connected to vibed. Reconnect and try again.".into()),
+            );
+            cx.notify();
+            return;
+        };
+        let dialog_id = d.id;
+        let fut = b.list_pull_requests(self.project.id.clone(), refresh);
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                if let Some(Dialog::NewSession(d)) = &mut this.dialog
+                    && d.id == dialog_id
+                    && d.pr.apply_reply(seq, reply)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Pick PR `number` in the list.
+    fn select_pr(&mut self, number: u64, cx: &mut Context<Self>) {
+        if let Some(Dialog::NewSession(d)) = &mut self.dialog
+            && !d.busy
+        {
+            d.pr.select(number);
+            d.error = None;
+            cx.notify();
+        }
+    }
+
+    /// The Pull request mode's primary button: start a session on the
+    /// picked PR, or jump to the one already open on it.
+    pub(super) fn submit_pr_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::NewSession(d)) = &mut self.dialog else {
+            return;
+        };
+        if d.busy || d.mode != NewSessionMode::PullRequest {
+            return;
+        }
+        let Some(pr) = d.pr.selected_pr() else {
+            return;
+        };
+        let number = pr.number;
+        match pr_rules::row_action(pr, &self.sessions) {
+            RowAction::Unsupported(_) => return,
+            RowAction::Open(id) => {
+                self.dialog = None;
+                self.select_session(id, cx);
+                cx.notify();
+                return;
+            }
+            RowAction::Start => {}
+        }
+        let Some(b) = &self.backend else {
+            d.error = Some("Not connected to vibed. Reconnect and try again.".into());
+            cx.notify();
+            return;
+        };
+        let agent = d.agent.read(cx).selected_value().map(|a| a.to_string());
+        let fut = b.start_pr_session(
+            self.project.id.clone(),
+            number,
+            agent,
+            d.pr.open_in_chat,
+            d.pr.transcript(),
+        );
+        d.busy = true;
+        d.error = None;
+        let dialog_id = d.id;
+        let stamp = self.clock.stamp();
+        let token = self.generation.current();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                let dialog_open = this.dialog.as_ref().map(Dialog::id) == Some(dialog_id);
+                match reply {
+                    Ok(info) => {
+                        if dialog_open {
+                            this.dialog = None;
+                        }
+                        let id = info.id.clone();
+                        this.apply_session(info, Source::Reply(stamp), cx);
+                        this.select_session(id, cx);
+                    }
+                    Err(e) => {
+                        let msg = pr_rules::list_error_text(&e);
+                        match &mut this.dialog {
+                            Some(Dialog::NewSession(d)) if dialog_open => {
+                                d.busy = false;
+                                d.error = Some(msg.into());
+                            }
+                            _ => this.toast_later(
+                                format!("Could not start a session on #{number}: {msg}"),
+                                cx,
+                            ),
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_end_dialog(&mut self, session_id: String, cx: &mut Context<Self>) {
@@ -372,46 +572,7 @@ impl Workspace {
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
         let card = match dialog {
-            Dialog::NewSession(d) => {
-                modal::card(
-                    500.,
-                    "New session",
-                    Some("Starts an agent in a fresh worktree and branch of this project.".into()),
-                    cx,
-                )
-                .id("new-session-dialog")
-                .child(modal::field(
-                    "Agent",
-                    Select::new(&d.agent).disabled(d.busy),
-                    cx,
-                ))
-                .child(modal::field(
-                    "Base branch",
-                    Input::new(&d.base).disabled(d.busy),
-                    cx,
-                ))
-                .child(modal::field(
-                    "First prompt",
-                    Textarea::new(&d.prompt).disabled(d.busy),
-                    cx,
-                ))
-                .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
-                .child(
-                    modal::footer()
-                        .child(Button::new("ns-cancel").ghost().label("Cancel").on_click(
-                            cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
-                        ))
-                        .child(
-                            Button::new("ns-create")
-                                .primary()
-                                .label("Create")
-                                .loading(d.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_new_session(window, cx)
-                                })),
-                        ),
-                )
-            }
+            Dialog::NewSession(d) => self.render_new_session(d, cx),
             Dialog::EndSession(d) => {
                 let warning = d
                     .unmerged
@@ -656,5 +817,373 @@ impl Workspace {
             Self::close_dialog,
             cx,
         ))
+    }
+}
+
+// ---- New session dialog rendering ------------------------------------------
+
+impl Workspace {
+    fn render_new_session(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pr_mode = d.mode == NewSessionMode::PullRequest;
+        let description = if pr_mode {
+            "Picks up a teammate's open pull request: a worktree on its branch, \
+             and merging pushes onto the same PR."
+        } else {
+            "Starts an agent in a fresh worktree and branch of this project."
+        };
+        let switch = ButtonGroup::new("ns-mode")
+            .outline()
+            .small()
+            .child(
+                Button::new("ns-mode-plain")
+                    .icon(Lucide::GitBranch)
+                    .label("New branch")
+                    .selected(!pr_mode)
+                    .disabled(d.busy),
+            )
+            .child(
+                Button::new("ns-mode-pr")
+                    .icon(Lucide::GitPullRequest)
+                    .label("Pull request")
+                    .tooltip("Open a teammate's pull request as a session")
+                    .selected(pr_mode)
+                    .disabled(d.busy),
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
+                let mode = if clicks.contains(&1) {
+                    NewSessionMode::PullRequest
+                } else {
+                    NewSessionMode::Plain
+                };
+                this.set_new_session_mode(mode, window, cx);
+            }));
+        let card = modal::card(
+            if pr_mode { 620. } else { 500. },
+            "New session",
+            Some(description.into()),
+            cx,
+        )
+        .id("new-session-dialog")
+        .child(h_flex().child(switch))
+        .child(modal::field(
+            "Agent",
+            Select::new(&d.agent).disabled(d.busy),
+            cx,
+        ));
+        let card = if pr_mode {
+            self.render_pr_mode(d, card, cx)
+        } else {
+            card.child(modal::field(
+                "Base branch",
+                Input::new(&d.base).disabled(d.busy),
+                cx,
+            ))
+            .child(modal::field(
+                "First prompt",
+                Textarea::new(&d.prompt).disabled(d.busy),
+                cx,
+            ))
+        };
+        let action =
+            d.pr.selected_pr()
+                .map(|p| pr_rules::row_action(p, &self.sessions));
+        let (label, enabled) = if pr_mode {
+            (
+                pr_rules::primary_label(action.as_ref()),
+                matches!(action, Some(RowAction::Start | RowAction::Open(_))),
+            )
+        } else {
+            ("Create", true)
+        };
+        card.when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
+            .child(
+                modal::footer()
+                    .child(
+                        Button::new("ns-cancel").ghost().label("Cancel").on_click(
+                            cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new("ns-create")
+                            .primary()
+                            .label(label)
+                            .loading(d.busy)
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_new_session(window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    /// The Pull request mode: filter + refresh, the PR list.
+    fn render_pr_mode(
+        &self,
+        d: &NewSessionDialog,
+        card: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let search = h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&d.pr_filter).cleanable(true).disabled(d.busy)),
+            )
+            .child(
+                Button::new("ns-pr-refresh")
+                    .ghost()
+                    .icon(Lucide::RefreshCw)
+                    .tooltip("Ask GitHub again")
+                    .loading(d.pr.loading)
+                    .disabled(d.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_pull_requests(true, cx))),
+            );
+        let muted = cx.theme().muted_foreground;
+        let note = |text: &'static str| {
+            div()
+                .py_6()
+                .w_full()
+                .text_center()
+                .text_sm()
+                .text_color(muted)
+                .child(text)
+                .into_any_element()
+        };
+        let body: AnyElement = match &d.pr.list {
+            ListState::Loading => note("Loading pull requests…"),
+            ListState::Failed(e) => v_flex()
+                .py_2()
+                .gap_2()
+                .child(modal::error_line(e.clone().into(), cx))
+                .child(
+                    h_flex().child(
+                        Button::new("ns-pr-retry")
+                            .outline()
+                            .small()
+                            .icon(Lucide::RefreshCw)
+                            .label("Try again")
+                            .loading(d.pr.loading)
+                            .disabled(d.busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.load_pull_requests(true, cx)),
+                            ),
+                    ),
+                )
+                .into_any_element(),
+            ListState::Loaded(prs) if prs.is_empty() => note("No open pull requests."),
+            ListState::Loaded(prs) => {
+                let query = d.pr_filter.read(cx).value().to_string();
+                let hits = pr_rules::filter(prs, &query);
+                if hits.is_empty() {
+                    note("No pull request matches.")
+                } else {
+                    let rows: Vec<AnyElement> = hits
+                        .into_iter()
+                        .map(|(ix, _)| self.render_pr_row(&prs[ix], d, cx))
+                        .collect();
+                    v_flex()
+                        .id("ns-pr-list")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(rows)
+                        .into_any_element()
+                }
+            }
+        };
+        let starting =
+            d.pr.selected_pr()
+                .filter(|p| pr_rules::row_action(p, &self.sessions) == RowAction::Start);
+        let transcript = starting
+            .filter(|p| p.has_transcript)
+            .map(|_| self.render_transcript_choice(d, cx));
+        let open_in = starting.map(|_| self.render_open_in(d, cx));
+        card.child(search)
+            .child(body)
+            .children(transcript)
+            .children(open_in)
+    }
+
+    /// "Their Claude conversation": resume it, show it and start fresh, or
+    /// ignore it (only for a PR with a shared transcript).
+    fn render_transcript_choice(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Div {
+        let radios = TranscriptChoice::ALL.into_iter().enumerate().fold(
+            v_flex().gap_1p5(),
+            |list, (ix, choice)| {
+                list.child(
+                    Radio::new(("ns-pr-transcript", ix))
+                        .label(choice.label())
+                        .checked(d.pr.transcript == choice)
+                        .disabled(d.busy)
+                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                            if let Some(Dialog::NewSession(d)) = &mut this.dialog {
+                                d.pr.transcript = choice;
+                                cx.notify();
+                            }
+                        })),
+                )
+            },
+        );
+        modal::field("Their Claude conversation", radios, cx)
+    }
+
+    /// "Open in: Console | Chat", as in the epic dialog.
+    fn render_open_in(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Open in"),
+            )
+            .child(
+                ButtonGroup::new("ns-pr-open-in")
+                    .outline()
+                    .small()
+                    .disabled(d.busy)
+                    .child(
+                        Button::new("ns-pr-open-console")
+                            .icon(Lucide::SquareTerminal)
+                            .label("Console")
+                            .tooltip("Claude Code's own terminal UI")
+                            .selected(!d.pr.open_in_chat),
+                    )
+                    .child(
+                        Button::new("ns-pr-open-chat")
+                            .icon(Lucide::MessageSquare)
+                            .label("Chat")
+                            .tooltip("Vibe IDE's chat view (you can switch later)")
+                            .selected(d.pr.open_in_chat),
+                    )
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                        if let Some(Dialog::NewSession(d)) = &mut this.dialog {
+                            d.pr.open_in_chat = clicks.contains(&1);
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
+    /// One PR: `#N title`, draft and 💬 markers, `@author · ⎇ head ·
+    /// updated 2h ago`, and "Open session" or the fork note on the right.
+    fn render_pr_row(
+        &self,
+        pr: &PullRequestInfo,
+        d: &NewSessionDialog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let action = pr_rules::row_action(pr, &self.sessions);
+        let selected = d.pr.selected == Some(pr.number);
+        let pickable = !matches!(action, RowAction::Unsupported(_));
+        let number = pr.number;
+        let meta = [
+            format!("@{}", pr.author),
+            format!("⎇ {}", pr.head),
+            pr_rules::updated_label(&pr.updated_at),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let on_click = cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            this.select_pr(number, cx);
+            if ev.click_count() >= 2 {
+                this.submit_pr_session(window, cx);
+            }
+        });
+        let theme = cx.theme();
+        let right: Option<AnyElement> = match &action {
+            RowAction::Open(_) => Some(
+                Tag::success()
+                    .outline()
+                    .xsmall()
+                    .child("Open session")
+                    .into_any_element(),
+            ),
+            RowAction::Unsupported(why) => Some(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(*why)
+                    .into_any_element(),
+            ),
+            RowAction::Start => None,
+        };
+        h_flex()
+            .id(SharedString::from(format!("ns-pr-{number}")))
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .rounded_md()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(selected, |el| {
+                el.bg(theme.list_active)
+                    .border_color(theme.list_active_border)
+            })
+            .when(pickable && !selected, |el| {
+                el.cursor_pointer().hover(|s| s.bg(theme.secondary_hover))
+            })
+            .when(!pickable, |el| el.opacity(0.5))
+            .when(pickable, |el| el.on_click(on_click))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("#{number}")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(pr.title.clone()),
+                            )
+                            .when(pr.draft, |el| {
+                                el.child(Tag::secondary().outline().xsmall().child("Draft"))
+                            })
+                            .when(pr.has_transcript, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("ns-pr-chat-{number}")))
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .child("💬")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "A teammate shared their Claude conversation",
+                                            )
+                                            .build(window, cx)
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(meta),
+                    ),
+            )
+            .children(right)
+            .into_any_element()
     }
 }

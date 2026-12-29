@@ -115,6 +115,20 @@ impl ChatView {
                     .child(s)
                     .into_any_element()
             }
+            Row::Divider(text) => {
+                let theme = cx.theme();
+                let rule = || div().flex_1().h(px(1.)).bg(theme.border);
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(rule())
+                    .child(div().flex_none().max_w(relative(0.8)).child(text))
+                    .child(rule())
+                    .into_any_element()
+            }
         };
         column(body).into_any_element()
     }

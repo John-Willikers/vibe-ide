@@ -6,10 +6,11 @@
 //! ```json
 //! { "external": [{ "id": "ext-foo", "path": "/home/me/foo" }],
 //!   "last_opened": { "my-app": 1766300000 },
-//!   "default_agents": { "my-app": "gemini" } }
+//!   "default_agents": { "my-app": "gemini" },
+//!   "share_transcripts": ["my-app"] }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,6 +39,10 @@ struct Registry {
     /// Project id -> agent its new sessions use by default.
     #[serde(default)]
     default_agents: BTreeMap<String, String>,
+    /// Projects that share their sessions' Claude transcripts on PR
+    /// pushes (off unless listed).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    share_transcripts: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +122,8 @@ impl ProjectManager {
             .map(|r| {
                 let last = reg.last_opened.get(&r.id).copied();
                 let agent = reg.default_agents.get(&r.id).cloned();
-                self.info(r, last, agent)
+                let share = reg.share_transcripts.contains(&r.id);
+                self.info(r, last, agent, share)
             })
             .collect();
         infos.sort_by(|a, b| {
@@ -132,11 +138,7 @@ impl ProjectManager {
     /// `mkdir <root>/<name>` + `git init -b master` + empty initial commit,
     /// then mark it opened.
     pub fn create(&self, name: &str) -> Result<ProjectInfo> {
-        validate_name(name)?;
-        if self.lock().external.iter().any(|e| e.id == name) {
-            return Err(CoreError::AlreadyExists(name.to_string()));
-        }
-        let path = self.root.join(name);
+        let path = self.new_project_path(name)?;
         // create_dir (not _all) is the atomic existence check.
         match fs::create_dir(&path) {
             Ok(()) => {}
@@ -149,6 +151,36 @@ impl ProjectManager {
             // We just created this directory, so removing it is safe.
             let _ = fs::remove_dir_all(&path);
             return Err(e.into());
+        }
+        self.touch(name)
+    }
+
+    /// Where a new project `name` goes: `<root>/<name>`, once the checks
+    /// [`create`](Self::create) makes pass (a valid name, no external
+    /// project with that id, nothing at that path yet). Creates nothing.
+    pub fn new_project_path(&self, name: &str) -> Result<PathBuf> {
+        validate_name(name)?;
+        if self.lock().external.iter().any(|e| e.id == name) {
+            return Err(CoreError::AlreadyExists(name.to_string()));
+        }
+        let path = self.root.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(CoreError::AlreadyExists(name.to_string()));
+        }
+        Ok(path)
+    }
+
+    /// Register a repo just cloned into `<root>/<name>` (at
+    /// [`new_project_path`](Self::new_project_path)) and mark it opened,
+    /// as [`create`](Self::create) does for a new one.
+    pub fn register_cloned(&self, name: &str) -> Result<ProjectInfo> {
+        validate_name(name)?;
+        let path = self.root.join(name);
+        if !path.is_dir() {
+            return Err(CoreError::NotFound(name.to_string()));
+        }
+        if !self.git.is_repo(&path) {
+            return Err(CoreError::NotAGitRepo(path));
         }
         self.touch(name)
     }
@@ -213,7 +245,7 @@ impl ProjectManager {
             }
         };
         // Git runs outside the lock.
-        Ok(self.info(resolved, last, None))
+        Ok(self.info(resolved, last, None, false))
     }
 
     pub fn get(&self, id: &str) -> Result<ProjectInfo> {
@@ -221,7 +253,8 @@ impl ProjectManager {
         let r = self.resolve(id, &reg)?;
         let last = reg.last_opened.get(&r.id).copied();
         let agent = reg.default_agents.get(&r.id).cloned();
-        Ok(self.info(r, last, agent))
+        let share = reg.share_transcripts.contains(&r.id);
+        Ok(self.info(r, last, agent, share))
     }
 
     /// The agent the project's new sessions use when they name none.
@@ -240,6 +273,29 @@ impl ProjectManager {
                 Some(a) => next.default_agents.insert(id.to_string(), a.to_string()),
                 None => next.default_agents.remove(id),
             };
+            self.persist(&next)?;
+            *reg = next;
+        }
+        self.get(id)
+    }
+
+    /// Whether the project shares its sessions' Claude transcripts with the
+    /// team on PR pushes (off by default).
+    pub fn share_transcripts(&self, id: &str) -> bool {
+        self.lock().share_transcripts.contains(id)
+    }
+
+    /// Turn transcript sharing on or off for the project (persisted).
+    pub fn set_share_transcripts(&self, id: &str, share: bool) -> Result<ProjectInfo> {
+        {
+            let mut reg = self.lock();
+            self.resolve(id, &reg)?;
+            let mut next = reg.clone();
+            if share {
+                next.share_transcripts.insert(id.to_string());
+            } else {
+                next.share_transcripts.remove(id);
+            }
             self.persist(&next)?;
             *reg = next;
         }
@@ -299,6 +355,7 @@ impl ProjectManager {
         r: Resolved,
         last_opened: Option<i64>,
         default_agent: Option<String>,
+        share_transcripts: bool,
     ) -> ProjectInfo {
         // Non-repos and broken repos still show up, just without a branch.
         let branch = self.git.current_branch(&r.path).ok().flatten();
@@ -311,6 +368,7 @@ impl ProjectManager {
             active_sessions: 0,
             external: r.external,
             default_agent,
+            share_transcripts,
         }
     }
 
@@ -327,7 +385,8 @@ impl ProjectManager {
         };
         let r = self.resolve(id, &snapshot)?;
         let agent = snapshot.default_agents.get(id).cloned();
-        Ok(self.info(r, Some(ts), agent))
+        let share = snapshot.share_transcripts.contains(id);
+        Ok(self.info(r, Some(ts), agent, share))
     }
 
     /// `ext-<basename>`, then `-2`, `-3`, ... until it clashes with neither a

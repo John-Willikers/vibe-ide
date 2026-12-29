@@ -176,6 +176,22 @@ pub struct CreateOpts {
     /// there is no branch, diff or plugins. Ending it with cleanup removes
     /// the folder. Used by Feedback sessions.
     pub workdir: Option<PathBuf>,
+    /// Make the worktree on an existing remote branch instead of a new
+    /// one: `branch` (required) tracking this remote-tracking ref (e.g.
+    /// `origin/feature`, fetched by the caller), see
+    /// [`vibe_git::GitBackend::create_worktree_tracking`]. `base` is then
+    /// only recorded (what the branch merges into). A local branch that
+    /// already existed is never deleted by a failed create.
+    pub remote_ref: Option<String>,
+    /// The agent's conversation `id` already exists (e.g. a teammate's
+    /// transcript installed under it): the first start uses the agent's
+    /// `resume_args` instead of its `args`. Chat sessions resume by
+    /// themselves when the conversation is there.
+    pub resume_existing: bool,
+    /// Shown in [`SessionInfo::warnings`] for as long as the daemon runs,
+    /// on top of each start's own (not persisted), e.g. why a teammate's
+    /// conversation couldn't be brought in.
+    pub warnings: Vec<String>,
 }
 
 impl Default for CreateOpts {
@@ -196,6 +212,9 @@ impl Default for CreateOpts {
             session_mcp_args: Vec::new(),
             chat: false,
             workdir: None,
+            remote_ref: None,
+            resume_existing: false,
+            warnings: Vec::new(),
         }
     }
 }
@@ -253,6 +272,14 @@ struct SessionRecord {
     pr_url: Option<String>,
     #[serde(default)]
     pr_number: Option<u64>,
+    /// The GitHub login of the PR's author, for a PR the session picked
+    /// up ([`SessionManager::adopt_pr`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_author: Option<String>,
+    /// The PR was picked up (someone else's, adopted) rather than opened
+    /// by this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pr_adopted: bool,
     /// Unix seconds the branch was merged (locally, or its PR).
     #[serde(default)]
     merged_at: Option<i64>,
@@ -332,6 +359,9 @@ pub struct MergeState {
     pub merged_at: Option<i64>,
     /// See [`SessionManager::mark_merged`].
     pub merged_head: Option<String>,
+    /// See [`SessionManager::adopt_pr`].
+    pub pr_author: Option<String>,
+    pub pr_adopted: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -411,6 +441,8 @@ struct Meta {
     /// Warnings from the agent's last start ([`SessionInfo::warnings`]);
     /// not persisted.
     warnings: Vec<String>,
+    /// [`CreateOpts::warnings`]: kept across starts, listed first.
+    sticky_warnings: Vec<String>,
 }
 
 impl Session {
@@ -425,6 +457,7 @@ impl Session {
             touched: record.touched.clone(),
             chat_view: record.chat_view,
             warnings: Vec::new(),
+            sticky_warnings: Vec::new(),
         };
         Self {
             record,
@@ -894,22 +927,40 @@ impl SessionManager {
                 SessionStatus::Starting,
             )?
         };
+        // Whether a failed create may delete the branch: not when it was
+        // there before (an existing branch picked up through `remote_ref`).
+        let mut own_branch = true;
         let (branch, base, worktree) = match &opts.workdir {
             Some(dir) => {
                 fs::create_dir_all(dir)?;
                 (String::new(), String::new(), dir.clone())
             }
             None => {
-                let branch = opts
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| format!("vibe/{}", &id[..8]));
+                let branch = match (&opts.branch, &opts.remote_ref) {
+                    (Some(b), _) => b.clone(),
+                    (None, Some(_)) => {
+                        return Err(CoreError::Invalid(
+                            "a session on a remote branch needs its branch name".into(),
+                        ));
+                    }
+                    (None, None) => format!("vibe/{}", &id[..8]),
+                };
                 let base = match opts.base {
                     Some(b) => b,
                     None => self.git.default_branch(&repo)?,
                 };
-                let worktree = self.config.worktrees_root().join(project_id).join(&id);
-                self.git.create_worktree(&repo, &worktree, &branch, &base)?;
+                let worktree = self.worktree_path_for(project_id, &id);
+                match &opts.remote_ref {
+                    Some(remote_ref) => {
+                        own_branch = self
+                            .git
+                            .rev_parse(&repo, &format!("refs/heads/{branch}"))
+                            .is_err();
+                        self.git
+                            .create_worktree_tracking(&repo, &worktree, &branch, remote_ref)?;
+                    }
+                    None => self.git.create_worktree(&repo, &worktree, &branch, &base)?,
+                }
                 (branch, base, worktree)
             }
         };
@@ -918,9 +969,12 @@ impl SessionManager {
                 // The caller's folder: it may hold the caller's files.
                 return;
             }
-            let _ = self
-                .git
-                .remove_worktree(&repo, &worktree, Some(&branch), true);
+            let _ = self.git.remove_worktree(
+                &repo,
+                &worktree,
+                own_branch.then_some(branch.as_str()),
+                true,
+            );
             // Remove the per-project folder too if this was its only session.
             if let Some(parent) = worktree.parent() {
                 let _ = fs::remove_dir(parent);
@@ -939,6 +993,8 @@ impl SessionManager {
             title: opts.title.clone().filter(|t| !t.trim().is_empty()),
             pr_url: None,
             pr_number: None,
+            pr_author: None,
+            pr_adopted: false,
             merged_at: None,
             merged_files: None,
             merged_head: None,
@@ -963,6 +1019,7 @@ impl SessionManager {
             self.acp_notices.clone(),
         );
         let session = Arc::new(Session::new(record, rt, chat, acp_rt));
+        session.meta().sticky_warnings = opts.warnings.clone();
         let launched = if acp {
             self.start_acp(&session, &spec, &command).and_then(|()| {
                 match opts.prompt.clone().filter(|p| !p.trim().is_empty()) {
@@ -974,7 +1031,13 @@ impl SessionManager {
             // Started by the first message (below, once it is listed).
             Ok(())
         } else {
-            self.launch(&session, &spec, &command, false, opts.prompt.clone())
+            self.launch(
+                &session,
+                &spec,
+                &command,
+                opts.resume_existing,
+                opts.prompt.clone(),
+            )
         };
         if let Err(e) = launched {
             let _ = session.acp.stop();
@@ -1159,12 +1222,39 @@ impl SessionManager {
             pr_number: r.pr_number,
             merged_at: r.merged_at,
             merged_head: r.merged_head.clone(),
+            pr_author: r.pr_author.clone(),
+            pr_adopted: r.pr_adopted,
         })
     }
 
-    /// Remember the session's pull request (persisted).
+    /// Attach someone else's pull request that the session picked up (its
+    /// worktree is on the PR's branch): like [`set_pr`](Self::set_pr),
+    /// plus the PR's author and that it was adopted, not opened here
+    /// (persisted).
+    pub fn adopt_pr(
+        &self,
+        session_id: &str,
+        url: &str,
+        number: u64,
+        author: Option<&str>,
+    ) -> Result<()> {
+        self.update_record(session_id, |r| {
+            r.pr_url = Some(url.to_string());
+            r.pr_number = Some(number);
+            r.pr_author = author.map(str::to_string);
+            r.pr_adopted = true;
+        })
+    }
+
+    /// Remember the session's pull request (persisted). One opened from
+    /// the session is its own: a picked-up PR it replaces (merged, so new
+    /// work got a new PR) is forgotten with its author.
     pub fn set_pr(&self, session_id: &str, url: &str, number: Option<u64>) -> Result<()> {
         self.update_record(session_id, |r| {
+            if r.pr_url.as_deref() != Some(url) {
+                r.pr_author = None;
+                r.pr_adopted = false;
+            }
             r.pr_url = Some(url.to_string());
             r.pr_number = number;
         })
@@ -1333,13 +1423,23 @@ impl SessionManager {
 
     /// Commits on the session's branch that ending it with cleanup would
     /// delete: those not on its base, or 0 once the session was merged
-    /// (cleanup then deletes the branch only if it's merged).
+    /// (cleanup then deletes the branch only if it's merged). For a
+    /// picked-up PR ([`adopt_pr`](Self::adopt_pr)), those not on the
+    /// branch's upstream: the teammate's commits are safe on the remote.
     pub fn unmerged_commits(&self, session_id: &str) -> Result<u32> {
         let r = self.session(session_id)?.current_record();
         if r.merged_at.is_some() || r.scratch {
             return Ok(0);
         }
         let repo = self.projects.path_of(&r.project_id)?;
+        // A picked-up PR's branch holds the teammate's commits, safe on the
+        // remote: only what isn't on its upstream would be lost.
+        if r.pr_adopted {
+            let upstream = format!("{}@{{upstream}}", r.branch);
+            if self.git.rev_parse(&repo, &upstream).is_ok() {
+                return Ok(self.git.count_commits(&repo, &upstream, &r.branch)?);
+            }
+        }
         Ok(self.git.count_commits(&repo, &r.base, &r.branch)?)
     }
 
@@ -1816,9 +1916,34 @@ impl SessionManager {
         self.chat_notices.subscribe()
     }
 
+    /// Claude Code's transcript dir, as set by
+    /// [`set_transcript_root`](Self::set_transcript_root).
+    pub fn transcript_root(&self) -> Option<PathBuf> {
+        self.transcript_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Where [`create`](Self::create) puts the worktree of session `id` of
+    /// project `project_id` (not a scratch session).
+    pub fn worktree_path_for(&self, project_id: &str, id: &str) -> PathBuf {
+        self.config.worktrees_root().join(project_id).join(id)
+    }
+
+    /// Count what the session's transcript holds now as already in the
+    /// chat log (e.g. a teammate's conversation the caller put there
+    /// itself): a later switch to the chat view imports only what comes
+    /// after.
+    pub fn transcript_imported(&self, session_id: &str) -> Result<()> {
+        let s = self.session(session_id)?;
+        self.mark_transcript_imported(&s);
+        Ok(())
+    }
+
     /// The session's transcript: `<root>/<any project dir>/<id>.jsonl`.
     /// `None` if not found or no root is set.
-    fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
+    pub fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
         let root = self
             .transcript_root
             .read()
@@ -2418,7 +2543,9 @@ fn info(s: &Session) -> SessionInfo {
     // (temporaries live to the end of the statement).
     let (title, warnings) = {
         let meta = s.meta();
-        (meta.title.clone(), meta.warnings.clone())
+        let mut warnings = meta.sticky_warnings.clone();
+        warnings.extend(meta.warnings.iter().cloned());
+        (meta.title.clone(), warnings)
     };
     SessionInfo {
         id: r.id.clone(),

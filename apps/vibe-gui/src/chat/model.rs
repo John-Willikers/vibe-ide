@@ -235,6 +235,9 @@ pub enum Row {
     Turn(TurnFooter),
     Error(String),
     Status(String),
+    /// A labelled line across the conversation (e.g. above a teammate's
+    /// conversation brought in from their pull request).
+    Divider(String),
     /// An ACP agent's plan; a newer plan of the same turn replaces it.
     Plan(Vec<PlanEntry>),
 }
@@ -497,6 +500,12 @@ impl Transcript {
             }
             ChatEvent::Status { text } => {
                 self.push_row(Row::Status(text));
+            }
+            ChatEvent::Divider { text } => {
+                // What came before is over (an imported conversation has
+                // no turn results).
+                self.end_turn(false);
+                self.push_row(Row::Divider(text));
             }
             ChatEvent::Plan { entries } => match self.plan_row {
                 Some(ix) if ix < self.rows.len() => {
@@ -1570,6 +1579,31 @@ mod tests {
         });
         assert_eq!(t.take_dirty(), [2]);
         assert!(t.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn a_divider_ends_what_came_before() {
+        let mut t = Transcript::default();
+        t.apply(user("u", "x"));
+        t.apply(start("m", None));
+        t.apply(text("m", "imported"));
+        t.apply(ChatEvent::Divider {
+            text: "Conversation from @alice's session".into(),
+        });
+        assert_eq!(
+            t.rows().last(),
+            Some(&Row::Divider("Conversation from @alice's session".into()))
+        );
+        assert!(!t.message("m").unwrap().streaming);
+        // The next assistant message gets its own header.
+        t.apply(start("m2", None));
+        assert!(matches!(
+            t.rows().last(),
+            Some(Row::Assistant {
+                continued: false,
+                ..
+            })
+        ));
     }
 
     #[test]

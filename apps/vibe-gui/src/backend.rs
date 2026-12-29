@@ -26,8 +26,8 @@ use anyhow::Context as _;
 use tokio::process::Command;
 use tokio::runtime::{Handle, Runtime};
 use vibe_proto::{
-    AgentInfo, ClientMsg, ForeignSchedule, ProjectInfo, Schedule, ScheduleDraft, ScheduleInfo,
-    ScheduleRun, ScheduleTrigger, SchedulerStatus, ServerMsg,
+    AgentInfo, ClientMsg, ForeignSchedule, ProjectInfo, PullRequestInfo, Schedule, ScheduleDraft,
+    ScheduleInfo, ScheduleRun, ScheduleTrigger, SchedulerStatus, ServerMsg, SessionInfo,
 };
 use vibe_transport::{Client, ClientEvent, TransportError};
 
@@ -357,6 +357,43 @@ impl Backend {
         }
     }
 
+    // ---- Pull requests (protocol 53) ---------------------------------------
+
+    /// `ListPullRequests`: the project's open pull requests (`refresh`:
+    /// ask GitHub again instead of the daemon's short cache).
+    pub fn list_pull_requests(
+        &self,
+        project_id: String,
+        refresh: bool,
+    ) -> impl Future<Output = Result<Vec<PullRequestInfo>, String>> + Send + 'static {
+        let reply = self.request(ClientMsg::ListPullRequests {
+            project_id: project_id.clone(),
+            refresh,
+        });
+        async move { pull_requests_reply(&project_id, reply.await) }
+    }
+
+    /// `StartPrSession`: the session started on PR `number`'s branch,
+    /// bringing in the newest shared conversation as `transcript` says.
+    pub fn start_pr_session(
+        &self,
+        project_id: String,
+        number: u64,
+        agent: Option<String>,
+        chat: bool,
+        transcript: vibe_proto::PrTranscript,
+    ) -> impl Future<Output = Result<SessionInfo, String>> + Send + 'static {
+        let reply = self.request(ClientMsg::StartPrSession {
+            project_id,
+            number,
+            agent,
+            chat,
+            transcript,
+            transcript_session: None,
+        });
+        async move { pr_session_reply(reply.await) }
+    }
+
     // ---- Schedules (protocol 43) -------------------------------------------
 
     /// A request answered with `Schedules` (`ListSchedules`,
@@ -567,6 +604,30 @@ pub fn error_text(e: &TransportError) -> String {
     match e {
         TransportError::Server { message, .. } => message.clone(),
         other => other.to_string(),
+    }
+}
+
+/// [`Backend::list_pull_requests`]'s reply, unpacked.
+fn pull_requests_reply(
+    project_id: &str,
+    reply: Result<ServerMsg, TransportError>,
+) -> Result<Vec<PullRequestInfo>, String> {
+    match reply {
+        Ok(ServerMsg::PullRequests { project_id: p, prs }) if p == project_id => Ok(prs),
+        Ok(other) => Err(unexpected(&other)),
+        Err(e) => Err(error_text(&e)),
+    }
+}
+
+/// [`Backend::start_pr_session`]'s reply (`Sessions` with the new one).
+fn pr_session_reply(reply: Result<ServerMsg, TransportError>) -> Result<SessionInfo, String> {
+    match reply {
+        Ok(ServerMsg::Sessions(list)) => list
+            .into_iter()
+            .next()
+            .ok_or_else(|| "the daemon started no session".to_string()),
+        Ok(other) => Err(unexpected(&other)),
+        Err(e) => Err(error_text(&e)),
     }
 }
 
@@ -849,6 +910,42 @@ mod tests {
             error_text(&TransportError::Disconnected),
             "disconnected from the daemon"
         );
+    }
+
+    #[test]
+    fn pull_request_replies_unpack() {
+        let ok = pull_requests_reply(
+            "p",
+            Ok(ServerMsg::PullRequests {
+                project_id: "p".into(),
+                prs: vec![],
+            }),
+        );
+        assert_eq!(ok, Ok(vec![]));
+        // Another project's list is not this one's.
+        assert!(
+            pull_requests_reply(
+                "p",
+                Ok(ServerMsg::PullRequests {
+                    project_id: "q".into(),
+                    prs: vec![],
+                }),
+            )
+            .is_err()
+        );
+        let gh = TransportError::Server {
+            code: vibe_proto::ErrorCode::Conflict,
+            message: "gh pr list failed: not logged in".into(),
+        };
+        assert_eq!(
+            pull_requests_reply("p", Err(gh)),
+            Err("gh pr list failed: not logged in".into())
+        );
+        assert_eq!(
+            pr_session_reply(Ok(ServerMsg::Sessions(vec![]))),
+            Err("the daemon started no session".into())
+        );
+        assert!(pr_session_reply(Ok(ServerMsg::Ok)).is_err());
     }
 
     #[test]

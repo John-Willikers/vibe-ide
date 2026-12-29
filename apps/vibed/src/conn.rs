@@ -541,6 +541,18 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::ImportGithubProject { repo, name, trust } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // Minutes of `gh repo clone`, with progress pushed meanwhile.
+                self.tasks.spawn(async move {
+                    let progress = out.clone();
+                    let reply =
+                        blocking(move || import_github(&st, &progress, &repo, name, trust)).await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::DraftScheduleFromText { text, project_hint } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();
@@ -724,6 +736,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             }
             ServerMsg::ProjectOpened(p)
         }
+        ClientMsg::ListGithubRepos { query } => ServerMsg::GithubRepos {
+            repos: crate::import_github::list(state, query.as_deref())?,
+        },
         ClientMsg::OpenProject { project_id } => {
             let mut p = projects.open(&project_id)?;
             p.active_sessions = sessions.active_count(&p.id);
@@ -853,6 +868,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::MergePr { session_id, method } => {
             ServerMsg::MergeResult(merge::merge_pr(state, &session_id, method)?)
         }
+        ClientMsg::PullSessionBranch { session_id } => {
+            ServerMsg::MergeResult(merge::pull_session_branch(state, &session_id)?)
+        }
         ClientMsg::ListArchived { project_id } => {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
         }
@@ -909,6 +927,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 ));
             }
             projects.set_default_agent(&project_id, agent.as_deref())?;
+            ServerMsg::Ok
+        }
+        ClientMsg::SetProjectShareTranscripts { project_id, share } => {
+            projects.set_share_transcripts(&project_id, share)?;
             ServerMsg::Ok
         }
         ClientMsg::PermissionReply {
@@ -1223,6 +1245,29 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 refresh,
             )))
         }
+        ClientMsg::ListPullRequests {
+            project_id,
+            refresh,
+        } => ServerMsg::PullRequests {
+            prs: crate::pull_requests::list(state, &project_id, refresh)?,
+            project_id,
+        },
+        ClientMsg::StartPrSession {
+            project_id,
+            number,
+            agent,
+            chat,
+            transcript,
+            transcript_session,
+        } => ServerMsg::Sessions(crate::pull_requests::start(
+            state,
+            &project_id,
+            number,
+            agent,
+            chat,
+            transcript,
+            transcript_session,
+        )?),
         ClientMsg::CreateGitHubRepo {
             project_id,
             name,
@@ -1524,6 +1569,42 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ));
         }
     })
+}
+
+/// `ClientMsg::ImportGithubProject` (blocking): clone into the projects
+/// root, pushing `ImportProgress` to `out`, then register and open it.
+fn import_github(state: &State, out: &Out, repo: &str, name: Option<String>, trust: bool) -> Reply {
+    use vibe_proto::github_repo::{default_folder_name, parse_github_repo};
+    let full = parse_github_repo(repo).map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+    let name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| default_folder_name(&full));
+    let dest = state.projects.new_project_path(&name)?;
+    crate::import_github::clone_repo(state, &full, &dest, &mut |line| {
+        // Progress is best effort: never hold the clone up for a slow
+        // client.
+        let _ = out.0.try_send(Frame::Control(Envelope {
+            channel: GLOBAL_CHANNEL,
+            req_id: None,
+            msg: Message::Server(ServerMsg::ImportProgress {
+                repo: full.clone(),
+                line: line.to_string(),
+            }),
+        }));
+    })?;
+    let p = match state.projects.register_cloned(&name) {
+        Ok(p) => p,
+        Err(e) => {
+            // We just made this folder: don't leave it half usable.
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(e.into());
+        }
+    };
+    if trust {
+        trust_project(state, &p.path);
+    }
+    Ok(ServerMsg::ProjectOpened(p))
 }
 
 /// Mark a project trusted for Claude Code (see

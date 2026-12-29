@@ -239,6 +239,15 @@ pub enum ClientMsg {
         session_id: String,
         method: PrMergeMethod,
     },
+    /// Bring in what others pushed to the session's branch on `origin`
+    /// ([`MergePreview::behind_remote`]): `git pull --ff-only`, or
+    /// `git pull --rebase` when the branches diverged and the worktree is
+    /// clean. Never forces. A rebase that stops on conflicts is left for
+    /// the agent or user to resolve (`conflicts` lists them). Replies
+    /// [`ServerMsg::MergeResult`] (`ok: false` with why, when it can't).
+    PullSessionBranch {
+        session_id: String,
+    },
     /// Sessions of `project_id` that were ended, newest first. Replies
     /// [`ServerMsg::Archived`].
     ListArchived {
@@ -1049,6 +1058,85 @@ pub enum ClientMsg {
     BrowseHost {
         path: Option<String>,
     },
+    // ---- Teammates' pull requests (protocol 53) ----
+    /// The project's open GitHub pull requests (cached; `refresh` fetches
+    /// first). Replies [`ServerMsg::PullRequests`].
+    ListPullRequests {
+        project_id: String,
+        refresh: bool,
+    },
+    /// Start a session on an open pull request's head branch: the branch
+    /// is fetched from `origin` and the worktree made on it (tracking
+    /// `origin/<head>`), the session titled with the PR's title and linked
+    /// to its closing issues, and the PR attached so a merge as PR pushes
+    /// onto it. PRs from forks are refused (`InvalidRequest`); a head
+    /// branch checked out in another worktree is a `Conflict`. `agent` and
+    /// `chat` as in [`ClientMsg::CreateSession`] /
+    /// [`ClientMsg::StartIssueSession`].
+    ///
+    /// `transcript` (protocol 57; it replaced `resume: bool`) says what
+    /// to do with a teammate's Claude conversation shared on the branch
+    /// (see [`ClientMsg::SetProjectShareTranscripts`]): the one of Claude
+    /// session `transcript_session` when given, else the newest. When it
+    /// is wanted but there is none (or it can't be read), the session
+    /// starts fresh with the reason in [`SessionInfo::warnings`]. Replies
+    /// [`ServerMsg::Sessions`] with the new session.
+    StartPrSession {
+        project_id: String,
+        number: u64,
+        agent: Option<String>,
+        chat: bool,
+        transcript: PrTranscript,
+        transcript_session: Option<String>,
+    },
+    /// Turn sharing of the project's sessions' Claude transcripts on or off
+    /// (protocol 54; off by default). While on, every PR push from Vibe
+    /// also pushes a redacted copy of the session's transcript to the
+    /// hidden ref `refs/vibe/transcripts/<branch>/<session-id>` on
+    /// `origin`. Replies `Ok`; `ListProjects` / `OpenProject` then show it
+    /// in [`ProjectInfo::share_transcripts`].
+    SetProjectShareTranscripts {
+        project_id: String,
+        share: bool,
+    },
+    // ---- Import from GitHub (protocol 55) ----
+    /// The GitHub repos the server's `gh` account can reach: its own and
+    /// its organizations', most recently updated first (cached for a few
+    /// minutes). `query`: only those whose name or description contains it
+    /// (case-insensitive). Replies [`ServerMsg::GithubRepos`]; an error
+    /// when `gh` is missing or not logged in.
+    ListGithubRepos {
+        query: Option<String>,
+    },
+    /// Clone a GitHub repo into the projects root and open it as a project.
+    /// `repo`: `owner/repo`, an `https://github.com/owner/repo(.git)` URL
+    /// or an SSH URL. `name`: the folder (and project id), validated like
+    /// [`ClientMsg::CreateProject`]'s; `None` takes the repo's name.
+    /// `trust` as for [`ClientMsg::AddExistingProject`]. While it runs, the
+    /// requesting connection gets [`ServerMsg::ImportProgress`] lines.
+    /// Replies [`ServerMsg::ProjectOpened`] once cloned; `InvalidRequest`
+    /// for input that isn't a GitHub repo, `AlreadyExists` when the folder
+    /// is taken. A failed clone leaves no folder behind.
+    ImportGithubProject {
+        repo: String,
+        name: Option<String>,
+        trust: bool,
+    },
+}
+
+/// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
+/// conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrTranscript {
+    /// Leave it: a fresh conversation, nothing looked up.
+    #[default]
+    Ignore,
+    /// Show it read-only in the chat log, under a [`ChatEvent::Divider`],
+    /// above a fresh conversation.
+    Show,
+    /// Take it over (its id and transcript, moved to the new worktree):
+    /// Claude carries on with it.
+    Resume,
 }
 
 /// One client's [`ClientMsg::ReportPresence`].
@@ -1415,6 +1503,37 @@ pub enum ServerMsg {
         /// Folders first, then by name; hidden entries included.
         entries: Vec<HostDirEntry>,
     },
+    /// Reply to [`ClientMsg::ListPullRequests`] (protocol 53).
+    PullRequests {
+        project_id: String,
+        prs: Vec<PullRequestInfo>,
+    },
+    /// Reply to [`ClientMsg::ListGithubRepos`] (protocol 55).
+    GithubRepos {
+        repos: Vec<GithubRepoInfo>,
+    },
+    /// A progress line of a running [`ClientMsg::ImportGithubProject`]
+    /// (git's own, e.g. "Receiving objects:  42% (420/1000)"). Pushed to
+    /// the connection that asked (protocol 55).
+    ImportProgress {
+        /// The canonical `owner/repo` being cloned.
+        repo: String,
+        line: String,
+    },
+}
+
+/// One repo in [`ServerMsg::GithubRepos`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubRepoInfo {
+    /// `owner/repo`.
+    pub full_name: String,
+    /// Empty when the repo has none.
+    pub description: String,
+    pub private: bool,
+    /// ISO 8601 (`2026-12-28T15:04:05Z`), as GitHub gives it; sorts as text.
+    pub updated_at: String,
+    /// `None` for an empty repo.
+    pub default_branch: Option<String>,
 }
 
 /// How many notifications a host's feed keeps.
@@ -3347,6 +3466,9 @@ pub struct ProjectInfo {
     /// Agent for this project's new sessions (see
     /// [`ClientMsg::SetProjectAgent`]); `None`: the daemon's default.
     pub default_agent: Option<String>,
+    /// PR pushes also share the session's redacted Claude transcript (see
+    /// [`ClientMsg::SetProjectShareTranscripts`], protocol 54).
+    pub share_transcripts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3564,6 +3686,31 @@ pub struct DirEntry {
     pub size: u64,
 }
 
+/// An open GitHub pull request, as [`ServerMsg::PullRequests`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestInfo {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// The author's GitHub login.
+    pub author: String,
+    /// The PR's branch.
+    pub head: String,
+    /// The branch it merges into.
+    pub base: String,
+    /// Opened from a fork (a session can't be started on it).
+    pub cross_repo: bool,
+    pub draft: bool,
+    /// ISO 8601.
+    pub updated_at: String,
+    /// Issues the PR closes when merged.
+    pub closing_issues: Vec<u64>,
+    /// The open session already on this PR, if any.
+    pub session_id: Option<String>,
+    /// A teammate shared a Claude transcript for this PR's branch.
+    pub has_transcript: bool,
+}
+
 /// One entry of a [`ServerMsg::HostDirListing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostDirEntry {
@@ -3720,6 +3867,21 @@ pub struct MergePreview {
     /// Merged before, and there is new work since: it can be merged again
     /// (`merged` is then false, and a merged PR's `pr_url` is dropped).
     pub merged_before: bool,
+    /// GitHub login of who opened the session's PR, when the session
+    /// picked up a teammate's PR (`ClientMsg::StartPrSession`).
+    #[serde(default)]
+    pub pr_author: Option<String>,
+    /// The session's PR is someone else's that it picked up (and it isn't
+    /// merged and done with): a PR push adds commits to it, never opens
+    /// one, and `MergePr` merges *their* PR.
+    #[serde(default)]
+    pub pr_adopted: bool,
+    /// Commits on `origin/<branch>` the worktree's HEAD doesn't have (the
+    /// remote branch is fetched first, best effort): a teammate pushed
+    /// since. A PR push is refused until they are pulled
+    /// ([`ClientMsg::PullSessionBranch`]).
+    #[serde(default)]
+    pub behind_remote: u32,
 }
 
 /// Uncommitted file size above which [`MergePreview::large_files`] warns.
@@ -3931,6 +4093,12 @@ pub enum ChatEvent {
         /// Its final text, as Claude summarizes it (at most 16 KiB).
         summary: String,
         usage: AgentUsage,
+    },
+    /// A labelled line across the conversation (protocol 57), e.g. above a
+    /// teammate's conversation brought into a session picked up from their
+    /// pull request ("Conversation from @alice's session, shared ...").
+    Divider {
+        text: String,
     },
 }
 

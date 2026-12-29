@@ -152,6 +152,72 @@ fn create_duplicate_is_already_exists() {
 }
 
 #[test]
+fn new_project_path_checks_like_create() {
+    let f = Fixture::new();
+    let m = f.manager();
+    assert_eq!(
+        m.new_project_path("fresh").unwrap(),
+        fs::canonicalize(f.root.path()).unwrap().join("fresh")
+    );
+    assert!(!f.root.path().join("fresh").exists(), "creates nothing");
+    m.create("taken").unwrap();
+    assert!(matches!(
+        m.new_project_path("taken"),
+        Err(CoreError::AlreadyExists(_))
+    ));
+    fs::write(f.root.path().join("file"), "x").unwrap();
+    assert!(matches!(
+        m.new_project_path("file"),
+        Err(CoreError::AlreadyExists(_))
+    ));
+    for bad in ["", ".hidden", "a/b", "-x", "ext-foo", "has space"] {
+        assert!(
+            matches!(m.new_project_path(bad), Err(CoreError::InvalidName(_))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn register_cloned_opens_the_clone() {
+    let f = Fixture::new();
+    let m = f.manager();
+    let origin = TempDir::new().unwrap();
+    let src = external_repo(origin.path(), "src");
+    let dest = m.new_project_path("cloned").unwrap();
+    let out = Command::new("git")
+        .arg("clone")
+        .arg("-q")
+        .arg(&src)
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let p = m.register_cloned("cloned").unwrap();
+    assert_eq!(p.id, "cloned");
+    assert!(!p.external);
+    assert_eq!(p.branch.as_deref(), Some("master"));
+    assert!(p.last_opened.is_some());
+    assert_eq!(ids(&m), ["cloned"]);
+
+    // Only real repos in the root.
+    assert!(matches!(
+        m.register_cloned("missing"),
+        Err(CoreError::NotFound(_))
+    ));
+    fs::create_dir(f.root.path().join("plain")).unwrap();
+    assert!(matches!(
+        m.register_cloned("plain"),
+        Err(CoreError::NotAGitRepo(_))
+    ));
+    assert!(matches!(
+        m.register_cloned("../x"),
+        Err(CoreError::InvalidName(_))
+    ));
+}
+
+#[test]
 fn list_ignores_hidden_dirs_files_and_worktrees() {
     let f = Fixture::new();
     let m = f.manager();
@@ -434,6 +500,39 @@ fn registry_written_atomically_without_leftovers() {
         serde_json::from_str(&fs::read_to_string(f.registry_path()).unwrap()).unwrap();
     assert!(v["external"].as_array().unwrap().is_empty());
     assert!(v["last_opened"]["p"].as_i64().is_some());
+}
+
+#[test]
+fn share_transcripts_is_off_by_default_and_persisted() {
+    let f = Fixture::new();
+    let m = f.manager();
+    let p = m.create("p").unwrap();
+    assert!(!p.share_transcripts);
+    assert!(!m.share_transcripts("p"));
+    assert!(
+        m.set_share_transcripts("p", true)
+            .unwrap()
+            .share_transcripts
+    );
+    assert!(m.get("p").unwrap().share_transcripts);
+    assert!(m.list().unwrap()[0].share_transcripts);
+
+    // Survives a restart; off again removes it from the file.
+    let m = f.manager();
+    assert!(m.share_transcripts("p"));
+    assert!(m.open("p").unwrap().share_transcripts);
+    assert!(
+        !m.set_share_transcripts("p", false)
+            .unwrap()
+            .share_transcripts
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(f.registry_path()).unwrap()).unwrap();
+    assert!(v.get("share_transcripts").is_none(), "{v}");
+    assert!(matches!(
+        m.set_share_transcripts("nope", true),
+        Err(CoreError::NotFound(_))
+    ));
 }
 
 #[test]

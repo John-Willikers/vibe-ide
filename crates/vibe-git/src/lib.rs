@@ -68,6 +68,14 @@ pub enum GitError {
     InvalidRef(String),
     #[error("{command} timed out after {}s", .after.as_secs())]
     TimedOut { command: String, after: Duration },
+    /// The branch is already checked out in another worktree (or the main
+    /// checkout) at `worktree`.
+    #[error("branch {branch} is checked out in {}", .worktree.display())]
+    BranchCheckedOut { branch: String, worktree: PathBuf },
+    /// A local branch has commits the remote branch doesn't, and the
+    /// remote has commits it doesn't: it can't be fast-forwarded.
+    #[error("local branch {branch} has diverged from {remote_ref}")]
+    BranchDiverged { branch: String, remote_ref: String },
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -99,6 +107,25 @@ pub trait GitBackend: Send + Sync {
         branch: &str,
         base: &str,
     ) -> Result<()>;
+    /// New worktree at absolute `worktree_path` on `branch`, tracking the
+    /// remote-tracking ref `remote_ref` (e.g. `origin/feature`, fetched
+    /// first by the caller). Without a local `branch` it is created at
+    /// `remote_ref` (`git worktree add --track -b`). An existing local
+    /// branch is fast-forwarded to `remote_ref` (kept as it is when it is
+    /// already ahead) and used; its upstream is set to `remote_ref`. A
+    /// branch checked out somewhere is [`GitError::BranchCheckedOut`], one
+    /// that diverged is [`GitError::BranchDiverged`]. Parent directories
+    /// are created.
+    fn create_worktree_tracking(
+        &self,
+        repo: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        remote_ref: &str,
+    ) -> Result<()>;
+    /// Where `branch` is checked out (a linked worktree or the main
+    /// checkout), if anywhere.
+    fn branch_worktree(&self, repo: &Path, branch: &str) -> Result<Option<PathBuf>>;
     /// Remove a worktree, prune stale worktree metadata, then optionally
     /// delete its branch (`-D` if `force`, else `-d`). Without `force`, an
     /// unmerged branch is refused up front ([`GitError::BranchNotMerged`])
@@ -190,6 +217,13 @@ pub trait GitBackend: Send + Sync {
     /// `git pull --ff-only <remote> <branch>` in `repo`, with a timeout like
     /// [`push_branch`](Self::push_branch).
     fn pull_ff(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
+    /// `git pull --rebase <remote> <branch>` in `dir` (identity fallback
+    /// applied, no autostash), with a timeout like
+    /// [`push_branch`](Self::push_branch). Never forces anything: local
+    /// commits are replayed on top of the remote branch. When the rebase
+    /// stops on conflicts it's left in progress for the user to resolve
+    /// (or abort), and the error is [`GitError::Conflicts`].
+    fn pull_rebase(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
     /// `git fetch <remote> <branch>` (updates `<remote>/<branch>`), with a
     /// timeout like [`push_branch`](Self::push_branch).
     fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()>;
@@ -200,6 +234,65 @@ pub trait GitBackend: Send + Sync {
     /// merged (into the checkout's HEAD, or its upstream). `Ok(true)` if it
     /// was deleted or didn't exist.
     fn delete_branch_if_merged(&self, repo: &Path, branch: &str) -> Result<bool>;
+    /// Write `files` (`/`-separated paths relative to the tree's root) as
+    /// blobs and trees into `repo`'s object database and commit that tree
+    /// (on `parent` when given, the repo's identity, the Vibe IDE fallback
+    /// only if unset). No index, worktree or ref is touched; returns the
+    /// commit's oid. Paths with empty, `.`, `..` or `.git` parts are
+    /// refused ([`GitError::InvalidRef`]).
+    fn write_commit(
+        &self,
+        repo: &Path,
+        files: &[(String, Vec<u8>)],
+        parent: Option<&str>,
+        message: &str,
+    ) -> Result<String>;
+    /// Point the local ref `refname` (a full `refs/...` name) at `commit`.
+    fn update_ref(&self, dir: &Path, refname: &str, commit: &str) -> Result<()>;
+    /// `git push <remote> <commit>:<refname>`: a fast-forward only (never
+    /// forced), with a timeout like [`push_branch`](Self::push_branch).
+    fn push_ref(
+        &self,
+        dir: &Path,
+        remote: &str,
+        commit: &str,
+        refname: &str,
+        timeout: Duration,
+    ) -> Result<()>;
+    /// The refs on `remote` right under `prefix` (`refs/a/b` lists
+    /// `refs/a/b/x`, not `refs/a/b/x/y`), as `(refname, oid)` sorted by
+    /// name, with a timeout like [`push_branch`](Self::push_branch).
+    fn ls_remote_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>>;
+    /// Like [`ls_remote_refs`](Self::ls_remote_refs), but every ref under
+    /// `prefix`, however deep (`refs/a/b` lists `refs/a/b/x/y` too).
+    fn ls_remote_refs_deep(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>>;
+    /// The names of the files (blobs) right in the folder `path` at `rev`
+    /// (`""` for the root), sorted; empty when `rev` has no such folder.
+    /// Errors if `rev` doesn't exist.
+    fn files_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Vec<String>>;
+    /// Fetch every ref under `prefix` on `remote` into the same names
+    /// under `local_prefix` (forced: a local mirror), with a timeout like
+    /// [`push_branch`](Self::push_branch). Nothing under `prefix` is fine.
+    fn fetch_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        local_prefix: &str,
+        timeout: Duration,
+    ) -> Result<()>;
 }
 
 /// A file's contents at some revision, see [`GitBackend::file_at_limited`].
@@ -798,6 +891,119 @@ impl GitBackend for CliGit {
         Ok(())
     }
 
+    fn create_worktree_tracking(
+        &self,
+        repo: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        remote_ref: &str,
+    ) -> Result<()> {
+        if !worktree_path.is_absolute() {
+            return Err(GitError::RelativePath(worktree_path.to_path_buf()));
+        }
+        check_ref(branch)?;
+        check_ref(remote_ref)?;
+        let remote_full = format!("refs/remotes/{remote_ref}");
+        let peeled = format!("{remote_full}^{{commit}}");
+        let verify = run_raw(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &peeled,
+            ],
+        )?;
+        if !verify.status.success() {
+            return Err(GitError::InvalidRef(remote_ref.to_string()));
+        }
+        let remote_oid = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+        if let Some(parent) = worktree_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !branch_exists(repo, branch)? {
+            let args: [&OsStr; 8] = [
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "-q".as_ref(),
+                "--track".as_ref(),
+                "-b".as_ref(),
+                branch.as_ref(),
+                worktree_path.as_os_str(),
+                remote_full.as_ref(),
+            ];
+            run(repo, &args)?;
+            return Ok(());
+        }
+        if let Some(worktree) = self.branch_worktree(repo, branch)? {
+            return Err(GitError::BranchCheckedOut {
+                branch: branch.to_string(),
+                worktree,
+            });
+        }
+        let local_full = format!("refs/heads/{branch}");
+        let is_ancestor = |a: &str, b: &str| -> Result<bool> {
+            let args = ["merge-base", "--is-ancestor", a, b];
+            let out = run_raw(repo, &args)?;
+            match out.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err(command_error(repo, &args, &out)),
+            }
+        };
+        if is_ancestor(&local_full, &remote_oid)? {
+            // Fast-forward (a no-op when they're equal). It isn't checked
+            // out anywhere (checked above), so moving the ref is safe.
+            run(
+                repo,
+                &[
+                    "update-ref",
+                    "-m",
+                    "vibe: fast-forward",
+                    &local_full,
+                    &remote_oid,
+                ],
+            )?;
+        } else if !is_ancestor(&remote_oid, &local_full)? {
+            return Err(GitError::BranchDiverged {
+                branch: branch.to_string(),
+                remote_ref: remote_ref.to_string(),
+            });
+        }
+        let args: [&OsStr; 5] = [
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "-q".as_ref(),
+            worktree_path.as_os_str(),
+            branch.as_ref(),
+        ];
+        run(repo, &args)?;
+        let upstream = format!("--set-upstream-to={remote_ref}");
+        run(repo, &["branch", "-q", &upstream, "--", branch])?;
+        Ok(())
+    }
+
+    fn branch_worktree(&self, repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+        check_ref(branch)?;
+        let want = format!("branch refs/heads/{branch}");
+        let list = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+        let mut current: Option<&str> = None;
+        let lines = split_z(&list);
+        for line in &lines {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                current = Some(p);
+            } else if *line == want {
+                // A registered worktree whose folder is gone (pruned later)
+                // doesn't hold the branch for our purposes.
+                if let Some(p) = current.filter(|p| Path::new(p).exists()) {
+                    return Ok(Some(PathBuf::from(p)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn remove_worktree(
         &self,
         repo: &Path,
@@ -1330,6 +1536,27 @@ impl GitBackend for CliGit {
         run_network(repo, &args, timeout)
     }
 
+    fn pull_rebase(&self, dir: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(branch)?;
+        let mut args = identity_fallback_args(dir)?;
+        args.extend(
+            ["pull", "-q", "--rebase", "--no-autostash", remote, branch].map(str::to_string),
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_network(dir, &args, timeout) {
+            Err(e @ GitError::Command { .. }) => {
+                let conflicts = unmerged_paths(dir).unwrap_or_default();
+                Err(if conflicts.is_empty() {
+                    e
+                } else {
+                    GitError::Conflicts(conflicts)
+                })
+            }
+            other => other,
+        }
+    }
+
     fn fetch(&self, repo: &Path, remote: &str, branch: &str, timeout: Duration) -> Result<()> {
         check_ref(remote)?;
         check_ref(branch)?;
@@ -1352,16 +1579,256 @@ impl GitBackend for CliGit {
             .status
             .success())
     }
+
+    fn write_commit(
+        &self,
+        repo: &Path,
+        files: &[(String, Vec<u8>)],
+        parent: Option<&str>,
+        message: &str,
+    ) -> Result<String> {
+        if let Some(p) = parent {
+            check_ref(p)?;
+        }
+        let mut root = TreeNode::default();
+        for (path, bytes) in files {
+            root.insert(path, path, bytes)?;
+        }
+        let tree = root.write(repo)?;
+        let mut args = identity_fallback_args(repo)?;
+        args.extend(["commit-tree".to_string(), tree]);
+        if let Some(p) = parent {
+            args.extend(["-p".to_string(), p.to_string()]);
+        }
+        args.extend(["-m".to_string(), message.to_string()]);
+        let out = run_raw(repo, &args)?;
+        if !out.status.success() {
+            return Err(command_error(repo, &args, &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn update_ref(&self, dir: &Path, refname: &str, commit: &str) -> Result<()> {
+        check_full_ref(refname)?;
+        check_ref(commit)?;
+        run(dir, &["update-ref", refname, commit])?;
+        Ok(())
+    }
+
+    fn push_ref(
+        &self,
+        dir: &Path,
+        remote: &str,
+        commit: &str,
+        refname: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        check_ref(remote)?;
+        check_ref(commit)?;
+        check_full_ref(refname)?;
+        let refspec = format!("{commit}:{refname}");
+        run_network(dir, &["push", "--porcelain", remote, &refspec], timeout)
+    }
+
+    fn ls_remote_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        let pattern = format!("{prefix}/*");
+        let args = ["ls-remote", "--refs", remote, pattern.as_str()];
+        let out = run_network_output(dir, &args, timeout)?;
+        let mut refs: Vec<(String, String)> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let (oid, name) = l.split_once('\t')?;
+                let rest = name.strip_prefix(prefix)?.strip_prefix('/')?;
+                (!rest.is_empty() && !rest.contains('/'))
+                    .then(|| (name.to_string(), oid.to_string()))
+            })
+            .collect();
+        refs.sort();
+        Ok(refs)
+    }
+
+    fn fetch_refs(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        local_prefix: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        let local_prefix = local_prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        check_full_ref(local_prefix)?;
+        let refspec = format!("+{prefix}/*:{local_prefix}/*");
+        let args = ["fetch", "-q", "--no-tags", remote, refspec.as_str()];
+        run_network(dir, &args, timeout)
+    }
+
+    fn ls_remote_refs_deep(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        // ls-remote's glob `*` matches across `/`.
+        let pattern = format!("{prefix}/*");
+        let args = ["ls-remote", "--refs", remote, pattern.as_str()];
+        let out = run_network_output(dir, &args, timeout)?;
+        let mut refs: Vec<(String, String)> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let (oid, name) = l.split_once('\t')?;
+                let rest = name.strip_prefix(prefix)?.strip_prefix('/')?;
+                (!rest.is_empty()).then(|| (name.to_string(), oid.to_string()))
+            })
+            .collect();
+        refs.sort();
+        Ok(refs)
+    }
+
+    fn files_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Vec<String>> {
+        check_ref(rev)?;
+        let path = path.trim_matches('/');
+        let object = if path.is_empty() {
+            format!("{rev}^{{tree}}")
+        } else {
+            format!("{rev}:{path}")
+        };
+        let args = ["ls-tree", "-z", object.as_str()];
+        let out = run_raw(dir, &args)?;
+        if !out.status.success() {
+            // A missing folder is no files; a missing rev is an error.
+            if self.file_at_rev_ok(dir, rev)? {
+                return Ok(Vec::new());
+            }
+            return Err(command_error(dir, &args, &out));
+        }
+        // `<mode> SP <type> SP <oid> TAB <name>` NUL ...
+        let mut names: Vec<String> = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|entry| {
+                let entry = std::str::from_utf8(entry).ok()?;
+                let (head, name) = entry.split_once('\t')?;
+                (head.split(' ').nth(1) == Some("blob")).then(|| name.to_string())
+            })
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+}
+
+/// A full ref name (`refs/...`) git accepts, with no glob or refspec
+/// characters in it.
+fn check_full_ref(r: &str) -> Result<()> {
+    check_ref(r)?;
+    let bad = !r.starts_with("refs/")
+        || r.contains("..")
+        || r.contains("//")
+        || r.contains("@{")
+        || r.ends_with('/')
+        || r.ends_with(".lock")
+        || r.chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'));
+    if bad {
+        return Err(GitError::InvalidRef(r.to_string()));
+    }
+    Ok(())
+}
+
+/// A tree being built by [`GitBackend::write_commit`].
+#[derive(Default)]
+struct TreeNode<'a> {
+    blobs: Vec<(&'a str, &'a [u8])>,
+    dirs: Vec<(&'a str, TreeNode<'a>)>,
+}
+
+impl<'a> TreeNode<'a> {
+    /// Add the file at `rest` (`full`: the whole path, for errors).
+    fn insert(&mut self, full: &str, rest: &'a str, bytes: &'a [u8]) -> Result<()> {
+        let invalid = || GitError::InvalidRef(full.to_string());
+        let (name, below) = match rest.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.eq_ignore_ascii_case(".git")
+            || name.contains(['\0', '\\'])
+        {
+            return Err(invalid());
+        }
+        let is_blob = self.blobs.iter().any(|(n, _)| *n == name);
+        let dir = self.dirs.iter().position(|(n, _)| *n == name);
+        match below {
+            None if is_blob || dir.is_some() => Err(invalid()),
+            None => {
+                self.blobs.push((name, bytes));
+                Ok(())
+            }
+            Some(_) if is_blob => Err(invalid()),
+            Some(below) => {
+                let ix = dir.unwrap_or_else(|| {
+                    self.dirs.push((name, TreeNode::default()));
+                    self.dirs.len() - 1
+                });
+                self.dirs[ix].1.insert(full, below, bytes)
+            }
+        }
+    }
+
+    /// Hash the blobs, write the subtrees and then this tree; its oid.
+    fn write(&self, repo: &Path) -> Result<String> {
+        let mut listing = Vec::new();
+        for (name, bytes) in &self.blobs {
+            let oid = write_object(repo, &["hash-object", "-w", "--stdin"], bytes)?;
+            listing.extend_from_slice(format!("100644 blob {oid}\t{name}\0").as_bytes());
+        }
+        for (name, node) in &self.dirs {
+            let oid = node.write(repo)?;
+            listing.extend_from_slice(format!("040000 tree {oid}\t{name}\0").as_bytes());
+        }
+        write_object(repo, &["mktree", "-z"], &listing)
+    }
+}
+
+/// Run a git command that reads `stdin` and prints one oid.
+fn write_object(repo: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
+    let out = run_with_stdin(repo, args, stdin, &[])?;
+    if !out.status.success() {
+        return Err(command_error(repo, args, &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// A network git command: no ssh prompts, killed after `timeout`.
 fn run_network(dir: &Path, args: &[&str], timeout: Duration) -> Result<()> {
+    run_network_output(dir, args, timeout).map(|_| ())
+}
+
+/// [`run_network`], returning stdout.
+fn run_network_output(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let mut cmd = git_cmd(dir, args);
     for (k, v) in no_prompt_ssh(dir) {
         cmd.env(k, v);
     }
     match output_with_timeout(cmd, timeout) {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => Ok(out.stdout),
         Ok(out) => Err(command_error(dir, args, &out)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(GitError::TimedOut {
             command: format!("git {}", args.join(" ")),
