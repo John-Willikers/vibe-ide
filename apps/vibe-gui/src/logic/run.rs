@@ -110,6 +110,46 @@ pub fn takes_input(run: &RunInfo) -> bool {
     run.phase == RunPhase::Running
 }
 
+/// The line above the log about where keys go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeysHint {
+    /// The log has focus: keys go to the program.
+    Typing(String),
+    /// The program takes keys once the log is clicked.
+    Click(String),
+    /// Nobody reads keys (the run ended, or a program launched here).
+    Closed(String),
+}
+
+impl KeysHint {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Typing(t) | Self::Click(t) | Self::Closed(t) => t,
+        }
+    }
+}
+
+/// The hint for the daemon's log of `run` (`focused`: the log has focus).
+pub fn keys_hint(run: &RunInfo, focused: bool) -> KeysHint {
+    let t = &run.target;
+    if !takes_input(run) {
+        return KeysHint::Closed(format!("{t} isn't running: the log is not accepting input"));
+    }
+    if focused {
+        KeysHint::Typing(format!("Keys go to {t}; click outside the log to leave"))
+    } else {
+        KeysHint::Click(format!("Click the log to type into {t}"))
+    }
+}
+
+/// The hint for a client run's output (the program launched here).
+pub fn client_keys_hint(run: &RunInfo) -> KeysHint {
+    KeysHint::Closed(format!(
+        "Output of {} on this computer: not accepting input",
+        run.target
+    ))
+}
+
 /// Why host targets can't run over this connection: they'd start on the
 /// daemon's machine, where nobody sees them.
 pub const HOST_TARGET_REMOTE: &str = "Runs on the daemon's machine (run_on = \"host\"), so it's only offered when Vibe IDE is connected to a daemon on this computer.";
@@ -520,6 +560,30 @@ mod tests {
         ] {
             assert!(!takes_input(&run(p, RunPlace::Server)));
         }
+    }
+
+    #[test]
+    fn the_keys_hint_says_where_keys_go() {
+        let r = run(RunPhase::Running, RunPlace::Host);
+        assert_eq!(
+            keys_hint(&r, true),
+            KeysHint::Typing("Keys go to web; click outside the log to leave".into())
+        );
+        assert_eq!(
+            keys_hint(&r, false),
+            KeysHint::Click("Click the log to type into web".into())
+        );
+        let done = run(RunPhase::Stopped, RunPlace::Host);
+        assert!(matches!(keys_hint(&done, true), KeysHint::Closed(_)));
+        assert!(
+            keys_hint(&done, false)
+                .text()
+                .contains("not accepting input")
+        );
+        let c = run(RunPhase::Ready, RunPlace::Client);
+        assert!(
+            matches!(client_keys_hint(&c), KeysHint::Closed(t) if t.contains("not accepting input"))
+        );
     }
 
     #[test]

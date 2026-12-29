@@ -973,11 +973,50 @@ impl RunView {
     }
 }
 
+impl RunView {
+    /// Where keys go, above the log (`None` while nothing is shown).
+    fn render_keys_hint(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let run = self.run.as_ref()?;
+        let hint = if self.showing_client_log() {
+            logic::client_keys_hint(run)
+        } else {
+            let (_, view) = self.server_log.as_ref()?;
+            let focused = view.read(cx).focus_handle().is_focused(window);
+            logic::keys_hint(run, focused)
+        };
+        let theme = cx.theme();
+        let (icon, color) = match &hint {
+            logic::KeysHint::Typing(_) => (Lucide::Keyboard, theme.primary),
+            logic::KeysHint::Click(_) => (Lucide::MousePointerClick, theme.muted_foreground),
+            logic::KeysHint::Closed(_) => (Lucide::KeyboardOff, theme.muted_foreground),
+        };
+        Some(
+            h_flex()
+                .id("run-keys-hint")
+                .flex_shrink_0()
+                .px_3()
+                .py_0p5()
+                .gap_1p5()
+                .text_xs()
+                .text_color(color)
+                .border_b_1()
+                .border_color(theme.border)
+                .when(matches!(hint, logic::KeysHint::Typing(_)), |el| {
+                    el.bg(theme.primary.opacity(0.08))
+                })
+                .child(Icon::new(icon).xsmall())
+                .child(div().truncate().child(hint.text().to_string()))
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for RunView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_log_focus(window, cx);
         let toolbar = self.render_toolbar(cx);
         let details = self.render_details(cx);
+        let keys_hint = self.render_keys_hint(window, cx);
         let theme = cx.theme();
         let log: AnyElement = if self.showing_client_log() {
             self.client_log.clone().into_any_element()
@@ -998,6 +1037,7 @@ impl Render for RunView {
             .size_full()
             .child(toolbar)
             .children(details)
+            .children(keys_hint)
             .child(div().flex_1().min_h_0().child(log))
     }
 }
