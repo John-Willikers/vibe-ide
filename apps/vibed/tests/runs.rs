@@ -18,11 +18,13 @@ use vibe_transport::{Client, ClientEvent, Events, TransportError};
 const T: Duration = Duration::from_secs(15);
 
 /// A fake `docker`: logs its argv; `run` cds to the `/work` mount and
-/// runs the trailing `sh -c CMD`; everything else succeeds quietly
+/// runs the trailing `sh -c CMD`; `ps` lists a container while the file
+/// `container-up` exists next to it; everything else succeeds quietly
 /// (`image inspect` fails, as for an uncached image).
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/docker.log"
 case "$1" in
+  ps) [ -f "$(dirname "$0")/container-up" ] && echo c0ffee; exit 0 ;;
   run)
     shift
     work=""
@@ -485,6 +487,39 @@ async fn a_missing_artifact_fails_with_a_note() {
     let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
     assert_eq!(done.phase, RunPhase::Failed { code: None });
     assert!(done.note.unwrap().contains("dist/nope.exe"));
+    d.shutdown().await;
+}
+
+/// The run's phase as `ListRuns` reports it.
+async fn phase_of(c: &Client, run_id: &str) -> RunPhase {
+    let ServerMsg::Runs(all) = c.request(ClientMsg::ListRuns).await.unwrap() else {
+        panic!()
+    };
+    all.into_iter().find(|r| r.id == run_id).unwrap().phase
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_outliving_its_docker_client_keeps_the_run_running() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"t\"\nrun = \"echo client-going; exit 3\"\n",
+    );
+    let up = d.tmp.path().join("bin/container-up");
+    let run = start(&c, &sid, "t").await;
+    // Up before the client exits (the launch's own `docker` calls come
+    // first, and they see no container either way).
+    std::fs::write(&up, "").unwrap();
+    read_log_until(&c, &mut ev, &run.id, "client-going").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(phase_of(&c, &run.id).await, RunPhase::Running);
+
+    // The container goes: the run settles from the client's code.
+    std::fs::remove_file(&up).unwrap();
+    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(done.phase, RunPhase::Failed { code: Some(3) });
     d.shutdown().await;
 }
 

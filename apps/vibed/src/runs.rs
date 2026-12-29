@@ -81,6 +81,9 @@ const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ARTIFACT: u64 = 4 << 30;
 /// Where installed plugins live, under the state dir.
 const PLUGINS_DIR: &str = "plugins";
+/// How often a run whose `docker run` client exited checks whether its
+/// container is gone.
+const CONTAINER_POLL: Duration = Duration::from_secs(1);
 /// Finished run terminals kept (for their logs), daemon-wide.
 const KEEP_FINISHED_RUNS: usize = 64;
 
@@ -884,18 +887,66 @@ impl Runs {
     /// [`ToolSpec::hold_while_tree`]): the run stays `Running`, noting it.
     /// The terminal exited (its whole process tree is gone): settle the
     /// run's phase.
-    fn on_terminal(&self, t: ToolTerminal) {
+    fn on_terminal(self: &Arc<Self>, t: ToolTerminal) {
         let SessionStatus::Exited { code } = t.status else {
             if let Ok(Some(code)) = self.terms.root_exit(&t.id) {
                 self.on_launcher_exit(&t.id, code);
             }
             return;
         };
+        // A container run whose `docker run` client went while the
+        // container is still up stays Running until the container is gone.
+        let container = {
+            let table = self.table();
+            table
+                .values()
+                .find(|e| e.info.id == t.id && e.info.phase == RunPhase::Running && !e.stopping)
+                .and_then(|e| e.container().map(str::to_string))
+        };
+        if let Some(name) = container
+            && self.container_up(&name) == Some(true)
+        {
+            eprintln!(
+                "vibed: run {}: its docker client exited ({code:?}) but container {name} is still up",
+                t.id
+            );
+            self.on_launcher_exit(&t.id, code);
+            let me = Arc::downgrade(self);
+            let id = t.id.clone();
+            let spawned = std::thread::Builder::new()
+                .name("vibed-run-container".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(CONTAINER_POLL);
+                        let Some(me) = me.upgrade() else { return };
+                        let watching = me
+                            .table()
+                            .values()
+                            .any(|e| e.info.id == id && e.info.phase == RunPhase::Running);
+                        if !watching {
+                            return;
+                        }
+                        if me.container_up(&name) != Some(true) {
+                            me.settle(&id, code);
+                            return;
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        self.settle(&t.id, code);
+    }
+
+    /// Run `id`'s terminal exited with `code` and nothing of it runs any
+    /// more: settle its phase.
+    fn settle(&self, id: &str, code: Option<i32>) {
         // A built client target: copy its artifacts out first, without
         // holding the table (they can be large).
         let pending = {
             let table = self.table();
-            let Some(e) = table.values().find(|e| e.info.id == t.id) else {
+            let Some(e) = table.values().find(|e| e.info.id == id) else {
                 return;
             };
             if e.info.phase != RunPhase::Running {
@@ -910,10 +961,10 @@ impl Runs {
             })
         };
         let snap = pending.map(|(artifacts, worktree, cache)| {
-            snapshot(&t.id, &artifacts, &worktree, &cache, &self.opts.root)
+            snapshot(id, &artifacts, &worktree, &cache, &self.opts.root)
         });
         let mut table = self.table();
-        let Some(e) = table.values_mut().find(|e| e.info.id == t.id) else {
+        let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
             return;
         };
         if e.info.phase != RunPhase::Running {
@@ -939,7 +990,7 @@ impl Runs {
         };
         eprintln!(
             "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}{}",
-            t.id,
+            id,
             if e.launcher_exit.is_some() {
                 " (its program outlived the launcher, now gone too)"
             } else {
@@ -958,7 +1009,7 @@ impl Runs {
                 .join(", "),
         );
         if let Some(n) = &e.info.note {
-            eprintln!("vibed: run {}: {n}", t.id);
+            eprintln!("vibed: run {}: {n}", id);
         }
         e.info.phase = ended;
         self.publish(&e.info);
