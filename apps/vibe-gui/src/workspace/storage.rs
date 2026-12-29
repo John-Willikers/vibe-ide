@@ -52,8 +52,13 @@ impl Workspace {
     }
 
     fn on_storage_action(&mut self, action: StorageAction, cx: &mut Context<Self>) {
-        // Only offered once `rules::AVAILABLE` says the action is built;
-        // its handler goes here then.
+        // Only offered once `rules::AVAILABLE` says the action is built.
+        match action {
+            // HOOK(#191): open the Dev Drive wizard here.
+            StorageAction::CreateDevDrive => {}
+            // HOOK(#192): start the Move to… action for `self.project` here.
+            StorageAction::MoveProject => {}
+        }
         self.toast_later(format!("{} isn't in this build.", action.label()), cx);
     }
 

@@ -110,7 +110,11 @@ pub struct Available {
 }
 
 /// What this build offers: neither the Dev Drive wizard nor Move project
-/// is built yet, so the notice is text only. Flip these when they land.
+/// is built yet, so the notice is text only.
+///
+/// HOOK(#191, #192): when the Dev Drive wizard (#191) / Move project (#192)
+/// merge, flip their flag here and open them from
+/// `Workspace::on_storage_action` (workspace/storage.rs).
 pub const AVAILABLE: Available = Available {
     dev_drive_wizard: false,
     move_project: false,
