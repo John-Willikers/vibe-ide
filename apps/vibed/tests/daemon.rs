@@ -3400,6 +3400,14 @@ async fn picked_up_pr_resumes_or_shows_the_teammates_conversation() {
     let theirs = "abcdef01-2345-6789-abcd-ef0123456789";
     let their_cwd = "~/work/app/.worktrees/abc";
     share_as_teammate(tmp, &bare, "feature/thing", theirs, their_cwd);
+    std::fs::write(
+        tmp.join("pr-list.json"),
+        format!("[{},{}]", pr(42, "feature/thing"), pr(44, "feature/quiet")),
+    )
+    .unwrap();
+    let prs = list_prs(&c, "demo", true).await;
+    let shared: Vec<_> = prs.iter().map(|p| (p.number, p.has_transcript)).collect();
+    assert_eq!(shared, [(42, true), (44, false)]);
 
     // Resume: the session is theirs, started with --resume.
     let info = start_pr_session(&c, start_pr_with(42, PrTranscript::Resume)).await;

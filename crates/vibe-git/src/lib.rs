@@ -262,6 +262,15 @@ pub trait GitBackend: Send + Sync {
         prefix: &str,
         timeout: Duration,
     ) -> Result<Vec<(String, String)>>;
+    /// Like [`ls_remote_refs`](Self::ls_remote_refs), but every ref under
+    /// `prefix`, however deep (`refs/a/b` lists `refs/a/b/x/y` too).
+    fn ls_remote_refs_deep(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>>;
     /// The names of the files (blobs) right in the folder `path` at `rev`
     /// (`""` for the root), sorted; empty when `rev` has no such folder.
     /// Errors if `rev` doesn't exist.
@@ -1635,6 +1644,32 @@ impl GitBackend for CliGit {
         let refspec = format!("+{prefix}/*:{local_prefix}/*");
         let args = ["fetch", "-q", "--no-tags", remote, refspec.as_str()];
         run_network(dir, &args, timeout)
+    }
+
+    fn ls_remote_refs_deep(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        // ls-remote's glob `*` matches across `/`.
+        let pattern = format!("{prefix}/*");
+        let args = ["ls-remote", "--refs", remote, pattern.as_str()];
+        let out = run_network_output(dir, &args, timeout)?;
+        let mut refs: Vec<(String, String)> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let (oid, name) = l.split_once('\t')?;
+                let rest = name.strip_prefix(prefix)?.strip_prefix('/')?;
+                (!rest.is_empty()).then(|| (name.to_string(), oid.to_string()))
+            })
+            .collect();
+        refs.sort();
+        Ok(refs)
     }
 
     fn files_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Vec<String>> {

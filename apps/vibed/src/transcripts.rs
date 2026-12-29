@@ -264,6 +264,25 @@ pub fn shared_transcripts(
     shared_transcripts_with(&CliGit, repo, crate::merge::REMOTE, branch, NETWORK_TIMEOUT)
 }
 
+/// The branches with at least one transcript shared on `remote`: one
+/// `git ls-remote` of everything under `refs/vibe/transcripts/`.
+pub(crate) fn shared_branches(
+    git: &impl GitBackend,
+    repo: &Path,
+    remote: &str,
+    timeout: Duration,
+) -> Result<std::collections::HashSet<String>, GitError> {
+    let refs = git.ls_remote_refs_deep(repo, remote, REF_PREFIX, timeout)?;
+    Ok(refs
+        .iter()
+        .filter_map(|(name, _)| {
+            let rest = name.strip_prefix(REF_PREFIX)?.strip_prefix('/')?;
+            let (branch, _id) = rest.rsplit_once('/')?;
+            Some(branch.to_string())
+        })
+        .collect())
+}
+
 /// [`shared_transcripts`] with its git, remote and timeout spelled out.
 pub(crate) fn shared_transcripts_with(
     git: &impl GitBackend,
@@ -1018,6 +1037,13 @@ mod tests {
             shared_transcripts(&b, "main").unwrap()[0].session_id,
             "s-elsewhere"
         );
+        // Which branches have any, in one call.
+        let mut branches: Vec<_> = shared_branches(&CliGit, &b, "origin", NETWORK_TIMEOUT)
+            .unwrap()
+            .into_iter()
+            .collect();
+        branches.sort();
+        assert_eq!(branches, ["main", "vibe/abc", "vibe/abc/deeper"]);
     }
 
     #[test]

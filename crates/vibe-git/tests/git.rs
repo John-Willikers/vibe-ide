@@ -1524,6 +1524,14 @@ fn push_ref_list_and_fetch_remote_refs() {
             .unwrap()
             .is_empty()
     );
+    // Deep: every ref under the prefix.
+    let names: Vec<String> = CliGit
+        .ls_remote_refs_deep(&repo, "origin", "refs/vibe/transcripts", NETWORK_TIMEOUT)
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, [r1, r2, deeper]);
 
     // A fresh clone doesn't get them; fetch_refs mirrors them.
     let clone = bare.with_file_name("clone");

@@ -88,8 +88,9 @@ pub(crate) fn list(
                 LIST_FIELDS,
             ];
             let json = gh_json(state, &repo, &args, "gh pr list")?;
-            let prs = parse_pr_list(&json)
+            let mut prs = parse_pr_list(&json)
                 .map_err(|e| MergeFail::new(ErrorCode::Io, format!("gh pr list: {e}")))?;
+            mark_shared_transcripts(&repo, &mut prs);
             state.pull_requests.put(project_id, prs.clone());
             prs
         }
@@ -212,6 +213,25 @@ pub(crate) fn start(
     }
     state.publish(&info.id);
     Ok(vec![state.with_cached_files(info)])
+}
+
+/// Fill in [`PullRequestInfo::has_transcript`]: one `git ls-remote` of
+/// the shared transcripts on `origin`. Best effort: a failure (no
+/// `origin`, offline) leaves them all `false`.
+fn mark_shared_transcripts(repo: &Path, prs: &mut [PullRequestInfo]) {
+    if prs.is_empty() {
+        return;
+    }
+    let shared = match transcripts::shared_branches(&CliGit, repo, REMOTE, NETWORK_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("vibed: shared transcripts not listed: {e}");
+            return;
+        }
+    };
+    for pr in prs {
+        pr.has_transcript = !pr.cross_repo && shared.contains(&pr.head);
+    }
 }
 
 /// What [`bring_in`] made of a teammate's shared conversation.
