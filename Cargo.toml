@@ -89,6 +89,8 @@ libc = "=0.2.192"
 # Block cloning (FICLONE / clonefile / FSCTL_DUPLICATE_EXTENTS_TO_FILE) for
 # copy-on-write session worktrees (vibe-git's `clone` module).
 reflink-copy = "=0.1.35"
+# The SHA-1 trailer of the git index vibe-git writes for cloned worktrees.
+sha1_smol = "=1.0.1"
 clap = { version = "=4.6.10", features = ["derive"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
 # vibe-gui's key setup (ssh_keys.rs) logs in once with a password to

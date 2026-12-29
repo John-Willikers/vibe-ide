@@ -8,6 +8,7 @@ description = "Git layer for vibed: repos, worktrees, changed files, merges"
 
 [dependencies]
 reflink-copy.workspace = true
+sha1_smol.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 vibe-proto.workspace = true

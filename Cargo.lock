@@ -10076,6 +10076,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "reflink-copy",
+ "sha1_smol",
  "tempfile",
  "thiserror 2.0.21",
  "vibe-proto",
