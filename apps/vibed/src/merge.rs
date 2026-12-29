@@ -587,9 +587,10 @@ fn open_pr(state: &State, c: &Ctx, title: &str, body: &str) -> Result<MergeResul
                     sid,
                     false,
                     format!(
-                        "{} pushed {behind} new commit{} to {branch}; pull them first.",
+                        "{} pushed {behind} new commit{} to {branch}; pull {} first.",
                         pusher(&merge_state).unwrap_or_else(|| "Someone".into()),
-                        plural(behind as usize)
+                        plural(behind as usize),
+                        if behind == 1 { "it" } else { "them" }
                     ),
                 ));
             }
@@ -810,13 +811,7 @@ pub(crate) fn pull_session_branch(state: &State, session_id: &str) -> Result<Mer
             format!("The project has no '{REMOTE}' remote to pull from."),
         ));
     }
-    let Some(branch) = git.current_branch(&c.worktree)? else {
-        return Ok(result(
-            sid,
-            false,
-            "The worktree is on a detached HEAD; check out a branch to pull it.",
-        ));
-    };
+    // First: a stopped rebase also detaches HEAD.
     if let Some(op) = git.operation_in_progress(&c.worktree)? {
         return Ok(result(
             sid,
@@ -824,6 +819,13 @@ pub(crate) fn pull_session_branch(state: &State, session_id: &str) -> Result<Mer
             format!("The worktree is in the middle of {op}; finish or abort it first."),
         ));
     }
+    let Some(branch) = git.current_branch(&c.worktree)? else {
+        return Ok(result(
+            sid,
+            false,
+            "The worktree is on a detached HEAD; check out a branch to pull it.",
+        ));
+    };
     if let Err(e) = git.fetch(&c.worktree, REMOTE, &branch, NETWORK_TIMEOUT) {
         return Ok(result(
             sid,
