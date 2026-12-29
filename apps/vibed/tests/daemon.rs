@@ -1053,6 +1053,31 @@ async fn dev_drive_preflight_says_not_windows_elsewhere() {
     d.shutdown().await;
 }
 
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn create_dev_drive_is_refused_elsewhere() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let r = c
+        .request(ClientMsg::CreateDevDrive {
+            spec: vibe_proto::DevDriveSpec {
+                vhdx_path: "E:\\VibeDevDrive.vhdx".into(),
+                size_gb: 60,
+                letter: 'X',
+                label: "Vibe".into(),
+            },
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    // The connection is still fine.
+    assert!(
+        c.request(ClientMsg::DevDrivePreflight { spec: None })
+            .await
+            .is_ok()
+    );
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn file_edits_in_a_session_and_never_in_the_checkout() {
     let d = Daemon::start().await;

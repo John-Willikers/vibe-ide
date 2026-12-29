@@ -675,6 +675,9 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::DevDrivePreflight {
             spec: Some(dev_drive_spec()),
         },
+        ClientMsg::CreateDevDrive {
+            spec: dev_drive_spec(),
+        },
         ClientMsg::ListPlugins,
         ClientMsg::InstallPlugin {
             source: "https://github.com/o/r#main:plugins/unity".into(),
@@ -1956,6 +1959,15 @@ fn server_samples() -> Vec<ServerMsg> {
         free_letters: vec!['D', 'X', 'Z'],
         spec: Some(dev_drive_spec()),
         largest_project_bytes: 12 << 30,
+    })));
+    v.push(ServerMsg::DevDriveProgress {
+        line: "Formatting it as a Dev Drive (ReFS)...".into(),
+    });
+    v.push(ServerMsg::DevDriveCreated(Box::new(DevDriveCreated {
+        spec: dev_drive_spec(),
+        root: "X:\\".into(),
+        reattach_task: "\\Vibe\\Attach Dev Drive X".into(),
+        log: vec!["Creating...".into(), "Done".into()],
     })));
     v.push(ServerMsg::RunProcesses(Box::new(RunProcesses {
         run_id: "t-1".into(),

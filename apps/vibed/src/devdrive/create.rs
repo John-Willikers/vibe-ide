@@ -18,6 +18,8 @@ use super::{Fail, normalized};
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How often the log is read while the script runs.
 const POLL: Duration = Duration::from_millis(250);
+/// How long stderr may stay open after the launcher exits.
+const STDERR_WAIT: Duration = Duration::from_secs(5);
 
 /// One creation at a time per daemon.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -79,12 +81,15 @@ pub(crate) fn run_tailing(
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stderr_pipe = child.stderr.take();
-    let stderr = std::thread::spawn(move || {
+    // Over a channel: a grandchild still holding the pipe after a kill
+    // mustn't keep us waiting.
+    let (tx, stderr) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(p) = stderr_pipe.as_mut() {
             let _ = p.read_to_string(&mut s);
         }
-        s
+        let _ = tx.send(s);
     });
     let mut tail = LogTail::default();
     let mut offset = 0u64;
@@ -114,7 +119,8 @@ pub(crate) fn run_tailing(
     last.extend(tail.finish());
     emit(last, &mut out);
     out.code = status.and_then(|s| s.code());
-    out.stderr = stderr.join().unwrap_or_default();
+    let wait = if status.is_some() { STDERR_WAIT } else { POLL };
+    out.stderr = stderr.recv_timeout(wait).unwrap_or_default();
     Ok(out)
 }
 
