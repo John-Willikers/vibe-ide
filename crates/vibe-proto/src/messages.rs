@@ -1144,6 +1144,23 @@ pub enum ClientMsg {
     DevDrivePreflight {
         spec: Option<crate::DevDriveSpec>,
     },
+    /// Make the Dev Drive: the spec is checked as in
+    /// [`ClientMsg::DevDrivePreflight`] (`InvalidRequest` with the failing
+    /// checks' reasons), then a PowerShell script runs as administrator
+    /// (the user gets one UAC prompt) that creates and attaches the
+    /// growable VHDX with diskpart, initializes it as GPT, makes the
+    /// partition with the letter, formats it with `Format-Volume
+    /// -DevDrive`, and registers a startup task that re-attaches it after
+    /// a reboot. While it runs the requesting connection gets
+    /// [`ServerMsg::DevDriveProgress`] lines. Replies
+    /// [`ServerMsg::DevDriveCreated`]; on failure an `Io` error naming the
+    /// step that failed, its error and what was undone (a half-made drive
+    /// is detached and deleted, the startup task removed). A declined UAC
+    /// prompt is an `Io` error saying so. `InvalidRequest` off Windows,
+    /// `Conflict` while another one is being made.
+    CreateDevDrive {
+        spec: crate::DevDriveSpec,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1547,6 +1564,13 @@ pub enum ServerMsg {
     RunProcesses(Box<RunProcesses>),
     /// Reply to [`ClientMsg::DevDrivePreflight`] (protocol 60).
     DevDrivePreflight(Box<crate::DevDrivePreflight>),
+    /// A line of a running [`ClientMsg::CreateDevDrive`]'s log, pushed to
+    /// the connection that asked (protocol 60).
+    DevDriveProgress {
+        line: String,
+    },
+    /// Reply to [`ClientMsg::CreateDevDrive`] (protocol 60).
+    DevDriveCreated(Box<crate::DevDriveCreated>),
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].

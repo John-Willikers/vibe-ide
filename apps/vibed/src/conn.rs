@@ -569,6 +569,32 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::CreateDevDrive { spec } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // Minutes: a UAC prompt, then diskpart and a format.
+                self.tasks.spawn(async move {
+                    let progress = out.clone();
+                    let reply = blocking(move || {
+                        let mut on_line = |line: &str| {
+                            // Best effort, like ImportProgress.
+                            let _ = progress.0.try_send(Frame::Control(Envelope {
+                                channel: GLOBAL_CHANNEL,
+                                req_id: None,
+                                msg: Message::Server(ServerMsg::DevDriveProgress {
+                                    line: line.to_string(),
+                                }),
+                            }));
+                        };
+                        crate::devdrive::create(&st, spec, &mut on_line)
+                            .map(|c| ServerMsg::DevDriveCreated(Box::new(c)))
+                            .map_err(Fail::from)
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::DraftScheduleFromText { text, project_hint } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();

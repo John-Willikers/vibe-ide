@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use vibe_proto::{
-    DEV_DRIVE_DEFAULT_LABEL, DEV_DRIVE_MAX_GB, DEV_DRIVE_MIN_GB, DevDriveCheck, DevDrivePreflight,
-    DevDriveSpec, DevDriveVolume, ErrorCode,
+    DEV_DRIVE_DEFAULT_LABEL, DEV_DRIVE_MAX_GB, DEV_DRIVE_MIN_GB, DevDriveCheck, DevDriveCreated,
+    DevDrivePreflight, DevDriveSpec, DevDriveVolume, ErrorCode,
 };
 
 use crate::server::State;
 
+mod create;
+mod script;
 #[cfg(windows)]
 mod windows;
 
@@ -517,6 +519,48 @@ pub(crate) fn preflight(
     }
 }
 
+/// `CreateDevDrive`: check `spec` again, then run the elevated script,
+/// handing its progress lines to `on_line`.
+pub(crate) fn create(
+    state: &State,
+    spec: DevDriveSpec,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<DevDriveCreated, Fail> {
+    let _ = state;
+    #[cfg(windows)]
+    {
+        let _one = create::OneAtATime::take()?;
+        let spec = normalized(&spec);
+        let probe = windows::probe().map_err(|e| (ErrorCode::Io, e))?;
+        let exists = |p: &str| Path::new(p).exists();
+        let bad: Vec<String> = checks(&probe, &spec, &exists)
+            .into_iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.detail)
+            .collect();
+        if !bad.is_empty() {
+            return Err((ErrorCode::InvalidRequest, bad.join(" ")));
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("vibe-devdrive-")
+            .tempdir()
+            .map_err(|e| (ErrorCode::Io, format!("could not make a temp folder: {e}")))?;
+        let mut logged = |line: &str| {
+            eprintln!("vibed: dev drive: {line}");
+            on_line(line);
+        };
+        create::run_script(&spec, dir.path(), &windows::elevated, "", &mut logged)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (spec, on_line);
+        Err((
+            ErrorCode::InvalidRequest,
+            "Dev Drives can only be made when Vibe's server runs on Windows 11.".into(),
+        ))
+    }
+}
+
 /// Base64 (standard alphabet, padded).
 pub(crate) fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -544,5 +588,7 @@ pub(crate) fn encoded_command(script: &str) -> String {
     base64(&bytes)
 }
 
+#[cfg(test)]
+mod script_tests;
 #[cfg(test)]
 mod tests;

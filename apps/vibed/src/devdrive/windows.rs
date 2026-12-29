@@ -3,6 +3,7 @@
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 
+use super::script::launcher_script;
 use super::{Probe, encoded_command, parse_probe};
 
 /// No console window for the helper PowerShell.
@@ -38,4 +39,20 @@ pub(super) fn probe() -> Result<Probe, String> {
             format!("{e} ({})", stderr.trim())
         }
     })
+}
+
+/// The command that runs the script at `script_path` as administrator,
+/// through a UAC prompt, and waits for it ([`launcher_script`]).
+pub(super) fn elevated(script_path: &str) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded_command(&launcher_script(script_path)),
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
