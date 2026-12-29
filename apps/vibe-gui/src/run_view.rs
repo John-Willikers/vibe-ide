@@ -1144,6 +1144,127 @@ impl RunView {
     }
 }
 
+/// The process panel's column widths (name takes the rest).
+const PID_W: f32 = 64.;
+const CPU_W: f32 = 56.;
+const MEM_W: f32 = 72.;
+
+impl RunView {
+    /// The open process panel, above the log: the run's processes as a
+    /// tree, then a container run's container and its processes.
+    fn render_procs_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.procs.open {
+            return None;
+        }
+        let sample = self.procs.sample.as_ref()?;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let header = h_flex()
+            .gap_2()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(muted)
+            .child(div().flex_1().min_w_0().child("Process"))
+            .child(div().w(px(PID_W)).text_right().child("PID"))
+            .child(div().w(px(CPU_W)).text_right().child("CPU"))
+            .child(div().w(px(MEM_W)).text_right().child("Memory"));
+        let mut rows: Vec<AnyElement> = vec![header.into_any_element()];
+        let mut n = 0usize;
+        let mut table = |procs: &[vibe_proto::RunProc], rows: &mut Vec<AnyElement>| {
+            for r in logic::procs::tree_rows(procs) {
+                n += 1;
+                let tip = logic::procs::command_tip(r.proc);
+                let mem_color = if r.heaviest {
+                    theme.warning
+                } else {
+                    theme.foreground
+                };
+                rows.push(
+                    h_flex()
+                        .id(("run-proc", n))
+                        .gap_2()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .when(r.heaviest, |el| el.bg(theme.warning.opacity(0.12)))
+                        .hover(|s| s.bg(theme.secondary))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .pl(px(r.depth as f32 * 14.))
+                                .truncate()
+                                .child(r.proc.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(PID_W))
+                                .text_right()
+                                .text_color(muted)
+                                .child(r.proc.pid.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(CPU_W))
+                                .text_right()
+                                .child(logic::procs::cpu_label(r.proc)),
+                        )
+                        .child(
+                            div()
+                                .w(px(MEM_W))
+                                .text_right()
+                                .text_color(mem_color)
+                                .child(logic::procs::mem_label(r.proc)),
+                        )
+                        .into_any_element(),
+                );
+            }
+        };
+        table(&sample.procs, &mut rows);
+        let note = |text: String| {
+            div()
+                .pt_1()
+                .text_xs()
+                .text_color(muted)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(c) = &sample.container {
+            rows.push(
+                div()
+                    .pt_1p5()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(logic::procs::container_label(c))
+                    .into_any_element(),
+            );
+            if c.procs.is_empty() {
+                rows.push(note(logic::procs::CONTAINER_NO_PROCS.into()));
+            } else {
+                rows.push(note(logic::procs::CONTAINER_CPU_NOTE.into()));
+                table(&c.procs, &mut rows);
+            }
+        } else if sample.procs.is_empty() {
+            rows.push(note("No processes left in the run's tree.".into()));
+        }
+        Some(
+            v_flex()
+                .id("run-procs-panel")
+                .flex_shrink_0()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .px_3()
+                .py_1p5()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+}
+
 /// `WatchRun { run_id, on }`, logging a failure.
 fn send_watch(b: &Backend, run_id: String, on: bool, cx: &mut Context<RunView>) {
     log::debug!("run {run_id}: watch processes {on}");
@@ -1169,6 +1290,7 @@ impl Render for RunView {
         let toolbar = self.render_toolbar(cx);
         let details = self.render_details(cx);
         let keys_hint = self.render_keys_hint(window, cx);
+        let procs_panel = self.render_procs_panel(cx);
         let theme = cx.theme();
         let log: AnyElement = if self.showing_client_log() {
             self.client_log.clone().into_any_element()
@@ -1189,6 +1311,7 @@ impl Render for RunView {
             .size_full()
             .child(toolbar)
             .children(details)
+            .children(procs_panel)
             .children(keys_hint)
             .child(div().flex_1().min_h_0().child(log))
     }

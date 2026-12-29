@@ -5,9 +5,11 @@
 //! Samples come from the daemon ([`RunProcesses`], every couple of
 //! seconds while watched); CPU is in basis points of the whole machine.
 
-use vibe_proto::{RunPhase, RunProcesses};
+use std::collections::HashMap;
 
-use crate::logic::sysstats::{fmt_bytes, percent};
+use vibe_proto::{RunContainer, RunPhase, RunProc, RunProcesses};
+
+use crate::logic::sysstats::{fmt_bytes, percent, used_of};
 
 /// Which run the Run view should watch: the shown run while it's
 /// `Running` on the daemon (a client run's build included; once `Ready`
@@ -37,6 +39,109 @@ pub fn chip_label(s: &RunProcesses) -> String {
         procs_label(s.count)
     )
 }
+
+/// One row of the process panel: a process at its depth in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeRow<'a> {
+    /// 0 for a top-level process (the run's root, an orphan).
+    pub depth: usize,
+    pub proc: &'a RunProc,
+    /// The process using the most memory (of two or more).
+    pub heaviest: bool,
+}
+
+/// `procs` as a tree by parent, in tree order: each process followed by
+/// its children (by start time, then pid). A process whose parent isn't
+/// listed (the run's root, an orphan whose parent exited) is top level.
+/// Pid reuse loops can't hang it or drop rows: each pid shows once.
+pub fn tree_rows(procs: &[RunProc]) -> Vec<TreeRow<'_>> {
+    let order = |&a: &usize, &b: &usize| {
+        let (pa, pb) = (&procs[a], &procs[b]);
+        (pa.started_at, pa.pid).cmp(&(pb.started_at, pb.pid))
+    };
+    let by_pid: HashMap<u32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (i, p) in procs.iter().enumerate() {
+        match p.parent.and_then(|pp| by_pid.get(&pp)) {
+            Some(&parent) if parent != i => children.entry(parent).or_default().push(i),
+            _ => roots.push(i),
+        }
+    }
+    for c in children.values_mut() {
+        c.sort_by(order);
+    }
+    roots.sort_by(order);
+    // A cycle has no root: its processes come last, each loop from its
+    // first process.
+    let mut rest: Vec<usize> = (0..procs.len()).collect();
+    rest.sort_by(order);
+    let heaviest = (procs.len() > 1)
+        .then(|| {
+            procs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.rss > 0)
+                .max_by_key(|(i, p)| (p.rss, std::cmp::Reverse(*i)))
+                .map(|(i, _)| i)
+        })
+        .flatten();
+    let mut seen = vec![false; procs.len()];
+    let mut rows = Vec::with_capacity(procs.len());
+    for start in roots.into_iter().chain(rest) {
+        let mut stack = vec![(start, 0usize)];
+        while let Some((i, depth)) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            rows.push(TreeRow {
+                depth,
+                proc: &procs[i],
+                heaviest: heaviest == Some(i),
+            });
+            if let Some(c) = children.get(&i) {
+                stack.extend(c.iter().rev().map(|&c| (c, depth + 1)));
+            }
+        }
+    }
+    rows
+}
+
+/// A process's CPU: "12%", "0.4%".
+pub fn cpu_label(p: &RunProc) -> String {
+    percent(p.cpu_bp)
+}
+
+/// A process's memory: "46 MB".
+pub fn mem_label(p: &RunProc) -> String {
+    fmt_bytes(p.rss)
+}
+
+/// A row's tooltip: the command line (the name when it has none).
+pub fn command_tip(p: &RunProc) -> String {
+    if p.command.trim().is_empty() {
+        p.name.clone()
+    } else {
+        p.command.clone()
+    }
+}
+
+/// The container line: "Container web-1 · CPU 3.5% · 120 MB / 2.0 GB".
+pub fn container_label(c: &RunContainer) -> String {
+    format!(
+        "Container {} \u{b7} CPU {} \u{b7} {}",
+        c.name,
+        percent(c.cpu_bp),
+        used_of(c.mem, c.mem_limit)
+    )
+}
+
+/// Under the container line: its processes' CPU isn't live.
+pub const CONTAINER_CPU_NOTE: &str =
+    "Container processes (docker top): their CPU is the average over each process's life, not live";
+
+/// When `docker top` listed nothing.
+pub const CONTAINER_NO_PROCS: &str = "Its processes couldn't be listed";
 
 /// The chip's tooltip.
 pub fn chip_tooltip(open: bool) -> &'static str {
