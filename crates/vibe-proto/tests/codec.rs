@@ -814,6 +814,13 @@ fn client_samples() -> Vec<ClientMsg> {
             name: Some("hello-2".into()),
             trust: false,
         },
+        ClientMsg::MoveProject {
+            project_id: "my-game".into(),
+            dest: "X:\\MyGame".into(),
+        },
+        ClientMsg::DeleteOldProjectCopy {
+            project_id: "my-game".into(),
+        },
     ]
 }
 
@@ -2198,6 +2205,16 @@ fn server_samples() -> Vec<ServerMsg> {
         repo: "octo/hello".into(),
         line: "Receiving objects:  42% (420/1000)".into(),
     });
+    v.push(ServerMsg::MoveProgress {
+        project_id: "my-game".into(),
+        copied: 12 << 30,
+        total: 30 << 30,
+    });
+    v.push(ServerMsg::ProjectMoved(Box::new(ProjectMove {
+        project: project(),
+        old_path: "E:\\Games\\MyGame".into(),
+        old_bytes: 30 << 30,
+    })));
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2709,8 +2726,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_59() {
-    assert_eq!(PROTOCOL_VERSION, 59);
+fn protocol_version_is_60() {
+    assert_eq!(PROTOCOL_VERSION, 60);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
