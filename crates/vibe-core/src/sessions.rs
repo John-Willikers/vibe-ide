@@ -1246,9 +1246,15 @@ impl SessionManager {
         })
     }
 
-    /// Remember the session's pull request (persisted).
+    /// Remember the session's pull request (persisted). One opened from
+    /// the session is its own: a picked-up PR it replaces (merged, so new
+    /// work got a new PR) is forgotten with its author.
     pub fn set_pr(&self, session_id: &str, url: &str, number: Option<u64>) -> Result<()> {
         self.update_record(session_id, |r| {
+            if r.pr_url.as_deref() != Some(url) {
+                r.pr_author = None;
+                r.pr_adopted = false;
+            }
             r.pr_url = Some(url.to_string());
             r.pr_number = number;
         })
@@ -1417,13 +1423,23 @@ impl SessionManager {
 
     /// Commits on the session's branch that ending it with cleanup would
     /// delete: those not on its base, or 0 once the session was merged
-    /// (cleanup then deletes the branch only if it's merged).
+    /// (cleanup then deletes the branch only if it's merged). For a
+    /// picked-up PR ([`adopt_pr`](Self::adopt_pr)), those not on the
+    /// branch's upstream: the teammate's commits are safe on the remote.
     pub fn unmerged_commits(&self, session_id: &str) -> Result<u32> {
         let r = self.session(session_id)?.current_record();
         if r.merged_at.is_some() || r.scratch {
             return Ok(0);
         }
         let repo = self.projects.path_of(&r.project_id)?;
+        // A picked-up PR's branch holds the teammate's commits, safe on the
+        // remote: only what isn't on its upstream would be lost.
+        if r.pr_adopted {
+            let upstream = format!("{}@{{upstream}}", r.branch);
+            if self.git.rev_parse(&repo, &upstream).is_ok() {
+                return Ok(self.git.count_commits(&repo, &upstream, &r.branch)?);
+            }
+        }
         Ok(self.git.count_commits(&repo, &r.base, &r.branch)?)
     }
 

@@ -308,6 +308,7 @@ fn client_samples() -> Vec<ClientMsg> {
             },
         },
         ClientMsg::MergePreview { session_id: sid() },
+        ClientMsg::PullSessionBranch { session_id: sid() },
         ClientMsg::PrStatus { session_id: sid() },
         ClientMsg::MergePr {
             session_id: sid(),
@@ -791,6 +792,20 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "my-app".into(),
             share: true,
         },
+        ClientMsg::ListGithubRepos { query: None },
+        ClientMsg::ListGithubRepos {
+            query: Some("vibe".into()),
+        },
+        ClientMsg::ImportGithubProject {
+            repo: "ssh://github.com/octo/hello.git".into(),
+            name: None,
+            trust: true,
+        },
+        ClientMsg::ImportGithubProject {
+            repo: "octo/hello".into(),
+            name: Some("hello-2".into()),
+            trust: false,
+        },
     ]
 }
 
@@ -1187,6 +1202,9 @@ fn server_samples() -> Vec<ServerMsg> {
         branch_mismatch: true,
         nothing_to_merge: false,
         merged_before: true,
+        pr_author: Some("mate".into()),
+        pr_adopted: true,
+        behind_remote: 3,
     })));
     for (state, mergeable) in [
         (PrState::Open, PrMergeable::Mergeable),
@@ -2104,6 +2122,29 @@ fn server_samples() -> Vec<ServerMsg> {
         roots: vec!["C:\\".into(), "D:\\".into()],
         entries: Vec::new(),
     });
+    v.push(ServerMsg::GithubRepos { repos: Vec::new() });
+    v.push(ServerMsg::GithubRepos {
+        repos: vec![
+            GithubRepoInfo {
+                full_name: "octo/hello".into(),
+                description: "Says hi".into(),
+                private: false,
+                updated_at: "2026-12-28T15:04:05Z".into(),
+                default_branch: Some("main".into()),
+            },
+            GithubRepoInfo {
+                full_name: "acme/empty".into(),
+                description: String::new(),
+                private: true,
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                default_branch: None,
+            },
+        ],
+    });
+    v.push(ServerMsg::ImportProgress {
+        repo: "octo/hello".into(),
+        line: "Receiving objects:  42% (420/1000)".into(),
+    });
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2615,8 +2656,74 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_55() {
-    assert_eq!(PROTOCOL_VERSION, 55);
+fn protocol_version_is_57() {
+    assert_eq!(PROTOCOL_VERSION, 57);
+}
+
+/// A preview of a picked-up PR that's behind origin, and the pull that
+/// fixes it, survive the wire (postcard) and JSON; a preview JSON from
+/// before these fields reads as the session's own, up-to-date PR.
+#[test]
+fn adopted_pr_preview_and_pull_session_branch() {
+    let sid = || "sess-1".to_string();
+    let msg = ClientMsg::PullSessionBranch { session_id: sid() };
+    let bytes = postcard::to_stdvec(&msg).unwrap();
+    assert_eq!(postcard::from_bytes::<ClientMsg>(&bytes).unwrap(), msg);
+    let text = serde_json::to_string(&msg).unwrap();
+    assert_eq!(serde_json::from_str::<ClientMsg>(&text).unwrap(), msg);
+
+    let preview = MergePreview {
+        session_id: sid(),
+        base: "master".into(),
+        branch: "feature/thing".into(),
+        ahead_commits: 1,
+        unpushed_commits: 0,
+        uncommitted_files: 0,
+        files: Vec::new(),
+        clean: true,
+        conflicts: Vec::new(),
+        has_remote: true,
+        remote_url: None,
+        gh_available: true,
+        suggested_title: String::new(),
+        suggested_body: String::new(),
+        pr_url: Some("https://github.com/u/r/pull/42".into()),
+        merged: false,
+        large_files: Vec::new(),
+        uncommitted_dirs: Vec::new(),
+        head_branch: Some("feature/thing".into()),
+        branch_mismatch: false,
+        nothing_to_merge: false,
+        merged_before: false,
+        pr_author: Some("mate".into()),
+        pr_adopted: true,
+        behind_remote: 2,
+    };
+    let reply = ServerMsg::MergePreview(Box::new(preview.clone()));
+    let bytes = postcard::to_stdvec(&reply).unwrap();
+    assert_eq!(postcard::from_bytes::<ServerMsg>(&bytes).unwrap(), reply);
+    let mut json: serde_json::Value = serde_json::to_value(&preview).unwrap();
+    assert_eq!(json["behind_remote"], 2);
+    assert_eq!(json["pr_author"], "mate");
+    let obj = json.as_object_mut().unwrap();
+    for key in ["pr_author", "pr_adopted", "behind_remote"] {
+        obj.remove(key);
+    }
+    let old: MergePreview = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        (old.pr_author, old.pr_adopted, old.behind_remote),
+        (None, false, 0)
+    );
+
+    let result = ServerMsg::MergeResult(MergeResult {
+        session_id: sid(),
+        ok: false,
+        pr_url: None,
+        conflicts: vec!["theirs.txt".into()],
+        message: "Rebasing onto origin/feature/thing stopped on conflicts".into(),
+    });
+    let bytes = postcard::to_stdvec(&result).unwrap();
+    assert_eq!(postcard::from_bytes::<ServerMsg>(&bytes).unwrap(), result);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
