@@ -3,7 +3,8 @@
 //! `runs` and `.vibe/run.toml`). A project's view has no chat: no **Send
 //! to agent**, and nothing is ever written to the main checkout.
 //!
-//! - A toolbar: the target picker, ▶ Run / ↻ Run again, ■ Stop, the status,
+//! - A toolbar: the target picker, ▶ Run / Run again (Restart while it
+//!   runs), ■ Stop (whenever it runs, even after its launcher exited), the status,
 //!   and **Send to agent** (pastes the end of the log into the chat).
 //! - Ports of a server run, each with **Open**: the port is forwarded to
 //!   this machine (`ssh -L` over the connection's host when remote) and
@@ -523,8 +524,9 @@ impl RunView {
                 this.client = ClientPhase::Running;
                 cx.notify();
             });
-            // Output until the program and its pipes are done, then the
-            // exit status.
+            // Output until the program, what it started and its pipes are
+            // done, then the exit status (and whether something outlived
+            // the program: a launcher that opened the game).
             let log2 = log.clone();
             let mut cx2 = cx.clone();
             let feed = async move {
@@ -534,12 +536,45 @@ impl RunView {
                 }
             };
             let exited = {
-                let cx = cx.clone();
+                let mut cx = cx.clone();
+                let this = this.clone();
                 let process = Arc::clone(&process);
                 async move {
+                    // The program's exit code, once it exited.
+                    let mut code: Option<Option<i32>> = None;
                     loop {
-                        if let Ok(Some(s)) = process.try_wait() {
-                            return s.code();
+                        if code.is_none()
+                            && let Ok(Some(s)) = process.try_wait()
+                        {
+                            code = Some(s.code());
+                            if !process.tree_alive() {
+                                return (s.code(), false);
+                            }
+                            // Its Job / process group runs on: still live.
+                            let c = s.code();
+                            log::info!(
+                                "run: the program exited ({c:?}) but what it started runs on"
+                            );
+                            let _ = this.update(&mut cx, |this, cx| {
+                                if this
+                                    .process
+                                    .as_ref()
+                                    .is_some_and(|p| Arc::ptr_eq(p, &process))
+                                {
+                                    let note = format!(
+                                        "\r\n\x1b[2m▶ exited with code {c:?}; what it started \
+                                         runs on (Stop ends it)\x1b[0m\r\n"
+                                    );
+                                    this.client_log
+                                        .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
+                                    this.client = ClientPhase::Outlived { code: c };
+                                    cx.notify();
+                                }
+                            });
+                        } else if let Some(c) = code
+                            && !process.tree_alive()
+                        {
+                            return (c, true);
                         }
                         cx.background_executor()
                             .timer(Duration::from_millis(300))
@@ -547,7 +582,7 @@ impl RunView {
                     }
                 }
             };
-            let ((), code) = futures_join(feed, exited).await;
+            let ((), (code, outlived)) = futures_join(feed, exited).await;
             let _ = this.update(cx, |this, cx| {
                 if this
                     .process
@@ -556,11 +591,20 @@ impl RunView {
                 {
                     this.process = None;
                     this.launch_task = None;
-                    log::info!("run: the program exited ({code:?})");
-                    let note = format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n");
+                    let note = if outlived {
+                        log::info!("run: what the program started is gone too");
+                        "\r\n\x1b[2m▶ what it started is gone too\x1b[0m\r\n".to_string()
+                    } else {
+                        log::info!("run: the program exited ({code:?})");
+                        format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n")
+                    };
                     this.client_log
                         .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
-                    this.client = ClientPhase::Exited { code };
+                    this.client = if outlived {
+                        ClientPhase::Died { code }
+                    } else {
+                        ClientPhase::Exited { code }
+                    };
                 }
                 cx.notify();
             });
@@ -656,20 +700,26 @@ impl RunView {
             &self.scope,
             self.profile.as_ref().and_then(|p| p.branch.as_deref()),
         );
-        let run_label = match (&self.run, &selected) {
-            (Some(r), Some(s)) if &r.target == s => "Run again",
-            _ => "Run",
-        };
+        let run_label = logic::run_label(self.run.as_ref(), selected.as_deref(), live);
         let picker = DropdownButton::new("run-target")
             .small()
             .button(
                 Button::new("run-start")
                     .primary()
                     .small()
-                    .icon(Lucide::Play)
+                    .icon(if run_label == "Restart" {
+                        Lucide::RotateCw
+                    } else {
+                        Lucide::Play
+                    })
                     .label(match &selected {
                         Some(s) => format!("{run_label} {s}"),
                         None => "Run".into(),
+                    })
+                    .when(run_label == "Restart", |b| {
+                        b.tooltip(
+                            "It's still running: stops it (all its processes) and starts it again",
+                        )
                     })
                     .loading(self.starting)
                     .disabled(!can_run)
@@ -896,6 +946,11 @@ impl RunView {
         }
         if let Some(run) = &self.run {
             let live = run.phase == RunPhase::Running;
+            // The launcher exited but what it started runs on: say so, so
+            // nobody takes it for a finished run.
+            if let Some(text) = logic::launcher_exited_note(run) {
+                rows.push(note(Lucide::Info, text, theme.muted_foreground).into_any_element());
+            }
             for p in &run.ports {
                 let host = p.host;
                 let path = p.path.clone();
@@ -947,7 +1002,9 @@ impl RunView {
                     .collect();
                 let busy = matches!(
                     self.client,
-                    ClientPhase::Downloading { .. } | ClientPhase::Running
+                    ClientPhase::Downloading { .. }
+                        | ClientPhase::Running
+                        | ClientPhase::Outlived { .. }
                 );
                 rows.push(
                     h_flex()
