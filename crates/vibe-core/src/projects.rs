@@ -7,8 +7,13 @@
 //! { "external": [{ "id": "ext-foo", "path": "/home/me/foo" }],
 //!   "last_opened": { "my-app": 1766300000 },
 //!   "default_agents": { "my-app": "gemini" },
-//!   "share_transcripts": ["my-app"] }
+//!   "share_transcripts": ["my-app"],
+//!   "relocated": ["my-game"],
+//!   "old_copies": { "my-game": "/home/me/vibed/my-game" } }
 //! ```
+//!
+//! A project of the root moved elsewhere ([`ProjectManager::relocate`])
+//! becomes an external entry under its old id, listed in `relocated`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,6 +48,15 @@ struct Registry {
     /// pushes (off unless listed).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     share_transcripts: BTreeSet<String>,
+    /// Ids of projects of the projects root that were moved out of it
+    /// ([`ProjectManager::relocate`]): they are external entries now, and
+    /// a folder of that name in the root (the old copy) is no project.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    relocated: BTreeSet<String>,
+    /// Project id -> the folder its last move left behind, until
+    /// [`ProjectManager::forget_old_copy`] (after it is deleted).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    old_copies: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +81,9 @@ pub struct ProjectManager {
     root: PathBuf,
     git: Arc<dyn GitBackend>,
     registry: Mutex<Registry>,
+    /// Ids of projects being moved ([`crate::project_move`]): no new
+    /// sessions meanwhile.
+    moving: Mutex<BTreeSet<String>>,
 }
 
 impl ProjectManager {
@@ -81,6 +98,7 @@ impl ProjectManager {
             root,
             git,
             registry: Mutex::new(registry),
+            moving: Mutex::default(),
         })
     }
 
@@ -99,7 +117,7 @@ impl ProjectManager {
             let Ok(name) = entry.file_name().into_string() else {
                 continue; // ids are strings; skip non-UTF-8 names
             };
-            if !is_listable_name(&name) || !entry.path().is_dir() {
+            if !is_listable_name(&name) || reg.relocated.contains(&name) || !entry.path().is_dir() {
                 continue;
             }
             out.push(Resolved {
@@ -314,6 +332,101 @@ impl ProjectManager {
         Ok(self.resolve(id, &snapshot)?.path)
     }
 
+    /// The projects root, canonicalized.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn git(&self) -> &Arc<dyn GitBackend> {
+        &self.git
+    }
+
+    /// Point project `id` at `new_path` (a copy of its folder made outside
+    /// the projects root, see [`crate::project_move`]), keeping its id and
+    /// so its history and settings. A project of the root becomes an
+    /// external entry under the same id, and the root folder of that name
+    /// stops being a project. The old folder is remembered as the
+    /// project's [`old_copy`](Self::old_copy). Persisted.
+    pub fn relocate(&self, id: &str, new_path: &Path) -> Result<ProjectInfo> {
+        if !new_path.is_dir() {
+            return Err(CoreError::NotFound(new_path.display().to_string()));
+        }
+        if new_path.starts_with(&self.root) {
+            return Err(invalid_path(new_path, "this is inside the projects root"));
+        }
+        {
+            let mut reg = self.lock();
+            let old = self.resolve(id, &reg)?;
+            if reg
+                .external
+                .iter()
+                .any(|e| e.id != id && e.path == new_path)
+            {
+                return Err(CoreError::AlreadyExists(new_path.display().to_string()));
+            }
+            let mut next = reg.clone();
+            match next.external.iter_mut().find(|e| e.id == id) {
+                Some(e) => e.path = new_path.to_path_buf(),
+                None => next.external.push(ExternalEntry {
+                    id: id.to_string(),
+                    path: new_path.to_path_buf(),
+                }),
+            }
+            if !old.external {
+                next.relocated.insert(id.to_string());
+            }
+            next.old_copies.insert(id.to_string(), old.path);
+            self.persist(&next)?;
+            *reg = next;
+        }
+        self.get(id)
+    }
+
+    /// The folder project `id`'s last [`relocate`](Self::relocate) left
+    /// behind, if it is still recorded.
+    pub fn old_copy(&self, id: &str) -> Option<PathBuf> {
+        self.lock().old_copies.get(id).cloned()
+    }
+
+    /// Stop recording project `id`'s old copy (it was deleted). Persisted.
+    pub fn forget_old_copy(&self, id: &str) -> Result<()> {
+        let mut reg = self.lock();
+        if !reg.old_copies.contains_key(id) {
+            return Ok(());
+        }
+        let mut next = reg.clone();
+        next.old_copies.remove(id);
+        self.persist(&next)?;
+        *reg = next;
+        Ok(())
+    }
+
+    /// Mark project `id` as being moved until the guard drops: a second
+    /// move is `Busy`, and so is [`check_not_moving`](Self::check_not_moving).
+    pub fn begin_move(&self, id: &str) -> Result<MoveGuard<'_>> {
+        let mut moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        if !moving.insert(id.to_string()) {
+            return Err(CoreError::Busy(format!(
+                "project {id} is already being moved"
+            )));
+        }
+        Ok(MoveGuard {
+            projects: self,
+            id: id.to_string(),
+        })
+    }
+
+    /// `Busy` while project `id` is being moved (new sessions wait).
+    pub fn check_not_moving(&self, id: &str) -> Result<()> {
+        let moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        if moving.contains(id) {
+            return Err(CoreError::Busy(format!(
+                "project {id} is being moved: start sessions once it's done"
+            )));
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ internals
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -331,7 +444,7 @@ impl ProjectManager {
     }
 
     fn resolve(&self, id: &str, reg: &Registry) -> Result<Resolved> {
-        if is_listable_name(id) {
+        if is_listable_name(id) && !reg.relocated.contains(id) {
             let path = self.root.join(id);
             if path.is_dir() {
                 return Ok(Resolved {
@@ -410,6 +523,23 @@ impl ProjectManager {
             .map_err(|e| CoreError::Registry(format!("serialize: {e}")))?;
         write_atomic(&self.config.state_dir.join(REGISTRY_FILE), &json)?;
         Ok(())
+    }
+}
+
+/// [`ProjectManager::begin_move`]'s mark; dropping it ends the move.
+pub struct MoveGuard<'a> {
+    projects: &'a ProjectManager,
+    id: String,
+}
+
+impl Drop for MoveGuard<'_> {
+    fn drop(&mut self) {
+        let mut moving = self
+            .projects
+            .moving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        moving.remove(&self.id);
     }
 }
 

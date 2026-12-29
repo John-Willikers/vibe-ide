@@ -569,6 +569,18 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::MoveProject { project_id, dest } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // Minutes of copying, with progress pushed meanwhile.
+                self.tasks.spawn(async move {
+                    let progress = out.clone();
+                    let reply =
+                        blocking(move || move_project(&st, &progress, &project_id, &dest)).await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::DraftScheduleFromText { text, project_hint } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();
@@ -1621,6 +1633,68 @@ fn import_github(state: &State, out: &Out, repo: &str, name: Option<String>, tru
         trust_project(state, &p.path);
     }
     Ok(ServerMsg::ProjectOpened(p))
+}
+
+/// `ClientMsg::MoveProject` (blocking): refuse while the project has live
+/// sessions, else copy it to `dest`, pushing `MoveProgress` to `out`, and
+/// re-register it there (`vibe_core::project_move`).
+fn move_project(state: &State, out: &Out, project_id: &str, dest: &str) -> Reply {
+    let projects = &state.projects;
+    // First, so no session starts between the check and the copy.
+    let _moving = projects.begin_move(project_id)?;
+    let old = projects.path_of(project_id)?;
+    let live = state.sessions.list(Some(project_id));
+    if !live.is_empty() {
+        return Err(Fail::new(ErrorCode::Conflict, live_sessions_text(&live)));
+    }
+    let id = project_id.to_string();
+    let moved = vibe_core::project_move::move_project(
+        projects,
+        project_id,
+        std::path::Path::new(dest),
+        &mut |copied, total| {
+            // Best effort: never hold the copy up for a slow client.
+            let _ = out.0.try_send(Frame::Control(Envelope {
+                channel: GLOBAL_CHANNEL,
+                req_id: None,
+                msg: Message::Server(ServerMsg::MoveProgress {
+                    project_id: id.clone(),
+                    copied,
+                    total,
+                }),
+            }));
+        },
+    )?;
+    state
+        .sessions
+        .carry_trust(&old, std::path::Path::new(&moved.project.path));
+    let mut project = moved.project;
+    project.active_sessions = state.sessions.active_count(&project.id);
+    Ok(ServerMsg::ProjectMoved(Box::new(vibe_proto::ProjectMove {
+        project,
+        old_path: moved.old_path.to_string_lossy().into_owned(),
+        old_bytes: moved.old_bytes,
+    })))
+}
+
+/// Why a project with live sessions can't move: which ones to end first.
+fn live_sessions_text(live: &[vibe_proto::SessionInfo]) -> String {
+    let names: Vec<String> = live
+        .iter()
+        .map(
+            |s| match s.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                Some(t) => format!("\u{201c}{t}\u{201d} ({})", s.branch),
+                None => s.branch.clone(),
+            },
+        )
+        .collect();
+    let n = names.len();
+    format!(
+        "The project has {n} live session{}: end {} first, then move it. {}",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "it" } else { "them" },
+        names.join(", ")
+    )
 }
 
 /// Mark a project trusted for Claude Code (see
