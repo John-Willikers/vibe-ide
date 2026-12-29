@@ -109,15 +109,11 @@ pub struct Available {
     pub move_project: bool,
 }
 
-/// What this build offers: neither the Dev Drive wizard nor Move project
-/// is built yet, so the notice is text only.
-///
-/// HOOK(#191, #192): when the Dev Drive wizard (#191) / Move project (#192)
-/// merge, flip their flag here and open them from
+/// What this build offers: both, opened from
 /// `Workspace::on_storage_action` (workspace/storage.rs).
 pub const AVAILABLE: Available = Available {
-    dev_drive_wizard: false,
-    move_project: false,
+    dev_drive_wizard: true,
+    move_project: true,
 };
 
 /// The notice's buttons: only for a project on a Windows drive, and only
@@ -229,16 +225,22 @@ mod tests {
     fn buttons_only_on_windows_and_only_once_built() {
         let win = storage("NTFS", "E:\\", false, 30 * GB);
         let linux = storage("ext4", "/", false, 30 * GB);
-        assert!(notice_actions(&win, AVAILABLE).is_empty(), "not built yet");
-        let all = Available {
-            dev_drive_wizard: true,
+        // This build has both.
+        assert_eq!(
+            notice_actions(&win, AVAILABLE),
+            [StorageAction::CreateDevDrive, StorageAction::MoveProject]
+        );
+        assert!(notice_actions(&linux, AVAILABLE).is_empty());
+        // Only what is built is offered.
+        let only_move = Available {
+            dev_drive_wizard: false,
             move_project: true,
         };
         assert_eq!(
-            notice_actions(&win, all),
-            [StorageAction::CreateDevDrive, StorageAction::MoveProject]
+            notice_actions(&win, only_move),
+            [StorageAction::MoveProject]
         );
-        assert!(notice_actions(&linux, all).is_empty());
+        assert!(notice_actions(&win, Available::default()).is_empty());
     }
 
     #[test]

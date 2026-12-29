@@ -44,8 +44,8 @@ const SHOWN_LOG: usize = 14;
 pub enum DevDriveEvent {
     /// Closed (Cancel, Escape, Done).
     Closed,
-    /// "Move a project here…" on the new drive's root (`X:\`): the owner
-    /// starts the Move project flow with `X:\vibed` as the destination.
+    /// "Move a project here…": the owner opens Move to… with this folder
+    /// (an existing one: `X:\vibed` once made, else `X:\`) to move into.
     MoveProjectHere(String),
 }
 
@@ -591,8 +591,10 @@ impl DevDriveDialog {
                                 Button::new("dev-drive-move-project")
                                     .outline()
                                     .label("Move a project here…")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(DevDriveEvent::MoveProjectHere(root.clone()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(to) = this.wizard.move_target() {
+                                            cx.emit(DevDriveEvent::MoveProjectHere(to))
+                                        }
                                     })),
                             ),
                     )

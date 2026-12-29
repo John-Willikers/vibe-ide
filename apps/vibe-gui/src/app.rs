@@ -1721,21 +1721,25 @@ impl VibeApp {
         cx.notify();
     }
 
-    /// The wizard's "Move a project here…": the hook for the Move project
-    /// flow (#192), which takes `X:\vibed` as the destination. Until that
-    /// is wired here, the wizard closes onto the project list with a hint.
-    fn move_project_to_drive(&mut self, root: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let dest = crate::logic::dev_drive::projects_folder(root);
+    /// The wizard's "Move a project here…" (`into`: the folder to move
+    /// into, on the new drive): the wizard closes and Move to… opens for
+    /// the open project, starting at `into`. With no project open, the
+    /// project list says how (each card's right-click Move to…).
+    fn move_project_to_drive(&mut self, into: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.dev_drive = None;
-        if self.workspace().is_some() {
-            self.go_back(cx);
+        match self.workspace() {
+            Some(ws) => {
+                let id = ws.read(cx).project().id.clone();
+                crate::move_project::open(&id, Some(into.to_string()), window, cx);
+            }
+            None => window.push_notification(
+                Notification::info(format!(
+                    "Right-click a project, pick Move to… and choose {into} to move it onto \
+                     the Dev Drive."
+                )),
+                cx,
+            ),
         }
-        window.push_notification(
-            Notification::info(format!(
-                "Pick a project's Move to… and choose {dest} to move it onto the Dev Drive."
-            )),
-            cx,
-        );
         cx.notify();
     }
 

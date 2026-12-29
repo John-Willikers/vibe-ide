@@ -212,6 +212,17 @@ impl DevDriveWizard {
             _ => None,
         }
     }
+
+    /// Where "Move a project here…" suggests moving into: `X:\vibed` once
+    /// "Use X:\vibed for new projects" made it, else the drive's root
+    /// (the move's folder browser starts there, so it must exist).
+    pub fn move_target(&self) -> Option<String> {
+        let root = self.made_root()?;
+        Some(match &self.root_change {
+            Some(RootChange::Set { path, .. }) => path.clone(),
+            _ => root.to_string(),
+        })
+    }
 }
 
 /// Where the suggested size comes from, for the line under the size box.
@@ -359,6 +370,16 @@ mod tests {
         }));
         assert_eq!(w.made_root(), Some("X:\\"));
         assert!(!w.on_progress("late"));
+        // Moving in: the root until X:\vibed is made, then X:\vibed.
+        assert_eq!(w.move_target().as_deref(), Some("X:\\"));
+        w.root_change = Some(RootChange::Failed("no".into()));
+        assert_eq!(w.move_target().as_deref(), Some("X:\\"));
+        w.root_change = Some(RootChange::Set {
+            path: "X:\\vibed".into(),
+            kept: 2,
+        });
+        assert_eq!(w.move_target().as_deref(), Some("X:\\vibed"));
+        assert_eq!(DevDriveWizard::default().move_target(), None);
     }
 
     #[test]
