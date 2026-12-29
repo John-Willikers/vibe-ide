@@ -156,6 +156,107 @@ pub fn chip_tooltip(open: bool) -> &'static str {
 mod tests {
     use super::*;
 
+    fn p(pid: u32, parent: Option<u32>, started_at: u64, rss: u64) -> RunProc {
+        RunProc {
+            pid,
+            parent,
+            name: format!("p{pid}"),
+            command: String::new(),
+            cpu_bp: 0,
+            rss,
+            started_at,
+        }
+    }
+
+    /// (pid, depth, heaviest) of each row.
+    fn shape(procs: &[RunProc]) -> Vec<(u32, usize, bool)> {
+        tree_rows(procs)
+            .iter()
+            .map(|r| (r.proc.pid, r.depth, r.heaviest))
+            .collect()
+    }
+
+    #[test]
+    fn tree_nests_children_under_parents_in_start_order() {
+        // dx (10, parent: the daemon) → cargo (12) → rustc (14, 13);
+        // dx → game (20); an orphan (30) whose parent exited.
+        let procs = vec![
+            p(14, Some(12), 105, 300),
+            p(30, Some(99), 50, 10),
+            p(10, Some(1), 100, 50),
+            p(20, Some(10), 200, 40),
+            p(13, Some(12), 105, 20),
+            p(12, Some(10), 101, 30),
+        ];
+        assert_eq!(
+            shape(&procs),
+            vec![
+                (30, 0, false), // started first: the top-level order
+                (10, 0, false),
+                (12, 1, false),
+                (13, 2, false), // same start: by pid
+                (14, 2, true),  // the most memory
+                (20, 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_survives_cycles_and_self_parents() {
+        // 1 ↔ 2 (pid reuse) and 3 its own parent: every pid once.
+        let procs = vec![
+            p(1, Some(2), 0, 0),
+            p(2, Some(1), 0, 0),
+            p(3, Some(3), 0, 0),
+        ];
+        let rows = shape(&procs);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], (3, 0, false), "a self-parent is top level");
+        let mut pids: Vec<u32> = rows.iter().map(|r| r.0).collect();
+        pids.sort();
+        assert_eq!(pids, vec![1, 2, 3]);
+        assert_eq!(rows[1], (1, 0, false), "a loop starts at its first");
+        assert_eq!(rows[2], (2, 1, false));
+    }
+
+    #[test]
+    fn heaviest_needs_two_processes_and_some_memory() {
+        assert_eq!(shape(&[p(1, None, 0, 500)]), vec![(1, 0, false)]);
+        assert!(
+            shape(&[p(1, None, 0, 0), p(2, None, 0, 0)])
+                .iter()
+                .all(|r| !r.2)
+        );
+        // A tie: the first listed.
+        assert_eq!(
+            shape(&[p(1, None, 0, 7), p(2, None, 0, 7)]),
+            vec![(1, 0, true), (2, 0, false)]
+        );
+        assert!(tree_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn row_and_container_labels() {
+        let mut rustc = p(14, Some(12), 0, 48 * 1024 * 1024);
+        rustc.cpu_bp = 2345;
+        assert_eq!(cpu_label(&rustc), "23%");
+        assert_eq!(mem_label(&rustc), "48 MB");
+        assert_eq!(command_tip(&rustc), "p14", "no command: the name");
+        rustc.command = "rustc --crate-name game src/main.rs".into();
+        assert_eq!(command_tip(&rustc), "rustc --crate-name game src/main.rs");
+        let c = RunContainer {
+            name: "vibe-run-web".into(),
+            cpu_bp: 350,
+            mem: 120 * 1024 * 1024,
+            mem_limit: 2 * 1024 * 1024 * 1024,
+            procs: Vec::new(),
+        };
+        assert_eq!(
+            container_label(&c),
+            "Container vibe-run-web \u{b7} CPU 3.5% \u{b7} 120 MB / 2.0 GB"
+        );
+    }
+
     #[test]
     fn chip_shows_the_totals() {
         let s = RunProcesses {
