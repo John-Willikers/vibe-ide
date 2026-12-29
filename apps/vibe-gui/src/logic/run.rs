@@ -6,6 +6,9 @@
 //! the app then downloads the artifacts and runs the program here
 //! ([`ClientPhase`]).
 
+/// The process panel (CPU, memory and every process of a run).
+pub mod procs;
+
 use std::path::{Path, PathBuf};
 
 use vibe_proto::{RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope};
