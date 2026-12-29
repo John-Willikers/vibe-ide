@@ -1604,6 +1604,8 @@ fn server_samples() -> Vec<ServerMsg> {
         args: vec!["--x".into()],
         started_at: 1_798_000_000,
         note: Some("artifact missing".into()),
+        launcher_exit: Some(LauncherExit { code: Some(0) }),
+        ended: Some(RunEnd::Died { code: Some(0) }),
     };
     v.push(ServerMsg::RunUpdated(run.clone()));
     v.push(ServerMsg::Runs(vec![run]));

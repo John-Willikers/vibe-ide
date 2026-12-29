@@ -463,6 +463,7 @@ impl Setup {
                 path_env: Some(&self.path),
                 env: &env,
                 find_link,
+                hold_while_tree: false,
             })
             .map_err(|e| (ErrorCode::Internal, e.to_string()))?;
         Ok(ActionResult::Tool(info))
@@ -550,6 +551,7 @@ impl Setup {
                 path_env: Some(&self.path),
                 env: &env,
                 find_link: false,
+                hold_while_tree: false,
             })
             .map_err(|e| (ErrorCode::Internal, e.to_string()))
     }
@@ -571,6 +573,7 @@ impl Setup {
                 path_env: Some(&self.path),
                 env: &[],
                 find_link: true,
+                hold_while_tree: false,
             })
             .map_err(|e| (ErrorCode::Internal, e.to_string()))
     }

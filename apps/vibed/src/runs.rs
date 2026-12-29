@@ -58,8 +58,8 @@ use vibe_config::config::RunConfig;
 use vibe_core::agent_env;
 use vibe_core::tools::{ToolSpec, ToolTerminals};
 use vibe_proto::{
-    ErrorCode, RunArtifact, RunInfo, RunModuleInfo, RunPhase, RunPlace, RunPort, RunProfileInfo,
-    RunScope, RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
+    ErrorCode, LauncherExit, RunArtifact, RunEnd, RunInfo, RunModuleInfo, RunPhase, RunPlace,
+    RunPort, RunProfileInfo, RunScope, RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
 };
 use vibe_run::docker::{self, CACHE_SUBDIRS, OWNER_LABEL, Sandbox};
 use vibe_run::{
@@ -81,6 +81,9 @@ const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ARTIFACT: u64 = 4 << 30;
 /// Where installed plugins live, under the state dir.
 const PLUGINS_DIR: &str = "plugins";
+/// How often a run whose `docker run` client exited checks whether its
+/// container is gone.
+const CONTAINER_POLL: Duration = Duration::from_secs(1);
 /// Finished run terminals kept (for their logs), daemon-wide.
 const KEEP_FINISHED_RUNS: usize = 64;
 
@@ -537,6 +540,7 @@ impl Runs {
                 path_env: Some(&self.path),
                 env: &[],
                 find_link: false,
+                hold_while_tree: true,
             })
             .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
         let info = RunInfo {
@@ -561,6 +565,8 @@ impl Runs {
             args: plan.args.clone(),
             started_at: now(),
             note: None,
+            launcher_exit: None,
+            ended: None,
         };
         self.table().insert(
             key.clone(),
@@ -640,6 +646,7 @@ impl Runs {
                 path_env: Some(&self.path),
                 env: &env,
                 find_link: false,
+                hold_while_tree: true,
             })
             .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
         let info = RunInfo {
@@ -653,6 +660,8 @@ impl Runs {
             args: Vec::new(),
             started_at: now(),
             note: None,
+            launcher_exit: None,
+            ended: None,
         };
         eprintln!(
             "vibed: run {} started: {key}, target {} ({} on the host), in {}",
@@ -678,28 +687,46 @@ impl Runs {
     }
 
     /// Stop the scope's run (blocking). `NotFound` when it has none.
+    ///
+    /// A run is live, and gets stopped, while anything of it runs: its
+    /// phase is `Running`, or its terminal's process tree or its container
+    /// is still up. Returns once all of it is gone; an error naming what
+    /// survived if not. The run then stays `Running`, marked as stopping:
+    /// if the survivors exit later, it settles `Stopped`.
     pub fn stop(&self, scope: &RunScope) -> Result<RunInfo, Fail> {
         let key = run_key(scope);
         eprintln!("vibed: stopping the run of {key}");
         let none = || fail(ErrorCode::NotFound, no_run(scope));
-        let (id, container, live) = {
-            let mut t = self.table();
-            let e = t.get_mut(&key).ok_or_else(none)?;
-            let live = e.info.phase == RunPhase::Running;
-            if live {
+        let (id, container, running) = {
+            let t = self.table();
+            let e = t.get(&key).ok_or_else(none)?;
+            (
+                e.info.id.clone(),
+                e.container().map(str::to_string),
+                e.info.phase == RunPhase::Running,
+            )
+        };
+        let live = running
+            || self.terms.tree_alive(&id).unwrap_or(false)
+            || container
+                .as_deref()
+                .is_some_and(|c| self.container_up(c) == Some(true));
+        if live {
+            if let Some(e) = self.table().get_mut(&key) {
                 e.stopping = true;
             }
-            (e.info.id.clone(), e.container().map(str::to_string), live)
-        };
-        if live {
             // The script first, so it can't start the container after the
             // `rm`. A host run is its terminal's process tree: stopping the
             // terminal kills all of it.
-            let _ = self.terms.stop(&id);
+            let killed = self.kill_tree(&id);
             if let Some(container) = container
                 && let Ok(docker) = self.docker()
             {
                 docker_quiet(&docker, &["rm", "-f", &container]);
+            }
+            if let Err(why) = killed {
+                eprintln!("vibed: {why}");
+                return Err(fail(ErrorCode::Internal, why));
             }
             let info = {
                 let mut t = self.table();
@@ -708,6 +735,7 @@ impl Runs {
                 };
                 if e.info.phase == RunPhase::Running {
                     e.info.phase = RunPhase::Stopped;
+                    e.info.ended = Some(RunEnd::Stopped);
                 }
                 e.info.clone()
             };
@@ -884,16 +912,71 @@ impl Runs {
         }
     }
 
-    /// The run terminal changed (it exited): settle the run's phase.
-    fn on_terminal(&self, t: ToolTerminal) {
+    /// The run terminal changed. Its launcher exited while what it started
+    /// runs on (the terminal is held open, see
+    /// [`ToolSpec::hold_while_tree`]): the run stays `Running`, noting it.
+    /// The terminal exited (its whole process tree is gone): settle the
+    /// run's phase.
+    fn on_terminal(self: &Arc<Self>, t: ToolTerminal) {
         let SessionStatus::Exited { code } = t.status else {
+            if let Ok(Some(code)) = self.terms.root_exit(&t.id) {
+                self.on_launcher_exit(&t.id, code);
+            }
             return;
         };
+        // A container run whose `docker run` client went while the
+        // container is still up stays Running until the container is gone.
+        let container = {
+            let table = self.table();
+            table
+                .values()
+                .find(|e| e.info.id == t.id && e.info.phase == RunPhase::Running && !e.stopping)
+                .and_then(|e| e.container().map(str::to_string))
+        };
+        if let Some(name) = container
+            && self.container_up(&name) == Some(true)
+        {
+            eprintln!(
+                "vibed: run {}: its docker client exited ({code:?}) but container {name} is still up",
+                t.id
+            );
+            self.record_launcher_exit(&t.id, code);
+            let me = Arc::downgrade(self);
+            let id = t.id.clone();
+            let spawned = std::thread::Builder::new()
+                .name("vibed-run-container".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(CONTAINER_POLL);
+                        let Some(me) = me.upgrade() else { return };
+                        let watching = me
+                            .table()
+                            .values()
+                            .any(|e| e.info.id == id && e.info.phase == RunPhase::Running);
+                        if !watching {
+                            return;
+                        }
+                        if me.container_up(&name) != Some(true) {
+                            me.settle(&id, code);
+                            return;
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        self.settle(&t.id, code);
+    }
+
+    /// Run `id`'s terminal exited with `code` and nothing of it runs any
+    /// more: settle its phase.
+    fn settle(&self, id: &str, code: Option<i32>) {
         // A built client target: copy its artifacts out first, without
         // holding the table (they can be large).
         let pending = {
             let table = self.table();
-            let Some(e) = table.values().find(|e| e.info.id == t.id) else {
+            let Some(e) = table.values().find(|e| e.info.id == id) else {
                 return;
             };
             if e.info.phase != RunPhase::Running {
@@ -908,10 +991,10 @@ impl Runs {
             })
         };
         let snap = pending.map(|(artifacts, worktree, cache)| {
-            snapshot(&t.id, &artifacts, &worktree, &cache, &self.opts.root)
+            snapshot(id, &artifacts, &worktree, &cache, &self.opts.root)
         });
         let mut table = self.table();
-        let Some(e) = table.values_mut().find(|e| e.info.id == t.id) else {
+        let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
             return;
         };
         if e.info.phase != RunPhase::Running {
@@ -936,8 +1019,13 @@ impl Runs {
             }
         };
         eprintln!(
-            "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}",
-            t.id,
+            "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}{}",
+            id,
+            if e.info.launcher_exit.is_some() {
+                " (its program outlived the launcher, now gone too)"
+            } else {
+                ""
+            },
             if e.info.artifacts.is_empty() && e.artifact_files.is_empty() {
                 ""
             } else {
@@ -951,10 +1039,80 @@ impl Runs {
                 .join(", "),
         );
         if let Some(n) = &e.info.note {
-            eprintln!("vibed: run {}: {n}", t.id);
+            eprintln!("vibed: run {}: {n}", id);
         }
+        e.info.ended = Some(if e.stopping {
+            RunEnd::Stopped
+        } else if code == Some(0) && e.info.launcher_exit.is_none() {
+            RunEnd::Exited { code }
+        } else {
+            RunEnd::Died { code }
+        });
         e.info.phase = ended;
         self.publish(&e.info);
+    }
+
+    /// Run `id`'s launcher exited with `code` while the rest of its process
+    /// tree runs on: keep it `Running`, and log what is left (so we learn
+    /// why the launcher went away early).
+    ///
+    /// Nothing left (the tree emptied right after the launcher, the usual
+    /// end of a run): nothing to note, the terminal's exit settles it.
+    fn on_launcher_exit(&self, id: &str, code: Option<i32>) {
+        // Pids, not `tree_alive`: on Linux that counts unreaped zombies.
+        let pids = self.terms.tree_pids(id).unwrap_or_default();
+        if pids.is_empty() || !self.record_launcher_exit(id, code) {
+            return;
+        }
+        eprintln!(
+            "vibed: run {id}: the launcher exited ({code:?}) but its program runs on: {}",
+            describe_processes(&pids)
+        );
+    }
+
+    /// Note on Running run `id` that its launcher exited with `code` while
+    /// something of it runs on (its tree, or its container), and push it.
+    /// False if it was already noted or the run isn't Running.
+    fn record_launcher_exit(&self, id: &str, code: Option<i32>) -> bool {
+        let mut table = self.table();
+        let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
+            return false;
+        };
+        if e.info.phase != RunPhase::Running || e.info.launcher_exit.is_some() {
+            return false;
+        }
+        e.info.launcher_exit = Some(LauncherExit { code });
+        self.publish(&e.info);
+        true
+    }
+
+    /// Kill run `id`'s terminal with its whole process tree, even after its
+    /// launcher exited; returns once the tree is gone, else an error
+    /// naming the survivors (blocking).
+    fn kill_tree(&self, id: &str) -> Result<(), String> {
+        let stopped = self.terms.stop(id);
+        if self.terms.tree_alive(id).unwrap_or(false) {
+            let pids = self.terms.tree_pids(id).unwrap_or_default();
+            return Err(format!(
+                "run {id}: these processes survived Stop: {}",
+                if pids.is_empty() {
+                    "(unnamed)".to_string()
+                } else {
+                    describe_processes(&pids)
+                }
+            ));
+        }
+        stopped.map_err(|e| format!("run {id}: {e}"))
+    }
+
+    /// Whether container `name` is up: `None` when Docker can't say
+    /// (blocking).
+    fn container_up(&self, name: &str) -> Option<bool> {
+        let docker = self.docker().ok()?;
+        // A regex; names may show with a leading `/`.
+        let filter = format!("name=^/?{name}$");
+        let ids = docker_output(&docker, &["ps", "-q", "--filter", &filter])?;
+        Some(!ids.trim().is_empty())
     }
 
     /// Stop and forget the run under `key`: its terminal (with its process
@@ -965,7 +1123,9 @@ impl Runs {
             (e.info.id.clone(), e.container().map(str::to_string))
         });
         if let Some((id, container)) = old {
-            let _ = self.terms.stop(&id);
+            if let Err(why) = self.kill_tree(&id) {
+                eprintln!("vibed: {why}");
+            }
             if let Some(container) = container
                 && let Ok(docker) = self.docker()
             {
@@ -1001,6 +1161,38 @@ impl Runs {
     fn publish(&self, info: &RunInfo) {
         let _ = self.push.send(Push::Run(info.clone()));
     }
+}
+
+/// `pid 12 (dx), pid 34 (game)`: the live processes among `pids`, named
+/// (blocking: reads the process table).
+fn describe_processes(pids: &[u32]) -> String {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let wanted: Vec<Pid> = pids.iter().map(|&p| Pid::from_u32(p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&wanted),
+        ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
+    );
+    wanted
+        .iter()
+        .map(|pid| match sys.process(*pid) {
+            Some(p) => {
+                let cmd: Vec<String> = p
+                    .cmd()
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let name = p.name().to_string_lossy();
+                if cmd.is_empty() {
+                    format!("pid {pid} ({name})")
+                } else {
+                    format!("pid {pid} ({name}: {})", cmd.join(" "))
+                }
+            }
+            None => format!("pid {pid}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Copy a finished client run's artifacts out of the shared cache into

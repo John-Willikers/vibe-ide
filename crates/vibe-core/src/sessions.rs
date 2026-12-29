@@ -1739,6 +1739,7 @@ impl SessionManager {
             path_env: self.agent_path.as_deref(),
             env: &env,
             env_remove: &env_remove,
+            hold_while_tree: false,
         })
     }
 
