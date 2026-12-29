@@ -17,9 +17,25 @@ pub const AGENT_TAIL_LINES: usize = 60;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientPhase {
     Idle,
-    Downloading { done: u64, total: u64 },
+    Downloading {
+        done: u64,
+        total: u64,
+    },
     Running,
-    Exited { code: Option<i32> },
+    /// The program exited with `code` but what it started (its Job or
+    /// process group) runs on, e.g. a launcher that opened the game: still
+    /// running, Stop ends it.
+    Outlived {
+        code: Option<i32>,
+    },
+    Exited {
+        code: Option<i32>,
+    },
+    /// What outlived the program (see `Outlived`) went away on its own;
+    /// `code` is the program's, the rest's is unknown.
+    Died {
+        code: Option<i32>,
+    },
     Failed(String),
 }
 
@@ -74,6 +90,17 @@ pub fn status(run: Option<&RunInfo>, client: &ClientPhase) -> (String, Tone) {
                 Tone::Busy,
             ),
             ClientPhase::Running => (format!("{t} is running on this computer"), Tone::Good),
+            ClientPhase::Outlived { code } => (
+                format!(
+                    "{t} is still running on this computer (its launcher {})",
+                    exited(*code)
+                ),
+                Tone::Good,
+            ),
+            ClientPhase::Died { code } => (
+                format!("{t} died (its launcher had already {})", exited(*code)),
+                Tone::Bad,
+            ),
             ClientPhase::Exited { code: Some(0) } => (format!("{t} exited"), Tone::Muted),
             ClientPhase::Exited { code: Some(c) } => {
                 (format!("{t} exited with code {c}"), Tone::Bad)
@@ -189,7 +216,7 @@ pub fn is_live(run: Option<&RunInfo>, client: &ClientPhase) -> bool {
         Some(RunPhase::Running) => true,
         Some(RunPhase::Ready) => matches!(
             client,
-            ClientPhase::Downloading { .. } | ClientPhase::Running
+            ClientPhase::Downloading { .. } | ClientPhase::Running | ClientPhase::Outlived { .. }
         ),
         _ => false,
     }
@@ -865,6 +892,29 @@ mod tests {
             &ClientPhase::Idle
         ));
         assert!(!is_live(None, &ClientPhase::Running));
+    }
+
+    #[test]
+    fn a_client_program_outliving_its_launcher() {
+        let c = run(RunPhase::Ready, RunPlace::Client);
+        let outlived = ClientPhase::Outlived { code: Some(0) };
+        assert!(is_live(Some(&c), &outlived));
+        assert_eq!(
+            status(Some(&c), &outlived),
+            (
+                "web is still running on this computer (its launcher exited with code 0)".into(),
+                Tone::Good
+            )
+        );
+        let died = ClientPhase::Died { code: Some(0) };
+        assert!(!is_live(Some(&c), &died));
+        assert_eq!(
+            status(Some(&c), &died),
+            (
+                "web died (its launcher had already exited with code 0)".into(),
+                Tone::Bad
+            )
+        );
     }
 
     #[test]

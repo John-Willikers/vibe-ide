@@ -160,6 +160,34 @@ impl Process {
         self.child().try_wait()
     }
 
+    /// Something it started still runs: a member of its Job (Windows) or
+    /// of its process group (unix), itself included. Ask after
+    /// [`try_wait`](Self::try_wait) saw it exit, to learn whether the
+    /// program it launched (a game started by a launcher) outlived it:
+    /// before that, an exited but unreaped process still counts on unix.
+    /// A program that left the group on purpose (`setsid`, a daemon)
+    /// isn't counted (and [`kill`](Self::kill) doesn't reach it either).
+    pub fn tree_alive(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.active_processes().is_ok_and(|n| n > 0)
+        }
+        #[cfg(unix)]
+        {
+            let pgid = self.child().id() as libc::pid_t;
+            // SAFETY: signal 0 only checks that the group has members.
+            if unsafe { libc::killpg(pgid, 0) } == 0 {
+                return true;
+            }
+            // Members we may not signal still exist.
+            io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            matches!(self.try_wait(), Ok(None))
+        }
+    }
+
     /// Kill it and everything it started.
     pub fn kill(&self) {
         #[cfg(windows)]
@@ -427,6 +455,49 @@ mod tests {
                 .trim(),
             "run=1"
         );
+    }
+
+    #[test]
+    fn the_tree_lives_while_a_child_outlives_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, _) = collect();
+        // The child doesn't hold the output pipes, like a GUI program.
+        let p = Process::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 1 >/dev/null 2>&1 & exit 0".into()],
+            dir.path(),
+            out,
+        )
+        .unwrap();
+        assert_eq!(wait_exit(&p).code(), Some(0));
+        assert!(p.tree_alive(), "the sleep runs on");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while p.tree_alive() {
+            assert!(Instant::now() < deadline, "the tree emptied in time");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn kill_empties_an_outliving_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, _) = collect();
+        let p = Process::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 60 >/dev/null 2>&1 & exit 0".into()],
+            dir.path(),
+            out,
+        )
+        .unwrap();
+        wait_exit(&p);
+        assert!(p.tree_alive());
+        p.kill();
+        // The sleep is init's child now: it reaps it soon after the kill.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.tree_alive() {
+            assert!(Instant::now() < deadline, "killed with the group");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

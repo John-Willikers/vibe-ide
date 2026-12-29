@@ -483,8 +483,9 @@ impl RunView {
                 this.client = ClientPhase::Running;
                 cx.notify();
             });
-            // Output until the program and its pipes are done, then the
-            // exit status.
+            // Output until the program, what it started and its pipes are
+            // done, then the exit status (and whether something outlived
+            // the program: a launcher that opened the game).
             let log2 = log.clone();
             let mut cx2 = cx.clone();
             let feed = async move {
@@ -494,12 +495,45 @@ impl RunView {
                 }
             };
             let exited = {
-                let cx = cx.clone();
+                let mut cx = cx.clone();
+                let this = this.clone();
                 let process = Arc::clone(&process);
                 async move {
+                    // The program's exit code, once it exited.
+                    let mut code: Option<Option<i32>> = None;
                     loop {
-                        if let Ok(Some(s)) = process.try_wait() {
-                            return s.code();
+                        if code.is_none()
+                            && let Ok(Some(s)) = process.try_wait()
+                        {
+                            code = Some(s.code());
+                            if !process.tree_alive() {
+                                return (s.code(), false);
+                            }
+                            // Its Job / process group runs on: still live.
+                            let c = s.code();
+                            log::info!(
+                                "run: the program exited ({c:?}) but what it started runs on"
+                            );
+                            let _ = this.update(&mut cx, |this, cx| {
+                                if this
+                                    .process
+                                    .as_ref()
+                                    .is_some_and(|p| Arc::ptr_eq(p, &process))
+                                {
+                                    let note = format!(
+                                        "\r\n\x1b[2m▶ exited with code {c:?}; what it started \
+                                         runs on (Stop ends it)\x1b[0m\r\n"
+                                    );
+                                    this.client_log
+                                        .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
+                                    this.client = ClientPhase::Outlived { code: c };
+                                    cx.notify();
+                                }
+                            });
+                        } else if let Some(c) = code
+                            && !process.tree_alive()
+                        {
+                            return (c, true);
                         }
                         cx.background_executor()
                             .timer(Duration::from_millis(300))
@@ -507,7 +541,7 @@ impl RunView {
                     }
                 }
             };
-            let ((), code) = futures_join(feed, exited).await;
+            let ((), (code, outlived)) = futures_join(feed, exited).await;
             let _ = this.update(cx, |this, cx| {
                 if this
                     .process
@@ -516,11 +550,20 @@ impl RunView {
                 {
                     this.process = None;
                     this.launch_task = None;
-                    log::info!("run: the program exited ({code:?})");
-                    let note = format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n");
+                    let note = if outlived {
+                        log::info!("run: what the program started is gone too");
+                        "\r\n\x1b[2m▶ what it started is gone too\x1b[0m\r\n".to_string()
+                    } else {
+                        log::info!("run: the program exited ({code:?})");
+                        format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n")
+                    };
                     this.client_log
                         .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
-                    this.client = ClientPhase::Exited { code };
+                    this.client = if outlived {
+                        ClientPhase::Died { code }
+                    } else {
+                        ClientPhase::Exited { code }
+                    };
                 }
                 cx.notify();
             });
@@ -917,7 +960,9 @@ impl RunView {
                     .collect();
                 let busy = matches!(
                     self.client,
-                    ClientPhase::Downloading { .. } | ClientPhase::Running
+                    ClientPhase::Downloading { .. }
+                        | ClientPhase::Running
+                        | ClientPhase::Outlived { .. }
                 );
                 rows.push(
                     h_flex()
