@@ -33,7 +33,9 @@ param(
     # Biggest tracked files compared per worktree.
     [int]$Sample = 8,
     # Size of the live clone test file, MiB.
-    [int]$TestMiB = 256
+    [int]$TestMiB = 256,
+    # Don't time a clone of each Rust project's target folder.
+    [switch]$SkipTarget
 )
 
 $ErrorActionPreference = 'Stop'
@@ -127,6 +129,45 @@ public static class VibeCow {
                     ref data, Marshal.SizeOf(typeof(DUPLICATE_EXTENTS_DATA)),
                     IntPtr.Zero, 0, out ret, IntPtr.Zero))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    // Like vibe-git's clone_tree: folders made, regular files block-cloned
+    // keeping their times, links and other reparse points left out.
+    // Returns { files, bytes, dirs, skipped }.
+    public static long[] CloneTree(string src, string dst, long cluster) {
+        var st = new long[4];
+        CloneDir(new DirectoryInfo(src), dst, cluster, st);
+        return st;
+    }
+
+    static void CloneDir(DirectoryInfo src, string dst, long cluster, long[] st) {
+        Directory.CreateDirectory(dst);
+        st[2]++;
+        foreach (var e in src.EnumerateFileSystemInfos()) {
+            string to = Path.Combine(dst, e.Name);
+            if ((e.Attributes & FileAttributes.ReparsePoint) != 0) { st[3]++; continue; }
+            var d = e as DirectoryInfo;
+            if (d != null) { CloneDir(d, to, cluster, st); continue; }
+            var f = (FileInfo)e;
+            using (var s = new FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var o = new FileStream(to, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
+                long len = s.Length;
+                o.SetLength(len);
+                if (len > 0) {
+                    var data = new DUPLICATE_EXTENTS_DATA();
+                    data.FileHandle = s.SafeFileHandle.DangerousGetHandle();
+                    data.ByteCount = (len + cluster - 1) / cluster * cluster;
+                    int ret;
+                    if (!DeviceIoControl(o.SafeFileHandle, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                            ref data, Marshal.SizeOf(typeof(DUPLICATE_EXTENTS_DATA)),
+                            IntPtr.Zero, 0, out ret, IntPtr.Zero))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), f.FullName);
+                }
+                st[1] += len;
+            }
+            File.SetLastWriteTimeUtc(to, f.LastWriteTimeUtc);
+            st[0]++;
         }
     }
 
@@ -275,11 +316,18 @@ function Check-Volume([string]$dir, [string]$what, [bool]$mustClone) {
             $total = [VibeCow]::Total($a)
             if ($total -gt 0 -and $shared -eq $total) { Pass "clone1 uses the very same $total clusters as the source" }
             else { Fail "clone1 shares $shared of the source's $total clusters" }
-            Start-Sleep -Milliseconds 500
-            $used = $before - [VibeCow]::FreeBytes($scratch)
+            # ReFS can take a while to hand back the room it set aside for
+            # the clones' length before their blocks were shared.
             $copies = 4 * $TestMiB * 1MB
-            if ($used -lt $copies / 8) { Pass ("free space dropped {0} for 4 clones (full copies: {1})" -f (MiB $used), (MiB $copies)) }
-            else { Warn ("free space dropped {0} for 4 clones (full copies: {1}); other writes on the drive may skew this" -f (MiB $used), (MiB $copies)) }
+            $waited = 0
+            do {
+                Start-Sleep -Milliseconds 500; $waited += 0.5
+                $used = $before - [VibeCow]::FreeBytes($scratch)
+            } while ($used -ge $copies / 8 -and $waited -lt 15)
+            $msg = "free space dropped {0} for 4 clones (full copies: {1}) after {2}s" -f (MiB $used), (MiB $copies), $waited
+            if ($used -lt $copies / 8) { Pass $msg }
+            elseif ($shared -eq $total) { Info "${msg}: ReFS's free-space count lags; the shared clusters above are the real proof" }
+            else { Warn $msg }
         }
     } finally {
         Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
@@ -400,8 +448,26 @@ try {
                 elseif ($wt -match '\\\.vibe-worktrees\\|\\\.worktrees\\') { $kind = 'Vibe session' }
                 Write-Host "    [$kind] $wt"
                 if (-not (Test-Path -LiteralPath $wt)) { Info '      missing on disk (stale; git worktree prune clears it)'; continue }
+                # Which repo it really belongs to: a worktree left behind by a
+                # project move still points at the old copy's .git.
+                $dotgit = Join-Path $wt '.git'
+                if (Test-Path -LiteralPath $dotgit -PathType Leaf) {
+                    $gl = (Get-Content -LiteralPath $dotgit -TotalCount 1) -replace '^gitdir:\s*', ''
+                    $gl = $gl -replace '/', '\'
+                    if (-not [IO.Path]::IsPathRooted($gl)) { $gl = [IO.Path]::GetFullPath((Join-Path $wt $gl)) }
+                    $mainGit = (Join-Path (Resolve-Link $main) '.git')
+                    if (-not (Resolve-Link $gl).StartsWith($mainGit, 'OrdinalIgnoreCase')) {
+                        if (Test-Path -LiteralPath $gl) { Warn "      its git data is $gl, not in $mainGit : commits made here go to that copy" }
+                        else { Warn "      its git data $gl is gone: git doesn't work in this worktree any more" }
+                    }
+                }
+                $dirty = @(& git -C $wt status --porcelain 2>$null).Count
+                if ($dirty -gt 0) { Info "      $dirty uncommitted change(s) in it" }
                 $wtVol = (Volume-Key (Resolve-Link $wt)).DeviceID
-                if ($wtVol -ne $mainVol) { Fail '      on another volume than the main checkout: it can never share blocks'; continue }
+                if ($wtVol -ne $mainVol) {
+                    Warn '      on another drive than the project (made before the project moved?): it can never share blocks. New sessions go next to the project.'
+                    continue
+                }
 
                 $checked = 0; $sharing = 0; $same = 0; $bytesShared = 0
                 foreach ($f in $big) {
@@ -426,6 +492,44 @@ try {
                 else { Fail "      full copy: $msg" }
             }
         }
+    }
+
+    # -------------------------------------------------------------------
+    # What cloning a Rust build folder into a new session would cost: how
+    # many files, and how long a clone of them all takes (vibed gives a
+    # plugin cache folder 120s). Into a scratch folder, removed after.
+    if (-not $SkipTarget) {
+        Section 'Rust target folders (a timed clone of each)'
+        $any = $false
+        foreach ($p in $projects) {
+            $main = $p.FullName
+            $tgt = Join-Path $main 'target'
+            if (-not (Test-Path -LiteralPath (Join-Path $main 'Cargo.toml'))) { continue }
+            $any = $true
+            if (-not (Test-Path -LiteralPath $tgt)) { Info "$($p.Name): no target folder in the main checkout (never built there)"; continue }
+            $real = Resolve-Link $tgt
+            $vol = Volume-Key $real
+            $newest = Get-ChildItem -LiteralPath $real -Recurse -File -Force -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $scratch = Join-Path (Split-Path -Parent (Resolve-Link $main)) ('.vibe-cow-check-target-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            try {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $st = [VibeCow]::CloneTree($real, $scratch, [VibeCow]::ClusterSize($vol.Name))
+                $sw.Stop()
+                $secs = $sw.Elapsed.TotalSeconds
+                $msg = "{0}: cloned target ({1:N0} files, {2:N0} folders, {3}) in {4:N1}s; last built {5}" -f $p.Name,
+                    $st[0], $st[2], (MiB $st[1]), $secs, $(if ($newest) { $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm') } else { 'never' })
+                if ($secs -lt 60) { Pass $msg } elseif ($secs -lt 120) { Warn "$msg (close to vibed's 120s limit)" }
+                else { Fail "$msg (over vibed's 120s limit: a session would start without it)" }
+            } catch {
+                Warn "$($p.Name): target not cloned: $(ErrMsg $_)"
+            } finally {
+                $sw2 = [Diagnostics.Stopwatch]::StartNew()
+                Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+                Info ("  (removing the clone again took {0:N1}s)" -f $sw2.Elapsed.TotalSeconds)
+            }
+        }
+        if (-not $any) { Info 'no Rust projects' }
     }
 
     # -------------------------------------------------------------------
