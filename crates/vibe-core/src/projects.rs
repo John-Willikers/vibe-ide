@@ -7,8 +7,13 @@
 //! { "external": [{ "id": "ext-foo", "path": "/home/me/foo" }],
 //!   "last_opened": { "my-app": 1766300000 },
 //!   "default_agents": { "my-app": "gemini" },
-//!   "share_transcripts": ["my-app"] }
+//!   "share_transcripts": ["my-app"],
+//!   "relocated": ["my-game"],
+//!   "old_copies": { "my-game": ["/home/me/vibed/my-game"] } }
 //! ```
+//!
+//! A project of the root moved elsewhere ([`ProjectManager::relocate`])
+//! becomes an external entry under its old id, listed in `relocated`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,6 +48,19 @@ struct Registry {
     /// pushes (off unless listed).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     share_transcripts: BTreeSet<String>,
+    /// Ids of projects of the projects root that were moved out of it
+    /// ([`ProjectManager::relocate`]): they are external entries now, and
+    /// a folder of that name in the root (the old copy) is no project.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    relocated: BTreeSet<String>,
+    /// Project id -> the folders its moves left behind, oldest first, each
+    /// until [`ProjectManager::forget_old_copy`] (after it is deleted).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "old_copies_compat"
+    )]
+    old_copies: BTreeMap<String, Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +85,17 @@ pub struct ProjectManager {
     root: PathBuf,
     git: Arc<dyn GitBackend>,
     registry: Mutex<Registry>,
+    /// Projects being moved ([`crate::project_move`]) and sessions being
+    /// started, under one lock so neither starts while the other runs.
+    moving: Mutex<MoveState>,
+}
+
+#[derive(Default)]
+struct MoveState {
+    /// Ids of projects being moved: no new sessions meanwhile.
+    moving: BTreeSet<String>,
+    /// Sessions being started, per project id: no move meanwhile.
+    starting: BTreeMap<String, usize>,
 }
 
 impl ProjectManager {
@@ -81,6 +110,7 @@ impl ProjectManager {
             root,
             git,
             registry: Mutex::new(registry),
+            moving: Mutex::default(),
         })
     }
 
@@ -99,7 +129,7 @@ impl ProjectManager {
             let Ok(name) = entry.file_name().into_string() else {
                 continue; // ids are strings; skip non-UTF-8 names
             };
-            if !is_listable_name(&name) || !entry.path().is_dir() {
+            if !is_listable_name(&name) || reg.relocated.contains(&name) || !entry.path().is_dir() {
                 continue;
             }
             out.push(Resolved {
@@ -351,6 +381,143 @@ impl ProjectManager {
         Ok(kept)
     }
 
+    /// The projects root, canonicalized.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn git(&self) -> &Arc<dyn GitBackend> {
+        &self.git
+    }
+
+    /// Point project `id` at `new_path` (a copy of its folder made outside
+    /// the projects root, see [`crate::project_move`]), keeping its id and
+    /// so its history and settings. A project of the root becomes an
+    /// external entry under the same id, and the root folder of that name
+    /// stops being a project. The old folder is remembered as the
+    /// project's [`old_copy`](Self::old_copy). Persisted.
+    pub fn relocate(&self, id: &str, new_path: &Path) -> Result<ProjectInfo> {
+        if !new_path.is_dir() {
+            return Err(CoreError::NotFound(new_path.display().to_string()));
+        }
+        if new_path.starts_with(&self.root) {
+            return Err(invalid_path(new_path, "this is inside the projects root"));
+        }
+        {
+            let mut reg = self.lock();
+            let old = self.resolve(id, &reg)?;
+            if reg
+                .external
+                .iter()
+                .any(|e| e.id != id && e.path == new_path)
+            {
+                return Err(CoreError::AlreadyExists(new_path.display().to_string()));
+            }
+            let mut next = reg.clone();
+            match next.external.iter_mut().find(|e| e.id == id) {
+                Some(e) => e.path = new_path.to_path_buf(),
+                None => next.external.push(ExternalEntry {
+                    id: id.to_string(),
+                    path: new_path.to_path_buf(),
+                }),
+            }
+            if !old.external {
+                next.relocated.insert(id.to_string());
+            }
+            let copies = next.old_copies.entry(id.to_string()).or_default();
+            if !copies.contains(&old.path) {
+                copies.push(old.path);
+            }
+            self.persist(&next)?;
+            *reg = next;
+        }
+        self.get(id)
+    }
+
+    /// The folder project `id`'s last [`relocate`](Self::relocate) left
+    /// behind, if it is still recorded.
+    pub fn old_copy(&self, id: &str) -> Option<PathBuf> {
+        self.old_copies(id).pop()
+    }
+
+    /// Every folder project `id`'s moves left behind that is still
+    /// recorded, oldest first.
+    pub fn old_copies(&self, id: &str) -> Vec<PathBuf> {
+        self.lock().old_copies.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Stop recording `old` as an old copy of project `id` (it was deleted,
+    /// or isn't one any more). Persisted.
+    pub fn forget_old_copy(&self, id: &str, old: &Path) -> Result<()> {
+        let mut reg = self.lock();
+        if !reg
+            .old_copies
+            .get(id)
+            .is_some_and(|c| c.iter().any(|p| p == old))
+        {
+            return Ok(());
+        }
+        let mut next = reg.clone();
+        if let Some(copies) = next.old_copies.get_mut(id) {
+            copies.retain(|p| p != old);
+            if copies.is_empty() {
+                next.old_copies.remove(id);
+            }
+        }
+        self.persist(&next)?;
+        *reg = next;
+        Ok(())
+    }
+
+    /// Mark project `id` as being moved until the guard drops: a second
+    /// move is `Busy`, and so is [`check_not_moving`](Self::check_not_moving).
+    /// Also `Busy` while a session of it is starting
+    /// ([`begin_session_start`](Self::begin_session_start)).
+    pub fn begin_move(&self, id: &str) -> Result<MoveGuard<'_>> {
+        let mut state = self.move_state();
+        if state.starting.get(id).is_some_and(|n| *n > 0) {
+            return Err(CoreError::Busy(format!(
+                "a session of project {id} is starting: try again in a moment"
+            )));
+        }
+        if !state.moving.insert(id.to_string()) {
+            return Err(CoreError::Busy(format!(
+                "project {id} is already being moved"
+            )));
+        }
+        Ok(MoveGuard {
+            projects: self,
+            id: id.to_string(),
+        })
+    }
+
+    /// `Busy` while project `id` is being moved (new sessions wait).
+    pub fn check_not_moving(&self, id: &str) -> Result<()> {
+        if self.move_state().moving.contains(id) {
+            return Err(moving_busy(id));
+        }
+        Ok(())
+    }
+
+    /// Mark a session of project `id` as starting until the guard drops (the
+    /// session is in the session map by then): `Busy` while the project is
+    /// being moved, and [`begin_move`](Self::begin_move) is `Busy` meanwhile.
+    pub fn begin_session_start(&self, id: &str) -> Result<StartGuard<'_>> {
+        let mut state = self.move_state();
+        if state.moving.contains(id) {
+            return Err(moving_busy(id));
+        }
+        *state.starting.entry(id.to_string()).or_default() += 1;
+        Ok(StartGuard {
+            projects: self,
+            id: id.to_string(),
+        })
+    }
+
+    fn move_state(&self) -> MutexGuard<'_, MoveState> {
+        self.moving.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     // ------------------------------------------------------------ internals
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -368,7 +535,7 @@ impl ProjectManager {
     }
 
     fn resolve(&self, id: &str, reg: &Registry) -> Result<Resolved> {
-        if is_listable_name(id) {
+        if is_listable_name(id) && !reg.relocated.contains(id) {
             let path = self.root.join(id);
             if path.is_dir() {
                 return Ok(Resolved {
@@ -406,6 +573,8 @@ impl ProjectManager {
             external: r.external,
             default_agent,
             share_transcripts,
+            // Probed in the background by vibed (it fills this in).
+            storage: None,
         }
     }
 
@@ -448,6 +617,64 @@ impl ProjectManager {
         write_atomic(&self.config.state_dir.join(REGISTRY_FILE), &json)?;
         Ok(())
     }
+}
+
+/// [`ProjectManager::begin_move`]'s mark; dropping it ends the move.
+pub struct MoveGuard<'a> {
+    projects: &'a ProjectManager,
+    id: String,
+}
+
+impl Drop for MoveGuard<'_> {
+    fn drop(&mut self) {
+        self.projects.move_state().moving.remove(&self.id);
+    }
+}
+
+/// [`ProjectManager::begin_session_start`]'s mark; dropping it ends the start.
+pub struct StartGuard<'a> {
+    projects: &'a ProjectManager,
+    id: String,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.projects.move_state();
+        if let Some(n) = state.starting.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                state.starting.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn moving_busy(id: &str) -> CoreError {
+    CoreError::Busy(format!(
+        "project {id} is being moved: start sessions once it's done"
+    ))
+}
+
+/// `old_copies` values: a list, or one path (how protocol 60's first
+/// builds wrote it).
+fn old_copies_compat<'de, D>(d: D) -> std::result::Result<BTreeMap<String, Vec<PathBuf>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(PathBuf),
+        Many(Vec<PathBuf>),
+    }
+    let raw = BTreeMap::<String, OneOrMany>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .map(|(id, v)| match v {
+            OneOrMany::One(p) => (id, vec![p]),
+            OneOrMany::Many(ps) => (id, ps),
+        })
+        .collect())
 }
 
 fn load_registry(path: &Path) -> Result<Registry> {

@@ -1171,6 +1171,33 @@ pub enum ClientMsg {
     SetProjectsRoot {
         path: String,
     },
+    // ---- Move a project (protocol 60) ----
+    /// Move project `project_id`'s folder (its git data included) to
+    /// `dest`: the new project folder itself, which must not exist yet, in
+    /// a folder that does, outside the projects root. Refused (`Conflict`,
+    /// naming them) while the project has live sessions. The folder is
+    /// copied (robocopy on Windows), the copy checked (`git status` works,
+    /// `HEAD` matches), then the project re-registered there under the same
+    /// id (so its history, plans and settings stay), and `git worktree
+    /// prune` run in it. The original stays until
+    /// [`ClientMsg::DeleteOldProjectCopy`]; a failed move removes the
+    /// partial copy and changes nothing else. While it runs, the requesting
+    /// connection gets [`ServerMsg::MoveProgress`]. Replies
+    /// [`ServerMsg::ProjectMoved`].
+    MoveProject {
+        project_id: String,
+        dest: String,
+    },
+    /// Delete `old_path`, a folder a [`ClientMsg::MoveProject`] of
+    /// `project_id` left behind (its [`ProjectMove::old_path`]). Only such
+    /// a folder can be deleted this way, and only while it is no project's
+    /// folder (nor holds or is inside one): else `Invalid`, and it is no
+    /// longer recorded as an old copy. Old copies the user kept stay
+    /// recorded. Replies `Ok`; `NotFound` when `old_path` isn't recorded.
+    DeleteOldProjectCopy {
+        project_id: String,
+        old_path: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1588,6 +1615,35 @@ pub enum ServerMsg {
         /// Projects of the old folder registered now so they stay listed.
         kept: Vec<String>,
     },
+    /// A project's [`ProjectStorage`] was (re)probed, pushed to every
+    /// client (protocol 60). `ListProjects` / `OpenProject` carry the
+    /// last probe, or `None` while the first one runs; this follows.
+    ProjectStorage {
+        project_id: String,
+        storage: ProjectStorage,
+    },
+    /// Progress of a running [`ClientMsg::MoveProject`]: bytes copied so
+    /// far out of the folder's total. Pushed to the connection that asked,
+    /// a few times a second at most (protocol 60).
+    MoveProgress {
+        project_id: String,
+        copied: u64,
+        total: u64,
+    },
+    /// Reply to [`ClientMsg::MoveProject`] (protocol 60).
+    ProjectMoved(Box<ProjectMove>),
+}
+
+/// A finished [`ClientMsg::MoveProject`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMove {
+    /// The project at its new path, same id as before.
+    pub project: ProjectInfo,
+    /// The original folder, still there: delete it with
+    /// [`ClientMsg::DeleteOldProjectCopy`].
+    pub old_path: String,
+    /// Its size in bytes (what deleting it frees).
+    pub old_bytes: u64,
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].
@@ -3628,6 +3684,29 @@ pub struct ProjectInfo {
     /// PR pushes also share the session's redacted Claude transcript (see
     /// [`ClientMsg::SetProjectShareTranscripts`], protocol 54).
     pub share_transcripts: bool,
+    /// The project's disk as last probed (protocol 60); `None` until the
+    /// daemon's first background probe of it finishes, then
+    /// [`ServerMsg::ProjectStorage`] brings it.
+    pub storage: Option<ProjectStorage>,
+}
+
+/// What a project's disk costs per session: each session's worktree is a
+/// full copy of the checkout unless the volume can clone files
+/// (copy-on-write: Btrfs, XFS, APFS, ReFS / a Windows Dev Drive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStorage {
+    /// The volume's filesystem as the OS names it (`NTFS`, `ReFS`,
+    /// `ext4`, `btrfs`, `apfs`, ...); empty when it couldn't be found.
+    pub filesystem: String,
+    /// The volume's mount point (`E:\`, `/`, `/mnt/data`); empty when
+    /// it couldn't be found.
+    pub volume: String,
+    /// Files on the volume can be cloned, so sessions share their data.
+    pub can_clone: bool,
+    /// Bytes of the checkout (the repo's tracked files).
+    pub checkout_bytes: u64,
+    /// Free bytes on the volume, when known.
+    pub free_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

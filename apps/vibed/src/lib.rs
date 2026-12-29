@@ -57,6 +57,7 @@ mod session_plan;
 mod setup;
 #[cfg(not(windows))]
 mod shells;
+mod storage;
 mod sysstats;
 mod tool_summaries;
 pub mod transcripts;

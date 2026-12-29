@@ -159,6 +159,8 @@ commands! {
     ShowActions = "Actions: open the GitHub Actions runs", "View", App, "", "", true;
     /// A GitHub repository for a project without a GitHub remote.
     CreateGitHubRepo = "GitHub: create a repo for this project", "General", App, "", "", true;
+    /// Copy the open project to another folder or drive (same id).
+    MoveProject = "Move project to…", "General", App, "", "", true;
     /// Talk a bug, a feature request or feedback through with Claude and
     /// file it as an issue on the Vibe IDE repository.
     SendFeedback = "Send feedback…", "General", App, "", "", true;

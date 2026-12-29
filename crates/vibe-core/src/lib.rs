@@ -18,6 +18,7 @@ pub mod error;
 pub mod fsutil;
 pub mod plugins;
 mod proctree;
+pub mod project_move;
 pub mod projects;
 pub mod pty;
 pub mod ring;

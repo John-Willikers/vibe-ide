@@ -6,6 +6,9 @@
 //! calls in `spawn_blocking`. A gix-backed reader can be swapped in later
 //! behind the same trait if profiling ever shows the need.
 
+pub mod clone;
+pub mod cow;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -206,6 +209,9 @@ pub trait GitBackend: Send + Sync {
     /// True when no tracked file in `dir` differs from HEAD (index or
     /// working tree). Untracked files don't count.
     fn is_clean(&self, dir: &Path) -> Result<bool>;
+    /// `git worktree prune`: drop the admin entries of worktrees whose
+    /// folders are gone.
+    fn prune_worktrees(&self, repo: &Path) -> Result<()>;
     /// Number of commits in `to` that aren't in `from` (`from..to`).
     fn count_commits(&self, dir: &Path, from: &str, to: &str) -> Result<u32>;
     /// URL of `remote`, `None` if there is no such remote.
@@ -394,7 +400,7 @@ const REMOVE_PASSES: u32 = 1;
 /// Delete `path` and everything under it as far as possible, retrying what
 /// is left a few times on Windows. Returns the paths that couldn't be
 /// deleted.
-fn remove_dir_retrying(path: &Path) -> Vec<PathBuf> {
+pub fn remove_dir_retrying(path: &Path) -> Vec<PathBuf> {
     let mut left = Vec::new();
     for pass in 0..REMOVE_PASSES {
         if pass > 0 {
@@ -778,6 +784,27 @@ fn parse_raw_numstat(bytes: &[u8]) -> Result<(Vec<RawEntry>, LineStats)> {
     Ok((entries, stats))
 }
 
+/// Today's `git worktree add -b <branch> <path> <base>`: every file
+/// written out again.
+pub fn plain_worktree_add(
+    repo: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    base_oid: &str,
+) -> Result<()> {
+    let args: [&OsStr; 7] = [
+        "worktree".as_ref(),
+        "add".as_ref(),
+        "-q".as_ref(),
+        "-b".as_ref(),
+        branch.as_ref(),
+        worktree_path.as_os_str(),
+        base_oid.as_ref(),
+    ];
+    run(repo, &args)?;
+    Ok(())
+}
+
 impl CliGit {
     /// Does `rev` name something with a tree?
     fn file_at_rev_ok(&self, dir: &Path, rev: &str) -> Result<bool> {
@@ -878,17 +905,37 @@ impl GitBackend for CliGit {
         if let Some(parent) = worktree_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let args: [&OsStr; 7] = [
-            "worktree".as_ref(),
-            "add".as_ref(),
-            "-q".as_ref(),
-            "-b".as_ref(),
-            branch.as_ref(),
-            worktree_path.as_os_str(),
-            base_oid.as_ref(),
-        ];
-        run(repo, &args)?;
-        Ok(())
+        if clone::can_clone(repo, worktree_path) {
+            let started = Instant::now();
+            match cow::create_worktree_cloned(repo, worktree_path, branch, &base_oid) {
+                Ok(s) => {
+                    eprintln!(
+                        "vibed: worktree {}: cloned {} files ({:.1} MiB) from the main checkout, \
+                         checked out {} in {:.1}s",
+                        worktree_path.display(),
+                        s.cloned_files,
+                        s.cloned_bytes as f64 / (1024.0 * 1024.0),
+                        s.checked_out,
+                        started.elapsed().as_secs_f64()
+                    );
+                    return Ok(());
+                }
+                // Only when it cleaned up after itself: no folder, no branch.
+                Err(e) if !worktree_path.exists() && !branch_exists(repo, branch)? => {
+                    eprintln!(
+                        "vibed: worktree {}: cloning failed, plain checkout instead: {e}",
+                        worktree_path.display()
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            eprintln!(
+                "vibed: worktree {}: plain checkout (no block cloning here)",
+                worktree_path.display()
+            );
+        }
+        plain_worktree_add(repo, worktree_path, branch, &base_oid)
     }
 
     fn create_worktree_tracking(
@@ -1496,6 +1543,10 @@ impl GitBackend for CliGit {
             &["status", "--porcelain", "-z", "--untracked-files=no"],
         )?;
         Ok(status.is_empty())
+    }
+
+    fn prune_worktrees(&self, repo: &Path) -> Result<()> {
+        run(repo, &["worktree", "prune"]).map(drop)
     }
 
     fn count_commits(&self, dir: &Path, from: &str, to: &str) -> Result<u32> {

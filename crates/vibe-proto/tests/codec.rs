@@ -48,6 +48,13 @@ fn project() -> ProjectInfo {
         external: false,
         default_agent: Some("gemini".into()),
         share_transcripts: false,
+        storage: Some(ProjectStorage {
+            filesystem: "NTFS".into(),
+            volume: "E:\\".into(),
+            can_clone: false,
+            checkout_bytes: 30 << 30,
+            free_bytes: Some(1 << 40),
+        }),
     }
 }
 
@@ -833,6 +840,14 @@ fn client_samples() -> Vec<ClientMsg> {
             name: Some("hello-2".into()),
             trust: false,
         },
+        ClientMsg::MoveProject {
+            project_id: "my-game".into(),
+            dest: "X:\\MyGame".into(),
+        },
+        ClientMsg::DeleteOldProjectCopy {
+            project_id: "my-game".into(),
+            old_path: "C:\\Users\\me\\vibed\\my-game".into(),
+        },
     ]
 }
 
@@ -950,6 +965,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 last_opened: None,
                 default_agent: None,
                 share_transcripts: true,
+                storage: None,
                 ..project()
             },
         ]),
@@ -2251,6 +2267,26 @@ fn server_samples() -> Vec<ServerMsg> {
         repo: "octo/hello".into(),
         line: "Receiving objects:  42% (420/1000)".into(),
     });
+    v.push(ServerMsg::ProjectStorage {
+        project_id: "my-app".into(),
+        storage: ProjectStorage {
+            filesystem: "ReFS".into(),
+            volume: "D:\\".into(),
+            can_clone: true,
+            checkout_bytes: 5,
+            free_bytes: None,
+        },
+    });
+    v.push(ServerMsg::MoveProgress {
+        project_id: "my-game".into(),
+        copied: 12 << 30,
+        total: 30 << 30,
+    });
+    v.push(ServerMsg::ProjectMoved(Box::new(ProjectMove {
+        project: project(),
+        old_path: "E:\\Games\\MyGame".into(),
+        old_bytes: 30 << 30,
+    })));
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
