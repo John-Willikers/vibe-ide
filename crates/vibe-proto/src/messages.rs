@@ -1072,16 +1072,22 @@ pub enum ClientMsg {
     /// onto it. PRs from forks are refused (`InvalidRequest`); a head
     /// branch checked out in another worktree is a `Conflict`. `agent` and
     /// `chat` as in [`ClientMsg::CreateSession`] /
-    /// [`ClientMsg::StartIssueSession`]. `resume` (continue a teammate's
-    /// shared Claude conversation) is accepted but not used yet: the
-    /// session always starts a fresh conversation. Replies
+    /// [`ClientMsg::StartIssueSession`].
+    ///
+    /// `transcript` (protocol 57; it replaced `resume: bool`) says what
+    /// to do with a teammate's Claude conversation shared on the branch
+    /// (see [`ClientMsg::SetProjectShareTranscripts`]): the one of Claude
+    /// session `transcript_session` when given, else the newest. When it
+    /// is wanted but there is none (or it can't be read), the session
+    /// starts fresh with the reason in [`SessionInfo::warnings`]. Replies
     /// [`ServerMsg::Sessions`] with the new session.
     StartPrSession {
         project_id: String,
         number: u64,
         agent: Option<String>,
         chat: bool,
-        resume: bool,
+        transcript: PrTranscript,
+        transcript_session: Option<String>,
     },
     /// Turn sharing of the project's sessions' Claude transcripts on or off
     /// (protocol 54; off by default). While on, every PR push from Vibe
@@ -1116,6 +1122,21 @@ pub enum ClientMsg {
         name: Option<String>,
         trust: bool,
     },
+}
+
+/// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
+/// conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrTranscript {
+    /// Leave it: a fresh conversation, nothing looked up.
+    #[default]
+    Ignore,
+    /// Show it read-only in the chat log, under a [`ChatEvent::Divider`],
+    /// above a fresh conversation.
+    Show,
+    /// Take it over (its id and transcript, moved to the new worktree):
+    /// Claude carries on with it.
+    Resume,
 }
 
 /// One client's [`ClientMsg::ReportPresence`].
@@ -4072,6 +4093,12 @@ pub enum ChatEvent {
         /// Its final text, as Claude summarizes it (at most 16 KiB).
         summary: String,
         usage: AgentUsage,
+    },
+    /// A labelled line across the conversation (protocol 57), e.g. above a
+    /// teammate's conversation brought into a session picked up from their
+    /// pull request ("Conversation from @alice's session, shared ...").
+    Divider {
+        text: String,
     },
 }
 

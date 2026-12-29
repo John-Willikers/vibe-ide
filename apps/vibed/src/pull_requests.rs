@@ -15,6 +15,13 @@
 //!   away ([`vibe_core::SessionManager::adopt_pr`]), so the merge panel's
 //!   "pull request" pushes onto it instead of opening a new one.
 //!
+//! - **Their conversation.** With `transcript` `Show` or `Resume`, the
+//!   teammate's Claude conversation shared on the branch (#176) is
+//!   brought in: shown in the chat log, or installed as the session's own
+//!   transcript (the session taking their session id) so the first start
+//!   resumes it. See [`crate::transcripts`]. Without one, the session
+//!   starts fresh with a warning.
+//!
 //! `gh` missing, logged out or failing is a `Conflict` with its message.
 
 use std::collections::HashMap;
@@ -24,10 +31,11 @@ use std::sync::Mutex;
 use serde_json::Value;
 use vibe_core::CreateOpts;
 use vibe_git::{CliGit, GitBackend, NETWORK_TIMEOUT};
-use vibe_proto::{ErrorCode, PullRequestInfo, SessionInfo, SessionStatus};
+use vibe_proto::{ErrorCode, PrTranscript, PullRequestInfo, SessionInfo, SessionStatus};
 
 use crate::merge::{MergeFail, REMOTE, gh_path, run_gh};
 use crate::server::State;
+use crate::transcripts;
 
 /// The fields `gh pr list` is asked for.
 const LIST_FIELDS: &str = "number,title,url,author,headRefName,baseRefName,isCrossRepository,isDraft,updatedAt,closingIssuesReferences";
@@ -80,8 +88,9 @@ pub(crate) fn list(
                 LIST_FIELDS,
             ];
             let json = gh_json(state, &repo, &args, "gh pr list")?;
-            let prs = parse_pr_list(&json)
+            let mut prs = parse_pr_list(&json)
                 .map_err(|e| MergeFail::new(ErrorCode::Io, format!("gh pr list: {e}")))?;
+            mark_shared_transcripts(&repo, &mut prs);
             state.pull_requests.put(project_id, prs.clone());
             prs
         }
@@ -89,15 +98,17 @@ pub(crate) fn list(
     Ok(with_sessions(state, project_id, prs))
 }
 
-/// `ClientMsg::StartPrSession`. `resume` is not used yet: the session
-/// always starts a fresh conversation.
+/// `ClientMsg::StartPrSession`. With `transcript` other than `Ignore`, a
+/// teammate's shared conversation is brought in ([`bring_in`]); any
+/// problem with it is a warning on the session, never a failure.
 pub(crate) fn start(
     state: &State,
     project_id: &str,
     number: u64,
     agent: Option<String>,
     chat: bool,
-    _resume: bool,
+    transcript: PrTranscript,
+    transcript_session: Option<String>,
 ) -> Result<Vec<SessionInfo>, MergeFail> {
     let repo = state.projects.path_of(project_id)?;
     let n = number.to_string();
@@ -157,8 +168,18 @@ pub(crate) fn start(
         fetch_branch(&git, &repo, &pr.base)?;
         format!("{REMOTE}/{}", pr.base)
     };
+    let brought = bring_in(
+        state,
+        &repo,
+        project_id,
+        &pr.head,
+        transcript,
+        transcript_session,
+    );
     let opts = CreateOpts {
-        id: Some(vibe_core::new_session_id()),
+        id: Some(brought.id.clone()),
+        resume_existing: brought.installed.is_some(),
+        warnings: brought.warnings.clone(),
         agent,
         chat,
         branch: Some(pr.head.clone()),
@@ -168,7 +189,18 @@ pub(crate) fn start(
         issues: pr.closing_issues.clone(),
         ..CreateOpts::default()
     };
-    let info = state.sessions.create(project_id, opts)?;
+    let info = match state.sessions.create(project_id, opts) {
+        Ok(info) => info,
+        Err(e) => {
+            if let Some(path) = &brought.installed {
+                transcripts::uninstall(path);
+            }
+            return Err(e.into());
+        }
+    };
+    if let Some(bundle) = &brought.seed {
+        seed_chat(state, &info.id, bundle, brought.installed.is_some());
+    }
     let author = Some(pr.author.as_str()).filter(|a| !a.is_empty());
     if let Err(e) = state
         .sessions
@@ -181,6 +213,115 @@ pub(crate) fn start(
     }
     state.publish(&info.id);
     Ok(vec![state.with_cached_files(info)])
+}
+
+/// Fill in [`PullRequestInfo::has_transcript`]: one `git ls-remote` of
+/// the shared transcripts on `origin`. Best effort: a failure (no
+/// `origin`, offline) leaves them all `false`.
+fn mark_shared_transcripts(repo: &Path, prs: &mut [PullRequestInfo]) {
+    if prs.is_empty() {
+        return;
+    }
+    let shared = match transcripts::shared_branches(&CliGit, repo, REMOTE, NETWORK_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("vibed: shared transcripts not listed: {e}");
+            return;
+        }
+    };
+    for pr in prs {
+        pr.has_transcript = !pr.cross_repo && shared.contains(&pr.head);
+    }
+}
+
+/// What [`bring_in`] made of a teammate's shared conversation.
+struct BroughtIn {
+    /// The new session's id: the teammate's when their conversation was
+    /// installed for resume, else a fresh one.
+    id: String,
+    /// The installed transcript (to remove if the session isn't created).
+    installed: Option<PathBuf>,
+    /// The conversation to show in the chat log.
+    seed: Option<transcripts::SharedBundle>,
+    /// Why it wasn't brought in (or only in part).
+    warnings: Vec<String>,
+}
+
+/// Fetch the teammate's conversation shared on `branch` (session `wanted`,
+/// else the newest) and get it ready: for `Show`, to seed the chat log;
+/// for `Resume`, installed under the new worktree's Claude project folder
+/// as session id (theirs, unless taken here: then a fresh id) so the
+/// first start `--resume`s it, and shown in the chat log too.
+fn bring_in(
+    state: &State,
+    repo: &Path,
+    project_id: &str,
+    branch: &str,
+    transcript: PrTranscript,
+    wanted: Option<String>,
+) -> BroughtIn {
+    let mut out = BroughtIn {
+        id: vibe_core::new_session_id(),
+        installed: None,
+        seed: None,
+        warnings: Vec::new(),
+    };
+    if transcript == PrTranscript::Ignore {
+        return out;
+    }
+    let bundle = match transcripts::fetch_shared(repo, branch, wanted.as_deref()) {
+        Ok(b) => b,
+        Err(why) => {
+            out.warnings.push(why);
+            return out;
+        }
+    };
+    if transcript == PrTranscript::Resume {
+        match resume_install(state, project_id, &bundle) {
+            Ok((id, path)) => {
+                out.id = id;
+                out.installed = Some(path);
+            }
+            Err(e) => out.warnings.push(format!(
+                "{e}, so this session starts a fresh conversation; theirs is shown in the chat view."
+            )),
+        }
+    }
+    out.seed = Some(bundle);
+    out
+}
+
+/// Install `bundle` for `--resume` (see [`bring_in`]): the session id and
+/// the transcript's path.
+fn resume_install(
+    state: &State,
+    project_id: &str,
+    bundle: &transcripts::SharedBundle,
+) -> Result<(String, PathBuf), String> {
+    let root = state
+        .sessions
+        .transcript_root()
+        .ok_or("Claude's transcript folder isn't known to the daemon")?;
+    let in_use =
+        |id: &str| state.sessions.get(id).is_ok() || state.sessions.find_transcript(id).is_some();
+    let id = transcripts::resume_id(&bundle.meta.session_id, in_use);
+    let worktree = transcripts::resolved_path(&state.sessions.worktree_path_for(project_id, &id));
+    let path = transcripts::install_for_resume(bundle, &root, &worktree, &id)
+        .map_err(|e| format!("Couldn't install the teammate's Claude conversation ({e})"))?;
+    Ok((id, path))
+}
+
+/// Put the teammate's conversation in the new session's chat log, under a
+/// divider. When it was resumed, the transcript (which holds it now) counts
+/// as imported, so the chat view doesn't show it twice.
+fn seed_chat(state: &State, id: &str, bundle: &transcripts::SharedBundle, resumed: bool) {
+    let events = transcripts::seed_events(bundle, resumed);
+    if let Err(e) = state.sessions.chat_record(id, events) {
+        eprintln!("vibed: could not show the shared conversation in session {id}: {e}");
+    }
+    if resumed && let Err(e) = state.sessions.transcript_imported(id) {
+        eprintln!("vibed: chat import state of session {id}: {e}");
+    }
 }
 
 /// `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch>`:

@@ -73,6 +73,12 @@ args = ["-c", '''printf 'ready\n'; read x; i=0; while [ $i -lt {VOLUME_LINES} ];
 [agents.argv]
 command = "sh"
 args = ["-c", '''printf 'ARGS:%s|\n' "$*"; exec cat''', "argv0"]
+
+# Claude's arguments, a fresh conversation or a resumed one.
+[agents.resumer]
+command = "sh"
+args = ["-c", '''printf 'ARGS:%s|\n' "$*"; exec cat''', "argv0", "--session-id", "{{session_id}}"]
+resume_args = ["-c", '''printf 'ARGS:%s|\n' "$*"; exec cat''', "argv0", "--resume", "{{session_id}}"]
 "#,
         root = root.display(),
         VOLUME_LINES = VOLUME_LINES,
@@ -359,6 +365,7 @@ async fn handshake_returns_welcome_and_ping_pongs() {
                     "goose",
                     "opencode",
                     "qwen",
+                    "resumer",
                     "volume"
                 ],
                 "built-ins plus config.toml agents, sorted"
@@ -3104,7 +3111,8 @@ fn start_pr(project: &str, number: u64) -> ClientMsg {
         number,
         agent: None,
         chat: false,
-        resume: false,
+        transcript: vibe_proto::PrTranscript::Ignore,
+        transcript_session: None,
     }
 }
 
@@ -3500,6 +3508,242 @@ async fn pulling_a_teammates_conflicting_commits_leaves_the_rebase() {
     let r = pull_branch(&c, &info.id).await;
     assert!(!r.ok);
     assert!(r.message.contains("uncommitted changes"), "{r:?}");
+    d.shutdown().await;
+}
+
+/// Share a teammate's conversation the way #176 does, from a clone of
+/// their own: a commit holding `transcript.jsonl`, a subagent and
+/// `meta.json` (their redacted worktree `cwd`), pushed to
+/// `refs/vibe/transcripts/<branch>/<id>` on `bare`.
+fn share_as_teammate(tmp: &Path, bare: &Path, branch: &str, id: &str, cwd: &str) {
+    let sharer = tmp.join(format!("sharer-{id}"));
+    git(tmp, &["init", "-q", sharer.to_str().unwrap()]);
+    let user = serde_json::json!({
+        "type": "user", "uuid": "u1", "sessionId": id, "cwd": cwd,
+        "timestamp": "2026-12-28T10:00:00.000Z",
+        "message": {"role": "user", "content": "Let's fix the parser together"},
+    });
+    let assistant = serde_json::json!({
+        "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": id, "cwd": cwd,
+        "timestamp": "2026-12-28T10:00:01.000Z",
+        "message": {"role": "assistant", "id": "msg_1", "model": "claude-opus-5-5", "content": [
+            {"type": "text", "text": "Reading the parser first."},
+            {"type": "tool_use", "id": "toolu_1", "name": "Read",
+             "input": {"file_path": format!("{cwd}/src/parse.rs")}},
+        ]},
+    });
+    std::fs::write(
+        sharer.join("transcript.jsonl"),
+        format!("{user}\n{assistant}\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(sharer.join("subagents")).unwrap();
+    let sub = serde_json::json!({"type": "user", "isSidechain": true, "sessionId": id, "cwd": cwd});
+    std::fs::write(sharer.join("subagents/agent-x1.jsonl"), format!("{sub}\n")).unwrap();
+    let meta = serde_json::json!({
+        "session_id": id, "branch": branch, "author": "mate", "title": "Parser",
+        "vibe_version": "0.1.0", "shared_at": 1_766_937_600, "cwd": cwd,
+    });
+    std::fs::write(sharer.join("meta.json"), meta.to_string()).unwrap();
+    git(&sharer, &["add", "-A"]);
+    git(&sharer, &["commit", "-q", "-m", "vibe: transcript"]);
+    let refspec = format!("HEAD:refs/vibe/transcripts/{branch}/{id}");
+    git(&sharer, &["push", "-q", bare.to_str().unwrap(), &refspec]);
+}
+
+fn start_pr_with(number: u64, transcript: vibe_proto::PrTranscript) -> ClientMsg {
+    ClientMsg::StartPrSession {
+        project_id: "demo".into(),
+        number,
+        agent: Some("resumer".into()),
+        chat: false,
+        transcript,
+        transcript_session: None,
+    }
+}
+
+async fn start_pr_session(c: &Client, msg: ClientMsg) -> SessionInfo {
+    match c.request(msg).await.unwrap() {
+        ServerMsg::Sessions(mut s) => s.remove(0),
+        other => panic!("expected Sessions, got {other:?}"),
+    }
+}
+
+async fn chat_events(c: &Client, sid: &str) -> Vec<vibe_proto::ChatEvent> {
+    match c
+        .request(ClientMsg::ChatHistory {
+            session_id: sid.into(),
+            before: None,
+            limit: 500,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::ChatHistory { events, .. } => events.into_iter().map(|e| e.event).collect(),
+        other => panic!("expected ChatHistory, got {other:?}"),
+    }
+}
+
+/// Claude's project folder of the worktree `wt` under `root`.
+fn claude_project_dir(root: &Path, wt: &str) -> PathBuf {
+    let real = std::fs::canonicalize(wt).unwrap();
+    let name: String = real
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    root.join(name)
+}
+
+async fn end_with_cleanup(c: &Client, sid: &str) {
+    c.request(ClientMsg::EndSession {
+        session_id: sid.into(),
+        cleanup: true,
+        keep_branch: false,
+    })
+    .await
+    .unwrap();
+}
+
+/// #177: picking up a teammate's PR brings their shared Claude
+/// conversation in: resumed (their session id, the transcript moved under
+/// the new worktree's project folder, `--resume <id>` on the first start),
+/// resumed again under a fresh id when theirs is taken, shown read-only
+/// under a divider, or (none shared) a fresh session with a warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn picked_up_pr_resumes_or_shows_the_teammates_conversation() {
+    use vibe_proto::{ChatEvent, PrTranscript};
+    let d = Daemon::start_configured(
+        vibed::server::POLL_INTERVAL,
+        |d| Some(fake_gh(d)),
+        |server, d| server.with_transcript_root(Some(d.tmp.path().join("claude-projects"))),
+    )
+    .await;
+    let root = d.dirs.tmp.path().join("claude-projects");
+    let (c, mut ev) = d.client().await;
+    let tmp = d.dirs.tmp.path();
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    std::fs::write(repo.join("shared.txt"), "one\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let bare = tmp.join("origin.git");
+    git(tmp, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "master"]);
+    for branch in ["feature/thing", "feature/quiet"] {
+        let refspec = format!("master:refs/heads/{branch}");
+        git(&repo, &["push", "-q", "origin", &refspec]);
+    }
+    let pr = |n: u64, head: &str| {
+        format!(
+            r#"{{"number":{n},"title":"PR {n}","url":"https://github.com/example/demo/pull/{n}",
+"author":{{"login":"mate"}},"headRefName":"{head}","baseRefName":"master",
+"isCrossRepository":false,"isDraft":false,"updatedAt":"2026-12-28T10:00:00Z",
+"closingIssuesReferences":[]}}"#
+        )
+    };
+    std::fs::write(tmp.join("pr-42.json"), pr(42, "feature/thing")).unwrap();
+    std::fs::write(tmp.join("pr-44.json"), pr(44, "feature/quiet")).unwrap();
+    let theirs = "abcdef01-2345-6789-abcd-ef0123456789";
+    let their_cwd = "~/work/app/.worktrees/abc";
+    share_as_teammate(tmp, &bare, "feature/thing", theirs, their_cwd);
+    std::fs::write(
+        tmp.join("pr-list.json"),
+        format!("[{},{}]", pr(42, "feature/thing"), pr(44, "feature/quiet")),
+    )
+    .unwrap();
+    let prs = list_prs(&c, "demo", true).await;
+    let shared: Vec<_> = prs.iter().map(|p| (p.number, p.has_transcript)).collect();
+    assert_eq!(shared, [(42, true), (44, false)]);
+
+    // Resume: the session is theirs, started with --resume.
+    let info = start_pr_session(&c, start_pr_with(42, PrTranscript::Resume)).await;
+    assert_eq!(info.id, theirs);
+    assert!(info.warnings.is_empty(), "{:?}", info.warnings);
+    let (channel, from, _) = attach(&c, &info.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    let resumed = format!("ARGS:--resume {theirs}|");
+    log.until(&mut ev, |t| t.contains(&resumed)).await;
+    let dir = claude_project_dir(&root, &info.worktree_path);
+    let installed = std::fs::read_to_string(dir.join(format!("{theirs}.jsonl"))).unwrap();
+    let real_wt = std::fs::canonicalize(&info.worktree_path).unwrap();
+    let real_wt = real_wt.to_string_lossy();
+    for line in installed.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["sessionId"], theirs);
+        assert_eq!(v["cwd"], real_wt.as_ref());
+    }
+    assert!(
+        installed.contains(&format!("{real_wt}/src/parse.rs")),
+        "{installed}"
+    );
+    assert!(!installed.contains(their_cwd), "{installed}");
+    let sub = std::fs::read_to_string(dir.join(theirs).join("subagents/agent-x1.jsonl")).unwrap();
+    assert!(sub.contains(real_wt.as_ref()), "{sub}");
+    // Their conversation shows in the chat log too, between dividers.
+    let events = chat_events(&c, &info.id).await;
+    assert!(
+        matches!(&events[0], ChatEvent::Divider { text }
+            if text.starts_with("Conversation from @mate's session, shared Dec 28, 2025")),
+        "{events:?}"
+    );
+    assert!(format!("{events:?}").contains("Let's fix the parser together"));
+    assert!(matches!(events.last(), Some(ChatEvent::Divider { .. })));
+    end_with_cleanup(&c, &info.id).await;
+
+    // Picked up again: their id is taken here, so a fresh one, rewritten.
+    let again = start_pr_session(&c, start_pr_with(42, PrTranscript::Resume)).await;
+    assert_ne!(again.id, theirs);
+    let (channel, from, _) = attach(&c, &again.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    let resumed = format!("ARGS:--resume {}|", again.id);
+    log.until(&mut ev, |t| t.contains(&resumed)).await;
+    let dir = claude_project_dir(&root, &again.worktree_path);
+    let installed = std::fs::read_to_string(dir.join(format!("{}.jsonl", again.id))).unwrap();
+    assert!(!installed.contains(theirs), "{installed}");
+    end_with_cleanup(&c, &again.id).await;
+
+    // Show: a fresh conversation, theirs read-only in the chat log.
+    let shown = start_pr_session(&c, start_pr_with(42, PrTranscript::Show)).await;
+    assert!(shown.warnings.is_empty(), "{:?}", shown.warnings);
+    let (channel, from, _) = attach(&c, &shown.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    let fresh = format!("ARGS:--session-id {}|", shown.id);
+    log.until(&mut ev, |t| t.contains(&fresh)).await;
+    let dir = claude_project_dir(&root, &shown.worktree_path);
+    assert!(!dir.exists(), "nothing installed for Claude");
+    let events = chat_events(&c, &shown.id).await;
+    assert!(
+        matches!(&events[0], ChatEvent::Divider { text } if text.contains("@mate")),
+        "{events:?}"
+    );
+    assert!(format!("{events:?}").contains("Reading the parser first."));
+    assert!(matches!(
+        events.last(),
+        Some(ChatEvent::Divider { text }) if text.contains("yours starts below")
+    ));
+    end_with_cleanup(&c, &shown.id).await;
+
+    // Ignore: nothing looked up, nothing shown.
+    let ignored = start_pr_session(&c, start_pr_with(42, PrTranscript::Ignore)).await;
+    assert!(ignored.warnings.is_empty());
+    assert!(chat_events(&c, &ignored.id).await.is_empty());
+    end_with_cleanup(&c, &ignored.id).await;
+
+    // Nothing shared on the branch: a fresh session, with a warning.
+    let quiet = start_pr_session(&c, start_pr_with(44, PrTranscript::Resume)).await;
+    assert_eq!(
+        quiet.warnings,
+        [
+            "No Claude conversation was shared on feature/quiet, so this session starts a fresh conversation."
+        ]
+    );
+    let (channel, from, _) = attach(&c, &quiet.id, None).await;
+    let mut log = PtyLog::new(channel, from);
+    let fresh = format!("ARGS:--session-id {}|", quiet.id);
+    log.until(&mut ev, |t| t.contains(&fresh)).await;
+    assert!(chat_events(&c, &quiet.id).await.is_empty());
     d.shutdown().await;
 }
 

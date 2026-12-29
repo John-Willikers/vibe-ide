@@ -4,7 +4,7 @@
 //! jumping to the open session).
 
 use chrono::DateTime;
-use vibe_proto::{PullRequestInfo, SessionInfo};
+use vibe_proto::{PrTranscript, PullRequestInfo, SessionInfo};
 
 use super::fuzzy::{self, Match};
 
@@ -22,7 +22,7 @@ pub enum ListState {
 /// What to do with a teammate's shared Claude conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TranscriptChoice {
-    /// Continue it (`resume: true`).
+    /// Continue it (`PrTranscript::Resume`).
     #[default]
     Resume,
     /// Show it in the chat, but start a fresh conversation.
@@ -46,9 +46,13 @@ impl TranscriptChoice {
         }
     }
 
-    /// `StartPrSession { resume }`.
-    pub fn resume(self) -> bool {
-        self == TranscriptChoice::Resume
+    /// `StartPrSession { transcript }`.
+    pub fn wire(self) -> PrTranscript {
+        match self {
+            TranscriptChoice::Resume => PrTranscript::Resume,
+            TranscriptChoice::View => PrTranscript::Show,
+            TranscriptChoice::Ignore => PrTranscript::Ignore,
+        }
     }
 }
 
@@ -156,9 +160,14 @@ impl PrPicker {
         self.selected = Some(number);
     }
 
-    /// `StartPrSession`'s `resume` for the picked PR.
-    pub fn resume(&self) -> bool {
-        self.selected_pr().is_some_and(|p| p.has_transcript) && self.transcript.resume()
+    /// `StartPrSession`'s `transcript` for the picked PR: the choice when
+    /// it has a shared conversation, else nothing to bring in.
+    pub fn transcript(&self) -> PrTranscript {
+        if self.selected_pr().is_some_and(|p| p.has_transcript) {
+            self.transcript.wire()
+        } else {
+            PrTranscript::Ignore
+        }
     }
 }
 
@@ -409,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_choice_maps_to_resume() {
+    fn transcript_choice_maps_to_the_wire() {
         let mut p = PrPicker::new();
         let seq = p.begin_request();
         let mut t = pr(1, "t", "");
@@ -417,15 +426,15 @@ mod tests {
         p.apply_reply(seq, Ok(vec![t, pr(2, "plain", "")]));
         p.select(1);
         assert_eq!(p.transcript, TranscriptChoice::Resume);
-        assert!(p.resume());
+        assert_eq!(p.transcript(), PrTranscript::Resume);
         p.transcript = TranscriptChoice::View;
-        assert!(!p.resume());
+        assert_eq!(p.transcript(), PrTranscript::Show);
         p.transcript = TranscriptChoice::Ignore;
-        assert!(!p.resume());
-        // Picking another PR resets the choice; no transcript, no resume.
+        assert_eq!(p.transcript(), PrTranscript::Ignore);
+        // Picking another PR resets the choice; no transcript, nothing.
         p.select(2);
         assert_eq!(p.transcript, TranscriptChoice::Resume);
-        assert!(!p.resume());
+        assert_eq!(p.transcript(), PrTranscript::Ignore);
         let labels: Vec<&str> = TranscriptChoice::ALL.iter().map(|c| c.label()).collect();
         assert_eq!(
             labels,

@@ -446,7 +446,7 @@ impl Workspace {
             number,
             agent,
             d.pr.open_in_chat,
-            d.pr.resume(),
+            d.pr.transcript(),
         );
         d.busy = true;
         d.error = None;

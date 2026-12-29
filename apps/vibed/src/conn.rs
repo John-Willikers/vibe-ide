@@ -1257,14 +1257,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             number,
             agent,
             chat,
-            resume,
+            transcript,
+            transcript_session,
         } => ServerMsg::Sessions(crate::pull_requests::start(
             state,
             &project_id,
             number,
             agent,
             chat,
-            resume,
+            transcript,
+            transcript_session,
         )?),
         ClientMsg::CreateGitHubRepo {
             project_id,

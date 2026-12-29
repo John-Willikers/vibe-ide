@@ -269,6 +269,19 @@ pub trait GitBackend: Send + Sync {
         prefix: &str,
         timeout: Duration,
     ) -> Result<Vec<(String, String)>>;
+    /// Like [`ls_remote_refs`](Self::ls_remote_refs), but every ref under
+    /// `prefix`, however deep (`refs/a/b` lists `refs/a/b/x/y` too).
+    fn ls_remote_refs_deep(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>>;
+    /// The names of the files (blobs) right in the folder `path` at `rev`
+    /// (`""` for the root), sorted; empty when `rev` has no such folder.
+    /// Errors if `rev` doesn't exist.
+    fn files_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Vec<String>>;
     /// Fetch every ref under `prefix` on `remote` into the same names
     /// under `local_prefix` (forced: a local mirror), with a timeout like
     /// [`push_branch`](Self::push_branch). Nothing under `prefix` is fine.
@@ -1659,6 +1672,63 @@ impl GitBackend for CliGit {
         let refspec = format!("+{prefix}/*:{local_prefix}/*");
         let args = ["fetch", "-q", "--no-tags", remote, refspec.as_str()];
         run_network(dir, &args, timeout)
+    }
+
+    fn ls_remote_refs_deep(
+        &self,
+        dir: &Path,
+        remote: &str,
+        prefix: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>> {
+        check_ref(remote)?;
+        let prefix = prefix.trim_end_matches('/');
+        check_full_ref(prefix)?;
+        // ls-remote's glob `*` matches across `/`.
+        let pattern = format!("{prefix}/*");
+        let args = ["ls-remote", "--refs", remote, pattern.as_str()];
+        let out = run_network_output(dir, &args, timeout)?;
+        let mut refs: Vec<(String, String)> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let (oid, name) = l.split_once('\t')?;
+                let rest = name.strip_prefix(prefix)?.strip_prefix('/')?;
+                (!rest.is_empty()).then(|| (name.to_string(), oid.to_string()))
+            })
+            .collect();
+        refs.sort();
+        Ok(refs)
+    }
+
+    fn files_at(&self, dir: &Path, rev: &str, path: &str) -> Result<Vec<String>> {
+        check_ref(rev)?;
+        let path = path.trim_matches('/');
+        let object = if path.is_empty() {
+            format!("{rev}^{{tree}}")
+        } else {
+            format!("{rev}:{path}")
+        };
+        let args = ["ls-tree", "-z", object.as_str()];
+        let out = run_raw(dir, &args)?;
+        if !out.status.success() {
+            // A missing folder is no files; a missing rev is an error.
+            if self.file_at_rev_ok(dir, rev)? {
+                return Ok(Vec::new());
+            }
+            return Err(command_error(dir, &args, &out));
+        }
+        // `<mode> SP <type> SP <oid> TAB <name>` NUL ...
+        let mut names: Vec<String> = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|entry| {
+                let entry = std::str::from_utf8(entry).ok()?;
+                let (head, name) = entry.split_once('\t')?;
+                (head.split(' ').nth(1) == Some("blob")).then(|| name.to_string())
+            })
+            .collect();
+        names.sort();
+        Ok(names)
     }
 }
 

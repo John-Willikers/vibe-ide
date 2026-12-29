@@ -373,21 +373,23 @@ impl Backend {
         async move { pull_requests_reply(&project_id, reply.await) }
     }
 
-    /// `StartPrSession`: the session started on PR `number`'s branch.
+    /// `StartPrSession`: the session started on PR `number`'s branch,
+    /// bringing in the newest shared conversation as `transcript` says.
     pub fn start_pr_session(
         &self,
         project_id: String,
         number: u64,
         agent: Option<String>,
         chat: bool,
-        resume: bool,
+        transcript: vibe_proto::PrTranscript,
     ) -> impl Future<Output = Result<SessionInfo, String>> + Send + 'static {
         let reply = self.request(ClientMsg::StartPrSession {
             project_id,
             number,
             agent,
             chat,
-            resume,
+            transcript,
+            transcript_session: None,
         });
         async move { pr_session_reply(reply.await) }
     }

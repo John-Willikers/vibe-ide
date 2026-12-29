@@ -1517,6 +1517,26 @@ fn write_commit_builds_nested_trees_without_touching_anything() {
 }
 
 #[test]
+fn files_at_lists_a_folders_files() {
+    let (_tmp, repo) = new_repo();
+    let files = vec![
+        ("meta.json".to_string(), b"{}\n".to_vec()),
+        ("subagents/agent-b.jsonl".to_string(), b"b\n".to_vec()),
+        ("subagents/agent-a.jsonl".to_string(), b"a\n".to_vec()),
+        ("subagents/deeper/x".to_string(), b"x\n".to_vec()),
+    ];
+    let c = CliGit.write_commit(&repo, &files, None, "m").unwrap();
+    assert_eq!(
+        CliGit.files_at(&repo, &c, "subagents").unwrap(),
+        ["agent-a.jsonl", "agent-b.jsonl"]
+    );
+    assert_eq!(CliGit.files_at(&repo, &c, "").unwrap(), ["meta.json"]);
+    assert!(CliGit.files_at(&repo, &c, "nope").unwrap().is_empty());
+    assert!(CliGit.files_at(&repo, &c, "meta.json").unwrap().is_empty());
+    assert!(CliGit.files_at(&repo, "refs/heads/missing", "").is_err());
+}
+
+#[test]
 fn push_ref_list_and_fetch_remote_refs() {
     let (_tmp, repo, bare) = repo_with_origin();
     let files = vec![("t.jsonl".to_string(), b"x\n".to_vec())];
@@ -1574,6 +1594,14 @@ fn push_ref_list_and_fetch_remote_refs() {
             .unwrap()
             .is_empty()
     );
+    // Deep: every ref under the prefix.
+    let names: Vec<String> = CliGit
+        .ls_remote_refs_deep(&repo, "origin", "refs/vibe/transcripts", NETWORK_TIMEOUT)
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, [r1, r2, deeper]);
 
     // A fresh clone doesn't get them; fetch_refs mirrors them.
     let clone = bare.with_file_name("clone");

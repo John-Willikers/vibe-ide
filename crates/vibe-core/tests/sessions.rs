@@ -789,6 +789,34 @@ fn child_exit_sets_status_and_closes_stream() {
 }
 
 #[test]
+fn resume_existing_starts_with_resume_args_and_keeps_its_warnings() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let id = "12345678-1234-1234-1234-123456789abc".to_string();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                id: Some(id.clone()),
+                resume_existing: true,
+                warnings: vec!["their conversation was not found".into()],
+                ..opts("argv")
+            },
+        )
+        .unwrap();
+    assert_eq!(info.id, id);
+    wait_output(&sm, &id, &format!("ARGS:resume {id}|"));
+    assert_eq!(info.warnings, ["their conversation was not found"]);
+    // Still there after a restart, which resumes as always.
+    sm.stop(&id).unwrap();
+    sm.restart(&id).unwrap();
+    assert_eq!(
+        sm.get(&id).unwrap().warnings,
+        ["their conversation was not found"]
+    );
+}
+
+#[test]
 fn restart_is_refused_while_running_and_resumes_after_stop() {
     let fx = Fixture::new();
     let sm = fx.manager();
