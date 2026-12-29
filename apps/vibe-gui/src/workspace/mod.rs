@@ -50,7 +50,7 @@ use gpui_component::{
     v_flex,
 };
 use vibe_proto::{
-    AgentEvent, AgentInfo, ArchivedSession, ClientMsg, FileScope, ProjectInfo, ServerMsg,
+    AgentEvent, AgentInfo, ArchivedSession, ClientMsg, FileScope, ProjectInfo, RunInfo, ServerMsg,
     SessionInfo, SessionStatus,
 };
 
@@ -189,6 +189,9 @@ pub struct Workspace {
 
 /// Id type of the background sub-agent toasts (one per session).
 struct SubagentToast;
+
+/// Id type of the toasts about a run that died (one per run).
+struct RunDiedToast;
 
 /// A session's file tab row state.
 #[derive(Debug, Default)]
@@ -463,15 +466,21 @@ impl Workspace {
                 ServerMsg::RunUpdated(run) => {
                     if run.scope.project_id() == Some(self.project.id.as_str()) {
                         // The header's Run dot follows it, view open or not.
+                        let view = self.project_run_view(cx);
+                        if logic::run::just_died(view.read(cx).run(), run) {
+                            self.run_died_toast(None, run, cx);
+                        }
                         let run = run.clone();
-                        self.project_run_view(cx)
-                            .update(cx, |r, cx| r.on_run(run, cx));
+                        view.update(cx, |r, cx| r.on_run(run, cx));
                         cx.notify();
-                    } else if let Some(v) = run
-                        .scope
-                        .session_id()
-                        .and_then(|sid| self.session_views.get(sid))
-                    {
+                    } else if let Some((sid, v)) = run.scope.session_id().and_then(|sid| {
+                        self.session_views
+                            .get(sid)
+                            .map(|v| (sid.to_string(), v.clone()))
+                    }) {
+                        if logic::run::just_died(v.read(cx).run_view().read(cx).run(), run) {
+                            self.run_died_toast(Some(&sid), run, cx);
+                        }
                         let run = run.clone();
                         v.update(cx, |v, cx| {
                             v.run_view().update(cx, |r, cx| r.on_run(run, cx))
@@ -647,6 +656,41 @@ impl Workspace {
             prefs.request_attention,
             cx,
         );
+    }
+
+    /// A run (of session `session`, or of the project's main checkout)
+    /// went away on its own: an error toast, also an OS notification when
+    /// the window isn't focused. The hub doesn't post these; the host's
+    /// rules still apply (notifications off, project muted: no toast).
+    fn run_died_toast(&self, session: Option<&str>, run: &RunInfo, cx: &mut Context<Self>) {
+        let rules = crate::notify::NotifyCenter::settings_of(cx);
+        if rules.as_ref().is_some_and(|s| !s.enabled)
+            || logic::notify::is_muted(rules.as_ref(), &self.project.id)
+        {
+            return;
+        }
+        let whose = match session.and_then(|id| self.sessions.iter().find(|s| s.id == id)) {
+            Some(s) => self.numbers.label(s).to_string(),
+            None if session.is_some() => "Session".to_string(),
+            None => "Main checkout".to_string(),
+        };
+        let text = logic::run::died_toast(&whose, run);
+        log::info!("run {}: {text}", run.id);
+        let key = SharedString::from(run.id.clone());
+        let attention = crate::app_settings::get(cx).sessions.request_attention;
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let mut n = Notification::error(text).id1::<RunDiedToast>(key);
+                if !window.is_window_active() {
+                    n = n.in_app_and_system();
+                    if attention {
+                        window.request_attention();
+                    }
+                }
+                window.push_notification(n, cx);
+            });
+        });
     }
 
     /// Toast about session `id` (one per session and `T`), unless the user

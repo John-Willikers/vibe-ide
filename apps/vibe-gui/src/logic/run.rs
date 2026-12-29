@@ -132,6 +132,22 @@ fn died(run: &RunInfo) -> Option<String> {
     }
 }
 
+/// `now` (a push about the run the view knew as `before`) says the run
+/// just went away on its own: not stopped, not a clean finish. Worth a
+/// toast, once (the next push about it no longer comes from Running).
+pub fn just_died(before: Option<&RunInfo>, now: &RunInfo) -> bool {
+    before.is_some_and(|b| b.id == now.id && b.phase == RunPhase::Running)
+        && now.phase != RunPhase::Running
+        && matches!(now.ended, Some(RunEnd::Died { .. }))
+}
+
+/// The toast for a run that [`just_died`]: its status line, after whose
+/// run it was (a session's label, or "Main checkout").
+pub fn died_toast(whose: &str, run: &RunInfo) -> String {
+    let (text, _) = status(Some(run), &ClientPhase::Idle);
+    format!("{whose}: {text}")
+}
+
 /// The note under the toolbar while the launcher is gone but the program
 /// it started runs on (the daemon keeps its terminal open, so output and
 /// keys still flow).
@@ -779,6 +795,40 @@ mod tests {
         assert_eq!(
             status(Some(&r), &ClientPhase::Idle),
             ("web finished".into(), Tone::Muted)
+        );
+    }
+
+    #[test]
+    fn a_toast_only_when_a_running_run_dies() {
+        let before = run(RunPhase::Running, RunPlace::Host);
+        let mut now = run(RunPhase::Failed { code: Some(1) }, RunPlace::Host);
+        now.ended = Some(RunEnd::Died { code: Some(1) });
+        assert!(just_died(Some(&before), &now));
+        assert_eq!(
+            died_toast("Session 2", &now),
+            "Session 2: web failed (exit code 1)"
+        );
+        // Not seen running (first sight, another run, already ended).
+        assert!(!just_died(None, &now));
+        let mut other = before.clone();
+        other.id = "run-0".into();
+        assert!(!just_died(Some(&other), &now));
+        assert!(!just_died(Some(&now), &now));
+        // Stopped or finished: no toast.
+        let mut stopped = run(RunPhase::Stopped, RunPlace::Host);
+        stopped.ended = Some(RunEnd::Stopped);
+        assert!(!just_died(Some(&before), &stopped));
+        let mut done = run(RunPhase::Succeeded, RunPlace::Host);
+        done.ended = Some(RunEnd::Exited { code: Some(0) });
+        assert!(!just_died(Some(&before), &done));
+        // The program that outlived its launcher died.
+        let mut orphan = run(RunPhase::Succeeded, RunPlace::Host);
+        orphan.launcher_exit = Some(LauncherExit { code: Some(0) });
+        orphan.ended = Some(RunEnd::Died { code: Some(0) });
+        assert!(just_died(Some(&before), &orphan));
+        assert_eq!(
+            died_toast("Main checkout", &orphan),
+            "Main checkout: web died (its launcher had already exited with code 0)"
         );
     }
 
