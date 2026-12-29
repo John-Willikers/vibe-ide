@@ -691,7 +691,8 @@ impl Runs {
     /// A run is live, and gets stopped, while anything of it runs: its
     /// phase is `Running`, or its terminal's process tree or its container
     /// is still up. Returns once all of it is gone; an error naming what
-    /// survived if not.
+    /// survived if not. The run then stays `Running`, marked as stopping:
+    /// if the survivors exit later, it settles `Stopped`.
     pub fn stop(&self, scope: &RunScope) -> Result<RunInfo, Fail> {
         let key = run_key(scope);
         eprintln!("vibed: stopping the run of {key}");
@@ -910,7 +911,7 @@ impl Runs {
                 "vibed: run {}: its docker client exited ({code:?}) but container {name} is still up",
                 t.id
             );
-            self.on_launcher_exit(&t.id, code);
+            self.record_launcher_exit(&t.id, code);
             let me = Arc::downgrade(self);
             let id = t.id.clone();
             let spawned = std::thread::Builder::new()
@@ -1025,27 +1026,35 @@ impl Runs {
     /// Run `id`'s launcher exited with `code` while the rest of its process
     /// tree runs on: keep it `Running`, and log what is left (so we learn
     /// why the launcher went away early).
+    ///
+    /// Nothing left (the tree emptied right after the launcher, the usual
+    /// end of a run): nothing to note, the terminal's exit settles it.
     fn on_launcher_exit(&self, id: &str, code: Option<i32>) {
-        {
-            let mut table = self.table();
-            let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
-                return;
-            };
-            if e.info.phase != RunPhase::Running || e.info.launcher_exit.is_some() {
-                return;
-            }
-            e.info.launcher_exit = Some(LauncherExit { code });
-            self.publish(&e.info);
-        }
+        // Pids, not `tree_alive`: on Linux that counts unreaped zombies.
         let pids = self.terms.tree_pids(id).unwrap_or_default();
+        if pids.is_empty() || !self.record_launcher_exit(id, code) {
+            return;
+        }
         eprintln!(
             "vibed: run {id}: the launcher exited ({code:?}) but its program runs on: {}",
-            if pids.is_empty() {
-                "no process left to name".to_string()
-            } else {
-                describe_processes(&pids)
-            }
+            describe_processes(&pids)
         );
+    }
+
+    /// Note on Running run `id` that its launcher exited with `code` while
+    /// something of it runs on (its tree, or its container), and push it.
+    /// False if it was already noted or the run isn't Running.
+    fn record_launcher_exit(&self, id: &str, code: Option<i32>) -> bool {
+        let mut table = self.table();
+        let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
+            return false;
+        };
+        if e.info.phase != RunPhase::Running || e.info.launcher_exit.is_some() {
+            return false;
+        }
+        e.info.launcher_exit = Some(LauncherExit { code });
+        self.publish(&e.info);
+        true
     }
 
     /// Kill run `id`'s terminal with its whole process tree, even after its

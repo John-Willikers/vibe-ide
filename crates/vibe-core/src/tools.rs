@@ -190,7 +190,12 @@ impl ToolTerminals {
                         .is_none()
                         && rt.is_running()
                     {}
+                    // Only when something is really left: the usual end
+                    // (the tree goes with the root) is reported by the
+                    // exit. Pids, not `tree_alive`: on Linux that counts
+                    // unreaped zombies.
                     if rt.is_running()
+                        && !rt.tree_pids().is_empty()
                         && let Some(me) = me.upgrade()
                     {
                         me.notify(&watch_id);
