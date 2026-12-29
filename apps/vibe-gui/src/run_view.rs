@@ -11,7 +11,9 @@
 //! - A client run's artifacts: downloaded when the build is done and
 //!   launched here ([`vibe_launch`]), output in the log.
 //! - The log: the daemon's run terminal (attached like a session), or the
-//!   local program's output.
+//!   local program's output. The daemon's log takes keys while the run
+//!   lives (`dx serve`'s hot-reload commands, a game's prompts): clicking
+//!   it focuses it, and a run started here focuses it right away.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, EventEmitter, Render, Window, div, px};
+use gpui::{AnyElement, Context, Entity, EventEmitter, Render, Subscription, Window, div, px};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants, DropdownButton},
@@ -76,6 +78,11 @@ pub struct RunView {
     /// A client run: show the server's build log instead of the program's
     /// output.
     show_build_log: bool,
+    /// Focus the daemon's log of `requested` on the next render (▶ was
+    /// pressed here: keys should go to the program, not the button).
+    focus_log: bool,
+    /// Focus in/out of the daemon's log (by its run id) re-render the hint.
+    log_focus_subs: Option<(String, [Subscription; 2])>,
 }
 
 impl EventEmitter<RunViewEvent> for RunView {}
@@ -100,6 +107,8 @@ impl RunView {
             starting: false,
             saving: false,
             show_build_log: false,
+            focus_log: false,
+            log_focus_subs: None,
         };
         v.refresh(cx);
         v
@@ -197,6 +206,13 @@ impl RunView {
                 .as_ref()
                 .is_none_or(|r| r.id != info.id || r.phase != RunPhase::Ready);
         let mine = self.requested.as_deref() == Some(info.id.as_str());
+        // The run terminal is gone: keys would only fail on the daemon.
+        if info.phase != RunPhase::Running
+            && let Some((id, view)) = &self.server_log
+            && *id == info.id
+        {
+            view.update(cx, |v, cx| v.set_exited(true, cx));
+        }
         self.run = Some(info);
         if became_ready && mine {
             self.launch(cx);
@@ -233,6 +249,7 @@ impl RunView {
                 match reply {
                     Ok(ServerMsg::RunUpdated(info)) => {
                         this.requested = Some(info.id.clone());
+                        this.focus_log = true;
                         // Pushes may have overtaken this reply: never go
                         // back to an older phase, but launch a client run
                         // that is already built.
@@ -929,8 +946,36 @@ impl RunView {
     }
 }
 
+impl RunView {
+    /// Keep the hint in step with the log's focus, and focus a run's log
+    /// that was just started here.
+    fn sync_log_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, view)) = self.server_log.clone() else {
+            self.log_focus_subs = None;
+            return;
+        };
+        let focus = view.read(cx).focus_handle().clone();
+        if self.log_focus_subs.as_ref().is_none_or(|(i, _)| *i != id) {
+            self.log_focus_subs = Some((
+                id.clone(),
+                [
+                    cx.on_focus(&focus, window, |_, _, cx| cx.notify()),
+                    cx.on_blur(&focus, window, |_, _, cx| cx.notify()),
+                ],
+            ));
+        }
+        if self.focus_log && self.requested.as_deref() == Some(id.as_str()) {
+            self.focus_log = false;
+            if !self.showing_client_log() && self.run.as_ref().is_some_and(logic::takes_input) {
+                window.focus(&focus, cx);
+            }
+        }
+    }
+}
+
 impl Render for RunView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_log_focus(window, cx);
         let toolbar = self.render_toolbar(cx);
         let details = self.render_details(cx);
         let theme = cx.theme();

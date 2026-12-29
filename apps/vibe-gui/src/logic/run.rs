@@ -104,6 +104,12 @@ pub fn is_live(run: Option<&RunInfo>, client: &ClientPhase) -> bool {
     }
 }
 
+/// The daemon's run terminal still has its program, so keys typed into
+/// the log reach it (a client run's build is over once it's `Ready`).
+pub fn takes_input(run: &RunInfo) -> bool {
+    run.phase == RunPhase::Running
+}
+
 /// Why host targets can't run over this connection: they'd start on the
 /// daemon's machine, where nobody sees them.
 pub const HOST_TARGET_REMOTE: &str = "Runs on the daemon's machine (run_on = \"host\"), so it's only offered when Vibe IDE is connected to a daemon on this computer.";
@@ -499,6 +505,20 @@ mod tests {
             args: Vec::new(),
             started_at: 0,
             note: None,
+        }
+    }
+
+    #[test]
+    fn only_a_running_run_takes_keys() {
+        assert!(takes_input(&run(RunPhase::Running, RunPlace::Host)));
+        assert!(takes_input(&run(RunPhase::Running, RunPlace::Client)));
+        for p in [
+            RunPhase::Ready,
+            RunPhase::Stopped,
+            RunPhase::Succeeded,
+            RunPhase::Failed { code: Some(1) },
+        ] {
+            assert!(!takes_input(&run(p, RunPlace::Server)));
         }
     }
 
