@@ -34,6 +34,7 @@ mod follow;
 mod merge;
 mod planner;
 mod sessions;
+mod storage;
 mod sync;
 
 use std::collections::{HashMap, HashSet};
@@ -427,6 +428,10 @@ impl Workspace {
                     self.apply_session(info.clone(), Source::Push, cx)
                 }
                 ServerMsg::Sessions(list) => self.replace_sessions(list.clone(), Source::Push, cx),
+                ServerMsg::ProjectStorage {
+                    project_id,
+                    storage,
+                } => self.on_project_storage(project_id, storage, cx),
                 // A background sub-agent finished; foreground ones finish
                 // inside a turn and don't toast.
                 ServerMsg::AgentEvent {
@@ -1121,7 +1126,6 @@ impl Render for Workspace {
         let merge_panel = self.render_merge_panel(cx);
         let archived = self.render_archived_dropdown(cx);
         let dialog = self.render_dialog(cx);
-        let theme = cx.theme();
         if let Some(planner) = self.render_planner_body() {
             // Plan / Issues take the whole area below the header (its
             // Sessions | Plan | Issues switch goes back).
@@ -1133,9 +1137,12 @@ impl Render for Workspace {
                 .children(archived)
                 .children(dialog);
         }
+        let storage_notice = self.render_storage_notice("workspace-storage", cx);
+        let theme = cx.theme();
         let main = v_flex()
             .size_full()
             .bg(theme.background)
+            .children(storage_notice)
             .child(session_tabs)
             .child(file_tabs)
             .child(

@@ -639,6 +639,13 @@ impl VibeApp {
                     let n = (**n).clone();
                     self.notify.update(cx, |c, cx| c.on_posted(n, cx));
                 }
+                ServerMsg::ProjectStorage {
+                    project_id,
+                    storage,
+                } => {
+                    self.projects
+                        .update(cx, |l, cx| l.on_project_storage(project_id, storage, cx));
+                }
                 ServerMsg::ImportProgress { repo, line } => {
                     self.projects
                         .update(cx, |l, cx| l.on_import_progress(repo, line, cx));
