@@ -209,6 +209,7 @@ async fn a_moved_project_keeps_its_id_and_new_sessions_use_the_new_path() {
     let r = c
         .request(ClientMsg::DeleteOldProjectCopy {
             project_id: "my-game".into(),
+            old_path: moved.old_path.clone(),
         })
         .await
         .unwrap();
@@ -218,6 +219,7 @@ async fn a_moved_project_keeps_its_id_and_new_sessions_use_the_new_path() {
     let (code, _) = server_code(
         c.request(ClientMsg::DeleteOldProjectCopy {
             project_id: "my-game".into(),
+            old_path: moved.old_path.clone(),
         })
         .await,
     );
@@ -256,6 +258,7 @@ async fn a_project_with_live_sessions_is_not_moved() {
     let (code, _) = server_code(
         c.request(ClientMsg::DeleteOldProjectCopy {
             project_id: "busy".into(),
+            old_path: d.root().join("busy").display().to_string(),
         })
         .await,
     );
@@ -314,6 +317,7 @@ async fn a_failed_copy_leaves_the_project_where_it_is() {
     let (code, _) = server_code(
         c.request(ClientMsg::DeleteOldProjectCopy {
             project_id: "stuck".into(),
+            old_path: old.display().to_string(),
         })
         .await,
     );

@@ -1150,11 +1150,15 @@ pub enum ClientMsg {
         project_id: String,
         dest: String,
     },
-    /// Delete the folder a [`ClientMsg::MoveProject`] of `project_id` left
-    /// behind (the one in [`ProjectMove::old_path`]). Only that folder can
-    /// be deleted this way. Replies `Ok`; `NotFound` when there is none.
+    /// Delete `old_path`, a folder a [`ClientMsg::MoveProject`] of
+    /// `project_id` left behind (its [`ProjectMove::old_path`]). Only such
+    /// a folder can be deleted this way, and only while it is no project's
+    /// folder (nor holds or is inside one): else `Invalid`, and it is no
+    /// longer recorded as an old copy. Old copies the user kept stay
+    /// recorded. Replies `Ok`; `NotFound` when `old_path` isn't recorded.
     DeleteOldProjectCopy {
         project_id: String,
+        old_path: String,
     },
 }
 

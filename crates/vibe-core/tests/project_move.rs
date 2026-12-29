@@ -259,6 +259,26 @@ fn one_move_at_a_time() {
 }
 
 #[test]
+fn a_move_waits_for_sessions_being_started() {
+    let f = Fixture::new();
+    let m = f.manager();
+    game(&m);
+    let a = m.begin_session_start("my-game").unwrap();
+    let b = m.begin_session_start("my-game").unwrap();
+    assert!(matches!(m.begin_move("my-game"), Err(CoreError::Busy(_))));
+    drop(a);
+    assert!(matches!(m.begin_move("my-game"), Err(CoreError::Busy(_))));
+    drop(b);
+    let moving = m.begin_move("my-game").unwrap();
+    assert!(matches!(
+        m.begin_session_start("my-game"),
+        Err(CoreError::Busy(_))
+    ));
+    drop(moving);
+    drop(m.begin_session_start("my-game").unwrap());
+}
+
+#[test]
 fn moving_twice_keeps_the_first_old_copy_out_of_the_list() {
     let f = Fixture::new();
     let m = f.manager();
@@ -272,6 +292,120 @@ fn moving_twice_keeps_the_first_old_copy_out_of_the_list() {
     let list = m.list().unwrap();
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(Path::new(&list[0].path), b);
+    // Both old copies stay recorded (across a restart), and each deletes.
+    assert_eq!(
+        f.manager().old_copies("my-game"),
+        vec![first.clone(), a.clone()]
+    );
+    assert_eq!(
+        project_move::delete_old_copy(&m, "my-game", &first).unwrap(),
+        first
+    );
+    assert_eq!(m.old_copies("my-game"), vec![a.clone()]);
+    assert_eq!(project_move::delete_old_copy(&m, "my-game", &a).unwrap(), a);
+    assert!(!first.exists() && !a.exists());
+    assert!(m.old_copies("my-game").is_empty());
+    assert!(b.join("Assets/level.txt").is_file());
+}
+
+#[test]
+fn an_old_copy_added_back_as_a_project_is_not_deleted() {
+    let f = Fixture::new();
+    let elsewhere = TempDir::new().unwrap();
+    let repo = elsewhere.path().join("tool");
+    CliGit.init_repo(&repo).unwrap();
+    let m = f.manager();
+    let p = m.add_existing(&repo).unwrap();
+    let moved = project_move::move_project(&m, &p.id, &f.dest("tool"), &mut no_progress).unwrap();
+    let old = moved.old_path;
+
+    // The user keeps the old copy, then adds that folder back.
+    let again = m.add_existing(&old).unwrap();
+    assert_ne!(again.id, p.id);
+    let err = project_move::delete_old_copy(&m, &p.id, &old).unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    assert!(old.join(".git").is_dir(), "still there");
+    // And no longer offered for deletion.
+    assert!(m.old_copies(&p.id).is_empty());
+    assert!(matches!(
+        project_move::delete_old_copy(&m, &p.id, &old),
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn an_old_copy_holding_a_project_is_not_deleted() {
+    let f = Fixture::new();
+    let elsewhere = TempDir::new().unwrap();
+    let repo = elsewhere.path().join("tool");
+    CliGit.init_repo(&repo).unwrap();
+    let m = f.manager();
+    let p = m.add_existing(&repo).unwrap();
+    let moved = project_move::move_project(&m, &p.id, &f.dest("tool"), &mut no_progress).unwrap();
+    // A repo inside the old copy, added as a project of its own.
+    let inner = moved.old_path.join("vendor/lib");
+    CliGit.init_repo(&inner).unwrap();
+    assert_ne!(m.add_existing(&inner).unwrap().id, p.id);
+
+    let err = project_move::delete_old_copy(&m, &p.id, &moved.old_path).unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    assert!(inner.join(".git").is_dir());
+}
+
+#[test]
+fn deleting_an_old_copy_takes_its_empty_worktrees_folder_along() {
+    let f = Fixture::new();
+    let elsewhere = TempDir::new().unwrap();
+    let repo = elsewhere.path().join("tool");
+    CliGit.init_repo(&repo).unwrap();
+    let m = f.manager();
+    let p = m.add_existing(&repo).unwrap();
+    // What ended sessions on another volume leave next to the project.
+    let top = elsewhere.path().join(".vibe-worktrees");
+    fs::create_dir_all(top.join(&p.id)).unwrap();
+    let moved = project_move::move_project(&m, &p.id, &f.dest("tool"), &mut no_progress).unwrap();
+    project_move::delete_old_copy(&m, &p.id, &moved.old_path).unwrap();
+    assert!(!top.exists());
+
+    // Never a folder that still holds files.
+    let repo = elsewhere.path().join("tool2");
+    CliGit.init_repo(&repo).unwrap();
+    let p = m.add_existing(&repo).unwrap();
+    fs::create_dir_all(top.join(&p.id)).unwrap();
+    fs::write(top.join(&p.id).join("locked.txt"), b"x").unwrap();
+    let moved = project_move::move_project(&m, &p.id, &f.dest("tool2"), &mut no_progress).unwrap();
+    project_move::delete_old_copy(&m, &p.id, &moved.old_path).unwrap();
+    assert!(top.join(&p.id).join("locked.txt").is_file());
+}
+
+#[test]
+fn an_old_copy_deleted_by_hand_is_just_forgotten() {
+    let f = Fixture::new();
+    let m = f.manager();
+    let old = game(&m);
+    project_move::move_project(&m, "my-game", &f.dest("MyGame"), &mut no_progress).unwrap();
+    fs::remove_dir_all(&old).unwrap();
+    assert_eq!(
+        project_move::delete_old_copy(&m, "my-game", &old).unwrap(),
+        old
+    );
+    assert!(m.old_copies("my-game").is_empty());
+}
+
+#[test]
+fn a_registry_from_before_old_copy_lists_still_loads() {
+    let f = Fixture::new();
+    let m = f.manager();
+    let old = game(&m);
+    drop(m);
+    let reg = f.state.path().join("projects.json");
+    let text = format!(
+        r#"{{"relocated":["my-game"],"external":[{{"id":"my-game","path":{dest:?}}}],"old_copies":{{"my-game":{old:?}}}}}"#,
+        dest = f.away.path(),
+        old = old,
+    );
+    fs::write(&reg, text).unwrap();
+    assert_eq!(f.manager().old_copies("my-game"), vec![old]);
 }
 
 #[test]
@@ -281,14 +415,17 @@ fn deleting_the_old_copy_only_deletes_that_folder() {
     let old = game(&m);
     // Nothing moved yet: nothing to delete.
     assert!(matches!(
-        project_move::delete_old_copy(&m, "my-game"),
+        project_move::delete_old_copy(&m, "my-game", &old),
         Err(CoreError::NotFound(_))
     ));
     assert!(old.is_dir());
 
     let dest = f.dest("MyGame");
     project_move::move_project(&m, "my-game", &dest, &mut no_progress).unwrap();
-    assert_eq!(project_move::delete_old_copy(&m, "my-game").unwrap(), old);
+    assert_eq!(
+        project_move::delete_old_copy(&m, "my-game", &old).unwrap(),
+        old
+    );
     assert!(!old.exists());
     assert_eq!(m.old_copy("my-game"), None);
     // The project carries on at its new place, and is still the only one.
@@ -297,7 +434,7 @@ fn deleting_the_old_copy_only_deletes_that_folder() {
     assert_eq!(m.list().unwrap().len(), 1);
     // Twice is NotFound.
     assert!(matches!(
-        project_move::delete_old_copy(&m, "my-game"),
+        project_move::delete_old_copy(&m, "my-game", &old),
         Err(CoreError::NotFound(_))
     ));
 }

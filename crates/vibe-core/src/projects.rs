@@ -9,7 +9,7 @@
 //!   "default_agents": { "my-app": "gemini" },
 //!   "share_transcripts": ["my-app"],
 //!   "relocated": ["my-game"],
-//!   "old_copies": { "my-game": "/home/me/vibed/my-game" } }
+//!   "old_copies": { "my-game": ["/home/me/vibed/my-game"] } }
 //! ```
 //!
 //! A project of the root moved elsewhere ([`ProjectManager::relocate`])
@@ -53,10 +53,14 @@ struct Registry {
     /// a folder of that name in the root (the old copy) is no project.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     relocated: BTreeSet<String>,
-    /// Project id -> the folder its last move left behind, until
-    /// [`ProjectManager::forget_old_copy`] (after it is deleted).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    old_copies: BTreeMap<String, PathBuf>,
+    /// Project id -> the folders its moves left behind, oldest first, each
+    /// until [`ProjectManager::forget_old_copy`] (after it is deleted).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "old_copies_compat"
+    )]
+    old_copies: BTreeMap<String, Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,9 +85,17 @@ pub struct ProjectManager {
     root: PathBuf,
     git: Arc<dyn GitBackend>,
     registry: Mutex<Registry>,
-    /// Ids of projects being moved ([`crate::project_move`]): no new
-    /// sessions meanwhile.
-    moving: Mutex<BTreeSet<String>>,
+    /// Projects being moved ([`crate::project_move`]) and sessions being
+    /// started, under one lock so neither starts while the other runs.
+    moving: Mutex<MoveState>,
+}
+
+#[derive(Default)]
+struct MoveState {
+    /// Ids of projects being moved: no new sessions meanwhile.
+    moving: BTreeSet<String>,
+    /// Sessions being started, per project id: no move meanwhile.
+    starting: BTreeMap<String, usize>,
 }
 
 impl ProjectManager {
@@ -375,7 +387,10 @@ impl ProjectManager {
             if !old.external {
                 next.relocated.insert(id.to_string());
             }
-            next.old_copies.insert(id.to_string(), old.path);
+            let copies = next.old_copies.entry(id.to_string()).or_default();
+            if !copies.contains(&old.path) {
+                copies.push(old.path);
+            }
             self.persist(&next)?;
             *reg = next;
         }
@@ -385,17 +400,33 @@ impl ProjectManager {
     /// The folder project `id`'s last [`relocate`](Self::relocate) left
     /// behind, if it is still recorded.
     pub fn old_copy(&self, id: &str) -> Option<PathBuf> {
-        self.lock().old_copies.get(id).cloned()
+        self.old_copies(id).pop()
     }
 
-    /// Stop recording project `id`'s old copy (it was deleted). Persisted.
-    pub fn forget_old_copy(&self, id: &str) -> Result<()> {
+    /// Every folder project `id`'s moves left behind that is still
+    /// recorded, oldest first.
+    pub fn old_copies(&self, id: &str) -> Vec<PathBuf> {
+        self.lock().old_copies.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Stop recording `old` as an old copy of project `id` (it was deleted,
+    /// or isn't one any more). Persisted.
+    pub fn forget_old_copy(&self, id: &str, old: &Path) -> Result<()> {
         let mut reg = self.lock();
-        if !reg.old_copies.contains_key(id) {
+        if !reg
+            .old_copies
+            .get(id)
+            .is_some_and(|c| c.iter().any(|p| p == old))
+        {
             return Ok(());
         }
         let mut next = reg.clone();
-        next.old_copies.remove(id);
+        if let Some(copies) = next.old_copies.get_mut(id) {
+            copies.retain(|p| p != old);
+            if copies.is_empty() {
+                next.old_copies.remove(id);
+            }
+        }
         self.persist(&next)?;
         *reg = next;
         Ok(())
@@ -403,9 +434,16 @@ impl ProjectManager {
 
     /// Mark project `id` as being moved until the guard drops: a second
     /// move is `Busy`, and so is [`check_not_moving`](Self::check_not_moving).
+    /// Also `Busy` while a session of it is starting
+    /// ([`begin_session_start`](Self::begin_session_start)).
     pub fn begin_move(&self, id: &str) -> Result<MoveGuard<'_>> {
-        let mut moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
-        if !moving.insert(id.to_string()) {
+        let mut state = self.move_state();
+        if state.starting.get(id).is_some_and(|n| *n > 0) {
+            return Err(CoreError::Busy(format!(
+                "a session of project {id} is starting: try again in a moment"
+            )));
+        }
+        if !state.moving.insert(id.to_string()) {
             return Err(CoreError::Busy(format!(
                 "project {id} is already being moved"
             )));
@@ -418,13 +456,29 @@ impl ProjectManager {
 
     /// `Busy` while project `id` is being moved (new sessions wait).
     pub fn check_not_moving(&self, id: &str) -> Result<()> {
-        let moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
-        if moving.contains(id) {
-            return Err(CoreError::Busy(format!(
-                "project {id} is being moved: start sessions once it's done"
-            )));
+        if self.move_state().moving.contains(id) {
+            return Err(moving_busy(id));
         }
         Ok(())
+    }
+
+    /// Mark a session of project `id` as starting until the guard drops (the
+    /// session is in the session map by then): `Busy` while the project is
+    /// being moved, and [`begin_move`](Self::begin_move) is `Busy` meanwhile.
+    pub fn begin_session_start(&self, id: &str) -> Result<StartGuard<'_>> {
+        let mut state = self.move_state();
+        if state.moving.contains(id) {
+            return Err(moving_busy(id));
+        }
+        *state.starting.entry(id.to_string()).or_default() += 1;
+        Ok(StartGuard {
+            projects: self,
+            id: id.to_string(),
+        })
+    }
+
+    fn move_state(&self) -> MutexGuard<'_, MoveState> {
+        self.moving.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // ------------------------------------------------------------ internals
@@ -534,13 +588,54 @@ pub struct MoveGuard<'a> {
 
 impl Drop for MoveGuard<'_> {
     fn drop(&mut self) {
-        let mut moving = self
-            .projects
-            .moving
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        moving.remove(&self.id);
+        self.projects.move_state().moving.remove(&self.id);
     }
+}
+
+/// [`ProjectManager::begin_session_start`]'s mark; dropping it ends the start.
+pub struct StartGuard<'a> {
+    projects: &'a ProjectManager,
+    id: String,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.projects.move_state();
+        if let Some(n) = state.starting.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                state.starting.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn moving_busy(id: &str) -> CoreError {
+    CoreError::Busy(format!(
+        "project {id} is being moved: start sessions once it's done"
+    ))
+}
+
+/// `old_copies` values: a list, or one path (how protocol 60's first
+/// builds wrote it).
+fn old_copies_compat<'de, D>(d: D) -> std::result::Result<BTreeMap<String, Vec<PathBuf>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(PathBuf),
+        Many(Vec<PathBuf>),
+    }
+    let raw = BTreeMap::<String, OneOrMany>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .map(|(id, v)| match v {
+            OneOrMany::One(p) => (id, vec![p]),
+            OneOrMany::Many(ps) => (id, ps),
+        })
+        .collect())
 }
 
 fn load_registry(path: &Path) -> Result<Registry> {

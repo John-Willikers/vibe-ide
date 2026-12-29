@@ -820,6 +820,7 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::DeleteOldProjectCopy {
             project_id: "my-game".into(),
+            old_path: "C:\\Users\\me\\vibed\\my-game".into(),
         },
     ]
 }

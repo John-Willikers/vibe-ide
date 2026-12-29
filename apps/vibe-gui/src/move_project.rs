@@ -424,6 +424,7 @@ impl MoveCenter {
         let token = self.generation.current();
         let fut = backend.request(ClientMsg::DeleteOldProjectCopy {
             project_id: d.flow.project_id.clone(),
+            old_path: old_path.clone(),
         });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {

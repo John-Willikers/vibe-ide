@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use vibe_config::config::EXTERNAL_WORKTREES_DIR;
 use vibe_proto::ProjectInfo;
 
 use crate::error::{CoreError, Result};
@@ -116,20 +117,33 @@ pub fn move_project_with(
     })
 }
 
-/// Delete the folder project `id`'s last move left behind, and forget it.
-/// Returns the folder deleted.
-pub fn delete_old_copy(projects: &ProjectManager, id: &str) -> Result<PathBuf> {
+/// Delete `old`, a folder a move of project `id` left behind, and forget
+/// it. Returns the folder deleted. `NotFound` unless `old` is recorded as
+/// one of its old copies ([`ProjectManager::old_copies`]). Refused
+/// (`Invalid`, and forgotten) when the folder is, holds or is inside a
+/// registered project now: old copies stay recorded until deleted, and the
+/// folder may have been added back as a project since.
+pub fn delete_old_copy(projects: &ProjectManager, id: &str, old: &Path) -> Result<PathBuf> {
     let old = projects
-        .old_copy(id)
-        .ok_or_else(|| CoreError::NotFound(format!("an old copy of project {id}")))?;
-    // Never the project itself (e.g. moved back by hand and re-added).
-    if projects
-        .path_of(id)
-        .is_ok_and(|p| fsutil::canonicalize(&p).ok() == fsutil::canonicalize(&old).ok())
-    {
-        projects.forget_old_copy(id)?;
+        .old_copies(id)
+        .into_iter()
+        .find(|p| p == old)
+        .ok_or_else(|| {
+            CoreError::NotFound(format!("{} as an old copy of project {id}", old.display()))
+        })?;
+    let canon = match fsutil::canonicalize(&old) {
+        Ok(c) => c,
+        // Deleted by hand already: nothing left to do.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            projects.forget_old_copy(id, &old)?;
+            return Ok(old);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(why) = still_a_project(projects, id, &canon)? {
+        projects.forget_old_copy(id, &old)?;
         return Err(CoreError::Invalid(format!(
-            "{} is the project's folder now, not an old copy",
+            "{} is not an old copy any more: {why}; delete it by hand if you mean to",
             old.display()
         )));
     }
@@ -142,8 +156,51 @@ pub fn delete_old_copy(projects: &ProjectManager, id: &str) -> Result<PathBuf> {
             first.display()
         ))));
     }
-    projects.forget_old_copy(id)?;
+    remove_empty_worktrees_dir(&old, id);
+    projects.forget_old_copy(id, &old)?;
     Ok(old)
+}
+
+/// Why the canonical folder `old` can't be deleted as an old copy of
+/// project `id`: it is, holds or is inside a registered project.
+fn still_a_project(projects: &ProjectManager, id: &str, old: &Path) -> Result<Option<String>> {
+    for p in projects.list()? {
+        let Ok(path) = fsutil::canonicalize(Path::new(&p.path)) else {
+            continue;
+        };
+        let what = if p.id == id {
+            "this project's".to_string()
+        } else {
+            format!("project {}'s", p.name)
+        };
+        if path == old {
+            return Ok(Some(format!("it is {what} folder now")));
+        }
+        if path.starts_with(old) {
+            return Ok(Some(format!("it holds {what} folder ({})", path.display())));
+        }
+        if old.starts_with(&path) {
+            return Ok(Some(format!(
+                "it is inside {what} folder ({})",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The session worktrees folder of project `id` next to its old copy
+/// (`<parent>/.vibe-worktrees/<id>`, see `sessions::worktree_dir`), and
+/// `.vibe-worktrees` itself, if they are empty: no session lives there any
+/// more. Never anything that holds files.
+fn remove_empty_worktrees_dir(old: &Path, id: &str) {
+    let Some(parent) = old.parent() else {
+        return;
+    };
+    let top = parent.join(EXTERNAL_WORKTREES_DIR);
+    if fs::remove_dir(top.join(id)).is_ok() {
+        let _ = fs::remove_dir(&top);
+    }
 }
 
 /// The absolute folder to move to: `dest` with its parent canonicalized.
@@ -296,7 +353,7 @@ fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// `robocopy src dst /E /COPY:DAT /R:1 /W:1`, progress from the sizes it
+/// `robocopy src dst /E /SL /XJ /COPY:DAT /R:1 /W:1`, progress from the sizes it
 /// prints per file as it starts copying it.
 #[cfg(windows)]
 fn robocopy(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
@@ -312,6 +369,11 @@ fn robocopy(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64)) -> io::Result
         // no folder lines or header. File lines and the summary stay.
         .args([
             "/E",
+            // Links as links: never follow one out of the tree (or round
+            // in a loop). Junctions are skipped: robocopy can't copy them
+            // as junctions everywhere, and following one is worse.
+            "/SL",
+            "/XJ",
             "/COPY:DAT",
             "/R:1",
             "/W:1",

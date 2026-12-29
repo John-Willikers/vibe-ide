@@ -915,13 +915,15 @@ impl SessionManager {
         let chat_only = opts.kind != SessionKind::Code || opts.chat;
         let scratch = opts.workdir.is_some();
         // A scratch session has no repository.
+        // Its worktree would point into the folder being copied: no move
+        // starts until the session is in the map (where a move looks).
+        let _starting = match &opts.workdir {
+            Some(_) => None,
+            None => Some(self.projects.begin_session_start(project_id)?),
+        };
         let repo = match &opts.workdir {
             Some(_) => PathBuf::new(),
-            None => {
-                // Its worktree would point into the folder being copied.
-                self.projects.check_not_moving(project_id)?;
-                self.projects.path_of(project_id)?
-            }
+            None => self.projects.path_of(project_id)?,
         };
 
         let id = match opts.id.clone() {

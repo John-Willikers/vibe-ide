@@ -767,10 +767,17 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::ListGithubRepos { query } => ServerMsg::GithubRepos {
             repos: crate::import_github::list(state, query.as_deref())?,
         },
-        ClientMsg::DeleteOldProjectCopy { project_id } => {
-            // Not while a move of it runs: that one replaces the old copy.
+        ClientMsg::DeleteOldProjectCopy {
+            project_id,
+            old_path,
+        } => {
+            // Not while a move of it runs.
             let _moving = projects.begin_move(&project_id)?;
-            let old = vibe_core::project_move::delete_old_copy(projects, &project_id)?;
+            let old = vibe_core::project_move::delete_old_copy(
+                projects,
+                &project_id,
+                std::path::Path::new(&old_path),
+            )?;
             eprintln!(
                 "vibed: deleted {}, the old copy of moved project {project_id}",
                 old.display()
