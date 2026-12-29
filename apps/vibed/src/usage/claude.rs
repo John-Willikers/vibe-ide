@@ -133,11 +133,15 @@ pub(crate) fn parse_line(line: &[u8]) -> Result<Option<Record>, ()> {
 
 /// The project a `cwd` belongs to: its last component, except inside a
 /// worktree, where it's the project the worktree belongs to: vibed's
-/// `<root>/.worktrees/<project>/<session>` and Claude Code's own
+/// `<root>/.worktrees/<project>/<session>` (`.vibe-worktrees` next to an
+/// external project) and Claude Code's own
 /// `<project>/.claude/worktrees/<name>`. `unknown` if there's no name.
 pub(crate) fn project_name(cwd: &str) -> String {
     let parts: Vec<&str> = cwd.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-    let name = if let Some(i) = parts.iter().rposition(|p| *p == ".worktrees") {
+    let name = if let Some(i) = parts
+        .iter()
+        .rposition(|p| *p == ".worktrees" || *p == ".vibe-worktrees")
+    {
         parts.get(i + 1)
     } else if let Some(i) = parts
         .windows(2)
@@ -300,6 +304,10 @@ mod tests {
         assert_eq!(
             project_name("/home/u/vibed/.worktrees/vibe-ide/8f6f18c2-790b"),
             "vibe-ide"
+        );
+        assert_eq!(
+            project_name(r"E:\Games\.vibe-worktrees\MyGame\8f6f18c2-790b"),
+            "MyGame"
         );
         assert_eq!(
             project_name("/home/u/restreamer/.claude/worktrees/agent-afb1"),

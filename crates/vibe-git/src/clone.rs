@@ -39,8 +39,8 @@ pub fn clone_file_with_times(src: &Path, dst: &Path) -> io::Result<fs::Metadata>
     Ok(meta)
 }
 
-/// The id of the volume `path` is on (or, if it doesn't exist yet, its
-/// nearest existing ancestor): `st_dev` on Unix, the volume serial number
+/// The id of the volume `path` is on (or, if it isn't a folder, its
+/// nearest ancestor that is): `st_dev` on Unix, the volume serial number
 /// on Windows. `None` if no ancestor can be read.
 pub fn volume_id(path: &Path) -> Option<u64> {
     let dir = existing_ancestor(path)?;
@@ -127,10 +127,11 @@ fn probe(dir: &Path) -> io::Result<()> {
     res
 }
 
-/// `path` itself if it exists, else its nearest existing ancestor.
+/// `path` itself if it is a folder, else its nearest ancestor that is
+/// one (where a probe can write).
 fn existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors()
-        .find(|p| !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_ok())
+        .find(|p| !p.as_os_str().is_empty() && p.is_dir())
         .map(Path::to_path_buf)
 }
 
