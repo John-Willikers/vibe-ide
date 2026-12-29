@@ -1,7 +1,8 @@
 //! "Move to…" end to end: an in-process `vibed` moves a project out of the
 //! projects root under the same id (progress pushed, sessions then start
 //! at the new path), refuses while the project has live sessions, and
-//! deletes the old copy only when asked.
+//! deletes the old copy only when asked; a copy that fails partway leaves
+//! the project where it was, with no partial copy.
 #![cfg(unix)] // the fake agent is a `sh` script
 
 use std::path::{Path, PathBuf};
@@ -259,5 +260,65 @@ async fn a_project_with_live_sessions_is_not_moved() {
         .await,
     );
     assert_eq!(code, ErrorCode::NotFound);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_copy_leaves_the_project_where_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    c.request(ClientMsg::CreateProject {
+        name: "stuck".into(),
+    })
+    .await
+    .unwrap();
+    let old = d.root().join("stuck");
+    std::fs::create_dir_all(old.join("Assets")).unwrap();
+    std::fs::write(old.join("Assets/level.txt"), "level 1\n").unwrap();
+    // A file the copy can't read: it fails partway through.
+    let locked = old.join("Assets/locked.bin");
+    std::fs::write(&locked, vec![7u8; 4096]).unwrap();
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    std::fs::set_permissions(&locked, mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        // Root reads anything: nothing would fail.
+        eprintln!("skipped: this user can read a mode-000 file");
+        std::fs::set_permissions(&locked, mode(0o644)).unwrap();
+        d.shutdown().await;
+        return;
+    }
+
+    let dest = d.away("stuck");
+    let r = c.request(move_to("stuck", &dest)).await;
+    std::fs::set_permissions(&locked, mode(0o644)).unwrap();
+    let (_, message) = server_code(r);
+    assert!(message.contains("copying"), "{message}");
+    assert!(!dest.exists(), "the partial copy is removed");
+    assert_eq!(
+        std::fs::read_to_string(old.join("Assets/level.txt")).unwrap(),
+        "level 1\n",
+        "the original is untouched"
+    );
+    let ServerMsg::ProjectOpened(p) = c
+        .request(ClientMsg::OpenProject {
+            project_id: "stuck".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(Path::new(&p.path), old, "still registered where it was");
+    // No old copy to delete, and sessions still start.
+    let (code, _) = server_code(
+        c.request(ClientMsg::DeleteOldProjectCopy {
+            project_id: "stuck".into(),
+        })
+        .await,
+    );
+    assert_eq!(code, ErrorCode::NotFound);
+    let s = create_session(&c, "stuck").await;
+    assert!(Path::new(&s.worktree_path).exists());
     d.shutdown().await;
 }
