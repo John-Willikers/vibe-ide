@@ -369,6 +369,8 @@ impl ProjectManager {
             external: r.external,
             default_agent,
             share_transcripts,
+            // Probed in the background by vibed (it fills this in).
+            storage: None,
         }
     }
 

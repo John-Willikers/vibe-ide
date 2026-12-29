@@ -39,6 +39,13 @@ fn project() -> ProjectInfo {
         external: false,
         default_agent: Some("gemini".into()),
         share_transcripts: false,
+        storage: Some(ProjectStorage {
+            filesystem: "NTFS".into(),
+            volume: "E:\\".into(),
+            can_clone: false,
+            checkout_bytes: 30 << 30,
+            free_bytes: Some(1 << 40),
+        }),
     }
 }
 
@@ -931,6 +938,7 @@ fn server_samples() -> Vec<ServerMsg> {
                 last_opened: None,
                 default_agent: None,
                 share_transcripts: true,
+                storage: None,
                 ..project()
             },
         ]),
@@ -2198,6 +2206,16 @@ fn server_samples() -> Vec<ServerMsg> {
         repo: "octo/hello".into(),
         line: "Receiving objects:  42% (420/1000)".into(),
     });
+    v.push(ServerMsg::ProjectStorage {
+        project_id: "my-app".into(),
+        storage: ProjectStorage {
+            filesystem: "ReFS".into(),
+            volume: "D:\\".into(),
+            can_clone: true,
+            checkout_bytes: 5,
+            free_bytes: None,
+        },
+    });
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2709,8 +2727,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_59() {
-    assert_eq!(PROTOCOL_VERSION, 59);
+fn protocol_version_is_60() {
+    assert_eq!(PROTOCOL_VERSION, 60);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

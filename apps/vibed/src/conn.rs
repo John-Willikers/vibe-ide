@@ -737,20 +737,20 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             for p in &mut list {
                 p.active_sessions = sessions.active_count(&p.id);
             }
-            ServerMsg::Projects(list)
+            ServerMsg::Projects(list.into_iter().map(|p| state.with_storage(p)).collect())
         }
         ClientMsg::CreateProject { name } => {
             // Creating the project in the IDE is consent to trust it.
             let p = projects.create(&name)?;
             trust_project(state, &p.path);
-            ServerMsg::ProjectOpened(p)
+            ServerMsg::ProjectOpened(state.with_storage(p))
         }
         ClientMsg::AddExistingProject { path, trust } => {
             let p = projects.add_existing(std::path::Path::new(&path))?;
             if trust {
                 trust_project(state, &p.path);
             }
-            ServerMsg::ProjectOpened(p)
+            ServerMsg::ProjectOpened(state.with_storage(p))
         }
         ClientMsg::ListGithubRepos { query } => ServerMsg::GithubRepos {
             repos: crate::import_github::list(state, query.as_deref())?,
@@ -758,7 +758,7 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::OpenProject { project_id } => {
             let mut p = projects.open(&project_id)?;
             p.active_sessions = sessions.active_count(&p.id);
-            ServerMsg::ProjectOpened(p)
+            ServerMsg::ProjectOpened(state.with_storage(p))
         }
         ClientMsg::CreateSession {
             project_id,
@@ -1620,7 +1620,7 @@ fn import_github(state: &State, out: &Out, repo: &str, name: Option<String>, tru
     if trust {
         trust_project(state, &p.path);
     }
-    Ok(ServerMsg::ProjectOpened(p))
+    Ok(ServerMsg::ProjectOpened(state.with_storage(p)))
 }
 
 /// Mark a project trusted for Claude Code (see
@@ -1948,6 +1948,13 @@ where
             Ok(Push::ScheduleRunStarted(run)) => ServerMsg::ScheduleRunStarted(run),
             Ok(Push::ScheduleRunFinished(run)) => ServerMsg::ScheduleRunFinished(run),
             Ok(Push::Notification(n)) => ServerMsg::NotificationPosted(n),
+            Ok(Push::ProjectStorage {
+                project_id,
+                storage,
+            }) => ServerMsg::ProjectStorage {
+                project_id,
+                storage,
+            },
             Err(broadcast::error::RecvError::Lagged(_)) => match resync().await {
                 Some(list) => ServerMsg::Sessions(list),
                 None => continue,

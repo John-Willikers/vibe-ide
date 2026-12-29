@@ -227,6 +227,7 @@ mod tests {
             external: false,
             default_agent: None,
             share_transcripts: false,
+            storage: None,
         }
     }
 

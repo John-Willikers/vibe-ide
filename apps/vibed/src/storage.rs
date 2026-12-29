@@ -39,6 +39,18 @@ pub(crate) struct Probe {
     pub free_bytes: Option<u64>,
 }
 
+impl Probe {
+    pub fn to_proto(&self) -> vibe_proto::ProjectStorage {
+        vibe_proto::ProjectStorage {
+            filesystem: self.filesystem.clone(),
+            volume: self.volume.clone(),
+            can_clone: self.can_clone,
+            checkout_bytes: self.checkout_bytes,
+            free_bytes: self.free_bytes,
+        }
+    }
+}
+
 /// Probe `path` (a project folder). Blocking, and slow on big checkouts.
 pub(crate) fn probe(path: &Path) -> Probe {
     let path = crate::platform::canonical(path).unwrap_or_else(|_| path.to_path_buf());
@@ -85,7 +97,11 @@ fn volume_of(path: &Path) -> Option<Volume> {
 /// in all but odd setups), else the project folder itself.
 fn probe_dir(path: &Path) -> PathBuf {
     let git = path.join(".git");
-    if git.is_dir() { git } else { path.to_path_buf() }
+    if git.is_dir() {
+        git
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Whether a file on `path`'s volume can be cloned: tries it on Linux
@@ -144,7 +160,10 @@ fn clone_file(src: &Path, dst: &Path) -> bool {
     unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) == 0 }
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
 fn clone_file(_src: &Path, _dst: &Path) -> bool {
     false
 }
@@ -409,7 +428,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let got = probe(dir.path());
         let fs_name = got.filesystem.to_ascii_lowercase();
-        if !matches!(fs_name.as_str(), "ext4" | "ext3" | "ext2" | "tmpfs" | "ntfs") {
+        if !matches!(
+            fs_name.as_str(),
+            "ext4" | "ext3" | "ext2" | "tmpfs" | "ntfs"
+        ) {
             eprintln!("skipped: temp dir is on {fs_name:?}, which may clone");
             return;
         }
@@ -437,7 +459,12 @@ mod tests {
             }
         };
         let cache = StorageCache::with(
-            Box::new(move |id, p| tx.lock().unwrap().send((id.to_string(), p.clone())).unwrap()),
+            Box::new(move |id, p| {
+                tx.lock()
+                    .unwrap()
+                    .send((id.to_string(), p.clone()))
+                    .unwrap()
+            }),
             Arc::new(fake),
             Duration::from_secs(3600),
         );
@@ -452,7 +479,10 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 1, "fresh: not probed again");
 
         cache.invalidate(path);
-        assert!(cache.get("proj", path).is_some(), "stale value still served");
+        assert!(
+            cache.get("proj", path).is_some(),
+            "stale value still served"
+        );
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(*calls.lock().unwrap(), 2);
     }
