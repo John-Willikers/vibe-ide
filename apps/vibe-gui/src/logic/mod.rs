@@ -15,13 +15,15 @@
 //! Schedules panel), [`host_browser`] (the "Add existing folder" browser),
 //! [`pull_requests`] (the New session dialog's Pull request mode),
 //! [`storage`] (the per-session disk cost notice),
-//! [`project_move`] (the Move to… dialog's steps).
+//! [`project_move`] (the Move to… dialog's steps),
+//! [`dev_drive`] (the Windows Dev Drive wizard).
 
 pub mod actions;
 pub mod agents;
 pub mod claude;
 pub mod claude_profile;
 pub mod crawl;
+pub mod dev_drive;
 pub mod editor;
 pub mod explorer;
 pub mod feedback;

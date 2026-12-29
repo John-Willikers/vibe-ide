@@ -14,6 +14,7 @@
 
 pub mod attach;
 mod build;
+mod devdrive;
 mod error;
 mod frame;
 pub mod github_repo;
@@ -22,6 +23,7 @@ pub mod redact;
 pub mod schedule;
 
 pub use build::{BuildInfo, short_sha};
+pub use devdrive::*;
 pub use error::ProtoError;
 pub use frame::{Envelope, Frame, FrameCodec, FrameKind, MAX_FRAME_LEN};
 pub use messages::*;

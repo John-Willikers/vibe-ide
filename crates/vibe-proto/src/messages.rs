@@ -1133,6 +1133,44 @@ pub enum ClientMsg {
         run_id: String,
         on: bool,
     },
+    // ---- Windows Dev Drive wizard (protocol 60) ----
+    /// Check whether this host can make a VHDX Dev Drive, and with what:
+    /// Windows 11 build 22621 or later, `Format-Volume -DevDrive`, and for
+    /// `spec` (or, when `None`, a suggested one) a valid VHDX path on a
+    /// fixed NTFS/ReFS drive with room for the size, a free letter and a
+    /// valid label. Replies [`ServerMsg::DevDrivePreflight`]; on a host
+    /// that isn't native Windows it says so (`windows: false`), it never
+    /// fails for that.
+    DevDrivePreflight {
+        spec: Option<crate::DevDriveSpec>,
+    },
+    /// Make the Dev Drive: the spec is checked as in
+    /// [`ClientMsg::DevDrivePreflight`] (`InvalidRequest` with the failing
+    /// checks' reasons), then a PowerShell script runs as administrator
+    /// (the user gets one UAC prompt) that creates and attaches the
+    /// growable VHDX with diskpart, initializes it as GPT, makes the
+    /// partition with the letter, formats it with `Format-Volume
+    /// -DevDrive`, and registers a startup task that re-attaches it after
+    /// a reboot. While it runs the requesting connection gets
+    /// [`ServerMsg::DevDriveProgress`] lines. Replies
+    /// [`ServerMsg::DevDriveCreated`]; on failure an `Io` error naming the
+    /// step that failed, its error and what was undone (a half-made drive
+    /// is detached and deleted, the startup task removed). A declined UAC
+    /// prompt is an `Io` error saying so. `InvalidRequest` off Windows,
+    /// `Conflict` while another one is being made.
+    CreateDevDrive {
+        spec: crate::DevDriveSpec,
+    },
+    /// Make `path` (absolute; made when missing) the folder new projects
+    /// go in, e.g. a new Dev Drive's `X:\vibed` (protocol 60). Written to
+    /// `config.toml` as `projects_root`; it takes effect the next time the
+    /// daemon starts. The projects in the current folder stay where they
+    /// are and stay listed under the same ids (registered as external
+    /// ones). Replies [`ServerMsg::ProjectsRootSet`]; `InvalidRequest` for
+    /// a relative path, `Io` when the folder can't be made.
+    SetProjectsRoot {
+        path: String,
+    },
     // ---- Move a project (protocol 60) ----
     /// Move project `project_id`'s folder (its git data included) to
     /// `dest`: the new project folder itself, which must not exist yet, in
@@ -1561,6 +1599,22 @@ pub enum ServerMsg {
     /// A sample of a run's processes, pushed every few seconds while the
     /// connection watches the run ([`ClientMsg::WatchRun`], protocol 58).
     RunProcesses(Box<RunProcesses>),
+    /// Reply to [`ClientMsg::DevDrivePreflight`] (protocol 60).
+    DevDrivePreflight(Box<crate::DevDrivePreflight>),
+    /// A line of a running [`ClientMsg::CreateDevDrive`]'s log, pushed to
+    /// the connection that asked (protocol 60).
+    DevDriveProgress {
+        line: String,
+    },
+    /// Reply to [`ClientMsg::CreateDevDrive`] (protocol 60).
+    DevDriveCreated(Box<crate::DevDriveCreated>),
+    /// Reply to [`ClientMsg::SetProjectsRoot`] (protocol 60).
+    ProjectsRootSet {
+        /// The new projects folder, used from the next daemon start.
+        path: String,
+        /// Projects of the old folder registered now so they stay listed.
+        kept: Vec<String>,
+    },
     /// A project's [`ProjectStorage`] was (re)probed, pushed to every
     /// client (protocol 60). `ListProjects` / `OpenProject` carry the
     /// last probe, or `None` while the first one runs; this follows.

@@ -40,6 +40,7 @@ pub mod bootstrap;
 pub mod chat;
 pub mod cli;
 pub mod commands;
+pub mod dev_drive_dialog;
 pub mod diff_view;
 pub mod events;
 pub mod feedback;

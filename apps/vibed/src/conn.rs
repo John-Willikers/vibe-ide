@@ -569,6 +569,32 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::CreateDevDrive { spec } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // Minutes: a UAC prompt, then diskpart and a format.
+                self.tasks.spawn(async move {
+                    let progress = out.clone();
+                    let reply = blocking(move || {
+                        let mut on_line = |line: &str| {
+                            // Best effort, like ImportProgress.
+                            let _ = progress.0.try_send(Frame::Control(Envelope {
+                                channel: GLOBAL_CHANNEL,
+                                req_id: None,
+                                msg: Message::Server(ServerMsg::DevDriveProgress {
+                                    line: line.to_string(),
+                                }),
+                            }));
+                        };
+                        crate::devdrive::create(&st, spec, &mut on_line)
+                            .map(|c| ServerMsg::DevDriveCreated(Box::new(c)))
+                            .map_err(Fail::from)
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::MoveProject { project_id, dest } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();
@@ -852,6 +878,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ServerMsg::DirListing { path, entries }
         }
         ClientMsg::BrowseHost { path } => files::browse_host(path.as_deref())?,
+        ClientMsg::DevDrivePreflight { spec } => {
+            ServerMsg::DevDrivePreflight(Box::new(crate::devdrive::preflight(state, spec)?))
+        }
         ClientMsg::ReadFile { scope, path } => {
             let root = scope_root(state, &scope)?;
             let (bytes, is_binary) = files::read_file(&root, &path)?;
@@ -958,6 +987,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::SaveAgent { spec } => crate::agents::save(state, spec).map_err(Fail::from)?,
         ClientMsg::DeleteAgent { name } => {
             crate::agents::delete(state, &name).map_err(Fail::from)?
+        }
+        ClientMsg::SetProjectsRoot { path } => {
+            crate::agents::set_projects_root(state, &path).map_err(Fail::from)?
         }
         ClientMsg::SetDefaultAgent { name } => {
             crate::agents::set_default(state, &name).map_err(Fail::from)?

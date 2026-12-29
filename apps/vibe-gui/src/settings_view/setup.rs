@@ -311,11 +311,63 @@ impl SettingsView {
         });
 
         let terminal = self.render_tool(window, cx);
+        let dev_drive = self
+            .welcome
+            .as_ref()
+            .filter(|w| crate::logic::dev_drive::host_is_windows(&w.projects_root))
+            .map(|_| self.render_dev_drive_card(cx));
         v_flex()
             .child(header)
             .children(error)
             .children(cards)
+            .children(dev_drive)
             .children(terminal)
+            .into_any_element()
+    }
+
+    /// Native Windows hosts: the Dev Drive wizard's way in.
+    fn render_dev_drive_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .mt_5()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                Icon::new(Lucide::HardDrive)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Dev Drive for fast session worktrees"),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        "On NTFS every session copies the project's files. On a Dev \
+                                 Drive (ReFS) they are cloned in moments. Vibe makes one as a \
+                                 growable VHDX file on a drive you have: no repartitioning.",
+                    )),
+            )
+            .child(
+                Button::new("setup-dev-drive")
+                    .outline()
+                    .small()
+                    .icon(Lucide::HardDrive)
+                    .label("Set up a Dev Drive…")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::commands::SetUpDevDrive), cx)
+                    }),
+            )
             .into_any_element()
     }
 

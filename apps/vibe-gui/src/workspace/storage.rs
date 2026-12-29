@@ -4,7 +4,7 @@
 //! explorer. Rules in [`crate::logic::storage`].
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, SharedString, div};
+use gpui::{AnyElement, Context, SharedString, Window, div};
 use gpui_component::{
     ActiveTheme, Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -51,15 +51,23 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_storage_action(&mut self, action: StorageAction, cx: &mut Context<Self>) {
-        // Only offered once `rules::AVAILABLE` says the action is built.
+    fn on_storage_action(
+        &mut self,
+        action: StorageAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only offered when `rules::AVAILABLE` says the action is built.
         match action {
-            // HOOK(#191): open the Dev Drive wizard here.
-            StorageAction::CreateDevDrive => {}
-            // HOOK(#192): start the Move to… action for `self.project` here.
-            StorageAction::MoveProject => {}
+            // The app shell opens the wizard (#191).
+            StorageAction::CreateDevDrive => {
+                window.dispatch_action(Box::new(crate::commands::SetUpDevDrive), cx)
+            }
+            // Move to… for this project (#192).
+            StorageAction::MoveProject => {
+                crate::move_project::open(&self.project.id, None, window, cx)
+            }
         }
-        self.toast_later(format!("{} isn't in this build.", action.label()), cx);
     }
 
     /// The notice as a bar (`id` keeps two copies' buttons apart); `None`
@@ -100,9 +108,9 @@ impl Workspace {
                         .xsmall()
                         .outline()
                         .label(action.label())
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.on_storage_action(action, cx)),
-                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.on_storage_action(action, window, cx)
+                        }))
                 }))
                 .child(
                     Button::new((id, usize::MAX))

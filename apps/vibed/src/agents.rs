@@ -164,6 +164,50 @@ pub(crate) fn save_claude_settings(
     Ok(claude_settings(state))
 }
 
+/// `SetProjectsRoot`: make the folder, keep the current root's projects
+/// listed (as external ones, same ids), write `projects_root`. Used from
+/// the next daemon start.
+pub(crate) fn set_projects_root(state: &State, path: &str) -> Result<ServerMsg, EditError> {
+    let path = std::path::PathBuf::from(path.trim());
+    if !path.is_absolute() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!(
+                "{}: use a full path for the projects folder",
+                path.display()
+            ),
+        ));
+    }
+    std::fs::create_dir_all(&path).map_err(|e| {
+        (
+            ErrorCode::Io,
+            format!("could not make {}: {e}", path.display()),
+        )
+    })?;
+    let same = |a: &std::path::Path, b: &std::path::Path| match (
+        std::fs::canonicalize(a),
+        std::fs::canonicalize(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let kept = if same(&path, &state.config.projects_root) {
+        Vec::new()
+    } else {
+        state.projects.keep_root_projects().map_err(|e| {
+            (
+                ErrorCode::Io,
+                format!("could not keep the projects listed: {e}"),
+            )
+        })?
+    };
+    apply_edit(state, |text| edit::set_projects_root(text, &path))?;
+    Ok(ServerMsg::ProjectsRootSet {
+        path: path.to_string_lossy().into_owned(),
+        kept,
+    })
+}
+
 pub(crate) fn save(state: &State, spec: AgentConfig) -> Result<ServerMsg, EditError> {
     let spec = from_wire(spec);
     edit_config(state, |text| edit::save_agent(text, &spec))
