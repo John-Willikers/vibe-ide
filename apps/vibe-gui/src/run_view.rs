@@ -32,6 +32,7 @@ use gpui_component::{
     h_flex,
     menu::{PopupMenu, PopupMenuItem},
     spinner::Spinner,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -104,6 +105,8 @@ struct ProcPanel {
     /// Rendered since the last sample came: a view that wasn't is hidden
     /// and stops watching.
     rendered: bool,
+    /// The panel is open (the chip was clicked).
+    open: bool,
 }
 
 impl EventEmitter<RunViewEvent> for RunView {}
@@ -738,7 +741,8 @@ impl RunView {
                     .gap_2()
                     .text_sm()
                     .when(tone == Tone::Busy, |el| el.child(Spinner::new().xsmall()))
-                    .child(div().truncate().text_color(color).child(text)),
+                    .child(div().truncate().text_color(color).child(text))
+                    .children(self.render_procs_chip(cx)),
             )
             .when(two_logs, |el| {
                 el.child(
@@ -1091,6 +1095,52 @@ impl RunView {
             send_watch(&b, id.clone(), true, cx);
             self.procs.watching = Some(id);
         }
+    }
+}
+
+impl RunView {
+    /// The toolbar's "CPU 12% · 1.4 GB · 5 procs", which opens the
+    /// process panel (`None` before the first sample).
+    fn render_procs_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sample = self.procs.sample.as_ref()?;
+        let theme = cx.theme();
+        let open = self.procs.open;
+        let color = theme.primary;
+        Some(
+            h_flex()
+                .id("run-procs-chip")
+                .flex_shrink_0()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(color.opacity(if open { 0.9 } else { 0.4 }))
+                .bg(color.opacity(if open { 0.2 } else { 0.08 }))
+                .text_xs()
+                .text_color(theme.foreground)
+                .cursor_pointer()
+                .hover(move |s| s.bg(color.opacity(0.18)))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(logic::procs::chip_tooltip(open)).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.procs.open = !this.procs.open;
+                    cx.notify();
+                }))
+                .child(Icon::new(Lucide::Cpu).xsmall().text_color(color))
+                .child(logic::procs::chip_label(sample))
+                .child(
+                    Icon::new(if open {
+                        Lucide::ChevronUp
+                    } else {
+                        Lucide::ChevronDown
+                    })
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+                )
+                .into_any_element(),
+        )
     }
 }
 
