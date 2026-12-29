@@ -743,6 +743,30 @@ impl Runtime {
         }
     }
 
+    /// Whether any process of the agent's tree(s) is still alive, even if
+    /// the agent itself has exited (e.g. a job it left in the background).
+    pub fn tree_alive(&self) -> bool {
+        let mut proc = lock(&self.proc);
+        proctree::signal(&mut proc.groups, Signal::Probe);
+        !proc.groups.is_empty()
+    }
+
+    /// The pids of every live process in the agent's tree(s), sorted,
+    /// including ones whose parent already exited.
+    pub fn tree_pids(&self) -> Vec<u32> {
+        let mut proc = lock(&self.proc);
+        proctree::signal(&mut proc.groups, Signal::Probe);
+        let mut pids: Vec<u32> = proc
+            .groups
+            .iter()
+            .filter_map(|t| t.pids().ok())
+            .flatten()
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     /// Kill the agent and its whole process group(s), including background
     /// jobs that outlived an already-exited agent: SIGHUP, then SIGKILL
     /// after [`STOP_GRACE`] (Windows: close the console, then terminate the
