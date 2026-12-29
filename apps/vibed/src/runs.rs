@@ -537,6 +537,7 @@ impl Runs {
                 path_env: Some(&self.path),
                 env: &[],
                 find_link: false,
+                hold_while_tree: true,
             })
             .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
         let info = RunInfo {
@@ -640,6 +641,7 @@ impl Runs {
                 path_env: Some(&self.path),
                 env: &env,
                 find_link: false,
+                hold_while_tree: true,
             })
             .map_err(|e| fail(ErrorCode::Io, e.to_string()))?;
         let info = RunInfo {

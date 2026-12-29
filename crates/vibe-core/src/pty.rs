@@ -12,7 +12,12 @@
 //! - **waiter**: notices the exit (without reaping), forgets the pid, reaps,
 //!   lets the reader drain, wakes it, closes the broadcast and records
 //!   `Exited { code }`. On Windows it closes the pseudo console right after
-//!   the exit, which flushes the last output and ends the reader.
+//!   the exit, which flushes the last output and ends the reader. With
+//!   [`SpawnSpec::hold_while_tree`] it first records the root's exit code
+//!   ([`Runtime::root_exit`]) and keeps everything open (reader, writer,
+//!   pseudo console) until the process tree is empty, so what the root
+//!   left running keeps its output and input; `Exited` then carries the
+//!   root's code.
 //! - **replies**: writes the headless terminal's answers to terminal queries
 //!   (cursor position, device attributes, colors, size) back to the agent.
 //!   The daemon always answers; clients never forward their own replies.
@@ -70,6 +75,8 @@ const READ_BUF: usize = 64 * 1024;
 const REPLY_QUEUE: usize = 64;
 /// How often `stop` re-checks whether process groups are gone.
 const GROUP_POLL: Duration = Duration::from_millis(20);
+/// How often a held terminal's waiter checks whether its tree emptied.
+const TREE_POLL: Duration = Duration::from_millis(100);
 
 /// Cell size in pixels assumed when answering text-area size queries.
 const CELL_WIDTH_PX: u16 = 8;
@@ -116,13 +123,17 @@ pub(crate) struct SpawnSpec<'a> {
     pub env: &'a [(String, String)],
     /// Variables removed from the inherited environment.
     pub env_remove: &'a [String],
+    /// Keep the terminal open after the process exits for as long as
+    /// anything of its process tree lives (see the module docs).
+    pub hold_while_tree: bool,
 }
 
 pub(crate) struct Runtime {
     session_id: String,
     out: Mutex<Output>,
     proc: Mutex<Proc>,
-    /// Signalled when a process exits (`proc.running` cleared).
+    /// Signalled when a process exits (`proc.running` cleared), and when
+    /// a held process's root exits (`proc.root_exit` set).
     exited: Condvar,
 }
 
@@ -238,6 +249,9 @@ struct Proc {
     /// left behind (dev servers, jobs ignoring SIGHUP). A tree is
     /// forgotten once it has no processes left; see [`crate::proctree`].
     groups: Vec<Tree>,
+    /// `Some(code)` once the latest process itself exited (reaped), even
+    /// while its terminal is held open for the rest of its tree.
+    root_exit: Option<Option<i32>>,
 }
 
 struct Running {
@@ -340,6 +354,7 @@ impl Runtime {
                 running: None,
                 generation: 0,
                 groups: Vec::new(),
+                root_exit: None,
             }),
             exited: Condvar::new(),
         }))
@@ -466,6 +481,7 @@ impl Runtime {
         }
         let pid = child.process_id();
         proc.groups.extend(tree);
+        proc.root_exit = None;
         proc.running = Some(Running {
             generation,
             pid,
@@ -516,6 +532,7 @@ impl Runtime {
         }
 
         let rt = Arc::clone(self);
+        let hold = spec.hold_while_tree;
         thread::Builder::new()
             .name("vibe-pty-waiter".into())
             .spawn(move || {
@@ -532,6 +549,12 @@ impl Runtime {
                     Ok(status) if status.signal().is_none() => Some(status.exit_code() as i32),
                     _ => None,
                 };
+                rt.on_root_exit(generation, code);
+                if hold {
+                    // What the root left running keeps the terminal: its
+                    // output still arrives, its input still goes in.
+                    rt.wait_tree_empty(generation);
+                }
                 // ConPTY: closing the console flushes its last output and
                 // ends the reader.
                 #[cfg(windows)]
@@ -597,6 +620,65 @@ impl Runtime {
             && r.generation == generation
         {
             r.pid = None;
+        }
+    }
+
+    /// The root process of `generation` exited (and was reaped) with `code`.
+    fn on_root_exit(&self, generation: u64, code: Option<i32>) {
+        let mut proc = lock(&self.proc);
+        if proc.generation == generation {
+            proc.root_exit = Some(code);
+            drop(proc);
+            self.exited.notify_all();
+        }
+    }
+
+    /// Block while `generation` is the running process and its tree has
+    /// live processes (a held terminal whose root exited).
+    fn wait_tree_empty(&self, generation: u64) {
+        loop {
+            {
+                let mut proc = lock(&self.proc);
+                if proc
+                    .running
+                    .as_ref()
+                    .is_none_or(|r| r.generation != generation)
+                {
+                    return;
+                }
+                proctree::signal(&mut proc.groups, Signal::Probe);
+                if proc.groups.is_empty() {
+                    return;
+                }
+            }
+            thread::sleep(TREE_POLL);
+        }
+    }
+
+    /// `Some(code)` once the latest process itself exited, even if its
+    /// terminal is still held open for what it left running
+    /// ([`SpawnSpec::hold_while_tree`]); `None` while it runs.
+    pub fn root_exit(&self) -> Option<Option<i32>> {
+        lock(&self.proc).root_exit
+    }
+
+    /// Wait until the latest process itself exited (see
+    /// [`root_exit`](Self::root_exit)), up to `deadline`.
+    pub fn wait_root_exit(&self, deadline: Instant) -> Option<Option<i32>> {
+        let mut proc = lock(&self.proc);
+        loop {
+            if proc.root_exit.is_some() || proc.running.is_none() {
+                return proc.root_exit;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            proc = self
+                .exited
+                .wait_timeout(proc, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -832,6 +914,7 @@ mod tests {
             path_env: None,
             env: &[],
             env_remove: &[],
+            hold_while_tree: false,
         })
         .unwrap();
     }
@@ -932,6 +1015,7 @@ mod tests {
             path_env: None,
             env: &[],
             env_remove: &[],
+            hold_while_tree: false,
         })
         .unwrap();
         wait_for("exit", Duration::from_secs(5), || {
@@ -954,5 +1038,55 @@ mod tests {
             .unwrap();
         // SAFETY: plain syscall; `pid` is our still-running grandchild.
         unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    /// A held terminal outlives its root: what the root left running still
+    /// prints and reads input, and the exit (with the root's code) comes
+    /// once that is gone too.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_terminal_keeps_the_tree_s_output_and_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::new("t", 1 << 16, 80, 24, SessionStatus::Starting).unwrap();
+        // The kernel hangs up the foreground group when the shell (the
+        // session leader) exits: the child ignores it. A background job's
+        // stdin is /dev/null unless redirected (from a copy: dash applies
+        // `<&0` after that).
+        let args = vec![
+            "-c".to_string(),
+            "trap '' HUP; exec 3<&0; (echo child-up; read l; echo \"child-got:$l\"; sleep 0.3) <&3 & \
+             echo root-done; exit 4"
+                .to_string(),
+        ];
+        rt.spawn(SpawnSpec {
+            command: OsStr::new("sh"),
+            args: &args,
+            cwd: dir.path(),
+            path_env: None,
+            env: &[],
+            env_remove: &[],
+            hold_while_tree: true,
+        })
+        .unwrap();
+        assert_eq!(
+            rt.wait_root_exit(Instant::now() + Duration::from_secs(10)),
+            Some(Some(4))
+        );
+        wait_for("output", Duration::from_secs(10), || {
+            let out = output(&rt);
+            out.contains("root-done") && out.contains("child-up")
+        });
+        // Still open: the child runs on.
+        thread::sleep(TREE_POLL * 3);
+        assert!(rt.is_running());
+        assert_eq!(rt.status(), SessionStatus::Working);
+        assert!(rt.tree_alive());
+        rt.write_input(b"ping\r").unwrap();
+        wait_for("the child's echo", Duration::from_secs(10), || {
+            output(&rt).contains("child-got:ping")
+        });
+        wait_for("exit", Duration::from_secs(10), || !rt.is_running());
+        assert_eq!(rt.status(), SessionStatus::Exited { code: Some(4) });
+        assert!(!rt.tree_alive());
     }
 }
