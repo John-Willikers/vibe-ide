@@ -776,6 +776,20 @@ impl Runs {
         Some((ps, stats))
     }
 
+    /// Run `run_id`'s live processes (its terminal's whole tree, orphans
+    /// included) and its container's name, for the Run view's process
+    /// panel (`None`: no such run).
+    pub(crate) fn run_target(&self, run_id: &str) -> Option<crate::sysstats::RunTarget> {
+        let container = self
+            .table()
+            .values()
+            .find(|e| e.info.id == run_id)
+            .map(|e| e.container().map(str::to_string))?;
+        // Not under the table's lock: the terminals call back into it.
+        let pids = self.terms.tree_pids(run_id).unwrap_or_default();
+        Some(crate::sysstats::RunTarget { pids, container })
+    }
+
     /// Every run (sessions' and projects').
     pub fn list(&self) -> Vec<RunInfo> {
         self.table().values().map(|e| e.info.clone()).collect()

@@ -15,6 +15,15 @@
 //! - The Docker thread asks for this daemon's Run containers every
 //!   [`DOCKER_EVERY`] (`docker stats --no-stream` takes a second or two),
 //!   only while a run is active; the sampler attaches its latest answer.
+//!
+//! A connection can also watch one run
+//! ([`ClientMsg::WatchRun`](vibe_proto::ClientMsg::WatchRun),
+//! [`SysStats::watch_run`]): each sample then also lists that run's
+//! processes ([`run`]), the pids its terminal's process tree has.
+
+mod run;
+
+pub(crate) use run::RunTarget;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,7 +35,8 @@ use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateK
 use tokio::sync::watch;
 use vibe_core::sessions::ENV_SESSION_ID;
 use vibe_proto::{
-    ContainerStat, DiskStats, HostStats, ProcGroup, ProcGroupKind, ProcStat, SystemStats,
+    ContainerStat, DiskStats, HostStats, ProcGroup, ProcGroupKind, ProcStat, RunProcesses,
+    SystemStats,
 };
 
 /// How often a watched daemon samples.
@@ -48,6 +58,8 @@ pub(crate) trait Source: Send + Sync {
     fn docker_stats(&self) -> Option<(String, String)>;
     /// A path on the filesystem whose usage is reported.
     fn disk_path(&self) -> PathBuf;
+    /// Run `run_id`'s processes and container (`None`: no such run).
+    fn run_target(&self, run_id: &str) -> Option<RunTarget>;
 }
 
 /// The daemon's sampler (see the module docs).
@@ -56,7 +68,7 @@ pub(crate) struct SysStats {
 }
 
 struct Inner {
-    watchers: Mutex<usize>,
+    watchers: Mutex<Watchers>,
     wake: Condvar,
     tx: watch::Sender<Option<Arc<SystemStats>>>,
     containers: Mutex<Vec<ContainerStat>>,
@@ -64,6 +76,26 @@ struct Inner {
     machine: Mutex<(u64, u32)>,
     source: Box<dyn Source>,
     started: Once,
+}
+
+/// Who watches what.
+#[derive(Default)]
+struct Watchers {
+    /// [`Watch`]es alive.
+    system: usize,
+    /// Watched runs by id: their [`RunWatch`]es alive and channel.
+    runs: HashMap<String, RunWatchers>,
+}
+
+struct RunWatchers {
+    n: usize,
+    tx: watch::Sender<Option<Arc<RunProcesses>>>,
+}
+
+impl Watchers {
+    fn any(&self) -> bool {
+        self.system > 0 || !self.runs.is_empty()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -78,8 +110,29 @@ pub(crate) struct Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let mut n = lock(&self.inner.watchers);
-        *n = n.saturating_sub(1);
+        let mut w = lock(&self.inner.watchers);
+        w.system = w.system.saturating_sub(1);
+        self.inner.wake.notify_all();
+    }
+}
+
+/// A live subscription to one run's processes: they are sampled while at
+/// least one is alive for the run.
+pub(crate) struct RunWatch {
+    inner: Arc<Inner>,
+    run_id: String,
+    pub rx: watch::Receiver<Option<Arc<RunProcesses>>>,
+}
+
+impl Drop for RunWatch {
+    fn drop(&mut self) {
+        let mut w = lock(&self.inner.watchers);
+        if let Some(r) = w.runs.get_mut(&self.run_id) {
+            r.n = r.n.saturating_sub(1);
+            if r.n == 0 {
+                w.runs.remove(&self.run_id);
+            }
+        }
         self.inner.wake.notify_all();
     }
 }
@@ -88,7 +141,7 @@ impl SysStats {
     pub fn new(source: Box<dyn Source>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                watchers: Mutex::new(0),
+                watchers: Mutex::new(Watchers::default()),
                 wake: Condvar::new(),
                 tx: watch::Sender::new(None),
                 containers: Mutex::new(Vec::new()),
@@ -103,18 +156,48 @@ impl SysStats {
     /// already going).
     pub fn watch(&self) -> Watch {
         let inner = &self.inner;
+        self.start();
+        lock(&inner.watchers).system += 1;
+        inner.wake.notify_all();
+        Watch {
+            inner: Arc::clone(inner),
+            rx: inner.tx.subscribe(),
+        }
+    }
+
+    /// Start receiving samples of run `run_id`'s processes (the latest one
+    /// first, when someone already watches it).
+    pub fn watch_run(&self, run_id: &str) -> RunWatch {
+        let inner = &self.inner;
+        self.start();
+        let rx = {
+            let mut w = lock(&inner.watchers);
+            let r = w
+                .runs
+                .entry(run_id.to_string())
+                .or_insert_with(|| RunWatchers {
+                    n: 0,
+                    tx: watch::Sender::new(None),
+                });
+            r.n += 1;
+            r.tx.subscribe()
+        };
+        inner.wake.notify_all();
+        RunWatch {
+            inner: Arc::clone(inner),
+            run_id: run_id.to_string(),
+            rx,
+        }
+    }
+
+    fn start(&self) {
+        let inner = &self.inner;
         inner.started.call_once(|| {
             let weak = Arc::downgrade(inner);
             spawn("vibed-sysstats", move || sample_loop(weak));
             let weak = Arc::downgrade(inner);
             spawn("vibed-sysstats-docker", move || docker_loop(weak));
         });
-        *lock(&inner.watchers) += 1;
-        inner.wake.notify_all();
-        Watch {
-            inner: Arc::clone(inner),
-            rx: inner.tx.subscribe(),
-        }
     }
 }
 
@@ -127,16 +210,30 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 impl Inner {
     /// Wait until watched (true), or for [`IDLE_CHECK`] (false).
     fn wait_watched(&self) -> bool {
-        let n = lock(&self.watchers);
-        let (n, _) = self
+        let w = lock(&self.watchers);
+        let (w, _) = self
             .wake
-            .wait_timeout_while(n, IDLE_CHECK, |n| *n == 0)
+            .wait_timeout_while(w, IDLE_CHECK, |w| !w.any())
             .unwrap_or_else(|e| e.into_inner());
-        *n > 0
+        w.any()
     }
 
+    /// Someone watches the system or a run.
     fn watched(&self) -> bool {
-        *lock(&self.watchers) > 0
+        lock(&self.watchers).any()
+    }
+
+    fn system_watched(&self) -> bool {
+        lock(&self.watchers).system > 0
+    }
+
+    /// The watched runs and their channels.
+    fn watched_runs(&self) -> Vec<(String, watch::Sender<Option<Arc<RunProcesses>>>)> {
+        lock(&self.watchers)
+            .runs
+            .iter()
+            .map(|(id, r)| (id.clone(), r.tx.clone()))
+            .collect()
     }
 }
 
@@ -158,10 +255,34 @@ fn sample_loop(weak: Weak<Inner>) {
             std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
             s
         });
-        let mut stats = s.sample(std::process::id(), inner.source.as_ref());
-        *lock(&inner.machine) = (stats.host.mem_total, stats.host.cores);
-        stats.containers = lock(&inner.containers).clone();
-        inner.tx.send_replace(Some(Arc::new(stats)));
+        s.refresh();
+        *lock(&inner.machine) = (s.sys.total_memory(), s.cores());
+        if inner.system_watched() {
+            let mut stats = s.system_stats(std::process::id(), inner.source.as_ref());
+            stats.containers = lock(&inner.containers).clone();
+            inner.tx.send_replace(Some(Arc::new(stats)));
+        } else if inner.tx.borrow().is_some() {
+            inner.tx.send_replace(None);
+        }
+        let runs = inner.watched_runs();
+        let targets: Vec<Option<RunTarget>> = runs
+            .iter()
+            .map(|(id, _)| inner.source.run_target(id))
+            .collect();
+        s.learn_commands(targets.iter().flatten());
+        let at = now_ms();
+        for ((id, tx), target) in runs.iter().zip(&targets) {
+            let sample = run::sample(
+                &s.sys,
+                s.cores(),
+                &s.commands,
+                id,
+                target.as_ref(),
+                None,
+                at,
+            );
+            tx.send_replace(Some(Arc::new(sample)));
+        }
         drop(inner);
         std::thread::sleep(SAMPLE_EVERY);
     }
@@ -196,12 +317,21 @@ fn docker_loop(weak: Weak<Inner>) {
     }
 }
 
+/// Unix milliseconds.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// What the sampler keeps between samples.
 struct Sampler {
     sys: System,
     disks: Disks,
     /// The session each pid was started for (`None`: not a session's).
     sessions: HashMap<u32, Option<String>>,
+    /// Watched runs' processes' command lines.
+    commands: run::Commands,
 }
 
 fn process_kind() -> ProcessRefreshKind {
@@ -216,7 +346,18 @@ impl Sampler {
             sys: System::new(),
             disks: Disks::new_with_refreshed_list(),
             sessions: HashMap::new(),
+            commands: run::Commands::default(),
         }
+    }
+
+    fn cores(&self) -> u32 {
+        self.sys.cpus().len().max(1) as u32
+    }
+
+    /// Read the command lines of the runs' new processes.
+    fn learn_commands<'a>(&mut self, targets: impl Iterator<Item = &'a RunTarget>) {
+        let pids: HashSet<u32> = targets.flat_map(|t| t.pids.iter().copied()).collect();
+        self.commands.learn(&self.sys, &pids);
     }
 
     fn refresh(&mut self) {
@@ -226,11 +367,11 @@ impl Sampler {
             .refresh_processes_specifics(ProcessesToUpdate::All, process_kind());
     }
 
-    fn sample(&mut self, root: u32, source: &dyn Source) -> SystemStats {
-        self.refresh();
+    /// The system pill's sample, from the last [`Self::refresh`].
+    fn system_stats(&mut self, root: u32, source: &dyn Source) -> SystemStats {
         self.disks.refresh();
         let sys = &self.sys;
-        let cores = sys.cpus().len().max(1) as u32;
+        let cores = self.cores();
         let procs: Vec<Proc> = sys
             .processes()
             .values()
@@ -268,9 +409,7 @@ impl Sampler {
             disk: disk_of(&self.disks, &source.disk_path()),
         };
         SystemStats {
-            sampled_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64),
+            sampled_at: now_ms(),
             host,
             groups,
             top,
@@ -567,6 +706,10 @@ impl Source for ServerSource {
     fn disk_path(&self) -> PathBuf {
         self.projects_root.clone()
     }
+
+    fn run_target(&self, run_id: &str) -> Option<RunTarget> {
+        self.runs.run_target(run_id)
+    }
 }
 
 #[cfg(test)]
@@ -717,7 +860,11 @@ not json
         assert!(containers("", "", 4, 1, |_| None).is_empty());
     }
 
-    struct Fake;
+    /// No sessions, no Docker; run `"r"` is `run`'s pids.
+    #[derive(Default)]
+    struct Fake {
+        run: Arc<Mutex<Vec<u32>>>,
+    }
 
     impl Source for Fake {
         fn session_label(&self, _: &str) -> Option<String> {
@@ -729,13 +876,98 @@ not json
         fn disk_path(&self) -> PathBuf {
             std::env::temp_dir()
         }
+        fn run_target(&self, run_id: &str) -> Option<RunTarget> {
+            (run_id == "r").then(|| RunTarget {
+                pids: lock(&self.run).clone(),
+                container: None,
+            })
+        }
+    }
+
+    fn next<T: Clone>(rx: &mut watch::Receiver<Option<Arc<T>>>) -> Arc<T> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    rx.changed().await.unwrap();
+                    if let Some(s) = rx.borrow_and_update().clone() {
+                        return s;
+                    }
+                }
+            })
+            .await
+            .expect("a sample")
+        })
+    }
+
+    /// A watched run's processes come with their command lines, CPU and
+    /// memory; an unknown run is sampled as empty; dropping the watches
+    /// stops the sampler.
+    #[cfg(unix)]
+    #[test]
+    fn samples_a_watched_run() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let me = std::process::id();
+        let fake = Fake::default();
+        *lock(&fake.run) = vec![me, child.id(), u32::MAX - 1];
+        let stats = SysStats::new(Box::new(fake));
+        let mut w = stats.watch_run("r");
+        let mut unknown = stats.watch_run("nope");
+        let s = next(&mut w.rx);
+        assert_eq!(s.run_id, "r");
+        // The pid that doesn't exist is skipped.
+        let pids: Vec<u32> = s.procs.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, {
+            let mut v = vec![me, child.id()];
+            v.sort();
+            v
+        });
+        let sleep = s.procs.iter().find(|p| p.pid == child.id()).unwrap();
+        assert_eq!(sleep.name, "sleep");
+        assert_eq!(sleep.command, "sleep 30");
+        assert_eq!(sleep.parent, Some(me));
+        assert!(sleep.started_at > 0 && sleep.rss > 0);
+        assert_eq!(s.count, 2);
+        assert_eq!(s.rss, s.procs.iter().map(|p| p.rss).sum::<u64>());
+        assert!(s.container.is_none() && s.sampled_at > 0);
+        let s = next(&mut unknown.rx);
+        assert_eq!((s.run_id.as_str(), s.count), ("nope", 0));
+        // Not the system pill's.
+        assert!(stats.inner.tx.borrow().is_none());
+        drop(w);
+        drop(unknown);
+        assert!(!stats.inner.watched());
+        let rx = stats.watch_run("r").rx.clone();
+        let _ = child.kill();
+        let _ = child.wait();
+        // Re-watched and dropped at once: no one left, so after a period
+        // nothing new is sampled.
+        std::thread::sleep(SAMPLE_EVERY * 2);
+        let seen = rx.borrow().clone().map(|s| s.sampled_at);
+        std::thread::sleep(SAMPLE_EVERY * 2);
+        assert_eq!(rx.borrow().clone().map(|s| s.sampled_at), seen);
+    }
+
+    #[test]
+    fn long_commands_are_cut() {
+        use vibe_proto::RUN_PROC_COMMAND_MAX;
+        assert_eq!(run::truncate_command("a b".into()), "a b");
+        let long = "é".repeat(RUN_PROC_COMMAND_MAX);
+        let cut = run::truncate_command(long);
+        assert!(cut.len() <= RUN_PROC_COMMAND_MAX && cut.ends_with('…'));
     }
 
     /// The real sampler, end to end: watching yields samples of this
     /// process; dropping the last watch stops them.
     #[test]
     fn samples_only_while_watched() {
-        let stats = SysStats::new(Box::new(Fake));
+        let stats = SysStats::new(Box::new(Fake::default()));
         let mut w = stats.watch();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
