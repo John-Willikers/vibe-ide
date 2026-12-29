@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -56,7 +57,7 @@ pub(crate) fn probe(path: &Path) -> Probe {
     let path = crate::platform::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     let volume = volume_of(&path);
     Probe {
-        can_clone: can_clone(&path, volume.as_ref().map(|v| v.mount.as_path())),
+        can_clone: can_clone(&path),
         checkout_bytes: checkout_size(&path),
         filesystem: volume
             .as_ref()
@@ -187,98 +188,13 @@ fn probe_dir(path: &Path) -> PathBuf {
     }
 }
 
-/// Whether a file on `path`'s volume can be cloned: tries it on Linux
-/// (`FICLONE`) and macOS (`clonefile`); Windows asks the volume for block
-/// refcounting (ReFS, Dev Drive). Any failure reads as "no".
-#[allow(unused_variables)]
-pub(crate) fn can_clone(path: &Path, mount: Option<&Path>) -> bool {
-    #[cfg(unix)]
-    {
-        try_clone(&probe_dir(path)).unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        mount.is_some_and(windows_block_clone)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
-}
-
-/// Clone a small scratch file inside `dir`, then remove both copies.
-#[cfg(unix)]
-fn try_clone(dir: &Path) -> std::io::Result<bool> {
-    use std::io::Write;
-    let scratch = tempfile::Builder::new()
-        .prefix(".vibe-clone-probe")
-        .tempdir_in(dir)?;
-    let src = scratch.path().join("src");
-    let dst = scratch.path().join("dst");
-    fs::File::create(&src)?.write_all(&[0x5a; 4096])?;
-    Ok(clone_file(&src, &dst))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn clone_file(src: &Path, dst: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let (Ok(from), Ok(to)) = (fs::File::open(src), fs::File::create(dst)) else {
-        return false;
-    };
-    // SAFETY: both descriptors are open for the duration of the call.
-    unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) == 0 }
-}
-
-#[cfg(target_os = "macos")]
-fn clone_file(src: &Path, dst: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(from), Ok(to)) = (
-        CString::new(src.as_os_str().as_bytes()),
-        CString::new(dst.as_os_str().as_bytes()),
-    ) else {
-        return false;
-    };
-    // SAFETY: both are valid NUL-terminated paths.
-    unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) == 0 }
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
-))]
-fn clone_file(_src: &Path, _dst: &Path) -> bool {
-    false
-}
-
-/// `FILE_SUPPORTS_BLOCK_REFCOUNTING` in the volume's flags (block
-/// cloning: ReFS, which a Dev Drive is).
-#[cfg(windows)]
-fn windows_block_clone(mount: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
-    const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
-    let mut root: Vec<u16> = mount.as_os_str().encode_wide().collect();
-    if root.last() != Some(&u16::from(b'\\')) {
-        root.push(u16::from(b'\\'));
-    }
-    root.push(0);
-    let mut flags = 0u32;
-    // SAFETY: `root` is NUL-terminated; the buffers we don't want are null
-    // with size 0, which the API allows.
-    let ok = unsafe {
-        GetVolumeInformationW(
-            root.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut flags,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    ok != 0 && flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0
+/// Whether a file on `path`'s volume can be cloned: the very check
+/// session worktrees use ([`vibe_git::clone::can_clone`], a test clone
+/// cached per volume, off with `VIBE_NO_CLONE`), so the notice and the
+/// real worktree code can't disagree. The test clone lands in
+/// [`probe_dir`]. Any failure reads as "no".
+pub(crate) fn can_clone(path: &Path) -> bool {
+    vibe_git::clone::can_clone(path, &probe_dir(path))
 }
 
 /// Bytes a fresh checkout of the project takes: the sizes of git's
@@ -406,8 +322,18 @@ impl StorageCache {
                 .push_back((project_id.to_string(), path.to_path_buf()));
             self.inner.1.notify_one();
             if !inner.worker {
-                inner.worker = true;
-                self.spawn_worker();
+                // Spawned under the lock but never re-locking it: the
+                // flag goes through this guard.
+                inner.worker = self.spawn_worker();
+                if !inner.worker {
+                    // Nobody will run the queue: let the next ask retry.
+                    let queued: Vec<PathBuf> = inner.queue.drain(..).map(|(_, p)| p).collect();
+                    for p in queued {
+                        if let Some(e) = inner.entries.get_mut(&p) {
+                            e.pending = false;
+                        }
+                    }
+                }
             }
         }
         cached
@@ -422,7 +348,9 @@ impl StorageCache {
         }
     }
 
-    fn spawn_worker(&self) {
+    /// Start the probe thread; false when it couldn't start. Must not
+    /// take the lock: [`Self::get`] holds it.
+    fn spawn_worker(&self) -> bool {
         let inner = Arc::clone(&self.inner);
         let on_probed = Arc::clone(&self.on_probed);
         let probe = Arc::clone(&self.probe);
@@ -441,21 +369,36 @@ impl StorageCache {
                         }
                     };
                     let (id, path) = job;
-                    let result = probe(&path);
+                    // A panicking probe must not kill the thread (the
+                    // flag would stay set and probes stop for good).
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| probe(&path)));
                     {
                         let mut g = inner.0.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(e) = g.entries.get_mut(&path) {
-                            e.probe = Some(result.clone());
+                            if let Ok(r) = &result {
+                                e.probe = Some(r.clone());
+                            }
+                            // A failed probe waits out the TTL too, keeping
+                            // what it had.
                             e.probed_at = Some(Instant::now());
                             e.pending = false;
                         }
                     }
-                    on_probed(&id, &result);
+                    match result {
+                        Ok(r) => {
+                            let _ =
+                                std::panic::catch_unwind(AssertUnwindSafe(|| on_probed(&id, &r)));
+                        }
+                        Err(_) => eprintln!("vibed: storage probe of {} panicked", path.display()),
+                    }
                 }
             });
-        if let Err(e) = spawned {
-            eprintln!("vibed: storage probe thread failed to start: {e}");
-            self.lock().worker = false;
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("vibed: storage probe thread failed to start: {e}");
+                false
+            }
         }
     }
 }
@@ -561,6 +504,34 @@ mod tests {
         );
         assert_eq!(at("/home/u"), Some(("/".into(), "ext4".into())));
         assert_eq!(mount_of("", Path::new("/x")), None);
+    }
+
+    #[test]
+    fn a_panicking_probe_does_not_stop_later_probes() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let fake = |p: &Path| {
+            assert!(!p.ends_with("bad"), "probe blew up");
+            Probe {
+                filesystem: "ext4".into(),
+                volume: "/".into(),
+                can_clone: false,
+                checkout_bytes: 1,
+                free_bytes: None,
+            }
+        };
+        let cache = StorageCache::with(
+            Box::new(move |id, _| tx.lock().unwrap().send(id.to_string()).unwrap()),
+            Arc::new(fake),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(cache.get("bad", Path::new("/x/bad")), None);
+        assert_eq!(cache.get("good", Path::new("/x/good")), None);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "good");
+        assert!(cache.get("good", Path::new("/x/good")).is_some());
+        // The failed one isn't stuck as "pending", nor re-probed in a loop.
+        assert_eq!(cache.get("bad", Path::new("/x/bad")), None);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     #[test]
