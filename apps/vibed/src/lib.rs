@@ -54,6 +54,9 @@ pub mod server;
 pub mod session_mcp;
 mod session_plan;
 mod setup;
+// Wired into the project list in the protocol step.
+#[allow(dead_code)]
+mod storage;
 #[cfg(not(windows))]
 mod shells;
 mod sysstats;
