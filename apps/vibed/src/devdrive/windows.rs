@@ -1,0 +1,41 @@
+//! Running PowerShell for the Dev Drive wizard (Windows only).
+
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Output, Stdio};
+
+use super::{Probe, encoded_command, parse_probe};
+
+/// No console window for the helper PowerShell.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `powershell.exe` running `script` (passed encoded, so no quoting can
+/// break it), no window, output captured.
+pub(super) fn powershell(script: &str) -> std::io::Result<Output> {
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded_command(script),
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+/// Run [`super::PROBE_SCRIPT`].
+pub(super) fn probe() -> Result<Probe, String> {
+    let out = powershell(super::PROBE_SCRIPT)
+        .map_err(|e| format!("could not run PowerShell to check this PC: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_probe(&stdout).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.trim().is_empty() {
+            e
+        } else {
+            format!("{e} ({})", stderr.trim())
+        }
+    })
+}

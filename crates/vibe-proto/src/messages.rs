@@ -1133,6 +1133,17 @@ pub enum ClientMsg {
         run_id: String,
         on: bool,
     },
+    // ---- Windows Dev Drive wizard (protocol 60) ----
+    /// Check whether this host can make a VHDX Dev Drive, and with what:
+    /// Windows 11 build 22621 or later, `Format-Volume -DevDrive`, and for
+    /// `spec` (or, when `None`, a suggested one) a valid VHDX path on a
+    /// fixed NTFS/ReFS drive with room for the size, a free letter and a
+    /// valid label. Replies [`ServerMsg::DevDrivePreflight`]; on a host
+    /// that isn't native Windows it says so (`windows: false`), it never
+    /// fails for that.
+    DevDrivePreflight {
+        spec: Option<crate::DevDriveSpec>,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1534,6 +1545,8 @@ pub enum ServerMsg {
     /// A sample of a run's processes, pushed every few seconds while the
     /// connection watches the run ([`ClientMsg::WatchRun`], protocol 58).
     RunProcesses(Box<RunProcesses>),
+    /// Reply to [`ClientMsg::DevDrivePreflight`] (protocol 60).
+    DevDrivePreflight(Box<crate::DevDrivePreflight>),
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].

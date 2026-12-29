@@ -20,6 +20,7 @@ mod claude_marketplaces;
 mod claude_plugins;
 mod claude_profile;
 mod conn;
+mod devdrive;
 mod dictation;
 mod diff;
 mod epic;

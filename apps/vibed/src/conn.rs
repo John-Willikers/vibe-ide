@@ -823,6 +823,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             ServerMsg::DirListing { path, entries }
         }
         ClientMsg::BrowseHost { path } => files::browse_host(path.as_deref())?,
+        ClientMsg::DevDrivePreflight { spec } => {
+            ServerMsg::DevDrivePreflight(Box::new(crate::devdrive::preflight(state, spec)?))
+        }
         ClientMsg::ReadFile { scope, path } => {
             let root = scope_root(state, &scope)?;
             let (bytes, is_binary) = files::read_file(&root, &path)?;

@@ -28,6 +28,15 @@ fn agent(id: &str) -> AgentRef {
     }
 }
 
+fn dev_drive_spec() -> DevDriveSpec {
+    DevDriveSpec {
+        vhdx_path: "E:\\Vibe Drives\\VibeDevDrive.vhdx".into(),
+        size_gb: 120,
+        letter: 'X',
+        label: "Vibe".into(),
+    }
+}
+
 fn project() -> ProjectInfo {
     ProjectInfo {
         id: "my-app".into(),
@@ -661,6 +670,10 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::WatchRun {
             run_id: "t-1".into(),
             on: false,
+        },
+        ClientMsg::DevDrivePreflight { spec: None },
+        ClientMsg::DevDrivePreflight {
+            spec: Some(dev_drive_spec()),
         },
         ClientMsg::ListPlugins,
         ClientMsg::InstallPlugin {
@@ -1923,6 +1936,27 @@ fn server_samples() -> Vec<ServerMsg> {
         }],
     })));
     v.push(ServerMsg::RunProcesses(Box::default()));
+    v.push(ServerMsg::DevDrivePreflight(Box::default()));
+    v.push(ServerMsg::DevDrivePreflight(Box::new(DevDrivePreflight {
+        windows: true,
+        ready: false,
+        checks: vec![DevDriveCheck {
+            id: "letter".into(),
+            title: "Drive letter".into(),
+            ok: false,
+            detail: "X: is taken".into(),
+        }],
+        volumes: vec![DevDriveVolume {
+            root: "E:\\".into(),
+            label: "Data".into(),
+            filesystem: "NTFS".into(),
+            free_bytes: 400 << 30,
+            size_bytes: 1 << 40,
+        }],
+        free_letters: vec!['D', 'X', 'Z'],
+        spec: Some(dev_drive_spec()),
+        largest_project_bytes: 12 << 30,
+    })));
     v.push(ServerMsg::RunProcesses(Box::new(RunProcesses {
         run_id: "t-1".into(),
         sampled_at: 1_766_400_000_000,
@@ -2709,8 +2743,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_59() {
-    assert_eq!(PROTOCOL_VERSION, 59);
+fn protocol_version_is_60() {
+    assert_eq!(PROTOCOL_VERSION, 60);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

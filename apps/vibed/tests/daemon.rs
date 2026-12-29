@@ -1036,6 +1036,23 @@ async fn browse_host_lists_folders_outside_the_projects_root() {
     d.shutdown().await;
 }
 
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn dev_drive_preflight_says_not_windows_elsewhere() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let r = c
+        .request(ClientMsg::DevDrivePreflight { spec: None })
+        .await
+        .unwrap();
+    let ServerMsg::DevDrivePreflight(p) = r else {
+        panic!("{r:?}")
+    };
+    assert!(!p.windows && !p.ready && p.spec.is_none());
+    assert!(p.checks[0].detail.contains("Windows 11"), "{p:?}");
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn file_edits_in_a_session_and_never_in_the_checkout() {
     let d = Daemon::start().await;
