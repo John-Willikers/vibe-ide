@@ -137,7 +137,9 @@ pub enum TreeOutcome {
 /// (the thread stops at its next entry and removes the partial folder;
 /// the caller doesn't wait for that) and reported
 /// [`TreeOutcome::TimedOut`]. Paths whose source leads outside `src_root`
-/// through a symlink count as missing.
+/// through a symlink count as missing; ones whose destination parent does
+/// so out of `dst_root` (a branch can commit such a symlink) fail with
+/// [`io::ErrorKind::PermissionDenied`], with nothing made outside.
 pub fn clone_trees(
     src_root: &Path,
     dst_root: &Path,
@@ -156,8 +158,16 @@ pub fn clone_trees(
         .name("vibe-clone-trees".into())
         .spawn(move || {
             let root = src_root.canonicalize().ok();
+            let dst_canon = dst_root.canonicalize().ok();
             for rel in list {
-                let outcome = clone_one(&src_root, root.as_deref(), &dst_root, &rel, &stop);
+                let outcome = clone_one(
+                    &src_root,
+                    root.as_deref(),
+                    &dst_root,
+                    dst_canon.as_deref(),
+                    &rel,
+                    &stop,
+                );
                 if tx.send((rel, outcome)).is_err() {
                     return;
                 }
@@ -196,6 +206,7 @@ fn clone_one(
     src_root: &Path,
     canon_root: Option<&Path>,
     dst_root: &Path,
+    canon_dst_root: Option<&Path>,
     rel: &str,
     cancel: &AtomicBool,
 ) -> TreeOutcome {
@@ -208,16 +219,47 @@ fn clone_one(
     if fs::symlink_metadata(&dst).is_ok() {
         return TreeOutcome::Exists;
     }
-    if let Some(parent) = dst.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
+    // The worktree is a checkout of some branch, which may commit a
+    // symlink where a declared path's parent folder would be: never
+    // follow one out of the worktree. Checked on the nearest existing
+    // ancestor before anything is made, and on the parent itself after.
+    let Some(dst_canon) = canon_dst_root else {
+        return TreeOutcome::Failed(io::Error::other(format!(
+            "can't resolve {}",
+            dst_root.display()
+        )));
+    };
+    let Some(parent) = dst.parent() else {
+        return TreeOutcome::Failed(outside(&dst));
+    };
+    let inside = |p: &Path| {
+        p.canonicalize()
+            .is_ok_and(|real| real.starts_with(dst_canon))
+    };
+    if !existing_ancestor(parent).is_some_and(|a| inside(&a)) {
+        return TreeOutcome::Failed(outside(&dst));
+    }
+    if let Err(e) = fs::create_dir_all(parent) {
         return TreeOutcome::Failed(e);
+    }
+    if !inside(parent) {
+        return TreeOutcome::Failed(outside(&dst));
     }
     match clone_tree(&real, &dst, cancel) {
         Ok(stats) => TreeOutcome::Cloned(stats),
         Err(e) if e.kind() == io::ErrorKind::Interrupted => TreeOutcome::TimedOut,
         Err(e) => TreeOutcome::Failed(e),
     }
+}
+
+fn outside(dst: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} leads outside the worktree through a symlink",
+            dst.display()
+        ),
+    )
 }
 
 /// The id of the volume `path` is on (or, if it isn't a folder, its
@@ -442,6 +484,37 @@ mod tests {
         assert_eq!(
             mtime(&src.join("ArtifactDB")),
             mtime(&dst.join("ArtifactDB"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_trees_never_follows_a_symlinked_parent_out_of_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst, away) = (
+            tmp.path().join("main"),
+            tmp.path().join("wt"),
+            tmp.path().join("away"),
+        );
+        fs::create_dir_all(src.join("Cache/Deep/More")).unwrap();
+        fs::write(src.join("Cache/Deep/More/f"), b"x").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir_all(&away).unwrap();
+        // The worktree's branch committed `Cache` as a symlink leading out.
+        std::os::unix::fs::symlink(&away, dst.join("Cache")).unwrap();
+        let rels = ["Cache/Deep".to_string(), "Cache/Deep/More".to_string()];
+        let out = clone_trees(&src, &dst, &rels, Duration::from_secs(30));
+        assert_eq!(out.len(), 2);
+        for (rel, outcome) in &out {
+            assert!(
+                matches!(outcome, TreeOutcome::Failed(e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "{rel}: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            fs::read_dir(&away).unwrap().count(),
+            0,
+            "made something outside the worktree"
         );
     }
 
