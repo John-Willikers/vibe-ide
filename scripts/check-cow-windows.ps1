@@ -57,6 +57,13 @@ function ErrMsg($err) {
     $e = $err.Exception
     if ($e.InnerException) { $e.InnerException.Message } else { $e.Message }
 }
+# A native command's output, its error output dropped or (with -Merge) kept
+# as text. Windows PowerShell 5.1 turns a native command's error output into
+# a terminating error under $ErrorActionPreference = 'Stop'; not here.
+function Run-Native([string]$exe, [string[]]$argv, [switch]$Merge) {
+    $ErrorActionPreference = 'Continue'
+    if ($Merge) { & $exe @argv 2>&1 | ForEach-Object { "$_" } } else { & $exe @argv 2>$null }
+}
 function MiB($bytes) { '{0:N1} MiB' -f ($bytes / 1MB) }
 
 Add-Type -TypeDefinition @'
@@ -269,14 +276,14 @@ function Check-Volume([string]$dir, [string]$what, [bool]$mustClone) {
     Info ("cluster size {0} bytes" -f [VibeCow]::ClusterSize($vol.Name))
 
     $admin = '(needs an admin PowerShell; the live clone test below doesn''t)'
-    $vi = (& fsutil fsinfo volumeinfo $letter 2>&1) -join "`n"
+    $vi = (Run-Native fsutil @('fsinfo', 'volumeinfo', $letter) -Merge) -join "`n"
     if ($vi -match 'Block Refcounting') { Pass 'volume reports "Supports Block Refcounting" (block cloning)' }
     elseif ($vi -match 'Access is denied') { Info "fsutil volumeinfo: access denied $admin" }
     else { Warn 'fsutil volumeinfo does not list "Block Refcounting"'; Info $vi }
-    $ri = (& fsutil fsinfo refsinfo $letter 2>&1) | Select-String -Pattern 'REFS Version'
+    $ri = (Run-Native fsutil @('fsinfo', 'refsinfo', $letter) -Merge) | Select-String -Pattern 'REFS Version'
     if ($ri) { Info ($ri.Line.Trim()) }
 
-    $dd = (& fsutil devdrv query $letter 2>&1) -join "`n"
+    $dd = (Run-Native fsutil @('devdrv', 'query', $letter) -Merge) -join "`n"
     if ($dd -match 'Access is denied') { Info "fsutil devdrv query: access denied $admin" }
     else {
         Info 'fsutil devdrv query:'
@@ -428,13 +435,13 @@ try {
             if (-not (Test-Path -LiteralPath $main)) { continue }
             Write-Host ""
             Write-Host "  Project $($p.Name)  ($main)"
-            $porcelain = & git -C $main worktree list --porcelain 2>$null
+            $porcelain = Run-Native git @('-C', $main, 'worktree', 'list', '--porcelain')
             $wts = @($porcelain | Where-Object { $_ -like 'worktree *' } | ForEach-Object { $_.Substring(9) -replace '/', '\' }) |
                 Where-Object { $_ -ne ($main -replace '/', '\') }
             if (-not $wts) { Info 'no other worktrees'; continue }
 
             # The main checkout's biggest tracked files, by size and mtime.
-            $tracked = & git -C $main ls-files 2>$null
+            $tracked = Run-Native git @('-C', $main, 'ls-files')
             $big = $tracked | ForEach-Object {
                 $f = Join-Path $main ($_ -replace '/', '\')
                 $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
@@ -461,8 +468,9 @@ try {
                         else { Warn "      its git data $gl is gone: git doesn't work in this worktree any more" }
                     }
                 }
-                $dirty = @(& git -C $wt status --porcelain 2>$null).Count
-                if ($dirty -gt 0) { Info "      $dirty uncommitted change(s) in it" }
+                $status = @(Run-Native git @('-C', $wt, 'status', '--porcelain'))
+                if ($LASTEXITCODE -ne 0) { Info '      git status fails here: uncommitted changes unknown (its files are still on disk)' }
+                elseif ($status.Count -gt 0) { Info "      $($status.Count) uncommitted change(s) in it" }
                 $wtVol = (Volume-Key (Resolve-Link $wt)).DeviceID
                 if ($wtVol -ne $mainVol) {
                     Warn '      on another drive than the project (made before the project moved?): it can never share blocks. New sessions go next to the project.'
