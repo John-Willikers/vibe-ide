@@ -411,6 +411,10 @@ pub struct Settings {
     /// connected to (or added) again, or shown again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_hosts: Vec<String>,
+    /// Projects whose "each session uses about N GB" notice got ×
+    /// ([`crate::logic::storage::dismiss_key`]: `host/project id`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub storage_notice_dismissed: Vec<String>,
     /// Push-to-talk in the chat composer: where speech becomes text.
     pub voice: vibe_voice::VoiceConfig,
     pub appearance: AppearanceSettings,
@@ -646,6 +650,18 @@ impl Settings {
 
     pub fn password_tip_dismissed(&self, host: &str) -> bool {
         self.password_tip_dismissed.iter().any(|h| h == host)
+    }
+
+    /// × on a project's disk cost notice (`key`: see
+    /// [`crate::logic::storage::dismiss_key`]): it stays hidden.
+    pub fn dismiss_storage_notice(&mut self, key: &str) {
+        if !self.storage_notice_dismissed(key) {
+            self.storage_notice_dismissed.push(key.to_string());
+        }
+    }
+
+    pub fn storage_notice_dismissed(&self, key: &str) -> bool {
+        self.storage_notice_dismissed.iter().any(|k| k == key)
     }
 }
 
@@ -1049,6 +1065,20 @@ mod tests {
         // Forgetting the host forgets the dismissal too.
         s.forget_host("box");
         assert!(!s.password_tip_dismissed("box"));
+    }
+
+    #[test]
+    fn storage_notice_is_dismissed_per_project_and_saved() {
+        let mut s = Settings::default();
+        // Not written while empty.
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("storage_notice_dismissed"), "{text}");
+        s.dismiss_storage_notice("box/my-app");
+        s.dismiss_storage_notice("box/my-app");
+        assert_eq!(s.storage_notice_dismissed, ["box/my-app"]);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.storage_notice_dismissed("box/my-app"));
+        assert!(!back.storage_notice_dismissed("box/other"));
     }
 
     #[test]

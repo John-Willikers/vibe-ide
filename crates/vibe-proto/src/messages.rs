@@ -1534,6 +1534,13 @@ pub enum ServerMsg {
     /// A sample of a run's processes, pushed every few seconds while the
     /// connection watches the run ([`ClientMsg::WatchRun`], protocol 58).
     RunProcesses(Box<RunProcesses>),
+    /// A project's [`ProjectStorage`] was (re)probed, pushed to every
+    /// client (protocol 60). `ListProjects` / `OpenProject` carry the
+    /// last probe, or `None` while the first one runs; this follows.
+    ProjectStorage {
+        project_id: String,
+        storage: ProjectStorage,
+    },
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].
@@ -3574,6 +3581,29 @@ pub struct ProjectInfo {
     /// PR pushes also share the session's redacted Claude transcript (see
     /// [`ClientMsg::SetProjectShareTranscripts`], protocol 54).
     pub share_transcripts: bool,
+    /// The project's disk as last probed (protocol 60); `None` until the
+    /// daemon's first background probe of it finishes, then
+    /// [`ServerMsg::ProjectStorage`] brings it.
+    pub storage: Option<ProjectStorage>,
+}
+
+/// What a project's disk costs per session: each session's worktree is a
+/// full copy of the checkout unless the volume can clone files
+/// (copy-on-write: Btrfs, XFS, APFS, ReFS / a Windows Dev Drive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStorage {
+    /// The volume's filesystem as the OS names it (`NTFS`, `ReFS`,
+    /// `ext4`, `btrfs`, `apfs`, ...); empty when it couldn't be found.
+    pub filesystem: String,
+    /// The volume's mount point (`E:\`, `/`, `/mnt/data`); empty when
+    /// it couldn't be found.
+    pub volume: String,
+    /// Files on the volume can be cloned, so sessions share their data.
+    pub can_clone: bool,
+    /// Bytes of the checkout (the repo's tracked files).
+    pub checkout_bytes: u64,
+    /// Free bytes on the volume, when known.
+    pub free_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

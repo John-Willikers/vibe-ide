@@ -13,7 +13,8 @@
 //! (the Send feedback view), [`ssh_keys`] (key setup for ssh hosts),
 //! [`key_setup`] (the Set up key login dialog's steps), [`schedules`] (the
 //! Schedules panel), [`host_browser`] (the "Add existing folder" browser),
-//! [`pull_requests`] (the New session dialog's Pull request mode).
+//! [`pull_requests`] (the New session dialog's Pull request mode),
+//! [`storage`] (the per-session disk cost notice).
 
 pub mod actions;
 pub mod agents;
@@ -42,6 +43,7 @@ pub mod session_plan;
 pub mod sessions;
 pub mod setup;
 pub mod ssh_keys;
+pub mod storage;
 pub mod sysstats;
 pub mod updates;
 pub mod usage;
@@ -227,6 +229,7 @@ mod tests {
             external: false,
             default_agent: None,
             share_transcripts: false,
+            storage: None,
         }
     }
 
