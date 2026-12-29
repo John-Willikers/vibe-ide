@@ -181,6 +181,13 @@ fn script_registers_the_reattach_task_and_undoes_it_on_failure() {
             < c("Dismount-DiskImage")
     );
     assert!(c("Dismount-DiskImage") < c("Remove-Item -LiteralPath $vhdx"));
+    // A VHDX that was there before (the "already exists" throw) is the
+    // user's: only one diskpart made is detached or deleted.
+    assert!(s.contains("$made = $false"));
+    assert!(at("Run-Diskpart $createLines\n  $made = $true") < at("$step = 'attach'"));
+    assert!(catch.contains("if ($made -and (Vhdx-Attached)) {\n      Dismount-DiskImage"));
+    assert!(catch.contains("if ($made -and (Test-Path -LiteralPath $vhdx)) {\n      Remove-Item"));
+    assert!(!catch.contains("$step -ne 'folder'"));
     assert!(s.contains("task = $task"));
     assert!(!s.contains("#REATTACH#") && !s.contains("#UNDO_TASK#"));
 }
@@ -203,6 +210,16 @@ fn launcher_runs_the_script_elevated_and_waits() {
          \"C:\\Users\\Bob O'Neil\\Temp\\x\\create-dev-drive.ps1\""
     );
     assert!(l.contains("exit 1223"));
+    // Declined is told by the Win32 error code (any inner exception), never
+    // by the localized message.
+    assert!(
+        l.contains(
+            "if ($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223)"
+        ),
+        "{l}"
+    );
+    assert!(l.contains("$e = $e.InnerException"));
+    assert!(!l.contains("-match 'cancel'"), "{l}");
 }
 
 #[test]

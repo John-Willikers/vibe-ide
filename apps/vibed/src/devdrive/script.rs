@@ -131,6 +131,8 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
 /// scoped variable.
 const SCRIPT_BODY: &str = r#"$step = 'start'
 $undone = @()
+# The VHDX is ours (diskpart made it): only then may undo detach or delete it.
+$made = $false
 $task = ''
 $taskName = ''
 
@@ -170,6 +172,7 @@ try {
   $step = 'create'
   Say "Creating $vhdx (it grows as it fills)..."
   Run-Diskpart $createLines
+  $made = $true
 
   $step = 'attach'
   Say 'Attaching it...'
@@ -229,7 +232,7 @@ try {
     }
   }
   try {
-    if (Vhdx-Attached) {
+    if ($made -and (Vhdx-Attached)) {
       Dismount-DiskImage -ImagePath $vhdx | Out-Null
       $undone += "Detached $vhdx"
     }
@@ -237,7 +240,7 @@ try {
     Say "Could not detach ${vhdx}: $($_.Exception.Message)"
   }
   try {
-    if ($step -ne 'folder' -and (Test-Path -LiteralPath $vhdx)) {
+    if ($made -and (Test-Path -LiteralPath $vhdx)) {
       Remove-Item -LiteralPath $vhdx -Force
       $undone += "Deleted $vhdx"
     }
@@ -252,8 +255,10 @@ try {
 "#;
 
 /// Runs [`create_script`]'s file through a UAC prompt and waits for it.
-/// Exits 1223 (`ERROR_CANCELLED`) when the prompt is declined, 2 when the
-/// elevated PowerShell couldn't start, else with the script's exit code.
+/// Exits 1223 (`ERROR_CANCELLED`) when the prompt is declined (told by the
+/// `Win32Exception`'s error code, not its message, which is localized), 2
+/// when the elevated PowerShell couldn't start, else with the script's
+/// exit code.
 pub(crate) fn launcher_script(script_path: &str) -> String {
     let args =
         format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{script_path}\"");
@@ -265,7 +270,12 @@ pub(crate) fn launcher_script(script_path: &str) -> String {
          \x20 if ($null -ne $p.ExitCode) {{ exit $p.ExitCode }} else {{ exit 0 }}\n\
          }} catch {{\n\
          \x20 [Console]::Error.WriteLine($_.Exception.Message)\n\
-         \x20 if ($_.Exception.Message -match 'cancel') {{ exit 1223 }} else {{ exit 2 }}\n\
+         \x20 $e = $_.Exception\n\
+         \x20 while ($e) {{\n\
+         \x20   if ($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) {{ exit 1223 }}\n\
+         \x20   $e = $e.InnerException\n\
+         \x20 }}\n\
+         \x20 exit 2\n\
          }}\n",
         args = ps_quote(&args),
     )
