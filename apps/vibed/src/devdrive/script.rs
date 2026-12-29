@@ -36,6 +36,7 @@ pub(crate) const STEPS: &[(&str, &str)] = &[
     ("initialize", "Initialize the disk (GPT)"),
     ("partition", "Make the partition and give it its letter"),
     ("format", "Format it as a Dev Drive"),
+    ("reattach", "Register the startup task that re-attaches it"),
     ("verify", "Check the new drive"),
 ];
 
@@ -45,6 +46,44 @@ pub(crate) fn step_title(id: &str) -> &str {
         .iter()
         .find(|(s, _)| *s == id)
         .map_or(id, |(_, title)| title)
+}
+
+/// The Task Scheduler folder the re-attach tasks go in.
+pub(crate) const TASK_FOLDER: &str = "\\Vibe\\";
+
+/// The re-attach task's name for drive `letter`; the script adds " 2",
+/// " 3"... when that name is taken.
+pub(crate) fn task_base_name(letter: char) -> String {
+    format!("Attach Dev Drive {letter}")
+}
+
+/// What the startup task runs (as SYSTEM): attach the VHDX unless it
+/// already is (so it does no harm when Windows re-attached it itself),
+/// and give its partition the letter back if it came up without one.
+pub(crate) fn reattach_script(spec: &DevDriveSpec) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $p = {vhdx}\n\
+         $l = {letter}\n\
+         $i = Get-DiskImage -ImagePath $p\n\
+         if (-not $i.Attached) {{ $i = Mount-DiskImage -ImagePath $p -PassThru }}\n\
+         $part = $i | Get-Disk | Get-Partition | Where-Object {{ $_.Type -eq 'Basic' }} | \
+         Select-Object -First 1\n\
+         if ($part -and [int][char]$part.DriveLetter -eq 0) {{ \
+         $part | Set-Partition -NewDriveLetter $l }}\n",
+        vhdx = ps_quote(&spec.vhdx_path),
+        letter = ps_quote(&spec.letter.to_string()),
+    )
+}
+
+/// The startup task's `powershell.exe` arguments: [`reattach_script`],
+/// encoded so no quoting can break it.
+pub(crate) fn reattach_arguments(spec: &DevDriveSpec) -> String {
+    format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden \
+         -EncodedCommand {}",
+        super::encoded_command(&reattach_script(spec))
+    )
 }
 
 /// The script making `spec` (already validated) with `paths`.
@@ -63,7 +102,10 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
          $result = {result_q}\n\
          $diskpartFile = {dp_q}\n\
          $createLines = @({create_q})\n\
-         $attachLines = @({select_q}, 'attach vdisk')\n",
+         $attachLines = @({select_q}, 'attach vdisk')\n\
+         $taskPath = {task_path_q}\n\
+         $taskBase = {task_base_q}\n\
+         $reattachArgs = {reattach_q}\n",
         size = spec.size_gb,
         letter = spec.letter,
         vhdx_q = ps_quote(vhdx),
@@ -76,6 +118,9 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
             "create vdisk file=\"{vhdx}\" maximum={size_mb} type=expandable"
         )),
         select_q = ps_quote(&format!("select vdisk file=\"{vhdx}\"")),
+        task_path_q = ps_quote(TASK_FOLDER),
+        task_base_q = ps_quote(&task_base_name(spec.letter)),
+        reattach_q = ps_quote(&reattach_arguments(spec)),
     ));
     s.push_str(SCRIPT_BODY);
     s
@@ -86,13 +131,15 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
 /// scoped variable.
 const SCRIPT_BODY: &str = r#"$step = 'start'
 $undone = @()
+$task = ''
+$taskName = ''
 
 function Say([string]$m) {
   Add-Content -LiteralPath $log -Value $m -Encoding UTF8
 }
 
 function Finish([bool]$ok, [string]$err) {
-  $o = [ordered]@{ ok = $ok; step = $step; error = $err; undone = @($undone) }
+  $o = [ordered]@{ ok = $ok; step = $step; error = $err; task = $task; undone = @($undone) }
   $o | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8
 }
 
@@ -146,6 +193,19 @@ try {
   Say 'Formatting it as a Dev Drive (ReFS)...'
   Format-Volume -DriveLetter $letter -DevDrive -NewFileSystemLabel $label -Confirm:$false -Force | Out-Null
 
+  $step = 'reattach'
+  $taskName = $taskBase
+  for ($n = 2; Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue; $n++) {
+    $taskName = "$taskBase $n"
+  }
+  Say "Registering the startup task $taskPath$taskName, so ${letter}: comes back after a reboot..."
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $reattachArgs
+  $trigger = New-ScheduledTaskTrigger -AtStartup
+  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+  Register-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "Made by Vibe IDE: attaches the Dev Drive $vhdx as ${letter}: at startup." | Out-Null
+  $task = "$taskPath$taskName"
+
   $step = 'verify'
   $vol = Get-Volume -DriveLetter $letter
   if ($vol.FileSystem -ne 'ReFS') { throw "${letter}: is $($vol.FileSystem), not ReFS." }
@@ -153,24 +213,36 @@ try {
   $ErrorActionPreference = 'Continue'
   & fsutil.exe devdrv query "${letter}:" 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | ForEach-Object { Say "  $_" }
   $ErrorActionPreference = $prev
-#REATTACH#
   Say "Done: ${letter}:\ is a Dev Drive."
   Finish $true ''
 } catch {
   $err = $_.Exception.Message
   Say "Failed at step ${step}: $err"
+  # Each undo on its own, so one failing doesn't skip the others.
+  if ($task) {
+    try {
+      Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Confirm:$false
+      $undone += "Removed the startup task $task"
+      $task = ''
+    } catch {
+      Say "Could not remove the startup task ${task}: $($_.Exception.Message)"
+    }
+  }
   try {
-#UNDO_TASK#
     if (Vhdx-Attached) {
       Dismount-DiskImage -ImagePath $vhdx | Out-Null
       $undone += "Detached $vhdx"
     }
+  } catch {
+    Say "Could not detach ${vhdx}: $($_.Exception.Message)"
+  }
+  try {
     if ($step -ne 'folder' -and (Test-Path -LiteralPath $vhdx)) {
       Remove-Item -LiteralPath $vhdx -Force
       $undone += "Deleted $vhdx"
     }
   } catch {
-    Say "Could not undo everything: $($_.Exception.Message)"
+    Say "Could not delete ${vhdx}: $($_.Exception.Message)"
   }
   foreach ($u in $undone) { Say "Undone: $u" }
   Finish $false $err
@@ -229,6 +301,9 @@ pub(crate) struct ScriptResult {
     /// The step it got to (the failing one when not ok).
     pub step: String,
     pub error: Option<String>,
+    /// The re-attach task it registered (`\Vibe\Attach Dev Drive X`);
+    /// empty when none is left.
+    pub task: Option<String>,
     /// What it rolled back after a failure.
     pub undone: Vec<String>,
 }
@@ -254,6 +329,16 @@ impl ScriptResult {
         );
         if !self.undone.is_empty() {
             msg.push_str(&format!(" Undone: {}.", self.undone.join("; ")));
+        }
+        if let Some(task) = self
+            .task
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            msg.push_str(&format!(
+                " The startup task {task} could not be removed; delete it in Task Scheduler."
+            ));
         }
         msg
     }

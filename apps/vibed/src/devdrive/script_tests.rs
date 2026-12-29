@@ -4,8 +4,8 @@ use vibe_proto::{DevDriveSpec, ErrorCode};
 
 use super::create::{RunOutput, outcome};
 use super::script::{
-    DECLINED, LogTail, ScriptPaths, ScriptResult, create_script, launch_failure, launcher_script,
-    parse_result, ps_quote,
+    DECLINED, LogTail, ScriptPaths, ScriptResult, TASK_FOLDER, create_script, launch_failure,
+    launcher_script, parse_result, ps_quote, reattach_arguments, reattach_script, task_base_name,
 };
 
 /// Read a single-quoted PowerShell literal at the start of `s`: its value
@@ -117,6 +117,74 @@ fn script_carries_paths_with_spaces_and_quotes_intact() {
     assert!(!s.contains("$letter:") && !s.contains("$step:"), "{s}");
 }
 
+/// Decode standard padded base64 (the inverse of [`super::base64`]).
+fn unbase64(s: &str) -> Vec<u8> {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for chunk in s.as_bytes().chunks(4) {
+        let mut n = 0u32;
+        let mut pad = 0;
+        for &c in chunk {
+            n <<= 6;
+            match ABC.iter().position(|&a| a == c) {
+                Some(i) => n |= i as u32,
+                None => pad += 1,
+            }
+        }
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    out
+}
+
+/// What `-EncodedCommand <b64>` runs.
+fn decode_command(args: &str) -> String {
+    let b64 = args.split("-EncodedCommand ").nth(1).unwrap().trim();
+    let units: Vec<u16> = unbase64(b64)
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).unwrap()
+}
+
+#[test]
+fn script_registers_the_reattach_task_and_undoes_it_on_failure() {
+    let spec = bobs_spec();
+    let s = create_script(&spec, &paths("C:\\T"));
+    assert_eq!(ps_var(&s, "taskPath"), TASK_FOLDER);
+    assert_eq!(ps_var(&s, "taskBase"), "Attach Dev Drive X");
+    assert_eq!(task_base_name('X'), "Attach Dev Drive X");
+    // The task's arguments are the encoded re-attach script.
+    let args = ps_var(&s, "reattachArgs");
+    assert_eq!(args, reattach_arguments(&spec));
+    assert!(args.starts_with("-NoProfile -NonInteractive -ExecutionPolicy Bypass"));
+    let inner = decode_command(&args);
+    assert_eq!(inner, reattach_script(&spec));
+    assert_eq!(ps_var(&inner, "p"), spec.vhdx_path);
+    assert_eq!(ps_var(&inner, "l"), "X");
+    assert!(inner.contains("if (-not $i.Attached) { $i = Mount-DiskImage -ImagePath $p"));
+    assert!(inner.contains("Set-Partition -NewDriveLetter $l"));
+    // At startup, as SYSTEM, after the format and before the check.
+    let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    assert!(s.contains("New-ScheduledTaskTrigger -AtStartup"));
+    assert!(s.contains("New-ScheduledTaskPrincipal -UserId 'SYSTEM'"));
+    assert!(at("Format-Volume -DriveLetter") < at("$step = 'reattach'"));
+    assert!(at("Register-ScheduledTask") < at("$step = 'verify'"));
+    // A taken name gets a number instead of being overwritten.
+    assert!(s.contains("$taskName = \"$taskBase $n\""));
+    assert!(!s.contains("Register-ScheduledTask -Force") && !s.contains("-Force -Description"));
+    // The failure path removes it first, then detaches and deletes.
+    let catch = &s[at("} catch {\n  $err")..];
+    let c = |needle: &str| catch.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    assert!(
+        c("Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName")
+            < c("Dismount-DiskImage")
+    );
+    assert!(c("Dismount-DiskImage") < c("Remove-Item -LiteralPath $vhdx"));
+    assert!(s.contains("task = $task"));
+    assert!(!s.contains("#REATTACH#") && !s.contains("#UNDO_TASK#"));
+}
+
 #[test]
 fn launcher_runs_the_script_elevated_and_waits() {
     let l = launcher_script("C:\\Users\\Bob O'Neil\\Temp\\x\\create-dev-drive.ps1");
@@ -160,6 +228,28 @@ fn result_parsing_and_failure_messages() {
     assert_eq!(
         odd.failure(),
         "Making the Dev Drive failed at \"weird\": no error message"
+    );
+    // A startup task the undo couldn't remove is named.
+    let stuck = parse_result(
+        "{\"ok\":false,\"step\":\"verify\",\"error\":\"E: is NTFS, not ReFS.\",\
+         \"task\":\"\\\\Vibe\\\\Attach Dev Drive X\",\"undone\":[\"Detached it\"]}",
+    )
+    .unwrap();
+    assert_eq!(stuck.task.as_deref(), Some("\\Vibe\\Attach Dev Drive X"));
+    assert_eq!(
+        stuck.failure(),
+        "Making the Dev Drive failed at \"Check the new drive\": E: is NTFS, not ReFS. Undone: \
+         Detached it. The startup task \\Vibe\\Attach Dev Drive X could not be removed; delete \
+         it in Task Scheduler."
+    );
+    let removed = parse_result(
+        "{\"ok\":false,\"step\":\"reattach\",\"error\":\"Access denied\",\"task\":\"\"}",
+    )
+    .unwrap();
+    assert_eq!(
+        removed.failure(),
+        "Making the Dev Drive failed at \"Register the startup task that re-attaches it\": \
+         Access denied"
     );
     assert_eq!(parse_result("{}").unwrap(), ScriptResult::default());
     assert!(parse_result("").is_err());
@@ -213,7 +303,7 @@ fn outcome_without_a_result_file_uses_the_exit() {
         code: Some(DECLINED),
         ..Default::default()
     };
-    let (code, msg) = outcome(&spec_x(), None, run, "").unwrap_err();
+    let (code, msg) = outcome(&spec_x(), None, run).unwrap_err();
     assert_eq!(code, ErrorCode::Io);
     assert!(msg.contains("declined"), "{msg}");
 }
@@ -294,13 +384,15 @@ mod unix_runs {
         let made = run_script(
             &spec_x(),
             dir.path(),
-            &fake("{\"ok\":true,\"step\":\"verify\",\"error\":\"\",\"undone\":[]}"),
-            "",
+            &fake(
+                "{\"ok\":true,\"step\":\"verify\",\"error\":\"\",\"task\":\"\\\\Vibe\\\\Attach Dev Drive X\",\"undone\":[]}",
+            ),
             &mut |l| lines.push(l.to_string()),
         )
         .unwrap();
         assert_eq!(made.root, "X:\\");
         assert_eq!(made.spec.letter, 'X');
+        assert_eq!(made.reattach_task, "\\Vibe\\Attach Dev Drive X");
         assert_eq!(made.log, ["Formatting..."]);
         assert_eq!(lines, made.log);
     }
@@ -315,7 +407,6 @@ mod unix_runs {
                 "{\"ok\":false,\"step\":\"attach\",\"error\":\"Virtual Disk Service error\",\
                  \"undone\":[\"Deleted it\"]}",
             ),
-            "",
             &mut |_| {},
         )
         .unwrap_err();

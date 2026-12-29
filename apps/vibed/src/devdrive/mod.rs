@@ -549,7 +549,7 @@ pub(crate) fn create(
             eprintln!("vibed: dev drive: {line}");
             on_line(line);
         };
-        create::run_script(&spec, dir.path(), &windows::elevated, "", &mut logged)
+        create::run_script(&spec, dir.path(), &windows::elevated, &mut logged)
     }
     #[cfg(not(windows))]
     {

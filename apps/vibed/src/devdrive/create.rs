@@ -130,7 +130,6 @@ pub(crate) fn outcome(
     spec: &DevDriveSpec,
     result_text: Option<&str>,
     run: RunOutput,
-    reattach_task: &str,
 ) -> Result<DevDriveCreated, Fail> {
     let Some(text) = result_text else {
         return Err((ErrorCode::Io, launch_failure(run.code, &run.stderr)));
@@ -142,7 +141,7 @@ pub(crate) fn outcome(
     Ok(DevDriveCreated {
         spec: spec.clone(),
         root: format!("{}:\\", spec.letter),
-        reattach_task: reattach_task.to_string(),
+        reattach_task: result.task.unwrap_or_default(),
         log: run.log,
     })
 }
@@ -153,7 +152,6 @@ pub(crate) fn run_script(
     spec: &DevDriveSpec,
     dir: &Path,
     launch: &dyn Fn(&str) -> Command,
-    reattach_task: &str,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<DevDriveCreated, Fail> {
     let spec = normalized(spec);
@@ -173,5 +171,5 @@ pub(crate) fn run_script(
     let run = run_tailing(cmd, Path::new(&paths.log), TIMEOUT, on_line)
         .map_err(|e| (ErrorCode::Io, format!("could not run PowerShell: {e}")))?;
     let result = std::fs::read_to_string(&paths.result).ok();
-    outcome(&spec, result.as_deref(), run, reattach_task)
+    outcome(&spec, result.as_deref(), run)
 }
