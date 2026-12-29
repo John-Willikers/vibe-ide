@@ -273,3 +273,31 @@ fn moving_twice_keeps_the_first_old_copy_out_of_the_list() {
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(Path::new(&list[0].path), b);
 }
+
+#[test]
+fn deleting_the_old_copy_only_deletes_that_folder() {
+    let f = Fixture::new();
+    let m = f.manager();
+    let old = game(&m);
+    // Nothing moved yet: nothing to delete.
+    assert!(matches!(
+        project_move::delete_old_copy(&m, "my-game"),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(old.is_dir());
+
+    let dest = f.dest("MyGame");
+    project_move::move_project(&m, "my-game", &dest, &mut no_progress).unwrap();
+    assert_eq!(project_move::delete_old_copy(&m, "my-game").unwrap(), old);
+    assert!(!old.exists());
+    assert_eq!(m.old_copy("my-game"), None);
+    // The project carries on at its new place, and is still the only one.
+    assert_eq!(git(&dest, &["status", "--porcelain"]), "?? notes.txt");
+    assert_eq!(f.manager().path_of("my-game").unwrap(), dest);
+    assert_eq!(m.list().unwrap().len(), 1);
+    // Twice is NotFound.
+    assert!(matches!(
+        project_move::delete_old_copy(&m, "my-game"),
+        Err(CoreError::NotFound(_))
+    ));
+}
