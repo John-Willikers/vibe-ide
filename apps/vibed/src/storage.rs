@@ -79,6 +79,12 @@ struct Volume {
 /// The disk with the longest mount point above `path` (canonical, and
 /// without `\\?\` on Windows).
 fn volume_of(path: &Path) -> Option<Volume> {
+    // sysinfo leaves out virtual filesystems (tmpfs...), which would put
+    // a project there on the volume below; the kernel's list has them all.
+    #[cfg(target_os = "linux")]
+    if let Some(v) = linux_volume_of(path) {
+        return Some(v);
+    }
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .list()
@@ -90,6 +96,83 @@ fn volume_of(path: &Path) -> Option<Volume> {
             filesystem: d.file_system().to_string_lossy().into_owned(),
             free: d.available_space(),
         })
+}
+
+/// [`volume_of`] from `/proc/self/mounts`: the longest mount point above
+/// `path`, its filesystem type, and free space from `statvfs`.
+#[cfg(target_os = "linux")]
+fn linux_volume_of(path: &Path) -> Option<Volume> {
+    let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+    let (mount, filesystem) = mount_of(&mounts, path)?;
+    let free = statvfs_free(&mount)?;
+    Some(Volume {
+        mount,
+        filesystem,
+        free,
+    })
+}
+
+/// The longest mount point in `mounts` (the `/proc/mounts` format) above
+/// `path`, with its filesystem type. A later line at the same mount point
+/// wins (it's mounted over the earlier one).
+#[cfg(any(target_os = "linux", test))]
+fn mount_of(mounts: &str, path: &Path) -> Option<(PathBuf, String)> {
+    let mut best: Option<(PathBuf, String)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(_dev), Some(mount), Some(fs_type)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let mount = PathBuf::from(unescape_mount(mount));
+        if !path.starts_with(&mount) {
+            continue;
+        }
+        let longer = best
+            .as_ref()
+            .is_none_or(|(b, _)| mount.as_os_str().len() >= b.as_os_str().len());
+        if longer {
+            best = Some((mount, fs_type.to_string()));
+        }
+    }
+    best
+}
+
+/// `/proc/mounts` writes space, tab, newline and backslash as `\ooo`.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let n = u32::from(b[i + 1] - b'0') * 64
+                + u32::from(b[i + 2] - b'0') * 8
+                + u32::from(b[i + 3] - b'0');
+            out.push(n as u8);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn statvfs_free(mount: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(mount.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `st` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
 /// Where the clone probe writes its two scratch files: the repo's `.git`
@@ -440,6 +523,44 @@ mod tests {
         assert!(got.free_bytes.is_some());
         // The scratch files are gone again.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// tmpfs explicitly (the temp dir above is usually ext4): `/dev/shm`
+    /// on Linux. The clone answer holds even where the volume isn't
+    /// listed; skipped where there's no writable tmpfs there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_reports_no_clone_on_tmpfs() {
+        let Ok(dir) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("skipped: no writable /dev/shm");
+            return;
+        };
+        let got = probe(dir.path());
+        if got.filesystem != "tmpfs" {
+            eprintln!("skipped: /dev/shm is {:?}, not tmpfs", got.filesystem);
+            return;
+        }
+        assert!(!got.can_clone, "tmpfs can't clone");
+        // The scratch files are gone again.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn mount_of_picks_the_longest_mount_point_above_the_path() {
+        let mounts = "/dev/md3 / ext4 rw 0 0\n\
+                      tmpfs /dev/shm tmpfs rw 0 0\n\
+                      /dev/sdb1 /mnt/my\\040data xfs rw 0 0\n\
+                      /dev/sdc1 /mnt/my\\040data btrfs rw 0 0\n";
+        let at = |p: &str| mount_of(mounts, Path::new(p));
+        assert_eq!(at("/dev/shm/x"), Some(("/dev/shm".into(), "tmpfs".into())));
+        assert_eq!(at("/dev/shmx"), Some(("/".into(), "ext4".into())));
+        // Escaped space; the later mount over the same point wins.
+        assert_eq!(
+            at("/mnt/my data/proj"),
+            Some(("/mnt/my data".into(), "btrfs".into()))
+        );
+        assert_eq!(at("/home/u"), Some(("/".into(), "ext4".into())));
+        assert_eq!(mount_of("", Path::new("/x")), None);
     }
 
     #[test]
