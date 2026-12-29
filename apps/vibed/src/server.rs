@@ -17,7 +17,9 @@ use vibe_core::{
 };
 use vibe_git::{CliGit, GitError};
 use vibe_ipc::Listener;
-use vibe_proto::{AgentEvent, ChangedFile, ChatEvent, ErrorCode, SessionInfo, SessionStatus};
+use vibe_proto::{
+    AgentEvent, ChangedFile, ChatEvent, ErrorCode, ProjectInfo, SessionInfo, SessionStatus,
+};
 
 use crate::conn;
 use crate::hooks::{self, Telemetry};
@@ -119,6 +121,9 @@ pub(crate) struct State {
     /// "Import from GitHub": the cached repo list (see
     /// `crate::import_github`).
     pub imports: crate::import_github::Imports,
+    /// Projects' filesystem, clone support and size, probed in the
+    /// background (see `crate::storage`).
+    pub storage: crate::storage::StorageCache,
 }
 
 /// Where Claude Code keeps its user-scope files.
@@ -176,9 +181,23 @@ pub(crate) enum Push {
     ScheduleRunStarted(Box<vibe_proto::ScheduleRun>),
     /// `ServerMsg::ScheduleRunFinished`.
     ScheduleRunFinished(Box<vibe_proto::ScheduleRun>),
+    /// `ServerMsg::ProjectStorage`.
+    ProjectStorage {
+        project_id: String,
+        storage: vibe_proto::ProjectStorage,
+    },
 }
 
 impl State {
+    /// `p` with its storage as last probed (a refresh queues when due).
+    pub fn with_storage(&self, mut p: ProjectInfo) -> ProjectInfo {
+        p.storage = self
+            .storage
+            .get(&p.id, std::path::Path::new(&p.path))
+            .map(|probe| probe.to_proto());
+        p
+    }
+
     pub fn claude_paths(&self) -> ClaudePaths {
         self.claude_paths
             .lock()
@@ -521,7 +540,17 @@ impl Server {
             Arc::clone(&projects),
             updates.clone(),
         );
+        let storage = {
+            let updates = updates.clone();
+            crate::storage::StorageCache::new(Box::new(move |id, probe| {
+                let _ = updates.send(Push::ProjectStorage {
+                    project_id: id.to_string(),
+                    storage: probe.to_proto(),
+                });
+            }))
+        };
         let state = Arc::new(State {
+            storage,
             notify,
             config,
             projects,

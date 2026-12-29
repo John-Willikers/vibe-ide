@@ -895,7 +895,12 @@ impl Workspace {
         } else {
             ("Create", true)
         };
-        card.when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
+        // Each session's worktree costs a full copy here (#190).
+        let storage = self
+            .render_storage_notice("ns-storage", cx)
+            .map(|n| div().rounded_md().overflow_hidden().child(n));
+        card.children(storage)
+            .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
             .child(
                 modal::footer()
                     .child(
