@@ -284,3 +284,105 @@ fn clone_path_leaves_nothing_when_git_refuses() {
     assert_eq!(fs::read_dir(&wt).unwrap().count(), 1);
     // (git has made the branch by then, as a plain `worktree add` does.)
 }
+
+/// Free bytes on the filesystem holding `dir` (`df`; Unix only).
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> u64 {
+    let out = Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The manual size check: a big repo (`VIBE_COW_MIB` MiB of random
+/// binaries, default 1200, plus 20,000 small files), a session-style
+/// worktree made by `create_worktree` and one by a plain `git worktree
+/// add`, with the time and the free-space drop of each. Run it on a
+/// reflink-capable mount:
+/// `TMPDIR=/mnt/xfs cargo test -p vibe-git --test cow -- --ignored --nocapture`
+#[cfg(unix)]
+#[test]
+#[ignore = "manual: needs a few GB on a reflink-capable TMPDIR"]
+fn big_repo_disk_use() {
+    use std::time::Instant;
+    setup();
+    let mib: u64 = std::env::var("VIBE_COW_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1200);
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    CliGit.init_repo(&repo).unwrap();
+    // xorshift: incompressible, so git can't shrink it.
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut random = |len: usize| -> Vec<u8> {
+        let mut v = Vec::with_capacity(len);
+        while v.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v
+    };
+    for i in 0..mib {
+        write(&repo, &format!("bin/f{i}.bin"), random(1 << 20));
+    }
+    for d in 0..200 {
+        for f in 0..100 {
+            let text = format!("line {d} {f}\n").repeat(20);
+            write(&repo, &format!("src/d{d}/f{f}.txt"), text);
+        }
+    }
+    std::os::unix::fs::symlink("src/d0/f0.txt", repo.join("link")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    write(&repo, "src/d1/f1.txt", "changed\n");
+    write(&repo, "bin/f7.bin", random(1 << 20));
+    fs::remove_file(repo.join("src/d2/f2.txt")).unwrap();
+    write(&repo, "untracked.txt", "new\n");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(&repo, &["update-index", "-q", "--refresh"]);
+    let files = git(&repo, &["ls-files"]).lines().count();
+    let can = clone::can_clone(&repo, tmp.path());
+    eprintln!("repo: {files} files, {mib} MiB of binaries; reflinks here: {can}");
+
+    let wts = tmp.path().join("wts");
+    fs::create_dir_all(&wts).unwrap();
+    let measure = |name: &str, make: &dyn Fn(&Path)| {
+        let wt = wts.join(name);
+        Command::new("sync").status().unwrap();
+        let before = free_bytes(tmp.path());
+        let started = Instant::now();
+        make(&wt);
+        let took = started.elapsed();
+        Command::new("sync").status().unwrap();
+        let used = before.saturating_sub(free_bytes(tmp.path()));
+        let started = Instant::now();
+        assert_clean(&wt);
+        let status = started.elapsed();
+        eprintln!(
+            "{name}: created in {:.2}s, free space -{:.1} MiB, first git status {:.2}s",
+            took.as_secs_f64(),
+            used as f64 / (1024.0 * 1024.0),
+            status.as_secs_f64()
+        );
+    };
+    measure("cloned", &|wt| {
+        CliGit
+            .create_worktree(&repo, wt, "cloned", "master")
+            .unwrap();
+    });
+    let base = git(&repo, &["rev-parse", "master"]).trim().to_string();
+    measure("plain", &|wt| {
+        vibe_git::plain_worktree_add(&repo, wt, "plain", &base).unwrap();
+    });
+    assert_eq!(snapshot(&wts.join("cloned")), snapshot(&wts.join("plain")));
+}
