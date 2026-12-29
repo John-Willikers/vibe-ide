@@ -113,6 +113,63 @@ public static class VibeCow {
         return (long)free;
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code,
+        byte[] inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    const uint FSCTL_SET_SPARSE = 0x000900C4;
+    const uint FSCTL_GET_INTEGRITY_INFORMATION = 0x0009027C;
+    const uint FSCTL_SET_INTEGRITY_INFORMATION = 0x0009C280;
+
+    static bool Ioctl(SafeFileHandle h, uint code, byte[] inBuf, byte[] outBuf) {
+        int ret;
+        return DeviceIoControl(h, code, inBuf, inBuf == null ? 0 : inBuf.Length,
+            outBuf, outBuf == null ? 0 : outBuf.Length, out ret, IntPtr.Zero);
+    }
+
+    static Exception Failed(string what, string path) {
+        int err = Marshal.GetLastWin32Error();
+        return new IOException(string.Format("{0} {1}: {2} (error {3})", what, path,
+            new Win32Exception(err).Message, err));
+    }
+
+    // What vibed does through reflink-copy: the new file sparse while it
+    // is cloned (no room set aside for it), the source's ReFS integrity
+    // setting (ReFS only clones between files with the same one), the
+    // length, the clone in whole clusters, then not sparse again unless
+    // the source is.
+    static void CloneFile(FileStream s, FileStream d, string path, long fallbackCluster) {
+        if (!Ioctl(d.SafeFileHandle, FSCTL_SET_SPARSE, null, null)) throw Failed("set sparse on the clone of", path);
+        long cluster = fallbackCluster;
+        var info = new byte[16];
+        if (Ioctl(s.SafeFileHandle, FSCTL_GET_INTEGRITY_INFORMATION, null, info)) {
+            uint c = BitConverter.ToUInt32(info, 12);
+            if (c != 0) cluster = c;
+            var set = new byte[8];
+            Array.Copy(info, set, 8);
+            Ioctl(d.SafeFileHandle, FSCTL_SET_INTEGRITY_INFORMATION, set, null);
+        }
+        long len = s.Length;
+        d.SetLength(len);
+        long total = (len + cluster - 1) / cluster * cluster;
+        const long chunk = 1L << 30;
+        for (long off = 0; off < total; off += chunk) {
+            var data = new DUPLICATE_EXTENTS_DATA();
+            data.FileHandle = s.SafeFileHandle.DangerousGetHandle();
+            data.SourceFileOffset = off;
+            data.TargetFileOffset = off;
+            data.ByteCount = Math.Min(chunk, total - off);
+            int ret;
+            if (!DeviceIoControl(d.SafeFileHandle, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                    ref data, Marshal.SizeOf(typeof(DUPLICATE_EXTENTS_DATA)),
+                    IntPtr.Zero, 0, out ret, IntPtr.Zero))
+                throw Failed("block clone of", path);
+        }
+        bool srcSparse = (File.GetAttributes(path) & FileAttributes.SparseFile) != 0;
+        if (!srcSparse && !Ioctl(d.SafeFileHandle, FSCTL_SET_SPARSE, new byte[] { 0 }, null))
+            throw Failed("unset sparse on the clone of", path);
+    }
+
     public static long ClusterSize(string root) {
         uint spc, bps, f, t;
         if (!GetDiskFreeSpaceW(root, out spc, out bps, out f, out t))
@@ -122,21 +179,10 @@ public static class VibeCow {
 
     // Block-clone src to the new file dst. src's length must be a whole
     // number of clusters (the test file is made so).
-    public static void Clone(string src, string dst) {
+    public static void Clone(string src, string dst, long cluster) {
         using (var s = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
-        using (var d = new FileStream(dst, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
-            d.SetLength(s.Length);
-            var data = new DUPLICATE_EXTENTS_DATA();
-            data.FileHandle = s.SafeFileHandle.DangerousGetHandle();
-            data.SourceFileOffset = 0;
-            data.TargetFileOffset = 0;
-            data.ByteCount = s.Length;
-            int ret;
-            if (!DeviceIoControl(d.SafeFileHandle, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                    ref data, Marshal.SizeOf(typeof(DUPLICATE_EXTENTS_DATA)),
-                    IntPtr.Zero, 0, out ret, IntPtr.Zero))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
+        using (var d = new FileStream(dst, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            CloneFile(s, d, src, cluster);
     }
 
     // Like vibe-git's clone_tree: folders made, regular files block-cloned
@@ -159,19 +205,8 @@ public static class VibeCow {
             var f = (FileInfo)e;
             using (var s = new FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var o = new FileStream(to, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
-                long len = s.Length;
-                o.SetLength(len);
-                if (len > 0) {
-                    var data = new DUPLICATE_EXTENTS_DATA();
-                    data.FileHandle = s.SafeFileHandle.DangerousGetHandle();
-                    data.ByteCount = (len + cluster - 1) / cluster * cluster;
-                    int ret;
-                    if (!DeviceIoControl(o.SafeFileHandle, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                            ref data, Marshal.SizeOf(typeof(DUPLICATE_EXTENTS_DATA)),
-                            IntPtr.Zero, 0, out ret, IntPtr.Zero))
-                        throw new Win32Exception(Marshal.GetLastWin32Error(), f.FullName);
-                }
-                st[1] += len;
+                CloneFile(s, o, f.FullName, cluster);
+                st[1] += s.Length;
             }
             File.SetLastWriteTimeUtc(to, f.LastWriteTimeUtc);
             st[0]++;
@@ -311,7 +346,7 @@ function Check-Volume([string]$dir, [string]$what, [bool]$mustClone) {
         $clonedOk = $true
         $sw = [Diagnostics.Stopwatch]::StartNew()
         foreach ($n in 1..4) {
-            try { [VibeCow]::Clone($src, (Join-Path $scratch "clone$n.bin")) }
+            try { [VibeCow]::Clone($src, (Join-Path $scratch "clone$n.bin"), [VibeCow]::ClusterSize($vol.Name)) }
             catch { $clonedOk = $false; Fail "block clone failed: $(ErrMsg $_) (`"Incorrect function`" = this filesystem can't clone)"; break }
         }
         $sw.Stop()
