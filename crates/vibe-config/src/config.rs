@@ -12,6 +12,13 @@ use crate::error::{ConfigError, Result};
 /// Name of the folder under the projects root holding session worktrees.
 pub const WORKTREES_DIR: &str = ".worktrees";
 
+/// Name of the folder next to an external project (in the folder holding
+/// it) with its session worktrees, when the project is on another volume
+/// than the projects root and that volume can clone files: the worktrees
+/// then share blocks with the project. `<parent>/.vibe-worktrees/<project
+/// id>/<session id>`.
+pub const EXTERNAL_WORKTREES_DIR: &str = ".vibe-worktrees";
+
 // Not `Eq`: [`UsageConfig`] holds `f64` prices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {

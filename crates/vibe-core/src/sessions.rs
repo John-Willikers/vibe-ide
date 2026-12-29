@@ -25,6 +25,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 use vibe_agent::Touched;
 use vibe_config::agents::{AgentProtocol, AgentSpec};
+use vibe_config::config::EXTERNAL_WORKTREES_DIR;
 use vibe_config::{Config as FullConfig, HookFlavor};
 use vibe_git::GitBackend;
 use vibe_proto::{
@@ -976,9 +977,7 @@ impl SessionManager {
                 true,
             );
             // Remove the per-project folder too if this was its only session.
-            if let Some(parent) = worktree.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+            remove_empty_worktree_dirs(&worktree);
         };
 
         let record = SessionRecord {
@@ -1544,9 +1543,7 @@ impl SessionManager {
             {
                 notes.push(kept_note(&b));
             }
-            if let Some(parent) = r.worktree_path.parent() {
-                let _ = fs::remove_dir(parent); // only if now empty
-            }
+            remove_empty_worktree_dirs(&r.worktree_path); // only if now empty
         }
         // Only now: a failed worktree removal leaves the session whole.
         let _ = fs::remove_dir_all(self.session_dir(&r.id));
@@ -1927,9 +1924,18 @@ impl SessionManager {
     }
 
     /// Where [`create`](Self::create) puts the worktree of session `id` of
-    /// project `project_id` (not a scratch session).
+    /// project `project_id` (not a scratch session):
+    /// `<worktrees root>/<project>/<id>`, except for a project on another
+    /// volume that can clone files, whose worktrees go next to it (see
+    /// [`worktree_dir`]) so they can share its blocks.
     pub fn worktree_path_for(&self, project_id: &str, id: &str) -> PathBuf {
-        self.config.worktrees_root().join(project_id).join(id)
+        let root = self.config.worktrees_root();
+        match self.projects.path_of(project_id) {
+            Ok(repo) => worktree_dir(&root, &repo, project_id, id, |repo, dir| {
+                !vibe_git::clone::same_volume(repo, &root) && vibe_git::clone::can_clone(repo, dir)
+            }),
+            Err(_) => root.join(project_id).join(id),
+        }
     }
 
     /// Count what the session's transcript holds now as already in the
@@ -2509,6 +2515,44 @@ fn idle_runtime(id: &str, ring_capacity: usize) -> Result<Arc<Runtime>> {
     )
 }
 
+/// Where session `id`'s worktree of the project at `repo` goes:
+/// `<repo's parent>/.vibe-worktrees/<project>/<id>` when `next_to(repo,
+/// that folder)` says so (vibed: the project is on another volume than
+/// `root`, and that volume clones files), else `<root>/<project>/<id>`.
+/// A project at a volume's root (no parent) always uses `root`.
+pub fn worktree_dir(
+    root: &Path,
+    repo: &Path,
+    project_id: &str,
+    id: &str,
+    next_to: impl FnOnce(&Path, &Path) -> bool,
+) -> PathBuf {
+    if let Some(parent) = repo.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let dir = parent.join(EXTERNAL_WORKTREES_DIR);
+        if next_to(repo, &dir) {
+            return dir.join(project_id).join(id);
+        }
+    }
+    root.join(project_id).join(id)
+}
+
+/// After a worktree is gone: remove its project folder if that is now
+/// empty, and the `.vibe-worktrees` folder above it too when it was the
+/// last project there. Never anything that still holds files.
+fn remove_empty_worktree_dirs(worktree: &Path) {
+    let Some(project_dir) = worktree.parent() else {
+        return;
+    };
+    if fs::remove_dir(project_dir).is_err() {
+        return;
+    }
+    if let Some(top) = project_dir.parent()
+        && top.file_name() == Some(OsStr::new(EXTERNAL_WORKTREES_DIR))
+    {
+        let _ = fs::remove_dir(top);
+    }
+}
+
 /// What `end` says about a branch cleanup kept.
 fn kept_note(branch: &str) -> String {
     format!("Kept branch {branch}: it has commits that aren't merged.")
@@ -2644,3 +2688,58 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SessionManager>();
 };
+
+#[cfg(test)]
+mod worktree_place_tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_go_next_to_a_project_only_when_asked() {
+        let root = Path::new("/p/.worktrees");
+        let repo = Path::new("/mnt/e/Games/MyGame");
+        let mut seen = None;
+        let next = worktree_dir(root, repo, "MyGame-1", "s1", |r, d| {
+            seen = Some((r.to_path_buf(), d.to_path_buf()));
+            true
+        });
+        assert_eq!(
+            next,
+            PathBuf::from("/mnt/e/Games/.vibe-worktrees/MyGame-1/s1")
+        );
+        assert_eq!(
+            seen,
+            Some((repo.into(), PathBuf::from("/mnt/e/Games/.vibe-worktrees")))
+        );
+        let usual = worktree_dir(root, repo, "MyGame-1", "s1", |_, _| false);
+        assert_eq!(usual, PathBuf::from("/p/.worktrees/MyGame-1/s1"));
+        // A project at a volume's root has no folder to sit next to.
+        let at_root = worktree_dir(root, Path::new("/"), "x", "s1", |_, _| true);
+        assert_eq!(at_root, PathBuf::from("/p/.worktrees/x/s1"));
+    }
+
+    #[test]
+    fn cleanup_removes_only_empty_worktree_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join(EXTERNAL_WORKTREES_DIR);
+        let a = top.join("proj").join("s1");
+        let b = top.join("proj").join("s2");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::remove_dir(&a).unwrap();
+        remove_empty_worktree_dirs(&a);
+        assert!(b.is_dir(), "a sibling session keeps the project folder");
+        fs::remove_dir(&b).unwrap();
+        remove_empty_worktree_dirs(&b);
+        assert!(!top.exists(), "the last one takes .vibe-worktrees along");
+        assert!(tmp.path().is_dir());
+
+        // Under the projects root, .worktrees itself stays.
+        let root = tmp.path().join(".worktrees");
+        let c = root.join("proj").join("s3");
+        fs::create_dir_all(&c).unwrap();
+        fs::remove_dir(&c).unwrap();
+        remove_empty_worktree_dirs(&c);
+        assert!(!root.join("proj").exists());
+        assert!(root.is_dir());
+    }
+}
