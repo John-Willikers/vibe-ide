@@ -253,6 +253,19 @@ impl ToolTerminals {
         Ok(self.runtime(id)?.size())
     }
 
+    /// Whether any process of the terminal's process tree is alive, even
+    /// after its root process exited (unix: its process group; Windows:
+    /// its job).
+    pub fn tree_alive(&self, id: &str) -> Result<bool> {
+        Ok(self.runtime(id)?.tree_alive())
+    }
+
+    /// The pids of the live processes in the terminal's process tree,
+    /// sorted, including ones whose parent already exited.
+    pub fn tree_pids(&self, id: &str) -> Result<Vec<u32>> {
+        Ok(self.runtime(id)?.tree_pids())
+    }
+
     /// Kill the run (its whole process group).
     pub fn stop(&self, id: &str) -> Result<()> {
         self.runtime(id)?.stop()
