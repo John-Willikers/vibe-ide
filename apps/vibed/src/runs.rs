@@ -776,6 +776,35 @@ impl Runs {
         Some((ps, stats))
     }
 
+    /// Run `run_id`'s live processes (its terminal's whole tree, orphans
+    /// included) and its container's name, for the Run view's process
+    /// panel (`None`: no such run).
+    pub(crate) fn run_target(&self, run_id: &str) -> Option<crate::sysstats::RunTarget> {
+        let container = self
+            .table()
+            .values()
+            .find(|e| e.info.id == run_id)
+            .map(|e| e.container().map(str::to_string))?;
+        // Not under the table's lock: the terminals call back into it.
+        let pids = self.terms.tree_pids(run_id).unwrap_or_default();
+        Some(crate::sysstats::RunTarget { pids, container })
+    }
+
+    /// `docker top <container> -o <format>`: a Run container's processes
+    /// (`None`: not one of the runs' containers, or Docker is missing or
+    /// fails). Blocking.
+    pub(crate) fn container_top(&self, container: &str, format: &str) -> Option<String> {
+        let ours = self
+            .table()
+            .values()
+            .any(|e| e.container() == Some(container));
+        if !ours {
+            return None;
+        }
+        let docker = self.docker().ok()?;
+        docker_output(&docker, &["top", container, "-o", format])
+    }
+
     /// Every run (sessions' and projects').
     pub fn list(&self) -> Vec<RunInfo> {
         self.table().values().map(|e| e.info.clone()).collect()
