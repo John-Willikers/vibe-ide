@@ -583,3 +583,31 @@ async fn a_project_run_and_a_session_run_live_side_by_side() {
         .unwrap();
     d.shutdown().await;
 }
+
+/// Keys typed into the run log reach the program one at a time, with no
+/// Enter, like `dx serve`'s hot-reload commands (`r` rebuilds): the run
+/// terminal is a PTY that takes `PtyInput` like a session's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_run_takes_single_keys() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"keys\"\nrun_on = \"host\"\nrun = '''\n\
+         stty raw -echo\nprintf 'press a key\\r\\n'\n\
+         k=$(dd bs=1 count=1 2>/dev/null)\nprintf 'got-%s\\r\\n' \"$k\"\n'''\n",
+    );
+    let run = start(&c, &sid, "keys").await;
+    read_log_until(&c, &mut ev, &run.id, "press a key").await;
+    c.request(ClientMsg::PtyInput {
+        session_id: run.id.clone(),
+        bytes: b"r".to_vec(),
+    })
+    .await
+    .unwrap();
+    read_log_until(&c, &mut ev, &run.id, "got-r").await;
+    assert_eq!(finished(&c, &run.id).await.phase, RunPhase::Succeeded);
+    d.shutdown().await;
+}

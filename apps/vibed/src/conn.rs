@@ -259,6 +259,7 @@ pub(crate) async fn handle(state: Arc<State>, stream: Stream) {
             tasks: JoinSet::new(),
             update_client: Arc::clone(&update_client),
             system: None,
+            run_watches: HashMap::new(),
         };
         let st = Arc::clone(&state);
         let _updates = AbortOnDrop(tokio::spawn(forward_updates(
@@ -387,6 +388,9 @@ struct Conn {
     update_client: UpdateClient,
     /// Forwards `SystemStats` while the client watches (`WatchSystem`).
     system: Option<AbortOnDrop>,
+    /// Forward `RunProcesses` of the runs the client watches (`WatchRun`),
+    /// by run id.
+    run_watches: HashMap<String, AbortOnDrop>,
 }
 
 type UpdateClient = Arc<std::sync::Mutex<Option<ClientBuild>>>;
@@ -520,6 +524,18 @@ impl Conn {
                         watch,
                         self.out.clone(),
                     ))));
+                }
+                Ok(ServerMsg::Ok)
+            }
+            ClientMsg::WatchRun { run_id, on } => {
+                if !on {
+                    if let Some(t) = self.run_watches.remove(&run_id) {
+                        t.stop().await;
+                    }
+                } else if !self.run_watches.contains_key(&run_id) {
+                    let watch = self.state.sysstats.watch_run(&run_id);
+                    let task = tokio::spawn(forward_run(watch, self.out.clone()));
+                    self.run_watches.insert(run_id, AbortOnDrop(task));
                 }
                 Ok(ServerMsg::Ok)
             }
@@ -1986,6 +2002,24 @@ async fn forward_limits(limits: Arc<crate::limits::Limits>, out: Out) {
             return;
         }
         if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Push each `RunProcesses` sample while `watch` lives (dropping it, with
+/// the task, lets the sampler stop when nobody else watches the run).
+async fn forward_run(mut watch: crate::sysstats::RunWatch, out: Out) {
+    loop {
+        let sample = watch.rx.borrow_and_update().clone();
+        if let Some(s) = sample
+            && !out
+                .control(None, ServerMsg::RunProcesses(Box::new((*s).clone())))
+                .await
+        {
+            return;
+        }
+        if watch.rx.changed().await.is_err() {
             return;
         }
     }

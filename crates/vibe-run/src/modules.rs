@@ -235,13 +235,18 @@ impl Modules {
         let name = t.module_name();
         let m = self.get(name).ok_or_else(|| {
             let known: Vec<_> = self.all().iter().map(|m| m.name().to_string()).collect();
-            let mut msg = format!("unknown module {name:?} (known: {})", known.join(", "));
-            if !self.missing.is_empty() {
-                msg += &format!(
-                    "; enabled plugins that aren't installed: {}",
-                    self.missing.join(", ")
-                );
-            }
+            // The missing plugin is the likely cause, and long messages get
+            // cut off in the target menu: say it first.
+            let msg = if self.missing.is_empty() {
+                format!("unknown module {name:?} (known: {})", known.join(", "))
+            } else {
+                format!(
+                    "plugin {} not installed here or failed to load (see Settings → Plugins); \
+                     unknown module {name:?} (known: {})",
+                    self.missing.join(", "),
+                    known.join(", ")
+                )
+            };
             err(t, msg)
         })?;
         let run_on = t.run_on.unwrap_or_else(|| m.run_on());
@@ -1433,7 +1438,8 @@ suggest = "web"
             )
             .unwrap_err();
         assert!(
-            e.message.contains("unity-play") && e.message.contains("gone"),
+            e.message.starts_with("plugin gone not installed here")
+                && e.message.contains("unity-play"),
             "{e}"
         );
 

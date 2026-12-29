@@ -654,6 +654,14 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::WatchSystem { on: true },
         ClientMsg::WatchSystem { on: false },
+        ClientMsg::WatchRun {
+            run_id: "t-1".into(),
+            on: true,
+        },
+        ClientMsg::WatchRun {
+            run_id: "t-1".into(),
+            on: false,
+        },
         ClientMsg::ListPlugins,
         ClientMsg::InstallPlugin {
             source: "https://github.com/o/r#main:plugins/unity".into(),
@@ -1596,6 +1604,8 @@ fn server_samples() -> Vec<ServerMsg> {
         args: vec!["--x".into()],
         started_at: 1_798_000_000,
         note: Some("artifact missing".into()),
+        launcher_exit: Some(LauncherExit { code: Some(0) }),
+        ended: Some(RunEnd::Died { code: Some(0) }),
     };
     v.push(ServerMsg::RunUpdated(run.clone()));
     v.push(ServerMsg::Runs(vec![run]));
@@ -1911,6 +1921,49 @@ fn server_samples() -> Vec<ServerMsg> {
             mem: 120 << 20,
             mem_limit: 16 << 30,
         }],
+    })));
+    v.push(ServerMsg::RunProcesses(Box::default()));
+    v.push(ServerMsg::RunProcesses(Box::new(RunProcesses {
+        run_id: "t-1".into(),
+        sampled_at: 1_766_400_000_000,
+        cpu_bp: 1250,
+        rss: 300 << 20,
+        count: 4,
+        procs: vec![
+            RunProc {
+                pid: 100,
+                parent: Some(1),
+                name: "vibed".into(),
+                command: "vibed run-launch --host /tmp/x.json".into(),
+                cpu_bp: 0,
+                rss: 10 << 20,
+                started_at: 1_766_400_000,
+            },
+            RunProc {
+                pid: 120,
+                parent: None,
+                name: "dx".into(),
+                command: "dx serve --hot-patch".into(),
+                cpu_bp: 1000,
+                rss: 170 << 20,
+                started_at: 0,
+            },
+        ],
+        container: Some(RunContainer {
+            name: "vibe-run-s1".into(),
+            cpu_bp: 250,
+            mem: 120 << 20,
+            mem_limit: 16 << 30,
+            procs: vec![RunProc {
+                pid: 5000,
+                parent: Some(4990),
+                name: "node".into(),
+                command: "node server.js".into(),
+                cpu_bp: 250,
+                rss: 0,
+                started_at: 0,
+            }],
+        }),
     })));
     let plugins = PluginList {
         plugins: vec![
@@ -2656,8 +2709,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_57() {
-    assert_eq!(PROTOCOL_VERSION, 57);
+fn protocol_version_is_59() {
+    assert_eq!(PROTOCOL_VERSION, 59);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

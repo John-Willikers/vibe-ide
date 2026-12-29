@@ -6,7 +6,9 @@
 //!
 //! Each run gets a watcher thread that follows its output and calls the
 //! update callback when it prints its first link (if
-//! [`ToolSpec::find_link`]) and when it exits, so the daemon can push the
+//! [`ToolSpec::find_link`]), when its root process exits while the rest of
+//! its tree keeps it open (if [`ToolSpec::hold_while_tree`]; see
+//! [`ToolTerminals::root_exit`]) and when it exits, so the daemon can push the
 //! change and re-check what the command was meant to fix. Finished runs
 //! are kept (for re-attaching and their output) up to [`KEEP_FINISHED`].
 //!
@@ -61,6 +63,10 @@ pub struct ToolSpec<'a> {
     pub env: &'a [(String, String)],
     /// Report the first `https://` link printed (a sign-in page).
     pub find_link: bool,
+    /// Keep the terminal open (output, input, `Working`) after the program
+    /// exits for as long as anything it started still runs; it exits, with
+    /// the program's code, once its process tree is empty.
+    pub hold_while_tree: bool,
 }
 
 /// Output scanned for a link before giving up.
@@ -127,8 +133,10 @@ impl ToolTerminals {
         self.keep.store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Called (on a watcher thread) when a run found its link and when it
-    /// exited (with its final status).
+    /// Called (on a watcher thread) when a run found its link, when its
+    /// program exited while the rest of its tree holds it open (status still
+    /// `Working`; see [`root_exit`](Self::root_exit)) and when it exited
+    /// (with its final status).
     pub fn set_on_exit(&self, f: impl Fn(ToolTerminal) + Send + Sync + 'static) {
         *lock(&self.on_exit) = Some(Arc::new(f));
     }
@@ -148,6 +156,7 @@ impl ToolTerminals {
             path_env: spec.path_env,
             env: spec.env,
             env_remove: &[],
+            hold_while_tree: spec.hold_while_tree,
         })?;
         // From offset 0: what it printed so far comes as the replay.
         let mut att = rt.attach(Some(0));
@@ -167,6 +176,33 @@ impl ToolTerminals {
             prune(&mut t, self.keep.load(std::sync::atomic::Ordering::Relaxed));
             info
         };
+        if spec.hold_while_tree {
+            // Tell the daemon when the program itself exits while what it
+            // started keeps the terminal open.
+            let me = Arc::downgrade(self);
+            let watch_id = id.clone();
+            let rt = Arc::clone(&rt);
+            thread::Builder::new()
+                .name("vibed-tool-root".into())
+                .spawn(move || {
+                    while rt
+                        .wait_root_exit(Instant::now() + Duration::from_secs(3600))
+                        .is_none()
+                        && rt.is_running()
+                    {}
+                    // Only when something is really left: the usual end
+                    // (the tree goes with the root) is reported by the
+                    // exit. Pids, not `tree_alive`: on Linux that counts
+                    // unreaped zombies.
+                    if rt.is_running()
+                        && !rt.tree_pids().is_empty()
+                        && let Some(me) = me.upgrade()
+                    {
+                        me.notify(&watch_id);
+                    }
+                })
+                .map_err(|e| CoreError::Pty(format!("tool watcher: {e}")))?;
+        }
         let me = Arc::downgrade(self);
         let watch_id = id.clone();
         let mut scan = spec.find_link.then(LinkScanner::default);
@@ -251,6 +287,26 @@ impl ToolTerminals {
 
     pub fn term_size(&self, id: &str) -> Result<(u16, u16)> {
         Ok(self.runtime(id)?.size())
+    }
+
+    /// Whether any process of the terminal's process tree is alive, even
+    /// after its root process exited (unix: its process group; Windows:
+    /// its job).
+    pub fn tree_alive(&self, id: &str) -> Result<bool> {
+        Ok(self.runtime(id)?.tree_alive())
+    }
+
+    /// The pids of the live processes in the terminal's process tree,
+    /// sorted, including ones whose parent already exited.
+    pub fn tree_pids(&self, id: &str) -> Result<Vec<u32>> {
+        Ok(self.runtime(id)?.tree_pids())
+    }
+
+    /// `Some(code)` once the terminal's program itself exited, even while
+    /// what it started keeps the terminal open ([`ToolSpec::hold_while_tree`]);
+    /// `None` while it runs.
+    pub fn root_exit(&self, id: &str) -> Result<Option<Option<i32>>> {
+        Ok(self.runtime(id)?.root_exit())
     }
 
     /// Kill the run (its whole process group).
@@ -386,6 +442,7 @@ mod tests {
                 path_env: None,
                 env: &[],
                 find_link: true,
+                hold_while_tree: false,
             })
             .unwrap()
     }
@@ -456,6 +513,72 @@ mod tests {
         let done = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(done.status, SessionStatus::Exited { .. }));
         assert_eq!(done.link.as_deref(), Some("https://example.com/a?b=c&d"));
+    }
+
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
+    #[test]
+    fn the_tree_outlives_its_root_until_stopped() {
+        let tools = Arc::new(ToolTerminals::default());
+        let (tx, rx) = mpsc::channel();
+        tools.set_on_exit(move |info| tx.send(info).unwrap());
+        // The kernel hangs up the terminal's foreground group when the
+        // shell (session leader) exits, so the background job ignores it.
+        let info = sh(&tools, "trap '' HUP; sleep 30 & echo bg=$!; exit 0");
+        let done = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(done.id, info.id);
+        assert_eq!(done.status, SessionStatus::Exited { code: Some(0) });
+        let att = tools.attach(&info.id, Some(0)).unwrap();
+        let out = String::from_utf8_lossy(&att.replay).into_owned();
+        let bg: u32 = out
+            .split("bg=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("no pid in {out:?}"));
+
+        assert!(tools.tree_alive(&info.id).unwrap());
+        assert_eq!(tools.tree_pids(&info.id).unwrap(), vec![bg]);
+
+        tools.stop(&info.id).unwrap();
+        assert!(!tools.tree_alive(&info.id).unwrap());
+        assert!(tools.tree_pids(&info.id).unwrap().is_empty());
+        assert!(tools.tree_alive("tool-nope").is_err());
+    }
+
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_terminal_reports_its_root_exit_then_stays_until_stopped() {
+        let tools = Arc::new(ToolTerminals::default());
+        let (tx, rx) = mpsc::channel();
+        tools.set_on_exit(move |info| tx.send(info).unwrap());
+        let args = vec![
+            "-c".to_string(),
+            "trap '' HUP; sleep 30 & exit 5".to_string(),
+        ];
+        let info = tools
+            .start(ToolSpec {
+                title: "test",
+                program: Path::new("/bin/sh"),
+                args: &args,
+                cwd: Path::new("/"),
+                path_env: None,
+                env: &[],
+                find_link: false,
+                hold_while_tree: true,
+            })
+            .unwrap();
+        let root = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(root.id, info.id);
+        assert_eq!(root.status, SessionStatus::Working);
+        assert_eq!(tools.root_exit(&info.id).unwrap(), Some(Some(5)));
+        assert!(tools.tree_alive(&info.id).unwrap());
+
+        tools.stop(&info.id).unwrap();
+        let done = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(done.status, SessionStatus::Exited { code: Some(5) });
+        assert!(!tools.tree_alive(&info.id).unwrap());
     }
 
     #[test]

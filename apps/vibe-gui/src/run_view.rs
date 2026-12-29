@@ -3,7 +3,8 @@
 //! `runs` and `.vibe/run.toml`). A project's view has no chat: no **Send
 //! to agent**, and nothing is ever written to the main checkout.
 //!
-//! - A toolbar: the target picker, ▶ Run / ↻ Run again, ■ Stop, the status,
+//! - A toolbar: the target picker, ▶ Run / Run again (Restart while it
+//!   runs), ■ Stop (whenever it runs, even after its launcher exited), the status,
 //!   and **Send to agent** (pastes the end of the log into the chat).
 //! - Ports of a server run, each with **Open**: the port is forwarded to
 //!   this machine (`ssh -L` over the connection's host when remote) and
@@ -11,7 +12,13 @@
 //! - A client run's artifacts: downloaded when the build is done and
 //!   launched here ([`vibe_launch`]), output in the log.
 //! - The log: the daemon's run terminal (attached like a session), or the
-//!   local program's output.
+//!   local program's output. The daemon's log takes keys while the run
+//!   lives (`dx serve`'s hot-reload commands, a game's prompts): clicking
+//!   it focuses it, and a run started here focuses it right away.
+//! - The run's processes: while a daemon-side run lives and the view
+//!   shows, the daemon pushes samples ([`ClientMsg::WatchRun`]); the
+//!   toolbar's chip shows the totals and opens a panel listing every
+//!   process of the run as a tree.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,19 +26,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, EventEmitter, Render, Window, div, px};
+use gpui::{AnyElement, Context, Entity, EventEmitter, Render, Subscription, Window, div, px};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants, DropdownButton},
     h_flex,
     menu::{PopupMenu, PopupMenuItem},
     spinner::Spinner,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope, ServerMsg};
+use vibe_proto::{
+    ClientMsg, RunInfo, RunPhase, RunPlace, RunProcesses, RunProfileInfo, RunScope, ServerMsg,
+};
 
-use crate::backend::error_text;
+use crate::backend::{Backend, error_text};
 use crate::logic::run::{self as logic, ClientPhase, Tone};
 use crate::terminal::{TerminalRouter, TerminalView};
 
@@ -76,6 +86,28 @@ pub struct RunView {
     /// A client run: show the server's build log instead of the program's
     /// output.
     show_build_log: bool,
+    /// Focus the daemon's log of `requested` on the next render (▶ was
+    /// pressed here: keys should go to the program, not the button).
+    focus_log: bool,
+    /// Focus in/out of the daemon's log (by its run id) re-render the hint.
+    log_focus_subs: Option<(String, [Subscription; 2])>,
+    /// The run's processes: the toolbar chip and its panel.
+    procs: ProcPanel,
+}
+
+/// What the Run view knows of its run's processes.
+#[derive(Default)]
+struct ProcPanel {
+    /// The run the daemon was asked to push samples of
+    /// ([`ClientMsg::WatchRun`]).
+    watching: Option<String>,
+    /// The latest sample of `watching`'s run.
+    sample: Option<RunProcesses>,
+    /// Rendered since the last sample came: a view that wasn't is hidden
+    /// and stops watching.
+    rendered: bool,
+    /// The panel is open (the chip was clicked).
+    open: bool,
 }
 
 impl EventEmitter<RunViewEvent> for RunView {}
@@ -100,7 +132,21 @@ impl RunView {
             starting: false,
             saving: false,
             show_build_log: false,
+            focus_log: false,
+            log_focus_subs: None,
+            procs: ProcPanel::default(),
         };
+        // Closed with a watch on (the session went away): tell the daemon.
+        cx.on_release(|this: &mut Self, _| {
+            if let (Some(id), Some(b)) = (this.procs.watching.take(), this.router.backend()) {
+                // The request runs on the backend's runtime regardless.
+                drop(b.request(ClientMsg::WatchRun {
+                    run_id: id,
+                    on: false,
+                }));
+            }
+        })
+        .detach();
         v.refresh(cx);
         v
     }
@@ -167,6 +213,9 @@ impl RunView {
     /// A new connection (or none): re-read everything.
     pub fn set_backend(&mut self, cx: &mut Context<Self>) {
         self.tunnels.clear();
+        // The old connection's watch went with it.
+        self.procs.watching = None;
+        self.procs.sample = None;
         self.refresh(cx);
     }
 
@@ -197,10 +246,19 @@ impl RunView {
                 .as_ref()
                 .is_none_or(|r| r.id != info.id || r.phase != RunPhase::Ready);
         let mine = self.requested.as_deref() == Some(info.id.as_str());
+        // The run terminal is gone: keys would only fail on the daemon.
+        if info.phase != RunPhase::Running
+            && let Some((id, view)) = &self.server_log
+            && *id == info.id
+        {
+            view.update(cx, |v, cx| v.set_exited(true, cx));
+        }
         self.run = Some(info);
         if became_ready && mine {
             self.launch(cx);
         }
+        // Ended, or another run: stop watching (or watch the new one).
+        self.sync_watch(self.procs.watching.is_some(), cx);
         cx.notify();
     }
 
@@ -233,6 +291,7 @@ impl RunView {
                 match reply {
                     Ok(ServerMsg::RunUpdated(info)) => {
                         this.requested = Some(info.id.clone());
+                        this.focus_log = true;
                         // Pushes may have overtaken this reply: never go
                         // back to an older phase, but launch a client run
                         // that is already built.
@@ -465,8 +524,9 @@ impl RunView {
                 this.client = ClientPhase::Running;
                 cx.notify();
             });
-            // Output until the program and its pipes are done, then the
-            // exit status.
+            // Output until the program, what it started and its pipes are
+            // done, then the exit status (and whether something outlived
+            // the program: a launcher that opened the game).
             let log2 = log.clone();
             let mut cx2 = cx.clone();
             let feed = async move {
@@ -476,12 +536,45 @@ impl RunView {
                 }
             };
             let exited = {
-                let cx = cx.clone();
+                let mut cx = cx.clone();
+                let this = this.clone();
                 let process = Arc::clone(&process);
                 async move {
+                    // The program's exit code, once it exited.
+                    let mut code: Option<Option<i32>> = None;
                     loop {
-                        if let Ok(Some(s)) = process.try_wait() {
-                            return s.code();
+                        if code.is_none()
+                            && let Ok(Some(s)) = process.try_wait()
+                        {
+                            code = Some(s.code());
+                            if !process.tree_alive() {
+                                return (s.code(), false);
+                            }
+                            // Its Job / process group runs on: still live.
+                            let c = s.code();
+                            log::info!(
+                                "run: the program exited ({c:?}) but what it started runs on"
+                            );
+                            let _ = this.update(&mut cx, |this, cx| {
+                                if this
+                                    .process
+                                    .as_ref()
+                                    .is_some_and(|p| Arc::ptr_eq(p, &process))
+                                {
+                                    let note = format!(
+                                        "\r\n\x1b[2m▶ exited with code {c:?}; what it started \
+                                         runs on (Stop ends it)\x1b[0m\r\n"
+                                    );
+                                    this.client_log
+                                        .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
+                                    this.client = ClientPhase::Outlived { code: c };
+                                    cx.notify();
+                                }
+                            });
+                        } else if let Some(c) = code
+                            && !process.tree_alive()
+                        {
+                            return (c, true);
                         }
                         cx.background_executor()
                             .timer(Duration::from_millis(300))
@@ -489,7 +582,7 @@ impl RunView {
                     }
                 }
             };
-            let ((), code) = futures_join(feed, exited).await;
+            let ((), (code, outlived)) = futures_join(feed, exited).await;
             let _ = this.update(cx, |this, cx| {
                 if this
                     .process
@@ -498,11 +591,20 @@ impl RunView {
                 {
                     this.process = None;
                     this.launch_task = None;
-                    log::info!("run: the program exited ({code:?})");
-                    let note = format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n");
+                    let note = if outlived {
+                        log::info!("run: what the program started is gone too");
+                        "\r\n\x1b[2m▶ what it started is gone too\x1b[0m\r\n".to_string()
+                    } else {
+                        log::info!("run: the program exited ({code:?})");
+                        format!("\r\n\x1b[2m▶ exited with code {code:?}\x1b[0m\r\n")
+                    };
                     this.client_log
                         .update(cx, |l, cx| l.feed(note.as_bytes(), cx));
-                    this.client = ClientPhase::Exited { code };
+                    this.client = if outlived {
+                        ClientPhase::Died { code }
+                    } else {
+                        ClientPhase::Exited { code }
+                    };
                 }
                 cx.notify();
             });
@@ -598,20 +700,26 @@ impl RunView {
             &self.scope,
             self.profile.as_ref().and_then(|p| p.branch.as_deref()),
         );
-        let run_label = match (&self.run, &selected) {
-            (Some(r), Some(s)) if &r.target == s => "Run again",
-            _ => "Run",
-        };
+        let run_label = logic::run_label(self.run.as_ref(), selected.as_deref(), live);
         let picker = DropdownButton::new("run-target")
             .small()
             .button(
                 Button::new("run-start")
                     .primary()
                     .small()
-                    .icon(Lucide::Play)
+                    .icon(if run_label == "Restart" {
+                        Lucide::RotateCw
+                    } else {
+                        Lucide::Play
+                    })
                     .label(match &selected {
                         Some(s) => format!("{run_label} {s}"),
                         None => "Run".into(),
+                    })
+                    .when(run_label == "Restart", |b| {
+                        b.tooltip(
+                            "It's still running: stops it (all its processes) and starts it again",
+                        )
                     })
                     .loading(self.starting)
                     .disabled(!can_run)
@@ -683,7 +791,8 @@ impl RunView {
                     .gap_2()
                     .text_sm()
                     .when(tone == Tone::Busy, |el| el.child(Spinner::new().xsmall()))
-                    .child(div().truncate().text_color(color).child(text)),
+                    .child(div().truncate().text_color(color).child(text))
+                    .children(self.render_procs_chip(cx)),
             )
             .when(two_logs, |el| {
                 el.child(
@@ -837,6 +946,11 @@ impl RunView {
         }
         if let Some(run) = &self.run {
             let live = run.phase == RunPhase::Running;
+            // The launcher exited but what it started runs on: say so, so
+            // nobody takes it for a finished run.
+            if let Some(text) = logic::launcher_exited_note(run) {
+                rows.push(note(Lucide::Info, text, theme.muted_foreground).into_any_element());
+            }
             for p in &run.ports {
                 let host = p.host;
                 let path = p.path.clone();
@@ -888,7 +1002,9 @@ impl RunView {
                     .collect();
                 let busy = matches!(
                     self.client,
-                    ClientPhase::Downloading { .. } | ClientPhase::Running
+                    ClientPhase::Downloading { .. }
+                        | ClientPhase::Running
+                        | ClientPhase::Outlived { .. }
                 );
                 rows.push(
                     h_flex()
@@ -929,10 +1045,309 @@ impl RunView {
     }
 }
 
+impl RunView {
+    /// Keep the hint in step with the log's focus, and focus a run's log
+    /// that was just started here.
+    fn sync_log_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, view)) = self.server_log.clone() else {
+            self.log_focus_subs = None;
+            return;
+        };
+        let focus = view.read(cx).focus_handle().clone();
+        if self.log_focus_subs.as_ref().is_none_or(|(i, _)| *i != id) {
+            self.log_focus_subs = Some((
+                id.clone(),
+                [
+                    cx.on_focus(&focus, window, |_, _, cx| cx.notify()),
+                    cx.on_blur(&focus, window, |_, _, cx| cx.notify()),
+                ],
+            ));
+        }
+        if self.focus_log && self.requested.as_deref() == Some(id.as_str()) {
+            self.focus_log = false;
+            if !self.showing_client_log() && self.run.as_ref().is_some_and(logic::takes_input) {
+                window.focus(&focus, cx);
+            }
+        }
+    }
+}
+
+impl RunView {
+    /// Where keys go, above the log (`None` while nothing is shown).
+    fn render_keys_hint(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let run = self.run.as_ref()?;
+        let hint = if self.showing_client_log() {
+            logic::client_keys_hint(run)
+        } else {
+            let (_, view) = self.server_log.as_ref()?;
+            let focused = view.read(cx).focus_handle().is_focused(window);
+            logic::keys_hint(run, focused)
+        };
+        let theme = cx.theme();
+        let (icon, color) = match &hint {
+            logic::KeysHint::Typing(_) => (Lucide::Keyboard, theme.primary),
+            logic::KeysHint::Click(_) => (Lucide::MousePointerClick, theme.muted_foreground),
+            logic::KeysHint::Closed(_) => (Lucide::KeyboardOff, theme.muted_foreground),
+        };
+        Some(
+            h_flex()
+                .id("run-keys-hint")
+                .flex_shrink_0()
+                .px_3()
+                .py_0p5()
+                .gap_1p5()
+                .text_xs()
+                .text_color(color)
+                .border_b_1()
+                .border_color(theme.border)
+                .when(matches!(hint, logic::KeysHint::Typing(_)), |el| {
+                    el.bg(theme.primary.opacity(0.08))
+                })
+                .child(Icon::new(icon).xsmall())
+                .child(div().truncate().child(hint.text().to_string()))
+                .into_any_element(),
+        )
+    }
+}
+
+impl RunView {
+    /// The daemon pushed a sample of a run's processes.
+    pub fn on_run_processes(&mut self, sample: RunProcesses, cx: &mut Context<Self>) {
+        if self.procs.watching.as_deref() != Some(sample.run_id.as_str()) {
+            return;
+        }
+        if !self.procs.rendered {
+            // Not drawn since the last sample: the view is hidden.
+            self.sync_watch(false, cx);
+            return;
+        }
+        self.procs.rendered = false;
+        self.procs.sample = Some(sample);
+        cx.notify();
+    }
+
+    /// Watch the run's processes while it lives on the daemon and the view
+    /// is `visible`; stop (or switch) otherwise.
+    fn sync_watch(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let backend = self.router.backend();
+        let want = logic::procs::watch_id(
+            self.run.as_ref().map(|r| (r.id.as_str(), &r.phase)),
+            visible,
+            backend.is_some(),
+        );
+        if want == self.procs.watching {
+            return;
+        }
+        let Some(b) = backend else {
+            self.procs.watching = None;
+            self.procs.sample = None;
+            return;
+        };
+        if let Some(old) = self.procs.watching.take() {
+            self.procs.sample = None;
+            send_watch(&b, old, false, cx);
+        }
+        if let Some(id) = want {
+            self.procs.rendered = true;
+            send_watch(&b, id.clone(), true, cx);
+            self.procs.watching = Some(id);
+        }
+    }
+}
+
+impl RunView {
+    /// The toolbar's "CPU 12% · 1.4 GB · 5 procs", which opens the
+    /// process panel (`None` before the first sample).
+    fn render_procs_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sample = self.procs.sample.as_ref()?;
+        let theme = cx.theme();
+        let open = self.procs.open;
+        let color = theme.primary;
+        Some(
+            h_flex()
+                .id("run-procs-chip")
+                .flex_shrink_0()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(color.opacity(if open { 0.9 } else { 0.4 }))
+                .bg(color.opacity(if open { 0.2 } else { 0.08 }))
+                .text_xs()
+                .text_color(theme.foreground)
+                .cursor_pointer()
+                .hover(move |s| s.bg(color.opacity(0.18)))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(logic::procs::chip_tooltip(open)).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.procs.open = !this.procs.open;
+                    cx.notify();
+                }))
+                .child(Icon::new(Lucide::Cpu).xsmall().text_color(color))
+                .child(logic::procs::chip_label(sample))
+                .child(
+                    Icon::new(if open {
+                        Lucide::ChevronUp
+                    } else {
+                        Lucide::ChevronDown
+                    })
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// The process panel's column widths (name takes the rest).
+const PID_W: f32 = 64.;
+const CPU_W: f32 = 56.;
+const MEM_W: f32 = 72.;
+
+impl RunView {
+    /// The open process panel, above the log: the run's processes as a
+    /// tree, then a container run's container and its processes.
+    fn render_procs_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.procs.open {
+            return None;
+        }
+        let sample = self.procs.sample.as_ref()?;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let header = h_flex()
+            .gap_2()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(muted)
+            .child(div().flex_1().min_w_0().child("Process"))
+            .child(div().w(px(PID_W)).text_right().child("PID"))
+            .child(div().w(px(CPU_W)).text_right().child("CPU"))
+            .child(div().w(px(MEM_W)).text_right().child("Memory"));
+        let mut rows: Vec<AnyElement> = vec![header.into_any_element()];
+        let mut n = 0usize;
+        let mut table = |procs: &[vibe_proto::RunProc], rows: &mut Vec<AnyElement>| {
+            for r in logic::procs::tree_rows(procs) {
+                n += 1;
+                let tip = logic::procs::command_tip(r.proc);
+                let mem_color = if r.heaviest {
+                    theme.warning
+                } else {
+                    theme.foreground
+                };
+                rows.push(
+                    h_flex()
+                        .id(("run-proc", n))
+                        .gap_2()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .when(r.heaviest, |el| el.bg(theme.warning.opacity(0.12)))
+                        .hover(|s| s.bg(theme.secondary))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .pl(px(r.depth as f32 * 14.))
+                                .truncate()
+                                .child(r.proc.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(PID_W))
+                                .text_right()
+                                .text_color(muted)
+                                .child(r.proc.pid.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(CPU_W))
+                                .text_right()
+                                .child(logic::procs::cpu_label(r.proc)),
+                        )
+                        .child(
+                            div()
+                                .w(px(MEM_W))
+                                .text_right()
+                                .text_color(mem_color)
+                                .child(logic::procs::mem_label(r.proc)),
+                        )
+                        .into_any_element(),
+                );
+            }
+        };
+        table(&sample.procs, &mut rows);
+        let note = |text: String| {
+            div()
+                .pt_1()
+                .text_xs()
+                .text_color(muted)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(c) = &sample.container {
+            rows.push(
+                div()
+                    .pt_1p5()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(logic::procs::container_label(c))
+                    .into_any_element(),
+            );
+            if c.procs.is_empty() {
+                rows.push(note(logic::procs::CONTAINER_NO_PROCS.into()));
+            } else {
+                rows.push(note(logic::procs::CONTAINER_CPU_NOTE.into()));
+                table(&c.procs, &mut rows);
+            }
+        } else if sample.procs.is_empty() {
+            rows.push(note("No processes left in the run's tree.".into()));
+        }
+        Some(
+            v_flex()
+                .id("run-procs-panel")
+                .flex_shrink_0()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .px_3()
+                .py_1p5()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+}
+
+/// `WatchRun { run_id, on }`, logging a failure.
+fn send_watch(b: &Backend, run_id: String, on: bool, cx: &mut Context<RunView>) {
+    log::debug!("run {run_id}: watch processes {on}");
+    let reply = b.request(ClientMsg::WatchRun {
+        run_id: run_id.clone(),
+        on,
+    });
+    cx.spawn(async move |_, _| {
+        if let Err(e) = reply.await {
+            log::warn!("run {run_id}: watch processes ({on}): {}", error_text(&e));
+        }
+    })
+    .detach();
+}
+
 impl Render for RunView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_log_focus(window, cx);
+        // Drawn: watch the run's processes (hidden views stop, see
+        // `on_run_processes`).
+        self.procs.rendered = true;
+        self.sync_watch(true, cx);
         let toolbar = self.render_toolbar(cx);
         let details = self.render_details(cx);
+        let keys_hint = self.render_keys_hint(window, cx);
+        let procs_panel = self.render_procs_panel(cx);
         let theme = cx.theme();
         let log: AnyElement = if self.showing_client_log() {
             self.client_log.clone().into_any_element()
@@ -953,6 +1368,8 @@ impl Render for RunView {
             .size_full()
             .child(toolbar)
             .children(details)
+            .children(procs_panel)
+            .children(keys_hint)
             .child(div().flex_1().min_h_0().child(log))
     }
 }

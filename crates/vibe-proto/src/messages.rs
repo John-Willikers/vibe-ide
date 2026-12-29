@@ -1122,6 +1122,17 @@ pub enum ClientMsg {
         name: Option<String>,
         trust: bool,
     },
+    // ---- Run processes (protocol 58) ----
+    /// Start (`on`) or stop receiving [`ServerMsg::RunProcesses`] for run
+    /// `run_id` ([`RunInfo::id`]) every few seconds: every live process of
+    /// its tree (orphans whose parent exited included) and, for a
+    /// container run, its container. The daemon samples only while some
+    /// connection watches; disconnecting stops it too. Replies `Ok` (an
+    /// unknown or finished run is sampled as empty).
+    WatchRun {
+        run_id: String,
+        on: bool,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1520,6 +1531,9 @@ pub enum ServerMsg {
         repo: String,
         line: String,
     },
+    /// A sample of a run's processes, pushed every few seconds while the
+    /// connection watches the run ([`ClientMsg::WatchRun`], protocol 58).
+    RunProcesses(Box<RunProcesses>),
 }
 
 /// One repo in [`ServerMsg::GithubRepos`].
@@ -1962,6 +1976,65 @@ pub struct ContainerStat {
     pub mem: u64,
     /// Its memory limit (the host's memory when it has none), bytes.
     pub mem_limit: u64,
+}
+
+/// A sample of a run's processes ([`ServerMsg::RunProcesses`]). CPU is in
+/// basis points of the whole machine, like [`SystemStats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunProcesses {
+    /// The run ([`RunInfo::id`]).
+    pub run_id: String,
+    /// When it was sampled (unix milliseconds).
+    pub sampled_at: u64,
+    /// Totals: [`Self::procs`] plus the container's.
+    pub cpu_bp: u32,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    /// How many processes: [`Self::procs`] plus the container's (its
+    /// [`RunContainer::procs`], or 1 when they couldn't be listed).
+    pub count: u32,
+    /// The live processes of the run's tree on the daemon's host, by pid.
+    /// For a container run that's the launcher and the `docker` client.
+    pub procs: Vec<RunProc>,
+    /// A container run's container, once it's up.
+    pub container: Option<RunContainer>,
+}
+
+/// One process of a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunProc {
+    pub pid: u32,
+    /// Its parent's pid (possibly not one of the run's: an orphan's
+    /// parent is gone, the run's root's is the daemon).
+    pub parent: Option<u32>,
+    pub name: String,
+    /// Its command line, arguments joined by spaces, truncated to
+    /// [`RUN_PROC_COMMAND_MAX`] bytes (with a trailing `…`).
+    pub command: String,
+    pub cpu_bp: u32,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    /// Unix seconds (0 when unknown).
+    pub started_at: u64,
+}
+
+/// The longest [`RunProc::command`], in bytes.
+pub const RUN_PROC_COMMAND_MAX: usize = 1024;
+
+/// A container run's container (`docker stats`, `docker top`), sampled on
+/// a slower cadence than the host processes (a few seconds old at most).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunContainer {
+    pub name: String,
+    pub cpu_bp: u32,
+    /// The container's memory use (its cgroup's), bytes.
+    pub mem: u64,
+    /// Its memory limit (the host's memory when it has none), bytes.
+    pub mem_limit: u64,
+    /// Its processes (`docker top`; pids as Docker reports them). Their
+    /// CPU is `ps`'s average over each process's life, not a live
+    /// figure. Empty when they couldn't be listed.
+    pub procs: Vec<RunProc>,
 }
 
 /// The plan of a session started from GitHub issues, built from them: the
@@ -3364,6 +3437,38 @@ pub struct RunInfo {
     pub started_at: i64,
     /// Why it failed when the log can't say (e.g. an artifact is missing).
     pub note: Option<String>,
+    /// Set once the run's launcher (`vibed run-launch`, or a container
+    /// run's `docker run` client) exited while the program it started runs
+    /// on: the run stays [`RunPhase::Running`] until that is gone too.
+    /// Kept after the run ends.
+    #[serde(default)]
+    pub launcher_exit: Option<LauncherExit>,
+    /// How the run ended; `None` while it runs.
+    #[serde(default)]
+    pub ended: Option<RunEnd>,
+}
+
+/// A run's launcher exited before the program it started (see
+/// [`RunInfo::launcher_exit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherExit {
+    /// Its exit code (`None`: killed by a signal).
+    pub code: Option<i32>,
+}
+
+/// How a run ended (see [`RunInfo::ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunEnd {
+    /// A user stopped it (or replaced it, or its session ended).
+    Stopped,
+    /// It finished on its own: its launcher exited 0, taking everything it
+    /// started with it.
+    Exited { code: Option<i32> },
+    /// It went away on its own otherwise: a failing exit code, killed by a
+    /// signal (`None`), or the program died after outliving its launcher
+    /// ([`RunInfo::launcher_exit`]; the code is then the launcher's, the
+    /// program's own is unknown).
+    Died { code: Option<i32> },
 }
 
 /// A setup terminal (see [`ClientMsg::RunSetupAction`]).
