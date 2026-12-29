@@ -629,6 +629,48 @@ fn refuses_paths_escaping_the_plugin_folder() {
 }
 
 #[test]
+fn worktree_clone_lists_cache_folders() {
+    assert!(
+        load_str(&minimal("a"))
+            .unwrap()
+            .manifest
+            .worktree_clone
+            .is_empty()
+    );
+    let p = load_str(&format!(
+        "{}worktree_clone = ['Library', '.godot', 'Assets/Cache']\n",
+        minimal("a")
+    ))
+    .unwrap();
+    assert_eq!(
+        p.manifest.worktree_clone,
+        ["Library", ".godot", "Assets/Cache"]
+    );
+    // The folders don't have to exist anywhere at load time.
+}
+
+#[test]
+fn refuses_bad_worktree_clone_paths() {
+    let with = |list: &str| format!("{}worktree_clone = [{list}]\n", minimal("a"));
+    expect_err(&with("'../Library'"), "invalid", "must not use '..'");
+    expect_err(&with("'Library/../..'"), "invalid", "must not use '..'");
+    expect_err(&with("'/var/cache'"), "invalid", "must be relative");
+    expect_err(&with("'C:\\\\Library'"), "invalid", "must be relative");
+    expect_err(&with("''"), "invalid", "is empty");
+    expect_err(&with("'.'"), "invalid", "project root");
+    expect_err(&with("'./'"), "invalid", "project root");
+    expect_err(&with("'.git'"), "invalid", "inside .git");
+    expect_err(&with("'.git/lfs'"), "invalid", "inside .git");
+    expect_err(&with("'Library', './Library/'"), "invalid", "twice");
+    expect_err(&with("1"), "syntax", "worktree_clone");
+    expect_err(
+        &format!("{}worktree_clone = 'Library'\n", minimal("a")),
+        "syntax",
+        "worktree_clone",
+    );
+}
+
+#[test]
 fn claude_plugin_must_be_a_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = plugin_dir(

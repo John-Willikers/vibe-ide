@@ -208,6 +208,10 @@ homepage = "https://github.com/..."
 # of projects that enable the plugin.
 claude_plugin = "claude"
 
+# Git-ignored cache folders, relative to the project root, that new session
+# worktrees get as block clones of the main checkout's (see below).
+worktree_clone = ["Library"]
+
 # Which projects it suits; drives the "enable for this project?" hint.
 [detect]
 files = ["ProjectSettings/ProjectVersion.txt"]
@@ -236,7 +240,7 @@ command = "my-agent"
 > `[[array]]` header belongs to that table. `claude_plugin = "claude"` placed
 > after `[[requires]]` becomes a key of the requirement, which is then
 > refused as unknown. Keep `schema`, `name`, `version`, `description`,
-> `homepage` and `claude_plugin` above the first header.
+> `homepage`, `claude_plugin` and `worktree_clone` above the first header.
 
 ### Rules
 
@@ -252,7 +256,9 @@ The loader refuses a manifest (and says why, naming the file) when:
   plugin name is a folder name, so it must be safe as one on every OS;
 - a **path** is absolute (`/x`, `\x`, `C:\x`), uses `..`, or is empty.
   `claude_plugin` must also exist as a folder inside the plugin folder, and
-  may not lead out of it through a symlink;
+  may not lead out of it through a symlink. A `worktree_clone` path also
+  may not be the project root itself (`.`), be inside `.git`, or be listed
+  twice;
 - `version` is empty, or two requirements/run modules share a name;
 - a requirement's `action` is empty, longer than 40 characters or not one
   line, or its `after` names an unknown id or itself, or requirements
