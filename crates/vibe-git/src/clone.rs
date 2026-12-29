@@ -24,10 +24,14 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// [`clone_file`], then give `dst` `src`'s modification and access
-/// times, as a checkout that only differs in inodes would have.
+/// times, as a checkout that only differs in inodes would have. The
+/// times (and the returned metadata) come from `src` as it was *after*
+/// the clone: an edit to `src` before or during the clone then shows as
+/// a newer mtime than the one a caller saw earlier (say, in an index),
+/// so the clone can't pass for an unchanged copy of the old content.
 pub fn clone_file_with_times(src: &Path, dst: &Path) -> io::Result<fs::Metadata> {
-    let meta = fs::metadata(src)?;
     clone_file(src, dst)?;
+    let meta = fs::metadata(src)?;
     let times = fs::FileTimes::new()
         .set_modified(meta.modified()?)
         .set_accessed(meta.accessed()?);

@@ -2515,7 +2515,6 @@ fn idle_runtime(id: &str, ring_capacity: usize) -> Result<Arc<Runtime>> {
     )
 }
 
-/// What `end` says about a branch cleanup kept.
 /// Where session `id`'s worktree of the project at `repo` goes:
 /// `<repo's parent>/.vibe-worktrees/<project>/<id>` when `next_to(repo,
 /// that folder)` says so (vibed: the project is on another volume than
@@ -2554,6 +2553,7 @@ fn remove_empty_worktree_dirs(worktree: &Path) {
     }
 }
 
+/// What `end` says about a branch cleanup kept.
 fn kept_note(branch: &str) -> String {
     format!("Kept branch {branch}: it has commits that aren't merged.")
 }
