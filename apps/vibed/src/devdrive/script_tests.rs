@@ -308,6 +308,93 @@ fn outcome_without_a_result_file_uses_the_exit() {
     assert!(msg.contains("declined"), "{msg}");
 }
 
+#[test]
+fn outcome_reads_the_result_file() {
+    let run = || RunOutput {
+        code: Some(0),
+        log: vec!["Done".into()],
+        ..Default::default()
+    };
+    let spec = crate::devdrive::normalized(&spec_x());
+    let made = outcome(
+        &spec,
+        Some("{\"ok\":true,\"step\":\"verify\",\"task\":\"\\\\Vibe\\\\Attach Dev Drive X\"}"),
+        run(),
+    )
+    .unwrap();
+    assert_eq!(made.root, "X:\\");
+    assert_eq!(made.reattach_task, "\\Vibe\\Attach Dev Drive X");
+    assert_eq!(made.log, ["Done"]);
+    // A garbled result file is an error that quotes it.
+    let (code, msg) = outcome(&spec, Some("not json"), run()).unwrap_err();
+    assert_eq!(code, ErrorCode::Io);
+    assert!(msg.contains("not json"), "{msg}");
+}
+
+#[test]
+fn user_values_never_leave_their_quotes() {
+    // A label and path that would run code if pasted into the script raw.
+    let spec = DevDriveSpec {
+        vhdx_path: "E:\\it's $(Remove-Item C:\\ -Recurse)\\d.vhdx".into(),
+        size_gb: 50,
+        letter: 'Z',
+        label: "x'; Remove-Item C:\\ -Recurse; '".into(),
+    };
+    let s = create_script(&spec, &paths("C:\\T"));
+    assert_eq!(ps_var(&s, "label"), spec.label);
+    assert_eq!(ps_var(&s, "vhdx"), spec.vhdx_path);
+    // User values only go in the header's variables; the fixed body after
+    // them refers to those variables.
+    let split = s.find("$step = 'start'").unwrap();
+    let (header, body) = s.split_at(split);
+    assert!(!body.contains("Remove-Item C:\\ -Recurse"));
+    // In the header, outside the single-quoted literals, nothing is left.
+    let mut outside = String::new();
+    let mut rest = header;
+    while let Some(i) = rest.find('\'') {
+        outside.push_str(&rest[..i]);
+        let (_, after) = ps_unquote(&rest[i..]);
+        rest = after;
+    }
+    outside.push_str(rest);
+    assert!(!outside.contains("Remove-Item C:"), "{outside}");
+}
+
+#[test]
+fn sizes_go_to_diskpart_in_mb() {
+    let mut spec = spec_x();
+    for (gb, mb) in [
+        (50, 51_200),
+        (120, 122_880),
+        (vibe_proto::DEV_DRIVE_MAX_GB, 67_108_864),
+    ] {
+        spec.size_gb = gb;
+        let s = create_script(&spec, &paths("C:\\T"));
+        assert!(
+            s.contains(&format!("maximum={mb} type=expandable")),
+            "{gb} GB"
+        );
+        assert!(s.starts_with(&format!("# Made by Vibe IDE: a {gb}GB growable VHDX")));
+    }
+}
+
+#[test]
+fn every_step_of_the_script_has_a_title() {
+    use super::script::{STEPS, step_title};
+    let s = create_script(&bobs_spec(), &paths("C:\\T"));
+    let ids: Vec<&str> = s
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("$step = '"))
+        .filter_map(|l| l.strip_suffix('\''))
+        .filter(|id| *id != "start")
+        .collect();
+    let known: Vec<&str> = STEPS.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, known, "the script's steps, in order");
+    for id in ids {
+        assert_ne!(step_title(id), id);
+    }
+}
+
 #[cfg(unix)]
 mod unix_runs {
     use std::process::Command;
