@@ -19,7 +19,11 @@
 //! A connection can also watch one run
 //! ([`ClientMsg::WatchRun`](vibe_proto::ClientMsg::WatchRun),
 //! [`SysStats::watch_run`]): each sample then also lists that run's
-//! processes ([`run`]), the pids its terminal's process tree has.
+//! processes ([`run`]), the pids its terminal's process tree has. A
+//! container run's container isn't in that tree: the Docker thread also
+//! lists its processes (`docker top`), and its sample carries them with
+//! the container's `docker stats` figures. Watching only host runs
+//! doesn't call Docker.
 
 mod run;
 
@@ -35,8 +39,8 @@ use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateK
 use tokio::sync::watch;
 use vibe_core::sessions::ENV_SESSION_ID;
 use vibe_proto::{
-    ContainerStat, DiskStats, HostStats, ProcGroup, ProcGroupKind, ProcStat, RunProcesses,
-    SystemStats,
+    ContainerStat, DiskStats, HostStats, ProcGroup, ProcGroupKind, ProcStat, RunContainer, RunProc,
+    RunProcesses, SystemStats,
 };
 
 /// How often a watched daemon samples.
@@ -60,6 +64,9 @@ pub(crate) trait Source: Send + Sync {
     fn disk_path(&self) -> PathBuf;
     /// Run `run_id`'s processes and container (`None`: no such run).
     fn run_target(&self, run_id: &str) -> Option<RunTarget>;
+    /// `docker top <container> -o` [`run::TOP_FORMAT`] output (`None`:
+    /// Docker is missing or fails). Blocking.
+    fn docker_top(&self, container: &str) -> Option<String>;
 }
 
 /// The daemon's sampler (see the module docs).
@@ -72,6 +79,8 @@ struct Inner {
     wake: Condvar,
     tx: watch::Sender<Option<Arc<SystemStats>>>,
     containers: Mutex<Vec<ContainerStat>>,
+    /// The processes of watched runs' containers, by container name.
+    tops: Mutex<HashMap<String, Vec<RunProc>>>,
     /// Host memory and cores of the last sample (to read `docker stats`).
     machine: Mutex<(u64, u32)>,
     source: Box<dyn Source>,
@@ -145,6 +154,7 @@ impl SysStats {
                 wake: Condvar::new(),
                 tx: watch::Sender::new(None),
                 containers: Mutex::new(Vec::new()),
+                tops: Mutex::new(HashMap::new()),
                 machine: Mutex::new((0, 1)),
                 source,
                 started: Once::new(),
@@ -227,6 +237,22 @@ impl Inner {
         lock(&self.watchers).system > 0
     }
 
+    /// Container `name`'s latest figures (`None`: not running, or not
+    /// seen yet).
+    fn run_container(&self, name: &str) -> Option<RunContainer> {
+        let c = lock(&self.containers)
+            .iter()
+            .find(|c| c.name == name)
+            .cloned()?;
+        Some(RunContainer {
+            procs: lock(&self.tops).get(name).cloned().unwrap_or_default(),
+            name: c.name,
+            cpu_bp: c.cpu_bp,
+            mem: c.mem,
+            mem_limit: c.mem_limit,
+        })
+    }
+
     /// The watched runs and their channels.
     fn watched_runs(&self) -> Vec<(String, watch::Sender<Option<Arc<RunProcesses>>>)> {
         lock(&self.watchers)
@@ -272,13 +298,17 @@ fn sample_loop(weak: Weak<Inner>) {
         s.learn_commands(targets.iter().flatten());
         let at = now_ms();
         for ((id, tx), target) in runs.iter().zip(&targets) {
+            let container = target
+                .as_ref()
+                .and_then(|t| t.container.as_deref())
+                .and_then(|name| inner.run_container(name));
             let sample = run::sample(
                 &s.sys,
                 s.cores(),
                 &s.commands,
                 id,
                 target.as_ref(),
-                None,
+                container,
                 at,
             );
             tx.send_replace(Some(Arc::new(sample)));
@@ -293,6 +323,7 @@ fn docker_loop(weak: Weak<Inner>) {
         let Some(inner) = weak.upgrade() else { return };
         if !inner.watched() {
             lock(&inner.containers).clear();
+            lock(&inner.tops).clear();
             if !inner.wait_watched() {
                 continue;
             }
@@ -304,13 +335,38 @@ fn docker_loop(weak: Weak<Inner>) {
             std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
             continue;
         }
+        // The containers of the watched runs that have one.
+        let watched: Vec<String> = inner
+            .watched_runs()
+            .iter()
+            .filter_map(|(id, _)| inner.source.run_target(id)?.container)
+            .collect();
+        if !inner.system_watched() && watched.is_empty() {
+            // Only host runs are watched: no need for Docker.
+            lock(&inner.containers).clear();
+            lock(&inner.tops).clear();
+            drop(inner);
+            std::thread::sleep(DOCKER_EVERY);
+            continue;
+        }
         let found = inner.source.docker_stats().map(|(ps, stats)| {
             containers(&ps, &stats, cores, mem_total, |id| {
                 inner.source.session_label(id)
             })
         });
+        let found = found.unwrap_or_default();
+        let tops: HashMap<String, Vec<RunProc>> = watched
+            .into_iter()
+            // Only a running container has processes to list.
+            .filter(|name| found.iter().any(|c| &c.name == name))
+            .filter_map(|name| {
+                let out = inner.source.docker_top(&name)?;
+                Some((name, run::parse_top(&out, cores, now_ms() / 1000)))
+            })
+            .collect();
         if inner.watched() {
-            *lock(&inner.containers) = found.unwrap_or_default();
+            *lock(&inner.containers) = found;
+            *lock(&inner.tops) = tops;
         }
         drop(inner);
         std::thread::sleep(DOCKER_EVERY);
@@ -710,6 +766,10 @@ impl Source for ServerSource {
     fn run_target(&self, run_id: &str) -> Option<RunTarget> {
         self.runs.run_target(run_id)
     }
+
+    fn docker_top(&self, container: &str) -> Option<String> {
+        self.runs.container_top(container, run::TOP_FORMAT)
+    }
 }
 
 #[cfg(test)]
@@ -860,10 +920,12 @@ not json
         assert!(containers("", "", 4, 1, |_| None).is_empty());
     }
 
-    /// No sessions, no Docker; run `"r"` is `run`'s pids.
+    /// No sessions; run `"r"` is `run`'s pids. With `docker`, run `"c"`
+    /// is container `vibe-run-c`, running one process.
     #[derive(Default)]
     struct Fake {
         run: Arc<Mutex<Vec<u32>>>,
+        docker: bool,
     }
 
     impl Source for Fake {
@@ -871,17 +933,66 @@ not json
             None
         }
         fn docker_stats(&self) -> Option<(String, String)> {
-            None
+            self.docker.then(|| {
+                (
+                    r#"{"ID":"0123456789ab","Labels":"vibe.run.session=c","Names":"vibe-run-c"}"#
+                        .to_string(),
+                    r#"{"CPUPerc":"10.00%","ID":"0123456789ab","MemUsage":"1MiB / 2MiB","Name":"vibe-run-c"}"#
+                        .to_string(),
+                )
+            })
         }
         fn disk_path(&self) -> PathBuf {
             std::env::temp_dir()
         }
         fn run_target(&self, run_id: &str) -> Option<RunTarget> {
-            (run_id == "r").then(|| RunTarget {
-                pids: lock(&self.run).clone(),
-                container: None,
+            match run_id {
+                "r" => Some(RunTarget {
+                    pids: lock(&self.run).clone(),
+                    container: None,
+                }),
+                "c" if self.docker => Some(RunTarget {
+                    pids: Vec::new(),
+                    container: Some("vibe-run-c".into()),
+                }),
+                _ => None,
+            }
+        }
+        fn docker_top(&self, container: &str) -> Option<String> {
+            (self.docker && container == "vibe-run-c").then(|| {
+                "PID PPID RSS %CPU ELAPSED COMMAND\n42 41 1024 10.0 5 node server.js\n".to_string()
             })
         }
+    }
+
+    /// A container run's sample carries its container's `docker stats`
+    /// figures and `docker top` processes (once the Docker thread had a
+    /// pass).
+    #[test]
+    fn samples_a_watched_container_run() {
+        let stats = SysStats::new(Box::new(Fake {
+            docker: true,
+            ..Fake::default()
+        }));
+        let mut w = stats.watch_run("c");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let c = loop {
+            let s = next(&mut w.rx);
+            if let Some(c) = s.container.clone() {
+                assert_eq!(s.count, 1);
+                assert_eq!(s.rss, 1 << 20);
+                break c;
+            }
+            assert!(std::time::Instant::now() < deadline, "no container");
+        };
+        assert_eq!(
+            (c.name.as_str(), c.mem, c.mem_limit),
+            ("vibe-run-c", 1 << 20, 2 << 20)
+        );
+        assert!(c.cpu_bp > 0);
+        assert_eq!(c.procs.len(), 1);
+        assert_eq!((c.procs[0].pid, c.procs[0].name.as_str()), (42, "node"));
+        assert_eq!(c.procs[0].command, "node server.js");
     }
 
     fn next<T: Clone>(rx: &mut watch::Receiver<Option<Arc<T>>>) -> Arc<T> {
@@ -952,6 +1063,79 @@ not json
         let seen = rx.borrow().clone().map(|s| s.sampled_at);
         std::thread::sleep(SAMPLE_EVERY * 2);
         assert_eq!(rx.borrow().clone().map(|s| s.sampled_at), seen);
+    }
+
+    #[test]
+    fn parses_docker_top() {
+        let out = "PID                 PPID                RSS                 %CPU                ELAPSED             COMMAND
+3014188             3014164             4                   0.0                 0                   sleep 30
+3014200             3014188             2048                150.0               90                  /usr/local/bin/node  server.js --port 3000
+garbage
+";
+        let procs = run::parse_top(out, 4, 1_000);
+        assert_eq!(
+            procs,
+            vec![
+                RunProc {
+                    pid: 3014188,
+                    parent: Some(3014164),
+                    name: "sleep".into(),
+                    command: "sleep 30".into(),
+                    cpu_bp: 0,
+                    rss: 4096,
+                    started_at: 1_000,
+                },
+                RunProc {
+                    pid: 3014200,
+                    parent: Some(3014188),
+                    name: "node".into(),
+                    command: "/usr/local/bin/node  server.js --port 3000".into(),
+                    cpu_bp: 3750,
+                    rss: 2 << 20,
+                    started_at: 910,
+                },
+            ]
+        );
+        assert!(run::parse_top("", 1, 0).is_empty());
+    }
+
+    /// A container counts in the totals: its memory and CPU, and its
+    /// processes (or itself when they couldn't be listed).
+    #[test]
+    fn totals_include_the_container() {
+        let proc = |pid, cpu_bp, rss| RunProc {
+            pid,
+            cpu_bp,
+            rss,
+            ..RunProc::default()
+        };
+        let container = RunContainer {
+            name: "vibe-run-s".into(),
+            cpu_bp: 100,
+            mem: 1000,
+            mem_limit: 5000,
+            procs: Vec::new(),
+        };
+        let s = run::totals(
+            "r".into(),
+            7,
+            vec![proc(1, 10, 5), proc(2, 20, 6)],
+            Some(container.clone()),
+        );
+        assert_eq!((s.cpu_bp, s.rss, s.count), (130, 1011, 3));
+        let with_procs = RunContainer {
+            procs: vec![proc(9, 0, 0), proc(10, 0, 0)],
+            ..container
+        };
+        let s = run::totals("r".into(), 7, Vec::new(), Some(with_procs));
+        assert_eq!((s.cpu_bp, s.rss, s.count), (100, 1000, 2));
+        let s = run::totals(
+            "r".into(),
+            7,
+            vec![proc(1, 9000, 0), proc(2, 9000, 0)],
+            None,
+        );
+        assert_eq!(s.cpu_bp, 10_000);
     }
 
     #[test]

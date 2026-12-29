@@ -790,6 +790,21 @@ impl Runs {
         Some(crate::sysstats::RunTarget { pids, container })
     }
 
+    /// `docker top <container> -o <format>`: a Run container's processes
+    /// (`None`: not one of the runs' containers, or Docker is missing or
+    /// fails). Blocking.
+    pub(crate) fn container_top(&self, container: &str, format: &str) -> Option<String> {
+        let ours = self
+            .table()
+            .values()
+            .any(|e| e.container() == Some(container));
+        if !ours {
+            return None;
+        }
+        let docker = self.docker().ok()?;
+        docker_output(&docker, &["top", container, "-o", format])
+    }
+
     /// Every run (sessions' and projects').
     pub fn list(&self) -> Vec<RunInfo> {
         self.table().values().map(|e| e.info.clone()).collect()

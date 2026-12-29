@@ -142,3 +142,39 @@ pub(crate) fn totals(
         container,
     }
 }
+
+/// The `ps` columns asked of `docker top`: pid, parent, resident KiB, CPU
+/// % (of one core, over the process's life), seconds since it started,
+/// and its command line (last: it has spaces).
+pub(crate) const TOP_FORMAT: &str = "pid,ppid,rss,pcpu,etimes,args";
+
+/// A container's processes from `docker top <c> -o` [`TOP_FORMAT`] output
+/// (a header line, then one line per process). `now`: unix seconds, to
+/// turn ages into start times. Lines that don't parse are skipped.
+pub(crate) fn parse_top(out: &str, cores: u32, now: u64) -> Vec<RunProc> {
+    out.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut rest = line.trim_start();
+            let mut cols = [""; 5];
+            for col in &mut cols {
+                let end = rest.find(char::is_whitespace)?;
+                *col = &rest[..end];
+                rest = rest[end..].trim_start();
+            }
+            let [pid, ppid, rss, pcpu, age] = cols;
+            let command = rest.trim_end();
+            let first = command.split_whitespace().next().unwrap_or_default();
+            let name = first.rsplit('/').next().unwrap_or(first);
+            Some(RunProc {
+                pid: pid.parse().ok()?,
+                parent: ppid.parse().ok().filter(|&p| p != 0),
+                name: name.to_string(),
+                command: truncate_command(command.to_string()),
+                cpu_bp: pcpu.parse::<f32>().map_or(0, |c| cpu_bp(c, cores)),
+                rss: rss.parse::<u64>().map_or(0, |kib| kib * 1024),
+                started_at: age.parse::<u64>().map_or(0, |age| now.saturating_sub(age)),
+            })
+        })
+        .collect()
+}
