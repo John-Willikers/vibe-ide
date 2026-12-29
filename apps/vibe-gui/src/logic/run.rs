@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vibe_proto::{RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope};
+use vibe_proto::{RunEnd, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope};
 
 /// Lines of the log quoted by **Send to agent**.
 pub const AGENT_TAIL_LINES: usize = 60;
@@ -38,6 +38,20 @@ pub fn status(run: Option<&RunInfo>, client: &ClientPhase) -> (String, Tone) {
         return ("Not running".into(), Tone::Muted);
     };
     let t = &run.target;
+    // The launcher went away but the program it started runs on (the
+    // daemon keeps the run Running until its whole tree is gone).
+    if run.phase == RunPhase::Running
+        && run.run_on != RunPlace::Client
+        && let Some(le) = run.launcher_exit
+    {
+        return (
+            format!("{t} is still running (its launcher {})", exited(le.code)),
+            Tone::Good,
+        );
+    }
+    if let Some(text) = died(run) {
+        return (text, Tone::Bad);
+    }
     match (&run.phase, run.run_on) {
         (RunPhase::Running, RunPlace::Server) => {
             let waiting = run.ports.iter().any(|p| !p.ready);
@@ -85,6 +99,39 @@ pub fn status(run: Option<&RunInfo>, client: &ClientPhase) -> (String, Tone) {
     }
 }
 
+/// "exited with code X" / "was killed" (no code: a signal).
+fn exited(code: Option<i32>) -> String {
+    match code {
+        Some(c) => format!("exited with code {c}"),
+        None => "was killed".into(),
+    }
+}
+
+/// The status line of a run that died on its own, when the phase alone
+/// would say it wrong: the program outlived its launcher and then went
+/// away (even after the launcher's exit 0, which would read "finished"),
+/// or it was killed by a signal. A plain failing exit code stays "failed
+/// (exit code X)".
+fn died(run: &RunInfo) -> Option<String> {
+    let t = &run.target;
+    if matches!(run.phase, RunPhase::Running | RunPhase::Ready) {
+        return None;
+    }
+    let Some(RunEnd::Died { code }) = run.ended else {
+        return None;
+    };
+    if let Some(le) = run.launcher_exit {
+        return Some(format!(
+            "{t} died (its launcher had already {})",
+            exited(le.code)
+        ));
+    }
+    match (code, &run.note) {
+        (None, None) => Some(format!("{t} died (killed)")),
+        _ => None,
+    }
+}
+
 fn percent(done: u64, total: u64) -> String {
     if total == 0 {
         return "0%".into();
@@ -92,7 +139,9 @@ fn percent(done: u64, total: u64) -> String {
     format!("{}%", done.saturating_mul(100) / total)
 }
 
-/// Whether the run is still going (server side or here).
+/// Whether the run is still going (server side or here). The daemon keeps
+/// a run Running while anything of its process tree lives, even after its
+/// launcher exited, so that counts as live too.
 pub fn is_live(run: Option<&RunInfo>, client: &ClientPhase) -> bool {
     match run.map(|r| &r.phase) {
         Some(RunPhase::Running) => true,
@@ -305,6 +354,7 @@ pub fn url(local_port: u16, path: &str) -> String {
 /// how it ended, and the end of its output.
 pub fn agent_message(run: &RunInfo, log: &str) -> String {
     let how = match &run.phase {
+        _ if died(run).is_some() => "died".to_string(),
         RunPhase::Failed { code: Some(c) } => format!("failed with exit code {c}"),
         RunPhase::Failed { code: None } => "failed".to_string(),
         RunPhase::Running => "is running".to_string(),
@@ -531,7 +581,7 @@ pub fn add_target_prompt(profile: &RunProfileInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibe_proto::{RunArtifact, RunModuleInfo, RunPort, RunScope, RunTargetInfo};
+    use vibe_proto::{LauncherExit, RunArtifact, RunModuleInfo, RunPort, RunScope, RunTargetInfo};
 
     fn run(phase: RunPhase, on: RunPlace) -> RunInfo {
         RunInfo {
@@ -618,6 +668,91 @@ mod tests {
         assert_eq!(
             status(Some(&c), &ClientPhase::Exited { code: Some(1) }).1,
             Tone::Bad
+        );
+    }
+
+    #[test]
+    fn a_program_outliving_its_launcher_is_still_running() {
+        let mut r = run(RunPhase::Running, RunPlace::Host);
+        r.target = "dev".into();
+        r.launcher_exit = Some(LauncherExit { code: Some(0) });
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            (
+                "dev is still running (its launcher exited with code 0)".into(),
+                Tone::Good
+            )
+        );
+        assert!(is_live(Some(&r), &ClientPhase::Idle));
+        assert!(takes_input(&r));
+        r.launcher_exit = Some(LauncherExit { code: None });
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle).0,
+            "dev is still running (its launcher was killed)"
+        );
+    }
+
+    #[test]
+    fn died_is_neither_stopped_nor_finished() {
+        let ended = |phase, end, launcher: Option<i32>| {
+            let mut r = run(phase, RunPlace::Host);
+            r.ended = Some(end);
+            r.launcher_exit = launcher.map(|code| LauncherExit { code: Some(code) });
+            r
+        };
+        // The launcher exited 0, then the program it left died: not "finished".
+        let r = ended(RunPhase::Succeeded, RunEnd::Died { code: Some(0) }, Some(0));
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            (
+                "web died (its launcher had already exited with code 0)".into(),
+                Tone::Bad
+            )
+        );
+        assert!(!is_live(Some(&r), &ClientPhase::Idle));
+        assert!(!takes_input(&r));
+        assert!(agent_message(&r, "").contains("and it died."));
+        let r = ended(
+            RunPhase::Failed { code: Some(3) },
+            RunEnd::Died { code: Some(3) },
+            Some(3),
+        );
+        assert_eq!(status(Some(&r), &ClientPhase::Idle).1, Tone::Bad);
+        assert!(
+            status(Some(&r), &ClientPhase::Idle)
+                .0
+                .starts_with("web died")
+        );
+        // Killed by a signal.
+        let r = ended(
+            RunPhase::Failed { code: None },
+            RunEnd::Died { code: None },
+            None,
+        );
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            ("web died (killed)".into(), Tone::Bad)
+        );
+        // A failing exit code still reads as a failure.
+        let r = ended(
+            RunPhase::Failed { code: Some(2) },
+            RunEnd::Died { code: Some(2) },
+            None,
+        );
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            ("web failed (exit code 2)".into(), Tone::Bad)
+        );
+        // Stopped and finished keep their words.
+        let r = ended(RunPhase::Stopped, RunEnd::Stopped, Some(0));
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            ("web was stopped".into(), Tone::Muted)
+        );
+        let r = ended(RunPhase::Succeeded, RunEnd::Exited { code: Some(0) }, None);
+        assert_eq!(
+            status(Some(&r), &ClientPhase::Idle),
+            ("web finished".into(), Tone::Muted)
         );
     }
 
