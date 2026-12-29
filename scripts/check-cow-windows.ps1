@@ -207,6 +207,85 @@ function Volume-Key([string]$path) {
     if ($vol) { $vol } else { [pscustomobject]@{ Name = $root; DeviceID = $root; FileSystem = '?' } }
 }
 
+function Check-Volume([string]$dir, [string]$what, [bool]$mustClone) {
+    # The volume of $dir: filesystem, Dev Drive state, and a live clone in $dir.
+    $vol = Volume-Key $dir
+    $letter = [IO.Path]::GetPathRoot($dir).TrimEnd('\')
+    Section "Volume $($vol.Name) ($what)"
+    Info "$($vol.DeviceID)"
+    $fs = $vol.FileSystem
+    if ($letter -match '^[A-Za-z]:$') {
+        $gv = Get-Volume -DriveLetter $letter[0] -ErrorAction SilentlyContinue
+        if ($gv) {
+            $fs = $gv.FileSystem
+            Info ("label '{0}', {1} free of {2}, health {3}" -f $gv.FileSystemLabel,
+                (MiB $gv.SizeRemaining), (MiB $gv.Size), $gv.HealthStatus)
+        }
+    }
+    if ($fs -eq 'ReFS') { Pass "filesystem is ReFS" }
+    elseif ($mustClone) { Fail "filesystem is '$fs', not ReFS: no block cloning here" }
+    else { Warn "filesystem is '$fs', not ReFS: worktrees of projects made here won't clone"; return }
+    Info ("cluster size {0} bytes" -f [VibeCow]::ClusterSize($vol.Name))
+
+    $admin = '(needs an admin PowerShell; the live clone test below doesn''t)'
+    $vi = (& fsutil fsinfo volumeinfo $letter 2>&1) -join "`n"
+    if ($vi -match 'Block Refcounting') { Pass 'volume reports "Supports Block Refcounting" (block cloning)' }
+    elseif ($vi -match 'Access is denied') { Info "fsutil volumeinfo: access denied $admin" }
+    else { Warn 'fsutil volumeinfo does not list "Block Refcounting"'; Info $vi }
+    $ri = (& fsutil fsinfo refsinfo $letter 2>&1) | Select-String -Pattern 'REFS Version'
+    if ($ri) { Info ($ri.Line.Trim()) }
+
+    $dd = (& fsutil devdrv query $letter 2>&1) -join "`n"
+    if ($dd -match 'Access is denied') { Info "fsutil devdrv query: access denied $admin" }
+    else {
+        Info 'fsutil devdrv query:'
+        $dd.Split("`n") | Where-Object { $_.Trim() } | ForEach-Object { Info "  $($_.Trim())" }
+        if ($dd -match 'not a developer volume|is not a dev') { Warn 'not a Dev Drive (cloning still works on plain ReFS)' }
+        elseif ($dd -match 'untrusted|not trusted') { Warn 'Dev Drive is untrusted: Defender scans it in full (slower), cloning unaffected' }
+        elseif ($dd -match 'trusted') { Pass 'trusted Dev Drive' }
+    }
+
+    Write-Host "  Live clone test in $dir ($TestMiB MiB, 4 clones)"
+    $root = $dir
+
+    $scratch = Join-Path $root ('.vibe-cow-check-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    try {
+        $src = Join-Path $scratch 'source.bin'
+        $buf = New-Object byte[] (1MB)
+        $rng = New-Object Random
+        $fsw = [IO.File]::Create($src)
+        try {
+            for ($i = 0; $i -lt $TestMiB; $i++) { $rng.NextBytes($buf); $fsw.Write($buf, 0, $buf.Length) }
+            $fsw.Flush($true)
+        } finally { $fsw.Dispose() }
+        $before = [VibeCow]::FreeBytes($scratch)
+        $clonedOk = $true
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($n in 1..4) {
+            try { [VibeCow]::Clone($src, (Join-Path $scratch "clone$n.bin")) }
+            catch { $clonedOk = $false; Fail "block clone failed: $(ErrMsg $_) (`"Incorrect function`" = this filesystem can't clone)"; break }
+        }
+        $sw.Stop()
+        if ($clonedOk) {
+            Pass ("4 clones of {0} MiB made in {1:N0} ms" -f $TestMiB, $sw.Elapsed.TotalMilliseconds)
+            $a = [VibeCow]::Extents($src)
+            $b = [VibeCow]::Extents((Join-Path $scratch 'clone1.bin'))
+            $shared = [VibeCow]::SharedClusters($a, $b)
+            $total = [VibeCow]::Total($a)
+            if ($total -gt 0 -and $shared -eq $total) { Pass "clone1 uses the very same $total clusters as the source" }
+            else { Fail "clone1 shares $shared of the source's $total clusters" }
+            Start-Sleep -Milliseconds 500
+            $used = $before - [VibeCow]::FreeBytes($scratch)
+            $copies = 4 * $TestMiB * 1MB
+            if ($used -lt $copies / 8) { Pass ("free space dropped {0} for 4 clones (full copies: {1})" -f (MiB $used), (MiB $copies)) }
+            else { Warn ("free space dropped {0} for 4 clones (full copies: {1}); other writes on the drive may skew this" -f (MiB $used), (MiB $copies)) }
+        }
+    } finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 try {
     Write-Host "Vibe copy-on-write check, $($now.ToString('yyyy-MM-dd HH:mm:ss')) Central"
     $os = Get-CimInstance Win32_OperatingSystem
@@ -239,84 +318,66 @@ try {
     Info "resolved:      $root"
 
     # -------------------------------------------------------------------
-    Section 'Volume'
-    $vol = Volume-Key $root
-    $letter = [IO.Path]::GetPathRoot($root).TrimEnd('\')
-    Info "volume $($vol.Name) ($($vol.DeviceID))"
-    $fs = $vol.FileSystem
-    if ($letter -match '^[A-Za-z]:$') {
-        $gv = Get-Volume -DriveLetter $letter[0] -ErrorAction SilentlyContinue
-        if ($gv) {
-            $fs = $gv.FileSystem
-            Info ("label '{0}', {1} free of {2}, health {3}" -f $gv.FileSystemLabel,
-                (MiB $gv.SizeRemaining), (MiB $gv.Size), $gv.HealthStatus)
+    # Projects: the git folders in the root, and the ones registered from
+    # elsewhere (added from another folder, or moved to another drive).
+    $registry = $null
+    $regFile = Join-Path $stateDir 'projects.json'
+    if (Test-Path -LiteralPath $regFile) { $registry = Get-Content -Raw -LiteralPath $regFile | ConvertFrom-Json }
+    $relocated = @()
+    if ($registry -and $registry.PSObject.Properties['relocated']) { $relocated = @($registry.relocated) }
+    $projects = @(Get-ChildItem -LiteralPath $root -Directory -Force |
+        Where-Object { -not $_.Name.StartsWith('.') -and $relocated -notcontains $_.Name -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName '.git')) } |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; FullName = $_.FullName; Where = 'in the projects root' } })
+    if ($registry -and $registry.PSObject.Properties['external']) {
+        foreach ($e in @($registry.external)) {
+            $what = 'added from elsewhere'
+            if ($relocated -contains $e.id) { $what = 'moved out of the projects root' }
+            $projects += [pscustomobject]@{ Name = (Split-Path -Leaf $e.path); FullName = $e.path; Where = $what }
         }
     }
-    if ($fs -eq 'ReFS') { Pass "filesystem is ReFS" } else { Fail "filesystem is '$fs', not ReFS: no block cloning here" }
-    Info ("cluster size {0} bytes" -f [VibeCow]::ClusterSize($vol.Name))
-
-    $vi = (& fsutil fsinfo volumeinfo $letter 2>&1) -join "`n"
-    if ($vi -match 'Block Refcounting') { Pass 'volume reports "Supports Block Refcounting" (block cloning)' }
-    else { Warn 'fsutil volumeinfo does not list "Block Refcounting"'; Info $vi }
-    $ri = (& fsutil fsinfo refsinfo $letter 2>&1) | Select-String -Pattern 'REFS Version'
-    if ($ri) { Info ($ri.Line.Trim()) }
-
-    $dd = (& fsutil devdrv query $letter 2>&1) -join "`n"
-    Info 'fsutil devdrv query:'
-    $dd.Split("`n") | Where-Object { $_.Trim() } | ForEach-Object { Info "  $($_.Trim())" }
-    if ($dd -match 'not a developer volume|is not a dev') { Warn 'not a Dev Drive (cloning still works on plain ReFS)' }
-    elseif ($dd -match 'untrusted|not trusted') { Warn 'Dev Drive is untrusted: Defender scans it in full (slower), cloning unaffected' }
-    elseif ($dd -match 'trusted') { Pass 'trusted Dev Drive' }
+    if ($Project) { $projects = @($projects | Where-Object { $_.Name -eq $Project }) }
+    Section 'Projects'
+    if (-not $projects) { Warn "no git projects found (root $root, $regFile)" }
+    foreach ($p in $projects) {
+        $there = Test-Path -LiteralPath $p.FullName
+        if ($there) { Info "$($p.Name): $($p.FullName) ($($p.Where))" }
+        else { Warn "$($p.Name): $($p.FullName) ($($p.Where)) is missing" }
+    }
+    if ($registry -and $registry.PSObject.Properties['old_copies']) {
+        foreach ($prop in $registry.old_copies.PSObject.Properties) {
+            foreach ($old in @($prop.Value)) {
+                if (Test-Path -LiteralPath "$old") { Info "old copy left by a move: $old (delete it from Vibe's Move dialog to get the space back)" }
+            }
+        }
+    }
 
     # -------------------------------------------------------------------
-    Section "Live clone test ($TestMiB MiB, 4 clones)"
-    $scratch = Join-Path $root ('.vibe-cow-check-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Path $scratch | Out-Null
-    try {
-        $src = Join-Path $scratch 'source.bin'
-        $buf = New-Object byte[] (1MB)
-        $rng = New-Object Random
-        $fsw = [IO.File]::Create($src)
-        try {
-            for ($i = 0; $i -lt $TestMiB; $i++) { $rng.NextBytes($buf); $fsw.Write($buf, 0, $buf.Length) }
-            $fsw.Flush($true)
-        } finally { $fsw.Dispose() }
-        $before = [VibeCow]::FreeBytes($scratch)
-        $clonedOk = $true
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        foreach ($n in 1..4) {
-            try { [VibeCow]::Clone($src, (Join-Path $scratch "clone$n.bin")) }
-            catch { $clonedOk = $false; Fail "block clone failed: $(ErrMsg $_)"; break }
-        }
-        $sw.Stop()
-        if ($clonedOk) {
-            Pass ("4 clones of {0} MiB made in {1:N0} ms" -f $TestMiB, $sw.Elapsed.TotalMilliseconds)
-            $a = [VibeCow]::Extents($src)
-            $b = [VibeCow]::Extents((Join-Path $scratch 'clone1.bin'))
-            $shared = [VibeCow]::SharedClusters($a, $b)
-            $total = [VibeCow]::Total($a)
-            if ($total -gt 0 -and $shared -eq $total) { Pass "clone1 uses the very same $total clusters as the source" }
-            else { Fail "clone1 shares $shared of the source's $total clusters" }
-            Start-Sleep -Milliseconds 500
-            $used = $before - [VibeCow]::FreeBytes($scratch)
-            $copies = 4 * $TestMiB * 1MB
-            if ($used -lt $copies / 8) { Pass ("free space dropped {0} for 4 clones (full copies: {1})" -f (MiB $used), (MiB $copies)) }
-            else { Warn ("free space dropped {0} for 4 clones (full copies: {1}); other writes on the drive may skew this" -f (MiB $used), (MiB $copies)) }
-        }
-    } finally {
-        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    # Each volume once: the root's, then every project's.
+    $seen = @{}
+    $rootVol = (Volume-Key $root).DeviceID
+    $seen[$rootVol] = $true
+    $rootHasProjects = @($projects | Where-Object { (Test-Path -LiteralPath $_.FullName) -and
+        (Volume-Key (Resolve-Link $_.FullName)).DeviceID -eq $rootVol }).Count -gt 0
+    Check-Volume $root 'projects root' $rootHasProjects
+    foreach ($p in $projects) {
+        if (-not (Test-Path -LiteralPath $p.FullName)) { continue }
+        $real = Resolve-Link $p.FullName
+        $key = (Volume-Key $real).DeviceID
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        # Where its worktrees go: .vibe-worktrees next to it.
+        Check-Volume (Split-Path -Parent $real) "project $($p.Name)" $true
     }
+
 
     # -------------------------------------------------------------------
     Section 'Existing worktrees'
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Warn 'git not on PATH: skipped' }
     else {
-        $projects = Get-ChildItem -LiteralPath $root -Directory -Force |
-            Where-Object { -not $_.Name.StartsWith('.') -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git')) }
-        if ($Project) { $projects = $projects | Where-Object { $_.Name -eq $Project } }
-        if (-not $projects) { Warn "no git projects under $root" }
         foreach ($p in $projects) {
             $main = $p.FullName
+            if (-not (Test-Path -LiteralPath $main)) { continue }
             Write-Host ""
             Write-Host "  Project $($p.Name)  ($main)"
             $porcelain = & git -C $main worktree list --porcelain 2>$null
