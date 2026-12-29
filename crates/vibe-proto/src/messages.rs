@@ -3364,6 +3364,38 @@ pub struct RunInfo {
     pub started_at: i64,
     /// Why it failed when the log can't say (e.g. an artifact is missing).
     pub note: Option<String>,
+    /// Set once the run's launcher (`vibed run-launch`, or a container
+    /// run's `docker run` client) exited while the program it started runs
+    /// on: the run stays [`RunPhase::Running`] until that is gone too.
+    /// Kept after the run ends.
+    #[serde(default)]
+    pub launcher_exit: Option<LauncherExit>,
+    /// How the run ended; `None` while it runs.
+    #[serde(default)]
+    pub ended: Option<RunEnd>,
+}
+
+/// A run's launcher exited before the program it started (see
+/// [`RunInfo::launcher_exit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherExit {
+    /// Its exit code (`None`: killed by a signal).
+    pub code: Option<i32>,
+}
+
+/// How a run ended (see [`RunInfo::ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunEnd {
+    /// A user stopped it (or replaced it, or its session ended).
+    Stopped,
+    /// It finished on its own: its launcher exited 0, taking everything it
+    /// started with it.
+    Exited { code: Option<i32> },
+    /// It went away on its own otherwise: a failing exit code, killed by a
+    /// signal (`None`), or the program died after outliving its launcher
+    /// ([`RunInfo::launcher_exit`]; the code is then the launcher's, the
+    /// program's own is unknown).
+    Died { code: Option<i32> },
 }
 
 /// A setup terminal (see [`ClientMsg::RunSetupAction`]).

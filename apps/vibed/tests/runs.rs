@@ -12,7 +12,9 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, ErrorCode, RunInfo, RunPhase, RunPlace, RunScope, ServerMsg};
+use vibe_proto::{
+    ClientMsg, ErrorCode, LauncherExit, RunEnd, RunInfo, RunPhase, RunPlace, RunScope, ServerMsg,
+};
 use vibe_transport::{Client, ClientEvent, Events, TransportError};
 
 const T: Duration = Duration::from_secs(15);
@@ -520,6 +522,94 @@ async fn a_container_outliving_its_docker_client_keeps_the_run_running() {
     std::fs::remove_file(&up).unwrap();
     let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
     assert_eq!(done.phase, RunPhase::Failed { code: Some(3) });
+    d.shutdown().await;
+}
+
+/// A host target whose program leaves `child` running and exits 3. The
+/// kernel hangs up the terminal's group when `vibed run-launch` (its
+/// session leader) exits, so the child ignores SIGHUP; it reads the
+/// terminal through a copy of stdin (a background job's own is /dev/null).
+fn orphan_profile(wt: &Path, child: &str) {
+    write_profile(
+        wt,
+        &format!(
+            "[[target]]\nname = \"app\"\nrun_on = \"host\"\n\
+             run = '''trap \"\" HUP; exec 3<&0; ({child}) <&3 & echo launcher-going; exit 3'''\n"
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphaned_child_keeps_the_run_running_until_stopped() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    orphan_profile(
+        &wt,
+        "echo child-up; read l; echo child-got:$l; sleep 30; echo late > late.txt",
+    );
+    let run = start(&c, &sid, "app").await;
+    assert_eq!(run.launcher_exit, None);
+    let gone = wait_run(&mut ev, &run.id, |r| r.launcher_exit.is_some()).await;
+    assert_eq!(gone.phase, RunPhase::Running);
+    assert_eq!(gone.launcher_exit, Some(LauncherExit { code: Some(3) }));
+    assert_eq!(gone.ended, None);
+    let log = read_log_until(&c, &mut ev, &run.id, "child-up").await;
+    assert!(log.contains("launcher-going"), "{log}");
+
+    // Its input still reaches the child.
+    c.request(ClientMsg::PtyInput {
+        session_id: run.id.clone(),
+        bytes: b"ping\r".to_vec(),
+    })
+    .await
+    .unwrap();
+    read_log_until(&c, &mut ev, &run.id, "child-got:ping").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(phase_of(&c, &run.id).await, RunPhase::Running);
+
+    // Stop kills it, though its launcher is long gone.
+    let ServerMsg::RunUpdated(stopped) = c
+        .request(ClientMsg::StopRun {
+            scope: RunScope::session(sid.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(stopped.phase, RunPhase::Stopped);
+    assert_eq!(stopped.ended, Some(RunEnd::Stopped));
+    assert_eq!(stopped.launcher_exit, Some(LauncherExit { code: Some(3) }));
+    assert!(!wt.join("late.txt").exists());
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphaned_child_dying_settles_the_run() {
+    let d = Daemon::start().await;
+    let (c, mut ev) = d.client().await;
+    let (sid, wt) = d.session(&c).await;
+    orphan_profile(&wt, "sleep 1; echo child-done");
+    let run = start(&c, &sid, "app").await;
+    let gone = wait_run(&mut ev, &run.id, |r| r.launcher_exit.is_some()).await;
+    assert_eq!(gone.phase, RunPhase::Running);
+    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(done.phase, RunPhase::Failed { code: Some(3) });
+    assert_eq!(done.ended, Some(RunEnd::Died { code: Some(3) }));
+    let log = read_log_until(&c, &mut ev, &run.id, "child-done").await;
+    assert!(log.contains("launcher-going"), "{log}");
+
+    // A program that ends with its launcher just exited.
+    write_profile(
+        &wt,
+        "[[target]]\nname = \"ok\"\nrun_on = \"host\"\nrun = 'echo done'\n",
+    );
+    let run = start(&c, &sid, "ok").await;
+    let done = wait_run(&mut ev, &run.id, |r| r.phase != RunPhase::Running).await;
+    assert_eq!(done.phase, RunPhase::Succeeded);
+    assert_eq!(done.ended, Some(RunEnd::Exited { code: Some(0) }));
+    assert_eq!(done.launcher_exit, None);
     d.shutdown().await;
 }
 

@@ -499,6 +499,8 @@ mod tests {
             args: Vec::new(),
             started_at: 0,
             note: None,
+            launcher_exit: None,
+            ended: None,
         }
     }
 

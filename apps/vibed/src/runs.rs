@@ -58,8 +58,8 @@ use vibe_config::config::RunConfig;
 use vibe_core::agent_env;
 use vibe_core::tools::{ToolSpec, ToolTerminals};
 use vibe_proto::{
-    ErrorCode, RunArtifact, RunInfo, RunModuleInfo, RunPhase, RunPlace, RunPort, RunProfileInfo,
-    RunScope, RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
+    ErrorCode, LauncherExit, RunArtifact, RunEnd, RunInfo, RunModuleInfo, RunPhase, RunPlace,
+    RunPort, RunProfileInfo, RunScope, RunTargetInfo, SessionStatus, ToolTerminal, UPDATE_CHUNK,
 };
 use vibe_run::docker::{self, CACHE_SUBDIRS, OWNER_LABEL, Sandbox};
 use vibe_run::{
@@ -176,9 +176,6 @@ struct Entry {
     artifact_files: Vec<PathBuf>,
     /// A user stopped it (so its exit is `Stopped`, not `Failed`).
     stopping: bool,
-    /// `Some(code)` once `vibed run-launch` exited while what it started
-    /// still runs: the run stays `Running` until that is gone too.
-    launcher_exit: Option<Option<i32>>,
 }
 
 impl Entry {
@@ -568,6 +565,8 @@ impl Runs {
             args: plan.args.clone(),
             started_at: now(),
             note: None,
+            launcher_exit: None,
+            ended: None,
         };
         self.table().insert(
             key.clone(),
@@ -579,7 +578,6 @@ impl Runs {
                 cache,
                 artifact_files: Vec::new(),
                 stopping: false,
-                launcher_exit: None,
             },
         );
         // One lock at a time: guards in format arguments live to the end of
@@ -662,6 +660,8 @@ impl Runs {
             args: Vec::new(),
             started_at: now(),
             note: None,
+            launcher_exit: None,
+            ended: None,
         };
         eprintln!(
             "vibed: run {} started: {key}, target {} ({} on the host), in {}",
@@ -680,7 +680,6 @@ impl Runs {
                 cache: PathBuf::new(),
                 artifact_files: Vec::new(),
                 stopping: false,
-                launcher_exit: None,
             },
         );
         self.publish(&info);
@@ -735,6 +734,7 @@ impl Runs {
                 };
                 if e.info.phase == RunPhase::Running {
                     e.info.phase = RunPhase::Stopped;
+                    e.info.ended = Some(RunEnd::Stopped);
                 }
                 e.info.clone()
             };
@@ -991,7 +991,7 @@ impl Runs {
         eprintln!(
             "vibed: run {} ended: exit {code:?} -> {ended:?}{}{}{}",
             id,
-            if e.launcher_exit.is_some() {
+            if e.info.launcher_exit.is_some() {
                 " (its program outlived the launcher, now gone too)"
             } else {
                 ""
@@ -1011,6 +1011,13 @@ impl Runs {
         if let Some(n) = &e.info.note {
             eprintln!("vibed: run {}: {n}", id);
         }
+        e.info.ended = Some(if e.stopping {
+            RunEnd::Stopped
+        } else if code == Some(0) && e.info.launcher_exit.is_none() {
+            RunEnd::Exited { code }
+        } else {
+            RunEnd::Died { code }
+        });
         e.info.phase = ended;
         self.publish(&e.info);
     }
@@ -1024,10 +1031,10 @@ impl Runs {
             let Some(e) = table.values_mut().find(|e| e.info.id == id) else {
                 return;
             };
-            if e.info.phase != RunPhase::Running || e.launcher_exit.is_some() {
+            if e.info.phase != RunPhase::Running || e.info.launcher_exit.is_some() {
                 return;
             }
-            e.launcher_exit = Some(code);
+            e.info.launcher_exit = Some(LauncherExit { code });
             self.publish(&e.info);
         }
         let pids = self.terms.tree_pids(id).unwrap_or_default();

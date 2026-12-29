@@ -1596,6 +1596,8 @@ fn server_samples() -> Vec<ServerMsg> {
         args: vec!["--x".into()],
         started_at: 1_798_000_000,
         note: Some("artifact missing".into()),
+        launcher_exit: Some(LauncherExit { code: Some(0) }),
+        ended: Some(RunEnd::Died { code: Some(0) }),
     };
     v.push(ServerMsg::RunUpdated(run.clone()));
     v.push(ServerMsg::Runs(vec![run]));
@@ -2656,8 +2658,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_57() {
-    assert_eq!(PROTOCOL_VERSION, 57);
+fn protocol_version_is_58() {
+    assert_eq!(PROTOCOL_VERSION, 58);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
