@@ -479,8 +479,30 @@ impl Workspace {
                         cx.notify();
                     }
                 }
+                ServerMsg::RunProcesses(sample) => self.on_run_processes(sample, cx),
                 _ => {}
             }
+        }
+    }
+
+    /// A sample of a run's processes: to the Run view showing that run.
+    fn on_run_processes(&mut self, sample: &vibe_proto::RunProcesses, cx: &mut Context<Self>) {
+        let shows = |v: &Entity<RunView>, cx: &Context<Self>| {
+            v.read(cx).run().is_some_and(|r| r.id == sample.run_id)
+        };
+        let view = self
+            .project_run
+            .iter()
+            .cloned()
+            .chain(
+                self.session_views
+                    .values()
+                    .map(|s| s.read(cx).run_view().clone()),
+            )
+            .find(|v| shows(v, cx));
+        if let Some(v) = view {
+            let sample = sample.clone();
+            v.update(cx, |r, cx| r.on_run_processes(sample, cx));
         }
     }
 

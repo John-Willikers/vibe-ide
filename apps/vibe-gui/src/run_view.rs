@@ -14,6 +14,10 @@
 //!   local program's output. The daemon's log takes keys while the run
 //!   lives (`dx serve`'s hot-reload commands, a game's prompts): clicking
 //!   it focuses it, and a run started here focuses it right away.
+//! - The run's processes: while a daemon-side run lives and the view
+//!   shows, the daemon pushes samples ([`ClientMsg::WatchRun`]); the
+//!   toolbar's chip shows the totals and opens a panel listing every
+//!   process of the run as a tree.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -31,9 +35,11 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope, ServerMsg};
+use vibe_proto::{
+    ClientMsg, RunInfo, RunPhase, RunPlace, RunProcesses, RunProfileInfo, RunScope, ServerMsg,
+};
 
-use crate::backend::error_text;
+use crate::backend::{Backend, error_text};
 use crate::logic::run::{self as logic, ClientPhase, Tone};
 use crate::terminal::{TerminalRouter, TerminalView};
 
@@ -83,6 +89,21 @@ pub struct RunView {
     focus_log: bool,
     /// Focus in/out of the daemon's log (by its run id) re-render the hint.
     log_focus_subs: Option<(String, [Subscription; 2])>,
+    /// The run's processes: the toolbar chip and its panel.
+    procs: ProcPanel,
+}
+
+/// What the Run view knows of its run's processes.
+#[derive(Default)]
+struct ProcPanel {
+    /// The run the daemon was asked to push samples of
+    /// ([`ClientMsg::WatchRun`]).
+    watching: Option<String>,
+    /// The latest sample of `watching`'s run.
+    sample: Option<RunProcesses>,
+    /// Rendered since the last sample came: a view that wasn't is hidden
+    /// and stops watching.
+    rendered: bool,
 }
 
 impl EventEmitter<RunViewEvent> for RunView {}
@@ -109,7 +130,19 @@ impl RunView {
             show_build_log: false,
             focus_log: false,
             log_focus_subs: None,
+            procs: ProcPanel::default(),
         };
+        // Closed with a watch on (the session went away): tell the daemon.
+        cx.on_release(|this: &mut Self, _| {
+            if let (Some(id), Some(b)) = (this.procs.watching.take(), this.router.backend()) {
+                // The request runs on the backend's runtime regardless.
+                drop(b.request(ClientMsg::WatchRun {
+                    run_id: id,
+                    on: false,
+                }));
+            }
+        })
+        .detach();
         v.refresh(cx);
         v
     }
@@ -176,6 +209,9 @@ impl RunView {
     /// A new connection (or none): re-read everything.
     pub fn set_backend(&mut self, cx: &mut Context<Self>) {
         self.tunnels.clear();
+        // The old connection's watch went with it.
+        self.procs.watching = None;
+        self.procs.sample = None;
         self.refresh(cx);
     }
 
@@ -217,6 +253,8 @@ impl RunView {
         if became_ready && mine {
             self.launch(cx);
         }
+        // Ended, or another run: stop watching (or watch the new one).
+        self.sync_watch(self.procs.watching.is_some(), cx);
         cx.notify();
     }
 
@@ -1011,9 +1049,73 @@ impl RunView {
     }
 }
 
+impl RunView {
+    /// The daemon pushed a sample of a run's processes.
+    pub fn on_run_processes(&mut self, sample: RunProcesses, cx: &mut Context<Self>) {
+        if self.procs.watching.as_deref() != Some(sample.run_id.as_str()) {
+            return;
+        }
+        if !self.procs.rendered {
+            // Not drawn since the last sample: the view is hidden.
+            self.sync_watch(false, cx);
+            return;
+        }
+        self.procs.rendered = false;
+        self.procs.sample = Some(sample);
+        cx.notify();
+    }
+
+    /// Watch the run's processes while it lives on the daemon and the view
+    /// is `visible`; stop (or switch) otherwise.
+    fn sync_watch(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let backend = self.router.backend();
+        let want = logic::procs::watch_id(
+            self.run.as_ref().map(|r| (r.id.as_str(), &r.phase)),
+            visible,
+            backend.is_some(),
+        );
+        if want == self.procs.watching {
+            return;
+        }
+        let Some(b) = backend else {
+            self.procs.watching = None;
+            self.procs.sample = None;
+            return;
+        };
+        if let Some(old) = self.procs.watching.take() {
+            self.procs.sample = None;
+            send_watch(&b, old, false, cx);
+        }
+        if let Some(id) = want {
+            self.procs.rendered = true;
+            send_watch(&b, id.clone(), true, cx);
+            self.procs.watching = Some(id);
+        }
+    }
+}
+
+/// `WatchRun { run_id, on }`, logging a failure.
+fn send_watch(b: &Backend, run_id: String, on: bool, cx: &mut Context<RunView>) {
+    log::debug!("run {run_id}: watch processes {on}");
+    let reply = b.request(ClientMsg::WatchRun {
+        run_id: run_id.clone(),
+        on,
+    });
+    cx.spawn(async move |_, _| {
+        if let Err(e) = reply.await {
+            log::warn!("run {run_id}: watch processes ({on}): {}", error_text(&e));
+        }
+    })
+    .detach();
+}
+
 impl Render for RunView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_log_focus(window, cx);
+        // Drawn: watch the run's processes (hidden views stop, see
+        // `on_run_processes`).
+        self.procs.rendered = true;
+        self.sync_watch(true, cx);
         let toolbar = self.render_toolbar(cx);
         let details = self.render_details(cx);
         let keys_hint = self.render_keys_hint(window, cx);
