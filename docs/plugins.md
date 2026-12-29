@@ -651,6 +651,12 @@ the Pipeline package, never hand-edit `.meta` files or scenes/prefabs (use
 the tools), one `MonoBehaviour` per file, assembly definitions, recompile
 and read the Console, Play mode and tests.
 
+**`worktree_clone`**: `["Library"]`. On a Dev Drive (or another volume that
+can block-clone), a new session's worktree starts with the main checkout's
+`Library` as clones, so the Editor opens it without a full re-import and
+the cache barely costs disk space. Elsewhere the worktree starts without
+one, as before.
+
 **`[[run_module]]`**, all `run_on = "host"` (offered when Vibe IDE is
 connected to a daemon on the same computer). Projects without a
 `.vibe/run.toml` get the suggested targets, and enabling the plugin writes

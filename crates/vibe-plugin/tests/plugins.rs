@@ -824,6 +824,8 @@ fn unity_plugin_loads() {
     let unity = set.get("unity").expect("plugins/unity");
     let m = &unity.manifest;
     assert_eq!(m.detect.files, ["ProjectSettings/ProjectVersion.txt"]);
+    // Its import cache is cloned into new worktrees.
+    assert_eq!(m.worktree_clone, ["Library"]);
 
     // Its Claude Code plugin: the Unity MCP server and the skill.
     let claude = unity.claude_plugin_dir().unwrap();
