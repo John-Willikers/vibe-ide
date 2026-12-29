@@ -132,6 +132,32 @@ fn died(run: &RunInfo) -> Option<String> {
     }
 }
 
+/// The note under the toolbar while the launcher is gone but the program
+/// it started runs on (the daemon keeps its terminal open, so output and
+/// keys still flow).
+pub fn launcher_exited_note(run: &RunInfo) -> Option<String> {
+    let le = run.launcher_exit?;
+    if run.phase != RunPhase::Running {
+        return None;
+    }
+    Some(format!(
+        "The launcher {}; {} is still running. Stop ends it.",
+        exited(le.code),
+        run.target
+    ))
+}
+
+/// The ▶ button's word: "Restart" while the selected target's run is live
+/// (▶ stops the old run first, so it never reads as if nothing runs),
+/// "Run again" once it ended, else "Run".
+pub fn run_label(run: Option<&RunInfo>, selected: Option<&str>, live: bool) -> &'static str {
+    match (run, selected) {
+        (Some(r), Some(s)) if r.target == s && live => "Restart",
+        (Some(r), Some(s)) if r.target == s => "Run again",
+        _ => "Run",
+    }
+}
+
 fn percent(done: u64, total: u64) -> String {
     if total == 0 {
         return "0%".into();
@@ -754,6 +780,29 @@ mod tests {
             status(Some(&r), &ClientPhase::Idle),
             ("web finished".into(), Tone::Muted)
         );
+    }
+
+    #[test]
+    fn run_button_says_restart_while_live() {
+        let r = run(RunPhase::Running, RunPlace::Host);
+        assert_eq!(run_label(Some(&r), Some("web"), true), "Restart");
+        assert_eq!(run_label(Some(&r), Some("web"), false), "Run again");
+        assert_eq!(run_label(Some(&r), Some("api"), true), "Run");
+        assert_eq!(run_label(None, Some("web"), false), "Run");
+        assert_eq!(run_label(Some(&r), None, true), "Run");
+    }
+
+    #[test]
+    fn launcher_exited_note_only_while_the_program_runs() {
+        let mut r = run(RunPhase::Running, RunPlace::Host);
+        assert_eq!(launcher_exited_note(&r), None);
+        r.launcher_exit = Some(LauncherExit { code: Some(0) });
+        assert_eq!(
+            launcher_exited_note(&r).as_deref(),
+            Some("The launcher exited with code 0; web is still running. Stop ends it.")
+        );
+        r.phase = RunPhase::Succeeded;
+        assert_eq!(launcher_exited_note(&r), None);
     }
 
     #[test]

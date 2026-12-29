@@ -3,7 +3,8 @@
 //! `runs` and `.vibe/run.toml`). A project's view has no chat: no **Send
 //! to agent**, and nothing is ever written to the main checkout.
 //!
-//! - A toolbar: the target picker, ▶ Run / ↻ Run again, ■ Stop, the status,
+//! - A toolbar: the target picker, ▶ Run / Run again (Restart while it
+//!   runs), ■ Stop (whenever it runs, even after its launcher exited), the status,
 //!   and **Send to agent** (pastes the end of the log into the chat).
 //! - Ports of a server run, each with **Open**: the port is forwarded to
 //!   this machine (`ssh -L` over the connection's host when remote) and
@@ -615,20 +616,26 @@ impl RunView {
             &self.scope,
             self.profile.as_ref().and_then(|p| p.branch.as_deref()),
         );
-        let run_label = match (&self.run, &selected) {
-            (Some(r), Some(s)) if &r.target == s => "Run again",
-            _ => "Run",
-        };
+        let run_label = logic::run_label(self.run.as_ref(), selected.as_deref(), live);
         let picker = DropdownButton::new("run-target")
             .small()
             .button(
                 Button::new("run-start")
                     .primary()
                     .small()
-                    .icon(Lucide::Play)
+                    .icon(if run_label == "Restart" {
+                        Lucide::RotateCw
+                    } else {
+                        Lucide::Play
+                    })
                     .label(match &selected {
                         Some(s) => format!("{run_label} {s}"),
                         None => "Run".into(),
+                    })
+                    .when(run_label == "Restart", |b| {
+                        b.tooltip(
+                            "It's still running: stops it (all its processes) and starts it again",
+                        )
                     })
                     .loading(self.starting)
                     .disabled(!can_run)
@@ -854,6 +861,11 @@ impl RunView {
         }
         if let Some(run) = &self.run {
             let live = run.phase == RunPhase::Running;
+            // The launcher exited but what it started runs on: say so, so
+            // nobody takes it for a finished run.
+            if let Some(text) = logic::launcher_exited_note(run) {
+                rows.push(note(Lucide::Info, text, theme.muted_foreground).into_any_element());
+            }
             for p in &run.ports {
                 let host = p.host;
                 let path = p.path.clone();
