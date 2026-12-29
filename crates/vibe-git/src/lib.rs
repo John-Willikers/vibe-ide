@@ -6,6 +6,8 @@
 //! calls in `spawn_blocking`. A gix-backed reader can be swapped in later
 //! behind the same trait if profiling ever shows the need.
 
+pub mod clone;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;

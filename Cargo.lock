@@ -7530,6 +7530,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reflink-copy"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6c08dd4eaffac03792a173e1d61c501614e08e8026dd8559d45a5526bc61b50"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10065,9 +10075,11 @@ name = "vibe-git"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "reflink-copy",
  "tempfile",
  "thiserror 2.0.21",
  "vibe-proto",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
