@@ -567,6 +567,7 @@ mod tests {
                 Row::Turn(_) => "turn",
                 Row::Error(_) => "error",
                 Row::Status(_) => "status",
+                Row::Divider(_) => "divider",
                 Row::Plan(_) => "plan",
             })
             .collect();

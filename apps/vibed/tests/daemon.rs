@@ -3104,7 +3104,8 @@ fn start_pr(project: &str, number: u64) -> ClientMsg {
         number,
         agent: None,
         chat: false,
-        resume: false,
+        transcript: vibe_proto::PrTranscript::Ignore,
+        transcript_session: None,
     }
 }
 

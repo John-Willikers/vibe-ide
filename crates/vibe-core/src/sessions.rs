@@ -949,7 +949,7 @@ impl SessionManager {
                     Some(b) => b,
                     None => self.git.default_branch(&repo)?,
                 };
-                let worktree = self.config.worktrees_root().join(project_id).join(&id);
+                let worktree = self.worktree_path_for(project_id, &id);
                 match &opts.remote_ref {
                     Some(remote_ref) => {
                         own_branch = self
@@ -1898,6 +1898,31 @@ impl SessionManager {
     /// Chat events and chat status changes of every session, from now on.
     pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatNotice> {
         self.chat_notices.subscribe()
+    }
+
+    /// Claude Code's transcript dir, as set by
+    /// [`set_transcript_root`](Self::set_transcript_root).
+    pub fn transcript_root(&self) -> Option<PathBuf> {
+        self.transcript_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Where [`create`](Self::create) puts the worktree of session `id` of
+    /// project `project_id` (not a scratch session).
+    pub fn worktree_path_for(&self, project_id: &str, id: &str) -> PathBuf {
+        self.config.worktrees_root().join(project_id).join(id)
+    }
+
+    /// Count what the session's transcript holds now as already in the
+    /// chat log (e.g. a teammate's conversation the caller put there
+    /// itself): a later switch to the chat view imports only what comes
+    /// after.
+    pub fn transcript_imported(&self, session_id: &str) -> Result<()> {
+        let s = self.session(session_id)?;
+        self.mark_transcript_imported(&s);
+        Ok(())
     }
 
     /// The session's transcript: `<root>/<any project dir>/<id>.jsonl`.

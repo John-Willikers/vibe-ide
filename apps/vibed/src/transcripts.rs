@@ -22,6 +22,14 @@
 //! than [`MAX_INLINE_BYTES`] (inlined tool results) are cut, ending with a
 //! `…[truncated N bytes]` marker. Transcripts over [`MAX_TRANSCRIPT_BYTES`]
 //! (subagents included) are not shared at all.
+//!
+//! **Bringing one in (#177).** `StartPrSession` on a teammate's PR reads a
+//! shared transcript back ([`fetch_shared`]): to show it in the new
+//! session's chat log under a divider ([`seed_events`]), or to resume it
+//! ([`install_for_resume`]): written under the new worktree's Claude
+//! project folder ([`project_dir_name`]) as the session's own transcript,
+//! with `sessionId`, the sharer's (redacted) worktree path and cut images
+//! rewritten ([`rewrite_jsonl`]), so the agent's `--resume <id>` finds it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -486,6 +494,107 @@ pub(crate) fn install_for_resume(
         }
     }
     Ok(main)
+}
+
+/// `path` as the agent will see it as its working directory (symlinks
+/// resolved): the nearest folder of it that exists canonicalized, the rest
+/// (not made yet, like a new worktree) joined back on.
+pub(crate) fn resolved_path(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(real) = dunce_canonical(cur) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// `fs::canonicalize` without Windows' `\\?\` prefix (Claude names its
+/// folders from the plain path).
+fn dunce_canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let real = fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        let s = real.to_string_lossy();
+        if let Some(plain) = s.strip_prefix(r"\\?\")
+            && !plain.starts_with("UNC\\")
+        {
+            return Ok(PathBuf::from(plain));
+        }
+    }
+    Ok(real)
+}
+
+/// A teammate's shared conversation for a PR's `branch`, ready to bring
+/// into a session: [`shared_transcripts`], [`pick_transcript`] (`wanted`,
+/// else the newest), [`read_bundle`]. `Err` is the session warning saying
+/// why there is none.
+pub(crate) fn fetch_shared(
+    repo: &Path,
+    branch: &str,
+    wanted: Option<&str>,
+) -> Result<SharedBundle, String> {
+    let fresh = "so this session starts a fresh conversation";
+    let list = shared_transcripts(repo, branch).map_err(|e| {
+        format!("Couldn't look up the Claude conversations shared on {branch} ({e}), {fresh}.")
+    })?;
+    let Some(meta) = pick_transcript(&list, wanted) else {
+        return Err(format!(
+            "No Claude conversation was shared on {branch}, {fresh}."
+        ));
+    };
+    read_bundle(&CliGit, repo, branch, &meta.session_id).map_err(|e| {
+        format!("The Claude conversation shared on {branch} couldn't be read ({e}), {fresh}.")
+    })
+}
+
+/// The divider above a teammate's conversation in the chat log:
+/// "Conversation from @alice's session, shared Dec 28, 2026 10:00 AM"
+/// (America/Chicago).
+pub(crate) fn divider_text(meta: &SharedTranscriptMeta, resumed: bool) -> String {
+    let who = match meta.author.trim() {
+        "" => "a teammate's session".to_string(),
+        a => format!("@{a}'s session"),
+    };
+    let when = jiff::Timestamp::from_second(meta.shared_at)
+        .ok()
+        .and_then(|t| t.in_tz("America/Chicago").ok())
+        .map(|z| format!(", shared {}", z.strftime("%b %-d, %Y %-I:%M %p %Z")))
+        .unwrap_or_default();
+    let tail = if resumed {
+        " (resumed: Claude carries on from here)"
+    } else {
+        ""
+    };
+    format!("Conversation from {who}{when}{tail}")
+}
+
+/// The chat log seed for a teammate's conversation: a [`divider_text`],
+/// their conversation as the chat view shows imported transcripts, then a
+/// divider where this session's own conversation starts.
+pub(crate) fn seed_events(bundle: &SharedBundle, resumed: bool) -> Vec<vibe_proto::ChatEvent> {
+    use vibe_proto::ChatEvent;
+    let mut events = vec![ChatEvent::Divider {
+        text: divider_text(&bundle.meta, resumed),
+    }];
+    events.extend(vibe_agent::chat::import_transcript(
+        bundle.transcript.lines(),
+    ));
+    events.push(ChatEvent::Divider {
+        text: if resumed {
+            "Your conversation continues below".to_string()
+        } else {
+            "End of the shared conversation; yours starts below".to_string()
+        },
+    });
+    events
 }
 
 /// Undo [`install_for_resume`] (the session couldn't be created).
@@ -1076,6 +1185,54 @@ mod tests {
         uninstall(&main);
         assert!(!dir.exists());
         assert!(root.exists());
+    }
+
+    #[test]
+    fn seed_is_their_conversation_between_dividers() {
+        use vibe_proto::ChatEvent;
+        let bundle = shared_bundle();
+        // 1_766_900_000 = 2025-12-28 05:33:20 UTC.
+        assert_eq!(
+            divider_text(&bundle.meta, false),
+            "Conversation from @Alice's session, shared Dec 27, 2025 11:33 PM CST"
+        );
+        let anonymous = SharedTranscriptMeta {
+            author: " ".into(),
+            ..bundle.meta.clone()
+        };
+        assert!(
+            divider_text(&anonymous, true).starts_with("Conversation from a teammate's session"),
+        );
+        assert!(divider_text(&anonymous, true).ends_with("(resumed: Claude carries on from here)"));
+
+        let events = seed_events(&bundle, false);
+        assert!(matches!(&events[0], ChatEvent::Divider { text } if text.contains("@Alice")));
+        assert!(matches!(
+            events.last(),
+            Some(ChatEvent::Divider { text }) if text.contains("yours starts below")
+        ));
+        let middle = &events[1..events.len() - 1];
+        assert_eq!(
+            middle,
+            vibe_agent::chat::import_transcript(bundle.transcript.lines()).as_slice()
+        );
+        assert!(format!("{middle:?}").contains("Fix the parser please"));
+    }
+
+    #[test]
+    fn resolved_paths_keep_the_missing_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(
+            resolved_path(&tmp.path().join("p").join("id")),
+            real.join("p").join("id")
+        );
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(resolved_path(&link.join("new")), real.join("new"));
+        }
     }
 
     #[test]

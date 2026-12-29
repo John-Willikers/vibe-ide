@@ -776,7 +776,16 @@ fn client_samples() -> Vec<ClientMsg> {
             number: 42,
             agent: Some("claude".into()),
             chat: true,
-            resume: false,
+            transcript: PrTranscript::Show,
+            transcript_session: None,
+        },
+        ClientMsg::StartPrSession {
+            project_id: "p".into(),
+            number: 7,
+            agent: None,
+            chat: false,
+            transcript: PrTranscript::Resume,
+            transcript_session: Some("11111111-2222-3333-4444-555555555555".into()),
         },
         ClientMsg::SetProjectShareTranscripts {
             project_id: "my-app".into(),
@@ -1319,6 +1328,9 @@ fn server_samples() -> Vec<ServerMsg> {
             status: "completed".into(),
             summary: "C done".into(),
             usage: AgentUsage::default(),
+        },
+        ChatEvent::Divider {
+            text: "Conversation from @alice's session, shared 2026-12-28".into(),
         },
     ];
     for (i, event) in chat.iter().enumerate() {
@@ -2603,8 +2615,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_54() {
-    assert_eq!(PROTOCOL_VERSION, 54);
+fn protocol_version_is_55() {
+    assert_eq!(PROTOCOL_VERSION, 55);
 }
 
 /// `Hello` and `Error` must keep their wire positions across protocol
