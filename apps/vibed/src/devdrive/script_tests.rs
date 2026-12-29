@@ -108,11 +108,24 @@ fn script_carries_paths_with_spaces_and_quotes_intact() {
     assert!(
         at("$step = 'attach'") < at("Initialize-Disk -Number $disk.Number -PartitionStyle GPT")
     );
+    // Partition with no letter, format, then the letter: a letter on an
+    // unformatted volume makes Explorer offer to format it.
     assert!(
         at("-PartitionStyle GPT")
-            < at("New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter $letter")
+            < at("$part = New-Partition -DiskNumber $disk.Number -UseMaximumSize\n")
     );
-    assert!(s.contains("Format-Volume -DriveLetter $letter -DevDrive -NewFileSystemLabel $label"));
+    assert!(
+        !s.contains("New-Partition -DiskNumber $disk.Number -UseMaximumSize -"),
+        "{s}"
+    );
+    assert!(
+        at("$part = New-Partition")
+            < at("Format-Volume -Partition $part -DevDrive -NewFileSystemLabel $label")
+    );
+    assert!(
+        at("Format-Volume -Partition")
+            < at("-PartitionNumber $part.PartitionNumber -NewDriveLetter $letter")
+    );
     assert!(at("Format-Volume") < at("Finish $true"));
     // No bare `$letter:` / `$step:` (PowerShell reads those as scoped names).
     assert!(!s.contains("$letter:") && !s.contains("$step:"), "{s}");
@@ -169,7 +182,7 @@ fn script_registers_the_reattach_task_and_undoes_it_on_failure() {
     let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}"));
     assert!(s.contains("New-ScheduledTaskTrigger -AtStartup"));
     assert!(s.contains("New-ScheduledTaskPrincipal -UserId 'SYSTEM'"));
-    assert!(at("Format-Volume -DriveLetter") < at("$step = 'reattach'"));
+    assert!(at("-NewDriveLetter $letter") < at("$step = 'reattach'"));
     assert!(at("Register-ScheduledTask") < at("$step = 'verify'"));
     // A taken name gets a number instead of being overwritten.
     assert!(s.contains("$taskName = \"$taskBase $n\""));

@@ -34,8 +34,9 @@ pub(crate) const STEPS: &[(&str, &str)] = &[
     ("create", "Create the VHDX file"),
     ("attach", "Attach the VHDX"),
     ("initialize", "Initialize the disk (GPT)"),
-    ("partition", "Make the partition and give it its letter"),
+    ("partition", "Make the partition"),
     ("format", "Format it as a Dev Drive"),
+    ("letter", "Give it its drive letter"),
     ("reattach", "Register the startup task that re-attaches it"),
     ("verify", "Check the new drive"),
 ];
@@ -201,13 +202,22 @@ try {
   if (-not $disk) { throw 'The attached VHDX did not show up as a disk.' }
   Initialize-Disk -Number $disk.Number -PartitionStyle GPT
 
+  # The letter comes last: a letter on a not-yet-formatted volume makes
+  # Explorer pop up "You need to format the disk" and AutoPlay errors.
   $step = 'partition'
-  Say "Making the partition on ${letter}:..."
-  New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter $letter | Out-Null
+  Say 'Making the partition...'
+  $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize
 
   $step = 'format'
   Say 'Formatting it as a Dev Drive (ReFS)...'
-  Format-Volume -DriveLetter $letter -DevDrive -NewFileSystemLabel $label -Confirm:$false -Force | Out-Null
+  Format-Volume -Partition $part -DevDrive -NewFileSystemLabel $label -Confirm:$false -Force | Out-Null
+
+  $step = 'letter'
+  Say "Giving it the letter ${letter}:..."
+  $part = Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
+  if ("$($part.DriveLetter)" -ne $letter) {
+    Set-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -NewDriveLetter $letter
+  }
 
   $step = 'reattach'
   $taskName = $taskBase
