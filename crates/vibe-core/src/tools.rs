@@ -471,6 +471,37 @@ mod tests {
         assert_eq!(done.link.as_deref(), Some("https://example.com/a?b=c&d"));
     }
 
+    // Runs `/bin/sh` scripts.
+    #[cfg(unix)]
+    #[test]
+    fn the_tree_outlives_its_root_until_stopped() {
+        let tools = Arc::new(ToolTerminals::default());
+        let (tx, rx) = mpsc::channel();
+        tools.set_on_exit(move |info| tx.send(info).unwrap());
+        // The kernel hangs up the terminal's foreground group when the
+        // shell (session leader) exits, so the background job ignores it.
+        let info = sh(&tools, "trap '' HUP; sleep 30 & echo bg=$!; exit 0");
+        let done = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(done.id, info.id);
+        assert_eq!(done.status, SessionStatus::Exited { code: Some(0) });
+        let att = tools.attach(&info.id, Some(0)).unwrap();
+        let out = String::from_utf8_lossy(&att.replay).into_owned();
+        let bg: u32 = out
+            .split("bg=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("no pid in {out:?}"));
+
+        assert!(tools.tree_alive(&info.id).unwrap());
+        assert_eq!(tools.tree_pids(&info.id).unwrap(), vec![bg]);
+
+        tools.stop(&info.id).unwrap();
+        assert!(!tools.tree_alive(&info.id).unwrap());
+        assert!(tools.tree_pids(&info.id).unwrap().is_empty());
+        assert!(tools.tree_alive("tool-nope").is_err());
+    }
+
     #[test]
     fn link_scanner_handles_split_chunks_and_osc() {
         let mut s = LinkScanner::default();
