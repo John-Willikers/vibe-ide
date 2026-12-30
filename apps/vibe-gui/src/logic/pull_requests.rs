@@ -81,8 +81,6 @@ pub struct PrPicker {
     /// The picked PR's number.
     pub selected: Option<u64>,
     pub transcript: TranscriptChoice,
-    /// "Open in: Chat" (else Console).
-    pub open_in_chat: bool,
 }
 
 impl Default for PrPicker {
@@ -99,7 +97,6 @@ impl PrPicker {
             seq: 0,
             selected: None,
             transcript: TranscriptChoice::default(),
-            open_in_chat: false,
         }
     }
 

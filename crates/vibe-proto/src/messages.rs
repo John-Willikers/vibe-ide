@@ -3040,6 +3040,10 @@ pub struct IssueInfo {
     pub sessions: Vec<String>,
     /// ISO 8601.
     pub updated_at: String,
+    /// The GitHub login of who opened it (empty when unknown).
+    /// (`default`: caches written before it existed still load.)
+    #[serde(default)]
+    pub author: String,
 }
 
 /// The project's issues, as last fetched.
@@ -3059,6 +3063,10 @@ pub struct IssueList {
     /// it existed still load; postcard always encodes it.)
     #[serde(default)]
     pub needs_repo: bool,
+    /// The GitHub login gh is logged in as on the server, as of the
+    /// fetch (the Issues view's "Mine" filter); `None` when unknown.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 /// The main checkout against `origin` (see [`ClientMsg::GetBaseSync`]).

@@ -385,8 +385,8 @@ impl Workspace {
                     .loading(self.creating)
                     .disabled(self.backend.is_none())
                     .tooltip(format!(
-                        "New session{} · Shift+click for options",
-                        crate::commands::hint(Command::NewSession, cx)
+                        "New session…{} · Shift+click: quick console session",
+                        crate::commands::hint(Command::NewSessionWithOptions, cx)
                     ))
                     .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                         this.on_new_session(ev, window, cx)

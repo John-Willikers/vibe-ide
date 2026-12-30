@@ -18,6 +18,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
     v_flex,
 };
@@ -26,7 +27,7 @@ use vibe_proto::{ClientMsg, IssueList, IssueSessionMode, ServerMsg};
 
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
-use crate::logic::plan::{self as rules, IssueRow};
+use crate::logic::plan::{self as rules, IssueAuthor, IssueRow, IssueSort};
 use crate::modal;
 
 /// Emitted to the workspace.
@@ -70,6 +71,10 @@ pub struct IssuesView {
     choice: Option<u64>,
     /// That dialog's "Open in: Console | Chat" (kept for the next epic).
     open_in_chat: bool,
+    /// Everyone's issues, mine, or others'.
+    who: IssueAuthor,
+    /// The top-level issues' order.
+    sort: IssueSort,
 }
 
 impl EventEmitter<IssuesViewEvent> for IssuesView {}
@@ -89,6 +94,8 @@ impl IssuesView {
             starting: None,
             choice: None,
             open_in_chat: false,
+            who: IssueAuthor::All,
+            sort: IssueSort::Newest,
         }
     }
 
@@ -256,16 +263,96 @@ impl IssuesView {
                     }),
             )
             .child(
-                Button::new("issues-refresh")
-                    .small()
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .label("Refresh")
-                    .loading(refreshing)
-                    .disabled(self.backend.is_none() || self.loading.is_some())
-                    .tooltip("Fetch the issues from GitHub now")
-                    .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
+                h_flex()
+                    .gap_2()
+                    .child(self.render_author_filter(cx))
+                    .child(self.render_sort(cx))
+                    .child(
+                        Button::new("issues-refresh")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label("Refresh")
+                            .loading(refreshing)
+                            .disabled(self.backend.is_none() || self.loading.is_some())
+                            .tooltip("Fetch the issues from GitHub now")
+                            .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
+                    ),
             )
+            .into_any_element()
+    }
+
+    /// The logged-in GitHub login, as of the last fetch.
+    fn viewer(&self) -> Option<&str> {
+        self.list
+            .as_ref()
+            .and_then(|l| l.viewer.as_deref())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// "Everyone | Mine | Others".
+    fn render_author_filter(&self, cx: &Context<Self>) -> AnyElement {
+        let viewer = self.viewer().map(str::to_string);
+        let known = viewer.is_some();
+        IssueAuthor::ALL
+            .into_iter()
+            .enumerate()
+            .fold(
+                ButtonGroup::new("issues-who").outline().small(),
+                |group, (ix, who)| {
+                    let tip = match (who, &viewer) {
+                        (IssueAuthor::All, _) => "Issues opened by anyone".to_string(),
+                        (_, None) => {
+                            "Refresh first: who is logged in to GitHub isn't known yet".to_string()
+                        }
+                        (IssueAuthor::Mine, Some(me)) => format!("Issues opened by @{me}"),
+                        (IssueAuthor::Others, Some(me)) => {
+                            format!("Issues opened by anyone but @{me}")
+                        }
+                    };
+                    group.child(
+                        Button::new(("issues-who", ix))
+                            .label(who.label())
+                            .tooltip(tip)
+                            .selected(self.who == who)
+                            .disabled(who != IssueAuthor::All && !known),
+                    )
+                },
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                if let Some(who) = clicks.first().and_then(|ix| IssueAuthor::ALL.get(*ix)) {
+                    this.who = *who;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// "Sort: Newest ▾".
+    fn render_sort(&self, cx: &Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let current = self.sort;
+        Button::new("issues-sort")
+            .small()
+            .ghost()
+            .icon(Lucide::ArrowUpDown)
+            .label(format!("Sort: {}", current.label()))
+            .tooltip("The order of the top-level issues (children stay under their epic)")
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                IssueSort::ALL.into_iter().fold(menu, |menu, sort| {
+                    let weak = weak.clone();
+                    menu.item(
+                        PopupMenuItem::new(sort.label())
+                            .checked(sort == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.sort = sort;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+            })
             .into_any_element()
     }
 
@@ -445,13 +532,23 @@ impl IssuesView {
                             }),
                     )
                     .when(
-                        !i.labels.is_empty() || blocked.is_some() || !sessions.is_empty(),
+                        !i.author.is_empty()
+                            || !i.labels.is_empty()
+                            || blocked.is_some()
+                            || !sessions.is_empty(),
                         |el| {
                             el.child(
                                 h_flex()
                                     .flex_wrap()
                                     .gap_1()
                                     .text_xs()
+                                    .when(!i.author.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("@{}", i.author)),
+                                        )
+                                    })
                                     .children(i.labels.iter().map(|l| {
                                         div()
                                             .px_1p5()
@@ -656,8 +753,15 @@ impl Render for IssuesView {
                 );
             }
             Some(list) => {
-                let rows = rules::issue_rows(&list.issues, &self.collapsed);
+                let rows = rules::issue_rows_by(
+                    &list.issues,
+                    &self.collapsed,
+                    self.who,
+                    self.viewer(),
+                    self.sort,
+                );
                 if rows.is_empty() {
+                    let any_open = list.issues.iter().any(|i| i.open);
                     body = body.child(
                         div()
                             .p_4()
@@ -665,6 +769,10 @@ impl Render for IssuesView {
                             .text_color(theme.muted_foreground)
                             .child(if list.fetched_at == 0 {
                                 "No issues fetched yet. Refresh to load them from GitHub."
+                            } else if any_open && self.who == IssueAuthor::Mine {
+                                "None of the open issues are yours."
+                            } else if any_open && self.who == IssueAuthor::Others {
+                                "Every open issue is yours."
                             } else {
                                 "No open issues. Plan some in the Plan tab."
                             }),

@@ -116,6 +116,8 @@ pub(super) struct NewSessionDialog {
     pub(super) pr: PrPicker,
     /// The Pull request mode's filter box.
     pub(super) pr_filter: Entity<InputState>,
+    /// "Open in: Chat" (else Console), for either mode.
+    pub(super) open_in_chat: bool,
     pub(super) busy: bool,
     pub(super) error: Option<SharedString>,
     pub(super) _subs: Vec<Subscription>,
@@ -250,6 +252,8 @@ impl Workspace {
             mode: NewSessionMode::Plain,
             pr: PrPicker::new(),
             pr_filter,
+            open_in_chat: crate::app_settings::get(cx).sessions.default_view
+                == crate::settings::DefaultView::Chat,
             busy: false,
             error: None,
             _subs: vec![sub, filter_sub],
@@ -328,11 +332,12 @@ impl Workspace {
         let agent = d.agent.read(cx).selected_value().map(|a| a.to_string());
         let base = Some(d.base.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
         let prompt = Some(d.prompt.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
+        let chat = Some(d.open_in_chat);
         d.busy = true;
         d.error = None;
         let id = d.id;
         self.creating = false; // the dialog's own request
-        self.create_session(agent, base, prompt, Some(id), cx);
+        self.create_session(agent, base, prompt, chat, Some(id), cx);
     }
 
     // ---- Pull request mode ------------------------------------------------
@@ -445,7 +450,7 @@ impl Workspace {
             self.project.id.clone(),
             number,
             agent,
-            d.pr.open_in_chat,
+            d.open_in_chat,
             d.pr.transcript(),
         );
         d.busy = true;
@@ -883,6 +888,7 @@ impl Workspace {
                 Textarea::new(&d.prompt).disabled(d.busy),
                 cx,
             ))
+            .children(self.render_open_in(d, cx))
         };
         let action =
             d.pr.selected_pr()
@@ -1004,7 +1010,7 @@ impl Workspace {
         let transcript = starting
             .filter(|p| p.has_transcript)
             .map(|_| self.render_transcript_choice(d, cx));
-        let open_in = starting.map(|_| self.render_open_in(d, cx));
+        let open_in = starting.and_then(|_| self.render_open_in(d, cx));
         card.child(search)
             .child(body)
             .children(transcript)
@@ -1034,9 +1040,14 @@ impl Workspace {
         modal::field("Their Claude conversation", radios, cx)
     }
 
-    /// "Open in: Console | Chat", as in the epic dialog.
-    fn render_open_in(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Div {
-        h_flex()
+    /// "Open in: Console | Chat", as in the epic dialog; none for an agent
+    /// that only has the chat view.
+    fn render_open_in(&self, d: &NewSessionDialog, cx: &mut Context<Self>) -> Option<Div> {
+        let agent = d.agent.read(cx).selected_value().map(|a| a.to_string());
+        if agent.is_some_and(|a| agents::is_chat_only(&self.agents, &a)) {
+            return None;
+        }
+        let row = h_flex()
             .gap_2()
             .items_center()
             .child(
@@ -1046,31 +1057,32 @@ impl Workspace {
                     .child("Open in"),
             )
             .child(
-                ButtonGroup::new("ns-pr-open-in")
+                ButtonGroup::new("ns-open-in")
                     .outline()
                     .small()
                     .disabled(d.busy)
                     .child(
-                        Button::new("ns-pr-open-console")
+                        Button::new("ns-open-console")
                             .icon(Lucide::SquareTerminal)
                             .label("Console")
                             .tooltip("Claude Code's own terminal UI")
-                            .selected(!d.pr.open_in_chat),
+                            .selected(!d.open_in_chat),
                     )
                     .child(
-                        Button::new("ns-pr-open-chat")
+                        Button::new("ns-open-chat")
                             .icon(Lucide::MessageSquare)
                             .label("Chat")
                             .tooltip("Vibe IDE's chat view (you can switch later)")
-                            .selected(d.pr.open_in_chat),
+                            .selected(d.open_in_chat),
                     )
                     .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
                         if let Some(Dialog::NewSession(d)) = &mut this.dialog {
-                            d.pr.open_in_chat = clicks.contains(&1);
+                            d.open_in_chat = clicks.contains(&1);
                             cx.notify();
                         }
                     })),
-            )
+            );
+        Some(row)
     }
 
     /// One PR: `#N title`, draft and 💬 markers, `@author · ⎇ head ·

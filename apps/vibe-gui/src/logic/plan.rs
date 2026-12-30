@@ -795,12 +795,115 @@ pub struct IssueRow<'a> {
     pub collapsed: bool,
 }
 
+/// Whose issues the Issues view lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IssueAuthor {
+    #[default]
+    All,
+    /// Opened by the GitHub account the server's gh is logged in as.
+    Mine,
+    /// Opened by anyone else.
+    Others,
+}
+
+impl IssueAuthor {
+    pub const ALL: [IssueAuthor; 3] = [IssueAuthor::All, IssueAuthor::Mine, IssueAuthor::Others];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IssueAuthor::All => "Everyone",
+            IssueAuthor::Mine => "Mine",
+            IssueAuthor::Others => "Others",
+        }
+    }
+
+    /// `issue` is listed. `viewer`: the logged-in login; unknown lists
+    /// everything (there is no telling whose is whose).
+    pub fn keeps(self, issue: &IssueInfo, viewer: Option<&str>) -> bool {
+        let Some(me) = viewer.filter(|v| !v.is_empty()) else {
+            return true;
+        };
+        let mine = issue.author.eq_ignore_ascii_case(me);
+        match self {
+            IssueAuthor::All => true,
+            IssueAuthor::Mine => mine,
+            IssueAuthor::Others => !mine,
+        }
+    }
+}
+
+/// The order of the Issues view's top-level issues (children keep
+/// GitHub's order under their epic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IssueSort {
+    #[default]
+    Newest,
+    Oldest,
+    /// Most recently updated first.
+    Updated,
+    /// By author A–Z, then newest.
+    Author,
+}
+
+impl IssueSort {
+    pub const ALL: [IssueSort; 4] = [
+        IssueSort::Newest,
+        IssueSort::Oldest,
+        IssueSort::Updated,
+        IssueSort::Author,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IssueSort::Newest => "Newest",
+            IssueSort::Oldest => "Oldest",
+            IssueSort::Updated => "Recently updated",
+            IssueSort::Author => "Author",
+        }
+    }
+
+    fn sort(self, roots: &mut [&IssueInfo]) {
+        use std::cmp::Reverse;
+        match self {
+            IssueSort::Newest => roots.sort_by_key(|i| Reverse(i.number)),
+            IssueSort::Oldest => roots.sort_by_key(|i| i.number),
+            // ISO 8601 (UTC) sorts as text.
+            IssueSort::Updated => {
+                roots.sort_by(|a, b| (&b.updated_at, b.number).cmp(&(&a.updated_at, a.number)))
+            }
+            IssueSort::Author => roots.sort_by_cached_key(|i| {
+                // Unknown authors last.
+                (
+                    i.author.is_empty(),
+                    i.author.to_lowercase(),
+                    Reverse(i.number),
+                )
+            }),
+        }
+    }
+}
+
 /// The open issues as a tree, flattened: top-level issues (no parent, or
 /// a parent that isn't listed) newest first; under each expanded epic its
 /// open children in GitHub's order (then any others naming it as parent,
 /// by number). `collapsed`: epics whose children are hidden.
 pub fn issue_rows<'a>(issues: &'a [IssueInfo], collapsed: &HashSet<u64>) -> Vec<IssueRow<'a>> {
-    let open: Vec<&IssueInfo> = issues.iter().filter(|i| i.open).collect();
+    issue_rows_by(issues, collapsed, IssueAuthor::All, None, IssueSort::Newest)
+}
+
+/// [`issue_rows`] of the issues `who` keeps (a child whose epic is
+/// filtered out shows at the top level), top-level ones in `sort` order.
+pub fn issue_rows_by<'a>(
+    issues: &'a [IssueInfo],
+    collapsed: &HashSet<u64>,
+    who: IssueAuthor,
+    viewer: Option<&str>,
+    sort: IssueSort,
+) -> Vec<IssueRow<'a>> {
+    let open: Vec<&IssueInfo> = issues
+        .iter()
+        .filter(|i| i.open && who.keeps(i, viewer))
+        .collect();
     let listed: HashSet<u64> = open.iter().map(|i| i.number).collect();
     let mut roots: Vec<&IssueInfo> = open
         .iter()
@@ -810,7 +913,7 @@ pub fn issue_rows<'a>(issues: &'a [IssueInfo], collapsed: &HashSet<u64>) -> Vec<
                 .is_none_or(|p| !listed.contains(&p) || p == i.number)
         })
         .collect();
-    roots.sort_by_key(|i| std::cmp::Reverse(i.number));
+    sort.sort(&mut roots);
     let mut out = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
     fn kids<'a>(of: &IssueInfo, open: &[&'a IssueInfo]) -> Vec<&'a IssueInfo> {
@@ -1838,6 +1941,7 @@ mod tests {
             plan_thread: None,
             sessions: vec![],
             updated_at: String::new(),
+            author: String::new(),
         }
     }
 
@@ -1873,6 +1977,61 @@ mod tests {
         let folded: HashSet<u64> = [1].into();
         assert_eq!(rows(&issues, &folded), [(7, 0), (5, 0), (1, 0)]);
         assert!(issue_rows(&issues, &folded)[2].collapsed);
+    }
+
+    #[test]
+    fn issues_filter_by_author() {
+        let by = |number, parent, children: &[u64], author: &str| IssueInfo {
+            author: author.into(),
+            ..issue(number, parent, children)
+        };
+        let issues = vec![
+            by(1, None, &[2, 3], "Bro"),
+            by(2, Some(1), &[], "me"),
+            by(3, Some(1), &[], "bro"),
+            by(4, None, &[], "ME"),
+            by(5, None, &[], ""),
+        ];
+        let numbers = |who, viewer| -> Vec<(u64, usize)> {
+            issue_rows_by(&issues, &HashSet::new(), who, viewer, IssueSort::Newest)
+                .into_iter()
+                .map(|r| (r.issue.number, r.depth))
+                .collect()
+        };
+        // Mine (any case): my child of his epic comes up to the top.
+        assert_eq!(numbers(IssueAuthor::Mine, Some("Me")), [(4, 0), (2, 0)]);
+        assert_eq!(
+            numbers(IssueAuthor::Others, Some("me")),
+            [(5, 0), (1, 0), (3, 1)]
+        );
+        assert_eq!(numbers(IssueAuthor::All, Some("me")).len(), 5);
+        // Nobody logged in: no telling, so everything.
+        assert_eq!(numbers(IssueAuthor::Mine, None).len(), 5);
+    }
+
+    #[test]
+    fn issues_sort_their_top_level() {
+        let at = |number, updated: &str, author: &str| IssueInfo {
+            updated_at: updated.into(),
+            author: author.into(),
+            ..issue(number, None, &[])
+        };
+        let issues = vec![
+            at(1, "2026-12-03T00:00:00Z", "zed"),
+            at(2, "2026-12-01T00:00:00Z", ""),
+            at(3, "2026-12-02T00:00:00Z", "Amy"),
+            at(4, "2026-12-02T00:00:00Z", "amy"),
+        ];
+        let order = |sort| -> Vec<u64> {
+            issue_rows_by(&issues, &HashSet::new(), IssueAuthor::All, None, sort)
+                .into_iter()
+                .map(|r| r.issue.number)
+                .collect()
+        };
+        assert_eq!(order(IssueSort::Newest), [4, 3, 2, 1]);
+        assert_eq!(order(IssueSort::Oldest), [1, 2, 3, 4]);
+        assert_eq!(order(IssueSort::Updated), [1, 4, 3, 2]);
+        assert_eq!(order(IssueSort::Author), [4, 3, 1, 2], "unknown last");
     }
 
     #[test]

@@ -94,7 +94,7 @@ impl Workspace {
         if with_options {
             self.open_new_session_dialog(window, cx);
         } else {
-            self.create_session(None, None, None, None, cx);
+            self.create_session(None, None, None, None, None, cx);
         }
     }
 
