@@ -8,7 +8,8 @@ use crate::backend::error_text;
 use super::{Dialog, Source, Workspace};
 
 impl Workspace {
-    /// ＋: create with defaults, or open the options dialog on shift-click.
+    /// ＋: open the New session dialog, or on shift-click start a quick
+    /// console session from the project's current branch.
     pub(super) fn on_new_session(
         &mut self,
         ev: &ClickEvent,
@@ -16,17 +17,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if ev.modifiers().shift {
-            self.open_new_session_dialog(window, cx);
+            self.create_session(None, None, None, Some(false), None, cx);
         } else {
-            self.create_session(None, None, None, None, cx);
+            self.open_new_session_dialog(window, cx);
         }
     }
 
+    /// `chat`: open it in the chat view (`Some(true)`) or the console
+    /// (`Some(false)`); `None`: as Settings → Sessions' default view says.
     pub(super) fn create_session(
         &mut self,
         agent: Option<String>,
         base: Option<String>,
         prompt: Option<String>,
+        chat: Option<bool>,
         dialog_id: Option<u64>,
         cx: &mut Context<Self>,
     ) {
@@ -63,14 +67,25 @@ impl Workspace {
                             this.refocus_terminal(cx);
                         }
                         let id = info.id.clone();
-                        let to_chat = info.view != vibe_proto::ViewMode::Chat
-                            && crate::app_settings::get(cx).sessions.default_view
-                                == crate::settings::DefaultView::Chat;
+                        let want_chat = chat.or_else(|| {
+                            (crate::app_settings::get(cx).sessions.default_view
+                                == crate::settings::DefaultView::Chat)
+                                .then_some(true)
+                        });
+                        let switch = want_chat
+                            .filter(|c| *c != (info.view == vibe_proto::ViewMode::Chat))
+                            .map(|c| {
+                                if c {
+                                    vibe_proto::ViewMode::Chat
+                                } else {
+                                    vibe_proto::ViewMode::Console
+                                }
+                            });
                         this.apply_session(info, Source::Reply(stamp), cx);
                         this.select_session(id.clone(), cx);
                         this.open_pending(&id, cx);
-                        if to_chat {
-                            this.toggle_selected_view(Some(vibe_proto::ViewMode::Chat), cx);
+                        if let Some(view) = switch {
+                            this.toggle_selected_view(Some(view), cx);
                         }
                     }
                     Ok(other) => {

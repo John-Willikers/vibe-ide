@@ -166,10 +166,15 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
         c.needs_repo = needs_repo(c.unavailable.as_deref());
         return with_sessions(state, c);
     }
-    let fetched = client(state, project_id).and_then(|gh| gh.list_open_issues());
-    let (issues, fetched_at) = cached.map(|c| (c.issues, c.fetched_at)).unwrap_or_default();
+    let (issues, fetched_at, viewer) = cached
+        .map(|c| (c.issues, c.fetched_at, c.viewer))
+        .unwrap_or_default();
+    // Who "Mine" is: asked on each fetch (the account can change), the
+    // cached answer when GitHub won't say.
+    let fetched = client(state, project_id)
+        .and_then(|gh| Ok((gh.list_open_issues()?, gh.viewer_login().ok())));
     let list = match fetched {
-        Ok(remote) => {
+        Ok((remote, me)) => {
             let list = IssueList {
                 project_id: project_id.to_string(),
                 issues: remote.into_iter().map(to_info).collect(),
@@ -177,6 +182,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
                 error: None,
                 unavailable: None,
                 needs_repo: false,
+                viewer: me.or(viewer),
             };
             if let Err(e) = state.plans.save_issues(&list) {
                 eprintln!("vibed: saving the issues of {project_id}: {e}");
@@ -190,6 +196,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
             error: None,
             needs_repo: needs_repo(Some(&why)),
             unavailable: Some(why),
+            viewer,
         },
         Err(e) => IssueList {
             project_id: project_id.to_string(),
@@ -198,6 +205,7 @@ pub(crate) fn list_issues(state: &State, project_id: &str, refresh: bool) -> Iss
             error: Some(e.to_string()),
             unavailable: None,
             needs_repo: false,
+            viewer,
         },
     };
     with_sessions(state, list)
@@ -495,6 +503,7 @@ fn to_info(r: RemoteIssue) -> IssueInfo {
         children: r.children,
         sessions: Vec::new(),
         updated_at: r.updated_at,
+        author: r.author,
     }
 }
 
@@ -661,6 +670,7 @@ mod tests {
             plan_thread: Some("t1".into()),
             sessions: Vec::new(),
             updated_at: String::new(),
+            author: String::new(),
         }
     }
 
@@ -810,6 +820,7 @@ mod tests {
             parent: None,
             children: Vec::new(),
             updated_at: String::new(),
+            author: String::new(),
         });
         assert_eq!(info.blocked_by, [3, 4]);
         assert_eq!(info.plan_thread.as_deref(), Some("abc"));
@@ -855,6 +866,7 @@ mod tests {
             parent: None,
             children: Vec::new(),
             updated_at: String::new(),
+            author: String::new(),
         };
         let found = marked(
             vec![

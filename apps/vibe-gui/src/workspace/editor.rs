@@ -600,7 +600,7 @@ impl Workspace {
         };
         self.pending_open = d.path;
         self.explorer_pin = None;
-        self.create_session(None, None, None, None, cx);
+        self.create_session(None, None, None, None, None, cx);
         cx.notify();
     }
 

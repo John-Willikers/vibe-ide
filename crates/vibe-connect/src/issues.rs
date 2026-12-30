@@ -32,7 +32,7 @@ const MAX_EPICS: usize = 30;
 const GRAPHQL_BATCH: usize = 50;
 /// What [`GhIssues::get_issues`] reads of each issue.
 const ISSUE_FIELDS: &str = "fragment F on Issue { number databaseId title body url state \
-     updatedAt labels(first: 50) { nodes { name } } parent { number } }";
+     updatedAt labels(first: 50) { nodes { name } } parent { number } author { login } }";
 /// Labels the planner uses, with GitHub's default colours.
 const KNOWN_LABELS: [(&str, &str, &str); 3] = [
     (
@@ -75,6 +75,8 @@ pub struct RemoteIssue {
     pub children: Vec<u64>,
     /// ISO 8601.
     pub updated_at: String,
+    /// Who opened it (GitHub login; empty when unknown).
+    pub author: String,
 }
 
 /// One repository's issues.
@@ -417,6 +419,16 @@ impl GhIssues {
         Ok(out)
     }
 
+    /// The login gh is authenticated as on this host.
+    pub fn viewer_login(&self) -> CResult<String> {
+        let v = self.api("GET", "user", None)?;
+        v["login"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| ConnectorError::Failed("GitHub didn't say who is logged in".into()))
+    }
+
     /// Open issues (pull requests skipped), newest first, without
     /// fetching sub-issues: one call per page, [`MAX_PAGES`] at most.
     /// Publishing reads its markers from these.
@@ -564,6 +576,10 @@ fn parse_graphql_issue(v: &Value) -> Option<RemoteIssue> {
         parent: v["parent"]["number"].as_u64(),
         children: Vec::new(),
         updated_at: v["updatedAt"].as_str().unwrap_or_default().to_string(),
+        author: v["author"]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -633,6 +649,7 @@ fn parse_issue(v: &Value) -> Option<RemoteIssue> {
         parent: v["parent_issue_url"].as_str().and_then(issue_number_of),
         children: Vec::new(),
         updated_at: v["updated_at"].as_str().unwrap_or_default().to_string(),
+        author: v["user"]["login"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -891,7 +908,7 @@ while [ $# -gt 0 ]; do
     -X) M="$2"; shift ;;
     -H|--hostname) shift ;;
     --input) IN=1; shift ;;
-    repos/*) E="$1" ;;
+    repos/*|user) E="$1" ;;
   esac
   shift
 done
@@ -906,10 +923,11 @@ case "$M $E" in
   "POST repos/o/r/issues/11/sub_issues")
     echo '{{"message":"Not Found"}}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "GET repos/o/r/issues?state=open&per_page=100&page=1")
-    echo '[{{"number":11,"id":9011,"title":"Epic","body":null,"html_url":"u11","state":"open","labels":[{{"name":"epic"}}],"sub_issues_summary":{{"total":2}},"updated_at":"t"}},
+    echo '[{{"number":11,"id":9011,"title":"Epic","body":null,"html_url":"u11","state":"open","labels":[{{"name":"epic"}}],"sub_issues_summary":{{"total":2}},"updated_at":"t","user":{{"login":"octo"}}}},
            {{"number":13,"id":9013,"title":"PR","pull_request":{{}},"state":"open"}},
            {{"number":12,"id":9012,"title":"Child","body":"b","html_url":"u12","state":"open","labels":[],"parent_issue_url":"https://api.github.com/repos/o/r/issues/11","updated_at":"t"}}]' ;;
   "GET repos/o/r/issues/11/sub_issues?per_page=100") echo '[{{"number":14}},{{"number":12}}]' ;;
+  "GET user") echo '{{"login":"octo"}}' ;;
   *) echo "unexpected: $M $E" >&2; exit 2 ;;
 esac
 "#,
@@ -945,6 +963,9 @@ esac
         assert_eq!(list[0].labels, ["epic"]);
         assert_eq!(list[1].parent, Some(11));
         assert_eq!(list[1].body, "b");
+        assert_eq!(list[0].author, "octo");
+        assert_eq!(list[1].author, "", "no user: unknown");
+        assert_eq!(gh.viewer_login().unwrap(), "octo");
 
         let log = fs::read_to_string(dir.path().join("log")).unwrap();
         for part in [
@@ -965,7 +986,7 @@ esac
             "i12": {"number": 12, "databaseId": 9012, "title": "Child", "body": "- [ ] a",
                     "url": "u12", "state": "CLOSED", "updatedAt": "t",
                     "labels": {"nodes": [{"name": "bug"}, {"name": "epic"}]},
-                    "parent": {"number": 11}},
+                    "parent": {"number": 11}, "author": {"login": "octo"}},
             "i11": {"number": 11, "databaseId": 9011, "title": "Epic", "body": null,
                     "url": "u11", "state": "OPEN", "updatedAt": "t2",
                     "labels": {"nodes": []}, "parent": null},
@@ -984,6 +1005,7 @@ esac
         );
         assert_eq!(c.labels, ["bug", "epic"]);
         assert_eq!(c.updated_at, "t");
+        assert_eq!((c.author.as_str(), e.author.as_str()), ("octo", ""));
         assert_eq!((e.number, e.open, e.parent), (11, true, None));
         assert_eq!(e.body, "");
         assert!(e.labels.is_empty());

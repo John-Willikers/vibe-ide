@@ -2798,8 +2798,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_60() {
-    assert_eq!(PROTOCOL_VERSION, 60);
+fn protocol_version_is_61() {
+    assert_eq!(PROTOCOL_VERSION, 61);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
