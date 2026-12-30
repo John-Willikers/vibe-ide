@@ -18,7 +18,7 @@ use gpui_kit_assets::IconName as Lucide;
 
 use super::ChatView;
 use super::ChatViewEvent;
-use super::logic;
+use super::logic::{self, RenderStyle, ThinkingLook};
 use super::model::{
     AgentState, AssistantMsg, Part, Row, ToolCall, Transcript, TurnFooter, UserMsg,
 };
@@ -268,7 +268,7 @@ impl ChatView {
                 })
         });
         let has_page = m.has_page();
-        let body = self.render_message_body(t, m, 0, window, cx);
+        let body = self.render_message_body(t, m, 0, RenderStyle::Full, window, cx);
         let actions = has_page.then(|| {
             let mid = id.to_string();
             h_flex().child(
@@ -300,12 +300,14 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// A message's parts (text, thinking, tools), plus the streaming dot.
+    /// A message's parts (text, thinking, tools), plus the streaming dot;
+    /// `style` Compact draws thinking inline and each tool call as a line.
     pub(super) fn render_message_body(
         &self,
         t: &Transcript,
         m: &AssistantMsg,
         depth: usize,
+        style: RenderStyle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -318,10 +320,15 @@ impl ChatView {
                 // Redacted thinking (the norm): nothing to show once over.
                 continue;
             }
+            let compact = style == RenderStyle::Compact;
             col = col.child(match part {
                 Part::Text(text) => self.render_markdown(&m.id, i, text, live, cx),
+                Part::Thinking(text) if compact => {
+                    self.render_thinking_inline(m, i, text, live, cx)
+                }
                 Part::Thinking(text) => self.render_thinking(m, i, text, live, cx),
                 Part::Tool(tid) => match t.tool(tid) {
+                    Some(call) if compact => self.render_tool_line(t, call, cx),
                     Some(call) => self.render_tool(t, call, depth, window, cx),
                     None => div().into_any_element(),
                 },
@@ -398,19 +405,7 @@ impl ChatView {
     ) -> AnyElement {
         let theme = cx.theme();
         if live {
-            return h_flex()
-                .gap_2()
-                .text_sm()
-                .child(
-                    Icon::new(Lucide::Brain)
-                        .small()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(
-                    ShimmerText::new("Thinking…")
-                        .id(SharedString::from(format!("think-{}-{part}", m.id))),
-                )
-                .into_any_element();
+            return thinking_shimmer(m, part, cx);
         }
         let has_text = !text.trim().is_empty();
         let key: SharedString = format!("think:{}:{part}", m.id).into();
@@ -461,23 +456,62 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_tool(
+    /// Compact-mode thinking: its text inline, muted and italic beside the
+    /// Brain icon, live while it streams (the shimmer only until text comes).
+    fn render_thinking_inline(
         &self,
-        t: &Transcript,
-        call: &ToolCall,
-        depth: usize,
-        window: &mut Window,
+        m: &AssistantMsg,
+        part: usize,
+        text: &str,
+        live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let s = self.summary(call);
-        let key: SharedString = format!("tool:{}", call.id).into();
-        let open = self.expanded.contains(&key);
-        let row = call.row;
+        match logic::compact_thinking(text, live) {
+            ThinkingLook::Skip => div().into_any_element(),
+            ThinkingLook::Shimmer => thinking_shimmer(m, part, cx),
+            ThinkingLook::Text => h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .gap_2()
+                .child(
+                    div().flex_shrink_0().pt_0p5().child(
+                        Icon::new(Lucide::Brain)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl_2p5()
+                        .border_l_2()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .italic()
+                        .line_height(relative(1.5))
+                        .text_color(theme.muted_foreground)
+                        .child(text.trim().to_string()),
+                )
+                .into_any_element(),
+        }
+    }
+
+    /// A tool call's status icon and its tooltip.
+    fn tool_status(
+        &self,
+        t: &Transcript,
+        call: &ToolCall,
+        kind: ToolKind,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, &'static str) {
+        let theme = cx.theme();
         // A background agent's call answers at once: it runs until it says so.
         let agent_running =
-            s.kind == ToolKind::Agent && t.agent_state(&call.id) == AgentState::Running;
-        let (status, status_tip): (AnyElement, &str) = match (&call.result, call.abandoned) {
+            kind == ToolKind::Agent && t.agent_state(&call.id) == AgentState::Running;
+        match (&call.result, call.abandoned) {
             _ if agent_running => (Spinner::new().small().into_any_element(), "Running"),
             (Some(r), _) if r.is_error => (
                 Icon::new(IconName::CircleX)
@@ -501,7 +535,131 @@ impl ChatView {
                 "Stopped",
             ),
             (None, false) => (Spinner::new().small().into_any_element(), "Running"),
+        }
+    }
+
+    /// Compact-mode tool call: one borderless line (icon, name, step, Haiku
+    /// summary, status); clicking it shows the input and result below. A
+    /// nested agent stays one line too (it opens from the Agents list).
+    fn render_tool_line(
+        &self,
+        t: &Transcript,
+        call: &ToolCall,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.summary(call);
+        let (status, status_tip) = self.tool_status(t, call, s.kind, cx);
+        let theme = cx.theme();
+        let key: SharedString = format!("tool:{}", call.id).into();
+        let open = self.expanded.contains(&key);
+        let row = call.row;
+        let label = logic::tool_line(
+            &s.title,
+            &s.step,
+            call.summary.as_deref(),
+            call.is_running(),
+        );
+        let tip: SharedString = if s.detail.is_empty() {
+            s.title.clone().into()
+        } else {
+            format!("{}: {}", s.title, s.detail).into()
         };
+        let toggle_key = key.clone();
+        let line =
+            h_flex()
+                .id(key.clone())
+                .w_full()
+                .min_w_0()
+                .h(px(26.))
+                .px_1()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .hover(|st| st.bg(theme.secondary_hover))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_expanded(toggle_key.clone(), row, cx)
+                }))
+                .child(tool_icon(s.kind).small().text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label.name),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .text_color(theme.muted_foreground)
+                        .when_some(label.step, |el, step| {
+                            el.child(div().min_w_0().truncate().child(step))
+                        })
+                        .when_some(label.summary, |el, summary| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.muted_foreground.opacity(0.8))
+                                    .child(format!("— {summary}")),
+                            )
+                        }),
+                )
+                .when_some(s.agent.clone(), |el, agent| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .rounded_md()
+                            .text_xs()
+                            .bg(theme.info.opacity(0.15))
+                            .text_color(theme.info)
+                            .child(agent),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tool-status-{}", call.id)))
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(status_tip).build(window, cx)
+                        })
+                        .child(status),
+                );
+        let mut col = v_flex().w_full().min_w_0().child(line);
+        if open {
+            col = col.child(
+                div()
+                    .ml_6()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.35))
+                    .child(self.render_tool_details(call, cx)),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn render_tool(
+        &self,
+        t: &Transcript,
+        call: &ToolCall,
+        depth: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.summary(call);
+        let (status, status_tip) = self.tool_status(t, call, s.kind, cx);
+        let theme = cx.theme();
+        let key: SharedString = format!("tool:{}", call.id).into();
+        let open = self.expanded.contains(&key);
+        let row = call.row;
         let toggle_key = key.clone();
         // The step line ("Run tests…" while it runs); the raw command or
         // path is in its tooltip and in the expanded card.
@@ -793,6 +951,7 @@ impl ChatView {
                         t,
                         m,
                         (depth + 1).min(MAX_DEPTH),
+                        RenderStyle::Full,
                         window,
                         cx,
                     ));
@@ -860,6 +1019,23 @@ impl ChatView {
 }
 
 /// Claude's accent (the orange of its mark).
+/// The "Thinking…" shimmer of a thinking part still streaming.
+fn thinking_shimmer(m: &AssistantMsg, part: usize, cx: &gpui::App) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .gap_2()
+        .text_sm()
+        .child(
+            Icon::new(Lucide::Brain)
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            ShimmerText::new("Thinking…").id(SharedString::from(format!("think-{}-{part}", m.id))),
+        )
+        .into_any_element()
+}
+
 pub(super) fn claude_tint() -> Hsla {
     gpui::hsla(15. / 360., 0.63, 0.6, 1.)
 }

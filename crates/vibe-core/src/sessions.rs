@@ -92,6 +92,12 @@ pub const CHAT_ARGS: [&str; 9] = [
 ];
 /// Newer [`CHAT_ARGS`]: passed only when the agent's `--help` lists them.
 pub const OPTIONAL_CHAT_ARGS: [&str; 1] = ["--forward-subagent-text"];
+/// Flags `--help` doesn't list, passed (after [`CHAT_ARGS`]) when the agent
+/// accepts them ([`crate::agent_env::accepts_hidden_flag`]). Without
+/// `--thinking-display summarized` a headless Claude sends its thinking as
+/// `""` (the `showThinkingSummaries` setting only counts interactively), so
+/// the chat view had none to show, for the main thread or sub-agents.
+pub const HIDDEN_CHAT_ARGS: [(&str, &str); 1] = [("--thinking-display", "summarized")];
 /// The MCP server (`vibed permission-mcp`) answering the chat view's
 /// permission prompts; Claude names its tool `mcp__vibe-ide__approve`.
 pub const PERMISSION_SERVER: &str = "vibe-ide";
@@ -2421,13 +2427,20 @@ impl SessionManager {
             .and_then(|h| h.command.first())
             .map(String::as_str);
         let permission_args = chat_permission_args(vibed);
-        let base: Vec<String> = CHAT_ARGS
+        let mut base: Vec<String> = CHAT_ARGS
             .iter()
             .filter(|a| {
                 !OPTIONAL_CHAT_ARGS.contains(a) || crate::agent_env::supports_flag(&command, a)
             })
             .map(|a| a.to_string())
             .collect();
+        if spec.protocol == AgentProtocol::Claude {
+            for (flag, value) in HIDDEN_CHAT_ARGS {
+                if crate::agent_env::accepts_hidden_flag(&command, flag) {
+                    base.extend([flag.to_string(), value.to_string()]);
+                }
+            }
+        }
         let chat_args = |resume: bool| {
             let mut args = base.clone();
             args.extend(permission_args.iter().cloned());

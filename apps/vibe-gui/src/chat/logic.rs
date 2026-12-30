@@ -406,6 +406,71 @@ impl ViewSwitch {
     }
 }
 
+/// How a message renders: as the main chat does, or compact (the Agents
+/// tab's conversation view: text and thinking read top to bottom, each
+/// tool call one line). The default is Compact: the Agents tab opens in
+/// its conversation view, and the main chat always asks for Full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderStyle {
+    Full,
+    #[default]
+    Compact,
+}
+
+/// What a compact-mode thinking part shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLook {
+    /// Redacted (empty) thinking that's over: nothing.
+    Skip,
+    /// Streaming with no text yet: the "Thinking…" shimmer.
+    Shimmer,
+    /// The text itself, live or not.
+    Text,
+}
+
+/// What thinking `text` shows in compact mode (`live`: still streaming).
+pub fn compact_thinking(text: &str, live: bool) -> ThinkingLook {
+    match (text.trim().is_empty(), live) {
+        (true, true) => ThinkingLook::Shimmer,
+        (true, false) => ThinkingLook::Skip,
+        (false, _) => ThinkingLook::Text,
+    }
+}
+
+/// A compact-mode tool line's labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLine {
+    /// The tool's display name ("Bash", "github · create_issue").
+    pub name: String,
+    /// What it does ("Run tests…" while running), unless that would only
+    /// repeat the name.
+    pub step: Option<String>,
+    /// The Haiku one-liner, unless empty or the step again.
+    pub summary: Option<String>,
+}
+
+/// The labels of a compact tool line for a call titled `title` doing
+/// `step`, with its Haiku `summary`.
+pub fn tool_line(title: &str, step: &str, summary: Option<&str>, running: bool) -> ToolLine {
+    let step = step.trim();
+    let step = (!step.is_empty() && step != title).then(|| {
+        if running && !step.ends_with('…') {
+            format!("{step}…")
+        } else {
+            step.to_string()
+        }
+    });
+    let summary = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Some(*s) != step.as_deref().map(|st| st.trim_end_matches('…')))
+        .map(str::to_string);
+    ToolLine {
+        name: title.to_string(),
+        step,
+        summary,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,5 +748,40 @@ mod tests {
         assert_eq!(v.shown(), ViewMode::Console);
         v.on_info(ViewMode::Console);
         assert!(!v.is_switching());
+    }
+
+    #[test]
+    fn compact_thinking_shows_text_live() {
+        assert_eq!(compact_thinking("", true), ThinkingLook::Shimmer);
+        assert_eq!(compact_thinking("  \n", true), ThinkingLook::Shimmer);
+        assert_eq!(compact_thinking("", false), ThinkingLook::Skip);
+        assert_eq!(compact_thinking("I'm checking", true), ThinkingLook::Text);
+        assert_eq!(compact_thinking("I'm checking", false), ThinkingLook::Text);
+    }
+
+    #[test]
+    fn tool_line_labels() {
+        let l = tool_line("Bash", "Run tests", Some("All 12 pass"), false);
+        assert_eq!(l.name, "Bash");
+        assert_eq!(l.step.as_deref(), Some("Run tests"));
+        assert_eq!(l.summary.as_deref(), Some("All 12 pass"));
+        // Running: the step ends with an ellipsis (once).
+        let l = tool_line("Bash", "Run tests", None, true);
+        assert_eq!(l.step.as_deref(), Some("Run tests…"));
+        assert_eq!(l.summary, None);
+        let l = tool_line("Read", "Reading main.rs…", None, true);
+        assert_eq!(l.step.as_deref(), Some("Reading main.rs…"));
+        // No step, or one that only repeats the name.
+        assert_eq!(tool_line("Task", "", None, false).step, None);
+        assert_eq!(tool_line("TodoWrite", "TodoWrite", None, false).step, None);
+        // A summary that's empty or the step again is dropped.
+        assert_eq!(
+            tool_line("Bash", "Run tests", Some("  "), false).summary,
+            None
+        );
+        assert_eq!(
+            tool_line("Bash", "Run tests", Some("Run tests"), true).summary,
+            None
+        );
     }
 }

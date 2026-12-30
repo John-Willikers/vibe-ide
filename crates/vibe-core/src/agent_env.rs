@@ -158,32 +158,71 @@ pub const HELP_TIMEOUT: Duration = Duration::from_secs(10);
 /// answer is yes, so a working agent never loses a flag over a hiccup, and
 /// it is asked again next time.
 pub fn supports_flag(program: &Path, flag: &str) -> bool {
+    let help = ask_once(program, "--help", || {
+        run_with_timeout(Command::new(program).arg("--help"), HELP_TIMEOUT)
+    });
+    help.is_none_or(|h| help_lists(&h, flag))
+}
+
+/// The value [`accepts_hidden_flag`] passes to see the flag refused.
+const PROBE_VALUE: &str = "vibe-probe";
+
+/// Whether `program` knows `flag`, an option taking a value that `--help`
+/// doesn't list (Claude Code's `--thinking-display`). It runs
+/// `program <flag> vibe-probe -p`, which a Claude Code knowing the flag
+/// refuses with "argument 'vibe-probe' is invalid" and one that doesn't
+/// with "unknown option"; neither starts a conversation. Asked once per
+/// binary, like [`supports_flag`], but when the answer can't be read it is
+/// no: passing an unknown flag would stop the agent from starting.
+pub fn accepts_hidden_flag(program: &Path, flag: &str) -> bool {
+    let out = ask_once(program, flag, || {
+        run_stderr_with_timeout(
+            Command::new(program).args([flag, PROBE_VALUE, "-p"]),
+            HELP_TIMEOUT,
+        )
+    });
+    out.is_some_and(|o| refuses_value(&o, PROBE_VALUE))
+}
+
+/// Whether `stderr` refuses `value` as an option's argument (the flag
+/// exists) rather than the option itself.
+fn refuses_value(stderr: &str, value: &str) -> bool {
+    stderr.contains(&format!("argument '{value}' is invalid"))
+}
+
+/// `ask()`'s output for `program` and `question`, run once per binary
+/// (path, size and mtime) and cached while it answers; `None` (not cached)
+/// when it didn't.
+fn ask_once(
+    program: &Path,
+    question: &str,
+    ask: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
-    static HELP: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>, String);
+    static ANSWERS: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
     let meta = std::fs::metadata(program).ok();
     let key = (
         program.to_path_buf(),
         meta.as_ref().map_or(0, |m| m.len()),
         meta.and_then(|m| m.modified().ok()),
+        question.to_string(),
     );
-    let cache = HELP.get_or_init(Default::default);
+    let cache = ANSWERS.get_or_init(Default::default);
     let cached = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
-    let help = cached.or_else(|| {
-        let help = run_with_timeout(Command::new(program).arg("--help"), HELP_TIMEOUT)
-            .map(|out| String::from_utf8_lossy(&out).into_owned())?;
+    cached.or_else(|| {
+        let out = String::from_utf8_lossy(&ask()?).into_owned();
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, help.clone());
-        Some(help)
-    });
-    help.is_none_or(|h| help_lists(&h, flag))
+            .insert(key, out.clone());
+        Some(out)
+    })
 }
 
 /// Whether help text `help` lists `flag` as an option (not as part of a
@@ -198,18 +237,45 @@ fn help_lists(help: &str, flag: &str) -> bool {
 /// Runs `cmd` with stdin closed and stderr discarded; its stdout if it
 /// exits successfully within `timeout`.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    let (status, out) = run_capturing(cmd, timeout, false)?;
+    status.success().then_some(out)
+}
+
+/// Runs `cmd` with stdin closed and stdout discarded; its stderr if it
+/// exits within `timeout`, whatever its exit status.
+fn run_stderr_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    run_capturing(cmd, timeout, true).map(|(_, err)| err)
+}
+
+/// Runs `cmd` with stdin closed, capturing stdout (or stderr when
+/// `stderr`) and discarding the other; its exit status and the captured
+/// output if it exits within `timeout`.
+fn run_capturing(
+    cmd: &mut Command,
+    timeout: Duration,
+    stderr: bool,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    let (out, err) = if stderr {
+        (Stdio::null(), Stdio::piped())
+    } else {
+        (Stdio::piped(), Stdio::null())
+    };
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut pipe: Box<dyn Read + Send> = if stderr {
+        Box::new(child.stderr.take()?)
+    } else {
+        Box::new(child.stdout.take()?)
+    };
     // Read on a thread so a shell writing more than a pipe buffer can't
     // deadlock against our wait.
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let _ = pipe.read_to_end(&mut buf);
         buf
     });
     let deadline = Instant::now() + timeout;
@@ -225,11 +291,8 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
             }
         }
     };
-    if !status.success() {
-        return None;
-    }
-    // The shell exited; a leftover background job could keep stdout open,
-    // so give the reader only a short grace.
+    // The process exited; a leftover background job could keep the pipe
+    // open, so give the reader only a short grace.
     let grace = Instant::now() + Duration::from_millis(500);
     while !reader.is_finished() {
         if Instant::now() >= grace {
@@ -237,7 +300,7 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    reader.join().ok()
+    reader.join().ok().map(|buf| (status, buf))
 }
 
 /// The last non-empty line, whitespace-trimmed, if every `:`-separated
@@ -552,6 +615,43 @@ mod tests {
         );
         // Help that can't be read: keep the flag.
         assert!(supports_flag(&dir.path().join("missing"), "--other-flag"));
+    }
+
+    #[test]
+    fn refuses_value_only_when_the_flag_exists() {
+        let known = "error: option '--thinking-display <display>' argument 'vibe-probe' \
+                     is invalid. Allowed choices are summarized, omitted, highlights.";
+        assert!(refuses_value(known, "vibe-probe"));
+        assert!(!refuses_value(
+            "error: unknown option '--thinking-display'",
+            "vibe-probe"
+        ));
+        assert!(!refuses_value("", "vibe-probe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_hidden_flag_reads_the_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\nif [ \"$1\" = --known ]; then\n  \
+             echo \"error: option '--known <v>' argument '$2' is invalid.\" >&2\nelse\n  \
+             echo \"error: unknown option '$1'\" >&2\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // See supports_flag_asks_the_program_once (ETXTBSY isn't cached).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !accepts_hidden_flag(&exe, "--known") {
+            assert!(Instant::now() < deadline, "the probe never answered");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!accepts_hidden_flag(&exe, "--unknown"));
+        // A program that can't be run: leave the flag out.
+        assert!(!accepts_hidden_flag(&dir.path().join("missing"), "--known"));
     }
 
     #[test]
