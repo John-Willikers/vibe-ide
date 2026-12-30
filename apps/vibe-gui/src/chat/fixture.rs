@@ -71,6 +71,12 @@ fn summary(tid: &str, t: &str) -> ChatEvent {
         text: t.into(),
     }
 }
+fn think(id: &str, t: &str) -> ChatEvent {
+    ChatEvent::ThinkingDelta {
+        id: id.into(),
+        text: t.into(),
+    }
+}
 fn end(id: &str) -> ChatEvent {
     ChatEvent::AssistantEnd { id: id.into() }
 }
@@ -463,7 +469,12 @@ pub fn agents_turn(now_ms: u64) -> Vec<ChatEvent> {
             text: String::new(),
         }),
         // The background agents keep going after the result.
+        // Its thinking comes as whole blocks (sub-agents' isn't streamed).
         start("sp1", Some("ag-port")),
+        think(
+            "sp1",
+            "I'm looking for where the include path is built, since the mismatch only shows up on Windows separators.",
+        ),
         text("sp1", "Reading the parser first."),
         tool(
             "sp1",
@@ -479,12 +490,17 @@ pub fn agents_turn(now_ms: u64) -> Vec<ChatEvent> {
             "pub fn include_path(dir: &str, name: &str) -> String {\n    format!(\"{dir}/{name}\")\n}",
             Some("ag-port"),
         ),
+        summary("sp-read", "include_path formats with a forward slash"),
         ChatEvent::AgentProgress {
             tool_use_id: "ag-port".into(),
             activity: "Reading lib.rs".into(),
             usage: usage(1, 30),
         },
         start("sp2", Some("ag-port")),
+        think(
+            "sp2",
+            "I'm weighing Path::join against normalizing the slashes; join plus canonicalize fixes both sides of the comparison.",
+        ),
         text(
             "sp2",
             "`include_path` joins with a `/`. Switching it to `Path::join` and canonicalizing both sides.",
@@ -498,7 +514,12 @@ pub fn agents_turn(now_ms: u64) -> Vec<ChatEvent> {
         ),
         end("sp2"),
         result("sp-edit", false, "The file was updated.", Some("ag-port")),
+        summary("sp-edit", "include_path now uses Path::join"),
         start("sp3", Some("ag-port")),
+        think(
+            "sp3",
+            "I'm running the config tests to confirm nothing else relied on the old format.",
+        ),
         tool(
             "sp3",
             "sp-test",

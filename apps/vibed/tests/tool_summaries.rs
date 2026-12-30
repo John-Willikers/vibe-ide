@@ -23,6 +23,12 @@ if [ "$1" = "--help" ]; then
   echo "  --forward-subagent-text  Forward subagent text and thinking"
   exit 0
 fi
+# ...and whether it knows the hidden --thinking-display (Claude refuses
+# the probe's bogus value).
+if [ "$1" = "--thinking-display" ]; then
+  echo "error: option '--thinking-display <display>' argument '$2' is invalid." >&2
+  exit 1
+fi
 case " $* " in
   *" --model haiku "*)
     echo "$*" >> "$D/haiku.log"

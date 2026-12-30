@@ -15,7 +15,9 @@
 //! `downloading` (a model download in progress), `voice-error`,
 //! `cleanup` (a cloud dictation just landed: the Clean up button),
 //! `agents` (the Agents tab's list: two background agents at work, two
-//! finished) and `agent-thread` (one running agent's thread).
+//! finished), `agent-thread` (one running agent's thread, as a
+//! conversation: its thinking, text and one line per tool) and
+//! `agent-thread-full` (the same with tool cards).
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
@@ -55,7 +57,7 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
     let mut events = fixture::first_turn();
     match scene {
         "empty" => return,
-        "agents" | "agent-thread" => {
+        "agents" | "agent-thread" | "agent-thread-full" => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
@@ -131,6 +133,10 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
             cx,
         ),
         "agent-thread" => c.preview_open_agent("ag-port", cx),
+        "agent-thread-full" => {
+            c.preview_open_agent("ag-port", cx);
+            c.preview_agent_full(cx);
+        }
         "voice-error" => {
             c.preview_draft("Also rename the helper to", window, cx);
             c.preview_voice_error("Voice: Loading the speech model timed out after 60 s", cx);

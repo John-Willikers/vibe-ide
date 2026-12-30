@@ -16,8 +16,8 @@ use gpui::{
     Window, div, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     spinner::Spinner,
     v_flex,
@@ -45,6 +45,9 @@ pub(super) struct AgentsState {
     pub thread_scroll: ScrollHandle,
     /// Jump to the thread's end at the next draw (just opened).
     pub jump: bool,
+    /// How a thread draws: Compact ("Conversation", the default) or Full
+    /// (the chat's tool cards).
+    pub style: logic::RenderStyle,
 }
 
 /// The Agents tab in the center pane, around a session's [`ChatView`].
@@ -403,7 +406,9 @@ impl ChatView {
                     .when_some(elapsed, |el, e| el.child(e))
                     .child(state_icon(row.state, cx))
                     .child(div().text_color(color).child(state_label)),
-            );
+            )
+            .child(self.render_style_toggle(cx));
+        let style = self.agents.style;
         let t = self.log.transcript();
         let mut thread = v_flex().w_full().min_w_0().gap_3();
         if let Some(a) = t.sub_agent(&row.tool_use_id)
@@ -414,7 +419,7 @@ impl ChatView {
         if let Some(call) = t.tool(&row.tool_use_id) {
             for mid in &call.children {
                 if let Some(m) = t.message(mid) {
-                    thread = thread.child(self.render_message_body(t, m, 1, window, cx));
+                    thread = thread.child(self.render_message_body(t, m, 1, style, window, cx));
                 }
             }
             if call.children.is_empty() {
@@ -480,6 +485,36 @@ impl ChatView {
                     .py_5()
                     .child(column(thread)),
             )
+            .into_any_element()
+    }
+
+    /// Conversation (text, thinking, one line per tool) | Full (tool cards).
+    fn render_style_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let compact = self.agents.style == logic::RenderStyle::Compact;
+        ButtonGroup::new("agent-thread-style")
+            .outline()
+            .xsmall()
+            .flex_shrink_0()
+            .child(
+                Button::new("agent-thread-conversation")
+                    .label("Conversation")
+                    .tooltip("What the agent says and thinks, one line per tool")
+                    .selected(compact),
+            )
+            .child(
+                Button::new("agent-thread-full")
+                    .label("Full")
+                    .tooltip("Every tool call as a card, as in the chat")
+                    .selected(!compact),
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                this.agents.style = if clicks.contains(&1) {
+                    logic::RenderStyle::Full
+                } else {
+                    logic::RenderStyle::Compact
+                };
+                cx.notify();
+            }))
             .into_any_element()
     }
 

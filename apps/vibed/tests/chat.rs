@@ -33,6 +33,12 @@ if [ "$1" = "--help" ]; then
   echo "  --forward-subagent-text  Forward subagent text and thinking"
   exit 0
 fi
+# ...and whether it knows the hidden --thinking-display (Claude refuses
+# the probe's bogus value).
+if [ "$1" = "--thinking-display" ]; then
+  echo "error: option '--thinking-display <display>' argument '$2' is invalid." >&2
+  exit 1
+fi
 echo "$*" >> "$D/argv.log"
 case " $* " in
   *" -p "*) ;;
@@ -1197,6 +1203,8 @@ async fn claude_settings_become_session_flags_and_persist() {
         .unwrap();
     assert!(chat.contains("--model opus"), "{chat}");
     assert!(!chat.contains("--dangerously-skip-permissions"), "{chat}");
+    // The fake knows the hidden flag, so Claude sends its thinking.
+    assert!(chat.contains("--thinking-display summarized"), "{chat}");
     drop(c);
     daemon.shutdown().await;
 }

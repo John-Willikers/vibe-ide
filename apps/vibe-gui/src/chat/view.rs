@@ -836,6 +836,12 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The Agents tab's thread with today's tool cards ("Full").
+    pub fn preview_agent_full(&mut self, cx: &mut Context<Self>) {
+        self.agents.style = super::logic::RenderStyle::Full;
+        cx.notify();
+    }
+
     pub fn preview_attach(&mut self, name: &str, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.composer
             .update(cx, |c, cx| c.add_attachment(name.to_string(), bytes, cx));
