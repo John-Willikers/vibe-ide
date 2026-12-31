@@ -227,11 +227,7 @@ mod tests {
         let r = got.recovered.unwrap();
         assert!(r.from_backup);
         assert_eq!(fs::read(&r.corrupt_copy).unwrap(), br#"{"n":"#);
-        assert!(
-            r.corrupt_copy
-                .to_string_lossy()
-                .contains("s.json.corrupt-")
-        );
+        assert!(r.corrupt_copy.to_string_lossy().contains("s.json.corrupt-"));
         // Restored in place: the next load is clean.
         let again = load_json_with_backup::<File>(&p).unwrap();
         assert_eq!(again.value, File { n: 7 });
@@ -251,7 +247,12 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert!(n[0].starts_with("s.json.corrupt-"), "{n:?}");
         // Missing: the default, nothing recovered.
-        assert!(load_json_with_backup::<File>(&p).unwrap().recovered.is_none());
+        assert!(
+            load_json_with_backup::<File>(&p)
+                .unwrap()
+                .recovered
+                .is_none()
+        );
     }
 
     #[test]
