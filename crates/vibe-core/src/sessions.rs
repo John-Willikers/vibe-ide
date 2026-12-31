@@ -46,6 +46,9 @@ use crate::tools::{RUN_PREFIX, ToolTerminals, is_run_id, is_tool_id};
 
 pub use crate::pty::{Attachment, BROADCAST_CAPACITY, Chunk};
 
+mod lost;
+pub use lost::claude_project_dir_name;
+
 const SESSIONS_FILE: &str = "sessions.json";
 /// Ended sessions, see [`SessionManager::archived`].
 pub const ARCHIVE_FILE: &str = "archive.json";
