@@ -123,7 +123,10 @@ fn planner_tools_shape_drafts() {
             "list_drafts",
             "upsert_draft",
             "remove_draft",
-            "propose_spike"
+            "propose_spike",
+            "github_search",
+            "github_issue",
+            "github_pull_request"
         ]
     );
     assert_eq!(mcp.call("list_drafts", json!({})).0, "No drafts yet.");
