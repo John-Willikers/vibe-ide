@@ -206,7 +206,8 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let plan = cx.new(|cx| PlanTabView::new(None, "preview".into(), cx));
+                    let plan =
+                        cx.new(|cx| PlanTabView::new(None, "preview".into(), "preview".into(), cx));
                     plan.update(cx, |p, cx| p.preview(scene(&name), cx));
                     if name == "flip" {
                         let view = plan.clone();

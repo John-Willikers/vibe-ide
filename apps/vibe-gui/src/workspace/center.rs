@@ -269,7 +269,8 @@ impl Workspace {
             }
             None => {
                 let backend = self.backend.clone();
-                let v = cx.new(|cx| PlanTabView::new(backend, s.id.clone(), cx));
+                let v =
+                    cx.new(|cx| PlanTabView::new(backend, s.id.clone(), s.project_id.clone(), cx));
                 self.plan_views.insert(s.id.clone(), v.clone());
                 v
             }

@@ -17,34 +17,56 @@
 //! [`REFRESH_EVERY`](rules::REFRESH_EVERY); the daemon answers from its
 //! copy and re-reads the issues that are due in the background (the
 //! header spinner shows while it does, [`SessionPlan::reading`]), pushing
-//! what changed. ↻ has it re-read them all. Editing happens on GitHub.
+//! what changed. ↻ has it re-read them all. Tasks are edited on GitHub.
+//!
+//! ＋ Add issue picks more of the project's open issues for the session
+//! (from the list, or a typed `#N`) and × takes one out of it
+//! (`SetSessionIssues`); the daemon pushes the new plan.
 
 use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, FontWeight, Hsla, Render, SharedString, Task,
-    Window, div, px, relative,
+    Animation, AnimationExt, AnyElement, Context, Entity, FontWeight, Hsla, Render, SharedString,
+    Subscription, Task, Window, div, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     h_flex,
+    input::{Input, InputEvent, InputState},
     spinner::Spinner,
     text::TextView,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, PlanIssue, PlanTask, ServerMsg, SessionPlan};
+use vibe_proto::{ClientMsg, IssueList, PlanIssue, PlanTask, ServerMsg, SessionPlan};
 
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
 use crate::logic::session_plan::{self as rules, List, Stage, TaskKey};
+use crate::modal;
+
+/// The ＋ Add issue picker.
+struct Picker {
+    /// Search, or a typed `#N`.
+    input: Entity<InputState>,
+    _sub: Subscription,
+    /// Picked issues, in the order picked.
+    picked: Vec<u64>,
+    /// The project's issues (the daemon's cached list).
+    list: Option<IssueList>,
+    /// Reading `list` failed.
+    error: Option<SharedString>,
+    _load: Option<Task<()>>,
+}
 
 pub struct PlanTabView {
     backend: Option<Backend>,
     session_id: String,
+    project_id: String,
     plan: Option<SessionPlan>,
     loading: bool,
     error: Option<SharedString>,
@@ -57,13 +79,24 @@ pub struct PlanTabView {
     flash_seq: u64,
     /// Merged sub-issues the user opened (they start collapsed).
     expanded: HashSet<u64>,
+    picker: Option<Picker>,
+    /// `SetSessionIssues` in flight.
+    saving: Option<Task<()>>,
+    /// Why the last change of the session's issues failed.
+    edit_error: Option<SharedString>,
 }
 
 impl PlanTabView {
-    pub fn new(backend: Option<Backend>, session_id: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        backend: Option<Backend>,
+        session_id: String,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut me = Self {
             backend,
             session_id,
+            project_id,
             plan: None,
             loading: false,
             error: None,
@@ -72,6 +105,9 @@ impl PlanTabView {
             flashes: HashMap::new(),
             flash_seq: 0,
             expanded: HashSet::new(),
+            picker: None,
+            saving: None,
+            edit_error: None,
         };
         me.fetch(false, cx);
         me
@@ -87,17 +123,29 @@ impl PlanTabView {
         self.generation.bump();
         self.request = None;
         self.loading = false;
+        self.saving = None;
         self.backend = backend;
+        if let Some(p) = &mut self.picker {
+            p._load = None;
+        }
         cx.notify();
     }
 
-    /// Pushed plans of this session.
+    /// Pushed plans of this session, and the project's issues (the
+    /// picker's list).
     pub fn on_server_msgs(&mut self, msgs: &[ServerMsg], cx: &mut Context<Self>) {
         for m in msgs {
-            if let ServerMsg::SessionPlanChanged(p) = m
-                && p.session_id == self.session_id
-            {
-                self.apply((**p).clone(), cx);
+            match m {
+                ServerMsg::SessionPlanChanged(p) if p.session_id == self.session_id => {
+                    self.apply((**p).clone(), cx);
+                }
+                ServerMsg::Issues(list) if list.project_id == self.project_id => {
+                    if let Some(p) = &mut self.picker {
+                        p.list = Some((**list).clone());
+                        cx.notify();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -147,6 +195,133 @@ impl PlanTabView {
                         this.loading = false;
                         this.error = Some(error_text(&e).into());
                     }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    // ---- editing the session's issues ------------------------------------
+
+    /// The plan's issue numbers.
+    fn in_plan(&self) -> Vec<u64> {
+        self.plan
+            .as_ref()
+            .map(|p| p.items.iter().map(|i| i.number).collect())
+            .unwrap_or_default()
+    }
+
+    /// Open the ＋ Add issue picker and read the project's issues (the
+    /// daemon's cached list).
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search, or type #123"));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.add_picked(cx),
+            InputEvent::Change => {
+                this.edit_error = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let load = self.backend.clone().map(|b| {
+            let fut = b.request(ClientMsg::ListIssues {
+                project_id: self.project_id.clone(),
+                refresh: false,
+            });
+            cx.spawn(async move |this, cx| {
+                let reply = fut.await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(p) = &mut this.picker else { return };
+                    match reply {
+                        Ok(ServerMsg::Issues(list)) => p.list = Some(*list),
+                        Ok(other) => p.error = Some(format!("unexpected reply {other:?}").into()),
+                        Err(e) => p.error = Some(error_text(&e).into()),
+                    }
+                    cx.notify();
+                });
+            })
+        });
+        self.edit_error = None;
+        self.picker = Some(Picker {
+            input,
+            _sub: sub,
+            picked: Vec::new(),
+            list: None,
+            error: None,
+            _load: load,
+        });
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.edit_error = None;
+        cx.notify();
+    }
+
+    fn toggle_picked(&mut self, number: u64, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.picker {
+            match p.picked.iter().position(|n| *n == number) {
+                Some(at) => {
+                    p.picked.remove(at);
+                }
+                None => p.picked.push(number),
+            }
+            cx.notify();
+        }
+    }
+
+    /// What the picker's Add sends.
+    fn picker_add(&self, cx: &Context<Self>) -> Vec<u64> {
+        self.picker.as_ref().map_or_else(Vec::new, |p| {
+            rules::to_add(&p.picked, &p.input.read(cx).value(), &self.in_plan())
+        })
+    }
+
+    fn add_picked(&mut self, cx: &mut Context<Self>) {
+        let add = self.picker_add(cx);
+        if !add.is_empty() {
+            self.set_issues(add, Vec::new(), cx);
+        }
+    }
+
+    /// `SetSessionIssues`: the daemon checks and saves the change, then
+    /// pushes the new plan. A refusal shows in the tab (or the picker).
+    fn set_issues(&mut self, add: Vec<u64>, remove: Vec<u64>, cx: &mut Context<Self>) {
+        if self.saving.is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.edit_error = Some("Not connected to vibed.".into());
+            cx.notify();
+            return;
+        };
+        let token = self.generation.current();
+        let msg = ClientMsg::SetSessionIssues {
+            session_id: self.session_id.clone(),
+            add,
+            remove,
+        };
+        self.edit_error = None;
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            let reply = backend.request(msg).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                this.saving = None;
+                match reply {
+                    Ok(ServerMsg::SessionUpdated(_)) => {
+                        this.picker = None;
+                        // The new plan is pushed; ask too, in case it raced.
+                        this.fetch(false, cx);
+                    }
+                    Ok(other) => {
+                        this.edit_error = Some(format!("unexpected reply {other:?}").into())
+                    }
+                    Err(e) => this.edit_error = Some(error_text(&e).into()),
                 }
                 cx.notify();
             });
@@ -219,6 +394,7 @@ impl PlanTabView {
                 self.loading || self.plan.as_ref().is_some_and(|p| p.reading),
                 |el| el.child(Spinner::new().small()),
             )
+            .child(add_issue_button("plan-add-issue", cx))
             .child(
                 Button::new("plan-refresh")
                     .ghost()
@@ -505,6 +681,130 @@ impl PlanTabView {
     }
 }
 
+/// ＋ Add issue: opens the picker.
+fn add_issue_button(id: &'static str, cx: &Context<PlanTabView>) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(Icon::new(Lucide::Plus))
+        .label("Add issue")
+        .tooltip("Add more of the project's issues to this session (its merge closes them)")
+        .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
+}
+
+impl PlanTabView {
+    /// The ＋ Add issue picker: the project's open issues not in the plan,
+    /// searchable; tick several, or type `#N`.
+    fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.picker.as_ref()?;
+        let theme = cx.theme();
+        let query = p.input.read(cx).value();
+        let in_plan = self.in_plan();
+        let add = rules::to_add(&p.picked, &query, &in_plan);
+        let typed = rules::typed_number(&query);
+        let mut rows = v_flex()
+            .id("plan-picker-rows")
+            .w_full()
+            .max_h(px(320.))
+            .overflow_y_scroll();
+        match &p.list {
+            None if p.error.is_none() => {
+                rows = rows.child(
+                    h_flex()
+                        .gap_2()
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().small())
+                        .child("Reading the project's issues…"),
+                );
+            }
+            None => {}
+            Some(list) => {
+                let shown = rules::picker_rows(&list.issues, &in_plan, &query);
+                if shown.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .py_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(rules::picker_empty(typed, &in_plan)),
+                    );
+                }
+                for (ix, i) in shown.into_iter().enumerate() {
+                    let number = i.number;
+                    let picked = p.picked.contains(&number);
+                    rows = rows.child(
+                        h_flex()
+                            .id(("plan-picker-row", ix))
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|st| st.bg(theme.secondary_hover))
+                            .when(picked, |el| el.bg(theme.secondary_active))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_picked(number, cx)),
+                            )
+                            .child(Checkbox::new(("plan-picker-check", ix)).checked(picked))
+                            .child(
+                                div()
+                                    .font_family(crate::fonts::mono())
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("#{number}")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(i.title.clone()),
+                            ),
+                    );
+                }
+            }
+        }
+        let error = self.edit_error.clone().or_else(|| p.error.clone());
+        let card = modal::card(
+            560.,
+            "Add issues to this session",
+            Some("They show in this plan, and the session's merge closes them.".into()),
+            cx,
+        )
+        .id("plan-picker")
+        .child(Input::new(&p.input))
+        .child(rows)
+        .when_some(error, |el, e| el.child(modal::error_line(e, cx)))
+        .child(
+            modal::footer()
+                .child(
+                    Button::new("plan-picker-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_picker(cx))),
+                )
+                .child(
+                    Button::new("plan-picker-add")
+                        .primary()
+                        .label(rules::add_label(&add))
+                        .loading(self.saving.is_some())
+                        .disabled(add.is_empty() || self.backend.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.add_picked(cx))),
+                ),
+        );
+        Some(modal::modal_dismissable(
+            "plan-picker-scrim",
+            card,
+            |this: &mut Self, _, cx| this.close_picker(cx),
+            cx,
+        ))
+    }
+}
+
 /// A sub-issue's stage: a spinner while its worker builds it or the
 /// coordinator reviews it.
 fn stage_pill(ix: usize, stage: Stage, cx: &Context<PlanTabView>) -> AnyElement {
@@ -599,10 +899,18 @@ impl Render for PlanTabView {
                 }
             }
         }
+        if self.picker.is_none()
+            && let Some(e) = &self.edit_error
+        {
+            body = body.child(note(e.to_string(), theme.danger));
+        }
+        let picker = self.render_picker(cx);
         v_flex()
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .child(header)
             .child(body)
+            .children(picker)
     }
 }
