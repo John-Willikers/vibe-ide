@@ -767,6 +767,31 @@ mod tests {
         assert!(!can_edit(Some(&solo), session_editable(&s)));
     }
 
+    #[test]
+    fn generate_plan_asks_for_proposals_only() {
+        let fresh = generate_prompt(false);
+        let update = generate_prompt(true);
+        for p in [&fresh, &update] {
+            // The session's plan tools (apps/vibed/src/session_mcp.rs).
+            assert!(p.contains("propose_existing_issue"), "{p}");
+            assert!(p.contains("propose_issue with"), "{p}");
+            assert!(p.contains("`## Tasks` checklist"), "{p}");
+            assert!(p.contains("git diff <base>...HEAD"), "{p}");
+            assert!(p.contains("recent commits"), "{p}");
+            assert!(p.contains("Don't attach or detach issues directly"), "{p}");
+            // One line: the console pastes it, then presses Enter.
+            assert!(!p.contains('\n'), "{p}");
+            assert!(!p.contains("  "), "{p}");
+        }
+        assert!(!fresh.contains("done or unrelated"));
+        assert!(update.contains("get_plan"));
+        assert!(update.contains("which of them look done or unrelated"));
+        assert!(update.contains("don't remove them"));
+        assert!(update.starts_with(&fresh[..fresh.find(" When you're done").unwrap()]));
+        assert_eq!(generate_label(false), "Generate plan");
+        assert_eq!(generate_label(true), "Update plan");
+    }
+
     fn new_kind() -> PlanProposalKind {
         PlanProposalKind::New {
             title: "Plan tab: keyboard shortcuts".into(),
