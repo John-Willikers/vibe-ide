@@ -23,6 +23,13 @@
 //! (from the list, or a typed `#N`) and × takes one out of it
 //! (`SetSessionIssues`); the daemon pushes the new plan. Epic and ended
 //! sessions show neither ([`rules::can_edit`]).
+//!
+//! Above the issues, **Proposed** lists the issues Claude suggested
+//! through its plan tools ([`SessionPlan::proposals`]): a new one is
+//! filed on GitHub and added with File & add (Edit changes its title and
+//! body first), an existing one is added with Add; Discard drops either
+//! (`AcceptPlanProposal` / `DiscardPlanProposal`). Nothing is filed until
+//! the user accepts it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,14 +43,17 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     spinner::Spinner,
     text::TextView,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, IssueList, PlanIssue, PlanTask, ServerMsg, SessionInfo, SessionPlan};
+use vibe_proto::{
+    ClientMsg, IssueList, PlanIssue, PlanProposal, PlanProposalKind, PlanTask, ServerMsg,
+    SessionInfo, SessionPlan,
+};
 
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
@@ -62,6 +72,13 @@ struct Picker {
     /// Reading `list` failed.
     error: Option<SharedString>,
     _load: Option<Task<()>>,
+}
+
+/// A `New` proposal's title and body being edited before File & add.
+struct ProposalEditor {
+    id: String,
+    title: Entity<InputState>,
+    body: Entity<TextareaState>,
 }
 
 pub struct PlanTabView {
@@ -90,6 +107,14 @@ pub struct PlanTabView {
     saving: Option<Task<()>>,
     /// Why the last change of the session's issues failed.
     edit_error: Option<SharedString>,
+    /// Proposals whose body is shown, by id.
+    proposals_open: HashSet<String>,
+    /// The proposal whose title and body are being edited.
+    editing: Option<ProposalEditor>,
+    /// Accept / Discard in flight, by proposal id.
+    proposal_requests: HashMap<String, Task<()>>,
+    /// Why the last Accept / Discard of a proposal failed, by id.
+    proposal_errors: HashMap<String, SharedString>,
 }
 
 impl PlanTabView {
@@ -116,6 +141,10 @@ impl PlanTabView {
             confirm_remove: None,
             saving: None,
             edit_error: None,
+            proposals_open: HashSet::new(),
+            editing: None,
+            proposal_requests: HashMap::new(),
+            proposal_errors: HashMap::new(),
         };
         me.fetch(false, cx);
         me
@@ -138,6 +167,7 @@ impl PlanTabView {
             if !editable {
                 self.picker = None;
                 self.confirm_remove = None;
+                self.editing = None;
             }
             cx.notify();
         }
@@ -155,6 +185,7 @@ impl PlanTabView {
         self.request = None;
         self.loading = false;
         self.saving = None;
+        self.proposal_requests.clear();
         self.backend = backend;
         if let Some(p) = &mut self.picker {
             p._load = None;
@@ -199,6 +230,18 @@ impl PlanTabView {
         }
         self.error = None;
         self.loading = false;
+        // Proposals accepted or discarded elsewhere leave nothing behind.
+        let ids: HashSet<&str> = plan.proposals.iter().map(|p| p.id.as_str()).collect();
+        self.proposals_open.retain(|id| ids.contains(id.as_str()));
+        self.proposal_errors
+            .retain(|id, _| ids.contains(id.as_str()));
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|e| !ids.contains(e.id.as_str()))
+        {
+            self.editing = None;
+        }
         self.plan = Some(plan);
         cx.notify();
     }
@@ -390,6 +433,130 @@ impl PlanTabView {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    // ---- proposals -------------------------------------------------------
+
+    fn proposal(&self, id: &str) -> Option<&PlanProposal> {
+        self.plan.as_ref()?.proposals.iter().find(|p| p.id == id)
+    }
+
+    /// Edit: the title and body of `New` proposal `id` open in place.
+    fn edit_proposal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(PlanProposalKind::New { title, body, .. }) = self.proposal(&id).map(|p| &p.kind)
+        else {
+            return;
+        };
+        let (title, body) = (title.clone(), body.clone());
+        let title = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Title");
+            i.set_value(title, window, cx);
+            i
+        });
+        let body = cx.new(|cx| {
+            let mut i = TextareaState::new(window, cx)
+                .placeholder("Body: markdown, with a ## Tasks checklist")
+                .auto_grow(6, 18);
+            i.set_value(body, window, cx);
+            i
+        });
+        title.update(cx, |i, cx| i.focus(window, cx));
+        self.proposal_errors.remove(&id);
+        self.editing = Some(ProposalEditor { id, title, body });
+        cx.notify();
+    }
+
+    /// Open proposal `id`'s editor (previews and screenshots).
+    pub fn preview_edit_proposal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_proposal(id.to_string(), window, cx);
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = self.editing.take() {
+            self.proposal_errors.remove(&e.id);
+        }
+        cx.notify();
+    }
+
+    /// File & add (a `New` proposal, with the editor's changes) or Add (an
+    /// `Existing` one): `AcceptPlanProposal`. The new plan comes back.
+    fn accept_proposal(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(p) = self.proposal(&id) else { return };
+        let edit = match self.editing.as_ref().filter(|e| e.id == id) {
+            Some(e) => {
+                let title = e.title.read(cx).value();
+                let body = e.body.read(cx).value();
+                match rules::proposal_edit(&p.kind, &title, &body) {
+                    Ok(edit) => edit,
+                    Err(why) => {
+                        self.proposal_errors.insert(id, why.into());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+        let msg = ClientMsg::AcceptPlanProposal {
+            session_id: self.session_id.clone(),
+            id: id.clone(),
+            edit,
+        };
+        self.proposal_request(id, msg, cx);
+    }
+
+    fn discard_proposal(&mut self, id: String, cx: &mut Context<Self>) {
+        let msg = ClientMsg::DiscardPlanProposal {
+            session_id: self.session_id.clone(),
+            id: id.clone(),
+        };
+        self.proposal_request(id, msg, cx);
+    }
+
+    /// Send Accept / Discard for proposal `id`; its row spins meanwhile
+    /// and shows the error, if any.
+    fn proposal_request(&mut self, id: String, msg: ClientMsg, cx: &mut Context<Self>) {
+        if self.proposal_requests.contains_key(&id) {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.proposal_errors
+                .insert(id, "Not connected to vibed.".into());
+            cx.notify();
+            return;
+        };
+        let token = self.generation.current();
+        self.proposal_errors.remove(&id);
+        let key = id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let reply = backend.request(msg).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                this.proposal_requests.remove(&id);
+                match reply {
+                    Ok(ServerMsg::SessionPlan(p)) => {
+                        if this.editing.as_ref().is_some_and(|e| e.id == id) {
+                            this.editing = None;
+                        }
+                        this.apply(*p, cx);
+                    }
+                    Ok(other) => {
+                        this.proposal_errors
+                            .insert(id, format!("unexpected reply {other:?}").into());
+                    }
+                    Err(e) => {
+                        this.proposal_errors.insert(id, error_text(&e).into());
+                        // The daemon keeps a failed filing's note: read it.
+                        this.fetch(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.proposal_requests.insert(key, task);
         cx.notify();
     }
 
@@ -887,6 +1054,250 @@ impl PlanTabView {
 }
 
 impl PlanTabView {
+    /// **Proposed**: the issues Claude suggested, each with its accept
+    /// (File & add / Add) and Discard; `None` without proposals, or when
+    /// the plan can't change (Epic and ended sessions).
+    fn render_proposals(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let plan = self.plan.as_ref().filter(|_| self.can_edit())?;
+        if plan.proposals.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let mut section = v_flex()
+            .id("plan-proposed")
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.info.opacity(0.5))
+            .bg(theme.info.opacity(0.06))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(Lucide::Sparkles).small().text_color(theme.info))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Proposed"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(rules::PROPOSED_HINT),
+                    ),
+            );
+        for (ix, p) in plan.proposals.iter().enumerate() {
+            section = section.child(self.render_proposal(ix, p, cx));
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_proposal(&self, ix: usize, p: &PlanProposal, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let busy = self.proposal_requests.contains_key(&p.id);
+        let editing = self.editing.as_ref().filter(|e| e.id == p.id);
+        let open = self.proposals_open.contains(&p.id);
+        let error = rules::proposal_error(p, self.proposal_errors.get(&p.id).map(|e| e.as_ref()))
+            .map(|e| SharedString::from(e.to_string()));
+        let id = p.id.clone();
+        let accept = Button::new(("plan-proposal-accept", ix))
+            .small()
+            .primary()
+            .label(rules::accept_label(&p.kind))
+            .loading(busy)
+            .disabled(busy)
+            .tooltip(match p.kind {
+                PlanProposalKind::New { .. } => "File it on GitHub and add it to this plan",
+                PlanProposalKind::Existing { .. } => "Add it to this plan",
+            })
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| this.accept_proposal(id.clone(), cx)
+            }));
+        let discard = Button::new(("plan-proposal-discard", ix))
+            .small()
+            .ghost()
+            .label("Discard")
+            .disabled(busy)
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| this.discard_proposal(id.clone(), cx)
+            }));
+        let mut row = v_flex()
+            .id(("plan-proposal", ix))
+            .w_full()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background);
+        match &p.kind {
+            PlanProposalKind::Existing { number, title } => {
+                row = row.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .child(
+                            Icon::new(Lucide::Link)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .child(rules::existing_line(*number, title, p.reason.as_deref())),
+                        )
+                        .child(discard)
+                        .child(accept),
+                );
+            }
+            PlanProposalKind::New {
+                title,
+                body,
+                labels,
+            } => {
+                let mut head = h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        Button::new(("plan-proposal-open", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(if open || editing.is_some() {
+                                Lucide::ChevronDown
+                            } else {
+                                Lucide::ChevronRight
+                            }))
+                            .tooltip(if open {
+                                "Hide its body"
+                            } else {
+                                "Show its body"
+                            })
+                            .disabled(editing.is_some())
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| {
+                                    if !this.proposals_open.remove(&id) {
+                                        this.proposals_open.insert(id.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(pill("New issue", theme.info))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title.clone()),
+                    );
+                for l in labels {
+                    head = head.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .bg(theme.secondary)
+                            .child(l.clone()),
+                    );
+                }
+                head = head
+                    .when(editing.is_none(), |el| {
+                        el.child(
+                            Button::new(("plan-proposal-edit", ix))
+                                .small()
+                                .ghost()
+                                .label("Edit")
+                                .disabled(busy)
+                                .on_click(cx.listener({
+                                    let id = id.clone();
+                                    move |this, _, window, cx| {
+                                        this.edit_proposal(id.clone(), window, cx)
+                                    }
+                                })),
+                        )
+                    })
+                    .when(editing.is_some(), |el| {
+                        el.child(
+                            Button::new(("plan-proposal-cancel", ix))
+                                .small()
+                                .ghost()
+                                .label("Cancel edit")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
+                        )
+                    })
+                    .child(discard)
+                    .child(accept);
+                row = row.child(head);
+                if let Some(reason) = p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                    row = row.child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(reason.to_string()),
+                    );
+                }
+                if let Some(e) = editing {
+                    row = row.child(
+                        v_flex()
+                            .w_full()
+                            .px_3()
+                            .pb_3()
+                            .gap_2()
+                            .child(Input::new(&e.title))
+                            .child(Textarea::new(&e.body)),
+                    );
+                } else if open {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_sm()
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!("plan-proposal-{ix}-md")),
+                                    body.clone(),
+                                )
+                                .selectable(true),
+                            ),
+                    );
+                }
+            }
+        }
+        row.when_some(error, |el, e| {
+            el.child(
+                h_flex()
+                    .px_3()
+                    .pb_2()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(Icon::new(Lucide::TriangleAlert).xsmall())
+                    .child(e),
+            )
+        })
+        .into_any_element()
+    }
+
     /// "Remove #N from this session's plan?" after its ×.
     fn render_confirm_remove(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let number = self.confirm_remove.filter(|_| self.can_edit())?;
@@ -1003,11 +1414,15 @@ impl Render for PlanTabView {
                 if let Some(e) = &plan.error {
                     body = body.child(note(e.clone(), theme.warning));
                 }
+                let proposals = self.render_proposals(cx);
+                let proposed = proposals.is_some();
+                body = body.children(proposals);
                 if plan.items.is_empty() && plan.error.is_none() {
                     body = body.child(
                         v_flex()
                             .w_full()
-                            .pt_16()
+                            .when(proposed, |el| el.pt_4())
+                            .when(!proposed, |el| el.pt_16())
                             .gap_3()
                             .items_center()
                             .child(
