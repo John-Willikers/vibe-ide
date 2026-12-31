@@ -1670,10 +1670,13 @@ fn hooked_agents_get_settings_env_and_a_token_on_every_start() {
     let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
     let line = out.lines().find(|l| l.contains("HOOKED:")).unwrap();
     let fields: Vec<&str> = line.trim_start_matches("HOOKED:").split('|').collect();
-    assert_eq!(
-        fields[0],
-        format!("--settings {} -- do it", settings.display())
+    // Then the plan tool server (every Claude code session gets it).
+    assert!(
+        fields[0].starts_with(&format!("--settings {} --mcp-config=", settings.display())),
+        "{}",
+        fields[0]
     );
+    assert!(fields[0].ends_with(" -- do it"), "{}", fields[0]);
     assert_eq!(fields[1], "/run/hooks.sock");
     assert_eq!(fields[2], info.id);
     let token = fields[3].to_string();
@@ -1719,7 +1722,12 @@ fn hooked_agents_get_settings_env_and_a_token_on_every_start() {
     let out = String::from_utf8_lossy(&full_output(&sm, &info.id)).into_owned();
     let line = out.lines().rfind(|l| l.contains("HOOKED:")).unwrap();
     let fields: Vec<&str> = line.trim_start_matches("HOOKED:").split('|').collect();
-    assert_eq!(fields[0], format!("--settings {}", settings.display()));
+    assert!(
+        fields[0].starts_with(&format!("--settings {} --mcp-config=", settings.display())),
+        "{}",
+        fields[0]
+    );
+    assert!(!fields[0].contains(" -- do it"), "{}", fields[0]);
     assert_ne!(fields[3], token);
     assert!(sm.verify_hook_token(&info.id, fields[3]));
     assert!(!sm.verify_hook_token(&info.id, &token));
@@ -1744,7 +1752,7 @@ fn hooked_agents_get_settings_env_and_a_token_on_every_start() {
 }
 
 #[test]
-fn issue_sessions_get_the_plan_tool_server_on_every_start() {
+fn claude_code_sessions_get_the_plan_tool_server_on_every_start() {
     let fx = Fixture::new();
     let sm = fx.manager().with_hooks(HookSetup {
         command: vec!["/x/vibed".into(), "hook".into()],
@@ -1763,11 +1771,19 @@ fn issue_sessions_get_the_plan_tool_server_on_every_start() {
             .unwrap()
             .to_string()
     };
-    // Not from an issue: no plan tool.
+    // Not from an issue: the plan tools all the same (issues can be added
+    // while it runs).
     let plain = sm.create("proj", opts("hooked")).unwrap();
     wait_output(&sm, &plain.id, "HOOKED:");
     let out = String::from_utf8_lossy(&full_output(&sm, &plain.id)).into_owned();
-    assert!(!out.contains("--mcp-config"), "{out}");
+    let args = args_of(out.lines().find(|l| l.contains("HOOKED:")).unwrap());
+    let config = format!(
+        r#"--mcp-config={{"mcpServers":{{"vibe-session":{{"type":"stdio","command":"/x/vibed","args":["session-mcp","--socket","/run/d.sock","--session","{}"]}}}}}}"#,
+        plain.id
+    );
+    assert!(args.contains(&config), "{args}");
+    assert!(args.contains("--allowedTools=mcp__vibe-session "), "{args}");
+    assert!(args.contains("It may have no issues yet"), "{args}");
 
     let info = sm
         .create(
@@ -1789,7 +1805,7 @@ fn issue_sessions_get_the_plan_tool_server_on_every_start() {
     assert!(args.contains(&config), "{args}");
     assert!(args.contains("--allowedTools=mcp__vibe-session "), "{args}");
     assert!(
-        args.contains("--append-system-prompt This session works on GitHub issues"),
+        args.contains("--append-system-prompt This session's plan is the task lists"),
         "{args}"
     );
     assert!(

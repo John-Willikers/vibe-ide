@@ -1889,15 +1889,18 @@ impl SessionManager {
         // Plan threads and spikes bring their own prompt (in `extra_args`).
         let mut system = (spec.session_prompt && r.kind == SessionKind::Code)
             .then(|| vibe_config::agents::session_prompt(&r.branch, &r.base));
-        // A session started from issues gets its plan tool server (on top
-        // of the user's own MCP servers: no `--strict-mcp-config`).
+        // Every Claude code session gets its plan tool server, issues or
+        // not (they can be added while it runs), on top of the user's own
+        // MCP servers: no `--strict-mcp-config`.
         if let Some(config) = self.session_mcp_config(s, spec) {
             let server = vibe_config::agents::SESSION_MCP_SERVER;
             args.push(format!("--mcp-config={config}"));
             args.push(format!("--allowedTools=mcp__{server}"));
             let plan = vibe_config::agents::SESSION_PLAN_PROMPT;
             system = Some(match system {
-                Some(p) => format!("{p}\n\n{plan}"),
+                // One line, like `session_prompt`: it is passed as an
+                // argument, and shims (cmd.exe) may cut it at a newline.
+                Some(p) => format!("{p} {plan}"),
                 None => plan.to_string(),
             });
         }
@@ -1954,11 +1957,12 @@ impl SessionManager {
     }
 
     /// The `--mcp-config` JSON registering the session's plan tool server
-    /// (see [`HookSetup::session_mcp`]): for Claude code sessions started
-    /// from issues, once the daemon set it up.
+    /// (see [`HookSetup::session_mcp`]): for every Claude code session,
+    /// with issues or not (they can be added while it runs), once the
+    /// daemon set it up.
     fn session_mcp_config(&self, s: &Session, spec: &AgentSpec) -> Option<String> {
         let r = &s.record;
-        if spec.hooks != HookFlavor::Claude || r.kind != SessionKind::Code || r.issues.is_empty() {
+        if spec.hooks != HookFlavor::Claude || r.kind != SessionKind::Code {
             return None;
         }
         let hooks = self.hooks()?;

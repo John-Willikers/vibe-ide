@@ -624,7 +624,10 @@ pub fn render(plan: &SessionPlan) -> String {
     if plan.items.is_empty() {
         return match &plan.error {
             Some(e) => format!("The plan couldn't be read: {e}"),
-            None => "This session has no issues, so no plan.".into(),
+            None => "This session has no issues yet, so no plan. A plan is made by adding \
+                     GitHub issues to the session: the user adds them from the Plan tab, and \
+                     the plan tools can too. Call get_plan again once issues were added."
+                .into(),
         };
     }
     let mut out = format!(
