@@ -8,7 +8,8 @@
 # task ticks, a GitHub read error, issues without task lists, an Epic
 # session's sub-issue stages (no edit controls), a session without issues
 # ("No plan yet"), the ＋ Add issue picker (ticked rows, a typed #N) and
-# the × confirmation.
+# the × confirmation, Claude's proposals (with and without a plan, one in
+# Edit) and Generate plan disabled while Claude works.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -63,3 +64,7 @@ shot noplan dark 3 07-no-plan-yet.png
 shot picker dark 3 08-add-issue-picker.png
 shot typed dark 3 09-add-issue-typed.png
 shot remove dark 3 10-remove-confirm.png
+shot proposed dark 3 11-proposed.png
+shot proposals dark 3 12-proposals-update-plan.png
+shot editprop dark 3 13-proposal-edit.png
+shot busy dark 3 14-generate-busy.png

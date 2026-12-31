@@ -3,14 +3,15 @@
 //! boxes flipped between two copies of the plan, how often to re-read
 //! the issues from GitHub, and where an Epic session's sub-issues stand
 //! (a sub-issue is done once merged, not once its boxes are ticked),
-//! and the ＋ Add issue picker's list.
+//! the ＋ Add issue picker's list, and the Proposed section (issues the
+//! agent suggested, waiting for the user's OK).
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use vibe_proto::{
-    IssueInfo, IssueStage, PlanIssue, PlanTask, SessionInfo, SessionKind, SessionPlan,
-    SessionStatus,
+    IssueInfo, IssueStage, PlanIssue, PlanProposal, PlanProposalKind, PlanTask, ProposalEdit,
+    SessionInfo, SessionKind, SessionPlan, SessionStatus,
 };
 
 /// While the tab is shown, the plan is asked for this often: the daemon
@@ -317,6 +318,124 @@ pub fn add_label(add: &[u64]) -> String {
 /// The × button's question.
 pub fn remove_confirmation(number: u64) -> String {
     format!("Remove #{number} from this session's plan? Its merge won't close it.")
+}
+
+// ---- Generate plan --------------------------------------------------------
+
+/// What Generate plan asks the session's agent (Claude, with its plan
+/// tools): propose the issues this work is about, existing and new, for
+/// the user to accept in the Plan tab. `update`: the plan already has
+/// issues (the button reads Update plan); Claude also says which of them
+/// look done or unrelated, without removing them.
+pub fn generate_prompt(update: bool) -> String {
+    let mut p = String::from(
+        "Make a plan for what this session is working on. Look at our conversation so far, \
+this branch's recent commits, and its changes against the branch it was started from \
+(`git diff <base>...HEAD`, where <base> is usually the project's default branch). For each \
+existing GitHub issue of this project that this work is about, call propose_existing_issue \
+with a one-line reason. For work no issue covers, call propose_issue with a short title and a \
+body that says why and has a `## Tasks` checklist (`- [ ]` items), one issue per piece of work. \
+Don't attach or detach issues directly: the user reviews your proposals in the Plan tab and \
+accepts the ones they want.",
+    );
+    if update {
+        p.push_str(
+            " This session already has issues (get_plan shows them): don't propose them again. \
+Also tell me which of them look done or unrelated to this work; don't remove them.",
+        );
+    }
+    p.push_str(" When you're done, sum up what you proposed in a few lines.");
+    p
+}
+
+/// Generate plan shows: the plan can change (not an Epic or ended
+/// session, see [`can_edit`]) and the session runs Claude, whose plan
+/// tools take the proposals (`claude`).
+pub fn can_generate(plan: Option<&SessionPlan>, session_editable: bool, claude: bool) -> bool {
+    claude && can_edit(plan, session_editable)
+}
+
+/// Why Generate plan is disabled right now (its tooltip), `None` when
+/// the agent can take a message: not mid-turn (as the composer waits for
+/// a turn to end), not waiting on a question, not exited.
+pub fn generate_blocked(status: &SessionStatus) -> Option<&'static str> {
+    match status {
+        SessionStatus::Idle | SessionStatus::Standby { .. } => None,
+        SessionStatus::Starting => Some("Claude is starting: wait for it to be ready."),
+        SessionStatus::Working => Some("Claude is working: wait for its turn to end."),
+        SessionStatus::NeedsInput => Some("Claude is waiting for your answer first."),
+        SessionStatus::Exited { .. } => Some("The agent has exited: restart it first."),
+        SessionStatus::Ended => Some("The session has ended."),
+    }
+}
+
+/// The button: Generate plan for a session without issues, Update plan
+/// once it has some.
+pub fn generate_label(has_issues: bool) -> &'static str {
+    if has_issues {
+        "Update plan"
+    } else {
+        "Generate plan"
+    }
+}
+
+// ---- proposals ------------------------------------------------------------
+
+/// The Proposed section's note under its title.
+pub const PROPOSED_HINT: &str =
+    "Claude suggests these: nothing is filed or added until you say so.";
+
+/// A proposal's accept button: a new issue is filed on GitHub first.
+pub fn accept_label(kind: &PlanProposalKind) -> &'static str {
+    match kind {
+        PlanProposalKind::New { .. } => "File & add",
+        PlanProposalKind::Existing { .. } => "Add",
+    }
+}
+
+/// An `Existing` proposal's line: `#12 Fix the footer: it's what the
+/// diff touches` (without a reason, just `#12 Fix the footer`).
+pub fn existing_line(number: u64, title: &str, reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("#{number} {title}: {r}"),
+        None => format!("#{number} {title}"),
+    }
+}
+
+/// What a proposal's row shows as its error: the last request's failure
+/// here (`local`), else the daemon's note of the last failed filing.
+pub fn proposal_error<'a>(p: &'a PlanProposal, local: Option<&'a str>) -> Option<&'a str> {
+    local.or(p.error.as_deref())
+}
+
+/// Edit's changes to a `New` proposal before File & add: `None` when the
+/// title and body are as proposed (the daemon files it as is), `Err` when
+/// the title was cleared. Labels are kept.
+pub fn proposal_edit(
+    kind: &PlanProposalKind,
+    title: &str,
+    body: &str,
+) -> Result<Option<ProposalEdit>, &'static str> {
+    let PlanProposalKind::New {
+        title: was_title,
+        body: was_body,
+        labels,
+    } = kind
+    else {
+        return Ok(None);
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("The issue needs a title.");
+    }
+    if title == was_title.trim() && body == was_body {
+        return Ok(None);
+    }
+    Ok(Some(ProposalEdit {
+        title: title.to_string(),
+        body: body.to_string(),
+        labels: labels.clone(),
+    }))
 }
 
 #[cfg(test)]
@@ -667,6 +786,141 @@ mod tests {
         s.status = SessionStatus::Ended;
         assert!(!session_editable(&s));
         assert!(!can_edit(Some(&solo), session_editable(&s)));
+    }
+
+    #[test]
+    fn generate_plan_asks_for_proposals_only() {
+        let fresh = generate_prompt(false);
+        let update = generate_prompt(true);
+        for p in [&fresh, &update] {
+            // The session's plan tools (apps/vibed/src/session_mcp.rs).
+            assert!(p.contains("propose_existing_issue"), "{p}");
+            assert!(p.contains("propose_issue with"), "{p}");
+            assert!(p.contains("`## Tasks` checklist"), "{p}");
+            assert!(p.contains("git diff <base>...HEAD"), "{p}");
+            assert!(p.contains("recent commits"), "{p}");
+            assert!(p.contains("Don't attach or detach issues directly"), "{p}");
+            // One line: the console pastes it, then presses Enter.
+            assert!(!p.contains('\n'), "{p}");
+            assert!(!p.contains("  "), "{p}");
+        }
+        assert!(!fresh.contains("done or unrelated"));
+        assert!(update.contains("get_plan"));
+        assert!(update.contains("which of them look done or unrelated"));
+        assert!(update.contains("don't remove them"));
+        assert!(update.starts_with(&fresh[..fresh.find(" When you're done").unwrap()]));
+        assert_eq!(generate_label(false), "Generate plan");
+        assert_eq!(generate_label(true), "Update plan");
+    }
+
+    #[test]
+    fn generate_plan_waits_for_the_turn_and_skips_epic_and_ended_sessions() {
+        let solo = plan(vec![]);
+        assert!(can_generate(Some(&solo), true, true));
+        // Not Claude: no plan tools to propose with.
+        assert!(!can_generate(Some(&solo), true, false));
+        assert!(!can_generate(Some(&epic_plan()), true, true));
+        // Ended (or not a code session), or the plan not read yet.
+        assert!(!can_generate(Some(&solo), false, true));
+        assert!(!can_generate(None, true, true));
+        assert_eq!(generate_blocked(&SessionStatus::Idle), None);
+        assert_eq!(
+            generate_blocked(&SessionStatus::Standby { shells: 1 }),
+            None
+        );
+        for busy in [
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::NeedsInput,
+            SessionStatus::Exited { code: Some(1) },
+            SessionStatus::Ended,
+        ] {
+            assert!(generate_blocked(&busy).is_some(), "{busy:?}");
+        }
+        assert_eq!(
+            generate_blocked(&SessionStatus::Working),
+            Some("Claude is working: wait for its turn to end.")
+        );
+    }
+
+    fn new_kind() -> PlanProposalKind {
+        PlanProposalKind::New {
+            title: "Plan tab: keyboard shortcuts".into(),
+            body: "## Tasks\n- [ ] j/k\n".into(),
+            labels: vec!["enhancement".into()],
+        }
+    }
+
+    #[test]
+    fn proposals_read_as_file_and_add_or_add() {
+        let existing = PlanProposalKind::Existing {
+            number: 12,
+            title: "Fix the footer".into(),
+        };
+        assert_eq!(accept_label(&new_kind()), "File & add");
+        assert_eq!(accept_label(&existing), "Add");
+        assert_eq!(
+            existing_line(12, "Fix the footer", Some("the diff touches it")),
+            "#12 Fix the footer: the diff touches it"
+        );
+        assert_eq!(
+            existing_line(12, "Fix the footer", Some("  ")),
+            "#12 Fix the footer"
+        );
+        assert_eq!(
+            existing_line(12, "Fix the footer", None),
+            "#12 Fix the footer"
+        );
+        let mut p = PlanProposal {
+            id: "p1".into(),
+            kind: existing,
+            reason: None,
+            error: Some("gh: HTTP 502".into()),
+        };
+        assert_eq!(proposal_error(&p, None), Some("gh: HTTP 502"));
+        assert_eq!(
+            proposal_error(&p, Some("Not connected")),
+            Some("Not connected")
+        );
+        p.error = None;
+        assert_eq!(proposal_error(&p, None), None);
+    }
+
+    #[test]
+    fn an_edit_is_sent_only_when_something_changed() {
+        let kind = new_kind();
+        assert_eq!(
+            proposal_edit(
+                &kind,
+                " Plan tab: keyboard shortcuts ",
+                "## Tasks\n- [ ] j/k\n"
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            proposal_edit(&kind, "Shortcuts", "## Tasks\n- [ ] j/k\n"),
+            Ok(Some(ProposalEdit {
+                title: "Shortcuts".into(),
+                body: "## Tasks\n- [ ] j/k\n".into(),
+                labels: vec!["enhancement".into()],
+            }))
+        );
+        assert_eq!(
+            proposal_edit(&kind, "Plan tab: keyboard shortcuts", "more")
+                .unwrap()
+                .unwrap()
+                .body,
+            "more"
+        );
+        assert_eq!(
+            proposal_edit(&kind, "  ", "x"),
+            Err("The issue needs a title.")
+        );
+        let existing = PlanProposalKind::Existing {
+            number: 1,
+            title: "x".into(),
+        };
+        assert_eq!(proposal_edit(&existing, "", ""), Ok(None));
     }
 
     #[test]
