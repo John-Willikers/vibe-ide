@@ -4,6 +4,7 @@ use gpui::{ClickEvent, Context, Window};
 use vibe_proto::{ClientMsg, ServerMsg, SessionStatus};
 
 use crate::backend::error_text;
+use crate::logic::repo_repair::is_damaged;
 
 use super::{Dialog, Source, Workspace};
 
@@ -88,10 +89,13 @@ impl Workspace {
                             this.toggle_selected_view(Some(view), cx);
                         }
                     }
-                    Ok(other) => {
-                        this.fail_create(format!("unexpected reply: {other:?}"), dialog_open, cx)
-                    }
-                    Err(e) => this.fail_create(error_text(&e), dialog_open, cx),
+                    Ok(other) => this.fail_create(
+                        format!("unexpected reply: {other:?}"),
+                        false,
+                        dialog_open,
+                        cx,
+                    ),
+                    Err(e) => this.fail_create(error_text(&e), is_damaged(&e), dialog_open, cx),
                 }
                 cx.notify();
             });
@@ -99,11 +103,28 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn fail_create(&mut self, msg: String, in_dialog: bool, cx: &mut Context<Self>) {
+    /// `damaged`: git failed because the repo looks damaged; the dialog
+    /// offers Check & repair.
+    pub(super) fn fail_create(
+        &mut self,
+        msg: String,
+        damaged: bool,
+        in_dialog: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_open = None;
         if in_dialog && let Some(Dialog::NewSession(d)) = &mut self.dialog {
             d.busy = false;
             d.error = Some(msg.into());
+            d.damaged = damaged;
+        } else if damaged {
+            self.toast_later(
+                format!(
+                    "Could not start a session: {msg}. The repo looks damaged: use \
+                     \u{201c}Git: check & repair this project's repo\u{2026}\u{201d}."
+                ),
+                cx,
+            );
         } else {
             self.toast_later(format!("Could not start a session: {msg}"), cx);
         }
@@ -120,8 +141,15 @@ impl Workspace {
             return;
         };
         let msg = match action {
-            SessionAction::Restart => ClientMsg::RestartSession { session_id: id },
-            SessionAction::Stop => ClientMsg::StopSession { session_id: id },
+            SessionAction::Restart => ClientMsg::RestartSession {
+                session_id: id.clone(),
+            },
+            SessionAction::Stop => ClientMsg::StopSession {
+                session_id: id.clone(),
+            },
+            SessionAction::Forget => ClientMsg::ForgetSession {
+                session_id: id.clone(),
+            },
         };
         let stamp = self.clock.stamp();
         let fut = b.request(msg);
@@ -135,6 +163,14 @@ impl Workspace {
                 match reply {
                     Ok(ServerMsg::SessionUpdated(info)) => {
                         this.apply_session(info, Source::Reply(stamp), cx)
+                    }
+                    // Forgotten: drop the tab now, as after End.
+                    Ok(ServerMsg::Ok) if matches!(action, SessionAction::Forget) => {
+                        if let Some(mut info) = this.sessions.iter().find(|s| s.id == id).cloned() {
+                            info.status = SessionStatus::Ended;
+                            this.apply_session(info, Source::Push, cx);
+                        }
+                        this.load_archived(cx);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -236,6 +272,8 @@ impl Workspace {
 pub(super) enum SessionAction {
     Restart,
     Stop,
+    /// Drop an unavailable session (folder missing), touching no files.
+    Forget,
 }
 
 impl SessionAction {
@@ -243,6 +281,7 @@ impl SessionAction {
         match self {
             SessionAction::Restart => "Restart",
             SessionAction::Stop => "Stop",
+            SessionAction::Forget => "Forget",
         }
     }
 }

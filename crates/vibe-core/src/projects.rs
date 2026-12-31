@@ -32,6 +32,8 @@ use crate::fsutil::{self, write_atomic};
 const REGISTRY_FILE: &str = "projects.json";
 const EXTERNAL_PREFIX: &str = "ext-";
 const MAX_NAME_LEN: usize = 100;
+/// `<state_dir>/git-config/<id>.config`: known-good `.git/config` copies.
+const CONFIG_SNAPSHOT_DIR: &str = "git-config";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Registry {
@@ -344,6 +346,43 @@ impl ProjectManager {
         Ok(self.resolve(id, &snapshot)?.path)
     }
 
+    /// The copy of project `id`'s `.git/config` saved while it was good
+    /// (see [`Self::snapshot_git_config`]), for repairing a damaged one.
+    pub fn saved_git_config(&self, id: &str) -> Option<Vec<u8>> {
+        fs::read(self.config_snapshot_path(id)).ok()
+    }
+
+    /// Keep a copy of the repo's `.git/config` in the state dir (on the
+    /// system drive, away from the project's) when it reads fine and
+    /// differs from the copy kept so far. A damaged config never replaces
+    /// a good copy. Best effort: this is a safety net.
+    pub fn snapshot_git_config(&self, id: &str, repo: &Path) {
+        let Some(file) = vibe_git::health::config_file(repo) else {
+            return;
+        };
+        let Ok(bytes) = fs::read(&file) else {
+            return;
+        };
+        let dest = self.config_snapshot_path(id);
+        if fs::read(&dest).is_ok_and(|old| old == bytes) {
+            return;
+        }
+        if !vibe_git::health::config_is_sound(&bytes) {
+            return;
+        }
+        let _ = dest
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| write_atomic(&dest, &bytes));
+    }
+
+    fn config_snapshot_path(&self, id: &str) -> PathBuf {
+        self.config
+            .state_dir
+            .join(CONFIG_SNAPSHOT_DIR)
+            .join(format!("{}.config", sanitize(id)))
+    }
+
     /// Before the projects root changes: register every project folder in
     /// the current root as an external project under its own id
     /// (persisted), so it is still listed, with its settings, from the new
@@ -563,6 +602,8 @@ impl ProjectManager {
     ) -> ProjectInfo {
         // Non-repos and broken repos still show up, just without a branch.
         let branch = self.git.current_branch(&r.path).ok().flatten();
+        // Whenever a project is listed, added or opened.
+        self.snapshot_git_config(&r.id, &r.path);
         ProjectInfo {
             last_opened,
             id: r.id,

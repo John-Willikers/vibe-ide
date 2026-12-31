@@ -366,6 +366,9 @@ pub fn generate_blocked(status: &SessionStatus) -> Option<&'static str> {
         SessionStatus::NeedsInput => Some("Claude is waiting for your answer first."),
         SessionStatus::Exited { .. } => Some("The agent has exited: restart it first."),
         SessionStatus::Ended => Some("The session has ended."),
+        SessionStatus::Unavailable { .. } => {
+            Some("The session's worktree isn't there: reconnect its drive first.")
+        }
     }
 }
 

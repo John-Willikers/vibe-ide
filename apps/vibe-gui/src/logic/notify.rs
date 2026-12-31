@@ -20,6 +20,8 @@ pub enum Target {
     Session(String),
     /// A web page (an Actions run on GitHub).
     Url(String),
+    /// A Dev Drive's status (`vibe://devdrive/<letter>`), with Reattach.
+    DevDrive(char),
     /// Nothing to open (or a link this GUI doesn't know).
     None,
 }
@@ -36,6 +38,9 @@ pub fn target(n: &Notification) -> Target {
         } else {
             Target::Session(id.to_string())
         };
+    }
+    if link.starts_with(super::dev_drive_status::DEV_DRIVE_LINK) {
+        return super::dev_drive_status::link_letter(link).map_or(Target::None, Target::DevDrive);
     }
     if link.starts_with("https://") || link.starts_with("http://") {
         return Target::Url(link.to_string());
@@ -111,6 +116,7 @@ pub fn tone(n: &Notification) -> Tone {
             }
         }
         NotifyKind::ScheduleRun => Tone::Info,
+        NotifyKind::DevDrive => Tone::Warning,
     }
 }
 
@@ -189,6 +195,7 @@ pub fn kind_label(kind: NotifyKind) -> &'static str {
         NotifyKind::SessionInput => "An agent needs your input",
         NotifyKind::ActionsRunFinished => "A GitHub Actions run finishes",
         NotifyKind::ScheduleRun => "A schedule runs",
+        NotifyKind::DevDrive => "A Dev Drive is missing or needs care",
     }
 }
 
@@ -409,6 +416,10 @@ mod tests {
         assert_eq!(target(&n(Some("file:///etc/passwd"))), Target::None);
         assert_eq!(target(&n(None)), Target::None);
         assert_eq!(session_of(&n(Some("vibe://session/s2"))), Some("s2".into()));
+        // A Dev Drive notice opens that drive's status.
+        assert_eq!(target(&n(Some("vibe://devdrive/F"))), Target::DevDrive('F'));
+        assert_eq!(target(&n(Some("vibe://devdrive/"))), Target::None);
+        assert_eq!(session_of(&n(Some("vibe://devdrive/F"))), None);
     }
 
     #[test]

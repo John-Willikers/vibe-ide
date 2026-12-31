@@ -47,6 +47,8 @@ use crate::move_project::{MoveCenter, MoveEvent};
 use crate::notify::{NotifyCenter, NotifyEvent};
 use crate::palette::{self, CommandPalette, Mode as PaletteMode, PaletteEvent, Pick};
 use crate::project_list::{ProjectList, ProjectListEvent};
+use crate::recover_sessions::{RecoverCenter, RecoverEvent};
+use crate::repo_repair::RepairCenter;
 use crate::settings::HostChoice;
 use crate::settings_view::{Section, SettingsEvent, SettingsView};
 use crate::setup::{SetupCenter, SetupEvent};
@@ -163,6 +165,10 @@ pub struct VibeApp {
     dev_drive: Option<(Entity<DevDriveDialog>, gpui::Subscription)>,
     /// The "Move to…" dialog ([`crate::move_project::open`]).
     mover: Entity<MoveCenter>,
+    /// The "Check & repair" dialog ([`crate::repo_repair::open`]).
+    repairer: Entity<RepairCenter>,
+    /// The "Recover sessions…" dialog ([`crate::recover_sessions::open`]).
+    recoverer: Entity<RecoverCenter>,
 }
 
 impl VibeApp {
@@ -180,6 +186,9 @@ impl VibeApp {
         let mover = cx.new(MoveCenter::new);
         MoveCenter::install(&mover, cx);
         let mover_seen = cx.observe(&mover, |_, _, cx| cx.notify());
+        let repairer = cx.new(RepairCenter::new);
+        RepairCenter::install(&repairer, cx);
+        let repairer_seen = cx.observe(&repairer, |_, _, cx| cx.notify());
         let mover_sub =
             cx.subscribe_in(
                 &mover,
@@ -188,6 +197,12 @@ impl VibeApp {
                     MoveEvent::Moved(p) => this.on_project_moved(p.clone(), window, cx),
                 },
             );
+        let recoverer = cx.new(RecoverCenter::new);
+        RecoverCenter::install(&recoverer, cx);
+        let recoverer_seen = cx.observe(&recoverer, |_, _, cx| cx.notify());
+        let recoverer_sub = cx.subscribe(&recoverer, |this, _, ev: &RecoverEvent, cx| {
+            this.on_recover_event(ev, cx)
+        });
         let projects = cx.new(|cx| ProjectList::new(window, cx));
         let sub = cx.subscribe_in(
             &projects,
@@ -297,6 +312,9 @@ impl VibeApp {
                 notify_sub,
                 mover_seen,
                 mover_sub,
+                repairer_seen,
+                recoverer_seen,
+                recoverer_sub,
             ],
             _ws_sub: None,
             updates,
@@ -314,6 +332,8 @@ impl VibeApp {
             notify_panel: false,
             dev_drive: None,
             mover,
+            repairer,
+            recoverer,
         };
         // Back from an in-app update: reconnect to the host it was on.
         let resume = app_settings::get(cx).resume_after_update.clone();
@@ -400,6 +420,8 @@ impl VibeApp {
         self.notify
             .update(cx, |n, cx| n.set_backend(None, None, cx));
         self.mover.update(cx, |m, cx| m.set_backend(None, cx));
+        self.repairer.update(cx, |r, cx| r.set_backend(None, cx));
+        self.recoverer.update(cx, |r, cx| r.set_backend(None, cx));
         let settings = app_settings::get(cx).clone();
         self.picker
             .update(cx, |p, cx| p.reload(&settings, window, cx));
@@ -567,6 +589,10 @@ impl VibeApp {
                 self.notify.update(cx, |n, cx| n.set_backend(b, host, cx));
                 let b = Some(backend.clone());
                 self.mover.update(cx, |m, cx| m.set_backend(b, cx));
+                let b = Some(backend.clone());
+                self.repairer.update(cx, |r, cx| r.set_backend(b, cx));
+                let b = Some(backend.clone());
+                self.recoverer.update(cx, |r, cx| r.set_backend(b, cx));
                 if let Some(f) = &self.feedback {
                     let b = Some(backend.clone());
                     f.update(cx, |f, cx| f.set_backend(b, cx));
@@ -743,6 +769,8 @@ impl VibeApp {
             self.notify
                 .update(cx, |n, cx| n.set_backend(None, None, cx));
             self.mover.update(cx, |m, cx| m.set_backend(None, cx));
+            self.repairer.update(cx, |r, cx| r.set_backend(None, cx));
+            self.recoverer.update(cx, |r, cx| r.set_backend(None, cx));
             if let Some(f) = &self.feedback {
                 f.update(cx, |f, cx| f.set_backend(None, cx));
             }
@@ -901,6 +929,24 @@ impl VibeApp {
             .is_some_and(|ws| ws.read(cx).project().id == p.id);
         if showing {
             self.open_workspace(p, window, cx);
+        }
+    }
+
+    /// A lost session was recovered (or the dialog counted them): the
+    /// workspace on that project updates its "N lost sessions" hint.
+    fn on_recover_event(&mut self, ev: &RecoverEvent, cx: &mut Context<Self>) {
+        let (project_id, count) = match ev {
+            RecoverEvent::Recovered {
+                project_id,
+                remaining,
+                ..
+            } => (project_id, *remaining),
+            RecoverEvent::Found { project_id, count } => (project_id, *count),
+        };
+        if let Some(ws) = self.workspace()
+            && ws.read(cx).project().id == *project_id
+        {
+            ws.update(cx, |ws, cx| ws.set_lost_sessions(count, cx));
         }
     }
 
@@ -1455,7 +1501,9 @@ impl VibeApp {
             | Command::StopRun
             | Command::ToggleRunView
             | Command::CreateGitHubRepo
-            | Command::MoveProject => ws.is_some(),
+            | Command::MoveProject
+            | Command::RepairRepo
+            | Command::RecoverSessions => ws.is_some(),
             Command::SaveFile | Command::SendToChat | Command::SendToConsole => {
                 ws.as_ref().is_some_and(|w| w.read(cx).has_open_file())
             }
@@ -1581,6 +1629,19 @@ impl VibeApp {
                     crate::move_project::open(&id, None, window, cx);
                 }
             }
+            Command::RepairRepo => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let p = ws.read(cx).project();
+                    let (id, name) = (p.id.clone(), p.name.clone());
+                    crate::repo_repair::open(&id, &name, window, cx);
+                }
+            }
+            Command::RecoverSessions => {
+                if let Some(ws) = need_ws(self, window, cx) {
+                    let id = ws.read(cx).project().id.clone();
+                    crate::recover_sessions::open(&id, window, cx);
+                }
+            }
             Command::CreateGitHubRepo => {
                 if let Some(ws) = need_ws(self, window, cx) {
                     ws.update(cx, |ws, cx| ws.create_repo_command(window, cx));
@@ -1689,6 +1750,17 @@ impl VibeApp {
 
     /// Open the Dev Drive wizard (or bring it back to front).
     fn open_dev_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dev_drive_at(None, window, cx);
+    }
+
+    /// Open the Dev Drive dialog; with `focus` (a notice about that
+    /// drive) on the drives' status, that one first.
+    fn open_dev_drive_at(
+        &mut self,
+        focus: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.dev_drive_offered() {
             self.toast(
                 "Dev Drives are made on a Windows 11 PC running Vibe's server itself.",
@@ -1697,11 +1769,14 @@ impl VibeApp {
             );
             return;
         }
-        if self.dev_drive.is_some() {
+        if let Some((d, _)) = &self.dev_drive {
+            if let Some(l) = focus {
+                d.update(cx, |d, cx| d.show_status(l, cx));
+            }
             return;
         }
         let backend = self.backend.clone();
-        let view = cx.new(|cx| DevDriveDialog::new(backend, window, cx));
+        let view = cx.new(|cx| DevDriveDialog::new(backend, focus, window, cx));
         let sub = cx.subscribe_in(
             &view,
             window,
@@ -1876,6 +1951,7 @@ impl VibeApp {
         }
         match target(n) {
             Link::Url(url) => cx.open_url(&url),
+            Link::DevDrive(letter) => self.open_dev_drive_at(Some(letter), window, cx),
             Link::Session(id) => {
                 if let Some(p) = n.project_id.clone() {
                     self.show_project(p, Some(id), window, cx);
@@ -2339,6 +2415,8 @@ fn command_icon(c: Command) -> Lucide {
         Command::ShowActions => Lucide::Workflow,
         Command::CreateGitHubRepo => Lucide::Github,
         Command::MoveProject => Lucide::FolderInput,
+        Command::RepairRepo => Lucide::Wrench,
+        Command::RecoverSessions => Lucide::LifeBuoy,
         Command::SendFeedback => Lucide::MessageSquareHeart,
         Command::SetUpDevDrive => Lucide::HardDrive,
     }
@@ -2369,6 +2447,16 @@ impl Render for VibeApp {
         let settings = self.settings.clone();
         let feedback = self.feedback.clone().filter(|_| self.feedback_open);
         let mover = self.mover.read(cx).is_open().then(|| self.mover.clone());
+        let repairer = self
+            .repairer
+            .read(cx)
+            .is_open()
+            .then(|| self.repairer.clone());
+        let recoverer = self
+            .recoverer
+            .read(cx)
+            .is_open()
+            .then(|| self.recoverer.clone());
         let palette = self.palette.clone();
         let dev_drive = self.dev_drive.as_ref().map(|(d, _)| d.clone());
         let update_panel = self.update_panel.then(|| {
@@ -2451,6 +2539,8 @@ impl Render for VibeApp {
         let overlay_open = feedback.is_some()
             || dev_drive.is_some()
             || mover.is_some()
+            || repairer.is_some()
+            || recoverer.is_some()
             || palette.is_some()
             || update_panel.is_some()
             || usage_panel.is_some()
@@ -2489,6 +2579,12 @@ impl Render for VibeApp {
             })
             .when_some(mover, |el, m| {
                 el.child(div().absolute().inset_0().occlude().child(m))
+            })
+            .when_some(repairer, |el, r| {
+                el.child(div().absolute().inset_0().occlude().child(r))
+            })
+            .when_some(recoverer, |el, r| {
+                el.child(div().absolute().inset_0().occlude().child(r))
             })
             .when_some(update_panel, |el, panel| {
                 el.child(
@@ -2613,6 +2709,8 @@ macro_rules! with_command_actions {
             cmds::ShowActions => ShowActions,
             cmds::CreateGitHubRepo => CreateGitHubRepo,
             cmds::MoveProject => MoveProject,
+            cmds::RepairRepo => RepairRepo,
+            cmds::RecoverSessions => RecoverSessions,
             cmds::SendFeedback => SendFeedback,
             cmds::SetUpDevDrive => SetUpDevDrive,
         )

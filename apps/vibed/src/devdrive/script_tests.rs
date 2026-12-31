@@ -4,30 +4,16 @@ use vibe_proto::{DevDriveSpec, ErrorCode};
 
 use super::create::{RunOutput, outcome};
 use super::script::{
-    DECLINED, LogTail, ScriptPaths, ScriptResult, TASK_FOLDER, create_script, launch_failure,
-    launcher_script, parse_result, ps_quote, readable_stderr, reattach_arguments, reattach_script,
-    task_base_name,
+    DECLINED, LogTail, RETRY_EVERY_SECS, RETRY_FOR_SECS, ScriptPaths, ScriptResult, TASK_FOLDER,
+    TASK_VERSION, create_script, launch_failure, launcher_script, parse_result, ps_quote,
+    readable_stderr, reattach_arguments, reattach_script, task_base_name, task_description,
+    task_log_name, task_version,
 };
 
 /// Read a single-quoted PowerShell literal at the start of `s`: its value
 /// and the rest. Panics when it isn't closed.
 pub(super) fn ps_unquote(s: &str) -> (String, &str) {
-    let mut iter = s.char_indices().peekable();
-    assert_eq!(iter.next().map(|(_, c)| c), Some('\''), "not quoted: {s}");
-    let mut out = String::new();
-    while let Some((i, c)) = iter.next() {
-        if c == '\'' {
-            if iter.peek().map(|(_, c)| *c) == Some('\'') {
-                iter.next();
-                out.push('\'');
-            } else {
-                return (out, &s[i + 1..]);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    panic!("unclosed literal: {s}");
+    super::script::ps_unquote(s).unwrap_or_else(|| panic!("not a closed literal: {s}"))
 }
 
 /// The value of `$name = '...'` in the script.
@@ -178,12 +164,31 @@ fn script_registers_the_reattach_task_and_undoes_it_on_failure() {
     assert_eq!(ps_var(&inner, "l"), "X");
     assert!(inner.contains("if (-not $i.Attached) { $i = Mount-DiskImage -ImagePath $p"));
     assert!(inner.contains("Set-Partition -NewDriveLetter $l"));
-    // At startup, as SYSTEM, after the format and before the check.
+    // At startup and at logon, as SYSTEM, restarted when it fails to start, after
+    // the format and before the check.
     let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}"));
-    assert!(s.contains("New-ScheduledTaskTrigger -AtStartup"));
-    assert!(s.contains("New-ScheduledTaskPrincipal -UserId 'SYSTEM'"));
+    let register = &s[at("function Register-ReattachTask")..];
+    let register = &register[..register.find("\n}\n").unwrap()];
+    assert!(register.contains(
+        "$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))"
+    ));
+    assert!(register.contains("-Trigger $triggers"), "{register}");
+    assert!(register.contains("New-ScheduledTaskPrincipal -UserId 'SYSTEM'"));
+    assert!(
+        register.contains("-RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)"),
+        "{register}"
+    );
+    assert!(register.contains("-Description $taskDescription"));
+    assert!(at("function Register-ReattachTask") < at("Register-ReattachTask $taskName"));
+    // The description carries the version marker old tasks lack.
+    let desc = ps_var(&s, "taskDescription");
+    assert_eq!(desc, task_description(&spec));
+    assert!(desc.starts_with("Made by Vibe IDE: attaches the Dev Drive E:\\Bob's"));
+    assert!(desc.ends_with("[vibe-devdrive-task v2]"), "{desc}");
+    assert_eq!(task_version(&desc), TASK_VERSION);
     assert!(at("-NewDriveLetter $letter") < at("$step = 'reattach'"));
-    assert!(at("Register-ScheduledTask") < at("$step = 'verify'"));
+    assert!(at("$step = 'reattach'") < at("Register-ReattachTask $taskName"));
+    assert!(at("Register-ReattachTask $taskName") < at("$step = 'verify'"));
     // A taken name gets a number instead of being overwritten.
     assert!(s.contains("$taskName = \"$taskBase $n\""));
     assert!(!s.contains("Register-ScheduledTask -Force") && !s.contains("-Force -Description"));
@@ -204,6 +209,87 @@ fn script_registers_the_reattach_task_and_undoes_it_on_failure() {
     assert!(!catch.contains("$step -ne 'folder'"));
     assert!(s.contains("task = $task"));
     assert!(!s.contains("#REATTACH#") && !s.contains("#UNDO_TASK#"));
+}
+
+#[test]
+fn reattach_task_retries_and_logs_each_run() {
+    let spec = bobs_spec();
+    let s = reattach_script(&spec);
+    let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}\n{s}"));
+    // The log lives where SYSTEM can write and vibed can read.
+    assert_eq!(ps_var(&s, "logName"), "devdrive-X.log");
+    assert_eq!(task_log_name('x'), "devdrive-X.log");
+    assert!(s.contains("$logDir = Join-Path $env:ProgramData 'Vibe'"));
+    // A line per try and per result: UTC time, kind, what happened.
+    assert!(s.contains("$t = [DateTime]::UtcNow.ToString('s') + 'Z'"));
+    assert!(s.contains("AppendAllText($logFile, \"$t`t$kind`t$m`r`n\")"));
+    // Logging never ends the run (a full disk, a locked file...).
+    let log_fn = &s[at("function Log")..at("function Attach-DevDrive")];
+    assert!(log_fn.contains("} catch {}"), "{log_fn}");
+    // A long log is cut back to its last lines.
+    assert!(log_fn.contains("Select-Object -Last 200"));
+    // The loop: waits for the VHDX's folder, retries every 10 s while
+    // the time lasts, says each failed try, gives up with the last error.
+    let attach = &s[at("function Attach-DevDrive")..];
+    let a = |needle: &str| {
+        attach
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle}\n{attach}"))
+    };
+    assert!(attach.contains("while ($true)"));
+    assert!(a("Test-Path -LiteralPath $p") < a("Mount-DiskImage -ImagePath $p -PassThru"));
+    assert!(a("Mount-DiskImage") < a("Set-Partition -NewDriveLetter $l"));
+    assert!(attach.contains(&format!("Start-Sleep -Seconds {RETRY_EVERY_SECS}")));
+    assert!(a("-ge $seconds) { throw \"Gave up after $n tries: $err\" }") < a("& $retry"));
+    assert!(a("& $retry") < a("Start-Sleep"));
+    assert_eq!((RETRY_FOR_SECS, RETRY_EVERY_SECS), (180, 10));
+    // The run: ok with what it did, else failed and exit 1 (Task
+    // Scheduler's last result shows it).
+    let run = s.lines().last().unwrap();
+    assert_eq!(
+        run,
+        format!(
+            "try {{ Log 'ok' (Attach-DevDrive $p $l {RETRY_FOR_SECS} {{ param($m) Log 'retry' \
+             $m }}) }} catch {{ Log 'failed' $_.Exception.Message; exit 1 }}"
+        )
+    );
+    // Its time limit (5 minutes) leaves room for the 3 minutes of tries.
+    let create = create_script(&spec, &paths("C:\\T"));
+    assert!(create.contains("-ExecutionTimeLimit (New-TimeSpan -Minutes 5)"));
+    // The encoded arguments stay well inside a command line's 32767 chars.
+    let len = reattach_arguments(&spec).len();
+    assert!(len < 12_000, "{len}");
+    // No bare `$l:` (a scoped variable).
+    assert!(!s.contains("$l:") && !s.contains("$n:"), "{s}");
+    // User values stay in their quotes here too.
+    let evil = DevDriveSpec {
+        vhdx_path: "E:\\it's $(Remove-Item C:\\ -Recurse)\\d.vhdx".into(),
+        ..spec
+    };
+    let e = reattach_script(&evil);
+    assert_eq!(ps_var(&e, "p"), evil.vhdx_path);
+    assert_eq!(e.matches("Remove-Item C:").count(), 1);
+}
+
+#[test]
+fn task_versions_tell_old_tasks_apart() {
+    assert_eq!(TASK_VERSION, 2);
+    assert_eq!(task_version(&task_description(&bobs_spec())), 2);
+    // The first tasks had no marker.
+    assert_eq!(
+        task_version("Made by Vibe IDE: attaches the Dev Drive E:\\x.vhdx as X: at startup."),
+        1
+    );
+    assert_eq!(task_version("Someone else's task"), 0);
+    assert_eq!(task_version(""), 0);
+    assert_eq!(
+        task_version("Made by Vibe IDE ... [vibe-devdrive-task v7]"),
+        7
+    );
+    assert_eq!(
+        task_version("Made by Vibe IDE ... [vibe-devdrive-task vx]"),
+        1
+    );
 }
 
 #[test]

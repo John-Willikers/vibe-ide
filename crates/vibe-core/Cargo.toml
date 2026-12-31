@@ -10,6 +10,7 @@ description = "Core daemon logic for vibed: config, projects, sessions"
 agent-client-protocol.workspace = true
 alacritty_terminal.workspace = true
 bytes.workspace = true
+jiff.workspace = true
 portable-pty.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

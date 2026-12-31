@@ -1661,3 +1661,59 @@ fn push_ref_list_and_fetch_remote_refs() {
         );
     }
 }
+
+#[test]
+fn list_worktrees_reports_branches_and_prunable_ones() {
+    let (tmp, repo, wt) = repo_with_worktree();
+    let list = CliGit.list_worktrees(&repo).unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0].branch.as_deref(), Some("master"));
+    assert_eq!(
+        fs::canonicalize(&list[1].path).unwrap(),
+        fs::canonicalize(&wt).unwrap()
+    );
+    assert_eq!(list[1].branch.as_deref(), Some("s1"));
+    assert!(!list[1].prunable);
+
+    // Moved behind git's back: the old entry is prunable, until repaired.
+    let moved = tmp.path().join("worktrees").join("moved");
+    fs::rename(&wt, &moved).unwrap();
+    let list = CliGit.list_worktrees(&repo).unwrap();
+    assert!(list[1].prunable, "{list:?}");
+    CliGit.repair_worktree(&repo, &moved).unwrap();
+    let list = CliGit.list_worktrees(&repo).unwrap();
+    assert!(!list[1].prunable, "{list:?}");
+    assert_eq!(
+        fs::canonicalize(&list[1].path).unwrap(),
+        fs::canonicalize(&moved).unwrap()
+    );
+    assert_eq!(
+        CliGit.current_branch(&moved).unwrap().as_deref(),
+        Some("s1")
+    );
+}
+
+#[test]
+fn checkout_worktree_puts_an_existing_branch_in_a_new_folder() {
+    let (tmp, repo, wt) = repo_with_worktree();
+    write(&wt, "new.txt", "n\n");
+    commit_all(&wt, "work");
+    fs::remove_dir_all(&wt).unwrap();
+    CliGit.prune_worktrees(&repo).unwrap();
+
+    let again = tmp.path().join("again").join("s1");
+    CliGit.checkout_worktree(&repo, &again, "s1").unwrap();
+    assert_eq!(
+        CliGit.current_branch(&again).unwrap().as_deref(),
+        Some("s1")
+    );
+    assert!(again.join("new.txt").is_file());
+    assert!(matches!(
+        CliGit.checkout_worktree(&repo, &tmp.path().join("x"), "nope"),
+        Err(GitError::InvalidRef(_))
+    ));
+    assert!(matches!(
+        CliGit.checkout_worktree(&repo, Path::new("rel"), "s1"),
+        Err(GitError::RelativePath(_))
+    ));
+}

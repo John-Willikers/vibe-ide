@@ -292,6 +292,7 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::Ping,
         ClientMsg::RestartSession { session_id: sid() },
+        ClientMsg::ForgetSession { session_id: sid() },
         ClientMsg::StopSession { session_id: sid() },
         ClientMsg::ExpandDiff {
             session_id: sid(),
@@ -340,6 +341,13 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::ListArchived {
             project_id: "my-app".into(),
+        },
+        ClientMsg::FindLostSessions {
+            project_id: "my-app".into(),
+        },
+        ClientMsg::RecoverSession {
+            project_id: "my-app".into(),
+            id: sid(),
         },
         ClientMsg::ChatHistory {
             session_id: sid(),
@@ -685,6 +693,19 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::CreateDevDrive {
             spec: dev_drive_spec(),
         },
+        ClientMsg::DevDriveStatus,
+        ClientMsg::DevDriveAction {
+            vhdx_path: "E:\\Vibe Drives\\VibeDevDrive.vhdx".into(),
+            action: DevDriveAction::Reattach,
+        },
+        ClientMsg::DevDriveAction {
+            vhdx_path: "E:\\x.vhdx".into(),
+            action: DevDriveAction::ScanFix,
+        },
+        ClientMsg::DevDriveAction {
+            vhdx_path: "E:\\x.vhdx".into(),
+            action: DevDriveAction::UpdateTask,
+        },
         ClientMsg::SetProjectsRoot {
             path: "X:\\vibed".into(),
         },
@@ -847,6 +868,12 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::DeleteOldProjectCopy {
             project_id: "my-game".into(),
             old_path: "C:\\Users\\me\\vibed\\my-game".into(),
+        },
+        ClientMsg::CheckRepo {
+            project_id: "my-app".into(),
+        },
+        ClientMsg::RepairRepo {
+            project_id: "my-app".into(),
         },
         ClientMsg::SetSessionIssues {
             session_id: "s1".into(),
@@ -1233,6 +1260,7 @@ fn server_samples() -> Vec<ServerMsg> {
             ErrorCode::Io,
             ErrorCode::Internal,
             ErrorCode::NotImplemented,
+            ErrorCode::RepoDamaged,
         ]
         .into_iter()
         .map(|code| ServerMsg::Error {
@@ -1249,6 +1277,9 @@ fn server_samples() -> Vec<ServerMsg> {
         SessionStatus::Standby { shells: 2 },
         SessionStatus::Exited { code: None },
         SessionStatus::Ended,
+        SessionStatus::Unavailable {
+            missing: "F:\\vibe\\s1".into(),
+        },
     ];
     let file_statuses = [FileStatus::Added, FileStatus::Deleted];
     v.extend(statuses.into_iter().enumerate().map(|(i, status)| {
@@ -1315,6 +1346,35 @@ fn server_samples() -> Vec<ServerMsg> {
         }));
     }
     v.push(ServerMsg::Archived(vec![]));
+    v.push(ServerMsg::LostSessions {
+        project_id: "my-app".into(),
+        sessions: vec![],
+    });
+    v.push(ServerMsg::LostSessions {
+        project_id: "my-app".into(),
+        sessions: vec![
+            LostSession {
+                id: sid(),
+                worktree_path: Some("/home/u/.vibe/worktrees/my-app/x".into()),
+                branch: Some("vibe/0b6c3a0e".into()),
+                unpushed: 3,
+                last_active: Some(1_766_300_000),
+                title: Some("Fix login".into()),
+                has_transcript: true,
+                needs_repair: true,
+            },
+            LostSession {
+                id: sid(),
+                worktree_path: None,
+                branch: None,
+                unpushed: 0,
+                last_active: None,
+                title: None,
+                has_transcript: false,
+                needs_repair: false,
+            },
+        ],
+    });
     v.push(ServerMsg::Archived(vec![ArchivedSession {
         id: sid(),
         project_id: "my-app".into(),
@@ -2054,6 +2114,53 @@ fn server_samples() -> Vec<ServerMsg> {
         reattach_task: "\\Vibe\\Attach Dev Drive X".into(),
         log: vec!["Creating...".into(), "Done".into()],
     })));
+    v.push(ServerMsg::DevDriveStatus(Box::default()));
+    let health = DevDriveHealth {
+        spec: dev_drive_spec(),
+        root: "X:\\".into(),
+        discovered: true,
+        vhdx_found: true,
+        attached: false,
+        mounted: false,
+        filesystem: String::new(),
+        health: String::new(),
+        operational: String::new(),
+        task: Some(DevDriveTask {
+            path: "\\Vibe\\Attach Dev Drive X".into(),
+            version: 1,
+            state: "Ready".into(),
+            last_run: Some("2026-12-31T08:00:05Z".into()),
+            last_result: Some(0x8007_0005),
+        }),
+        log: vec![DevDriveLogLine {
+            at: "2026-12-31T08:00:05Z".into(),
+            kind: "retry".into(),
+            text: "Try 1 failed".into(),
+        }],
+        problems: vec![
+            DevDriveProblem {
+                text: "X: is not attached.".into(),
+                fix: Some(DevDriveAction::Reattach),
+            },
+            DevDriveProblem {
+                text: "Not fixable here.".into(),
+                fix: None,
+            },
+        ],
+    };
+    v.push(ServerMsg::DevDriveStatus(Box::new(DevDriveReport {
+        windows: true,
+        drives: vec![health.clone()],
+    })));
+    v.push(ServerMsg::DevDriveActionDone(Box::new(
+        DevDriveActionDone {
+            log: vec!["Attaching...".into()],
+            report: DevDriveReport {
+                windows: true,
+                drives: vec![health],
+            },
+        },
+    )));
     v.push(ServerMsg::ProjectsRootSet {
         path: "X:\\vibed".into(),
         kept: vec!["my-app".into()],
@@ -2352,6 +2459,35 @@ fn server_samples() -> Vec<ServerMsg> {
         project: project(),
         old_path: "E:\\Games\\MyGame".into(),
         old_bytes: 30 << 30,
+    })));
+    let problem = |kind, path: &str, fixable| RepoProblem {
+        kind,
+        path: path.into(),
+        reason: "is filled with zero bytes".into(),
+        fixable,
+    };
+    v.push(ServerMsg::RepoHealth(Box::new(RepoHealth {
+        project_id: "my-app".into(),
+        problems: vec![
+            problem(RepoProblemKind::Config, ".git/config", true),
+            problem(RepoProblemKind::Head, ".git/HEAD", true),
+            problem(RepoProblemKind::Index, ".git/index", true),
+            problem(RepoProblemKind::Ref, ".git/refs/heads/x", true),
+            problem(RepoProblemKind::PackedRefs, ".git/packed-refs", true),
+            problem(RepoProblemKind::Worktree, "/w/s1/.git", true),
+            problem(RepoProblemKind::Lock, ".git/index.lock", true),
+            problem(RepoProblemKind::Objects, ".git/objects", false),
+        ],
+    })));
+    v.push(ServerMsg::RepoHealth(Box::new(RepoHealth {
+        project_id: "my-app".into(),
+        problems: vec![],
+    })));
+    v.push(ServerMsg::RepoRepaired(Box::new(RepoRepair {
+        project_id: "my-app".into(),
+        log: vec!["Restored .git/config.".into()],
+        backup_dir: Some(".git/vibe-repair-20261231-120000".into()),
+        remaining: vec![problem(RepoProblemKind::Objects, ".git/objects", false)],
     })));
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
@@ -2864,8 +3000,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_63() {
-    assert_eq!(PROTOCOL_VERSION, 63);
+fn protocol_version_is_64() {
+    assert_eq!(PROTOCOL_VERSION, 64);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
