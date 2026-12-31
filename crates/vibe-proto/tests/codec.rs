@@ -341,6 +341,13 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::ListArchived {
             project_id: "my-app".into(),
         },
+        ClientMsg::FindLostSessions {
+            project_id: "my-app".into(),
+        },
+        ClientMsg::RecoverSession {
+            project_id: "my-app".into(),
+            id: sid(),
+        },
         ClientMsg::ChatHistory {
             session_id: sid(),
             before: None,
@@ -1270,6 +1277,35 @@ fn server_samples() -> Vec<ServerMsg> {
         }));
     }
     v.push(ServerMsg::Archived(vec![]));
+    v.push(ServerMsg::LostSessions {
+        project_id: "my-app".into(),
+        sessions: vec![],
+    });
+    v.push(ServerMsg::LostSessions {
+        project_id: "my-app".into(),
+        sessions: vec![
+            LostSession {
+                id: sid(),
+                worktree_path: Some("/home/u/.vibe/worktrees/my-app/x".into()),
+                branch: Some("vibe/0b6c3a0e".into()),
+                unpushed: 3,
+                last_active: Some(1_766_300_000),
+                title: Some("Fix login".into()),
+                has_transcript: true,
+                needs_repair: true,
+            },
+            LostSession {
+                id: sid(),
+                worktree_path: None,
+                branch: None,
+                unpushed: 0,
+                last_active: None,
+                title: None,
+                has_transcript: false,
+                needs_repair: false,
+            },
+        ],
+    });
     v.push(ServerMsg::Archived(vec![ArchivedSession {
         id: sid(),
         project_id: "my-app".into(),
@@ -2798,8 +2834,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_61() {
-    assert_eq!(PROTOCOL_VERSION, 61);
+fn protocol_version_is_62() {
+    assert_eq!(PROTOCOL_VERSION, 62);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
