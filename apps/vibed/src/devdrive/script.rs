@@ -95,7 +95,7 @@ pub(crate) fn task_base_name(letter: char) -> String {
 /// The re-attach task's version, in its description as [`task_marker`].
 /// 1 is the first one (a single startup trigger, one try, no log), which
 /// has no marker; 2 retries, logs and also runs at logon.
-pub(crate) const TASK_VERSION: u32 = 2;
+pub(crate) const TASK_VERSION: u32 = vibe_proto::DEV_DRIVE_TASK_VERSION;
 
 /// How long the task keeps trying to attach the VHDX, in seconds.
 pub(crate) const RETRY_FOR_SECS: u32 = 180;

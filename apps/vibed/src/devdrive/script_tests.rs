@@ -282,8 +282,14 @@ fn task_versions_tell_old_tasks_apart() {
     );
     assert_eq!(task_version("Someone else's task"), 0);
     assert_eq!(task_version(""), 0);
-    assert_eq!(task_version("Made by Vibe IDE ... [vibe-devdrive-task v7]"), 7);
-    assert_eq!(task_version("Made by Vibe IDE ... [vibe-devdrive-task vx]"), 1);
+    assert_eq!(
+        task_version("Made by Vibe IDE ... [vibe-devdrive-task v7]"),
+        7
+    );
+    assert_eq!(
+        task_version("Made by Vibe IDE ... [vibe-devdrive-task vx]"),
+        1
+    );
 }
 
 #[test]

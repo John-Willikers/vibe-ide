@@ -685,6 +685,19 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::CreateDevDrive {
             spec: dev_drive_spec(),
         },
+        ClientMsg::DevDriveStatus,
+        ClientMsg::DevDriveAction {
+            vhdx_path: "E:\\Vibe Drives\\VibeDevDrive.vhdx".into(),
+            action: DevDriveAction::Reattach,
+        },
+        ClientMsg::DevDriveAction {
+            vhdx_path: "E:\\x.vhdx".into(),
+            action: DevDriveAction::ScanFix,
+        },
+        ClientMsg::DevDriveAction {
+            vhdx_path: "E:\\x.vhdx".into(),
+            action: DevDriveAction::UpdateTask,
+        },
         ClientMsg::SetProjectsRoot {
             path: "X:\\vibed".into(),
         },
@@ -1988,6 +2001,53 @@ fn server_samples() -> Vec<ServerMsg> {
         reattach_task: "\\Vibe\\Attach Dev Drive X".into(),
         log: vec!["Creating...".into(), "Done".into()],
     })));
+    v.push(ServerMsg::DevDriveStatus(Box::default()));
+    let health = DevDriveHealth {
+        spec: dev_drive_spec(),
+        root: "X:\\".into(),
+        discovered: true,
+        vhdx_found: true,
+        attached: false,
+        mounted: false,
+        filesystem: String::new(),
+        health: String::new(),
+        operational: String::new(),
+        task: Some(DevDriveTask {
+            path: "\\Vibe\\Attach Dev Drive X".into(),
+            version: 1,
+            state: "Ready".into(),
+            last_run: Some("2026-12-31T08:00:05Z".into()),
+            last_result: Some(0x8007_0005),
+        }),
+        log: vec![DevDriveLogLine {
+            at: "2026-12-31T08:00:05Z".into(),
+            kind: "retry".into(),
+            text: "Try 1 failed".into(),
+        }],
+        problems: vec![
+            DevDriveProblem {
+                text: "X: is not attached.".into(),
+                fix: Some(DevDriveAction::Reattach),
+            },
+            DevDriveProblem {
+                text: "Not fixable here.".into(),
+                fix: None,
+            },
+        ],
+    };
+    v.push(ServerMsg::DevDriveStatus(Box::new(DevDriveReport {
+        windows: true,
+        drives: vec![health.clone()],
+    })));
+    v.push(ServerMsg::DevDriveActionDone(Box::new(
+        DevDriveActionDone {
+            log: vec!["Attaching...".into()],
+            report: DevDriveReport {
+                windows: true,
+                drives: vec![health],
+            },
+        },
+    )));
     v.push(ServerMsg::ProjectsRootSet {
         path: "X:\\vibed".into(),
         kept: vec!["my-app".into()],
@@ -2798,8 +2858,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_61() {
-    assert_eq!(PROTOCOL_VERSION, 61);
+fn protocol_version_is_62() {
+    assert_eq!(PROTOCOL_VERSION, 62);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

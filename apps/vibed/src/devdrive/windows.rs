@@ -41,6 +41,31 @@ pub(super) fn probe() -> Result<Probe, String> {
     })
 }
 
+/// Run [`super::status::status_script`] for the remembered drives.
+pub(super) fn status_probe(
+    known: &[super::known::KnownDrive],
+) -> Result<super::status::StatusProbe, String> {
+    let out = powershell(&super::status::status_script(known))
+        .map_err(|e| format!("could not run PowerShell to check the Dev Drives: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    super::status::parse_status(&stdout).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.trim().is_empty() {
+            e
+        } else {
+            format!("{e} ({})", super::script::readable_stderr(&stderr))
+        }
+    })
+}
+
+/// `%ProgramData%\Vibe`, where the re-attach tasks keep their logs.
+pub(super) fn task_log_dir() -> std::path::PathBuf {
+    std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("C:\\ProgramData"))
+        .join("Vibe")
+}
+
 /// The command that runs the script at `script_path` as administrator,
 /// through a UAC prompt, and waits for it ([`launcher_script`]).
 pub(super) fn elevated(script_path: &str) -> Command {

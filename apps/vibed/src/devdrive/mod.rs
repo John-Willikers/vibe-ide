@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use vibe_proto::{
     DEV_DRIVE_DEFAULT_LABEL, DEV_DRIVE_MAX_GB, DEV_DRIVE_MIN_GB, DevDriveCheck, DevDriveCreated,
-    DevDrivePreflight, DevDriveSpec, DevDriveVolume, ErrorCode,
+    DevDrivePreflight, DevDriveReport, DevDriveSpec, DevDriveVolume, ErrorCode,
 };
 
 use crate::server::State;
@@ -25,6 +25,7 @@ use crate::server::State;
 mod create;
 mod known;
 mod script;
+mod status;
 #[cfg(windows)]
 mod windows;
 
@@ -567,6 +568,32 @@ pub(crate) fn create(
     }
 }
 
+/// `DevDriveStatus`: the remembered drives and the tasks' ones, probed.
+pub(crate) fn status(state: &State) -> Result<DevDriveReport, Fail> {
+    status_in(&state.config.state_dir)
+}
+
+/// [`status`] for the drives remembered in `state_dir`.
+pub(crate) fn status_in(state_dir: &Path) -> Result<DevDriveReport, Fail> {
+    #[cfg(windows)]
+    {
+        let remembered = known::load(state_dir);
+        let probe = windows::status_probe(&remembered).map_err(|e| (ErrorCode::Io, e))?;
+        let dir = windows::task_log_dir();
+        let log = |letter: char| {
+            std::fs::read(dir.join(script::task_log_name(letter)))
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        Ok(status::report(remembered, &probe, &log))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state_dir;
+        Ok(status::not_windows())
+    }
+}
+
 /// Base64 (standard alphabet, padded).
 pub(crate) fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -625,7 +652,11 @@ pub(crate) fn unbase64(s: &str) -> Option<Vec<u8>> {
 /// What `powershell ... -EncodedCommand <b64>` arguments run; `None`
 /// when they have no (readable) encoded command.
 pub(crate) fn decoded_command(args: &str) -> Option<String> {
-    let b64 = args.split("-EncodedCommand").nth(1)?.split_whitespace().next()?;
+    let b64 = args
+        .split("-EncodedCommand")
+        .nth(1)?
+        .split_whitespace()
+        .next()?;
     let bytes = unbase64(b64)?;
     if bytes.len() % 2 != 0 {
         return None;

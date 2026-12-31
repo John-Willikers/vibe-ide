@@ -595,6 +595,21 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::DevDriveStatus => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // A second or two of PowerShell on Windows.
+                self.tasks.spawn(async move {
+                    let reply = blocking(move || {
+                        crate::devdrive::status(&st)
+                            .map(|r| ServerMsg::DevDriveStatus(Box::new(r)))
+                            .map_err(Fail::from)
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::MoveProject { project_id, dest } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();

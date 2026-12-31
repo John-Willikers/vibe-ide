@@ -1161,6 +1161,29 @@ pub enum ClientMsg {
     CreateDevDrive {
         spec: crate::DevDriveSpec,
     },
+    // ---- Dev Drive health (protocol 62) ----
+    /// How the Dev Drives Vibe made are doing: the ones it remembered when
+    /// it made them and the ones its re-attach tasks in `\Vibe\` attach
+    /// (drives made before it remembered them). For each: is the VHDX
+    /// there and attached, is the letter mounted, the volume's health, the
+    /// re-attach task (its version, last run and result) and its log's
+    /// last lines, and what's wrong with which fix. Replies
+    /// [`ServerMsg::DevDriveStatus`]; on a host that isn't native Windows
+    /// `windows: false` and no drives, never an error. Takes a second or
+    /// two (PowerShell).
+    DevDriveStatus,
+    /// Run `action` on the Dev Drive whose VHDX is `vhdx_path` (one from
+    /// [`ClientMsg::DevDriveStatus`]), as administrator: one UAC prompt.
+    /// While it runs the connection gets [`ServerMsg::DevDriveProgress`]
+    /// lines. Replies [`ServerMsg::DevDriveActionDone`] with the log and
+    /// the status after it; an `Io` error when it failed (or the prompt
+    /// was declined), `NotFound` for a VHDX Vibe doesn't know,
+    /// `InvalidRequest` off Windows, `Conflict` while another Dev Drive
+    /// script runs.
+    DevDriveAction {
+        vhdx_path: String,
+        action: crate::DevDriveAction,
+    },
     /// Make `path` (absolute; made when missing) the folder new projects
     /// go in, e.g. a new Dev Drive's `X:\vibed` (protocol 60). Written to
     /// `config.toml` as `projects_root`; it takes effect the next time the
@@ -1608,6 +1631,10 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::CreateDevDrive`] (protocol 60).
     DevDriveCreated(Box<crate::DevDriveCreated>),
+    /// Reply to [`ClientMsg::DevDriveStatus`] (protocol 62).
+    DevDriveStatus(Box<crate::DevDriveReport>),
+    /// Reply to [`ClientMsg::DevDriveAction`] (protocol 62).
+    DevDriveActionDone(Box<crate::DevDriveActionDone>),
     /// Reply to [`ClientMsg::SetProjectsRoot`] (protocol 60).
     ProjectsRootSet {
         /// The new projects folder, used from the next daemon start.
