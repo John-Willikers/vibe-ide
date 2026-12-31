@@ -276,6 +276,8 @@ impl Workspace {
                 v
             }
         };
+        // Pushes keep it current from here (`SessionUpdated`).
+        view.update(cx, |v, cx| v.set_session(&s, cx));
         self.center = Center::Plan(view);
         self.start_plan_poll(cx);
         cx.notify();

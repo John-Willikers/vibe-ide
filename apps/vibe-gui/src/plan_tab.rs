@@ -21,7 +21,8 @@
 //!
 //! ＋ Add issue picks more of the project's open issues for the session
 //! (from the list, or a typed `#N`) and × takes one out of it
-//! (`SetSessionIssues`); the daemon pushes the new plan.
+//! (`SetSessionIssues`); the daemon pushes the new plan. Epic and ended
+//! sessions show neither ([`rules::can_edit`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -42,7 +43,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
-use vibe_proto::{ClientMsg, IssueList, PlanIssue, PlanTask, ServerMsg, SessionPlan};
+use vibe_proto::{ClientMsg, IssueList, PlanIssue, PlanTask, ServerMsg, SessionInfo, SessionPlan};
 
 use crate::backend::{Backend, error_text};
 use crate::logic::Generation;
@@ -79,6 +80,9 @@ pub struct PlanTabView {
     flash_seq: u64,
     /// Merged sub-issues the user opened (they start collapsed).
     expanded: HashSet<u64>,
+    /// The session may change its issues (see
+    /// [`rules::session_editable`]), as last told.
+    session_editable: bool,
     picker: Option<Picker>,
     /// The issue whose × was clicked: "Remove #N…?" waits for an answer.
     confirm_remove: Option<u64>,
@@ -107,6 +111,7 @@ impl PlanTabView {
             flashes: HashMap::new(),
             flash_seq: 0,
             expanded: HashSet::new(),
+            session_editable: false,
             picker: None,
             confirm_remove: None,
             saving: None,
@@ -118,6 +123,29 @@ impl PlanTabView {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// The session as last known (whether it may change its issues).
+    pub fn set_session(&mut self, s: &SessionInfo, cx: &mut Context<Self>) {
+        self.set_editable(rules::session_editable(s), cx);
+    }
+
+    /// The session may change its issues (previews; see
+    /// [`Self::set_session`]).
+    pub fn set_editable(&mut self, editable: bool, cx: &mut Context<Self>) {
+        if editable != self.session_editable {
+            self.session_editable = editable;
+            if !editable {
+                self.picker = None;
+                self.confirm_remove = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// ＋ Add issue and × show.
+    fn can_edit(&self) -> bool {
+        rules::can_edit(self.plan.as_ref(), self.session_editable)
     }
 
     /// A new connection (the shown tab is then asked again, see
@@ -141,6 +169,12 @@ impl PlanTabView {
             match m {
                 ServerMsg::SessionPlanChanged(p) if p.session_id == self.session_id => {
                     self.apply((**p).clone(), cx);
+                }
+                ServerMsg::SessionUpdated(s) if s.id == self.session_id => self.set_session(s, cx),
+                ServerMsg::Sessions(list) => {
+                    if let Some(s) = list.iter().find(|s| s.id == self.session_id) {
+                        self.set_session(s, cx);
+                    }
                 }
                 ServerMsg::Issues(list) if list.project_id == self.project_id => {
                     if let Some(p) = &mut self.picker {
@@ -399,7 +433,7 @@ impl PlanTabView {
                 |el| el.child(Spinner::new().small()),
             )
             .when(
-                self.plan.as_ref().is_some_and(|p| !p.items.is_empty()),
+                self.can_edit() && self.plan.as_ref().is_some_and(|p| !p.items.is_empty()),
                 |el| el.child(add_issue_button("plan-add-issue", cx).ghost()),
             )
             .child(
@@ -429,6 +463,7 @@ impl PlanTabView {
         let number = i.number;
         let unsynced = rules::unsynced(i);
         let url = i.url.clone();
+        let can_edit = self.can_edit();
         let (state, state_color) = if i.open {
             ("Open", theme.success)
         } else {
@@ -531,18 +566,20 @@ impl PlanTabView {
                                         }),
                                 )
                             })
-                            .child(
-                                Button::new(("plan-remove", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(Lucide::X))
-                                    .tooltip("Remove from this session's plan")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.edit_error = None;
-                                        this.confirm_remove = Some(number);
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(can_edit, |el| {
+                                el.child(
+                                    Button::new(("plan-remove", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(Lucide::X))
+                                        .tooltip("Remove from this session's plan")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.edit_error = None;
+                                            this.confirm_remove = Some(number);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .when_some(i.stage_note.clone().filter(|_| merged), |el, note| {
                         el.child(
@@ -714,7 +751,7 @@ impl PlanTabView {
     /// The ＋ Add issue picker: the project's open issues not in the plan,
     /// searchable; tick several, or type `#N`.
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = self.picker.as_ref()?;
+        let p = self.picker.as_ref().filter(|_| self.can_edit())?;
         let theme = cx.theme();
         let query = p.input.read(cx).value();
         let in_plan = self.in_plan();
@@ -826,7 +863,7 @@ impl PlanTabView {
 impl PlanTabView {
     /// "Remove #N from this session's plan?" after its ×.
     fn render_confirm_remove(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let number = self.confirm_remove?;
+        let number = self.confirm_remove.filter(|_| self.can_edit())?;
         let cancel = |this: &mut Self, cx: &mut Context<Self>| {
             this.confirm_remove = None;
             this.edit_error = None;
@@ -959,19 +996,22 @@ impl Render for PlanTabView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("No plan yet"),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(rules::EMPTY_PLAN_HINT),
-                            )
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                if self.can_edit() {
+                                    rules::EMPTY_PLAN_HINT
+                                } else {
+                                    "This session isn't linked to any issue."
+                                },
+                            ))
                             // Room for more actions beside it (Generate plan).
-                            .child(
-                                h_flex()
-                                    .id("plan-empty-actions")
-                                    .gap_2()
-                                    .child(add_issue_button("plan-add-first", cx).outline()),
-                            ),
+                            .when(self.can_edit(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .id("plan-empty-actions")
+                                        .gap_2()
+                                        .child(add_issue_button("plan-add-first", cx).outline()),
+                                )
+                            }),
                     );
                 }
                 let next = rules::up_next(plan);

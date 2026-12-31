@@ -230,7 +230,20 @@ pub const EMPTY_PLAN_HINT: &str =
 /// Session `s` has a Plan tab: it works on issues, or it is a running
 /// code session that could ("No plan yet", ＋ Add issue).
 pub fn has_plan_tab(s: &SessionInfo) -> bool {
-    !s.issues.is_empty() || (s.kind == SessionKind::Code && s.status != SessionStatus::Ended)
+    !s.issues.is_empty() || session_editable(s)
+}
+
+/// The daemon lets `s`'s issues change: a code session not ended (an
+/// Epic session's can't either, see [`can_edit`]).
+pub fn session_editable(s: &SessionInfo) -> bool {
+    s.kind == SessionKind::Code && s.status != SessionStatus::Ended
+}
+
+/// The tab shows ＋ Add issue and ×: the session can change its issues
+/// (`session_editable`) and its plan, once read, isn't an Epic
+/// session's (its coordinator's sub-issues are fixed).
+pub fn can_edit(plan: Option<&SessionPlan>, session_editable: bool) -> bool {
+    session_editable && plan.is_some_and(|p| !p.epic)
 }
 
 /// `#123` or `123` typed in the picker's box (spaces around are fine).
@@ -636,6 +649,23 @@ mod tests {
         s.status = SessionStatus::Idle;
         s.kind = SessionKind::Plan;
         assert!(!has_plan_tab(&s));
+        assert!(!session_editable(&s));
+    }
+
+    #[test]
+    fn epic_and_ended_sessions_have_no_edit_controls() {
+        let mut s = crate::logic::sessions::tests::session("a", "p", 1);
+        let solo = plan(vec![issue(1, true, vec![], vec![])]);
+        let epic = epic_plan();
+        assert!(session_editable(&s));
+        assert!(can_edit(Some(&solo), session_editable(&s)));
+        assert!(can_edit(Some(&plan(vec![])), true));
+        assert!(!can_edit(Some(&epic), session_editable(&s)));
+        // Not read yet: not known to be a plain session.
+        assert!(!can_edit(None, true));
+        s.status = SessionStatus::Ended;
+        assert!(!session_editable(&s));
+        assert!(!can_edit(Some(&solo), session_editable(&s)));
     }
 
     #[test]
