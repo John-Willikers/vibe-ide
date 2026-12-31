@@ -184,6 +184,13 @@ pub enum ClientMsg {
     RestartSession {
         session_id: String,
     },
+    /// Drop a [`SessionStatus::Unavailable`] session's record (protocol
+    /// 62): it goes to the archive, nothing on disk is touched (no
+    /// worktree removal, no branch deletion). Replies `Ok`; `Invalid` if
+    /// the session's worktree is there (use `EndSession`).
+    ForgetSession {
+        session_id: String,
+    },
     /// Kill the session's agent (its whole process group) but keep the
     /// session and worktree. Replies `SessionUpdated`.
     StopSession {
@@ -3765,6 +3772,15 @@ pub enum SessionStatus {
         code: Option<i32>,
     },
     Ended,
+    /// The session's worktree folder isn't there (protocol 62), e.g. the
+    /// drive holding it isn't mounted yet after a reboot. The session is
+    /// kept; it turns `Exited { code: None }` once `missing` is back
+    /// (re-checked on `ListSessions` and periodically, and by
+    /// `RestartSession`). [`ClientMsg::ForgetSession`] drops it without
+    /// touching the disk.
+    Unavailable {
+        missing: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

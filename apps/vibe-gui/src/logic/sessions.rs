@@ -31,7 +31,7 @@ pub fn status_tone(status: &SessionStatus) -> StatusTone {
         SessionStatus::Idle => StatusTone::Idle,
         SessionStatus::Standby { .. } => StatusTone::Standby,
         SessionStatus::Exited { code: Some(c) } if *c != 0 => StatusTone::Failed,
-        SessionStatus::Exited { .. } => StatusTone::Exited,
+        SessionStatus::Exited { .. } | SessionStatus::Unavailable { .. } => StatusTone::Exited,
         SessionStatus::Ended => StatusTone::Hidden,
     }
 }
@@ -48,6 +48,7 @@ pub fn status_label(status: &SessionStatus) -> String {
         SessionStatus::Exited { code: Some(c) } => format!("exited ({c})"),
         SessionStatus::Exited { code: None } => "exited".into(),
         SessionStatus::Ended => "ended".into(),
+        SessionStatus::Unavailable { .. } => "folder missing".into(),
     }
 }
 
