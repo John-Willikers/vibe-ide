@@ -2,12 +2,16 @@
 //! [`crate::workspace`]'s Plan tab): progress, the task "up next", which
 //! boxes flipped between two copies of the plan, how often to re-read
 //! the issues from GitHub, and where an Epic session's sub-issues stand
-//! (a sub-issue is done once merged, not once its boxes are ticked).
+//! (a sub-issue is done once merged, not once its boxes are ticked),
+//! and the ＋ Add issue picker's list.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
-use vibe_proto::{IssueStage, PlanIssue, PlanTask, SessionPlan};
+use vibe_proto::{
+    IssueInfo, IssueStage, PlanIssue, PlanTask, SessionInfo, SessionKind, SessionPlan,
+    SessionStatus,
+};
 
 /// While the tab is shown, the plan is asked for this often: the daemon
 /// re-reads the issues that are due from GitHub (so edits made on
@@ -215,6 +219,104 @@ pub fn flipped(old: Option<&SessionPlan>, new: &SessionPlan) -> Vec<TaskKey> {
 /// Changes of the issue not on GitHub yet.
 pub fn unsynced(i: &PlanIssue) -> usize {
     i.tasks.iter().chain(&i.found).filter(|t| !t.synced).count()
+}
+
+// ---- editing the session's issues ----------------------------------------
+
+/// Under "No plan yet" (a session without issues).
+pub const EMPTY_PLAN_HINT: &str =
+    "Add the issues this session works on: their tasks show here, and its merge closes them.";
+
+/// Session `s` has a Plan tab: it works on issues, or it is a running
+/// code session that could ("No plan yet", ＋ Add issue).
+pub fn has_plan_tab(s: &SessionInfo) -> bool {
+    !s.issues.is_empty() || session_editable(s)
+}
+
+/// The daemon lets `s`'s issues change: a code session not ended (an
+/// Epic session's can't either, see [`can_edit`]).
+pub fn session_editable(s: &SessionInfo) -> bool {
+    s.kind == SessionKind::Code && s.status != SessionStatus::Ended
+}
+
+/// The tab shows ＋ Add issue and ×: the session can change its issues
+/// (`session_editable`) and its plan, once read, isn't an Epic
+/// session's (its coordinator's sub-issues are fixed).
+pub fn can_edit(plan: Option<&SessionPlan>, session_editable: bool) -> bool {
+    session_editable && plan.is_some_and(|p| !p.epic)
+}
+
+/// `#123` or `123` typed in the picker's box (spaces around are fine).
+pub fn typed_number(query: &str) -> Option<u64> {
+    let q = query.trim();
+    let digits = q.strip_prefix('#').unwrap_or(q).trim_start();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// The picker's rows: the project's open issues not in the plan yet
+/// (`in_plan`), in the list's order, matching `query`: its number (`#12`,
+/// `12` match #12, #120...), or every word of it in the title (any case).
+pub fn picker_rows<'a>(
+    issues: &'a [IssueInfo],
+    in_plan: &[u64],
+    query: &str,
+) -> Vec<&'a IssueInfo> {
+    let q = query.trim().to_lowercase();
+    let number = q.strip_prefix('#').unwrap_or(&q).trim();
+    let by_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    let words: Vec<&str> = q.split_whitespace().collect();
+    issues
+        .iter()
+        .filter(|i| i.open && !in_plan.contains(&i.number))
+        .filter(|i| {
+            if q.is_empty() {
+                return true;
+            }
+            if by_number {
+                return i.number.to_string().starts_with(number);
+            }
+            let title = i.title.to_lowercase();
+            words.iter().all(|w| title.contains(w))
+        })
+        .collect()
+}
+
+/// What ＋ Add sends: the picked issues in the order picked, then a
+/// typed `#N` not picked yet; issues already in the plan are left out.
+pub fn to_add(picked: &[u64], query: &str, in_plan: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for n in picked.iter().copied().chain(typed_number(query)) {
+        if !in_plan.contains(&n) && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// What the picker says when no row matches (`typed`: a `#N` in its box).
+pub fn picker_empty(typed: Option<u64>, in_plan: &[u64]) -> String {
+    match typed {
+        Some(n) if in_plan.contains(&n) => format!("#{n} is already in the plan."),
+        Some(n) => format!("#{n} isn't in the list of open issues: Add checks it on GitHub."),
+        None => "No open issue to add.".into(),
+    }
+}
+
+/// The picker's Add button: `Add #12`, `Add 3 issues`, `Add`.
+pub fn add_label(add: &[u64]) -> String {
+    match add {
+        [] => "Add".into(),
+        [n] => format!("Add #{n}"),
+        many => format!("Add {} issues", many.len()),
+    }
+}
+
+/// The × button's question.
+pub fn remove_confirmation(number: u64) -> String {
+    format!("Remove #{number} from this session's plan? Its merge won't close it.")
 }
 
 #[cfg(test)]
@@ -461,5 +563,116 @@ mod tests {
         assert_eq!(unsynced(&i), 0);
         i.found[0].synced = false;
         assert_eq!(unsynced(&i), 1);
+    }
+
+    fn info(number: u64, title: &str, open: bool) -> IssueInfo {
+        IssueInfo {
+            number,
+            title: title.into(),
+            body: String::new(),
+            url: String::new(),
+            open,
+            labels: Vec::new(),
+            parent: None,
+            children: Vec::new(),
+            blocked_by: Vec::new(),
+            plan_thread: None,
+            sessions: Vec::new(),
+            updated_at: String::new(),
+            author: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_typed_number_is_hash_n_or_n() {
+        assert_eq!(typed_number("#123"), Some(123));
+        assert_eq!(typed_number("  # 7 "), Some(7));
+        assert_eq!(typed_number("42"), Some(42));
+        assert_eq!(typed_number("#"), None);
+        assert_eq!(typed_number("#0"), None);
+        assert_eq!(typed_number("#12a"), None);
+        assert_eq!(typed_number("fix 12"), None);
+        assert_eq!(typed_number(""), None);
+    }
+
+    #[test]
+    fn the_picker_hides_the_plan_and_closed_issues_and_searches() {
+        let issues = vec![
+            info(12, "Plan tab: add issues", true),
+            info(120, "Fix the footer TYPO", true),
+            info(13, "Already in the plan", true),
+            info(14, "Closed one", false),
+            info(21, "Add a typo checker", true),
+        ];
+        let numbers = |rows: Vec<&IssueInfo>| rows.iter().map(|i| i.number).collect::<Vec<_>>();
+        let in_plan = [13];
+        assert_eq!(numbers(picker_rows(&issues, &in_plan, "")), [12, 120, 21]);
+        assert_eq!(numbers(picker_rows(&issues, &in_plan, "  ")), [12, 120, 21]);
+        // By number: a prefix, with or without `#`.
+        assert_eq!(numbers(picker_rows(&issues, &in_plan, "#12")), [12, 120]);
+        assert_eq!(numbers(picker_rows(&issues, &in_plan, "2")), [21]);
+        assert!(picker_rows(&issues, &in_plan, "#13").is_empty());
+        // By title: every word, any case.
+        assert_eq!(numbers(picker_rows(&issues, &in_plan, "typo")), [120, 21]);
+        assert_eq!(numbers(picker_rows(&issues, &in_plan, "Typo add")), [21]);
+        assert!(picker_rows(&issues, &in_plan, "closed").is_empty());
+    }
+
+    #[test]
+    fn add_sends_the_picked_then_a_typed_number() {
+        let in_plan = [13];
+        assert_eq!(to_add(&[21, 12], "", &in_plan), [21, 12]);
+        assert_eq!(to_add(&[21], "#40", &in_plan), [21, 40]);
+        assert_eq!(to_add(&[21], "#21", &in_plan), [21]);
+        assert_eq!(to_add(&[], "#13", &in_plan), Vec::<u64>::new());
+        assert_eq!(to_add(&[], "typo", &in_plan), Vec::<u64>::new());
+        assert_eq!(add_label(&[]), "Add");
+        assert_eq!(add_label(&[40]), "Add #40");
+        assert_eq!(add_label(&[21, 40]), "Add 2 issues");
+        assert_eq!(
+            picker_empty(Some(13), &in_plan),
+            "#13 is already in the plan."
+        );
+        assert!(picker_empty(Some(40), &in_plan).starts_with("#40 isn't in the list"));
+        assert_eq!(picker_empty(None, &in_plan), "No open issue to add.");
+    }
+
+    #[test]
+    fn running_code_sessions_have_a_plan_tab_even_without_issues() {
+        let mut s = crate::logic::sessions::tests::session("a", "p", 1);
+        assert!(has_plan_tab(&s));
+        s.status = SessionStatus::Ended;
+        assert!(!has_plan_tab(&s));
+        s.issues = vec![3];
+        assert!(has_plan_tab(&s));
+        s.issues.clear();
+        s.status = SessionStatus::Idle;
+        s.kind = SessionKind::Plan;
+        assert!(!has_plan_tab(&s));
+        assert!(!session_editable(&s));
+    }
+
+    #[test]
+    fn epic_and_ended_sessions_have_no_edit_controls() {
+        let mut s = crate::logic::sessions::tests::session("a", "p", 1);
+        let solo = plan(vec![issue(1, true, vec![], vec![])]);
+        let epic = epic_plan();
+        assert!(session_editable(&s));
+        assert!(can_edit(Some(&solo), session_editable(&s)));
+        assert!(can_edit(Some(&plan(vec![])), true));
+        assert!(!can_edit(Some(&epic), session_editable(&s)));
+        // Not read yet: not known to be a plain session.
+        assert!(!can_edit(None, true));
+        s.status = SessionStatus::Ended;
+        assert!(!session_editable(&s));
+        assert!(!can_edit(Some(&solo), session_editable(&s)));
+    }
+
+    #[test]
+    fn removing_asks_first() {
+        assert_eq!(
+            remove_confirmation(42),
+            "Remove #42 from this session's plan? Its merge won't close it."
+        );
     }
 }

@@ -247,12 +247,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Plan tab of the selected session (one started from issues).
+    /// The Plan tab of the selected session (see
+    /// [`has_plan_tab`](crate::logic::session_plan::has_plan_tab)).
     pub(super) fn open_plan(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.selected_session().cloned() else {
             return;
         };
-        if s.issues.is_empty() {
+        if !crate::logic::session_plan::has_plan_tab(&s) {
             return;
         }
         self.follow_user_moved(None, cx);
@@ -269,11 +270,14 @@ impl Workspace {
             }
             None => {
                 let backend = self.backend.clone();
-                let v = cx.new(|cx| PlanTabView::new(backend, s.id.clone(), cx));
+                let v =
+                    cx.new(|cx| PlanTabView::new(backend, s.id.clone(), s.project_id.clone(), cx));
                 self.plan_views.insert(s.id.clone(), v.clone());
                 v
             }
         };
+        // Pushes keep it current from here (`SessionUpdated`).
+        view.update(cx, |v, cx| v.set_session(&s, cx));
         self.center = Center::Plan(view);
         self.start_plan_poll(cx);
         cx.notify();
