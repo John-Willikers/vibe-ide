@@ -39,7 +39,7 @@ use crate::chat::{AcpNotice, ChatLaunch, ChatNotice, ChatRuntime, ImportState};
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
-use crate::fsutil::write_atomic;
+use crate::fsutil::{load_json_with_backup, write_atomic, write_atomic_with_backup};
 use crate::projects::ProjectManager;
 use crate::pty::{Runtime, SpawnSpec};
 use crate::ring::DEFAULT_RING_CAPACITY;
@@ -1440,7 +1440,7 @@ impl SessionManager {
     fn archive_record(&self, record: ArchiveRecord) -> Result<()> {
         let _guard = self.archive.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.config.state_dir.join(ARCHIVE_FILE);
-        // A file we can't read is never overwritten; keep it for the user.
+        // An unreadable file was saved aside (and the backup loaded).
         let mut file = load_archive(&path)?;
         file.sessions.retain(|r| r.id != record.id);
         file.sessions.push(record);
@@ -1450,7 +1450,7 @@ impl SessionManager {
         }
         let json = serde_json::to_vec_pretty(&file)
             .map_err(|e| CoreError::SessionState(format!("serialize archive: {e}")))?;
-        write_atomic(&path, &json)?;
+        write_atomic_with_backup(&path, &json)?;
         Ok(())
     }
 
@@ -2623,7 +2623,7 @@ impl SessionManager {
             .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         let json = serde_json::to_vec_pretty(&file)
             .map_err(|e| CoreError::SessionState(format!("serialize: {e}")))?;
-        write_atomic(&self.config.state_dir.join(SESSIONS_FILE), &json)?;
+        write_atomic_with_backup(&self.config.state_dir.join(SESSIONS_FILE), &json)?;
         Ok(())
     }
 }
@@ -2837,13 +2837,10 @@ fn no_scratch(s: &Session) -> Result<()> {
     }
 }
 
+/// `archive.json`; an unreadable one falls back to its backup, see
+/// [`load_json_with_backup`].
 fn load_archive(path: &Path) -> Result<ArchiveFile> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| CoreError::SessionState(format!("{}: {e}", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ArchiveFile::default()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(load_json_with_backup(path)?.value)
 }
 
 /// 244 random bits from the OS (two v4 UUIDs), hex-encoded.
@@ -2877,13 +2874,10 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `sessions.json`; an unreadable one (a crash can leave it truncated)
+/// is saved aside and the backup loaded, see [`load_json_with_backup`].
 fn load_file(path: &Path) -> Result<SessionsFile> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| CoreError::SessionState(format!("{}: {e}", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionsFile::default()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(load_json_with_backup(path)?.value)
 }
 
 fn now() -> i64 {

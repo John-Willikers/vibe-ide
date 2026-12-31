@@ -1185,11 +1185,80 @@ fn ended_sessions_are_not_persisted() {
     assert!(sm.get(&id).is_err());
 }
 
+/// The state dir's file names starting with `prefix`.
+fn state_files(fx: &Fixture, prefix: &str) -> Vec<String> {
+    fs::read_dir(fx.state.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(prefix))
+        .collect()
+}
+
 #[test]
-fn corrupted_sessions_file_is_an_error() {
+fn a_corrupted_sessions_file_loads_from_its_backup() {
     let fx = Fixture::new();
-    std::fs::write(fx.state.path().join("sessions.json"), "{nope").unwrap();
-    assert!(SessionManager::new(fx.config(), fx.projects.clone(), Arc::new(CliGit)).is_err());
+    let (a, b) = {
+        let sm = fx.manager();
+        let a = sm.create("proj", opts("exit0")).unwrap();
+        // The second persist backs up the first.
+        let b = sm.create("proj", opts("argv")).unwrap();
+        sm.set_title(&b.id, "second").unwrap();
+        (a, b)
+    };
+    let path = fx.state.path().join("sessions.json");
+    assert!(fx.state.path().join("sessions.json.bak").exists());
+    // Truncated by a crash.
+    let text = fs::read(&path).unwrap();
+    fs::write(&path, &text[..text.len() / 2]).unwrap();
+
+    let sm = fx.manager();
+    let ids: Vec<_> = sm.list(None).into_iter().map(|s| s.id).collect();
+    assert!(ids.contains(&a.id) && ids.contains(&b.id), "{ids:?}");
+    let corrupt = state_files(&fx, "sessions.json.corrupt-");
+    assert_eq!(corrupt.len(), 1, "{corrupt:?}");
+    assert_eq!(
+        fs::read(fx.state.path().join(&corrupt[0])).unwrap(),
+        &text[..text.len() / 2]
+    );
+    // Restored in place, and the sessions still work.
+    serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    sm.restart(&b.id).unwrap();
+    wait_output(&sm, &b.id, &format!("ARGS:resume {}|", b.id));
+}
+
+#[test]
+fn garbage_with_no_backup_starts_empty_and_keeps_the_file() {
+    let fx = Fixture::new();
+    fs::write(fx.state.path().join("sessions.json"), "{nope").unwrap();
+    let sm = fx.manager();
+    assert!(sm.list(None).is_empty());
+    let corrupt = state_files(&fx, "sessions.json.corrupt-");
+    assert_eq!(corrupt.len(), 1, "{corrupt:?}");
+    assert_eq!(
+        fs::read_to_string(fx.state.path().join(&corrupt[0])).unwrap(),
+        "{nope"
+    );
+}
+
+#[test]
+fn a_corrupted_archive_loads_from_its_backup() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let a = sm.create("proj", opts("exit0")).unwrap();
+    let b = sm.create("proj", opts("exit0")).unwrap();
+    sm.end(&a.id, true).unwrap();
+    sm.end(&b.id, true).unwrap();
+    assert!(fx.state.path().join("archive.json.bak").exists());
+    fs::write(fx.state.path().join("archive.json"), [0u8; 64]).unwrap();
+    // The backup holds the archive before `b` ended.
+    let ids: Vec<_> = sm
+        .archived("proj")
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids, vec![a.id.clone()]);
+    assert_eq!(state_files(&fx, "archive.json.corrupt-").len(), 1);
 }
 
 // ------------------------------------------------- terminal query replies
