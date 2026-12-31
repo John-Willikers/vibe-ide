@@ -1108,8 +1108,13 @@ fn sessions_with_missing_worktrees_are_kept_as_unavailable() {
         sm.get(&gone.id).unwrap().status,
         SessionStatus::Unavailable { .. }
     ));
-    // The folder is back: restart works without a new manager.
+    // The folder is back: listing notices, and restart works without a
+    // new manager.
     std::fs::rename(&away, &gone.worktree_path).unwrap();
+    let listed = sm.list(Some("proj"));
+    let back = listed.iter().find(|s| s.id == gone.id).unwrap();
+    assert_eq!(back.status, SessionStatus::Exited { code: None });
+    assert!(sm.recheck_unavailable().is_empty());
     sm.restart(&gone.id).unwrap();
     wait_output(&sm, &gone.id, &format!("ARGS:resume {}|", gone.id));
 }

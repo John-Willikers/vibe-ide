@@ -1204,7 +1204,11 @@ impl SessionManager {
 
     /// Sessions, oldest first, optionally only those of one project.
     /// `files` is left empty; use [`changed_files`](Self::changed_files).
+    /// Re-checks unavailable sessions first
+    /// ([`recheck_unavailable`](Self::recheck_unavailable)); the daemon
+    /// lists every few seconds, which makes that periodic.
     pub fn list(&self, project_id: Option<&str>) -> Vec<SessionInfo> {
+        self.recheck_unavailable();
         let mut sessions: Vec<_> = self
             .lock()
             .values()
@@ -1215,6 +1219,32 @@ impl SessionManager {
             (a.record.created_at, &a.record.id).cmp(&(b.record.created_at, &b.record.id))
         });
         sessions.iter().map(|s| info(s)).collect()
+    }
+
+    /// Sessions whose missing worktree folder is back (its drive got
+    /// mounted) become plain `Exited { code: None }` again, restartable as
+    /// usual. Returns their ids.
+    pub fn recheck_unavailable(&self) -> Vec<String> {
+        let waiting: Vec<_> = self
+            .lock()
+            .values()
+            .filter(|s| s.is_unavailable())
+            .cloned()
+            .collect();
+        let mut back = Vec::new();
+        for s in waiting {
+            // Outside the map lock: a stat on an absent drive can be slow.
+            if s.record.worktree_path.is_dir() {
+                s.unavailable.store(false, Ordering::SeqCst);
+                eprintln!(
+                    "vibe-core: session {}: worktree {} is back",
+                    s.record.id,
+                    s.record.worktree_path.display()
+                );
+                back.push(s.record.id.clone());
+            }
+        }
+        back
     }
 
     pub fn get(&self, session_id: &str) -> Result<SessionInfo> {
