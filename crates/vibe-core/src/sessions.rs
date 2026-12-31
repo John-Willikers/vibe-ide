@@ -334,6 +334,22 @@ struct SessionRecord {
     scratch: bool,
 }
 
+/// `issues` with `add` appended (in order, skipping ones already there)
+/// and `remove` taken out.
+fn edit_issues(issues: &[u64], add: &[u64], remove: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = issues
+        .iter()
+        .copied()
+        .filter(|n| !remove.contains(n))
+        .collect();
+    for &n in add {
+        if !out.contains(&n) && !remove.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 fn code_kind() -> SessionKind {
     SessionKind::Code
 }
@@ -1320,6 +1336,32 @@ impl SessionManager {
     /// archive shows it when the session has no title (persisted).
     pub fn set_merge_title(&self, session_id: &str, title: &str) -> Result<()> {
         self.update_record(session_id, |r| r.merge_title = Some(title.to_string()))
+    }
+
+    /// Change (and persist) the session's GitHub issues: `add` goes to the
+    /// end in the order given, `remove` is taken out; adding one already
+    /// there or removing one that isn't is a no-op. Refused (`Invalid`)
+    /// for ended sessions and for sessions that aren't code sessions.
+    /// Whether the numbers are issues at all is the caller's to check.
+    pub fn set_issues(&self, session_id: &str, add: &[u64], remove: &[u64]) -> Result<SessionInfo> {
+        let s = self.session(session_id)?;
+        if s.rt.status() == SessionStatus::Ended {
+            return Err(CoreError::Invalid(
+                "This session has ended: its issues can't change.".into(),
+            ));
+        }
+        if s.record.kind != SessionKind::Code {
+            return Err(CoreError::Invalid(
+                "Only a code session's issues can change.".into(),
+            ));
+        }
+        if edit_issues(&s.record.issues, add, remove) != s.record.issues {
+            // Edited from the record as it is under the lock.
+            self.update_record(session_id, |r| {
+                r.issues = edit_issues(&r.issues, add, remove)
+            })?;
+        }
+        self.get(session_id)
     }
 
     /// Record that the session's branch was merged now, with the

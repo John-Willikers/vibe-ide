@@ -415,6 +415,36 @@ fn agent_runs_in_worktree_with_terminal_env() {
     wait_output(&sm, &info.id, canon.to_str().unwrap());
 }
 
+/// `set_issues` appends in order, skips ones already there, removes, and
+/// persists; other kinds of session are refused.
+#[test]
+fn a_running_sessions_issues_can_change_and_the_change_is_persisted() {
+    let fx = Fixture::new();
+    let sm = fx.manager();
+    let info = sm
+        .create(
+            "proj",
+            CreateOpts {
+                issues: vec![3],
+                ..opts("echo")
+            },
+        )
+        .unwrap();
+    let edited = sm.set_issues(&info.id, &[7, 3, 5, 7], &[]).unwrap();
+    assert_eq!(edited.issues, vec![3, 7, 5]);
+    let edited = sm.set_issues(&info.id, &[], &[3, 99]).unwrap();
+    assert_eq!(edited.issues, vec![7, 5]);
+    assert_eq!(sm.get(&info.id).unwrap().issues, vec![7, 5]);
+    sm.shutdown();
+    drop(sm);
+    let sm = fx.manager();
+    assert_eq!(sm.get(&info.id).unwrap().issues, vec![7, 5]);
+    assert!(matches!(
+        sm.set_issues("nope", &[1], &[]),
+        Err(CoreError::SessionNotFound(_))
+    ));
+}
+
 #[test]
 fn a_sessions_own_env_is_set_removed_and_kept_across_restarts() {
     let fx = Fixture::new();
