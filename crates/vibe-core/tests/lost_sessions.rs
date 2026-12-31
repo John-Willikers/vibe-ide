@@ -217,6 +217,32 @@ fn a_dropped_record_is_found_from_its_worktree_and_transcript() {
 }
 
 #[test]
+fn a_dropped_record_is_recovered_and_restart_resumes_it() {
+    let fx = Fixture::new();
+    let info = made_session(&fx);
+    fx.forget_record(&info.id);
+
+    let sm = fx.manager();
+    let back = sm.recover("proj", &info.id).unwrap();
+    assert_eq!(back.id, info.id);
+    assert_eq!(back.worktree_path, info.worktree_path);
+    assert_eq!(back.branch, info.branch);
+    assert_eq!(back.agent, "claude");
+    assert_eq!(back.title.as_deref(), Some("Fix the login page"));
+    assert_eq!(
+        back.status,
+        vibe_proto::SessionStatus::Exited { code: None }
+    );
+    assert!(sm.find_lost("proj").unwrap().is_empty());
+    // Persisted: a later daemon lists it.
+    drop(sm);
+    let sm = fx.manager();
+    assert_eq!(sm.get(&info.id).unwrap().branch, info.branch);
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, &format!("ARGS:--resume {}|", info.id));
+}
+
+#[test]
 fn archived_sessions_are_not_lost() {
     let fx = Fixture::new();
     let info = made_session(&fx);
