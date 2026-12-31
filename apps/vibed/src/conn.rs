@@ -60,7 +60,7 @@ use vibe_ipc::Stream;
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
     MergeResult, Message, PROTOCOL_VERSION, ProtoError, RunScope, ServerMsg, SessionInfo,
-    check_version,
+    SessionKind, SessionStatus, check_version,
 };
 
 use crate::claude_marketplaces::MarketVerb;
@@ -1465,6 +1465,44 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 .set_stage(&(&s).into(), issue, stage, note)
                 .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
             ServerMsg::SessionPlan(Box::new(plan))
+        }
+        ClientMsg::SetSessionIssues {
+            session_id,
+            add,
+            remove,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            if state.session_plans.is_epic(&s.id) {
+                return Err(Fail::new(
+                    ErrorCode::InvalidRequest,
+                    "An Epic session's issues can't change.",
+                ));
+            }
+            // Only the numbers new to the session are checked on GitHub.
+            let mut new: Vec<u64> = Vec::new();
+            for n in &add {
+                if !s.issues.contains(n) && !remove.contains(n) && !new.contains(n) {
+                    new.push(*n);
+                }
+            }
+            // `set_issues` refuses ended and other kinds of sessions:
+            // GitHub isn't asked about those.
+            if s.status != SessionStatus::Ended && s.kind == SessionKind::Code {
+                state
+                    .session_plans
+                    .check_issues(&s.project_id, &new)
+                    .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            }
+            let info = state.sessions.set_issues(&session_id, &add, &remove)?;
+            if info.issues != s.issues {
+                eprintln!(
+                    "vibed: session {session_id}'s issues are now {:?} (client request)",
+                    info.issues
+                );
+            }
+            state.publish(&session_id);
+            state.session_plans.issues_changed(&(&info).into());
+            ServerMsg::SessionUpdated(state.with_cached_files(info))
         }
         ClientMsg::GetClaudeSettings => crate::agents::claude_settings(state),
         ClientMsg::SaveClaudeSettings {

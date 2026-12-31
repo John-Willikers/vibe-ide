@@ -1198,6 +1198,21 @@ pub enum ClientMsg {
         project_id: String,
         old_path: String,
     },
+    // ---- Editable session plans (protocol 62) ----
+    /// Change a running session's issues: `add` goes to the end of the
+    /// list in the order given, `remove` is taken out. Adding one already
+    /// there, or removing one that isn't, is a no-op. Added numbers must
+    /// be issues of the project's GitHub repo (`InvalidRequest`, "#N isn't
+    /// an issue on owner/repo"). Refused (`InvalidRequest`) for Epic
+    /// sessions, ended sessions and non-code sessions. Ticks made on a
+    /// removed issue stay on GitHub. Replies `SessionUpdated` (also pushed
+    /// to every connection); the new plan is pushed as
+    /// [`ServerMsg::SessionPlanChanged`].
+    SetSessionIssues {
+        session_id: String,
+        add: Vec<u64>,
+        remove: Vec<u64>,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude

@@ -265,7 +265,8 @@ impl GhIssues {
     /// Issues `numbers` as they are now, in one `gh api graphql` call (per
     /// [`GRAPHQL_BATCH`]). An issue GitHub doesn't have is left out. When
     /// GraphQL fails for something other than auth (an older GitHub
-    /// Enterprise without `parent`, say), they are read one by one.
+    /// Enterprise without `parent`, say), they are read one by one (a 404
+    /// left out too).
     pub fn get_issues(&self, numbers: &[u64]) -> CResult<Vec<RemoteIssue>> {
         let mut out = Vec::new();
         for chunk in numbers.chunks(GRAPHQL_BATCH) {
@@ -274,7 +275,12 @@ impl GhIssues {
                 Err(e @ ConnectorError::Unavailable(_)) => return Err(e),
                 Err(_) => {
                     for n in chunk {
-                        out.push(self.get_issue(*n)?);
+                        match self.get_issue(*n) {
+                            Ok(issue) => out.push(issue),
+                            // Left out, as GraphQL does.
+                            Err(ConnectorError::Failed(m)) if m.contains("(HTTP 404)") => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }
@@ -1029,7 +1035,9 @@ case "$2" in
     if [ -f '{dir}/old' ]; then echo "gh: Field 'parent' doesn't exist on type 'Issue'" >&2; exit 1; fi
     if [ -f '{dir}/out' ]; then echo "gh: HTTP 401: Bad credentials" >&2; exit 1; fi
     echo '{reply}'; echo "gh: Could not resolve to an issue with the number of 99." >&2; exit 1 ;;
-  *) echo '{{"number":12,"id":9012,"title":"Child","body":"b","html_url":"u12","state":"open"}}' ;;
+  *)
+    case "$*" in *issues/98*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac
+    echo '{{"number":12,"id":9012,"title":"Child","body":"b","html_url":"u12","state":"open"}}' ;;
 esac
 "#,
                 log = log.display(),
@@ -1049,7 +1057,7 @@ esac
         // GraphQL without `parent`: read one by one.
         fs::write(dir.path().join("old"), "").unwrap();
         fs::remove_file(&log).unwrap();
-        let got = issues.get_issues(&[12]).unwrap();
+        let got = issues.get_issues(&[12, 98]).unwrap();
         assert_eq!((got.len(), got[0].parent), (1, None));
         assert!(
             fs::read_to_string(&log)
