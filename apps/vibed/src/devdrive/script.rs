@@ -58,22 +58,127 @@ pub(crate) fn task_base_name(letter: char) -> String {
     format!("Attach Dev Drive {letter}")
 }
 
+/// The re-attach task's version, in its description as [`task_marker`].
+/// 1 is the first one (a single startup trigger, one try, no log), which
+/// has no marker; 2 retries, logs and also runs at logon.
+pub(crate) const TASK_VERSION: u32 = 2;
+
+/// How long the task keeps trying to attach the VHDX, in seconds.
+pub(crate) const RETRY_FOR_SECS: u32 = 180;
+/// How long it waits between tries, in seconds.
+pub(crate) const RETRY_EVERY_SECS: u32 = 10;
+
+/// What a task's description carries to say which version made it.
+pub(crate) fn task_marker() -> String {
+    format!("[vibe-devdrive-task v{TASK_VERSION}]")
+}
+
+/// The version of the re-attach task with `description`: its marker's,
+/// 1 for one Vibe made before markers, 0 for one Vibe didn't make.
+pub(crate) fn task_version(description: &str) -> u32 {
+    const TAG: &str = "[vibe-devdrive-task v";
+    if let Some(i) = description.find(TAG) {
+        let digits: String = description[i + TAG.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(v) = digits.parse() {
+            return v;
+        }
+    }
+    u32::from(description.trim_start().starts_with("Made by Vibe IDE"))
+}
+
+/// The re-attach task's description, with its version marker.
+pub(crate) fn task_description(spec: &DevDriveSpec) -> String {
+    format!(
+        "Made by Vibe IDE: attaches the Dev Drive {} as {}: at startup and logon, retrying \
+         while its disk comes up. Log: %ProgramData%\\Vibe\\{}. {}",
+        spec.vhdx_path,
+        spec.letter,
+        task_log_name(spec.letter),
+        task_marker()
+    )
+}
+
+/// The task log's file name for drive `letter`, in `%ProgramData%\Vibe`.
+pub(crate) fn task_log_name(letter: char) -> String {
+    format!("devdrive-{}.log", letter.to_ascii_uppercase())
+}
+
+/// Attaches the VHDX `$p` as `$l`, trying every [`RETRY_EVERY_SECS`]
+/// until `$seconds` have passed: the VHDX's folder may not be reachable
+/// yet, or Windows may still be checking its volume after a crash.
+/// `$retry` gets a line for each failed try. Returns what it did; throws
+/// the last error when it gives up. Shared by the startup task and the
+/// Reattach action.
+const ATTACH_FUNCTION: &str = r#"function Attach-DevDrive([string]$p, [string]$l, [int]$seconds, [scriptblock]$retry) {
+  $start = Get-Date
+  $n = 0
+  $byUs = $false
+  while ($true) {
+    $n++
+    try {
+      if (-not (Test-Path -LiteralPath $p)) { throw "$p can't be reached yet." }
+      $i = Get-DiskImage -ImagePath $p
+      if (-not $i.Attached) { $i = Mount-DiskImage -ImagePath $p -PassThru; $byUs = $true }
+      $part = $i | Get-Disk | Get-Partition | Where-Object { $_.Type -eq 'Basic' } | Select-Object -First 1
+      if (-not $part) { throw 'The attached VHDX shows no partition yet.' }
+      if ([int][char]$part.DriveLetter -eq 0) { $part | Set-Partition -NewDriveLetter $l }
+      $how = if ($byUs) { 'attached' } else { 'was already attached' }
+      $tries = if ($n -gt 1) { " after $n tries" } else { '' }
+      return "${l}: $how$tries."
+    } catch {
+      $err = $_.Exception.Message
+      if (((Get-Date) - $start).TotalSeconds -ge $seconds) { throw "Gave up after $n tries: $err" }
+      & $retry "Try ${n} failed: $err"
+      Start-Sleep -Seconds RETRY_EVERY
+    }
+  }
+}
+"#;
+
+/// [`ATTACH_FUNCTION`] with its wait filled in.
+pub(crate) fn attach_function() -> String {
+    ATTACH_FUNCTION.replace("RETRY_EVERY", &RETRY_EVERY_SECS.to_string())
+}
+
 /// What the startup task runs (as SYSTEM): attach the VHDX unless it
-/// already is (so it does no harm when Windows re-attached it itself),
-/// and give its partition the letter back if it came up without one.
+/// already is (so it does no harm when Windows re-attached it itself, or
+/// at a logon after startup did it), retrying for [`RETRY_FOR_SECS`], and
+/// give its partition the letter back if it came up without one. Each
+/// failed try and the result go to its log ([`task_log_name`]) as
+/// `<UTC time>\t<retry|ok|failed>\t<what>` lines; it exits 1 when it gave
+/// up, so Task Scheduler's last result shows it.
 pub(crate) fn reattach_script(spec: &DevDriveSpec) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'\n\
+         $ProgressPreference = 'SilentlyContinue'\n\
          $p = {vhdx}\n\
          $l = {letter}\n\
-         $i = Get-DiskImage -ImagePath $p\n\
-         if (-not $i.Attached) {{ $i = Mount-DiskImage -ImagePath $p -PassThru }}\n\
-         $part = $i | Get-Disk | Get-Partition | Where-Object {{ $_.Type -eq 'Basic' }} | \
-         Select-Object -First 1\n\
-         if ($part -and [int][char]$part.DriveLetter -eq 0) {{ \
-         $part | Set-Partition -NewDriveLetter $l }}\n",
+         $logName = {log}\n\
+         $logDir = Join-Path $env:ProgramData 'Vibe'\n\
+         $logFile = Join-Path $logDir $logName\n\
+         function Log([string]$kind, [string]$m) {{\n\
+         \x20 try {{\n\
+         \x20   [System.IO.Directory]::CreateDirectory($logDir) | Out-Null\n\
+         \x20   if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length \
+         -gt 65536) {{\n\
+         \x20     [System.IO.File]::WriteAllLines($logFile, [string[]]@(Get-Content -LiteralPath \
+         $logFile -Encoding UTF8 | Select-Object -Last 200))\n\
+         \x20   }}\n\
+         \x20   $t = [DateTime]::UtcNow.ToString('s') + 'Z'\n\
+         \x20   [System.IO.File]::AppendAllText($logFile, \"$t`t$kind`t$m`r`n\")\n\
+         \x20 }} catch {{}}\n\
+         }}\n\
+         {attach}\
+         try {{ Log 'ok' (Attach-DevDrive $p $l {secs} {{ param($m) Log 'retry' $m }}) }} \
+         catch {{ Log 'failed' $_.Exception.Message; exit 1 }}\n",
         vhdx = ps_quote(&spec.vhdx_path),
         letter = ps_quote(&spec.letter.to_string()),
+        log = ps_quote(&task_log_name(spec.letter)),
+        attach = attach_function(),
+        secs = RETRY_FOR_SECS,
     )
 }
 
@@ -106,7 +211,8 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
          $attachLines = @({select_q}, 'attach vdisk')\n\
          $taskPath = {task_path_q}\n\
          $taskBase = {task_base_q}\n\
-         $reattachArgs = {reattach_q}\n",
+         $reattachArgs = {reattach_q}\n\
+         $taskDescription = {desc_q}\n",
         size = spec.size_gb,
         letter = spec.letter,
         vhdx_q = ps_quote(vhdx),
@@ -122,15 +228,31 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
         task_path_q = ps_quote(TASK_FOLDER),
         task_base_q = ps_quote(&task_base_name(spec.letter)),
         reattach_q = ps_quote(&reattach_arguments(spec)),
+        desc_q = ps_quote(&task_description(spec)),
     ));
+    s.push_str(PRELUDE);
+    s.push_str(REGISTER_FUNCTION);
     s.push_str(SCRIPT_BODY);
     s
 }
 
-/// The fixed part of [`create_script`], after its variables. Note
-/// `${letter}:` and `${step}:`: a bare `$letter:` would be read as a
-/// scoped variable.
-const SCRIPT_BODY: &str = r#"$step = 'start'
+/// Registers the re-attach task `$taskPath$name` running `$reattachArgs`
+/// as SYSTEM, at startup and at every logon, restarted up to 3 times a
+/// minute apart when it fails, described by `$taskDescription`.
+pub(crate) const REGISTER_FUNCTION: &str = r#"function Register-ReattachTask([string]$name) {
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $reattachArgs
+  $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
+  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskPath $taskPath -TaskName $name -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Description $taskDescription | Out-Null
+}
+
+"#;
+
+/// The helpers every elevated script starts with, after its variables
+/// (`$log`, `$result`, `$diskpartFile`, `$vhdx`): `Say` a progress line,
+/// `Finish` with the result file, `Run-Diskpart`, `Vhdx-Attached`.
+pub(crate) const PRELUDE: &str = r#"$step = 'start'
 $undone = @()
 # The VHDX is ours (diskpart made it): only then may undo detach or delete it.
 $made = $false
@@ -177,7 +299,12 @@ function Vhdx-Attached {
   try { return [bool](Get-DiskImage -ImagePath $vhdx).Attached } catch { return $false }
 }
 
-try {
+"#;
+
+/// The fixed part of [`create_script`], after its variables, the
+/// [`PRELUDE`] and [`REGISTER_FUNCTION`]. Note `${letter}:` and
+/// `${step}:`: a bare `$letter:` would be read as a scoped variable.
+const SCRIPT_BODY: &str = r#"try {
   $step = 'folder'
   $dir = [System.IO.Path]::GetDirectoryName($vhdx)
   [System.IO.Directory]::CreateDirectory($dir) | Out-Null
@@ -225,11 +352,7 @@ try {
     $taskName = "$taskBase $n"
   }
   Say "Registering the startup task $taskPath$taskName, so ${letter}: comes back after a reboot..."
-  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $reattachArgs
-  $trigger = New-ScheduledTaskTrigger -AtStartup
-  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-  Register-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "Made by Vibe IDE: attaches the Dev Drive $vhdx as ${letter}: at startup." | Out-Null
+  Register-ReattachTask $taskName
   $task = "$taskPath$taskName"
 
   $step = 'verify'
