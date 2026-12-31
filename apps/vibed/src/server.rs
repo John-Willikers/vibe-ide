@@ -802,6 +802,8 @@ impl Server {
         let update_task = state.updater.spawn_loop();
         let probe_task = tokio::spawn(probe_runs(Arc::clone(&state)));
         let presence_task = tokio::spawn(tick_notifications(Arc::clone(&state)));
+        // Dev Drives Vibe made that are missing (Windows only).
+        let devdrive_task = tokio::spawn(crate::devdrive::watch::run(Arc::clone(&state)));
         {
             // Leftovers of an earlier daemon (only if runs were ever used).
             let runs = Arc::clone(&state.runs);
@@ -860,6 +862,7 @@ impl Server {
         syncer.abort();
         probe_task.abort();
         presence_task.abort();
+        devdrive_task.abort();
         if let Some(t) = update_task {
             t.abort();
         }
@@ -1076,7 +1079,9 @@ fn poll_once(
             // turn of its own.
             finish_pending_switch(st, &s.id);
         }
-        if due && st.refresh_files(&s.id) {
+        // An unavailable session's worktree isn't there to read.
+        let readable = !matches!(s.status, SessionStatus::Unavailable { .. });
+        if due && readable && st.refresh_files(&s.id) {
             next_marks.insert(s.id.clone(), (offset, Instant::now()));
         } else if let Some(m) = mark {
             // Not read (or the read failed): the next tick tries again.
@@ -1224,6 +1229,8 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
         | CoreError::Busy(_) => ErrorCode::Conflict,
         CoreError::Invalid(_) => ErrorCode::InvalidRequest,
         CoreError::Io(_) | CoreError::Pty(_) => ErrorCode::Io,
+        // Before the rest: a damaged repo also fails as "not a repo".
+        CoreError::Git(g) if vibe_git::health::is_corruption(g) => ErrorCode::RepoDamaged,
         CoreError::Git(g) => match g {
             GitError::Conflicts(_)
             | GitError::DirtyWorktree(_)

@@ -9,7 +9,7 @@ use gpui::{
     Subscription, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable,
     button::{Button, ButtonGroup, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
@@ -31,6 +31,7 @@ use crate::logic::plan as plan_rules;
 use crate::logic::pull_requests::{
     self as pr_rules, ListState, PrPicker, RowAction, TranscriptChoice,
 };
+use crate::logic::repo_repair;
 use crate::modal;
 
 use super::center::FileKey;
@@ -120,6 +121,8 @@ pub(super) struct NewSessionDialog {
     pub(super) open_in_chat: bool,
     pub(super) busy: bool,
     pub(super) error: Option<SharedString>,
+    /// `error` came from a repo that looks damaged: offer Check & repair.
+    pub(super) damaged: bool,
     pub(super) _subs: Vec<Subscription>,
 }
 
@@ -256,6 +259,7 @@ impl Workspace {
                 == crate::settings::DefaultView::Chat,
             busy: false,
             error: None,
+            damaged: false,
             _subs: vec![sub, filter_sub],
         }));
         cx.notify();
@@ -335,6 +339,7 @@ impl Workspace {
         let chat = Some(d.open_in_chat);
         d.busy = true;
         d.error = None;
+        d.damaged = false;
         let id = d.id;
         self.creating = false; // the dialog's own request
         self.create_session(agent, base, prompt, chat, Some(id), cx);
@@ -358,6 +363,7 @@ impl Workspace {
         }
         d.mode = mode;
         d.error = None;
+        d.damaged = false;
         let load =
             mode == NewSessionMode::PullRequest && d.pr.list == ListState::Loading && !d.pr.loading;
         match mode {
@@ -455,6 +461,7 @@ impl Workspace {
         );
         d.busy = true;
         d.error = None;
+        d.damaged = false;
         let dialog_id = d.id;
         let stamp = self.clock.stamp();
         let token = self.generation.current();
@@ -905,8 +912,10 @@ impl Workspace {
         let storage = self
             .render_storage_notice("ns-storage", cx)
             .map(|n| div().rounded_md().overflow_hidden().child(n));
+        let damaged = d.damaged.then(|| self.render_damaged_repo(cx));
         card.children(storage)
             .when_some(d.error.clone(), |el, e| el.child(modal::error_line(e, cx)))
+            .children(damaged)
             .child(
                 modal::footer()
                     .child(
@@ -924,6 +933,40 @@ impl Workspace {
                                 this.submit_new_session(window, cx)
                             })),
                     ),
+            )
+    }
+
+    /// "This repo looks damaged — Check & repair…" under a `RepoDamaged`
+    /// error.
+    fn render_damaged_repo(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        h_flex()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.warning)
+            .child(
+                Icon::new(Lucide::TriangleAlert)
+                    .small()
+                    .text_color(theme.warning),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .child(repo_repair::DAMAGED_HINT),
+            )
+            .child(
+                Button::new("ns-repair")
+                    .small()
+                    .outline()
+                    .label(repo_repair::ACTION_LABEL)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (id, name) = (this.project.id.clone(), this.project.name.clone());
+                        crate::repo_repair::open(&id, &name, window, cx);
+                    })),
             )
     }
 

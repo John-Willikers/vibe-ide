@@ -10030,6 +10030,7 @@ dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
  "bytes",
+ "jiff 1.1.1",
  "libc",
  "portable-pty",
  "serde",

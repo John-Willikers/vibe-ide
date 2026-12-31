@@ -324,3 +324,20 @@ fn base64_and_encoded_commands() {
     // What `[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('dir'))` gives.
     assert_eq!(encoded_command("dir"), "ZABpAHIA");
 }
+
+#[test]
+fn base64_and_encoded_commands_decode_back() {
+    for s in [&b""[..], b"f", b"fo", b"foo", b"foobar", &[0, 255, 128, 7]] {
+        assert_eq!(unbase64(&base64(s)).as_deref(), Some(s));
+    }
+    assert_eq!(unbase64("Zg"), None);
+    assert_eq!(unbase64("Z==="), None);
+    assert_eq!(unbase64("Zg==Zg=="), None);
+    assert_eq!(unbase64("Z!=="), None);
+    let args = format!(
+        "-NoProfile -EncodedCommand {} ",
+        encoded_command("Get-Date 'é'")
+    );
+    assert_eq!(decoded_command(&args).as_deref(), Some("Get-Date 'é'"));
+    assert_eq!(decoded_command("-NoProfile -File x.ps1"), None);
+}

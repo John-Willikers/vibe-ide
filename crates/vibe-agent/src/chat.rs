@@ -835,6 +835,36 @@ pub fn import_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Ch
 
 /// A prompt as the user typed it; `None` for Claude's own bookkeeping
 /// (interrupt markers, slash-command wrappers, empty text).
+/// The first prompt the user typed in a session transcript (main thread:
+/// no sidechain, meta or compact-summary lines, no command or reminder
+/// text), for a title guess. `None` when there is none.
+pub fn first_user_prompt<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("user")
+            || v.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || v.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || v.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let text = match &v["message"]["content"] {
+            Value::String(s) => user_text(s),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                .find_map(|p| p["text"].as_str().and_then(user_text)),
+            _ => None,
+        };
+        if text.is_some() {
+            return text;
+        }
+    }
+    None
+}
+
 fn user_text(s: &str) -> Option<String> {
     let t = s.trim();
     if t.is_empty()
@@ -1383,6 +1413,23 @@ mod tests {
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("héllo", 2), "h");
         assert_eq!(truncate("abc", 10), "abc");
+    }
+
+    #[test]
+    fn first_user_prompt_skips_meta_and_commands() {
+        let lines = [
+            r#"{"type":"summary","summary":"x"}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"meta"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#,
+            r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"agent task"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"r"},{"type":"text","text":"Fix the login page"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"second"}}"#,
+        ];
+        assert_eq!(
+            first_user_prompt(lines).as_deref(),
+            Some("Fix the login page")
+        );
+        assert_eq!(first_user_prompt(["not json", "{}"]), None);
     }
 
     #[test]

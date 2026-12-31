@@ -1078,6 +1078,35 @@ async fn create_dev_drive_is_refused_elsewhere() {
     d.shutdown().await;
 }
 
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn dev_drive_status_says_not_windows_and_actions_are_refused_elsewhere() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let r = c.request(ClientMsg::DevDriveStatus).await.unwrap();
+    let ServerMsg::DevDriveStatus(report) = r else {
+        panic!("{r:?}")
+    };
+    assert!(!report.windows);
+    assert!(report.drives.is_empty());
+    for action in [
+        vibe_proto::DevDriveAction::Reattach,
+        vibe_proto::DevDriveAction::ScanFix,
+        vibe_proto::DevDriveAction::UpdateTask,
+    ] {
+        let r = c
+            .request(ClientMsg::DevDriveAction {
+                vhdx_path: "E:\\VibeDevDrive.vhdx".into(),
+                action,
+            })
+            .await;
+        assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    }
+    // The connection is still fine.
+    assert!(c.request(ClientMsg::DevDriveStatus).await.is_ok());
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn set_projects_root_writes_the_config_and_keeps_projects_listed() {
     let d = Daemon::start().await;
@@ -1240,6 +1269,120 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zeroed_git_config_is_offered_for_repair_and_repaired() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/o/demo"],
+    );
+    git(&repo, &["branch", "feature"]);
+    // Listing refreshes the daemon's copy of the config.
+    c.request(ClientMsg::ListProjects).await.unwrap();
+    let config = repo.join(".git/config");
+    std::fs::write(&config, vec![0u8; 200]).unwrap();
+
+    // Starting a session fails with the distinct code.
+    let r = c
+        .request(ClientMsg::CreateSession {
+            project_id: "demo".into(),
+            base: None,
+            agent: None,
+            prompt: None,
+        })
+        .await;
+    assert_eq!(server_code(r), ErrorCode::RepoDamaged);
+
+    let r = c
+        .request(ClientMsg::CheckRepo {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::RepoHealth(h) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(h.problems.len(), 1, "{h:?}");
+    assert_eq!(h.problems[0].kind, vibe_proto::RepoProblemKind::Config);
+    assert_eq!(h.problems[0].path, ".git/config");
+
+    let r = c
+        .request(ClientMsg::RepairRepo {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::RepoRepaired(rep) = r else {
+        panic!("{r:?}")
+    };
+    assert!(rep.remaining.is_empty(), "{rep:?}");
+    let backup = rep.backup_dir.clone().unwrap();
+    assert!(backup.starts_with(".git/vibe-repair-"), "{backup}");
+    let kept = std::fs::read(repo.join(&backup).join("config")).unwrap();
+    assert!(kept.iter().all(|&b| b == 0));
+    assert_eq!(
+        git_out(&repo, &["remote", "get-url", "origin"]),
+        "https://github.com/o/demo"
+    );
+    assert!(git_out(&repo, &["branch"]).contains("feature"));
+    // And sessions start again.
+    create_session(&c, "demo", None).await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_worktree_with_broken_links_is_relinked() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    let info = create_session(&c, "demo", None).await;
+    let wt = Path::new(&info.worktree_path);
+    // Both directions of the link zeroed: only the session knows where
+    // the worktree is.
+    let admin = std::fs::read_dir(repo.join(".git/worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(wt.join(".git"), vec![0u8; 64]).unwrap();
+    std::fs::write(admin.join("gitdir"), vec![0u8; 64]).unwrap();
+
+    let r = c
+        .request(ClientMsg::CheckRepo {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::RepoHealth(h) = r else {
+        panic!("{r:?}")
+    };
+    let wt_git = wt.join(".git").display().to_string();
+    assert!(
+        h.problems.iter().any(|p| p.path == wt_git && p.fixable),
+        "{h:?}"
+    );
+    let r = c
+        .request(ClientMsg::RepairRepo {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::RepoRepaired(rep) = r else {
+        panic!("{r:?}")
+    };
+    assert!(rep.remaining.is_empty(), "{rep:?}");
+    assert_eq!(
+        git_out(wt, &["symbolic-ref", "--short", "HEAD"]),
+        info.branch
+    );
+    d.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

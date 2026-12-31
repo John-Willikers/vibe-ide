@@ -184,6 +184,13 @@ pub enum ClientMsg {
     RestartSession {
         session_id: String,
     },
+    /// Drop a [`SessionStatus::Unavailable`] session's record (protocol
+    /// 62): it goes to the archive, nothing on disk is touched (no
+    /// worktree removal, no branch deletion). Replies `Ok`; `Invalid` if
+    /// the session's worktree is there (use `EndSession`).
+    ForgetSession {
+        session_id: String,
+    },
     /// Kill the session's agent (its whole process group) but keep the
     /// session and worktree. Replies `SessionUpdated`.
     StopSession {
@@ -1161,6 +1168,29 @@ pub enum ClientMsg {
     CreateDevDrive {
         spec: crate::DevDriveSpec,
     },
+    // ---- Dev Drive health (protocol 62) ----
+    /// How the Dev Drives Vibe made are doing: the ones it remembered when
+    /// it made them and the ones its re-attach tasks in `\Vibe\` attach
+    /// (drives made before it remembered them). For each: is the VHDX
+    /// there and attached, is the letter mounted, the volume's health, the
+    /// re-attach task (its version, last run and result) and its log's
+    /// last lines, and what's wrong with which fix. Replies
+    /// [`ServerMsg::DevDriveStatus`]; on a host that isn't native Windows
+    /// `windows: false` and no drives, never an error. Takes a second or
+    /// two (PowerShell).
+    DevDriveStatus,
+    /// Run `action` on the Dev Drive whose VHDX is `vhdx_path` (one from
+    /// [`ClientMsg::DevDriveStatus`]), as administrator: one UAC prompt.
+    /// While it runs the connection gets [`ServerMsg::DevDriveProgress`]
+    /// lines. Replies [`ServerMsg::DevDriveActionDone`] with the log and
+    /// the status after it; an `Io` error when it failed (or the prompt
+    /// was declined), `NotFound` for a VHDX Vibe doesn't know,
+    /// `InvalidRequest` off Windows, `Conflict` while another Dev Drive
+    /// script runs.
+    DevDriveAction {
+        vhdx_path: String,
+        action: crate::DevDriveAction,
+    },
     /// Make `path` (absolute; made when missing) the folder new projects
     /// go in, e.g. a new Dev Drive's `X:\vibed` (protocol 60). Written to
     /// `config.toml` as `projects_root`; it takes effect the next time the
@@ -1197,6 +1227,45 @@ pub enum ClientMsg {
     DeleteOldProjectCopy {
         project_id: String,
         old_path: String,
+    },
+    // ---- Repo health (protocol 62) ----
+    /// Check project `project_id`'s repo for damage a crash leaves:
+    /// unreadable `.git/config`, `HEAD`, index, refs, `packed-refs`,
+    /// worktree links (its sessions' worktrees included), stale locks;
+    /// then `git fsck --connectivity-only` when those pass. Read-only.
+    /// Replies [`ServerMsg::RepoHealth`].
+    CheckRepo {
+        project_id: String,
+    },
+    /// Repair what [`ClientMsg::CheckRepo`] finds: the config from the
+    /// copy the daemon saved while it was good (else a minimal one with
+    /// `origin`), `HEAD` pointed at its branch again, the index rebuilt
+    /// (files on disk kept), refs restored from their reflogs, worktree
+    /// links fixed. Every replaced file is moved to
+    /// `.git/vibe-repair-<time>/`, none deleted. Missing objects are only
+    /// reported. Replies [`ServerMsg::RepoRepaired`].
+    RepairRepo {
+        project_id: String,
+    },
+    // ---- Lost sessions (protocol 62) ----
+    /// Sessions of `project_id` that are no longer in the daemon's list
+    /// (nor its archive) but can be brought back: a worktree folder named
+    /// by a session id under the project's worktree roots, a registered
+    /// git worktree there or on a `vibe/*` branch, or a Claude transcript
+    /// of such a worktree. Replies [`ServerMsg::LostSessions`].
+    FindLostSessions {
+        project_id: String,
+    },
+    /// Bring lost session `id` of `project_id` back (one of
+    /// [`ServerMsg::LostSessions`]): its worktree adopted (repaired with
+    /// `git worktree repair` when its links are broken), re-created on its
+    /// branch when the folder is gone, or made on a new branch from the
+    /// default branch when only the transcript is left. Listed as exited:
+    /// `RestartSession` resumes its conversation. Replies
+    /// [`ServerMsg::SessionCreated`]; `NotFound` when it isn't lost.
+    RecoverSession {
+        project_id: String,
+        id: String,
     },
 }
 
@@ -1608,6 +1677,10 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::CreateDevDrive`] (protocol 60).
     DevDriveCreated(Box<crate::DevDriveCreated>),
+    /// Reply to [`ClientMsg::DevDriveStatus`] (protocol 62).
+    DevDriveStatus(Box<crate::DevDriveReport>),
+    /// Reply to [`ClientMsg::DevDriveAction`] (protocol 62).
+    DevDriveActionDone(Box<crate::DevDriveActionDone>),
     /// Reply to [`ClientMsg::SetProjectsRoot`] (protocol 60).
     ProjectsRootSet {
         /// The new projects folder, used from the next daemon start.
@@ -1632,6 +1705,16 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::MoveProject`] (protocol 60).
     ProjectMoved(Box<ProjectMove>),
+    /// Reply to [`ClientMsg::CheckRepo`] (protocol 62).
+    RepoHealth(Box<crate::RepoHealth>),
+    /// Reply to [`ClientMsg::RepairRepo`] (protocol 62).
+    RepoRepaired(Box<crate::RepoRepair>),
+    /// Reply to [`ClientMsg::FindLostSessions`] (protocol 62), most
+    /// recently active first.
+    LostSessions {
+        project_id: String,
+        sessions: Vec<LostSession>,
+    },
 }
 
 /// A finished [`ClientMsg::MoveProject`].
@@ -1674,15 +1757,19 @@ pub enum NotifyKind {
     ActionsRunFinished,
     /// A schedule ran.
     ScheduleRun,
+    /// A Dev Drive Vibe made is not attached, or its startup task is out
+    /// of date (protocol 62). Links to `vibe://devdrive/<letter>`.
+    DevDrive,
 }
 
 impl NotifyKind {
     /// Every kind, in settings order.
-    pub const ALL: [NotifyKind; 4] = [
+    pub const ALL: [NotifyKind; 5] = [
         NotifyKind::SessionDone,
         NotifyKind::SessionInput,
         NotifyKind::ActionsRunFinished,
         NotifyKind::ScheduleRun,
+        NotifyKind::DevDrive,
     ];
 
     /// Its key in `[notifications.channels]` of `config.toml`.
@@ -1692,6 +1779,7 @@ impl NotifyKind {
             NotifyKind::SessionInput => "session_input",
             NotifyKind::ActionsRunFinished => "actions_run_finished",
             NotifyKind::ScheduleRun => "schedule_run",
+            NotifyKind::DevDrive => "dev_drive",
         }
     }
 
@@ -3255,6 +3343,10 @@ pub enum ErrorCode {
     Internal,
     /// The daemon understands the request but doesn't support it yet.
     NotImplemented,
+    /// git failed in a way that looks like a damaged repo (unreadable
+    /// config, bad objects, a corrupt index, an invalid `HEAD`): offer
+    /// [`ClientMsg::CheckRepo`] / [`ClientMsg::RepairRepo`] (protocol 62).
+    RepoDamaged,
 }
 
 /// An agent CLI the daemon can launch, as advertised in `Welcome` and
@@ -3765,6 +3857,15 @@ pub enum SessionStatus {
         code: Option<i32>,
     },
     Ended,
+    /// The session's worktree folder isn't there (protocol 62), e.g. the
+    /// drive holding it isn't mounted yet after a reboot. The session is
+    /// kept; it turns `Exited { code: None }` once `missing` is back
+    /// (re-checked on `ListSessions` and periodically, and by
+    /// `RestartSession`). [`ClientMsg::ForgetSession`] drops it without
+    /// touching the disk.
+    Unavailable {
+        missing: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4196,6 +4297,33 @@ pub struct PrStatus {
     pub state: PrState,
     pub mergeable: PrMergeable,
     pub checks: Vec<PrCheck>,
+}
+
+/// A session the daemon lost track of that can be recovered, see
+/// [`ClientMsg::FindLostSessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostSession {
+    /// The session id (also the Claude conversation's).
+    pub id: String,
+    /// Its worktree folder, `None` when it is gone.
+    pub worktree_path: Option<String>,
+    /// Its branch, `None` when there is none any more (only the transcript
+    /// is left).
+    pub branch: Option<String>,
+    /// Commits on `branch` not pushed (not on its upstream, or not on the
+    /// project's default branch when it has none).
+    pub unpushed: u32,
+    /// Unix seconds of its last activity (the transcript's last write,
+    /// else the worktree folder's).
+    pub last_active: Option<i64>,
+    /// The first prompt of its conversation, as a title guess.
+    pub title: Option<String>,
+    /// Its Claude transcript exists: recovering it resumes the
+    /// conversation.
+    pub has_transcript: bool,
+    /// `git worktree list` reports its worktree as prunable or its links
+    /// broken: recovering runs `git worktree repair` first.
+    pub needs_repair: bool,
 }
 
 /// A session that was ended, as kept in the daemon's archive.

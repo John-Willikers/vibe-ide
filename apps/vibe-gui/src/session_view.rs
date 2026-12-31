@@ -45,8 +45,11 @@ enum Switch {
 /// Emitted to the workspace.
 #[derive(Debug, Clone)]
 pub enum SessionViewEvent {
-    /// The user asked to restart the (exited) agent.
+    /// The user asked to restart the (exited) agent, or Retry on an
+    /// unavailable session (restart once its folder is back).
     Restart(String),
+    /// Forget an unavailable session (its folder is missing).
+    Forget(String),
     /// The program in the terminal set (or reset) its title.
     Title(String, Option<String>),
     /// Open the diff of a file (a chat tool card was clicked).
@@ -450,7 +453,7 @@ pub fn tone_color(tone: StatusTone, cx: &App) -> Hsla {
         StatusTone::Input => t.info,
         StatusTone::Idle => t.success,
         StatusTone::Standby => t.cyan,
-        StatusTone::Exited | StatusTone::Hidden => t.muted_foreground,
+        StatusTone::Exited | StatusTone::Hidden | StatusTone::Unavailable => t.muted_foreground,
         StatusTone::Failed => t.danger,
     }
 }
@@ -551,6 +554,54 @@ impl Render for SessionView {
         // Exited only matters to the terminal (the chat restarts Claude on
         // the next message).
         let bar = bar.filter(|_| !chat);
+        // A missing folder matters to both views.
+        let missing = sessions::missing_folder_text(&self.info.status).map(|text| {
+            let (retry_id, forget_id) = (self.info.id.clone(), self.info.id.clone());
+            h_flex()
+                .id("session-missing-bar")
+                .flex_shrink_0()
+                .h(px(34.))
+                .px_3()
+                .gap_3()
+                .bg(theme.secondary)
+                .border_t_1()
+                .border_color(theme.border)
+                .text_sm()
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .small()
+                        .text_color(theme.warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(text),
+                )
+                .child(
+                    Button::new("retry-missing-session")
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .label("Retry")
+                        .tooltip("Restart the agent if the folder is back (e.g. its drive is mounted now)")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SessionViewEvent::Restart(retry_id.clone()))
+                        })),
+                )
+                .child(
+                    Button::new("forget-missing-session")
+                        .outline()
+                        .xsmall()
+                        .label("Forget")
+                        .tooltip("Remove this session from the list; nothing on disk is touched")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SessionViewEvent::Forget(forget_id.clone()))
+                        })),
+                )
+        });
         v_flex()
             .size_full()
             .children(switching)
@@ -560,5 +611,6 @@ impl Render for SessionView {
                 self.terminal.clone().into_any_element()
             }))
             .children(bar)
+            .children(missing)
     }
 }

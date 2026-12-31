@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,13 +39,16 @@ use crate::chat::{AcpNotice, ChatLaunch, ChatNotice, ChatRuntime, ImportState};
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
-use crate::fsutil::write_atomic;
+use crate::fsutil::{load_json_with_backup, write_atomic, write_atomic_with_backup};
 use crate::projects::ProjectManager;
 use crate::pty::{Runtime, SpawnSpec};
 use crate::ring::DEFAULT_RING_CAPACITY;
 use crate::tools::{RUN_PREFIX, ToolTerminals, is_run_id, is_tool_id};
 
 pub use crate::pty::{Attachment, BROADCAST_CAPACITY, Chunk};
+
+mod lost;
+pub use lost::claude_project_dir_name;
 
 const SESSIONS_FILE: &str = "sessions.json";
 /// Ended sessions, see [`SessionManager::archived`].
@@ -444,6 +448,10 @@ struct Session {
     /// A plugin cache clone that ran past [`CACHE_CLONE_TIMEOUT`] and is
     /// still stopping: joined before the worktree is removed.
     cache_clone: CacheClone,
+    /// The worktree folder was missing when last checked (e.g. its drive
+    /// isn't mounted yet): reported as [`SessionStatus::Unavailable`].
+    /// Shared like `meta`.
+    unavailable: Arc<AtomicBool>,
 }
 
 /// See [`Session::cache_clone`].
@@ -493,7 +501,12 @@ impl Session {
             meta: Arc::new(Mutex::new(meta)),
             hook_token: Arc::new(Mutex::new(None)),
             cache_clone: Arc::default(),
+            unavailable: Arc::default(),
         }
+    }
+
+    fn is_unavailable(&self) -> bool {
+        self.unavailable.load(Ordering::SeqCst)
     }
 
     fn meta(&self) -> MutexGuard<'_, Meta> {
@@ -588,8 +601,11 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Loads `sessions.json`, dropping sessions whose worktree is gone. A
-    /// corrupted file is an error; it is never overwritten.
+    /// Loads `sessions.json`. Sessions whose worktree folder is missing
+    /// (say its drive isn't mounted yet after a reboot) are kept as
+    /// [`SessionStatus::Unavailable`] and come back once it's there (see
+    /// [`recheck_unavailable`](Self::recheck_unavailable)); loading never
+    /// rewrites the file.
     pub fn new(
         config: Config,
         projects: Arc<ProjectManager>,
@@ -597,22 +613,25 @@ impl SessionManager {
     ) -> Result<Self> {
         fs::create_dir_all(&config.state_dir)?;
         let file = load_file(&config.state_dir.join(SESSIONS_FILE))?;
-        let total = file.sessions.len();
         let (chat_notices, _) = broadcast::channel(crate::chat::CHAT_BROADCAST_CAPACITY);
         let (acp_notices, acp_notices_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut sessions = BTreeMap::new();
         for record in file.sessions {
-            if !record.worktree_path.is_dir() {
-                continue;
+            let missing = !record.worktree_path.is_dir();
+            if missing {
+                eprintln!(
+                    "vibe-core: session {}: worktree {} is missing; kept as unavailable",
+                    record.id,
+                    record.worktree_path.display()
+                );
             }
             let rt = idle_runtime(&record.id, DEFAULT_RING_CAPACITY)?;
             let dir = config.state_dir.join(SESSION_DIRS).join(&record.id);
             let chat = ChatRuntime::new(&record.id, dir.clone(), chat_notices.clone());
             let acp = AcpRuntime::new(&record.id, Arc::clone(&chat), dir, acp_notices.clone());
-            sessions.insert(
-                record.id.clone(),
-                Arc::new(Session::new(record, rt, chat, acp)),
-            );
+            let session = Session::new(record, rt, chat, acp);
+            session.unavailable.store(missing, Ordering::SeqCst);
+            sessions.insert(session.record.id.clone(), Arc::new(session));
         }
         let agents = RwLock::new(AgentTable::of(&config));
         let manager = Self {
@@ -633,9 +652,6 @@ impl SessionManager {
             tools: Arc::new(ToolTerminals::default()),
             runs: Arc::new(ToolTerminals::with_prefix(RUN_PREFIX)),
         };
-        if manager.lock().len() != total {
-            manager.persist(&manager.lock())?;
-        }
         Ok(manager)
     }
 
@@ -1191,7 +1207,11 @@ impl SessionManager {
 
     /// Sessions, oldest first, optionally only those of one project.
     /// `files` is left empty; use [`changed_files`](Self::changed_files).
+    /// Re-checks unavailable sessions first
+    /// ([`recheck_unavailable`](Self::recheck_unavailable)); the daemon
+    /// lists every few seconds, which makes that periodic.
     pub fn list(&self, project_id: Option<&str>) -> Vec<SessionInfo> {
+        self.recheck_unavailable();
         let mut sessions: Vec<_> = self
             .lock()
             .values()
@@ -1202,6 +1222,32 @@ impl SessionManager {
             (a.record.created_at, &a.record.id).cmp(&(b.record.created_at, &b.record.id))
         });
         sessions.iter().map(|s| info(s)).collect()
+    }
+
+    /// Sessions whose missing worktree folder is back (its drive got
+    /// mounted) become plain `Exited { code: None }` again, restartable as
+    /// usual. Returns their ids.
+    pub fn recheck_unavailable(&self) -> Vec<String> {
+        let waiting: Vec<_> = self
+            .lock()
+            .values()
+            .filter(|s| s.is_unavailable())
+            .cloned()
+            .collect();
+        let mut back = Vec::new();
+        for s in waiting {
+            // Outside the map lock: a stat on an absent drive can be slow.
+            if s.record.worktree_path.is_dir() {
+                s.unavailable.store(false, Ordering::SeqCst);
+                eprintln!(
+                    "vibe-core: session {}: worktree {} is back",
+                    s.record.id,
+                    s.record.worktree_path.display()
+                );
+                back.push(s.record.id.clone());
+            }
+        }
+        back
     }
 
     pub fn get(&self, session_id: &str) -> Result<SessionInfo> {
@@ -1382,6 +1428,7 @@ impl SessionManager {
                 meta: Arc::clone(&old.meta),
                 hook_token: Arc::clone(&old.hook_token),
                 cache_clone: Arc::clone(&old.cache_clone),
+                unavailable: Arc::clone(&old.unavailable),
             }),
         );
         if let Err(e) = self.persist(&map) {
@@ -1396,7 +1443,7 @@ impl SessionManager {
     fn archive_record(&self, record: ArchiveRecord) -> Result<()> {
         let _guard = self.archive.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.config.state_dir.join(ARCHIVE_FILE);
-        // A file we can't read is never overwritten; keep it for the user.
+        // An unreadable file was saved aside (and the backup loaded).
         let mut file = load_archive(&path)?;
         file.sessions.retain(|r| r.id != record.id);
         file.sessions.push(record);
@@ -1406,18 +1453,28 @@ impl SessionManager {
         }
         let json = serde_json::to_vec_pretty(&file)
             .map_err(|e| CoreError::SessionState(format!("serialize archive: {e}")))?;
-        write_atomic(&path, &json)?;
+        write_atomic_with_backup(&path, &json)?;
         Ok(())
     }
 
-    /// Start the agent again with its `resume_args`. Errors with
-    /// [`CoreError::AlreadyRunning`] if its process is alive.
+    /// Start the agent again with its `resume_args` (a Claude-hooked agent
+    /// whose transcript doesn't exist: its `args`, a fresh conversation
+    /// under the same id). Errors with [`CoreError::AlreadyRunning`] if
+    /// its process is alive.
     ///
     /// In the chat view this starts the chat process instead (it otherwise
     /// starts with the first message).
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        if s.is_unavailable() {
+            if !s.record.worktree_path.is_dir() {
+                return Err(CoreError::NotFound(
+                    s.record.worktree_path.display().to_string(),
+                ));
+            }
+            s.unavailable.store(false, Ordering::SeqCst);
+        }
         if s.record.acp {
             if s.acp.is_running() {
                 return Err(CoreError::AlreadyRunning(session_id.to_string()));
@@ -1449,7 +1506,11 @@ impl SessionManager {
         }
         let spec = self.spec_named(&r.agent)?;
         let command = self.resolve_command(&spec.command)?;
-        self.launch(&s, &spec, &command, true, None)?;
+        // A Claude conversation that was never written (stopped before its
+        // first turn, or recovered without a transcript) can't be resumed:
+        // it starts afresh under the same id.
+        let resume = spec.hooks != HookFlavor::Claude || self.conversation_exists(&r.id);
+        self.launch(&s, &spec, &command, resume, None)?;
         Ok(info(&s))
     }
 
@@ -1543,13 +1604,36 @@ impl SessionManager {
         Ok((info(&s), notes))
     }
 
+    /// Drop an unavailable session ([`SessionStatus::Unavailable`]): its
+    /// record goes to the archive like [`end`](Self::end) without cleanup,
+    /// and nothing at the worktree's path is touched (no worktree removal,
+    /// no branch deletion). `Invalid` if the worktree folder is there:
+    /// end the session instead.
+    pub fn forget(&self, session_id: &str) -> Result<SessionInfo> {
+        let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        if !s.is_unavailable() || s.record.worktree_path.is_dir() {
+            return Err(CoreError::Invalid(format!(
+                "session {session_id}'s worktree {} is there: end the session instead",
+                s.record.worktree_path.display()
+            )));
+        }
+        let previous = s.rt.mark_ended()?;
+        let result = self.finish_end(&s, false, false);
+        if result.is_err() {
+            s.rt.unmark_ended(previous);
+        }
+        result?;
+        Ok(info(&s))
+    }
+
     fn finish_end(&self, s: &Session, cleanup: bool, keep_branch: bool) -> Result<Vec<String>> {
         // With the live title (hook/transcript-derived) for the archive.
         let r = &s.current_record();
         // Summarize before the worktree goes away.
         let files = match r.merged_files {
             Some(f) => f,
-            None if r.scratch => FilesSummary::default(),
+            None if r.scratch || !r.worktree_path.is_dir() => FilesSummary::default(),
             None => self
                 .git
                 .changed_files(&r.worktree_path, &r.base)
@@ -2548,7 +2632,7 @@ impl SessionManager {
             .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         let json = serde_json::to_vec_pretty(&file)
             .map_err(|e| CoreError::SessionState(format!("serialize: {e}")))?;
-        write_atomic(&self.config.state_dir.join(SESSIONS_FILE), &json)?;
+        write_atomic_with_backup(&self.config.state_dir.join(SESSIONS_FILE), &json)?;
         Ok(())
     }
 }
@@ -2713,6 +2797,9 @@ fn info(s: &Session) -> SessionInfo {
     let chat_view = s.chat_view();
     let status = match s.rt.status() {
         SessionStatus::Ended => SessionStatus::Ended,
+        _ if s.is_unavailable() => SessionStatus::Unavailable {
+            missing: r.worktree_path.to_string_lossy().into_owned(),
+        },
         _ if chat_view => s.chat.status(),
         other => other,
     };
@@ -2759,13 +2846,10 @@ fn no_scratch(s: &Session) -> Result<()> {
     }
 }
 
+/// `archive.json`; an unreadable one falls back to its backup, see
+/// [`load_json_with_backup`].
 fn load_archive(path: &Path) -> Result<ArchiveFile> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| CoreError::SessionState(format!("{}: {e}", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ArchiveFile::default()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(load_json_with_backup(path)?.value)
 }
 
 /// 244 random bits from the OS (two v4 UUIDs), hex-encoded.
@@ -2799,13 +2883,10 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `sessions.json`; an unreadable one (a crash can leave it truncated)
+/// is saved aside and the backup loaded, see [`load_json_with_backup`].
 fn load_file(path: &Path) -> Result<SessionsFile> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| CoreError::SessionState(format!("{}: {e}", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionsFile::default()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(load_json_with_backup(path)?.value)
 }
 
 fn now() -> i64 {

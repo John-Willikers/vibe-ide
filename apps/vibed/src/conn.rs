@@ -595,6 +595,47 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::DevDriveStatus => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // A second or two of PowerShell on Windows.
+                self.tasks.spawn(async move {
+                    let reply = blocking(move || {
+                        crate::devdrive::status(&st)
+                            .map(|r| ServerMsg::DevDriveStatus(Box::new(r)))
+                            .map_err(Fail::from)
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
+            ClientMsg::DevDriveAction { vhdx_path, action } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // A UAC prompt, then up to a minute of retries or a scan.
+                self.tasks.spawn(async move {
+                    let progress = out.clone();
+                    let reply = blocking(move || {
+                        let mut on_line = |line: &str| {
+                            // Best effort, like CreateDevDrive's.
+                            let _ = progress.0.try_send(Frame::Control(Envelope {
+                                channel: GLOBAL_CHANNEL,
+                                req_id: None,
+                                msg: Message::Server(ServerMsg::DevDriveProgress {
+                                    line: line.to_string(),
+                                }),
+                            }));
+                        };
+                        crate::devdrive::action(&st, &vhdx_path, action, &mut on_line)
+                            .map(|d| ServerMsg::DevDriveActionDone(Box::new(d)))
+                            .map_err(Fail::from)
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::MoveProject { project_id, dest } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();
@@ -621,7 +662,9 @@ impl Conn {
                 return true;
             }
             other => {
-                if let ClientMsg::EndSession { session_id, .. } = &other {
+                if let ClientMsg::EndSession { session_id, .. }
+                | ClientMsg::ForgetSession { session_id } = &other
+                {
                     self.retire_input(session_id);
                 }
                 let st = Arc::clone(&self.state);
@@ -810,6 +853,12 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             );
             ServerMsg::Ok
         }
+        ClientMsg::CheckRepo { project_id } => {
+            ServerMsg::RepoHealth(Box::new(crate::repo_health::check(state, &project_id)?))
+        }
+        ClientMsg::RepairRepo { project_id } => {
+            ServerMsg::RepoRepaired(Box::new(crate::repo_health::repair(state, &project_id)?))
+        }
         ClientMsg::OpenProject { project_id } => {
             let mut p = projects.open(&project_id)?;
             p.active_sessions = sessions.active_count(&p.id);
@@ -865,6 +914,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                     message: notes.join(" "),
                 })
             }
+        }
+        ClientMsg::ForgetSession { session_id } => {
+            let _merging = state.merging.session(&session_id)?;
+            state.runs.end_session(&session_id);
+            sessions.forget(&session_id)?;
+            state.session_plans.forget(&session_id);
+            ServerMsg::Ok
         }
         ClientMsg::RestartSession { session_id } => {
             ServerMsg::SessionUpdated(state.with_cached_files(sessions.restart(&session_id)?))
@@ -947,6 +1003,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         }
         ClientMsg::ListArchived { project_id } => {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
+        }
+        ClientMsg::FindLostSessions { project_id } => ServerMsg::LostSessions {
+            sessions: sessions.find_lost(&project_id)?,
+            project_id,
+        },
+        ClientMsg::RecoverSession { project_id, id } => {
+            eprintln!("vibed: RecoverSession {id} of {project_id} (client request)");
+            let info = sessions.recover(&project_id, &id)?;
+            state.publish(&info.id);
+            ServerMsg::SessionCreated(state.with_cached_files(info))
         }
         ClientMsg::SwitchView { session_id, view } => {
             eprintln!("vibed: SwitchView {session_id} to {view:?} (client request)");
