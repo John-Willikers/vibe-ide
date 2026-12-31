@@ -1205,6 +1205,25 @@ pub enum ClientMsg {
         project_id: String,
         old_path: String,
     },
+    // ---- Repo health (protocol 62) ----
+    /// Check project `project_id`'s repo for damage a crash leaves:
+    /// unreadable `.git/config`, `HEAD`, index, refs, `packed-refs`,
+    /// worktree links (its sessions' worktrees included), stale locks;
+    /// then `git fsck --connectivity-only` when those pass. Read-only.
+    /// Replies [`ServerMsg::RepoHealth`].
+    CheckRepo {
+        project_id: String,
+    },
+    /// Repair what [`ClientMsg::CheckRepo`] finds: the config from the
+    /// copy the daemon saved while it was good (else a minimal one with
+    /// `origin`), `HEAD` pointed at its branch again, the index rebuilt
+    /// (files on disk kept), refs restored from their reflogs, worktree
+    /// links fixed. Every replaced file is moved to
+    /// `.git/vibe-repair-<time>/`, none deleted. Missing objects are only
+    /// reported. Replies [`ServerMsg::RepoRepaired`].
+    RepairRepo {
+        project_id: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1639,6 +1658,10 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::MoveProject`] (protocol 60).
     ProjectMoved(Box<ProjectMove>),
+    /// Reply to [`ClientMsg::CheckRepo`] (protocol 62).
+    RepoHealth(Box<crate::RepoHealth>),
+    /// Reply to [`ClientMsg::RepairRepo`] (protocol 62).
+    RepoRepaired(Box<crate::RepoRepair>),
 }
 
 /// A finished [`ClientMsg::MoveProject`].
@@ -3262,6 +3285,10 @@ pub enum ErrorCode {
     Internal,
     /// The daemon understands the request but doesn't support it yet.
     NotImplemented,
+    /// git failed in a way that looks like a damaged repo (unreadable
+    /// config, bad objects, a corrupt index, an invalid `HEAD`): offer
+    /// [`ClientMsg::CheckRepo`] / [`ClientMsg::RepairRepo`] (protocol 62).
+    RepoDamaged,
 }
 
 /// An agent CLI the daemon can launch, as advertised in `Welcome` and

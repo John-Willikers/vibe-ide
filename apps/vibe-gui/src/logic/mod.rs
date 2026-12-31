@@ -41,6 +41,7 @@ pub mod plan;
 pub mod plugins;
 pub mod project_move;
 pub mod pull_requests;
+pub mod repo_repair;
 pub mod run;
 pub mod schedules;
 pub mod session_plan;

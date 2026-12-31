@@ -8,6 +8,7 @@
 
 pub mod clone;
 pub mod cow;
+pub mod health;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;

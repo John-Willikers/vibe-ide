@@ -20,6 +20,7 @@ mod frame;
 pub mod github_repo;
 mod messages;
 pub mod redact;
+mod repo_health;
 pub mod schedule;
 
 pub use build::{BuildInfo, short_sha};
@@ -27,6 +28,7 @@ pub use devdrive::*;
 pub use error::ProtoError;
 pub use frame::{Envelope, Frame, FrameCodec, FrameKind, MAX_FRAME_LEN};
 pub use messages::*;
+pub use repo_health::*;
 
 /// Protocol version negotiated in [`ClientMsg::Hello`].
 pub const PROTOCOL_VERSION: u32 = 62;
