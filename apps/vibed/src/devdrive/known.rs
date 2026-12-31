@@ -56,6 +56,22 @@ pub(crate) fn remember(state_dir: &Path, made: &DevDriveCreated) -> std::io::Res
     vibe_core::fsutil::write_atomic(&state_dir.join(FILE), &json)
 }
 
+/// Note that the remembered drive with VHDX `vhdx_path` now has `task`
+/// (made again by Update startup task); nothing when it isn't
+/// remembered.
+pub(crate) fn set_task(state_dir: &Path, vhdx_path: &str, task: &str) -> std::io::Result<()> {
+    let mut all = load(state_dir);
+    let Some(d) = all.iter_mut().find(|d| d.same_vhdx(vhdx_path)) else {
+        return Ok(());
+    };
+    if d.task == task {
+        return Ok(());
+    }
+    d.task = task.to_string();
+    let json = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?;
+    vibe_core::fsutil::write_atomic(&state_dir.join(FILE), &json)
+}
+
 /// The drive a re-attach task at `task_path` + `name` attaches, read from
 /// its `powershell.exe` `arguments` ([`super::script::reattach_arguments`]):
 /// `None` for a task that isn't one (another folder, other arguments).

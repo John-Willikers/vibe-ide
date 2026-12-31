@@ -610,6 +610,32 @@ impl Conn {
                 });
                 return true;
             }
+            ClientMsg::DevDriveAction { vhdx_path, action } => {
+                let st = Arc::clone(&self.state);
+                let out = self.out.clone();
+                // A UAC prompt, then up to a minute of retries or a scan.
+                self.tasks.spawn(async move {
+                    let progress = out.clone();
+                    let reply = blocking(move || {
+                        let mut on_line = |line: &str| {
+                            // Best effort, like CreateDevDrive's.
+                            let _ = progress.0.try_send(Frame::Control(Envelope {
+                                channel: GLOBAL_CHANNEL,
+                                req_id: None,
+                                msg: Message::Server(ServerMsg::DevDriveProgress {
+                                    line: line.to_string(),
+                                }),
+                            }));
+                        };
+                        crate::devdrive::action(&st, &vhdx_path, action, &mut on_line)
+                            .map(|d| ServerMsg::DevDriveActionDone(Box::new(d)))
+                            .map_err(Fail::from)
+                    })
+                    .await;
+                    out.reply(req_id, reply).await;
+                });
+                return true;
+            }
             ClientMsg::MoveProject { project_id, dest } => {
                 let st = Arc::clone(&self.state);
                 let out = self.out.clone();

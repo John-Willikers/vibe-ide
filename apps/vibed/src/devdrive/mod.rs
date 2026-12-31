@@ -22,6 +22,7 @@ use vibe_proto::{
 
 use crate::server::State;
 
+mod actions;
 mod create;
 mod known;
 mod script;
@@ -591,6 +592,59 @@ pub(crate) fn status_in(state_dir: &Path) -> Result<DevDriveReport, Fail> {
     {
         let _ = state_dir;
         Ok(status::not_windows())
+    }
+}
+
+/// `DevDriveAction`: run `action` on the drive whose VHDX is `vhdx_path`
+/// (elevated, one UAC prompt), handing its progress lines to `on_line`,
+/// then check the drives again.
+pub(crate) fn action(
+    state: &State,
+    vhdx_path: &str,
+    action: vibe_proto::DevDriveAction,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<vibe_proto::DevDriveActionDone, Fail> {
+    #[cfg(windows)]
+    {
+        let state_dir = &state.config.state_dir;
+        let _one = create::OneAtATime::take()?;
+        let remembered = known::load(state_dir);
+        let probe = windows::status_probe(&remembered).map_err(|e| (ErrorCode::Io, e))?;
+        let drive = status::drives(remembered, &probe)
+            .into_iter()
+            .find(|d| d.same_vhdx(vhdx_path))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::NotFound,
+                    format!("{vhdx_path} isn't a Dev Drive Vibe made."),
+                )
+            })?;
+        let dir = tempfile::Builder::new()
+            .prefix("vibe-devdrive-")
+            .tempdir()
+            .map_err(|e| (ErrorCode::Io, format!("could not make a temp folder: {e}")))?;
+        let mut logged = |line: &str| {
+            eprintln!("vibed: dev drive {}: {line}", drive.spec.letter);
+            on_line(line);
+        };
+        let log = actions::run_action(&drive, action, dir.path(), &windows::elevated, &mut logged)?;
+        if action == vibe_proto::DevDriveAction::UpdateTask && !drive.discovered {
+            let task = format!("{}{}", script::TASK_FOLDER, actions::task_name(&drive));
+            if let Err(e) = known::set_task(state_dir, vhdx_path, &task) {
+                eprintln!("vibed: dev drive: could not remember its task: {e}");
+            }
+        }
+        drop(_one);
+        let report = status_in(state_dir)?;
+        Ok(vibe_proto::DevDriveActionDone { log, report })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, vhdx_path, action, on_line);
+        Err((
+            ErrorCode::InvalidRequest,
+            "Dev Drives are only looked after when Vibe's server runs on Windows.".into(),
+        ))
     }
 }
 
