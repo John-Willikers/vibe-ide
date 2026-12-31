@@ -24,6 +24,7 @@ pub mod claude;
 pub mod claude_profile;
 pub mod crawl;
 pub mod dev_drive;
+pub mod dev_drive_status;
 pub mod editor;
 pub mod explorer;
 pub mod feedback;

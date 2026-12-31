@@ -28,14 +28,20 @@ use gpui_component::{
     spinner::Spinner,
     v_flex,
 };
-use vibe_proto::{ClientMsg, DEV_DRIVE_DEFAULT_LABEL, DevDriveSpec, ServerMsg};
+use vibe_proto::{
+    ClientMsg, DEV_DRIVE_DEFAULT_LABEL, DevDriveAction, DevDriveHealth, DevDriveSpec, ServerMsg,
+};
 
 use crate::backend::{Backend, error_text};
 use crate::logic::dev_drive::{
     self as logic, DevDriveWizard, RootChange, Stage, form_spec, gb, projects_folder, size_hint,
     vhdx_on,
 };
+use crate::logic::dev_drive_status::{DriveStatus, Health, log_time, summary};
 use crate::modal;
+
+/// Task log lines shown per drive (the newest).
+const SHOWN_TASK_LOG: usize = 4;
 
 /// Log lines shown in the dialog (the newest).
 const SHOWN_LOG: usize = 14;
@@ -60,14 +66,27 @@ pub struct DevDriveDialog {
     filled: bool,
     task: Option<Task<()>>,
     root_task: Option<Task<()>>,
+    /// The Dev Drives Vibe made and how they are doing.
+    status: DriveStatus,
+    /// Showing the drives' status (else the wizard's form).
+    status_view: bool,
+    status_task: Option<Task<()>>,
+    action_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<DevDriveEvent> for DevDriveDialog {}
 
 impl DevDriveDialog {
-    /// The wizard, asking the daemon for a suggestion right away.
-    pub fn new(backend: Option<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The wizard, asking the daemon for a suggestion and the drives'
+    /// status right away. With `focus` (a notice about that drive) it
+    /// opens on the status, that drive first.
+    pub fn new(
+        backend: Option<Backend>,
+        focus: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let path = cx.new(|cx| InputState::new(window, cx).placeholder("E:\\VibeDevDrive.vhdx"));
         let size = cx.new(|cx| InputState::new(window, cx).placeholder("100"));
         let label = cx.new(|cx| {
@@ -99,10 +118,75 @@ impl DevDriveDialog {
             filled: false,
             task: None,
             root_task: None,
+            status: DriveStatus::loading(focus),
+            status_view: focus.is_some(),
+            status_task: None,
+            action_task: None,
             _subs: subs,
         };
         this.send_preflight(None, window, cx);
+        this.send_status(cx);
         this
+    }
+
+    /// Show the drives' status, `letter` first (a notice was clicked
+    /// while the dialog was open), and check them again.
+    pub fn show_status(&mut self, letter: char, cx: &mut Context<Self>) {
+        self.status.focus = Some(letter.to_ascii_uppercase());
+        if self.wizard.stage == Stage::Form {
+            self.status_view = true;
+        }
+        if self.status.running.is_none() {
+            self.send_status(cx);
+        }
+        cx.notify();
+    }
+
+    fn send_status(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else {
+            self.status.on_report(Err("Not connected to vibed.".into()));
+            return;
+        };
+        self.status.start_load();
+        let fut = b.request(ClientMsg::DevDriveStatus);
+        self.status_task = Some(cx.spawn(async move |this, cx| {
+            let result = match fut.await {
+                Ok(ServerMsg::DevDriveStatus(r)) => Ok(*r),
+                Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(error_text(&e)),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.status.on_report(result);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn send_action(&mut self, vhdx: String, action: DevDriveAction, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else {
+            self.status.error = Some("Not connected to vibed.".into());
+            cx.notify();
+            return;
+        };
+        if !self.status.start_action(&vhdx, action) {
+            return;
+        }
+        let fut = b.request(ClientMsg::DevDriveAction {
+            vhdx_path: vhdx,
+            action,
+        });
+        self.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = match fut.await {
+                Ok(ServerMsg::DevDriveActionDone(d)) => Ok(*d),
+                Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(error_text(&e)),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.status.on_action_done(result);
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// The connection went away or came back.
@@ -113,7 +197,8 @@ impl DevDriveDialog {
 
     /// A pushed `DevDriveProgress` line.
     pub fn on_progress(&mut self, line: &str, cx: &mut Context<Self>) {
-        if self.wizard.on_progress(line) {
+        // One Dev Drive script runs at a time: the wizard's or an action's.
+        if self.wizard.on_progress(line) | self.status.on_progress(line) {
             cx.notify();
         }
     }
@@ -249,9 +334,268 @@ impl DevDriveDialog {
     }
 
     fn close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.wizard.closable() {
+        if self.wizard.closable() && self.status.closable() {
             cx.emit(DevDriveEvent::Closed);
         }
+    }
+
+    // ---- the drives' status ----------------------------------------------------
+
+    /// One drive: its state, what's wrong, its task and log, the actions.
+    fn render_drive(&self, ix: usize, d: &DevDriveHealth, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (health, line) = summary(d);
+        let (icon, color) = match health {
+            Health::Good => (IconName::CircleCheck, theme.success),
+            Health::Warn => (IconName::TriangleAlert, theme.warning),
+            Health::Bad => (IconName::CircleX, theme.danger),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let mut body = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(line));
+        let mut where_ = d.spec.vhdx_path.clone();
+        if d.discovered {
+            where_.push_str(" · found from its startup task");
+        }
+        body = body.child(Self::hint(where_, cx));
+        for p in &d.problems {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(if p.fix.is_some() {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(p.text.clone()),
+            );
+        }
+        if let Some(t) = &d.task {
+            let ran = match (&t.last_run, t.last_result) {
+                (Some(at), Some(0)) => {
+                    format!(", last ran {} (ok)", log_time(at, now, &chrono::Local))
+                }
+                (Some(at), _) => format!(", last ran {}", log_time(at, now, &chrono::Local)),
+                _ => String::new(),
+            };
+            body = body.child(Self::hint(format!("Startup task {}{ran}", t.path), cx));
+        }
+        if !d.log.is_empty() {
+            let start = d.log.len().saturating_sub(SHOWN_TASK_LOG);
+            let mut lines = v_flex()
+                .p_1p5()
+                .gap_0p5()
+                .rounded_md()
+                .bg(theme.secondary)
+                .text_xs()
+                .font_family(crate::fonts::mono());
+            for l in &d.log[start..] {
+                let when = log_time(&l.at, now, &chrono::Local);
+                let text = if when.is_empty() {
+                    l.text.clone()
+                } else {
+                    format!("{when}  {}  {}", l.kind, l.text)
+                };
+                lines = lines.child(
+                    div()
+                        .min_w_0()
+                        .when(l.kind == "failed", |el| el.text_color(theme.danger))
+                        .child(text),
+                );
+            }
+            body = body.child(lines);
+        }
+        let fixes = d.fixes();
+        let busy = self.status.running.is_some();
+        let mut buttons = h_flex().flex_wrap().gap_1p5().pt_1();
+        for (n, action) in [
+            DevDriveAction::Reattach,
+            DevDriveAction::ScanFix,
+            DevDriveAction::UpdateTask,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let label = match action {
+                DevDriveAction::UpdateTask if d.task.is_some() && !d.task_outdated() => {
+                    "Recreate startup task"
+                }
+                a => a.label(),
+            };
+            let vhdx = d.spec.vhdx_path.clone();
+            let button = Button::new(("dev-drive-action", ix * 3 + n))
+                .small()
+                .label(label)
+                .loading(self.status.is_running(&vhdx, action))
+                .disabled(
+                    busy || self.backend.is_none()
+                        || (action == DevDriveAction::ScanFix && !d.mounted),
+                )
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.send_action(vhdx.clone(), action, cx)),
+                );
+            buttons = buttons.child(if fixes.contains(&action) {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        body = body.child(buttons);
+        h_flex()
+            .items_start()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(2.))
+                    .child(Icon::new(icon).small().text_color(color)),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Every drive, the running action's log, its outcome.
+    fn render_drives(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut list = v_flex().gap_2();
+        let drives: Vec<DevDriveHealth> = self.status.drives().into_iter().cloned().collect();
+        if self.status.loading && self.status.report.is_none() {
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Spinner::new().small())
+                    .child("Checking the Dev Drives…"),
+            );
+        } else if drives.is_empty() && self.status.error.is_none() {
+            list = list.child(Self::hint(
+                "Vibe hasn't made a Dev Drive on this PC yet.",
+                cx,
+            ));
+        }
+        for (ix, d) in drives.iter().enumerate() {
+            list = list.child(self.render_drive(ix, d, cx));
+        }
+        if !self.status.log.is_empty() {
+            let theme = cx.theme();
+            let start = self.status.log.len().saturating_sub(SHOWN_LOG);
+            let mut lines = v_flex()
+                .p_2()
+                .gap_0p5()
+                .rounded_md()
+                .bg(theme.secondary)
+                .text_xs()
+                .font_family(crate::fonts::mono());
+            for l in &self.status.log[start..] {
+                lines = lines.child(div().min_w_0().child(l.clone()));
+            }
+            list = list.child(lines);
+        }
+        if let Some((_, action)) = &self.status.running {
+            list = list.child(Self::hint(
+                format!(
+                    "{}: accept the administrator prompt Windows shows.",
+                    action.label()
+                ),
+                cx,
+            ));
+        }
+        if let Some(done) = self.status.done.clone() {
+            list = list.child(Self::hint(done, cx));
+        }
+        if let Some(e) = self.status.error.clone() {
+            list = list.child(modal::error_line(e.into(), cx));
+        }
+        list
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let description: SharedString = "The Dev Drives Vibe made on this PC. A drive that \
+            isn't attached hides its projects and sessions until it is; each action asks once \
+            for administrator rights."
+            .into();
+        let busy = self.status.running.is_some();
+        modal::card(640., "Dev Drives", Some(description), cx)
+            .child(self.render_drives(cx))
+            .child(
+                modal::footer()
+                    .child(
+                        Button::new("dev-drive-new")
+                            .ghost()
+                            .label("Set up a new Dev Drive…")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.status_view = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dev-drive-recheck")
+                            .outline()
+                            .label("Check again")
+                            .loading(self.status.loading)
+                            .disabled(busy || self.status.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.send_status(cx))),
+                    )
+                    .child(
+                        Button::new("dev-drive-status-close")
+                            .primary()
+                            .label("Close")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, w, cx| this.close(w, cx))),
+                    ),
+            )
+    }
+
+    /// The wizard form's line about the drives Vibe already made, with a
+    /// way to their status.
+    fn render_drives_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.status.has_drives() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let mut row = h_flex().flex_wrap().items_center().gap_2().text_xs();
+        let mut any_bad = false;
+        for d in self.status.drives() {
+            let (health, line) = summary(d);
+            any_bad |= health != Health::Good;
+            let color = match health {
+                Health::Good => theme.muted_foreground,
+                Health::Warn => theme.warning,
+                Health::Bad => theme.danger,
+            };
+            row = row.child(div().text_color(color).child(line));
+        }
+        Some(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Your Dev Drives"),
+                )
+                .child(div().flex_1().min_w_0().child(row))
+                .child(
+                    Button::new("dev-drive-open-status")
+                        .small()
+                        .label(if any_bad { "Fix…" } else { "Status…" })
+                        .map(|b| if any_bad { b.primary() } else { b.outline() })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status_view = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     // ---- rendering ------------------------------------------------------------
@@ -416,6 +760,7 @@ impl DevDriveDialog {
             .into();
         let loading_first = busy && !self.filled;
         modal::card(600., "Set up a Dev Drive", Some(description), cx)
+            .children(self.render_drives_line(cx))
             .when(loading_first, |el| {
                 el.child(
                     h_flex()
@@ -620,6 +965,7 @@ impl DevDriveDialog {
 impl Render for DevDriveDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let card = match self.wizard.stage {
+            Stage::Form if self.status_view => self.render_status(cx),
             Stage::Form => self.render_form(cx),
             Stage::Creating => self.render_creating(cx),
             Stage::Done(_) => self.render_done(cx),
