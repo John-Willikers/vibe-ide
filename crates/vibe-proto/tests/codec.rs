@@ -292,6 +292,7 @@ fn client_samples() -> Vec<ClientMsg> {
         },
         ClientMsg::Ping,
         ClientMsg::RestartSession { session_id: sid() },
+        ClientMsg::ForgetSession { session_id: sid() },
         ClientMsg::StopSession { session_id: sid() },
         ClientMsg::ExpandDiff {
             session_id: sid(),
@@ -1204,6 +1205,9 @@ fn server_samples() -> Vec<ServerMsg> {
         SessionStatus::Standby { shells: 2 },
         SessionStatus::Exited { code: None },
         SessionStatus::Ended,
+        SessionStatus::Unavailable {
+            missing: "F:\\vibe\\s1".into(),
+        },
     ];
     let file_statuses = [FileStatus::Added, FileStatus::Deleted];
     v.extend(statuses.into_iter().enumerate().map(|(i, status)| {
@@ -2798,8 +2802,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_61() {
-    assert_eq!(PROTOCOL_VERSION, 61);
+fn protocol_version_is_62() {
+    assert_eq!(PROTOCOL_VERSION, 62);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

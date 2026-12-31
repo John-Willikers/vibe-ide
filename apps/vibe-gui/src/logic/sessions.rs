@@ -20,6 +20,9 @@ pub enum StatusTone {
     Exited,
     /// Exited with a non-zero code: red.
     Failed,
+    /// Its worktree folder is missing (drive not mounted?): grey, and the
+    /// tab is greyed out.
+    Unavailable,
     /// Ended: no tab at all.
     Hidden,
 }
@@ -32,6 +35,7 @@ pub fn status_tone(status: &SessionStatus) -> StatusTone {
         SessionStatus::Standby { .. } => StatusTone::Standby,
         SessionStatus::Exited { code: Some(c) } if *c != 0 => StatusTone::Failed,
         SessionStatus::Exited { .. } => StatusTone::Exited,
+        SessionStatus::Unavailable { .. } => StatusTone::Unavailable,
         SessionStatus::Ended => StatusTone::Hidden,
     }
 }
@@ -48,12 +52,32 @@ pub fn status_label(status: &SessionStatus) -> String {
         SessionStatus::Exited { code: Some(c) } => format!("exited ({c})"),
         SessionStatus::Exited { code: None } => "exited".into(),
         SessionStatus::Ended => "ended".into(),
+        SessionStatus::Unavailable { .. } => "folder missing".into(),
     }
 }
 
 /// True when the agent is not running and can be restarted.
 pub fn is_exited(status: &SessionStatus) -> bool {
     matches!(status, SessionStatus::Exited { .. })
+}
+
+/// The missing worktree folder of an unavailable session.
+pub fn missing_folder(status: &SessionStatus) -> Option<&str> {
+    match status {
+        SessionStatus::Unavailable { missing } => Some(missing),
+        _ => None,
+    }
+}
+
+/// "Folder missing: F:\…" for an unavailable session.
+pub fn missing_folder_text(status: &SessionStatus) -> Option<String> {
+    missing_folder(status).map(|m| format!("Folder missing: {m}"))
+}
+
+/// Restart (or, for an unavailable session, Retry) makes sense: the agent
+/// isn't running.
+pub fn can_restart(status: &SessionStatus) -> bool {
+    is_exited(status) || missing_folder(status).is_some()
 }
 
 /// Sort by creation time (then id, for a stable order).
@@ -352,6 +376,19 @@ pub(crate) mod tests {
         assert_eq!(status_label(&NeedsInput), "needs input");
         assert!(is_exited(&Exited { code: None }));
         assert!(!is_exited(&Idle));
+        let gone = Unavailable {
+            missing: r"F:\vibe\s1".into(),
+        };
+        assert_eq!(status_tone(&gone), StatusTone::Unavailable);
+        assert_eq!(status_label(&gone), "folder missing");
+        assert_eq!(
+            missing_folder_text(&gone).as_deref(),
+            Some(r"Folder missing: F:\vibe\s1")
+        );
+        assert!(!is_exited(&gone));
+        assert!(can_restart(&gone) && can_restart(&Exited { code: None }));
+        assert!(!can_restart(&Idle));
+        assert_eq!(missing_folder(&Idle), None);
     }
 
     #[test]

@@ -120,8 +120,15 @@ impl Workspace {
             return;
         };
         let msg = match action {
-            SessionAction::Restart => ClientMsg::RestartSession { session_id: id },
-            SessionAction::Stop => ClientMsg::StopSession { session_id: id },
+            SessionAction::Restart => ClientMsg::RestartSession {
+                session_id: id.clone(),
+            },
+            SessionAction::Stop => ClientMsg::StopSession {
+                session_id: id.clone(),
+            },
+            SessionAction::Forget => ClientMsg::ForgetSession {
+                session_id: id.clone(),
+            },
         };
         let stamp = self.clock.stamp();
         let fut = b.request(msg);
@@ -135,6 +142,14 @@ impl Workspace {
                 match reply {
                     Ok(ServerMsg::SessionUpdated(info)) => {
                         this.apply_session(info, Source::Reply(stamp), cx)
+                    }
+                    // Forgotten: drop the tab now, as after End.
+                    Ok(ServerMsg::Ok) if matches!(action, SessionAction::Forget) => {
+                        if let Some(mut info) = this.sessions.iter().find(|s| s.id == id).cloned() {
+                            info.status = SessionStatus::Ended;
+                            this.apply_session(info, Source::Push, cx);
+                        }
+                        this.load_archived(cx);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -236,6 +251,8 @@ impl Workspace {
 pub(super) enum SessionAction {
     Restart,
     Stop,
+    /// Drop an unavailable session (folder missing), touching no files.
+    Forget,
 }
 
 impl SessionAction {
@@ -243,6 +260,7 @@ impl SessionAction {
         match self {
             SessionAction::Restart => "Restart",
             SessionAction::Stop => "Stop",
+            SessionAction::Forget => "Forget",
         }
     }
 }

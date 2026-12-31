@@ -1076,7 +1076,9 @@ fn poll_once(
             // turn of its own.
             finish_pending_switch(st, &s.id);
         }
-        if due && st.refresh_files(&s.id) {
+        // An unavailable session's worktree isn't there to read.
+        let readable = !matches!(s.status, SessionStatus::Unavailable { .. });
+        if due && readable && st.refresh_files(&s.id) {
             next_marks.insert(s.id.clone(), (offset, Instant::now()));
         } else if let Some(m) = mark {
             // Not read (or the read failed): the next tick tries again.

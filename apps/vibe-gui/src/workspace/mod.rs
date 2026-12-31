@@ -930,6 +930,9 @@ impl Workspace {
             SessionViewEvent::Restart(id) => {
                 this.session_action(SessionAction::Restart, id.clone(), cx)
             }
+            SessionViewEvent::Forget(id) => {
+                this.session_action(SessionAction::Forget, id.clone(), cx)
+            }
             SessionViewEvent::Title(id, title) => {
                 if this.numbers.set_term_title(id, title.as_deref()) {
                     cx.notify();
