@@ -23,6 +23,7 @@ use vibe_proto::{
 use crate::server::State;
 
 mod create;
+mod known;
 mod script;
 #[cfg(windows)]
 mod windows;
@@ -549,7 +550,12 @@ pub(crate) fn create(
             eprintln!("vibed: dev drive: {line}");
             on_line(line);
         };
-        create::run_script(&spec, dir.path(), &windows::elevated, &mut logged)
+        let made = create::run_script(&spec, dir.path(), &windows::elevated, &mut logged)?;
+        // Remembered for the status check; the drive is made either way.
+        if let Err(e) = known::remember(&state.config.state_dir, &made) {
+            eprintln!("vibed: dev drive: could not remember {}: {e}", made.root);
+        }
+        Ok(made)
     }
     #[cfg(not(windows))]
     {
@@ -580,6 +586,55 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Standard padded base64 back to bytes; `None` when it isn't.
+pub(crate) fn unbase64(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    }
+    let s = s.trim().as_bytes();
+    if s.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for (i, chunk) in s.chunks(4).enumerate() {
+        let last = i == s.len() / 4 - 1;
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = n << 6 | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
+/// What `powershell ... -EncodedCommand <b64>` arguments run; `None`
+/// when they have no (readable) encoded command.
+pub(crate) fn decoded_command(args: &str) -> Option<String> {
+    let b64 = args.split("-EncodedCommand").nth(1)?.split_whitespace().next()?;
+    let bytes = unbase64(b64)?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 /// `script` for `powershell -EncodedCommand`: base64 of its UTF-16LE.

@@ -28,6 +28,40 @@ pub(crate) fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Read a single-quoted PowerShell literal at the start of `s`: its value
+/// and the rest. `None` when `s` doesn't start with one or it isn't
+/// closed.
+pub(crate) fn ps_unquote(s: &str) -> Option<(String, &str)> {
+    let mut iter = s.char_indices().peekable();
+    if iter.next().map(|(_, c)| c) != Some('\'') {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some((i, c)) = iter.next() {
+        if c == '\'' {
+            if iter.peek().map(|(_, c)| *c) == Some('\'') {
+                iter.next();
+                out.push('\'');
+            } else {
+                return Some((out, &s[i + 1..]));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+/// The value of the first `$name = '...'` line of `script` (nothing after
+/// the literal), as [`ps_quote`] wrote it.
+pub(crate) fn ps_var(script: &str, name: &str) -> Option<String> {
+    let prefix = format!("${name} = ");
+    script.lines().find_map(|l| {
+        let (v, rest) = ps_unquote(l.strip_prefix(&prefix)?)?;
+        rest.trim().is_empty().then_some(v)
+    })
+}
+
 /// The script's steps, in order: `(id, what it does)`.
 pub(crate) const STEPS: &[(&str, &str)] = &[
     ("folder", "Make the VHDX's folder"),

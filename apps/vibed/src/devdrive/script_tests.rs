@@ -13,22 +13,7 @@ use super::script::{
 /// Read a single-quoted PowerShell literal at the start of `s`: its value
 /// and the rest. Panics when it isn't closed.
 pub(super) fn ps_unquote(s: &str) -> (String, &str) {
-    let mut iter = s.char_indices().peekable();
-    assert_eq!(iter.next().map(|(_, c)| c), Some('\''), "not quoted: {s}");
-    let mut out = String::new();
-    while let Some((i, c)) = iter.next() {
-        if c == '\'' {
-            if iter.peek().map(|(_, c)| *c) == Some('\'') {
-                iter.next();
-                out.push('\'');
-            } else {
-                return (out, &s[i + 1..]);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    panic!("unclosed literal: {s}");
+    super::script::ps_unquote(s).unwrap_or_else(|| panic!("not a closed literal: {s}"))
 }
 
 /// The value of `$name = '...'` in the script.
