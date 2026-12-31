@@ -69,6 +69,9 @@ pub struct RepairOptions {
     pub origin_url: Option<String>,
     /// Names the backup folder `vibe-repair-<stamp>`; any time label.
     pub stamp: String,
+    /// The sessions' worktrees, checked and relinked too (see
+    /// [`check_repo_with`]).
+    pub worktrees: Vec<KnownWorktree>,
 }
 
 /// What [`repair_repo`] did.
@@ -263,13 +266,139 @@ pub fn looks_corrupt(stderr: &str) -> bool {
 /// Empty when it is healthy. `git fsck` only runs when the files git
 /// needs to start are sound.
 pub fn check_repo(path: &Path) -> Result<Vec<RepoProblem>> {
+    check_repo_with(path, &[])
+}
+
+/// [`check_repo`], and also the links of `worktrees` (the sessions'
+/// worktrees vibed knows of): each one's `.git` file and its
+/// `worktrees/<name>` entry in the repo. Worktree folders that are gone
+/// are not checked (nothing to link).
+pub fn check_repo_with(path: &Path, worktrees: &[KnownWorktree]) -> Result<Vec<RepoProblem>> {
     let dirs = git_dirs(path)?;
     let mut out = Vec::new();
     check_files(path, &dirs, &mut out);
+    check_known_worktrees(path, &dirs, worktrees, &mut out);
+    mark_unfindable_worktrees(path, &dirs, worktrees, &mut out);
     if out.iter().all(|p| p.kind == ProblemKind::Lock) {
         out.extend(fsck(path));
     }
     Ok(out)
+}
+
+/// A linked worktree vibed made (a session's), with the branch it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownWorktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+}
+
+/// The admin entry (`<common>/worktrees/<name>`) of the worktree at `wt`:
+/// the one its `.git` file names, else one whose `gitdir` names it.
+fn admin_of(common: &Path, wt: &Path) -> Option<PathBuf> {
+    let named = fs::read(wt.join(".git"))
+        .ok()
+        .and_then(|b| parse_gitfile(&b, wt))
+        .filter(|a| a.join("HEAD").exists() || a.join("gitdir").exists());
+    named.or_else(|| {
+        let mut admins: Vec<PathBuf> = fs::read_dir(common.join("worktrees"))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        admins.sort();
+        admins
+            .into_iter()
+            .find(|a| admin_worktree(a).is_some_and(|w| same_path(&w, wt)))
+    })
+}
+
+/// An admin entry with an unreadable `gitdir` only gets fixed when one of
+/// `known` belongs to it (its `.git` file names it, or the folder names
+/// match): else it can't be.
+fn mark_unfindable_worktrees(
+    root: &Path,
+    dirs: &GitDirs,
+    known: &[KnownWorktree],
+    out: &mut [RepoProblem],
+) {
+    for admin in unlinked_admins(&dirs.common) {
+        let found = known.iter().any(|k| {
+            k.path.is_dir()
+                && (fs::read(k.path.join(".git"))
+                    .ok()
+                    .and_then(|b| parse_gitfile(&b, &k.path))
+                    .is_some_and(|t| same_path(&t, &admin))
+                    || k.path.file_name() == admin.file_name())
+        });
+        let shown = display_path(root, &admin.join("gitdir"));
+        if let Some(p) = out.iter_mut().find(|p| p.path == shown)
+            && !found
+        {
+            p.fixable = false;
+            p.reason.push_str(
+                "; no session's worktree belongs to it, so it can't be found again \
+                 (remove the entry with `git worktree prune` if the worktree is gone)",
+            );
+        }
+    }
+}
+
+fn check_known_worktrees(
+    root: &Path,
+    dirs: &GitDirs,
+    known: &[KnownWorktree],
+    out: &mut Vec<RepoProblem>,
+) {
+    let branches = branches(&dirs.common);
+    for k in known.iter().filter(|k| k.path.is_dir()) {
+        let dotgit = k.path.join(".git");
+        let shown = display_path(root, &dotgit);
+        if out.iter().any(|p| p.path == shown) {
+            continue; // already reported from the repo's side
+        }
+        let bytes = fs::read(&dotgit).ok();
+        let target = bytes.as_ref().and_then(|b| parse_gitfile(b, &k.path));
+        let admin = admin_of(&dirs.common, &k.path);
+        let relinkable =
+            admin.is_some() || k.branch.as_ref().is_some_and(|b| branches.contains_key(b));
+        let lost = "isn't linked to the repo any more, and its branch is unknown or gone";
+        match (target, bytes) {
+            (Some(t), _) if t.is_dir() => {}
+            (Some(t), _) => out.push(RepoProblem {
+                kind: ProblemKind::Worktree,
+                path: shown,
+                reason: if relinkable {
+                    format!(
+                        "names {}, which is missing: the session's worktree isn't linked \
+                         to the repo any more",
+                        display_path(root, &t)
+                    )
+                } else {
+                    format!(
+                        "names {}, which is missing; it {lost}",
+                        display_path(root, &t)
+                    )
+                },
+                fixable: relinkable,
+            }),
+            (None, bytes) => {
+                let why = match &bytes {
+                    None => "is missing",
+                    Some(b) => text_damage(b).unwrap_or("doesn't say where the repo is"),
+                };
+                out.push(RepoProblem {
+                    kind: ProblemKind::Worktree,
+                    path: shown,
+                    reason: if relinkable {
+                        format!("(a session's worktree link) {why}")
+                    } else {
+                        format!("(a session's worktree link) {why}; the worktree {lost}")
+                    },
+                    fixable: relinkable,
+                });
+            }
+        }
+    }
 }
 
 /// The file checks of [`check_repo`], without fsck.
@@ -569,6 +698,20 @@ fn check_worktree_admin(
     }
 }
 
+/// Admin entries whose `gitdir` can't be read.
+fn unlinked_admins(common: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|a| a.is_dir() && admin_worktree(a).is_none())
+        .collect();
+    out.sort();
+    out
+}
+
 /// The worktree folder an admin entry's `gitdir` names.
 fn admin_worktree(admin: &Path) -> Option<PathBuf> {
     let line = text_line(&fs::read(admin.join("gitdir")).ok()?)?;
@@ -667,6 +810,8 @@ pub fn repair_repo(path: &Path, opts: &RepairOptions) -> Result<RepairReport> {
     let dirs = git_dirs(path)?;
     let mut problems = Vec::new();
     check_files(path, &dirs, &mut problems);
+    check_known_worktrees(path, &dirs, &opts.worktrees, &mut problems);
+    mark_unfindable_worktrees(path, &dirs, &opts.worktrees, &mut problems);
     let mut r = Repairer {
         root: path.to_path_buf(),
         dirs,
@@ -677,6 +822,8 @@ pub fn repair_repo(path: &Path, opts: &RepairOptions) -> Result<RepairReport> {
             opts.stamp.clone()
         },
         log: Vec::new(),
+        known: opts.worktrees.clone(),
+        reset_later: Vec::new(),
     };
     if problems.is_empty() {
         r.log.push("Nothing to repair in the repo's files.".into());
@@ -697,9 +844,16 @@ pub fn repair_repo(path: &Path, opts: &RepairOptions) -> Result<RepairReport> {
     if has(ProblemKind::PackedRefs) {
         r.repair_packed_refs()?;
     }
-    // HEAD first: git doesn't see a repo at all while it is broken.
+    // The sessions' links next: HEAD and index repairs of a worktree need
+    // to know where it is.
+    if has(ProblemKind::Worktree) {
+        r.relink_known_worktrees()?;
+    }
+    // HEAD before refs: git doesn't see a repo at all while it is broken.
     for p in problems.iter().filter(|p| p.kind == ProblemKind::Head) {
-        r.repair_head(&r.root.join(&p.path), None)?;
+        let head = r.root.join(&p.path);
+        let known = head.parent().and_then(|admin| r.known_branch(admin));
+        r.repair_head(&head, known.as_deref())?;
     }
     for p in problems.iter().filter(|p| p.kind == ProblemKind::Ref) {
         r.repair_ref(&r.root.join(&p.path))?;
@@ -724,9 +878,14 @@ pub fn repair_repo(path: &Path, opts: &RepairOptions) -> Result<RepairReport> {
     for p in problems.iter().filter(|p| p.kind == ProblemKind::Index) {
         r.repair_index(&r.root.join(&p.path))?;
     }
+    for wt in std::mem::take(&mut r.reset_later) {
+        r.rebuild_worktree_index(&wt);
+    }
 
     let mut remaining = Vec::new();
     check_files(path, &r.dirs, &mut remaining);
+    check_known_worktrees(path, &r.dirs, &opts.worktrees, &mut remaining);
+    mark_unfindable_worktrees(path, &r.dirs, &opts.worktrees, &mut remaining);
     if remaining.iter().all(|p| p.kind == ProblemKind::Lock) {
         remaining.extend(fsck(path));
     }
@@ -751,11 +910,139 @@ struct Repairer {
     backup: Option<PathBuf>,
     stamp: String,
     log: Vec<String>,
+    known: Vec<KnownWorktree>,
+    /// Worktrees whose admin entry was made again: their index is built
+    /// once the rest is repaired.
+    reset_later: Vec<PathBuf>,
 }
 
 impl Repairer {
     fn show(&self, p: &Path) -> String {
         display_path(&self.root, p)
+    }
+
+    /// The branch vibed knows the worktree of admin entry `admin` is on.
+    fn known_branch(&self, admin: &Path) -> Option<String> {
+        self.known
+            .iter()
+            .find(|k| admin_of(&self.dirs.common, &k.path).is_some_and(|a| same_path(&a, admin)))
+            .and_then(|k| k.branch.clone())
+    }
+
+    /// Link each known worktree and the repo both ways again: fix a
+    /// broken `gitdir` in its admin entry, rewrite its `.git` file, or
+    /// (the entry gone) make the entry again on its branch.
+    fn relink_known_worktrees(&mut self) -> Result<()> {
+        let common = self.dirs.common.clone();
+        for k in self.known.clone() {
+            if !k.path.is_dir() {
+                continue;
+            }
+            let dotgit = k.path.join(".git");
+            let shown_wt = k.path.display().to_string();
+            // The admin entry: as linked now, or by its folder name with
+            // an unreadable gitdir.
+            let by_name = k
+                .path
+                .file_name()
+                .map(|n| common.join("worktrees").join(n))
+                .filter(|a| a.is_dir() && admin_worktree(a).is_none());
+            let admin = admin_of(&common, &k.path).or(by_name);
+            let admin = match admin {
+                Some(a) => a,
+                None => match self.recreate_admin(&k)? {
+                    Some(a) => a,
+                    None => continue,
+                },
+            };
+            // admin -> worktree
+            let gitdir = admin.join("gitdir");
+            let points_here = admin_worktree(&admin).is_some_and(|w| same_path(&w, &k.path));
+            if !points_here {
+                self.move_aside(&gitdir)?;
+                fs::write(&gitdir, format!("{}\n", dotgit.display()))?;
+                self.log.push(format!(
+                    "Pointed {} back at the worktree {shown_wt}.",
+                    self.show(&gitdir)
+                ));
+            }
+            // worktree -> admin
+            let linked = fs::read(&dotgit)
+                .ok()
+                .and_then(|b| parse_gitfile(&b, &k.path))
+                .is_some_and(|t| same_path(&t, &admin));
+            if !linked {
+                self.move_aside(&dotgit)?;
+                fs::write(&dotgit, format!("gitdir: {}\n", admin.display()))?;
+                self.log.push(format!(
+                    "Rewrote {} to point at the repo.",
+                    dotgit.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Make `<common>/worktrees/<name>` again for a worktree whose entry
+    /// is gone, on its branch; `None` (logged) without a branch to use.
+    fn recreate_admin(&mut self, k: &KnownWorktree) -> Result<Option<PathBuf>> {
+        let common = self.dirs.common.clone();
+        let branch = k
+            .branch
+            .clone()
+            .filter(|b| branches(&common).contains_key(b));
+        let Some(branch) = branch else {
+            self.log.push(format!(
+                "Couldn't relink the worktree {}: its branch is unknown or gone.",
+                k.path.display()
+            ));
+            return Ok(None);
+        };
+        let base = k
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "worktree".into());
+        let mut name = base.clone();
+        let mut n = 1;
+        while common.join("worktrees").join(&name).exists() {
+            name = format!("{base}{n}");
+            n += 1;
+        }
+        let admin = common.join("worktrees").join(&name);
+        fs::create_dir_all(&admin)?;
+        fs::write(admin.join("commondir"), "../..\n")?;
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", k.path.join(".git").display()),
+        )?;
+        fs::write(admin.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
+        self.log.push(format!(
+            "Made the repo's entry for the worktree {} again ({}, on {branch}).",
+            k.path.display(),
+            self.show(&admin)
+        ));
+        self.reset_later.push(k.path.clone());
+        Ok(Some(admin))
+    }
+
+    /// Build a worktree's index from its `HEAD` (mixed reset: its files
+    /// stay as they are).
+    fn rebuild_worktree_index(&mut self, wt: &Path) {
+        match git_cmd(wt, ["reset", "-q"]).output() {
+            Ok(out) if out.status.success() => self.log.push(format!(
+                "Rebuilt the index of {} (its files kept as they are).",
+                wt.display()
+            )),
+            Ok(out) => self.log.push(format!(
+                "Rebuilding the index of {} failed: {}",
+                wt.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => self
+                .log
+                .push(format!("Couldn't run git in {}: {e}", wt.display())),
+        }
     }
 
     /// `.git/vibe-repair-<stamp>/`, made the first time.
@@ -783,7 +1070,15 @@ impl Repairer {
         if fs::symlink_metadata(file).is_err() {
             return Ok(());
         }
-        let dest = self.backup_path(file)?;
+        let mut dest = self.backup_path(file)?;
+        // Moved aside twice (rewritten by an earlier step): keep both.
+        let mut n = 2;
+        while fs::symlink_metadata(&dest).is_ok() {
+            let mut name = self.backup_path(file)?.into_os_string();
+            name.push(format!(".{n}"));
+            dest = PathBuf::from(name);
+            n += 1;
+        }
         if fs::rename(file, &dest).is_err() {
             fs::copy(file, &dest)?;
             fs::remove_file(file)?;
@@ -791,13 +1086,17 @@ impl Repairer {
         Ok(())
     }
 
-    /// Like [`Self::move_aside`] but leaves `file` where it is.
+    /// Like [`Self::move_aside`] but leaves `file` where it is; nothing
+    /// when a copy of it is kept already (the damaged one, by an earlier
+    /// step).
     fn copy_aside(&mut self, file: &Path) -> Result<()> {
         if !file.is_file() {
             return Ok(());
         }
         let dest = self.backup_path(file)?;
-        fs::copy(file, &dest)?;
+        if !dest.exists() {
+            fs::copy(file, &dest)?;
+        }
         Ok(())
     }
 
@@ -1113,6 +1412,16 @@ impl Repairer {
 
     /// `git worktree repair` for the links in both directions.
     fn worktree_repair(&mut self) {
+        // git takes an unreadable gitdir for one naming the entry itself
+        // and writes that back: never let it near one.
+        if let Some(admin) = unlinked_admins(&self.dirs.common).first() {
+            self.log.push(format!(
+                "Skipped git worktree repair: {} doesn't say where its worktree is, and \
+                 no session's worktree points at it.",
+                self.show(&admin.join("gitdir"))
+            ));
+            return;
+        }
         let mut paths = Vec::new();
         if let Ok(entries) = fs::read_dir(self.dirs.common.join("worktrees")) {
             for admin in entries.flatten().map(|e| e.path()) {

@@ -1307,6 +1307,56 @@ async fn a_zeroed_git_config_is_offered_for_repair_and_repaired() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_worktree_with_broken_links_is_relinked() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    create_project(&c, "demo").await;
+    let repo = d.dirs.root().join("demo");
+    let info = create_session(&c, "demo", None).await;
+    let wt = Path::new(&info.worktree_path);
+    // Both directions of the link zeroed: only the session knows where
+    // the worktree is.
+    let admin = std::fs::read_dir(repo.join(".git/worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(wt.join(".git"), vec![0u8; 64]).unwrap();
+    std::fs::write(admin.join("gitdir"), vec![0u8; 64]).unwrap();
+
+    let r = c
+        .request(ClientMsg::CheckRepo {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::RepoHealth(h) = r else {
+        panic!("{r:?}")
+    };
+    let wt_git = wt.join(".git").display().to_string();
+    assert!(
+        h.problems.iter().any(|p| p.path == wt_git && p.fixable),
+        "{h:?}"
+    );
+    let r = c
+        .request(ClientMsg::RepairRepo {
+            project_id: "demo".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::RepoRepaired(rep) = r else {
+        panic!("{r:?}")
+    };
+    assert!(rep.remaining.is_empty(), "{rep:?}");
+    assert_eq!(
+        git_out(wt, &["symbolic-ref", "--short", "HEAD"]),
+        info.branch
+    );
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn end_session_removes_worktree() {
     let d = Daemon::start().await;
     let (c, _ev) = d.client().await;

@@ -413,3 +413,103 @@ fn corruption_errors_are_recognised() {
     let tmp = tempfile::tempdir().unwrap();
     assert!(!is_corruption(&GitError::NotARepo(tmp.path().into())));
 }
+
+// ---- session worktrees ----------------------------------------------------
+
+fn known(f: &Fixture) -> Vec<KnownWorktree> {
+    vec![KnownWorktree {
+        path: f.wt.clone(),
+        branch: Some("wt-branch".into()),
+    }]
+}
+
+fn with_worktrees(f: &Fixture) -> RepairOptions {
+    RepairOptions {
+        worktrees: known(f),
+        ..opts()
+    }
+}
+
+#[test]
+fn a_session_worktree_with_both_links_zeroed_is_relinked() {
+    let f = fixture();
+    zero(&f.wt.join(".git"));
+    zero(&f.repo.join(".git/worktrees/wt/gitdir"));
+    // From the repo's side alone the worktree can't be found again.
+    let report = repair_repo(&f.repo, &opts()).unwrap();
+    assert!(!report.remaining.is_empty(), "{report:?}");
+
+    let problems = check_repo_with(&f.repo, &known(&f)).unwrap();
+    let wt_git = f.wt.join(".git").display().to_string();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::Worktree && p.path == wt_git && p.fixable),
+        "{problems:?}"
+    );
+    let report = repair_repo(&f.repo, &with_worktrees(&f)).unwrap();
+    assert!(report.remaining.is_empty(), "{report:?}");
+    assert_eq!(
+        git(&f.wt, &["symbolic-ref", "--short", "HEAD"]),
+        "wt-branch"
+    );
+    assert_eq!(git(&f.wt, &["status", "--porcelain"]), "");
+    assert_eq!(check_repo_with(&f.repo, &known(&f)).unwrap(), vec![]);
+}
+
+#[test]
+fn a_session_worktree_whose_entry_is_gone_gets_it_back() {
+    let f = fixture();
+    fs::write(f.wt.join("w.txt"), "w\n").unwrap();
+    git(&f.wt, &["add", "w.txt"]);
+    git(&f.wt, &["commit", "-qm", "on the worktree"]);
+    fs::write(f.wt.join("a.txt"), "edited\n").unwrap();
+    fs::remove_dir_all(f.repo.join(".git/worktrees/wt")).unwrap();
+    assert!(!git_ok(&f.wt, &["status"]));
+    // Unknown to the repo, so only the sessions' list finds it.
+    assert_eq!(check_repo(&f.repo).unwrap(), vec![]);
+    let problems = check_repo_with(&f.repo, &known(&f)).unwrap();
+    assert_eq!(
+        kinds(&problems),
+        vec![ProblemKind::Worktree],
+        "{problems:?}"
+    );
+    assert!(problems[0].reason.contains("missing"), "{problems:?}");
+
+    let report = repair_repo(&f.repo, &with_worktrees(&f)).unwrap();
+    assert!(report.remaining.is_empty(), "{report:?}");
+    assert_eq!(
+        git(&f.wt, &["symbolic-ref", "--short", "HEAD"]),
+        "wt-branch"
+    );
+    // Its index is rebuilt from the branch; the edit is still there.
+    assert_eq!(git(&f.wt, &["status", "--porcelain"]), "M a.txt");
+    let listed = git(&f.repo, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains("branch refs/heads/wt-branch"), "{listed}");
+}
+
+#[test]
+fn a_session_worktree_without_a_known_branch_is_reported_not_fixable() {
+    let f = fixture();
+    fs::remove_dir_all(f.repo.join(".git/worktrees/wt")).unwrap();
+    let unknown = [KnownWorktree {
+        path: f.wt.clone(),
+        branch: Some("gone".into()),
+    }];
+    let problems = check_repo_with(&f.repo, &unknown).unwrap();
+    assert_eq!(problems.len(), 1);
+    assert!(!problems[0].fixable, "{problems:?}");
+}
+
+#[test]
+fn a_zeroed_worktree_head_takes_the_sessions_branch() {
+    let f = fixture();
+    // Every branch is at the same commit: only the session knows which.
+    zero(&f.repo.join(".git/worktrees/wt/HEAD"));
+    let report = repair_repo(&f.repo, &with_worktrees(&f)).unwrap();
+    assert!(report.remaining.is_empty(), "{report:?}");
+    assert_eq!(
+        git(&f.wt, &["symbolic-ref", "--short", "HEAD"]),
+        "wt-branch"
+    );
+}
