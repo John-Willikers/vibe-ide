@@ -925,6 +925,45 @@ fn progress(plan: &SessionPlan) -> String {
 
 /// The plan as the model reads it.
 pub fn render(plan: &SessionPlan) -> String {
+    let mut out = render_items(plan);
+    out.push_str(&render_proposals(plan));
+    out
+}
+
+/// The proposals waiting for the user, so the model doesn't propose them
+/// again (`""` when there are none).
+fn render_proposals(plan: &SessionPlan) -> String {
+    if plan.proposals.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nWaiting for the user (proposed, not in the plan until they accept; don't propose \
+         these again):\n",
+    );
+    for p in &plan.proposals {
+        let what = match &p.kind {
+            PlanProposalKind::New { title, labels, .. } => {
+                format!("New issue \"{title}\" [{}]", labels.join(", "))
+            }
+            PlanProposalKind::Existing { number, title } if title.is_empty() => {
+                format!("#{number}")
+            }
+            PlanProposalKind::Existing { number, title } => format!("#{number} \"{title}\""),
+        };
+        let reason = p
+            .reason
+            .as_ref()
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        out.push_str(&format!("  - {what}{reason}\n"));
+        if let Some(e) = &p.error {
+            out.push_str(&format!("    ! {e}\n"));
+        }
+    }
+    out
+}
+
+fn render_items(plan: &SessionPlan) -> String {
     if plan.items.is_empty() {
         return match &plan.error {
             Some(e) => format!("The plan couldn't be read: {e}"),
@@ -1646,5 +1685,42 @@ mod tests {
         assert_eq!(proposed.len(), 4, "{proposed:?}");
         assert!(proposed[0].contains("labels: []") && proposed[0].contains("Some(\"It grew\")"));
         assert!(proposed[2].contains("\"good first issue\""), "{proposed:?}");
+        // get_plan lists them, so they aren't proposed again.
+        let text = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            text.ends_with(
+                "\nWaiting for the user (proposed, not in the plan until they accept; don't \
+                 propose these again):\n  - New issue \"Split the parser\" [enhancement]: It \
+                 grew\n  - #45 \"Issue 45\": Same bug\n  - New issue \"Docs\" [docs, good first \
+                 issue]\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn render_shows_failed_proposals_and_proposals_of_an_empty_plan() {
+        let mut plan = fake().plan.clone();
+        plan.items.clear();
+        plan.proposals.push(vibe_proto::PlanProposal {
+            id: "p1".into(),
+            kind: PlanProposalKind::New {
+                title: "Split".into(),
+                body: "b".into(),
+                labels: vec!["enhancement".into()],
+            },
+            reason: None,
+            error: Some("Couldn't file the issue on GitHub: HTTP 503".into()),
+        });
+        let text = render(&plan);
+        assert!(text.starts_with("This session has no issues yet"), "{text}");
+        assert!(
+            text.ends_with(
+                "  - New issue \"Split\" [enhancement]\n    ! Couldn't file the issue on GitHub: HTTP 503\n"
+            ),
+            "{text}"
+        );
+        plan.proposals.clear();
+        assert!(!render(&plan).contains("Waiting for the user"));
     }
 }
