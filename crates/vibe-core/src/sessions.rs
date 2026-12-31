@@ -1595,13 +1595,36 @@ impl SessionManager {
         Ok((info(&s), notes))
     }
 
+    /// Drop an unavailable session ([`SessionStatus::Unavailable`]): its
+    /// record goes to the archive like [`end`](Self::end) without cleanup,
+    /// and nothing at the worktree's path is touched (no worktree removal,
+    /// no branch deletion). `Invalid` if the worktree folder is there:
+    /// end the session instead.
+    pub fn forget(&self, session_id: &str) -> Result<SessionInfo> {
+        let s = self.session(session_id)?;
+        let _op = lock_op(&s.chat);
+        if !s.is_unavailable() || s.record.worktree_path.is_dir() {
+            return Err(CoreError::Invalid(format!(
+                "session {session_id}'s worktree {} is there: end the session instead",
+                s.record.worktree_path.display()
+            )));
+        }
+        let previous = s.rt.mark_ended()?;
+        let result = self.finish_end(&s, false, false);
+        if result.is_err() {
+            s.rt.unmark_ended(previous);
+        }
+        result?;
+        Ok(info(&s))
+    }
+
     fn finish_end(&self, s: &Session, cleanup: bool, keep_branch: bool) -> Result<Vec<String>> {
         // With the live title (hook/transcript-derived) for the archive.
         let r = &s.current_record();
         // Summarize before the worktree goes away.
         let files = match r.merged_files {
             Some(f) => f,
-            None if r.scratch => FilesSummary::default(),
+            None if r.scratch || !r.worktree_path.is_dir() => FilesSummary::default(),
             None => self
                 .git
                 .changed_files(&r.worktree_path, &r.base)

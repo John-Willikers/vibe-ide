@@ -621,7 +621,9 @@ impl Conn {
                 return true;
             }
             other => {
-                if let ClientMsg::EndSession { session_id, .. } = &other {
+                if let ClientMsg::EndSession { session_id, .. }
+                | ClientMsg::ForgetSession { session_id } = &other
+                {
                     self.retire_input(session_id);
                 }
                 let st = Arc::clone(&self.state);
@@ -865,6 +867,13 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                     message: notes.join(" "),
                 })
             }
+        }
+        ClientMsg::ForgetSession { session_id } => {
+            let _merging = state.merging.session(&session_id)?;
+            state.runs.end_session(&session_id);
+            sessions.forget(&session_id)?;
+            state.session_plans.forget(&session_id);
+            ServerMsg::Ok
         }
         ClientMsg::RestartSession { session_id } => {
             ServerMsg::SessionUpdated(state.with_cached_files(sessions.restart(&session_id)?))

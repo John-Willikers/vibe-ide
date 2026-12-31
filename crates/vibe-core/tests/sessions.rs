@@ -1120,6 +1120,31 @@ fn sessions_with_missing_worktrees_are_kept_as_unavailable() {
 }
 
 #[test]
+fn forget_drops_an_unavailable_session_without_touching_the_disk() {
+    let fx = Fixture::new();
+    let info = fx.manager().create("proj", opts("exit0")).unwrap();
+    let sm = fx.manager();
+    // Its worktree is there: that's what End is for.
+    assert!(matches!(sm.forget(&info.id), Err(CoreError::Invalid(_))));
+    drop(sm);
+
+    let away = PathBuf::from(format!("{}.away", info.worktree_path));
+    std::fs::rename(&info.worktree_path, &away).unwrap();
+    let sm = fx.manager();
+    sm.forget(&info.id).unwrap();
+    assert!(sm.get(&info.id).is_err());
+    let archived = sm.archived("proj").unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].id, info.id);
+    // The moved worktree and the branch are untouched.
+    assert!(away.join(".git").exists());
+    let branches = git(&fx.project_path(), &["branch", "--list", &info.branch]);
+    assert!(branches.contains(&info.branch), "{branches}");
+    drop(sm);
+    assert!(fx.manager().get(&info.id).is_err(), "forgotten for good");
+}
+
+#[test]
 fn adopted_pr_is_persisted_and_old_records_load_without_it() {
     let fx = Fixture::new();
     let (adopted, plain) = {
