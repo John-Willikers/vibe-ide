@@ -1239,7 +1239,10 @@ pub enum ClientMsg {
     },
     /// Drop a proposal. Replies [`ServerMsg::SessionPlan`] (also pushed);
     /// `NotFound` when there's no such proposal.
-    DiscardPlanProposal { session_id: String, id: String },
+    DiscardPlanProposal {
+        session_id: String,
+        id: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
