@@ -91,6 +91,14 @@ pub(crate) trait PlanGh: Send + Sync {
     fn edit_body(&self, project_id: &str, number: u64, body: &str) -> Result<(), String>;
     /// The project's repository, `owner/name` (`None` when unknown).
     fn repo(&self, project_id: &str) -> Option<String>;
+    /// File a new issue; its number.
+    fn create_issue(
+        &self,
+        project_id: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<u64, String>;
 }
 
 /// The plans of every session a client asked about.
@@ -988,6 +996,87 @@ impl SessionPlans {
             .cloned()
     }
 
+    /// Start accepting the session's proposal `id`: it, unless there's no
+    /// such proposal (`Ok(None)`) or it is being accepted already (`Err`).
+    /// Finish with [`accepted`](Self::accepted).
+    pub(crate) fn begin_accept(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<PlanProposal>, String> {
+        let Some(p) = self.proposal(session_id, id) else {
+            return Ok(None);
+        };
+        let mut inner = self.lock();
+        if !inner
+            .accepting
+            .insert((session_id.to_string(), id.to_string()))
+        {
+            return Err("This proposal is being added already.".into());
+        }
+        Ok(Some(p))
+    }
+
+    /// Accepting proposal `id` stopped before anything was tried: it
+    /// stays as it was.
+    pub(crate) fn cancel_accept(&self, session_id: &str, id: &str) {
+        self.lock()
+            .accepting
+            .remove(&(session_id.to_string(), id.to_string()));
+    }
+
+    /// File a new issue on the project's GitHub repository; its number.
+    pub(crate) fn file_issue(
+        &self,
+        project_id: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<u64, String> {
+        self.gh.create_issue(project_id, title, body, labels)
+    }
+
+    /// Accepting proposal `id` ended: with `error` `None` it is gone (the
+    /// plan is pushed by the caller's `issues_changed`); else it stays with
+    /// the error on it, pushed, and when its issue was filed (`filed`:
+    /// number and title) it now proposes that issue, so it isn't filed
+    /// twice.
+    pub(crate) fn accepted(
+        &self,
+        session_id: &str,
+        id: &str,
+        filed: Option<(u64, String)>,
+        error: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        inner
+            .accepting
+            .remove(&(session_id.to_string(), id.to_string()));
+        let Some(list) = inner.proposals.get_mut(session_id) else {
+            return;
+        };
+        let Some(at) = list.iter().position(|p| p.id == id) else {
+            return;
+        };
+        match error {
+            None => {
+                list.remove(at);
+                if list.is_empty() {
+                    inner.proposals.remove(session_id);
+                }
+            }
+            Some(e) => {
+                let p = &mut list[at];
+                p.error = Some(e);
+                if let Some((number, title)) = filed {
+                    p.kind = PlanProposalKind::Existing { number, title };
+                }
+            }
+        }
+        self.save_proposals(&inner);
+        self.publish(&mut inner, session_id, true);
+    }
+
     fn save_proposals(&self, inner: &Inner) {
         let Some(path) = &self.proposals_file else {
             return;
@@ -1319,6 +1408,19 @@ impl PlanGh for ServerGh {
             .ok()
             .map(|gh| gh.repo().to_string())
     }
+
+    fn create_issue(
+        &self,
+        project_id: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<u64, String> {
+        crate::issues::client_in(&self.projects, self.sessions.agent_path(), project_id)
+            .and_then(|gh| gh.create_issue(title, body, labels))
+            .map(|n| n.number)
+            .map_err(|e| e.to_string())
+    }
 }
 
 // The tests drive fake `gh` shell scripts.
@@ -1509,6 +1611,19 @@ esac
 
         fn repo(&self, _: &str) -> Option<String> {
             Some(self.gh.repo().to_string())
+        }
+
+        fn create_issue(
+            &self,
+            _: &str,
+            title: &str,
+            body: &str,
+            labels: &[String],
+        ) -> Result<u64, String> {
+            self.gh
+                .create_issue(title, body, labels)
+                .map(|n| n.number)
+                .map_err(|e| e.to_string())
         }
     }
 
