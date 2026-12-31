@@ -848,6 +848,16 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "my-game".into(),
             old_path: "C:\\Users\\me\\vibed\\my-game".into(),
         },
+        ClientMsg::SetSessionIssues {
+            session_id: "s1".into(),
+            add: vec![12, 7],
+            remove: vec![3],
+        },
+        ClientMsg::SetSessionIssues {
+            session_id: "s1".into(),
+            add: vec![],
+            remove: vec![],
+        },
     ]
 }
 
@@ -2798,8 +2808,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_61() {
-    assert_eq!(PROTOCOL_VERSION, 61);
+fn protocol_version_is_62() {
+    assert_eq!(PROTOCOL_VERSION, 62);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
