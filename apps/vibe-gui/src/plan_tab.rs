@@ -80,6 +80,8 @@ pub struct PlanTabView {
     /// Merged sub-issues the user opened (they start collapsed).
     expanded: HashSet<u64>,
     picker: Option<Picker>,
+    /// The issue whose × was clicked: "Remove #N…?" waits for an answer.
+    confirm_remove: Option<u64>,
     /// `SetSessionIssues` in flight.
     saving: Option<Task<()>>,
     /// Why the last change of the session's issues failed.
@@ -106,6 +108,7 @@ impl PlanTabView {
             flash_seq: 0,
             expanded: HashSet::new(),
             picker: None,
+            confirm_remove: None,
             saving: None,
             edit_error: None,
         };
@@ -315,6 +318,7 @@ impl PlanTabView {
                 match reply {
                     Ok(ServerMsg::SessionUpdated(_)) => {
                         this.picker = None;
+                        this.confirm_remove = None;
                         // The new plan is pushed; ask too, in case it raced.
                         this.fetch(false, cx);
                     }
@@ -523,7 +527,19 @@ impl PlanTabView {
                                             }
                                         }),
                                 )
-                            }),
+                            })
+                            .child(
+                                Button::new(("plan-remove", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(Lucide::X))
+                                    .tooltip("Remove from this session's plan")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.edit_error = None;
+                                        this.confirm_remove = Some(number);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .when_some(i.stage_note.clone().filter(|_| merged), |el, note| {
                         el.child(
@@ -805,6 +821,48 @@ impl PlanTabView {
     }
 }
 
+impl PlanTabView {
+    /// "Remove #N from this session's plan?" after its ×.
+    fn render_confirm_remove(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let number = self.confirm_remove?;
+        let cancel = |this: &mut Self, cx: &mut Context<Self>| {
+            this.confirm_remove = None;
+            this.edit_error = None;
+            cx.notify();
+        };
+        let card = modal::card(440., rules::remove_confirmation(number), None, cx)
+            .id("plan-remove-dialog")
+            .when_some(self.edit_error.clone(), |el, e| {
+                el.child(modal::error_line(e, cx))
+            })
+            .child(
+                modal::footer()
+                    .child(
+                        Button::new("plan-remove-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| cancel(this, cx))),
+                    )
+                    .child(
+                        Button::new("plan-remove-confirm")
+                            .danger()
+                            .label("Remove")
+                            .loading(self.saving.is_some())
+                            .disabled(self.backend.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_issues(Vec::new(), vec![number], cx)
+                            })),
+                    ),
+            );
+        Some(modal::modal_dismissable(
+            "plan-remove-scrim",
+            card,
+            move |this: &mut Self, _, cx| cancel(this, cx),
+            cx,
+        ))
+    }
+}
+
 /// A sub-issue's stage: a spinner while its worker builds it or the
 /// coordinator reviews it.
 fn stage_pill(ix: usize, stage: Stage, cx: &Context<PlanTabView>) -> AnyElement {
@@ -900,11 +958,13 @@ impl Render for PlanTabView {
             }
         }
         if self.picker.is_none()
+            && self.confirm_remove.is_none()
             && let Some(e) = &self.edit_error
         {
             body = body.child(note(e.to_string(), theme.danger));
         }
         let picker = self.render_picker(cx);
+        let confirm = self.render_confirm_remove(cx);
         v_flex()
             .relative()
             .size_full()
@@ -912,5 +972,6 @@ impl Render for PlanTabView {
             .child(header)
             .child(body)
             .children(picker)
+            .children(confirm)
     }
 }

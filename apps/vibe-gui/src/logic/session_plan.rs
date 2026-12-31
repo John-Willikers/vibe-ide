@@ -610,4 +610,12 @@ mod tests {
         assert!(picker_empty(Some(40), &in_plan).starts_with("#40 isn't in the list"));
         assert_eq!(picker_empty(None, &in_plan), "No open issue to add.");
     }
+
+    #[test]
+    fn removing_asks_first() {
+        assert_eq!(
+            remove_confirmation(42),
+            "Remove #42 from this session's plan? Its merge won't close it."
+        );
+    }
 }
