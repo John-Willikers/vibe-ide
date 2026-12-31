@@ -45,6 +45,7 @@ mod plans;
 mod platform;
 mod plugins;
 mod pull_requests;
+mod repo_health;
 pub mod run_launch;
 mod runs;
 mod schedule_draft;

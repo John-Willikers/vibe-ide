@@ -1224,6 +1224,8 @@ pub(crate) fn error_code(e: &CoreError) -> ErrorCode {
         | CoreError::Busy(_) => ErrorCode::Conflict,
         CoreError::Invalid(_) => ErrorCode::InvalidRequest,
         CoreError::Io(_) | CoreError::Pty(_) => ErrorCode::Io,
+        // Before the rest: a damaged repo also fails as "not a repo".
+        CoreError::Git(g) if vibe_git::health::is_corruption(g) => ErrorCode::RepoDamaged,
         CoreError::Git(g) => match g {
             GitError::Conflicts(_)
             | GitError::DirtyWorktree(_)

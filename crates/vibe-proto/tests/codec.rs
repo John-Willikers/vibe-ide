@@ -848,6 +848,12 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "my-game".into(),
             old_path: "C:\\Users\\me\\vibed\\my-game".into(),
         },
+        ClientMsg::CheckRepo {
+            project_id: "my-app".into(),
+        },
+        ClientMsg::RepairRepo {
+            project_id: "my-app".into(),
+        },
     ]
 }
 
@@ -1188,6 +1194,7 @@ fn server_samples() -> Vec<ServerMsg> {
             ErrorCode::Io,
             ErrorCode::Internal,
             ErrorCode::NotImplemented,
+            ErrorCode::RepoDamaged,
         ]
         .into_iter()
         .map(|code| ServerMsg::Error {
@@ -2287,6 +2294,35 @@ fn server_samples() -> Vec<ServerMsg> {
         old_path: "E:\\Games\\MyGame".into(),
         old_bytes: 30 << 30,
     })));
+    let problem = |kind, path: &str, fixable| RepoProblem {
+        kind,
+        path: path.into(),
+        reason: "is filled with zero bytes".into(),
+        fixable,
+    };
+    v.push(ServerMsg::RepoHealth(Box::new(RepoHealth {
+        project_id: "my-app".into(),
+        problems: vec![
+            problem(RepoProblemKind::Config, ".git/config", true),
+            problem(RepoProblemKind::Head, ".git/HEAD", true),
+            problem(RepoProblemKind::Index, ".git/index", true),
+            problem(RepoProblemKind::Ref, ".git/refs/heads/x", true),
+            problem(RepoProblemKind::PackedRefs, ".git/packed-refs", true),
+            problem(RepoProblemKind::Worktree, "/w/s1/.git", true),
+            problem(RepoProblemKind::Lock, ".git/index.lock", true),
+            problem(RepoProblemKind::Objects, ".git/objects", false),
+        ],
+    })));
+    v.push(ServerMsg::RepoHealth(Box::new(RepoHealth {
+        project_id: "my-app".into(),
+        problems: vec![],
+    })));
+    v.push(ServerMsg::RepoRepaired(Box::new(RepoRepair {
+        project_id: "my-app".into(),
+        log: vec!["Restored .git/config.".into()],
+        backup_dir: Some(".git/vibe-repair-20261231-120000".into()),
+        remaining: vec![problem(RepoProblemKind::Objects, ".git/objects", false)],
+    })));
     v.push(ServerMsg::Notifications(Box::default()));
     v.push(ServerMsg::Notifications(Box::new(NotificationFeed {
         items: vec![
@@ -2798,8 +2834,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_61() {
-    assert_eq!(PROTOCOL_VERSION, 61);
+fn protocol_version_is_62() {
+    assert_eq!(PROTOCOL_VERSION, 62);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

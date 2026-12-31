@@ -810,6 +810,12 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             );
             ServerMsg::Ok
         }
+        ClientMsg::CheckRepo { project_id } => {
+            ServerMsg::RepoHealth(Box::new(crate::repo_health::check(state, &project_id)?))
+        }
+        ClientMsg::RepairRepo { project_id } => {
+            ServerMsg::RepoRepaired(Box::new(crate::repo_health::repair(state, &project_id)?))
+        }
         ClientMsg::OpenProject { project_id } => {
             let mut p = projects.open(&project_id)?;
             p.active_sessions = sessions.active_count(&p.id);
