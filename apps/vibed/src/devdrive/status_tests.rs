@@ -143,6 +143,42 @@ fn parses_windows_powershell_json() {
     assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
 }
 
+/// What a probe without administrator rights may print: the Storage
+/// cmdlets threw, so `attached` says nothing; F:'s volume is there, G:'s
+/// isn't.
+const NO_ADMIN_OUTPUT: &str = r#"{"tasks":[],"images":[{"path":"E:\\f.vhdx","exists":true,"attached":false,"letters":"","error":"Access denied"},{"path":"E:\\g.vhdx","exists":true,"attached":false,"letters":"","error":"Access denied"}],"volumes":[{"letter":"F","filesystem":"ReFS","health":"Healthy","operational":"OK"}]}"#;
+
+#[test]
+fn a_failed_image_query_with_the_letter_mounted_is_not_a_missing_drive() {
+    let p = parse_status(NO_ADMIN_OUTPUT).unwrap();
+    assert_eq!(p.images[0].error, "Access denied");
+    let r = report(
+        vec![remembered("E:\\f.vhdx", 'F'), remembered("E:\\g.vhdx", 'G')],
+        &p,
+        &|_| None,
+    );
+    let f = &r.drives[0];
+    assert!(f.attached && f.mounted, "{f:?}");
+    assert!(
+        f.problems
+            .iter()
+            .all(|p| p.fix != Some(DevDriveAction::Reattach))
+    );
+    // G:'s letter is gone too: that one really isn't there.
+    let g = &r.drives[1];
+    assert!(!g.attached && !g.mounted);
+    assert_eq!(g.fixes()[0], DevDriveAction::Reattach);
+    // So startup only notices G:.
+    let drafts =
+        crate::devdrive::watch::Watch::default().startup(&r, &std::collections::BTreeMap::new());
+    let titles: Vec<&str> = drafts.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(titles, ["Dev Drive G: is not attached"]);
+    // The script records the error instead of letting it pass silently.
+    let s = status_script(&[]);
+    assert!(s.contains("Get-DiskImage -ImagePath $p -ErrorAction Stop"));
+    assert!(s.contains("error = $err"));
+}
+
 #[test]
 fn report_finds_old_drives_from_their_tasks() {
     let probe = parse_status(&fixture()).unwrap();
@@ -219,6 +255,7 @@ fn each_problem_gets_its_fix() {
         exists,
         attached,
         letters: letters.into(),
+        error: String::new(),
     };
     let vol = |health: &str, op: &str| ProbeVolume {
         letter: "X".into(),

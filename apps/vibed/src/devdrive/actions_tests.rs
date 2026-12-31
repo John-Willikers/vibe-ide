@@ -18,6 +18,10 @@ fn drive(task: &str) -> KnownDrive {
     }
 }
 
+fn at_line(s: &str, needle: &str) -> usize {
+    s.find(needle).unwrap_or_else(|| panic!("{needle}\n{s}"))
+}
+
 #[test]
 fn task_names_come_from_the_task_or_the_letter() {
     assert_eq!(
@@ -53,6 +57,15 @@ fn every_action_script_quotes_the_drive_and_ends_with_a_result() {
         assert_eq!(ps_var(&s, "log"), "C:\\T\\progress.log");
         assert_eq!(ps_var(&s, "result"), "C:\\T\\result.json");
         assert_eq!(ps_var(&s, "taskName"), "Attach Dev Drive F");
+        // Nothing after the header's variables sets them again (the
+        // PRELUDE once blanked `$taskName`; `ps_var` reads only the first).
+        for var in ["vhdx", "letter", "taskPath", "taskName", "reattachArgs"] {
+            let sets = s
+                .lines()
+                .filter(|l| l.trim_start().starts_with(&format!("${var} = ")))
+                .count();
+            assert_eq!(sets, 1, "{action:?} sets ${var} {sets} times");
+        }
         assert!(s.contains("function Say") && s.contains("function Finish"));
         assert!(s.contains("Finish $true ''") && s.contains("Finish $false $err"));
         assert!(!s.contains("$letter:") && !s.contains("$step:"), "{s}");
@@ -98,6 +111,11 @@ fn update_task_replaces_it_and_puts_the_old_one_back_on_failure() {
         &paths("C:\\T"),
     );
     assert_eq!(ps_var(&s, "taskName"), "Attach Dev Drive F 2");
+    let real = at_line(&s, "$taskName = 'Attach Dev Drive F 2'");
+    assert!(
+        !s[real..].contains("$taskName = ''"),
+        "the task name is blanked after it is set"
+    );
     let args = ps_var(&s, "reattachArgs");
     let mut spec = drive("").spec;
     spec.letter = 'F';

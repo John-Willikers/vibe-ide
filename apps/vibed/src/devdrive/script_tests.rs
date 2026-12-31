@@ -164,7 +164,7 @@ fn script_registers_the_reattach_task_and_undoes_it_on_failure() {
     assert_eq!(ps_var(&inner, "l"), "X");
     assert!(inner.contains("if (-not $i.Attached) { $i = Mount-DiskImage -ImagePath $p"));
     assert!(inner.contains("Set-Partition -NewDriveLetter $l"));
-    // At startup and at logon, as SYSTEM, restarted when it fails, after
+    // At startup and at logon, as SYSTEM, restarted when it fails to start, after
     // the format and before the check.
     let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let register = &s[at("function Register-ReattachTask")..];
@@ -244,7 +244,7 @@ fn reattach_task_retries_and_logs_each_run() {
     assert!(a("& $retry") < a("Start-Sleep"));
     assert_eq!((RETRY_FOR_SECS, RETRY_EVERY_SECS), (180, 10));
     // The run: ok with what it did, else failed and exit 1 (Task
-    // Scheduler's last result, and its restart).
+    // Scheduler's last result shows it).
     let run = s.lines().last().unwrap();
     assert_eq!(
         run,

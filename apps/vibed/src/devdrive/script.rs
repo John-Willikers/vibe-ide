@@ -271,8 +271,10 @@ pub(crate) fn create_script(spec: &DevDriveSpec, paths: &ScriptPaths) -> String 
 }
 
 /// Registers the re-attach task `$taskPath$name` running `$reattachArgs`
-/// as SYSTEM, at startup and at every logon, restarted up to 3 times a
-/// minute apart when it fails, described by `$taskDescription`.
+/// as SYSTEM, at startup and at every logon, described by
+/// `$taskDescription`. Task Scheduler retries it up to 3 times a minute
+/// apart only when it fails to start; a slow disk is covered by the
+/// script's own retry loop ([`RETRY_FOR_SECS`]).
 pub(crate) const REGISTER_FUNCTION: &str = r#"function Register-ReattachTask([string]$name) {
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $reattachArgs
   $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
@@ -288,10 +290,7 @@ pub(crate) const REGISTER_FUNCTION: &str = r#"function Register-ReattachTask([st
 /// `Finish` with the result file, `Run-Diskpart`, `Vhdx-Attached`.
 pub(crate) const PRELUDE: &str = r#"$step = 'start'
 $undone = @()
-# The VHDX is ours (diskpart made it): only then may undo detach or delete it.
-$made = $false
 $task = ''
-$taskName = ''
 
 # Never throws: vibed reads the log while it grows and Defender scans it,
 # so a write can find it busy for a moment. A line that still can't be
@@ -338,7 +337,11 @@ function Vhdx-Attached {
 /// The fixed part of [`create_script`], after its variables, the
 /// [`PRELUDE`] and [`REGISTER_FUNCTION`]. Note `${letter}:` and
 /// `${step}:`: a bare `$letter:` would be read as a scoped variable.
-const SCRIPT_BODY: &str = r#"try {
+const SCRIPT_BODY: &str = r#"# The VHDX is ours (diskpart made it): only then may undo detach or delete it.
+$made = $false
+# Set here, not in the PRELUDE: the action scripts set their own before it.
+$taskName = ''
+try {
   $step = 'folder'
   $dir = [System.IO.Path]::GetDirectoryName($vhdx)
   [System.IO.Directory]::CreateDirectory($dir) | Out-Null

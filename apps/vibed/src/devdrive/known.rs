@@ -46,7 +46,9 @@ pub(crate) fn load(state_dir: &Path) -> Vec<KnownDrive> {
 /// VHDX or letter (a drive made again).
 pub(crate) fn remember(state_dir: &Path, made: &DevDriveCreated) -> std::io::Result<()> {
     let mut all = load(state_dir);
-    all.retain(|d| !d.same_vhdx(&made.spec.vhdx_path) && d.spec.letter != made.spec.letter);
+    all.retain(|d| {
+        !d.same_vhdx(&made.spec.vhdx_path) && !d.spec.letter.eq_ignore_ascii_case(&made.spec.letter)
+    });
     all.push(KnownDrive {
         spec: made.spec.clone(),
         task: made.reattach_task.clone(),
@@ -145,11 +147,17 @@ mod tests {
         remember(dir.path(), &made("E:\\b.vhdx", 'G')).unwrap();
         // Same letter again: the old entry goes.
         remember(dir.path(), &made("D:\\c.vhdx", 'F')).unwrap();
+        // The same letter in the other case is the same drive too.
+        let mut lower = made("D:\\d.vhdx", 'g');
+        lower.spec.letter = 'g';
+        remember(dir.path(), &lower).unwrap();
+        remember(dir.path(), &made("E:\\b.vhdx", 'G')).unwrap();
         let all = load(dir.path());
         let paths: Vec<&str> = all.iter().map(|d| d.spec.vhdx_path.as_str()).collect();
-        assert_eq!(paths, ["E:\\b.vhdx", "D:\\c.vhdx"]);
-        assert_eq!(all[1].task, "\\Vibe\\Attach Dev Drive F");
-        assert!(!all[1].discovered);
+        // The lower-case g: replaced b, then b (G:) replaced it again.
+        assert_eq!(paths, ["D:\\c.vhdx", "E:\\b.vhdx"]);
+        assert_eq!(all[0].task, "\\Vibe\\Attach Dev Drive F");
+        assert!(!all[0].discovered);
         // A garbled file reads as none rather than failing.
         std::fs::write(dir.path().join(FILE), "{nope").unwrap();
         assert!(load(dir.path()).is_empty());

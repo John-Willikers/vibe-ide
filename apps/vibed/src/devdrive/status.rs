@@ -57,6 +57,10 @@ pub(crate) struct ProbeImage {
     pub attached: bool,
     /// The letters of its partitions, run together (`"F"`).
     pub letters: String,
+    /// Why the Storage cmdlets couldn't say (they can fail without
+    /// administrator rights); empty when they could. `attached` and
+    /// `letters` mean nothing then.
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -107,13 +111,21 @@ foreach ($t in $tasks) {
 }
 $images = @($paths | Sort-Object -Unique | ForEach-Object {
   $p = $_
-  $i = Get-DiskImage -ImagePath $p
-  $attached = [bool]($i -and $i.Attached)
+  $exists = [bool](Test-Path -LiteralPath $p)
+  $attached = $false
   $letters = ''
-  if ($attached) {
-    $letters = -join @($i | Get-Disk | Get-Partition | ForEach-Object { ([string]$_.DriveLetter).Trim([char]0) })
+  $err = ''
+  try {
+    $i = Get-DiskImage -ImagePath $p -ErrorAction Stop
+    $attached = [bool]$i.Attached
+    if ($attached) {
+      $letters = -join @($i | Get-Disk -ErrorAction Stop | Get-Partition -ErrorAction Stop | ForEach-Object { ([string]$_.DriveLetter).Trim([char]0) })
+    }
+  } catch {
+    $err = [string]$_.Exception.Message
+    if (-not $err) { $err = 'Get-DiskImage failed' }
   }
-  [ordered]@{ path = $p; exists = [bool](Test-Path -LiteralPath $p); attached = $attached; letters = $letters }
+  [ordered]@{ path = $p; exists = $exists; attached = $attached; letters = $letters; error = $err }
 })
 $vols = @(Get-Volume | ForEach-Object {
   $l = ([string]$_.DriveLetter).Trim([char]0)
@@ -198,9 +210,18 @@ pub(crate) fn health(d: &KnownDrive, probe: &StatusProbe, log: Option<&str>) -> 
             last_result: t.last_result,
         });
     let vhdx_found = image.is_some_and(|i| i.exists);
-    let attached = image.is_some_and(|i| i.attached);
-    let on_letter = image.is_some_and(|i| i.letters.to_ascii_uppercase().contains(letter));
-    let mounted = attached && on_letter && vol.is_some();
+    // The Storage cmdlets failed (no admin rights, say): when the VHDX is
+    // there and its letter is mounted, take it as attached rather than
+    // crying "not attached" on every start.
+    let unknown = image.is_some_and(|i| !i.error.trim().is_empty());
+    let (attached, mounted) = if unknown {
+        let up = vhdx_found && vol.is_some();
+        (up, up)
+    } else {
+        let attached = image.is_some_and(|i| i.attached);
+        let on_letter = image.is_some_and(|i| i.letters.to_ascii_uppercase().contains(letter));
+        (attached, attached && on_letter && vol.is_some())
+    };
     let mut problems = Vec::new();
     let path = &d.spec.vhdx_path;
     if !vhdx_found {
