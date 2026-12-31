@@ -348,6 +348,27 @@ Also tell me which of them look done or unrelated to this work; don't remove the
     p
 }
 
+/// Generate plan shows: the plan can change (not an Epic or ended
+/// session, see [`can_edit`]) and the session runs Claude, whose plan
+/// tools take the proposals (`claude`).
+pub fn can_generate(plan: Option<&SessionPlan>, session_editable: bool, claude: bool) -> bool {
+    claude && can_edit(plan, session_editable)
+}
+
+/// Why Generate plan is disabled right now (its tooltip), `None` when
+/// the agent can take a message: not mid-turn (as the composer waits for
+/// a turn to end), not waiting on a question, not exited.
+pub fn generate_blocked(status: &SessionStatus) -> Option<&'static str> {
+    match status {
+        SessionStatus::Idle | SessionStatus::Standby { .. } => None,
+        SessionStatus::Starting => Some("Claude is starting: wait for it to be ready."),
+        SessionStatus::Working => Some("Claude is working: wait for its turn to end."),
+        SessionStatus::NeedsInput => Some("Claude is waiting for your answer first."),
+        SessionStatus::Exited { .. } => Some("The agent has exited: restart it first."),
+        SessionStatus::Ended => Some("The session has ended."),
+    }
+}
+
 /// The button: Generate plan for a session without issues, Update plan
 /// once it has some.
 pub fn generate_label(has_issues: bool) -> &'static str {
@@ -790,6 +811,36 @@ mod tests {
         assert!(update.starts_with(&fresh[..fresh.find(" When you're done").unwrap()]));
         assert_eq!(generate_label(false), "Generate plan");
         assert_eq!(generate_label(true), "Update plan");
+    }
+
+    #[test]
+    fn generate_plan_waits_for_the_turn_and_skips_epic_and_ended_sessions() {
+        let solo = plan(vec![]);
+        assert!(can_generate(Some(&solo), true, true));
+        // Not Claude: no plan tools to propose with.
+        assert!(!can_generate(Some(&solo), true, false));
+        assert!(!can_generate(Some(&epic_plan()), true, true));
+        // Ended (or not a code session), or the plan not read yet.
+        assert!(!can_generate(Some(&solo), false, true));
+        assert!(!can_generate(None, true, true));
+        assert_eq!(generate_blocked(&SessionStatus::Idle), None);
+        assert_eq!(
+            generate_blocked(&SessionStatus::Standby { shells: 1 }),
+            None
+        );
+        for busy in [
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::NeedsInput,
+            SessionStatus::Exited { code: Some(1) },
+            SessionStatus::Ended,
+        ] {
+            assert!(generate_blocked(&busy).is_some(), "{busy:?}");
+        }
+        assert_eq!(
+            generate_blocked(&SessionStatus::Working),
+            Some("Claude is working: wait for its turn to end.")
+        );
     }
 
     fn new_kind() -> PlanProposalKind {

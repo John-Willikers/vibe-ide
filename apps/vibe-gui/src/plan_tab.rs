@@ -52,7 +52,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName as Lucide;
 use vibe_proto::{
     ClientMsg, IssueList, PlanIssue, PlanProposal, PlanProposalKind, PlanTask, ServerMsg,
-    SessionInfo, SessionPlan,
+    SessionInfo, SessionPlan, SessionStatus,
 };
 
 use crate::backend::{Backend, error_text};
@@ -132,6 +132,8 @@ pub struct PlanTabView {
     generating: bool,
     /// Why the last Generate plan didn't go out.
     generate_error: Option<SharedString>,
+    /// The session's status as last told (`None`: not told, previews).
+    status: Option<SessionStatus>,
 }
 
 impl PlanTabView {
@@ -165,6 +167,7 @@ impl PlanTabView {
             claude: false,
             generating: false,
             generate_error: None,
+            status: None,
         };
         me.fetch(false, cx);
         me
@@ -177,6 +180,16 @@ impl PlanTabView {
     /// The session as last known (whether it may change its issues).
     pub fn set_session(&mut self, s: &SessionInfo, cx: &mut Context<Self>) {
         self.set_editable(rules::session_editable(s), cx);
+        self.set_status(s.status.clone(), cx);
+    }
+
+    /// The session's status: Generate plan waits for the agent's turn to
+    /// end ([`rules::generate_blocked`]).
+    pub fn set_status(&mut self, status: SessionStatus, cx: &mut Context<Self>) {
+        if self.status.as_ref() != Some(&status) {
+            self.status = Some(status);
+            cx.notify();
+        }
     }
 
     /// The session may change its issues (previews; see
@@ -592,13 +605,18 @@ impl PlanTabView {
 
     /// Generate plan / Update plan shows.
     fn can_generate(&self) -> bool {
-        self.claude && self.can_edit()
+        rules::can_generate(self.plan.as_ref(), self.session_editable, self.claude)
+    }
+
+    /// Why Generate plan is disabled now (the agent is mid-turn...).
+    fn generate_blocked(&self) -> Option<&'static str> {
+        self.status.as_ref().and_then(rules::generate_blocked)
     }
 
     /// Generate plan / Update plan: the workspace sends the prompt to the
     /// agent and shows it working.
     fn generate(&mut self, cx: &mut Context<Self>) {
-        if !self.can_generate() || self.generating {
+        if !self.can_generate() || self.generating || self.generate_blocked().is_some() {
             return;
         }
         let update = self.plan.as_ref().is_some_and(|p| !p.items.is_empty());
@@ -622,7 +640,10 @@ impl PlanTabView {
             .icon(Icon::new(Lucide::Sparkles))
             .label(rules::generate_label(update))
             .loading(self.generating)
-            .tooltip(if update {
+            .disabled(self.generating || self.generate_blocked().is_some())
+            .tooltip(if let Some(why) = self.generate_blocked() {
+                why
+            } else if update {
                 "Ask Claude which issues this work is about, and which look done: you accept its proposals"
             } else {
                 "Ask Claude to propose the issues this work is about, existing and new: you accept them"
