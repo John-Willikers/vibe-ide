@@ -35,8 +35,13 @@
 //! ([`IssueStage`]: the coordinator sets `Building` and `Merged`). That is
 //! session state, not GitHub's (a sub-issue closes only when the session
 //! is merged), kept in [`STAGES_FILE`] until the session ends.
+//!
+//! The issues a session's agent suggests for its plan
+//! ([`PlanProposal`]: one to file, or one already on GitHub) wait for the
+//! user's OK in [`PROPOSALS_FILE`] until accepted, discarded or the
+//! session ends.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -45,7 +50,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use vibe_connect::issues::RemoteIssue;
 use vibe_plan::checklist::{self, Item, List};
-use vibe_proto::{IssueStage, PlanIssue, PlanTask, PlanTaskRef, SessionInfo, SessionPlan};
+use vibe_proto::{
+    IssueStage, PlanIssue, PlanProposal, PlanProposalKind, PlanTask, PlanTaskRef, SessionInfo,
+    SessionPlan,
+};
 
 use crate::server::Push;
 
@@ -57,6 +65,11 @@ pub(crate) const IDLE_EVERY: Duration = Duration::from_secs(15 * 60);
 pub(crate) const STAGES_FILE: &str = "session-stages.json";
 /// The tasks each session ticked, in the state dir.
 pub(crate) const TICKS_FILE: &str = "session-ticks.json";
+/// The issues proposed for each session's plan, in the state dir.
+pub(crate) const PROPOSALS_FILE: &str = "session-proposals.json";
+/// The labels a proposed new issue gets when it was given none (the
+/// planner's default).
+pub(crate) const DEFAULT_LABELS: &[&str] = &["enhancement"];
 /// Waits between attempts to write a change to GitHub; then it is
 /// dropped.
 pub(crate) const RETRY: [Duration; 6] = [
@@ -91,6 +104,9 @@ pub(crate) struct SessionPlans {
     store: Option<PathBuf>,
     /// Where [`Inner::ticks`] is saved: [`TICKS_FILE`] next to `store`.
     ticks_file: Option<PathBuf>,
+    /// Where [`Inner::proposals`] is saved: [`PROPOSALS_FILE`] next to
+    /// `store`.
+    proposals_file: Option<PathBuf>,
     inner: Mutex<Inner>,
 }
 
@@ -102,6 +118,10 @@ struct Inner {
     epics: BTreeMap<String, Epic>,
     /// The tasks each session ticked, by session id.
     ticks: HashMap<String, Vec<Tick>>,
+    /// The issues proposed for each session's plan, oldest first.
+    proposals: BTreeMap<String, Vec<PlanProposal>>,
+    /// `(session id, proposal id)` of the proposals being accepted.
+    accepting: HashSet<(String, String)>,
 }
 
 /// A task a session ticked.
@@ -220,6 +240,12 @@ impl SessionPlans {
             .and_then(|f| std::fs::read(f).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let proposals_file = store.as_ref().map(|p| p.with_file_name(PROPOSALS_FILE));
+        let proposals = proposals_file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Arc::new(Self {
             gh,
             updates,
@@ -227,9 +253,11 @@ impl SessionPlans {
             every: (ACTIVE_EVERY, IDLE_EVERY),
             store,
             ticks_file,
+            proposals_file,
             inner: Mutex::new(Inner {
                 epics,
                 ticks,
+                proposals,
                 ..Inner::default()
             }),
         })
@@ -252,6 +280,20 @@ impl SessionPlans {
     /// none of the list is known). Ticks made on a removed issue stay its
     /// ticks, so [`undo_ticks`](Self::undo_ticks) still undoes them.
     pub(crate) fn issues_changed(self: &Arc<Self>, s: &SessionRef) -> SessionPlan {
+        {
+            // A proposed issue added another way is no longer a proposal.
+            let mut inner = self.lock();
+            if let Some(list) = inner.proposals.get_mut(&s.id) {
+                let n = list.len();
+                list.retain(|p| {
+                    !matches!(p.kind, PlanProposalKind::Existing { number, .. }
+                        if s.issues.contains(&number))
+                });
+                if list.len() != n {
+                    self.save_proposals(&inner);
+                }
+            }
+        }
         self.get_with(s, false, true)
     }
 
@@ -757,6 +799,7 @@ impl SessionPlans {
             return empty(session_id);
         };
         let mut plan = build(session_id, t, &inner.issues, inner.epics.get(session_id));
+        plan.proposals = inner.proposals.get(session_id).cloned().unwrap_or_default();
         let t = inner.sessions.get_mut(session_id).expect("just read");
         let changed = match &t.last {
             Some(last) => {
@@ -764,6 +807,7 @@ impl SessionPlans {
                     || last.error != plan.error
                     || last.epic != plan.epic
                     || last.reading != plan.reading
+                    || last.proposals != plan.proposals
             }
             None => true,
         };
@@ -779,10 +823,14 @@ impl SessionPlans {
         plan
     }
 
-    /// Stop tracking a session (it ended), and its ticks.
+    /// Stop tracking a session (it ended), and its ticks and proposals.
     pub(crate) fn forget(&self, session_id: &str) {
         let mut inner = self.lock();
         inner.sessions.remove(session_id);
+        inner.accepting.retain(|(s, _)| s != session_id);
+        if inner.proposals.remove(session_id).is_some() {
+            self.save_proposals(&inner);
+        }
         if inner.ticks.remove(session_id).is_some() {
             self.save_ticks(&inner);
         }
@@ -841,6 +889,115 @@ impl SessionPlans {
         Ok(self.publish(&mut inner, &s.id, true))
     }
 
+    /// Propose an issue for the session's plan (see
+    /// [`vibe_proto::ClientMsg::ProposePlanIssue`]): kept, and pushed with
+    /// the plan. A new issue without labels gets [`DEFAULT_LABELS`]; an
+    /// existing one is checked on GitHub (its title is kept with it).
+    /// `Err` says why it was refused.
+    pub(crate) fn propose(
+        self: &Arc<Self>,
+        s: &SessionRef,
+        kind: PlanProposalKind,
+        reason: Option<String>,
+    ) -> Result<SessionPlan, String> {
+        if self.is_epic(&s.id) {
+            return Err("An Epic session's issues can't change.".into());
+        }
+        let kind = match kind {
+            PlanProposalKind::New {
+                title,
+                body,
+                labels,
+            } => {
+                let (title, body, labels) = new_issue(&title, &body, &labels)?;
+                PlanProposalKind::New {
+                    title,
+                    body,
+                    labels,
+                }
+            }
+            PlanProposalKind::Existing { number, .. } => {
+                if s.issues.contains(&number) {
+                    return Err(format!("#{number} is already in the plan."));
+                }
+                self.check_issues(&s.project_id, &[number])?;
+                let title = self
+                    .lock()
+                    .issues
+                    .get(&(s.project_id.clone(), number))
+                    .map(|i| i.remote.title.clone())
+                    .unwrap_or_default();
+                PlanProposalKind::Existing { number, title }
+            }
+        };
+        let reason = reason
+            .map(|r| checklist::one_line(&r))
+            .filter(|r| !r.is_empty());
+        // Tracked, so the plan pushed below is the session's.
+        self.get(s, false);
+        let mut inner = self.lock();
+        let list = inner.proposals.entry(s.id.clone()).or_default();
+        if let Some(twin) = list.iter().find(|p| same_proposal(&p.kind, &kind)) {
+            return Err(match &twin.kind {
+                PlanProposalKind::Existing { number, .. } => {
+                    format!("#{number} is already proposed, waiting for the user.")
+                }
+                PlanProposalKind::New { title, .. } => {
+                    format!("\"{title}\" is already proposed, waiting for the user.")
+                }
+            });
+        }
+        let id = loop {
+            let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+            if !list.iter().any(|p| p.id == id) {
+                break id;
+            }
+        };
+        list.push(PlanProposal {
+            id,
+            kind,
+            reason,
+            error: None,
+        });
+        self.save_proposals(&inner);
+        Ok(self.publish(&mut inner, &s.id, true))
+    }
+
+    /// Drop a proposal; the plan, pushed. `None` when there's no such
+    /// proposal.
+    pub(crate) fn discard(self: &Arc<Self>, s: &SessionRef, id: &str) -> Option<SessionPlan> {
+        self.get(s, false);
+        let mut inner = self.lock();
+        let list = inner.proposals.get_mut(&s.id)?;
+        let at = list.iter().position(|p| p.id == id)?;
+        list.remove(at);
+        if list.is_empty() {
+            inner.proposals.remove(&s.id);
+        }
+        self.save_proposals(&inner);
+        Some(self.publish(&mut inner, &s.id, true))
+    }
+
+    /// The session's proposal `id`, if it has one.
+    pub(crate) fn proposal(&self, session_id: &str, id: &str) -> Option<PlanProposal> {
+        self.lock()
+            .proposals
+            .get(session_id)?
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }
+
+    fn save_proposals(&self, inner: &Inner) {
+        let Some(path) = &self.proposals_file else {
+            return;
+        };
+        let json = serde_json::to_vec_pretty(&inner.proposals).expect("plain data");
+        if let Err(e) = vibe_config::edit::write_atomic(path, &json) {
+            eprintln!("vibed: saving {}: {e}", path.display());
+        }
+    }
+
     /// Write the Epic sessions' stages to [`Self::store`] (errors logged).
     fn save(&self, inner: &Inner) {
         let Some(path) = &self.store else { return };
@@ -881,6 +1038,43 @@ fn is_done(body: &str, op: &Op) -> bool {
                 .is_some_and(|i| i.done)
         }
         Op::Add { text, .. } => parsed.found.iter().any(|i| &i.text == text && i.done),
+    }
+}
+
+/// A new issue's title, body and labels, tidied: the title on one line,
+/// [`DEFAULT_LABELS`] when there are none. `Err` when the title is empty.
+pub(crate) fn new_issue(
+    title: &str,
+    body: &str,
+    labels: &[String],
+) -> Result<(String, String, Vec<String>), String> {
+    let title = checklist::one_line(title);
+    if title.is_empty() {
+        return Err("The issue's title is empty.".into());
+    }
+    let mut tidy: Vec<String> = Vec::new();
+    for l in labels.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        if !tidy.iter().any(|t| t == l) {
+            tidy.push(l.to_string());
+        }
+    }
+    if tidy.is_empty() {
+        tidy = DEFAULT_LABELS.iter().map(|l| l.to_string()).collect();
+    }
+    Ok((title, body.trim().to_string(), tidy))
+}
+
+/// Two proposals that add the same issue (new ones: the same title).
+fn same_proposal(a: &PlanProposalKind, b: &PlanProposalKind) -> bool {
+    match (a, b) {
+        (
+            PlanProposalKind::Existing { number: x, .. },
+            PlanProposalKind::Existing { number: y, .. },
+        ) => x == y,
+        (PlanProposalKind::New { title: x, .. }, PlanProposalKind::New { title: y, .. }) => {
+            x.eq_ignore_ascii_case(y)
+        }
+        _ => false,
     }
 }
 
@@ -1820,5 +2014,104 @@ esac
         assert_eq!(p.ticks_of("s1"), 1);
         let (n, _) = p.undo_ticks("s1");
         assert_eq!(n, 1);
+    }
+
+    fn new_kind(title: &str, labels: &[&str]) -> PlanProposalKind {
+        PlanProposalKind::New {
+            title: title.into(),
+            body: "## Why\nx\n\n## Tasks\n- [ ] a\n".into(),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    fn existing(number: u64) -> PlanProposalKind {
+        PlanProposalKind::Existing {
+            number,
+            title: String::new(),
+        }
+    }
+
+    #[test]
+    fn proposals_are_pushed_kept_and_forgotten_with_the_session() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Dark mode", None, BODY);
+        fake.issue(45, "Old one", None, "- [ ] x");
+        let (p, mut rx) = kept(&fake);
+        let s = session(&[12]);
+        let first = p.get(&s, false);
+        assert!(first.proposals.is_empty());
+
+        // A new issue: tidied, default labels, pushed.
+        let plan = p
+            .propose(
+                &s,
+                new_kind(" Split\nthe parser ", &[]),
+                Some("It grew\n".into()),
+            )
+            .unwrap();
+        assert_eq!(plan.proposals.len(), 1);
+        let new = &plan.proposals[0];
+        assert_eq!(
+            new.kind,
+            PlanProposalKind::New {
+                title: "Split the parser".into(),
+                body: "## Why\nx\n\n## Tasks\n- [ ] a".into(),
+                labels: vec!["enhancement".into()],
+            }
+        );
+        assert_eq!(new.reason.as_deref(), Some("It grew"));
+        assert!(plan.updated_at >= first.updated_at);
+        pushed(&mut rx, |p| p.proposals.len() == 1);
+        // An existing issue: checked, its title kept.
+        let plan = p.propose(&s, existing(45), None).unwrap();
+        assert_eq!(
+            plan.proposals[1].kind,
+            PlanProposalKind::Existing {
+                number: 45,
+                title: "Old one".into()
+            }
+        );
+        pushed(&mut rx, |p| p.proposals.len() == 2);
+
+        // Refused: twice the same, in the plan already, no such issue,
+        // no title.
+        let e = p.propose(&s, existing(45), None).unwrap_err();
+        assert!(e.contains("#45 is already proposed"), "{e}");
+        let e = p
+            .propose(&s, new_kind("split the PARSER", &["bug"]), None)
+            .unwrap_err();
+        assert!(e.contains("already proposed"), "{e}");
+        let e = p.propose(&s, existing(12), None).unwrap_err();
+        assert!(e.contains("already in the plan"), "{e}");
+        let e = p.propose(&s, existing(99), None).unwrap_err();
+        assert!(e.contains("#99 isn't an issue on o/r"), "{e}");
+        let e = p.propose(&s, new_kind(" ", &[]), None).unwrap_err();
+        assert!(e.contains("title is empty"), "{e}");
+        p.mark_epic("e");
+        let e = p
+            .propose(&named("e", &[12]), existing(45), None)
+            .unwrap_err();
+        assert!(e.contains("Epic"), "{e}");
+        assert_eq!(p.get(&s, false).proposals.len(), 2);
+
+        // Kept across a restart.
+        let (p, mut rx) = kept(&fake);
+        let plan = p.get(&s, false);
+        assert_eq!(plan.proposals.len(), 2);
+        let (a, b) = (plan.proposals[0].id.clone(), plan.proposals[1].id.clone());
+        assert_eq!(p.proposal("s1", &b).unwrap().id, b);
+        assert!(p.discard(&s, "nope").is_none());
+        let plan = p.discard(&s, &a).unwrap();
+        assert_eq!(plan.proposals.len(), 1);
+        pushed(&mut rx, |p| p.proposals.len() == 1);
+        // Adding a proposed issue another way drops its proposal.
+        let plan = p.issues_changed(&session(&[12, 45]));
+        assert!(plan.proposals.is_empty());
+
+        // Forgotten when the session ends.
+        p.propose(&s, existing(45), None).unwrap();
+        p.forget("s1");
+        let (p, _rx) = kept(&fake);
+        assert!(p.get(&s, false).proposals.is_empty());
     }
 }
