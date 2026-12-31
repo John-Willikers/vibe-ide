@@ -111,6 +111,38 @@ fn parses_the_probe_output() {
     assert!(parse_status("Get-ScheduledTask : Access denied").is_err());
 }
 
+/// Windows PowerShell 5.1's own JSON: `'` as `\u0027`, `\` doubled, a
+/// never-run task's result, an empty image list entry for a VHDX on a
+/// drive that's gone.
+const PS51_OUTPUT: &str = r#"{"tasks":[{"path":"\\Vibe\\","name":"Attach Dev Drive X","description":"Made by Vibe IDE: attaches the Dev Drive E:\\Bob\u0027s.vhdx as X: at startup and logon, retrying while its disk comes up. Log: %ProgramData%\\Vibe\\devdrive-X.log. [vibe-devdrive-task v2]","arguments":"-NoProfile","state":"Ready","last_run":"","last_result":267011}],"images":[{"path":"E:\\Bob\u0027s.vhdx","exists":false,"attached":false,"letters":""}],"volumes":[{"letter":"C","filesystem":"NTFS","health":"Healthy","operational":"OK"}]}
+"#;
+
+#[test]
+fn parses_windows_powershell_json() {
+    let p = parse_status(PS51_OUTPUT).unwrap();
+    assert_eq!(p.images[0].path, "E:\\Bob's.vhdx");
+    assert_eq!(p.tasks[0].last_result, Some(0x41303));
+    // The task's arguments aren't a re-attach script, so only the
+    // remembered drive is known; its VHDX's drive is gone.
+    let r = report(
+        vec![KnownDrive {
+            spec: spec("E:\\Bob's.vhdx", 'X'),
+            task: "\\Vibe\\Attach Dev Drive X".into(),
+            discovered: false,
+        }],
+        &p,
+        &|_| None,
+    );
+    assert_eq!(r.drives.len(), 1);
+    let x = &r.drives[0];
+    assert!(!x.vhdx_found && !x.attached && !x.mounted);
+    let t = x.task.as_ref().unwrap();
+    assert_eq!((t.version, t.last_run.as_deref()), (2, None));
+    // A task that never ran isn't a failure; the missing VHDX is.
+    assert_eq!(x.fixes(), [DevDriveAction::Reattach]);
+    assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
+}
+
 #[test]
 fn report_finds_old_drives_from_their_tasks() {
     let probe = parse_status(&fixture()).unwrap();

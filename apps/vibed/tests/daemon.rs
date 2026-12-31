@@ -1078,6 +1078,35 @@ async fn create_dev_drive_is_refused_elsewhere() {
     d.shutdown().await;
 }
 
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn dev_drive_status_says_not_windows_and_actions_are_refused_elsewhere() {
+    let d = Daemon::start().await;
+    let (c, _ev) = d.client().await;
+    let r = c.request(ClientMsg::DevDriveStatus).await.unwrap();
+    let ServerMsg::DevDriveStatus(report) = r else {
+        panic!("{r:?}")
+    };
+    assert!(!report.windows);
+    assert!(report.drives.is_empty());
+    for action in [
+        vibe_proto::DevDriveAction::Reattach,
+        vibe_proto::DevDriveAction::ScanFix,
+        vibe_proto::DevDriveAction::UpdateTask,
+    ] {
+        let r = c
+            .request(ClientMsg::DevDriveAction {
+                vhdx_path: "E:\\VibeDevDrive.vhdx".into(),
+                action,
+            })
+            .await;
+        assert_eq!(server_code(r), ErrorCode::InvalidRequest);
+    }
+    // The connection is still fine.
+    assert!(c.request(ClientMsg::DevDriveStatus).await.is_ok());
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn set_projects_root_writes_the_config_and_keeps_projects_listed() {
     let d = Daemon::start().await;
