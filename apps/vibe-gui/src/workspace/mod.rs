@@ -31,6 +31,7 @@ mod dialogs;
 mod editor;
 mod explorer;
 mod follow;
+mod lost;
 mod merge;
 mod planner;
 mod sessions;
@@ -149,6 +150,8 @@ pub struct Workspace {
     /// This project's ended sessions, newest first.
     archived: Vec<ArchivedSession>,
     archived_open: bool,
+    /// Sessions the Recover sessions dialog would list (the hint).
+    lost_sessions: usize,
     /// What the GUI saw of each session's changed files (for the file
     /// tab order); dropped when the session ends.
     file_tabs: HashMap<String, FileTabs>,
@@ -289,6 +292,7 @@ impl Workspace {
             known_prs: HashMap::new(),
             archived: Vec::new(),
             archived_open: false,
+            lost_sessions: 0,
             file_tabs: HashMap::new(),
             file_tabs_scroll: gpui::ScrollHandle::new(),
             file_tabs_menu: false,
@@ -310,6 +314,7 @@ impl Workspace {
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
+        ws.load_lost(cx);
         ws.ensure_explorer(cx);
         ws.actions.update(cx, |a, cx| a.start(cx));
         ws
@@ -362,6 +367,7 @@ impl Workspace {
         if reconnected {
             self.load_sessions(cx);
             self.load_archived(cx);
+            self.load_lost(cx);
             // Pushes that raced the reconnect (e.g. a session created just
             // before it) are picked up by a second listing once it settles.
             let token = self.generation.current();

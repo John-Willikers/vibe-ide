@@ -130,6 +130,19 @@ pub trait GitBackend: Send + Sync {
     /// Where `branch` is checked out (a linked worktree or the main
     /// checkout), if anywhere.
     fn branch_worktree(&self, repo: &Path, branch: &str) -> Result<Option<PathBuf>>;
+    /// Every worktree registered in `repo` (`git worktree list
+    /// --porcelain`), the main checkout first.
+    fn list_worktrees(&self, repo: &Path) -> Result<Vec<WorktreeEntry>>;
+    /// `git worktree repair`, then `git worktree repair <worktree_path>`,
+    /// run in `repo`: mends the links between the repository and a
+    /// worktree folder (its `.git` file and the `worktrees/<name>/gitdir`
+    /// entry). Fine when the second fails but the first made the folder a
+    /// working worktree again.
+    fn repair_worktree(&self, repo: &Path, worktree_path: &Path) -> Result<()>;
+    /// New worktree at absolute `worktree_path` on the existing local
+    /// `branch` (`git worktree add <path> <branch>`). Parent directories
+    /// are created.
+    fn checkout_worktree(&self, repo: &Path, worktree_path: &Path, branch: &str) -> Result<()>;
     /// Remove a worktree, prune stale worktree metadata, then optionally
     /// delete its branch (`-D` if `force`, else `-d`). Without `force`, an
     /// unmerged branch is refused up front ([`GitError::BranchNotMerged`])
@@ -300,6 +313,40 @@ pub trait GitBackend: Send + Sync {
         local_prefix: &str,
         timeout: Duration,
     ) -> Result<()>;
+}
+
+/// One entry of `git worktree list --porcelain`, see
+/// [`GitBackend::list_worktrees`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntry {
+    pub path: PathBuf,
+    /// The checked-out branch (without `refs/heads/`), `None` when
+    /// detached or bare.
+    pub branch: Option<String>,
+    /// Git can't find the folder (or its `gitdir` link): `git worktree
+    /// prune` would drop it.
+    pub prunable: bool,
+}
+
+/// Parse `git worktree list --porcelain -z` output.
+pub fn parse_worktree_list(out: &[u8]) -> Vec<WorktreeEntry> {
+    let mut entries: Vec<WorktreeEntry> = Vec::new();
+    for field in split_z(out) {
+        if let Some(p) = field.strip_prefix("worktree ") {
+            entries.push(WorktreeEntry {
+                path: PathBuf::from(p),
+                branch: None,
+                prunable: false,
+            });
+        } else if let Some(e) = entries.last_mut() {
+            if let Some(b) = field.strip_prefix("branch ") {
+                e.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            } else if field == "prunable" || field.starts_with("prunable ") {
+                e.prunable = true;
+            }
+        }
+    }
+    entries
 }
 
 /// A file's contents at some revision, see [`GitBackend::file_at_limited`].
@@ -1050,6 +1097,52 @@ impl GitBackend for CliGit {
             }
         }
         Ok(None)
+    }
+
+    fn list_worktrees(&self, repo: &Path) -> Result<Vec<WorktreeEntry>> {
+        let out = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+        Ok(parse_worktree_list(&out))
+    }
+
+    fn repair_worktree(&self, repo: &Path, worktree_path: &Path) -> Result<()> {
+        if !worktree_path.is_absolute() {
+            return Err(GitError::RelativePath(worktree_path.to_path_buf()));
+        }
+        // Without a path it rewrites the `.git` file of every worktree the
+        // repository knows (a broken one can't name its repository); with
+        // it, the repository's entry for a folder that moved.
+        let all = run(repo, &["worktree", "repair"]);
+        let args: [&OsStr; 3] = [
+            "worktree".as_ref(),
+            "repair".as_ref(),
+            worktree_path.as_os_str(),
+        ];
+        match run(repo, &args) {
+            Ok(_) => Ok(()),
+            Err(_) if all.is_ok() && self.is_repo(worktree_path) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn checkout_worktree(&self, repo: &Path, worktree_path: &Path, branch: &str) -> Result<()> {
+        if !worktree_path.is_absolute() {
+            return Err(GitError::RelativePath(worktree_path.to_path_buf()));
+        }
+        check_ref(branch)?;
+        if !branch_exists(repo, branch)? {
+            return Err(GitError::InvalidRef(branch.to_string()));
+        }
+        if let Some(parent) = worktree_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let args: [&OsStr; 5] = [
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "-q".as_ref(),
+            worktree_path.as_os_str(),
+            branch.as_ref(),
+        ];
+        run(repo, &args).map(drop)
     }
 
     fn remove_worktree(

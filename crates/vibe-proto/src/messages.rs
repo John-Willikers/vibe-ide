@@ -1224,6 +1224,26 @@ pub enum ClientMsg {
     RepairRepo {
         project_id: String,
     },
+    // ---- Lost sessions (protocol 62) ----
+    /// Sessions of `project_id` that are no longer in the daemon's list
+    /// (nor its archive) but can be brought back: a worktree folder named
+    /// by a session id under the project's worktree roots, a registered
+    /// git worktree there or on a `vibe/*` branch, or a Claude transcript
+    /// of such a worktree. Replies [`ServerMsg::LostSessions`].
+    FindLostSessions {
+        project_id: String,
+    },
+    /// Bring lost session `id` of `project_id` back (one of
+    /// [`ServerMsg::LostSessions`]): its worktree adopted (repaired with
+    /// `git worktree repair` when its links are broken), re-created on its
+    /// branch when the folder is gone, or made on a new branch from the
+    /// default branch when only the transcript is left. Listed as exited:
+    /// `RestartSession` resumes its conversation. Replies
+    /// [`ServerMsg::SessionCreated`]; `NotFound` when it isn't lost.
+    RecoverSession {
+        project_id: String,
+        id: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1662,6 +1682,12 @@ pub enum ServerMsg {
     RepoHealth(Box<crate::RepoHealth>),
     /// Reply to [`ClientMsg::RepairRepo`] (protocol 62).
     RepoRepaired(Box<crate::RepoRepair>),
+    /// Reply to [`ClientMsg::FindLostSessions`] (protocol 62), most
+    /// recently active first.
+    LostSessions {
+        project_id: String,
+        sessions: Vec<LostSession>,
+    },
 }
 
 /// A finished [`ClientMsg::MoveProject`].
@@ -4239,6 +4265,33 @@ pub struct PrStatus {
     pub state: PrState,
     pub mergeable: PrMergeable,
     pub checks: Vec<PrCheck>,
+}
+
+/// A session the daemon lost track of that can be recovered, see
+/// [`ClientMsg::FindLostSessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostSession {
+    /// The session id (also the Claude conversation's).
+    pub id: String,
+    /// Its worktree folder, `None` when it is gone.
+    pub worktree_path: Option<String>,
+    /// Its branch, `None` when there is none any more (only the transcript
+    /// is left).
+    pub branch: Option<String>,
+    /// Commits on `branch` not pushed (not on its upstream, or not on the
+    /// project's default branch when it has none).
+    pub unpushed: u32,
+    /// Unix seconds of its last activity (the transcript's last write,
+    /// else the worktree folder's).
+    pub last_active: Option<i64>,
+    /// The first prompt of its conversation, as a title guess.
+    pub title: Option<String>,
+    /// Its Claude transcript exists: recovering it resumes the
+    /// conversation.
+    pub has_transcript: bool,
+    /// `git worktree list` reports its worktree as prunable or its links
+    /// broken: recovering runs `git worktree repair` first.
+    pub needs_repair: bool,
 }
 
 /// A session that was ended, as kept in the daemon's archive.

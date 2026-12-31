@@ -47,6 +47,9 @@ use crate::tools::{RUN_PREFIX, ToolTerminals, is_run_id, is_tool_id};
 
 pub use crate::pty::{Attachment, BROADCAST_CAPACITY, Chunk};
 
+mod lost;
+pub use lost::claude_project_dir_name;
+
 const SESSIONS_FILE: &str = "sessions.json";
 /// Ended sessions, see [`SessionManager::archived`].
 pub const ARCHIVE_FILE: &str = "archive.json";
@@ -1454,8 +1457,10 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Start the agent again with its `resume_args`. Errors with
-    /// [`CoreError::AlreadyRunning`] if its process is alive.
+    /// Start the agent again with its `resume_args` (a Claude-hooked agent
+    /// whose transcript doesn't exist: its `args`, a fresh conversation
+    /// under the same id). Errors with [`CoreError::AlreadyRunning`] if
+    /// its process is alive.
     ///
     /// In the chat view this starts the chat process instead (it otherwise
     /// starts with the first message).
@@ -1501,7 +1506,11 @@ impl SessionManager {
         }
         let spec = self.spec_named(&r.agent)?;
         let command = self.resolve_command(&spec.command)?;
-        self.launch(&s, &spec, &command, true, None)?;
+        // A Claude conversation that was never written (stopped before its
+        // first turn, or recovered without a transcript) can't be resumed:
+        // it starts afresh under the same id.
+        let resume = spec.hooks != HookFlavor::Claude || self.conversation_exists(&r.id);
+        self.launch(&s, &spec, &command, resume, None)?;
         Ok(info(&s))
     }
 

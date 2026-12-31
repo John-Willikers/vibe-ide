@@ -963,6 +963,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::ListArchived { project_id } => {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
         }
+        ClientMsg::FindLostSessions { project_id } => ServerMsg::LostSessions {
+            sessions: sessions.find_lost(&project_id)?,
+            project_id,
+        },
+        ClientMsg::RecoverSession { project_id, id } => {
+            eprintln!("vibed: RecoverSession {id} of {project_id} (client request)");
+            let info = sessions.recover(&project_id, &id)?;
+            state.publish(&info.id);
+            ServerMsg::SessionCreated(state.with_cached_files(info))
+        }
         ClientMsg::SwitchView { session_id, view } => {
             eprintln!("vibed: SwitchView {session_id} to {view:?} (client request)");
             state.notify.view_switched(&session_id);

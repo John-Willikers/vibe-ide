@@ -930,6 +930,7 @@ impl ProjectList {
             .context_menu(move |menu, _, _| {
                 let (open_id, move_id) = (menu_id.clone(), menu_id.clone());
                 let (repair_id, repair_name) = (menu_id.clone(), menu_name.clone());
+                let recover_id = menu_id.clone();
                 let weak = weak.clone();
                 menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
@@ -946,6 +947,11 @@ impl ProjectList {
                         move |_, window, cx| {
                             crate::repo_repair::open(&repair_id, &repair_name, window, cx)
                         },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(crate::recover_sessions::ACTION_LABEL).on_click(
+                        move |_, window, cx| crate::recover_sessions::open(&recover_id, window, cx),
                     ),
                 )
             })

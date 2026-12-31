@@ -35,6 +35,7 @@ pub mod host_browser;
 pub mod hosts;
 pub mod key_setup;
 pub mod keymap;
+pub mod lost_sessions;
 pub mod merge;
 pub mod notify;
 pub mod plan;

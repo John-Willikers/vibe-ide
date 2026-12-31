@@ -163,6 +163,8 @@ commands! {
     MoveProject = "Move project to…", "General", App, "", "", true;
     /// Check the open project's repo for crash damage and repair it.
     RepairRepo = "Git: check & repair this project's repo…", "General", App, "", "", true;
+    /// The project's sessions vibed lost track of, to bring back.
+    RecoverSessions = "Recover lost sessions…", "General", App, "", "", true;
     /// Talk a bug, a feature request or feedback through with Claude and
     /// file it as an issue on the Vibe IDE repository.
     SendFeedback = "Send feedback…", "General", App, "", "", true;
