@@ -76,6 +76,8 @@ pub(crate) trait PlanGh: Send + Sync {
     fn get_issues(&self, project_id: &str, numbers: &[u64]) -> Result<Vec<RemoteIssue>, String>;
     /// Replace the issue's body.
     fn edit_body(&self, project_id: &str, number: u64, body: &str) -> Result<(), String>;
+    /// The project's repository, `owner/name` (`None` when unknown).
+    fn repo(&self, project_id: &str) -> Option<String>;
 }
 
 /// The plans of every session a client asked about.
@@ -242,6 +244,60 @@ impl SessionPlans {
     /// it changed. Waits for the read when none of them is known yet. A
     /// failed read is the plan's `error` (the last copy is kept).
     pub(crate) fn get(self: &Arc<Self>, s: &SessionRef, refresh: bool) -> SessionPlan {
+        self.get_with(s, refresh, false)
+    }
+
+    /// The session's issues changed (`s` has the new list): its plan,
+    /// pushed. Issues not known yet are read (in the background unless
+    /// none of the list is known). Ticks made on a removed issue stay its
+    /// ticks, so [`undo_ticks`](Self::undo_ticks) still undoes them.
+    pub(crate) fn issues_changed(self: &Arc<Self>, s: &SessionRef) -> SessionPlan {
+        self.get_with(s, false, true)
+    }
+
+    /// Whether `session_id` is an Epic session.
+    pub(crate) fn is_epic(&self, session_id: &str) -> bool {
+        self.lock().epics.contains_key(session_id)
+    }
+
+    /// Check `numbers` are issues of the project's GitHub repository, in
+    /// one read ("#N isn't an issue on owner/name" when not); the copies
+    /// read are kept, so a plan with them needn't read them again.
+    pub(crate) fn check_issues(&self, project_id: &str, numbers: &[u64]) -> Result<(), String> {
+        if numbers.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let read = self
+            .gh
+            .get_issues(project_id, numbers)
+            .map_err(|e| format!("Couldn't check {} on GitHub: {e}", self::numbers(numbers)))?;
+        let missing: Vec<u64> = numbers
+            .iter()
+            .copied()
+            .filter(|n| !read.iter().any(|r| r.number == *n))
+            .collect();
+        if let Some(n) = missing.first() {
+            let repo = self
+                .gh
+                .repo(project_id)
+                .unwrap_or_else(|| "the project's GitHub repository".into());
+            return Err(match missing.len() {
+                1 => format!("#{n} isn't an issue on {repo}."),
+                _ => format!("{} aren't issues on {repo}.", self::numbers(&missing)),
+            });
+        }
+        let mut inner = self.lock();
+        for r in read {
+            inner
+                .issues
+                .entry((project_id.to_string(), r.number))
+                .or_insert_with(|| IssueState::new(r, started));
+        }
+        Ok(())
+    }
+
+    fn get_with(self: &Arc<Self>, s: &SessionRef, refresh: bool, push: bool) -> SessionPlan {
         let read = {
             let mut inner = self.lock();
             let t = inner.sessions.entry(s.id.clone()).or_insert(Tracked {
@@ -286,7 +342,7 @@ impl SessionPlans {
             None => {}
         }
         let mut inner = self.lock();
-        self.publish(&mut inner, &s.id, false)
+        self.publish(&mut inner, &s.id, push)
     }
 
     /// The session's issues to read now: those not known, and those whose
@@ -1061,6 +1117,12 @@ impl PlanGh for ServerGh {
             .and_then(|gh| gh.edit_body(number, body))
             .map_err(|e| e.to_string())
     }
+
+    fn repo(&self, project_id: &str) -> Option<String> {
+        crate::issues::client_in(&self.projects, self.sessions.agent_path(), project_id)
+            .ok()
+            .map(|gh| gh.repo().to_string())
+    }
 }
 
 // The tests drive fake `gh` shell scripts.
@@ -1247,6 +1309,10 @@ esac
 
         fn edit_body(&self, _: &str, number: u64, body: &str) -> Result<(), String> {
             self.gh.edit_body(number, body).map_err(|e| e.to_string())
+        }
+
+        fn repo(&self, _: &str) -> Option<String> {
+            Some(self.gh.repo().to_string())
         }
     }
 
@@ -1717,5 +1783,40 @@ esac
         p.forget("a");
         assert_eq!(p.ticks_of("a"), 0);
         assert_eq!(kept(&fake).0.ticks_of("a"), 0);
+    }
+
+    #[test]
+    fn a_sessions_issues_change_the_plan_and_keep_its_ticks() {
+        let fake = Arc::new(Fake::new());
+        fake.issue(12, "Child", None, BODY);
+        fake.issue(13, "Other", None, "- [ ] Three\n");
+        let (p, mut rx) = kept(&fake);
+        p.get(&session(&[12]), false);
+        p.set_task(&session(&[12]), 12, &PlanTaskRef::Task(0), true)
+            .unwrap();
+        // Unknown numbers are refused, naming the repository.
+        let err = p.check_issues("p", &[13, 99]).unwrap_err();
+        assert_eq!(err, "#99 isn't an issue on o/r.");
+        let err = p.check_issues("p", &[98, 99]).unwrap_err();
+        assert_eq!(err, "#98, #99 aren't issues on o/r.");
+        // Added: checked (and so read), then pushed with it at once.
+        fake.reads();
+        p.check_issues("p", &[13]).unwrap();
+        drain(&mut rx);
+        let plan = p.issues_changed(&session(&[12, 13]));
+        assert_eq!(
+            plan.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [12, 13]
+        );
+        let pushed_plan = pushed(&mut rx, |p| p.items.len() == 2);
+        assert_eq!(pushed_plan.items[1].title, "Other");
+        assert_eq!(fake.reads().len(), 1, "13 read once, by the check");
+        // Removed: gone from the plan, its tick still the session's.
+        let plan = p.issues_changed(&session(&[13]));
+        assert_eq!(plan.items.len(), 1);
+        pushed(&mut rx, |p| p.items.len() == 1 && p.items[0].number == 13);
+        assert_eq!(p.ticks_of("s1"), 1);
+        let (n, _) = p.undo_ticks("s1");
+        assert_eq!(n, 1);
     }
 }
