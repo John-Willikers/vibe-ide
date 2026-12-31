@@ -1750,6 +1750,17 @@ impl VibeApp {
 
     /// Open the Dev Drive wizard (or bring it back to front).
     fn open_dev_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dev_drive_at(None, window, cx);
+    }
+
+    /// Open the Dev Drive dialog; with `focus` (a notice about that
+    /// drive) on the drives' status, that one first.
+    fn open_dev_drive_at(
+        &mut self,
+        focus: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.dev_drive_offered() {
             self.toast(
                 "Dev Drives are made on a Windows 11 PC running Vibe's server itself.",
@@ -1758,11 +1769,14 @@ impl VibeApp {
             );
             return;
         }
-        if self.dev_drive.is_some() {
+        if let Some((d, _)) = &self.dev_drive {
+            if let Some(l) = focus {
+                d.update(cx, |d, cx| d.show_status(l, cx));
+            }
             return;
         }
         let backend = self.backend.clone();
-        let view = cx.new(|cx| DevDriveDialog::new(backend, window, cx));
+        let view = cx.new(|cx| DevDriveDialog::new(backend, focus, window, cx));
         let sub = cx.subscribe_in(
             &view,
             window,
@@ -1937,6 +1951,7 @@ impl VibeApp {
         }
         match target(n) {
             Link::Url(url) => cx.open_url(&url),
+            Link::DevDrive(letter) => self.open_dev_drive_at(Some(letter), window, cx),
             Link::Session(id) => {
                 if let Some(p) = n.project_id.clone() {
                     self.show_project(p, Some(id), window, cx);

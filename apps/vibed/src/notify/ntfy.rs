@@ -90,6 +90,7 @@ pub(crate) fn kind_tag(kind: NotifyKind) -> &'static str {
         NotifyKind::SessionInput => "question",
         NotifyKind::ActionsRunFinished => "gear",
         NotifyKind::ScheduleRun => "alarm_clock",
+        NotifyKind::DevDrive => "floppy_disk",
     }
 }
 
@@ -152,6 +153,7 @@ fn kind_label(kind: NotifyKind) -> String {
         NotifyKind::SessionInput => "Needs your input",
         NotifyKind::ActionsRunFinished => "Actions run finished",
         NotifyKind::ScheduleRun => "Schedule ran",
+        NotifyKind::DevDrive => "Dev Drive",
     }
     .to_string()
 }

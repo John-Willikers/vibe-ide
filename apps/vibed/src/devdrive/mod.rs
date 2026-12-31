@@ -17,13 +17,17 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use vibe_proto::{
     DEV_DRIVE_DEFAULT_LABEL, DEV_DRIVE_MAX_GB, DEV_DRIVE_MIN_GB, DevDriveCheck, DevDriveCreated,
-    DevDrivePreflight, DevDriveSpec, DevDriveVolume, ErrorCode,
+    DevDrivePreflight, DevDriveReport, DevDriveSpec, DevDriveVolume, ErrorCode,
 };
 
 use crate::server::State;
 
+mod actions;
 mod create;
+mod known;
 mod script;
+mod status;
+pub(crate) mod watch;
 #[cfg(windows)]
 mod windows;
 
@@ -549,7 +553,12 @@ pub(crate) fn create(
             eprintln!("vibed: dev drive: {line}");
             on_line(line);
         };
-        create::run_script(&spec, dir.path(), &windows::elevated, &mut logged)
+        let made = create::run_script(&spec, dir.path(), &windows::elevated, &mut logged)?;
+        // Remembered for the status check; the drive is made either way.
+        if let Err(e) = known::remember(&state.config.state_dir, &made) {
+            eprintln!("vibed: dev drive: could not remember {}: {e}", made.root);
+        }
+        Ok(made)
     }
     #[cfg(not(windows))]
     {
@@ -557,6 +566,85 @@ pub(crate) fn create(
         Err((
             ErrorCode::InvalidRequest,
             "Dev Drives can only be made when Vibe's server runs on Windows 11.".into(),
+        ))
+    }
+}
+
+/// `DevDriveStatus`: the remembered drives and the tasks' ones, probed.
+pub(crate) fn status(state: &State) -> Result<DevDriveReport, Fail> {
+    status_in(&state.config.state_dir)
+}
+
+/// [`status`] for the drives remembered in `state_dir`.
+pub(crate) fn status_in(state_dir: &Path) -> Result<DevDriveReport, Fail> {
+    #[cfg(windows)]
+    {
+        let remembered = known::load(state_dir);
+        let probe = windows::status_probe(&remembered).map_err(|e| (ErrorCode::Io, e))?;
+        let dir = windows::task_log_dir();
+        let log = |letter: char| {
+            std::fs::read(dir.join(script::task_log_name(letter)))
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        Ok(status::report(remembered, &probe, &log))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state_dir;
+        Ok(status::not_windows())
+    }
+}
+
+/// `DevDriveAction`: run `action` on the drive whose VHDX is `vhdx_path`
+/// (elevated, one UAC prompt), handing its progress lines to `on_line`,
+/// then check the drives again.
+pub(crate) fn action(
+    state: &State,
+    vhdx_path: &str,
+    action: vibe_proto::DevDriveAction,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<vibe_proto::DevDriveActionDone, Fail> {
+    #[cfg(windows)]
+    {
+        let state_dir = &state.config.state_dir;
+        let _one = create::OneAtATime::take()?;
+        let remembered = known::load(state_dir);
+        let probe = windows::status_probe(&remembered).map_err(|e| (ErrorCode::Io, e))?;
+        let drive = status::drives(remembered, &probe)
+            .into_iter()
+            .find(|d| d.same_vhdx(vhdx_path))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::NotFound,
+                    format!("{vhdx_path} isn't a Dev Drive Vibe made."),
+                )
+            })?;
+        let dir = tempfile::Builder::new()
+            .prefix("vibe-devdrive-")
+            .tempdir()
+            .map_err(|e| (ErrorCode::Io, format!("could not make a temp folder: {e}")))?;
+        let mut logged = |line: &str| {
+            eprintln!("vibed: dev drive {}: {line}", drive.spec.letter);
+            on_line(line);
+        };
+        let log = actions::run_action(&drive, action, dir.path(), &windows::elevated, &mut logged)?;
+        if action == vibe_proto::DevDriveAction::UpdateTask && !drive.discovered {
+            let task = format!("{}{}", script::TASK_FOLDER, actions::task_name(&drive));
+            if let Err(e) = known::set_task(state_dir, vhdx_path, &task) {
+                eprintln!("vibed: dev drive: could not remember its task: {e}");
+            }
+        }
+        drop(_one);
+        let report = status_in(state_dir)?;
+        Ok(vibe_proto::DevDriveActionDone { log, report })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, vhdx_path, action, on_line);
+        Err((
+            ErrorCode::InvalidRequest,
+            "Dev Drives are only looked after when Vibe's server runs on Windows.".into(),
         ))
     }
 }
@@ -580,6 +668,59 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Standard padded base64 back to bytes; `None` when it isn't.
+pub(crate) fn unbase64(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    }
+    let s = s.trim().as_bytes();
+    if s.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for (i, chunk) in s.chunks(4).enumerate() {
+        let last = i == s.len() / 4 - 1;
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = n << 6 | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
+/// What `powershell ... -EncodedCommand <b64>` arguments run; `None`
+/// when they have no (readable) encoded command.
+pub(crate) fn decoded_command(args: &str) -> Option<String> {
+    let b64 = args
+        .split("-EncodedCommand")
+        .nth(1)?
+        .split_whitespace()
+        .next()?;
+    let bytes = unbase64(b64)?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 /// `script` for `powershell -EncodedCommand`: base64 of its UTF-16LE.

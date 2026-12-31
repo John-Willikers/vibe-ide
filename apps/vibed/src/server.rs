@@ -802,6 +802,8 @@ impl Server {
         let update_task = state.updater.spawn_loop();
         let probe_task = tokio::spawn(probe_runs(Arc::clone(&state)));
         let presence_task = tokio::spawn(tick_notifications(Arc::clone(&state)));
+        // Dev Drives Vibe made that are missing (Windows only).
+        let devdrive_task = tokio::spawn(crate::devdrive::watch::run(Arc::clone(&state)));
         {
             // Leftovers of an earlier daemon (only if runs were ever used).
             let runs = Arc::clone(&state.runs);
@@ -860,6 +862,7 @@ impl Server {
         syncer.abort();
         probe_task.abort();
         presence_task.abort();
+        devdrive_task.abort();
         if let Some(t) = update_task {
             t.abort();
         }
