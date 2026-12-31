@@ -292,6 +292,32 @@ impl PlanTabView {
         cx.notify();
     }
 
+    /// Open the picker on `list` with `picked` ticked and `query` typed
+    /// (previews and screenshots).
+    pub fn preview_picker(
+        &mut self,
+        list: IssueList,
+        picked: Vec<u64>,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_picker(window, cx);
+        if let Some(p) = &mut self.picker {
+            p.list = Some(list);
+            p.picked = picked;
+            let query = query.to_string();
+            p.input.update(cx, |i, cx| i.set_value(query, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Ask "Remove #N…?" (previews and screenshots).
+    pub fn preview_remove(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.confirm_remove = Some(number);
+        cx.notify();
+    }
+
     fn close_picker(&mut self, cx: &mut Context<Self>) {
         self.picker = None;
         self.edit_error = None;
@@ -847,7 +873,7 @@ impl PlanTabView {
                         .primary()
                         .label(rules::add_label(&add))
                         .loading(self.saving.is_some())
-                        .disabled(add.is_empty() || self.backend.is_none())
+                        .disabled(add.is_empty())
                         .on_click(cx.listener(|this, _, _, cx| this.add_picked(cx))),
                 ),
         );
@@ -887,7 +913,6 @@ impl PlanTabView {
                             .danger()
                             .label("Remove")
                             .loading(self.saving.is_some())
-                            .disabled(self.backend.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_issues(Vec::new(), vec![number], cx)
                             })),
