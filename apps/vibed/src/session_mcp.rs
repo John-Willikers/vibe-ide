@@ -1,10 +1,12 @@
-//! `vibed session-mcp`: the plan tool server of a session started from
-//! GitHub issues, an MCP server on stdio that Claude starts (registered
-//! with `--mcp-config` by `vibe_core`'s session launch). Its tools read
-//! the session's plan (its issues' task lists) and tick tasks or add
-//! "Found along the way" tasks. Every call goes to the daemon over its
-//! socket, which owns the plan and the GitHub writes (see
-//! `crate::session_plan`) and pushes each change to the clients.
+//! `vibed session-mcp`: the plan tool server of a Claude code session
+//! (with issues or not: they can be added while it runs), an MCP server on
+//! stdio that Claude starts (registered with `--mcp-config` by
+//! `vibe_core`'s session launch). Its tools read the session's plan (its
+//! issues' task lists) and tick tasks or add "Found along the way" tasks.
+//! Every call goes to the daemon over its socket, which owns the plan and
+//! the GitHub writes (see `crate::session_plan`) and pushes each change to
+//! the clients. When the session's issues change between calls, the next
+//! reply starts by saying which were added and removed.
 //!
 //! ```text
 //! vibed session-mcp --socket <vibed.sock> --session <id> [--role coordinator|worker]
@@ -21,6 +23,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 use vibe_ipc::blocking::Stream;
 
@@ -294,6 +297,21 @@ impl Conn {
 pub struct Server {
     api: Box<dyn PlanApi>,
     role: Role,
+    seen: Mutex<Seen>,
+}
+
+/// What the model was last shown of the plan, to tell it when the
+/// session's issues change under it (a client adds or removes them).
+#[derive(Default)]
+struct Seen {
+    /// `updated_at` of the last plan a tool returned: unchanged, nothing
+    /// to compare.
+    updated_at: Option<i64>,
+    /// Its issue numbers; `None` before the first plan.
+    issues: Option<Vec<u64>>,
+    /// Changes seen during the current call: `(added, removed)`.
+    added: Vec<u64>,
+    removed: Vec<u64>,
 }
 
 /// What the coordinator is told when it ticks a sub-issue's task.
@@ -306,7 +324,78 @@ impl Server {
     }
 
     pub fn with_role(api: Box<dyn PlanApi>, role: Role) -> Self {
-        Self { api, role }
+        Self {
+            api,
+            role,
+            seen: Mutex::new(Seen::default()),
+        }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A plan a tool got: note how its issues differ from the last one's.
+    fn observe(&self, plan: SessionPlan) -> SessionPlan {
+        let mut seen = self.seen();
+        // A plan that couldn't be read says nothing about its issues.
+        if seen.updated_at == Some(plan.updated_at)
+            || (plan.items.is_empty() && plan.error.is_some())
+        {
+            return plan;
+        }
+        seen.updated_at = Some(plan.updated_at);
+        let now: Vec<u64> = plan.items.iter().map(|i| i.number).collect();
+        if let Some(before) = seen.issues.replace(now.clone()) {
+            for n in now.iter().filter(|n| !before.contains(n)) {
+                if !seen.removed.contains(n) {
+                    seen.added.push(*n);
+                }
+                seen.removed.retain(|r| r != n);
+            }
+            for n in before.iter().filter(|n| !now.contains(n)) {
+                if !seen.added.contains(n) {
+                    seen.removed.push(*n);
+                }
+                seen.added.retain(|a| a != n);
+            }
+        }
+        plan
+    }
+
+    /// The "issues changed" line for this call's reply (`""` when they
+    /// didn't), cleared.
+    fn take_notice(&self, name: &str) -> String {
+        let mut seen = self.seen();
+        let (added, removed) = (
+            std::mem::take(&mut seen.added),
+            std::mem::take(&mut seen.removed),
+        );
+        if added.is_empty() && removed.is_empty() {
+            return String::new();
+        }
+        let list = |ns: &[u64]| {
+            ns.iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut what = Vec::new();
+        if !added.is_empty() {
+            what.push(format!("added {}", list(&added)));
+        }
+        if !removed.is_empty() {
+            what.push(format!("removed {}", list(&removed)));
+        }
+        let then = if name == "get_plan" {
+            ""
+        } else {
+            ": call get_plan"
+        };
+        format!(
+            "The plan's issues changed since you last looked ({}){then}.\n",
+            what.join(", ")
+        )
     }
 
     /// Answer one JSON-RPC line; `None` for notifications (and replies).
@@ -373,8 +462,19 @@ impl Server {
         })
     }
 
-    /// Run a tool: the text for the model, or an error message.
+    /// Run a tool: the text for the model, or an error message. When the
+    /// session's issues changed since the last plan a tool saw, the reply
+    /// starts by saying so.
     pub fn call(&self, name: &str, args: &Value) -> Result<String, String> {
+        let result = self.run_tool(name, args);
+        let notice = self.take_notice(name);
+        match result {
+            Ok(text) => Ok(format!("{notice}{text}")),
+            Err(text) => Err(format!("{notice}{text}")),
+        }
+    }
+
+    fn run_tool(&self, name: &str, args: &Value) -> Result<String, String> {
         if !args.is_object() {
             return Err("arguments must be an object".into());
         }
@@ -384,14 +484,14 @@ impl Server {
         match name {
             "get_plan" => {
                 let refresh = args["refresh"].as_bool().unwrap_or(false);
-                Ok(render(&self.api.get(refresh)?))
+                Ok(render(&self.observe(self.api.get(refresh)?)))
             }
             "complete_task" => {
                 let issue = issue_arg(args)?;
                 let task = task_arg(&args["task"])?;
                 let done = bool_arg(args, "done", true)?;
                 if self.role == Role::Coordinator {
-                    let plan = self.api.get(false)?;
+                    let plan = self.observe(self.api.get(false)?);
                     if plan
                         .items
                         .iter()
@@ -400,7 +500,7 @@ impl Server {
                         return Err(format!("#{issue} is a sub-issue: {SUB_ISSUE_REFUSED}."));
                     }
                 }
-                let plan = self.api.set_task(issue, task.clone(), done)?;
+                let plan = self.observe(self.api.set_task(issue, task.clone(), done)?);
                 let what = if done { "Ticked" } else { "Unticked" };
                 Ok(format!(
                     "{what} {}. {}",
@@ -412,7 +512,7 @@ impl Server {
                 let issue = issue_arg(args)?;
                 let text = args["text"].as_str().ok_or("text is required (a string)")?;
                 let done = bool_arg(args, "done", false)?;
-                let plan = self.api.add_found(issue, text, done)?;
+                let plan = self.observe(self.api.add_found(issue, text, done)?);
                 let n = plan
                     .items
                     .iter()
@@ -426,7 +526,7 @@ impl Server {
             }
             "start_issue" => {
                 let issue = issue_arg(args)?;
-                let plan = self.api.set_stage(issue, IssueStage::Building, None)?;
+                let plan = self.observe(self.api.set_stage(issue, IssueStage::Building, None)?);
                 Ok(format!(
                     "#{issue} is building. Its worker ticks its tasks; call complete_issue once \
                      you've merged its branch. {}",
@@ -440,7 +540,7 @@ impl Server {
                     Value::String(s) => Some(s.clone()),
                     _ => return Err("note must be a string".into()),
                 };
-                let plan = self.api.set_stage(issue, IssueStage::Merged, note)?;
+                let plan = self.observe(self.api.set_stage(issue, IssueStage::Merged, note)?);
                 Ok(format!(
                     "#{issue} is merged: complete in the plan. {}",
                     progress(&plan)
@@ -1040,5 +1140,87 @@ mod tests {
         assert!(with_role("boss").is_err());
         assert!(parse_args(&["--session".into(), "abc".into()]).is_err());
         assert!(parse_args(&["--bogus".into()]).is_err());
+    }
+
+    /// A plan whose issues a client changes between calls.
+    struct Moving(Mutex<SessionPlan>);
+
+    impl Moving {
+        fn set(&self, numbers: &[u64], updated_at: i64) {
+            let mut p = self.0.lock().unwrap();
+            let one = fake().plan.items[0].clone();
+            p.items = numbers
+                .iter()
+                .map(|n| PlanIssue {
+                    number: *n,
+                    ..one.clone()
+                })
+                .collect();
+            p.updated_at = updated_at;
+        }
+    }
+
+    impl PlanApi for &'static Moving {
+        fn get(&self, _: bool) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set_task(&self, _: u64, _: PlanTaskRef, _: bool) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn add_found(&self, _: u64, _: &str, _: bool) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set_stage(
+            &self,
+            _: u64,
+            _: IssueStage,
+            _: Option<String>,
+        ) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    #[test]
+    fn replies_say_when_the_sessions_issues_changed() {
+        let moving: &'static Moving = Box::leak(Box::new(Moving(Mutex::new(fake().plan.clone()))));
+        let s = Server::new(Box::new(moving));
+        // First look, and no change since: no notice.
+        let first = s.call("get_plan", &json!({})).unwrap();
+        assert!(!first.contains("changed"), "{first}");
+        let again = s
+            .call("complete_task", &json!({"issue": 12, "task": 1}))
+            .unwrap();
+        assert!(again.starts_with("Ticked"), "{again}");
+        // A client adds #13 and #14 and removes #12.
+        moving.set(&[13, 14], 2);
+        let tick = s
+            .call("complete_task", &json!({"issue": 13, "task": 1}))
+            .unwrap();
+        assert!(
+            tick.starts_with(
+                "The plan's issues changed since you last looked (added #13, #14, removed #12): \
+                 call get_plan.\nTicked"
+            ),
+            "{tick}"
+        );
+        // Said once.
+        let next = s
+            .call("add_found_task", &json!({"issue": 13, "text": "x"}))
+            .unwrap();
+        assert!(next.starts_with("Added"), "{next}");
+        // get_plan is the new plan already: no "call get_plan".
+        moving.set(&[14], 3);
+        let plan = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            plan.starts_with("The plan's issues changed since you last looked (removed #13).\n"),
+            "{plan}"
+        );
+        // Every issue removed.
+        moving.set(&[], 4);
+        let none = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            none.starts_with("The plan's issues changed since you last looked (removed #14).\nThis session has no issues yet"),
+            "{none}"
+        );
     }
 }
