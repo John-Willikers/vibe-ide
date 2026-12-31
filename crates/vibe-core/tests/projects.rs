@@ -491,11 +491,17 @@ fn registry_written_atomically_without_leftovers() {
     let f = Fixture::new();
     let m = f.manager();
     m.create("p").unwrap();
-    let entries: Vec<_> = fs::read_dir(f.state.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(entries, ["projects.json"]);
+    let names = |dir: &Path| {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    // Plus the saved copy of its git config, also without leftovers.
+    assert_eq!(names(f.state.path()), ["git-config", "projects.json"]);
+    assert_eq!(names(&f.state.path().join("git-config")), ["p.config"]);
     let v: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(f.registry_path()).unwrap()).unwrap();
     assert!(v["external"].as_array().unwrap().is_empty());
@@ -575,4 +581,39 @@ fn keep_root_projects_lists_them_from_a_new_root_under_the_same_ids() {
 fn manager_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ProjectManager>();
+}
+
+// ---------------------------------------------------------------- git config copies
+
+#[test]
+fn a_good_git_config_is_saved_and_a_damaged_one_never_replaces_it() {
+    let f = Fixture::new();
+    let outside = TempDir::new().unwrap();
+    let repo = external_repo(outside.path(), "keep");
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/o/keep"],
+    );
+    let m = f.manager();
+    // Added: saved in the state dir.
+    let p = m.add_existing(&repo).unwrap();
+    let config = repo.join(".git/config");
+    let good = fs::read(&config).unwrap();
+    assert_eq!(m.saved_git_config(&p.id), Some(good.clone()));
+    assert!(f.state.path().join("git-config/ext-keep.config").is_file());
+
+    // Changed and listed: the copy follows.
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    m.list().unwrap();
+    let changed = fs::read(&config).unwrap();
+    assert_ne!(changed, good);
+    assert_eq!(m.saved_git_config(&p.id), Some(changed.clone()));
+
+    // Zeroed, or emptied, and listed: the good copy stays.
+    fs::write(&config, vec![0u8; changed.len()]).unwrap();
+    m.list().unwrap();
+    assert_eq!(m.saved_git_config(&p.id), Some(changed.clone()));
+    fs::write(&config, "").unwrap();
+    m.list().unwrap();
+    assert_eq!(m.saved_git_config(&p.id), Some(changed));
 }

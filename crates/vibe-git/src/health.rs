@@ -109,6 +109,12 @@ fn git_dirs(path: &Path) -> Result<GitDirs> {
     Ok(GitDirs { git_dir, common })
 }
 
+/// Where the repo at `path` keeps its `config` (found from the files, so
+/// it works on a damaged repo too); `None` when `path` isn't a repo.
+pub fn config_file(path: &Path) -> Option<PathBuf> {
+    git_dirs(path).ok().map(|d| d.common.join("config"))
+}
+
 /// `gitdir: <path>` from a worktree's `.git` file, relative paths taken
 /// from `base`.
 fn parse_gitfile(bytes: &[u8], base: &Path) -> Option<PathBuf> {
