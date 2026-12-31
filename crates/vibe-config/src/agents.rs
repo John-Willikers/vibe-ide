@@ -97,10 +97,12 @@ over any general instructions about branching workflows."
 /// up to Claude as `mcp__vibe-session__<tool>`).
 pub const SESSION_MCP_SERVER: &str = "vibe-session";
 
-/// The system prompt added for a session started from GitHub issues (with
-/// its plan tool server): the issues' task lists are the plan.
-pub const SESSION_PLAN_PROMPT: &str = "This session works on GitHub issues, and its plan is their \
-task lists, which the user watches live in the Vibe IDE's Plan tab. Use the vibe-session tools: \
+/// The system prompt added for a Claude code session (with its plan tool
+/// server): its GitHub issues' task lists are the plan. A session may have
+/// no issues yet: they can be added while it runs.
+pub const SESSION_PLAN_PROMPT: &str = "This session's plan is the task lists of its GitHub \
+issues, which the user watches live in the Vibe IDE's Plan tab. It may have no issues yet: \
+they can be added while it runs, and get_plan then shows them. Use the vibe-session tools: \
 call get_plan before you start; call complete_task as soon as each task is really done (not \
 before, and not in a batch at the end); record small side work the issues don't list (a bug \
 fixed in passing, a follow-up) with add_found_task instead of opening new issues. Don't write \

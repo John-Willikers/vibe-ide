@@ -338,6 +338,22 @@ struct SessionRecord {
     scratch: bool,
 }
 
+/// `issues` with `add` appended (in order, skipping ones already there)
+/// and `remove` taken out.
+fn edit_issues(issues: &[u64], add: &[u64], remove: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = issues
+        .iter()
+        .copied()
+        .filter(|n| !remove.contains(n))
+        .collect();
+    for &n in add {
+        if !out.contains(&n) && !remove.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 fn code_kind() -> SessionKind {
     SessionKind::Code
 }
@@ -1368,6 +1384,32 @@ impl SessionManager {
         self.update_record(session_id, |r| r.merge_title = Some(title.to_string()))
     }
 
+    /// Change (and persist) the session's GitHub issues: `add` goes to the
+    /// end in the order given, `remove` is taken out; adding one already
+    /// there or removing one that isn't is a no-op. Refused (`Invalid`)
+    /// for ended sessions and for sessions that aren't code sessions.
+    /// Whether the numbers are issues at all is the caller's to check.
+    pub fn set_issues(&self, session_id: &str, add: &[u64], remove: &[u64]) -> Result<SessionInfo> {
+        let s = self.session(session_id)?;
+        if s.rt.status() == SessionStatus::Ended {
+            return Err(CoreError::Invalid(
+                "This session has ended: its issues can't change.".into(),
+            ));
+        }
+        if s.record.kind != SessionKind::Code {
+            return Err(CoreError::Invalid(
+                "Only a code session's issues can change.".into(),
+            ));
+        }
+        if edit_issues(&s.record.issues, add, remove) != s.record.issues {
+            // Edited from the record as it is under the lock.
+            self.update_record(session_id, |r| {
+                r.issues = edit_issues(&r.issues, add, remove)
+            })?;
+        }
+        self.get(session_id)
+    }
+
     /// Record that the session's branch was merged now, with the
     /// changed-files summary from just before the merge (persisted).
     pub fn mark_merged(
@@ -1931,15 +1973,18 @@ impl SessionManager {
         // Plan threads and spikes bring their own prompt (in `extra_args`).
         let mut system = (spec.session_prompt && r.kind == SessionKind::Code)
             .then(|| vibe_config::agents::session_prompt(&r.branch, &r.base));
-        // A session started from issues gets its plan tool server (on top
-        // of the user's own MCP servers: no `--strict-mcp-config`).
+        // Every Claude code session gets its plan tool server, issues or
+        // not (they can be added while it runs), on top of the user's own
+        // MCP servers: no `--strict-mcp-config`.
         if let Some(config) = self.session_mcp_config(s, spec) {
             let server = vibe_config::agents::SESSION_MCP_SERVER;
             args.push(format!("--mcp-config={config}"));
             args.push(format!("--allowedTools=mcp__{server}"));
             let plan = vibe_config::agents::SESSION_PLAN_PROMPT;
             system = Some(match system {
-                Some(p) => format!("{p}\n\n{plan}"),
+                // One line, like `session_prompt`: it is passed as an
+                // argument, and shims (cmd.exe) may cut it at a newline.
+                Some(p) => format!("{p} {plan}"),
                 None => plan.to_string(),
             });
         }
@@ -1996,11 +2041,12 @@ impl SessionManager {
     }
 
     /// The `--mcp-config` JSON registering the session's plan tool server
-    /// (see [`HookSetup::session_mcp`]): for Claude code sessions started
-    /// from issues, once the daemon set it up.
+    /// (see [`HookSetup::session_mcp`]): for every Claude code session,
+    /// with issues or not (they can be added while it runs), once the
+    /// daemon set it up.
     fn session_mcp_config(&self, s: &Session, spec: &AgentSpec) -> Option<String> {
         let r = &s.record;
-        if spec.hooks != HookFlavor::Claude || r.kind != SessionKind::Code || r.issues.is_empty() {
+        if spec.hooks != HookFlavor::Claude || r.kind != SessionKind::Code {
             return None;
         }
         let hooks = self.hooks()?;

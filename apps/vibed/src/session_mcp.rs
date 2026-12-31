@@ -1,10 +1,18 @@
-//! `vibed session-mcp`: the plan tool server of a session started from
-//! GitHub issues, an MCP server on stdio that Claude starts (registered
-//! with `--mcp-config` by `vibe_core`'s session launch). Its tools read
-//! the session's plan (its issues' task lists) and tick tasks or add
-//! "Found along the way" tasks. Every call goes to the daemon over its
-//! socket, which owns the plan and the GitHub writes (see
-//! `crate::session_plan`) and pushes each change to the clients.
+//! `vibed session-mcp`: the plan tool server of a Claude code session
+//! (with issues or not: they can be added while it runs), an MCP server on
+//! stdio that Claude starts (registered with `--mcp-config` by
+//! `vibe_core`'s session launch). Its tools read the session's plan (its
+//! issues' task lists) and tick tasks or add "Found along the way" tasks.
+//! Every call goes to the daemon over its socket, which owns the plan and
+//! the GitHub writes (see `crate::session_plan`) and pushes each change to
+//! the clients. When the session's issues change between calls, the next
+//! reply starts by saying which were added and removed.
+//!
+//! A worker (not an Epic coordinator) can also change the plan: attach or
+//! detach an issue when the user asks (`attach_issue`, `detach_issue`),
+//! and suggest issues on its own (`propose_issue` for a new one,
+//! `propose_existing_issue`), which wait for the user's OK in the Plan tab
+//! before anything is filed or added.
 //!
 //! ```text
 //! vibed session-mcp --socket <vibed.sock> --session <id> [--role coordinator|worker]
@@ -21,6 +29,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 use vibe_ipc::blocking::Stream;
 
@@ -29,7 +38,7 @@ use serde_json::{Value, json};
 use tokio_util::codec::{Decoder, Encoder};
 use vibe_proto::{
     ClientMsg, Envelope, Frame, FrameCodec, GLOBAL_CHANNEL, IssueStage, Message, PROTOCOL_VERSION,
-    PlanTask, PlanTaskRef, ServerMsg, SessionPlan,
+    PlanProposalKind, PlanTask, PlanTaskRef, ServerMsg, SessionPlan,
 };
 
 use crate::plan_mcp::{LATEST, SUPPORTED, error, ok};
@@ -85,7 +94,15 @@ impl Role {
     /// The tools of this role, in `tools/list` order.
     pub fn tools(self) -> &'static [&'static str] {
         match self {
-            Role::Worker => &["get_plan", "complete_task", "add_found_task"],
+            Role::Worker => &[
+                "get_plan",
+                "complete_task",
+                "add_found_task",
+                "attach_issue",
+                "detach_issue",
+                "propose_issue",
+                "propose_existing_issue",
+            ],
             Role::Coordinator => &[
                 "get_plan",
                 "complete_task",
@@ -133,6 +150,14 @@ pub trait PlanApi {
         issue: u64,
         stage: IssueStage,
         note: Option<String>,
+    ) -> Result<SessionPlan, String>;
+    /// Add and remove issues of the session; the new plan.
+    fn set_issues(&self, add: &[u64], remove: &[u64]) -> Result<SessionPlan, String>;
+    /// Propose an issue for the user to accept.
+    fn propose(
+        &self,
+        kind: PlanProposalKind,
+        reason: Option<String>,
     ) -> Result<SessionPlan, String>;
 }
 
@@ -188,6 +213,30 @@ impl PlanApi for Daemon {
             issue,
             stage,
             note,
+        })
+    }
+
+    fn set_issues(&self, add: &[u64], remove: &[u64]) -> Result<SessionPlan, String> {
+        let msg = ClientMsg::SetSessionIssues {
+            session_id: self.session.clone(),
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+        };
+        match request(&self.socket, msg)? {
+            ServerMsg::SessionUpdated(_) => self.get(false),
+            other => Err(format!("unexpected reply from vibed: {other:?}")),
+        }
+    }
+
+    fn propose(
+        &self,
+        kind: PlanProposalKind,
+        reason: Option<String>,
+    ) -> Result<SessionPlan, String> {
+        self.plan(ClientMsg::ProposePlanIssue {
+            session_id: self.session.clone(),
+            kind,
+            reason,
         })
     }
 }
@@ -294,6 +343,21 @@ impl Conn {
 pub struct Server {
     api: Box<dyn PlanApi>,
     role: Role,
+    seen: Mutex<Seen>,
+}
+
+/// What the model was last shown of the plan, to tell it when the
+/// session's issues change under it (a client adds or removes them).
+#[derive(Default)]
+struct Seen {
+    /// `updated_at` of the last plan a tool returned: unchanged, nothing
+    /// to compare.
+    updated_at: Option<i64>,
+    /// Its issue numbers; `None` before the first plan.
+    issues: Option<Vec<u64>>,
+    /// Changes seen during the current call: `(added, removed)`.
+    added: Vec<u64>,
+    removed: Vec<u64>,
 }
 
 /// What the coordinator is told when it ticks a sub-issue's task.
@@ -306,7 +370,85 @@ impl Server {
     }
 
     pub fn with_role(api: Box<dyn PlanApi>, role: Role) -> Self {
-        Self { api, role }
+        Self {
+            api,
+            role,
+            seen: Mutex::new(Seen::default()),
+        }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A plan a tool got: note how its issues differ from the last one's.
+    fn observe(&self, plan: SessionPlan) -> SessionPlan {
+        let mut seen = self.seen();
+        // A plan that couldn't be read says nothing about its issues.
+        if seen.updated_at == Some(plan.updated_at)
+            || (plan.items.is_empty() && plan.error.is_some())
+        {
+            return plan;
+        }
+        seen.updated_at = Some(plan.updated_at);
+        let now: Vec<u64> = plan.items.iter().map(|i| i.number).collect();
+        if let Some(before) = seen.issues.replace(now.clone()) {
+            for n in now.iter().filter(|n| !before.contains(n)) {
+                if !seen.removed.contains(n) {
+                    seen.added.push(*n);
+                }
+                seen.removed.retain(|r| r != n);
+            }
+            for n in before.iter().filter(|n| !now.contains(n)) {
+                if !seen.added.contains(n) {
+                    seen.removed.push(*n);
+                }
+                seen.added.retain(|a| a != n);
+            }
+        }
+        plan
+    }
+
+    /// This call changed issue `n` itself: no need to tell it so.
+    fn own_change(&self, n: u64) {
+        let mut seen = self.seen();
+        seen.added.retain(|a| *a != n);
+        seen.removed.retain(|r| *r != n);
+    }
+
+    /// The "issues changed" line for this call's reply (`""` when they
+    /// didn't), cleared.
+    fn take_notice(&self, name: &str) -> String {
+        let mut seen = self.seen();
+        let (added, removed) = (
+            std::mem::take(&mut seen.added),
+            std::mem::take(&mut seen.removed),
+        );
+        if added.is_empty() && removed.is_empty() {
+            return String::new();
+        }
+        let list = |ns: &[u64]| {
+            ns.iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut what = Vec::new();
+        if !added.is_empty() {
+            what.push(format!("added {}", list(&added)));
+        }
+        if !removed.is_empty() {
+            what.push(format!("removed {}", list(&removed)));
+        }
+        let then = if name == "get_plan" {
+            ""
+        } else {
+            ": call get_plan"
+        };
+        format!(
+            "The plan's issues changed since you last looked ({}){then}.\n",
+            what.join(", ")
+        )
     }
 
     /// Answer one JSON-RPC line; `None` for notifications (and replies).
@@ -343,7 +485,7 @@ impl Server {
                             "version": env!("CARGO_PKG_VERSION"),
                         },
                         "instructions": match self.role {
-                            Role::Worker => "This session's plan is the task lists of its GitHub issues. Call get_plan first, tick each task with complete_task as soon as it is really done, and record small side work with add_found_task. Don't write plan or progress files.",
+                            Role::Worker => "This session's plan is the task lists of its GitHub issues. Call get_plan first, tick each task with complete_task as soon as it is really done, and record small side work with add_found_task. When the user asks you to add or drop an issue, use attach_issue or detach_issue; when you think the work needs another issue, suggest it with propose_issue or propose_existing_issue and let the user decide. Don't write plan or progress files.",
                             Role::Coordinator => "This Epic session's plan is the task lists of its GitHub issues. Workers tick their sub-issue's tasks; you never do. Call start_issue when you start a sub-issue's worker and complete_issue right after its branch is merged and passes the checks. Tick the epic's own tasks with complete_task, and record side work with add_found_task. Don't write plan or progress files.",
                         },
                     }),
@@ -373,8 +515,19 @@ impl Server {
         })
     }
 
-    /// Run a tool: the text for the model, or an error message.
+    /// Run a tool: the text for the model, or an error message. When the
+    /// session's issues changed since the last plan a tool saw, the reply
+    /// starts by saying so.
     pub fn call(&self, name: &str, args: &Value) -> Result<String, String> {
+        let result = self.run_tool(name, args);
+        let notice = self.take_notice(name);
+        match result {
+            Ok(text) => Ok(format!("{notice}{text}")),
+            Err(text) => Err(format!("{notice}{text}")),
+        }
+    }
+
+    fn run_tool(&self, name: &str, args: &Value) -> Result<String, String> {
         if !args.is_object() {
             return Err("arguments must be an object".into());
         }
@@ -384,14 +537,14 @@ impl Server {
         match name {
             "get_plan" => {
                 let refresh = args["refresh"].as_bool().unwrap_or(false);
-                Ok(render(&self.api.get(refresh)?))
+                Ok(render(&self.observe(self.api.get(refresh)?)))
             }
             "complete_task" => {
                 let issue = issue_arg(args)?;
                 let task = task_arg(&args["task"])?;
                 let done = bool_arg(args, "done", true)?;
                 if self.role == Role::Coordinator {
-                    let plan = self.api.get(false)?;
+                    let plan = self.observe(self.api.get(false)?);
                     if plan
                         .items
                         .iter()
@@ -400,7 +553,7 @@ impl Server {
                         return Err(format!("#{issue} is a sub-issue: {SUB_ISSUE_REFUSED}."));
                     }
                 }
-                let plan = self.api.set_task(issue, task.clone(), done)?;
+                let plan = self.observe(self.api.set_task(issue, task.clone(), done)?);
                 let what = if done { "Ticked" } else { "Unticked" };
                 Ok(format!(
                     "{what} {}. {}",
@@ -412,7 +565,7 @@ impl Server {
                 let issue = issue_arg(args)?;
                 let text = args["text"].as_str().ok_or("text is required (a string)")?;
                 let done = bool_arg(args, "done", false)?;
-                let plan = self.api.add_found(issue, text, done)?;
+                let plan = self.observe(self.api.add_found(issue, text, done)?);
                 let n = plan
                     .items
                     .iter()
@@ -426,7 +579,7 @@ impl Server {
             }
             "start_issue" => {
                 let issue = issue_arg(args)?;
-                let plan = self.api.set_stage(issue, IssueStage::Building, None)?;
+                let plan = self.observe(self.api.set_stage(issue, IssueStage::Building, None)?);
                 Ok(format!(
                     "#{issue} is building. Its worker ticks its tasks; call complete_issue once \
                      you've merged its branch. {}",
@@ -440,10 +593,96 @@ impl Server {
                     Value::String(s) => Some(s.clone()),
                     _ => return Err("note must be a string".into()),
                 };
-                let plan = self.api.set_stage(issue, IssueStage::Merged, note)?;
+                let plan = self.observe(self.api.set_stage(issue, IssueStage::Merged, note)?);
                 Ok(format!(
                     "#{issue} is merged: complete in the plan. {}",
                     progress(&plan)
+                ))
+            }
+            "attach_issue" => {
+                let issue = issue_arg(args)?;
+                let before = self.observe(self.api.get(false)?);
+                if before.items.iter().any(|i| i.number == issue) {
+                    return Ok(format!("#{issue} is in the plan already."));
+                }
+                let plan = self.observe(self.api.set_issues(&[issue], &[])?);
+                self.own_change(issue);
+                let title = plan
+                    .items
+                    .iter()
+                    .find(|i| i.number == issue)
+                    .map(|i| format!(" \"{}\"", i.title))
+                    .unwrap_or_default();
+                Ok(format!(
+                    "Added #{issue}{title} to the plan: call get_plan for its tasks. {}",
+                    progress(&plan)
+                ))
+            }
+            "detach_issue" => {
+                let issue = issue_arg(args)?;
+                let before = self.observe(self.api.get(false)?);
+                if !before.items.iter().any(|i| i.number == issue) {
+                    return Err(format!("#{issue} isn't in the plan."));
+                }
+                let plan = self.observe(self.api.set_issues(&[], &[issue])?);
+                self.own_change(issue);
+                Ok(format!(
+                    "Removed #{issue} from the plan (its ticks stay on GitHub). {}",
+                    progress(&plan)
+                ))
+            }
+            "propose_issue" => {
+                let title = string_arg(args, "title")?.ok_or("title is required (a string)")?;
+                let body = string_arg(args, "body")?.ok_or("body is required (a string)")?;
+                let labels = match &args["labels"] {
+                    Value::Null => Vec::new(),
+                    Value::Array(ls) => ls
+                        .iter()
+                        .map(|l| l.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("labels must be a list of strings")?,
+                    _ => return Err("labels must be a list of strings".into()),
+                };
+                let reason = string_arg(args, "reason")?;
+                let kind = PlanProposalKind::New {
+                    title,
+                    body,
+                    labels,
+                };
+                let plan = self.observe(self.api.propose(kind, reason)?);
+                let (title, labels) = match plan.proposals.last().map(|p| &p.kind) {
+                    Some(PlanProposalKind::New { title, labels, .. }) => {
+                        (title.clone(), labels.join(", "))
+                    }
+                    _ => (String::new(), String::new()),
+                };
+                Ok(format!(
+                    "Proposed the new issue \"{title}\" (labels: {labels}). It waits for the \
+                     user's OK in the Plan tab: nothing is filed until then, so don't work on it \
+                     yet."
+                ))
+            }
+            "propose_existing_issue" => {
+                let issue = issue_arg(args)?;
+                let reason = string_arg(args, "reason")?;
+                let kind = PlanProposalKind::Existing {
+                    number: issue,
+                    title: String::new(),
+                };
+                let plan = self.observe(self.api.propose(kind, reason)?);
+                let title = plan
+                    .proposals
+                    .iter()
+                    .find_map(|p| match &p.kind {
+                        PlanProposalKind::Existing { number, title } if *number == issue => {
+                            Some(format!(" \"{title}\""))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                Ok(format!(
+                    "Proposed #{issue}{title} for the plan. It waits for the user's OK in the \
+                     Plan tab: it isn't in the plan until then."
                 ))
             }
             other => Err(format!("unknown tool {other:?}")),
@@ -537,7 +776,72 @@ fn definitions() -> Vec<Value> {
                 "additionalProperties": false
             },
         }),
+        json!({
+            "name": "attach_issue",
+            "title": "Add an issue to the plan",
+            "description": "Add an existing GitHub issue of this repo to the session's plan, so its tasks show and can be ticked. Use it only when the user asked for that issue to be added; to suggest one yourself, use propose_existing_issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "integer", "description": "The issue's number."}
+                },
+                "required": ["issue"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": "detach_issue",
+            "title": "Remove an issue from the plan",
+            "description": "Remove an issue from the session's plan (the issue stays on GitHub, ticks and all, and the merge no longer closes it). Use it only when the user asked for that issue to be removed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "integer", "description": "The issue's number, as get_plan lists it."}
+                },
+                "required": ["issue"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": "propose_issue",
+            "title": "Propose a new issue",
+            "description": "Suggest a new GitHub issue for this session's plan, when the work turns out to need its own issue. Nothing is filed: the user reviews it in the Plan tab, and on their OK it is filed and added to the plan. Write it in the repo's issue style: a '## Why' section, then '## Tasks' with a '- [ ]' checklist (one line per task, so the tasks can be ticked). get_plan lists what is waiting for the user; don't propose the same thing twice.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "A short title."},
+                    "body": {"type": "string", "description": "Markdown: '## Why' (a few lines), then '## Tasks' with '- [ ] ...' items."},
+                    "labels": {"type": "array", "items": {"type": "string"}, "description": "GitHub labels. Default ['enhancement']."},
+                    "reason": {"type": "string", "description": "One line for the user: why it should be in this session's plan."}
+                },
+                "required": ["title", "body"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": "propose_existing_issue",
+            "title": "Propose an existing issue",
+            "description": "Suggest adding an existing GitHub issue of this repo to the session's plan (e.g. the work turns out to be that issue). The user decides in the Plan tab; until then it isn't in the plan. Refused when the issue is already in the plan or doesn't exist. When the user asked for it, use attach_issue instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "integer", "description": "The issue's number."},
+                    "reason": {"type": "string", "description": "One line for the user: why it belongs in this plan."}
+                },
+                "required": ["issue"],
+                "additionalProperties": false
+            },
+        }),
     ]
+}
+
+/// An optional string argument.
+fn string_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match &args[key] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(format!("{key} must be a string")),
+    }
 }
 
 fn issue_arg(args: &Value) -> Result<u64, String> {
@@ -621,10 +925,52 @@ fn progress(plan: &SessionPlan) -> String {
 
 /// The plan as the model reads it.
 pub fn render(plan: &SessionPlan) -> String {
+    let mut out = render_items(plan);
+    out.push_str(&render_proposals(plan));
+    out
+}
+
+/// The proposals waiting for the user, so the model doesn't propose them
+/// again (`""` when there are none).
+fn render_proposals(plan: &SessionPlan) -> String {
+    if plan.proposals.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nWaiting for the user (proposed, not in the plan until they accept; don't propose \
+         these again):\n",
+    );
+    for p in &plan.proposals {
+        let what = match &p.kind {
+            PlanProposalKind::New { title, labels, .. } => {
+                format!("New issue \"{title}\" [{}]", labels.join(", "))
+            }
+            PlanProposalKind::Existing { number, title } if title.is_empty() => {
+                format!("#{number}")
+            }
+            PlanProposalKind::Existing { number, title } => format!("#{number} \"{title}\""),
+        };
+        let reason = p
+            .reason
+            .as_ref()
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        out.push_str(&format!("  - {what}{reason}\n"));
+        if let Some(e) = &p.error {
+            out.push_str(&format!("    ! {e}\n"));
+        }
+    }
+    out
+}
+
+fn render_items(plan: &SessionPlan) -> String {
     if plan.items.is_empty() {
         return match &plan.error {
             Some(e) => format!("The plan couldn't be read: {e}"),
-            None => "This session has no issues, so no plan.".into(),
+            None => "This session has no issues yet, so no plan. A plan is made by adding \
+                     GitHub issues to the session: the user adds them from the Plan tab, and \
+                     the plan tools can too. Call get_plan again once issues were added."
+                .into(),
         };
     }
     let mut out = format!(
@@ -686,16 +1032,98 @@ mod tests {
 
     use super::*;
 
-    /// Records calls, answers with a fixed plan.
+    /// Records calls, answers with a fixed plan (with the issues
+    /// `set_issues` added and removed, and what `propose` proposed).
     struct Fake {
         plan: SessionPlan,
         calls: Mutex<Vec<String>>,
+        edited: Mutex<Option<SessionPlan>>,
+    }
+
+    impl Fake {
+        fn now(&self) -> SessionPlan {
+            self.edited
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| self.plan.clone())
+        }
     }
 
     impl PlanApi for &'static Fake {
         fn get(&self, refresh: bool) -> Result<SessionPlan, String> {
             self.calls.lock().unwrap().push(format!("get {refresh}"));
-            Ok(self.plan.clone())
+            Ok(self.now())
+        }
+
+        fn set_issues(&self, add: &[u64], remove: &[u64]) -> Result<SessionPlan, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("issues {add:?} {remove:?}"));
+            if add.contains(&99) {
+                return Err("#99 isn't an issue on o/r.".into());
+            }
+            let mut plan = self.now();
+            let one = self.plan.items[0].clone();
+            plan.items.retain(|i| !remove.contains(&i.number));
+            for n in add {
+                plan.items.push(PlanIssue {
+                    number: *n,
+                    title: format!("Issue {n}"),
+                    ..one.clone()
+                });
+            }
+            plan.updated_at += 1;
+            *self.edited.lock().unwrap() = Some(plan.clone());
+            Ok(plan)
+        }
+
+        fn propose(
+            &self,
+            kind: PlanProposalKind,
+            reason: Option<String>,
+        ) -> Result<SessionPlan, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("propose {kind:?} {reason:?}"));
+            let mut plan = self.now();
+            let twin = |p: &vibe_proto::PlanProposal| match (&p.kind, &kind) {
+                (
+                    PlanProposalKind::Existing { number: a, .. },
+                    PlanProposalKind::Existing { number: b, .. },
+                ) => a == b,
+                (a, b) => a == b,
+            };
+            if plan.proposals.iter().any(twin) {
+                return Err("already proposed, waiting for the user.".into());
+            }
+            let kind = match kind {
+                PlanProposalKind::New {
+                    title,
+                    body,
+                    labels,
+                } if labels.is_empty() => PlanProposalKind::New {
+                    title,
+                    body,
+                    labels: vec!["enhancement".into()],
+                },
+                PlanProposalKind::Existing { number, .. } => PlanProposalKind::Existing {
+                    number,
+                    title: format!("Issue {number}"),
+                },
+                other => other,
+            };
+            plan.proposals.push(vibe_proto::PlanProposal {
+                id: format!("p{}", plan.proposals.len() + 1),
+                kind,
+                reason,
+                error: None,
+            });
+            plan.updated_at += 1;
+            *self.edited.lock().unwrap() = Some(plan.clone());
+            Ok(plan)
         }
 
         fn set_task(
@@ -775,8 +1203,10 @@ mod tests {
                 error: None,
                 epic: false,
                 reading: false,
+                proposals: Vec::new(),
             },
             calls: Mutex::new(Vec::new()),
+            edited: Mutex::new(None),
         }))
     }
 
@@ -798,6 +1228,7 @@ mod tests {
         Box::leak(Box::new(Fake {
             plan,
             calls: Mutex::new(Vec::new()),
+            edited: Mutex::new(None),
         }))
     }
 
@@ -818,7 +1249,15 @@ mod tests {
         let worker = Server::with_role(Box::new(fake()), Role::Worker);
         assert_eq!(
             listed(&worker),
-            ["get_plan", "complete_task", "add_found_task"]
+            [
+                "get_plan",
+                "complete_task",
+                "add_found_task",
+                "attach_issue",
+                "detach_issue",
+                "propose_issue",
+                "propose_existing_issue"
+            ]
         );
         assert_eq!(listed(&Server::new(Box::new(fake()))), listed(&worker));
         let coordinator = Server::with_role(Box::new(epic_fake()), Role::Coordinator);
@@ -837,6 +1276,16 @@ mod tests {
             .call("complete_issue", &json!({"issue": 12}))
             .unwrap_err();
         assert!(e.contains("unknown tool"), "{e}");
+        // Nor can the coordinator change the plan.
+        for tool in [
+            "attach_issue",
+            "detach_issue",
+            "propose_issue",
+            "propose_existing_issue",
+        ] {
+            let e = coordinator.call(tool, &json!({"issue": 12})).unwrap_err();
+            assert!(e.contains("unknown tool"), "{e}");
+        }
         let r = worker
             .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"start_issue","arguments":{"issue":12}}}"#)
             .unwrap();
@@ -1037,5 +1486,241 @@ mod tests {
         assert!(with_role("boss").is_err());
         assert!(parse_args(&["--session".into(), "abc".into()]).is_err());
         assert!(parse_args(&["--bogus".into()]).is_err());
+    }
+
+    /// A plan whose issues a client changes between calls.
+    struct Moving(Mutex<SessionPlan>);
+
+    impl Moving {
+        fn set(&self, numbers: &[u64], updated_at: i64) {
+            let mut p = self.0.lock().unwrap();
+            let one = fake().plan.items[0].clone();
+            p.items = numbers
+                .iter()
+                .map(|n| PlanIssue {
+                    number: *n,
+                    ..one.clone()
+                })
+                .collect();
+            p.updated_at = updated_at;
+        }
+    }
+
+    impl PlanApi for &'static Moving {
+        fn get(&self, _: bool) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set_task(&self, _: u64, _: PlanTaskRef, _: bool) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn add_found(&self, _: u64, _: &str, _: bool) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set_stage(
+            &self,
+            _: u64,
+            _: IssueStage,
+            _: Option<String>,
+        ) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set_issues(&self, _: &[u64], _: &[u64]) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn propose(&self, _: PlanProposalKind, _: Option<String>) -> Result<SessionPlan, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    #[test]
+    fn replies_say_when_the_sessions_issues_changed() {
+        let moving: &'static Moving = Box::leak(Box::new(Moving(Mutex::new(fake().plan.clone()))));
+        let s = Server::new(Box::new(moving));
+        // First look, and no change since: no notice.
+        let first = s.call("get_plan", &json!({})).unwrap();
+        assert!(!first.contains("changed"), "{first}");
+        let again = s
+            .call("complete_task", &json!({"issue": 12, "task": 1}))
+            .unwrap();
+        assert!(again.starts_with("Ticked"), "{again}");
+        // A client adds #13 and #14 and removes #12.
+        moving.set(&[13, 14], 2);
+        let tick = s
+            .call("complete_task", &json!({"issue": 13, "task": 1}))
+            .unwrap();
+        assert!(
+            tick.starts_with(
+                "The plan's issues changed since you last looked (added #13, #14, removed #12): \
+                 call get_plan.\nTicked"
+            ),
+            "{tick}"
+        );
+        // Said once.
+        let next = s
+            .call("add_found_task", &json!({"issue": 13, "text": "x"}))
+            .unwrap();
+        assert!(next.starts_with("Added"), "{next}");
+        // get_plan is the new plan already: no "call get_plan".
+        moving.set(&[14], 3);
+        let plan = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            plan.starts_with("The plan's issues changed since you last looked (removed #13).\n"),
+            "{plan}"
+        );
+        // Every issue removed.
+        moving.set(&[], 4);
+        let none = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            none.starts_with("The plan's issues changed since you last looked (removed #14).\nThis session has no issues yet"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn attach_and_detach_change_the_plan() {
+        let f = fake();
+        let s = Server::new(Box::new(f));
+        s.call("get_plan", &json!({})).unwrap();
+        let r = s.call("attach_issue", &json!({"issue": "#13"})).unwrap();
+        // Its own change: no "issues changed" notice.
+        assert_eq!(
+            r,
+            "Added #13 \"Issue 13\" to the plan: call get_plan for its tasks. Plan: 2/6 tasks done."
+        );
+        let r = s.call("attach_issue", &json!({"issue": 12})).unwrap();
+        assert_eq!(r, "#12 is in the plan already.");
+        let r = s.call("detach_issue", &json!({"issue": 12})).unwrap();
+        assert!(r.starts_with("Removed #12 from the plan"), "{r}");
+        let e = s.call("detach_issue", &json!({"issue": 12})).unwrap_err();
+        assert_eq!(e, "#12 isn't in the plan.");
+        let text = s.call("get_plan", &json!({})).unwrap();
+        assert!(text.starts_with("Plan: 1/3"), "{text}");
+        assert!(text.contains("#13 Issue 13"), "{text}");
+        // Mistakes and refusals are tool errors.
+        let e = s.call("attach_issue", &json!({})).unwrap_err();
+        assert!(e.contains("issue is required"), "{e}");
+        let e = s.call("attach_issue", &json!({"issue": true})).unwrap_err();
+        assert!(e.contains("issue must be a number"), "{e}");
+        let e = s.call("attach_issue", &json!({"issue": 99})).unwrap_err();
+        assert!(e.contains("#99 isn't an issue"), "{e}");
+        let calls: Vec<String> = f
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("issues"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            calls,
+            ["issues [13] []", "issues [] [12]", "issues [99] []"]
+        );
+    }
+
+    #[test]
+    fn proposals_wait_for_the_user() {
+        let f = fake();
+        let s = Server::new(Box::new(f));
+        let r = s
+            .call(
+                "propose_issue",
+                &json!({"title": "Split the parser", "body": "## Why\nBig\n\n## Tasks\n- [ ] Split", "reason": "It grew"}),
+            )
+            .unwrap();
+        assert!(
+            r.starts_with("Proposed the new issue \"Split the parser\" (labels: enhancement)."),
+            "{r}"
+        );
+        let r = s
+            .call(
+                "propose_existing_issue",
+                &json!({"issue": "#45", "reason": "Same bug"}),
+            )
+            .unwrap();
+        assert!(
+            r.starts_with("Proposed #45 \"Issue 45\" for the plan."),
+            "{r}"
+        );
+        s.call(
+            "propose_issue",
+            &json!({"title": "Docs", "body": "b", "labels": ["docs", "good first issue"]}),
+        )
+        .unwrap();
+        // The daemon's refusals reach the model.
+        let e = s
+            .call("propose_existing_issue", &json!({"issue": 45}))
+            .unwrap_err();
+        assert!(e.contains("already proposed"), "{e}");
+        // Argument errors, before the daemon is asked.
+        for (args, want) in [
+            (json!({"body": "b"}), "title is required"),
+            (json!({"title": "t"}), "body is required"),
+            (json!({"title": 3, "body": "b"}), "title must be a string"),
+            (
+                json!({"title": "t", "body": "b", "labels": "bug"}),
+                "labels must be a list of strings",
+            ),
+            (
+                json!({"title": "t", "body": "b", "labels": [1]}),
+                "labels must be a list of strings",
+            ),
+            (
+                json!({"title": "t", "body": "b", "reason": 1}),
+                "reason must be a string",
+            ),
+        ] {
+            let e = s.call("propose_issue", &args).unwrap_err();
+            assert!(e.contains(want), "{args}: {e}");
+        }
+        let e = s.call("propose_existing_issue", &json!({})).unwrap_err();
+        assert!(e.contains("issue is required"), "{e}");
+        let proposed: Vec<String> = f
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("propose"))
+            .cloned()
+            .collect();
+        assert_eq!(proposed.len(), 4, "{proposed:?}");
+        assert!(proposed[0].contains("labels: []") && proposed[0].contains("Some(\"It grew\")"));
+        assert!(proposed[2].contains("\"good first issue\""), "{proposed:?}");
+        // get_plan lists them, so they aren't proposed again.
+        let text = s.call("get_plan", &json!({})).unwrap();
+        assert!(
+            text.ends_with(
+                "\nWaiting for the user (proposed, not in the plan until they accept; don't \
+                 propose these again):\n  - New issue \"Split the parser\" [enhancement]: It \
+                 grew\n  - #45 \"Issue 45\": Same bug\n  - New issue \"Docs\" [docs, good first \
+                 issue]\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn render_shows_failed_proposals_and_proposals_of_an_empty_plan() {
+        let mut plan = fake().plan.clone();
+        plan.items.clear();
+        plan.proposals.push(vibe_proto::PlanProposal {
+            id: "p1".into(),
+            kind: PlanProposalKind::New {
+                title: "Split".into(),
+                body: "b".into(),
+                labels: vec!["enhancement".into()],
+            },
+            reason: None,
+            error: Some("Couldn't file the issue on GitHub: HTTP 503".into()),
+        });
+        let text = render(&plan);
+        assert!(text.starts_with("This session has no issues yet"), "{text}");
+        assert!(
+            text.ends_with(
+                "  - New issue \"Split\" [enhancement]\n    ! Couldn't file the issue on GitHub: HTTP 503\n"
+            ),
+            "{text}"
+        );
+        plan.proposals.clear();
+        assert!(!render(&plan).contains("Waiting for the user"));
     }
 }

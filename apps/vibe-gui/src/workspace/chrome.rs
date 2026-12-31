@@ -581,8 +581,9 @@ impl Workspace {
         // Children of the row before the first file tab (the "+N more" chip
         // counts by position).
         let mut lead = 0;
-        // A session started from issues: its live plan, first.
-        if !s.issues.is_empty() {
+        // Its live plan, first (a running session without issues gets
+        // "No plan yet" and ＋ Add issue).
+        if crate::logic::session_plan::has_plan_tab(s) {
             lead += 2;
             let active = active_tab == Some(ActiveTab::Plan);
             row = row

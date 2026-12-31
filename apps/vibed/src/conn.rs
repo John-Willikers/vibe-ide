@@ -60,7 +60,7 @@ use vibe_ipc::Stream;
 use vibe_proto::{
     ClientMsg, Envelope, ErrorCode, FileScope, Frame, FrameCodec, GLOBAL_CHANNEL, MAX_FRAME_LEN,
     MergeResult, Message, PROTOCOL_VERSION, ProtoError, RunScope, ServerMsg, SessionInfo,
-    check_version,
+    SessionKind, SessionStatus, check_version,
 };
 
 use crate::claude_marketplaces::MarketVerb;
@@ -808,6 +808,96 @@ impl Conn {
     }
 }
 
+/// Refuse to change the plan of an Epic, ended or non-code session (as
+/// `SetSessionIssues` does).
+fn plan_editable(state: &State, s: &SessionInfo) -> Result<(), Fail> {
+    let why = if state.session_plans.is_epic(&s.id) {
+        "An Epic session's issues can't change."
+    } else if s.status == SessionStatus::Ended {
+        "This session has ended: its issues can't change."
+    } else if s.kind != SessionKind::Code {
+        "Only a code session's issues can change."
+    } else {
+        return Ok(());
+    };
+    Err(Fail::new(ErrorCode::InvalidRequest, why))
+}
+
+/// `AcceptPlanProposal`: file a new issue (with the user's `edit`), then
+/// add it, or the existing one, to the session's issues. A failure keeps
+/// the proposal with the error on it.
+fn accept_proposal(
+    state: &State,
+    session_id: &str,
+    id: &str,
+    edit: Option<vibe_proto::ProposalEdit>,
+) -> Result<ServerMsg, Fail> {
+    use vibe_proto::PlanProposalKind;
+    let s = state.sessions.get(session_id)?;
+    plan_editable(state, &s)?;
+    let plans = &state.session_plans;
+    let proposal = plans
+        .begin_accept(session_id, id)
+        .map_err(|e| Fail::new(ErrorCode::Conflict, e))?
+        .ok_or_else(|| Fail::new(ErrorCode::NotFound, "No such plan proposal."))?;
+    let fail = |filed: Option<(u64, String)>, e: String| {
+        plans.accepted(session_id, id, filed, Some(e.clone()));
+        Fail::new(ErrorCode::InvalidRequest, e)
+    };
+    let (number, filed) = match proposal.kind {
+        PlanProposalKind::New {
+            title,
+            body,
+            labels,
+        } => {
+            let (title, body, labels) = match edit {
+                Some(e) => (e.title, e.body, e.labels),
+                None => (title, body, labels),
+            };
+            let (title, body, labels) = match crate::session_plan::new_issue(&title, &body, &labels)
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    // Nothing was tried: the proposal stays as it was.
+                    plans.cancel_accept(session_id, id);
+                    return Err(Fail::new(ErrorCode::InvalidRequest, e));
+                }
+            };
+            let n = plans
+                .file_issue(&s.project_id, &title, &body, &labels)
+                .map_err(|e| fail(None, format!("Couldn't file the issue on GitHub: {e}")))?;
+            eprintln!("vibed: filed #{n} for session {session_id}'s plan (proposal {id})");
+            (n, Some((n, title)))
+        }
+        PlanProposalKind::Existing { number, .. } => {
+            if !s.issues.contains(&number) {
+                plans
+                    .check_issues(&s.project_id, &[number])
+                    .map_err(|e| fail(None, e))?;
+            }
+            (number, None)
+        }
+    };
+    let info = state
+        .sessions
+        .set_issues(session_id, &[number], &[])
+        .map_err(|e| {
+            let what = if filed.is_some() { "Filed" } else { "Found" };
+            fail(
+                filed.clone(),
+                format!("{what} #{number}, but couldn't add it: {e}"),
+            )
+        })?;
+    plans.accepted(session_id, id, None, None);
+    eprintln!(
+        "vibed: session {session_id}'s issues are now {:?} (proposal accepted)",
+        info.issues
+    );
+    state.publish(session_id);
+    let plan = plans.issues_changed(&(&info).into());
+    Ok(ServerMsg::SessionPlan(Box::new(plan)))
+}
+
 /// Requests that may block on git or the filesystem.
 fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
     let projects = &state.projects;
@@ -1530,6 +1620,70 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
                 .session_plans
                 .set_stage(&(&s).into(), issue, stage, note)
                 .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            ServerMsg::SessionPlan(Box::new(plan))
+        }
+        ClientMsg::SetSessionIssues {
+            session_id,
+            add,
+            remove,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            if state.session_plans.is_epic(&s.id) {
+                return Err(Fail::new(
+                    ErrorCode::InvalidRequest,
+                    "An Epic session's issues can't change.",
+                ));
+            }
+            // Only the numbers new to the session are checked on GitHub.
+            let mut new: Vec<u64> = Vec::new();
+            for n in &add {
+                if !s.issues.contains(n) && !remove.contains(n) && !new.contains(n) {
+                    new.push(*n);
+                }
+            }
+            // `set_issues` refuses ended and other kinds of sessions:
+            // GitHub isn't asked about those.
+            if s.status != SessionStatus::Ended && s.kind == SessionKind::Code {
+                state
+                    .session_plans
+                    .check_issues(&s.project_id, &new)
+                    .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            }
+            let info = state.sessions.set_issues(&session_id, &add, &remove)?;
+            if info.issues != s.issues {
+                eprintln!(
+                    "vibed: session {session_id}'s issues are now {:?} (client request)",
+                    info.issues
+                );
+            }
+            state.publish(&session_id);
+            state.session_plans.issues_changed(&(&info).into());
+            ServerMsg::SessionUpdated(state.with_cached_files(info))
+        }
+        ClientMsg::ProposePlanIssue {
+            session_id,
+            kind,
+            reason,
+        } => {
+            let s = state.sessions.get(&session_id)?;
+            plan_editable(state, &s)?;
+            let plan = state
+                .session_plans
+                .propose(&(&s).into(), kind, reason)
+                .map_err(|e| Fail::new(ErrorCode::InvalidRequest, e))?;
+            ServerMsg::SessionPlan(Box::new(plan))
+        }
+        ClientMsg::AcceptPlanProposal {
+            session_id,
+            id,
+            edit,
+        } => accept_proposal(state, &session_id, &id, edit)?,
+        ClientMsg::DiscardPlanProposal { session_id, id } => {
+            let s = state.sessions.get(&session_id)?;
+            let plan = state
+                .session_plans
+                .discard(&(&s).into(), &id)
+                .ok_or_else(|| Fail::new(ErrorCode::NotFound, "No such plan proposal."))?;
             ServerMsg::SessionPlan(Box::new(plan))
         }
         ClientMsg::GetClaudeSettings => crate::agents::claude_settings(state),

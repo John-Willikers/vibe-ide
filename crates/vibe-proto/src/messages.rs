@@ -1267,6 +1267,51 @@ pub enum ClientMsg {
         project_id: String,
         id: String,
     },
+    // ---- Editable session plans (protocol 63) ----
+    /// Change a running session's issues: `add` goes to the end of the
+    /// list in the order given, `remove` is taken out. Adding one already
+    /// there, or removing one that isn't, is a no-op. Added numbers must
+    /// be issues of the project's GitHub repo (`InvalidRequest`, "#N isn't
+    /// an issue on owner/repo"). Refused (`InvalidRequest`) for Epic
+    /// sessions, ended sessions and non-code sessions. Ticks made on a
+    /// removed issue stay on GitHub. Replies `SessionUpdated` (also pushed
+    /// to every connection); the new plan is pushed as
+    /// [`ServerMsg::SessionPlanChanged`].
+    SetSessionIssues {
+        session_id: String,
+        add: Vec<u64>,
+        remove: Vec<u64>,
+    },
+    // ---- Plan proposals (protocol 64) ----
+    /// Suggest an issue for the session's plan (the session's agent does,
+    /// through its plan tools): it waits in [`SessionPlan::proposals`]
+    /// for the user's OK. Nothing is filed or added until it is accepted.
+    /// An `Existing` one must be an issue of the project's repo that isn't
+    /// in the plan; the same issue (or a new one with the same title)
+    /// isn't proposed twice. Refused for Epic and ended sessions.
+    /// Replies [`ServerMsg::SessionPlan`] (also pushed).
+    ProposePlanIssue {
+        session_id: String,
+        kind: PlanProposalKind,
+        reason: Option<String>,
+    },
+    /// Accept a proposal: a `New` one is filed on GitHub (with `edit`'s
+    /// title, body and labels when given), then added to the session's
+    /// issues; an `Existing` one is just added. A failed filing keeps the
+    /// proposal with [`PlanProposal::error`] set (and replies the error).
+    /// Replies [`ServerMsg::SessionPlan`]; the session is pushed as
+    /// `SessionUpdated`. `NotFound` when there's no such proposal.
+    AcceptPlanProposal {
+        session_id: String,
+        id: String,
+        edit: Option<ProposalEdit>,
+    },
+    /// Drop a proposal. Replies [`ServerMsg::SessionPlan`] (also pushed);
+    /// `NotFound` when there's no such proposal.
+    DiscardPlanProposal {
+        session_id: String,
+        id: String,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -2256,6 +2301,45 @@ pub struct SessionPlan {
     /// change.
     #[serde(default)]
     pub reading: bool,
+    /// Issues the session's agent suggested, waiting for the user's OK
+    /// (protocol 64; see [`ClientMsg::ProposePlanIssue`]), oldest first.
+    #[serde(default)]
+    pub proposals: Vec<PlanProposal>,
+}
+
+/// An issue suggested for a [`SessionPlan`], not in it yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProposal {
+    /// The session's own id for it (for Accept / Discard).
+    pub id: String,
+    pub kind: PlanProposalKind,
+    /// Why the agent suggests it (one line).
+    pub reason: Option<String>,
+    /// Why the last attempt to file it on GitHub failed.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// What a [`PlanProposal`] adds to the plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanProposalKind {
+    /// An issue to file (`body` is markdown, with a `- [ ]` task list).
+    New {
+        title: String,
+        body: String,
+        labels: Vec<String>,
+    },
+    /// An issue already on GitHub; `title` as read when it was proposed.
+    Existing { number: u64, title: String },
+}
+
+/// The user's changes to a `New` proposal before filing it (see
+/// [`ClientMsg::AcceptPlanProposal`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalEdit {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
 }
 
 /// One issue of a [`SessionPlan`].

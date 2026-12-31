@@ -108,6 +108,15 @@ pub fn is_chat_only(agents: &[AgentInfo], name: &str) -> bool {
         .any(|a| a.name == name && a.protocol == AgentProtocol::Acp)
 }
 
+/// Whether agent `name` is Claude Code (it speaks its hooks): its code
+/// sessions get the plan tools (`vibe-session`), so Generate plan works.
+/// Unknown agents aren't.
+pub fn has_plan_tools(agents: &[AgentInfo], name: &str) -> bool {
+    agents
+        .iter()
+        .any(|a| a.name == name && a.config.claude_hooks)
+}
+
 /// The name badge on a session tab: none for Claude Code.
 pub fn tab_badge(agent: &str) -> Option<&str> {
     (agent != CLAUDE).then_some(agent)
@@ -324,7 +333,7 @@ mod tests {
                 args: vec![],
                 resume_args: vec![],
                 acp_args: vec![],
-                claude_hooks: false,
+                claude_hooks: protocol == AgentProtocol::Claude,
                 session_prompt: false,
             },
         }
@@ -342,6 +351,11 @@ mod tests {
         assert!(!is_chat_only(&agents, "claude"));
         assert!(!is_chat_only(&agents, "aider"));
         assert!(!is_chat_only(&agents, "unknown"));
+        // Generate plan needs the plan tools: Claude Code only.
+        assert!(has_plan_tools(&agents, "claude"));
+        assert!(!has_plan_tools(&agents, "gemini"));
+        assert!(!has_plan_tools(&agents, "aider"));
+        assert!(!has_plan_tools(&agents, "unknown"));
         assert_eq!(tab_badge("claude"), None);
         assert_eq!(tab_badge("gemini"), Some("gemini"));
         assert_eq!(preselect(&agents, Some("gemini"), "claude"), Some(1));

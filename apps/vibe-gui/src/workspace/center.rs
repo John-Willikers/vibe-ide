@@ -24,7 +24,7 @@ use crate::diff_view::{
     self, DiffTarget, DiffView, DiffViewEvent, ImageSource, ImageView, ImageViewEvent,
 };
 use crate::html_view::HtmlView;
-use crate::plan_tab::PlanTabView;
+use crate::plan_tab::{PlanTabEvent, PlanTabView};
 
 use super::Workspace;
 
@@ -247,12 +247,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Plan tab of the selected session (one started from issues).
+    /// The Plan tab of the selected session (see
+    /// [`has_plan_tab`](crate::logic::session_plan::has_plan_tab)).
     pub(super) fn open_plan(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.selected_session().cloned() else {
             return;
         };
-        if s.issues.is_empty() {
+        if !crate::logic::session_plan::has_plan_tab(&s) {
             return;
         }
         self.follow_user_moved(None, cx);
@@ -269,13 +270,46 @@ impl Workspace {
             }
             None => {
                 let backend = self.backend.clone();
-                let v = cx.new(|cx| PlanTabView::new(backend, s.id.clone(), cx));
+                let v =
+                    cx.new(|cx| PlanTabView::new(backend, s.id.clone(), s.project_id.clone(), cx));
+                cx.subscribe(&v, |this, view, ev: &PlanTabEvent, cx| match ev {
+                    PlanTabEvent::Generate(prompt) => this.generate_plan(view, prompt.clone(), cx),
+                })
+                .detach();
                 self.plan_views.insert(s.id.clone(), v.clone());
                 v
             }
         };
+        // Pushes keep it current from here (`SessionUpdated`).
+        let claude = crate::logic::agents::has_plan_tools(&self.agents, &s.agent);
+        view.update(cx, |v, cx| {
+            v.set_session(&s, cx);
+            v.set_claude(claude, cx);
+        });
         self.center = Center::Plan(view);
         self.start_plan_poll(cx);
+        cx.notify();
+    }
+
+    /// Generate plan / Update plan in `plan`'s tab: the session comes to
+    /// the front (its chat or console, so the user watches Claude work)
+    /// and the prompt goes to its agent; the tab hears how it went.
+    fn generate_plan(&mut self, plan: Entity<PlanTabView>, prompt: String, cx: &mut Context<Self>) {
+        let sid = plan.read(cx).session_id().to_string();
+        let Some(view) = self.session_views.get(&sid).cloned() else {
+            plan.update(cx, |p, cx| {
+                p.generate_sent(Err("The session's view isn't open.".into()), cx)
+            });
+            return;
+        };
+        self.select_session(sid, cx);
+        let sent = view.update(cx, |v, cx| v.submit_to_agent(prompt, cx));
+        let plan = plan.downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = sent.await;
+            let _ = plan.update(cx, |p, cx| p.generate_sent(result, cx));
+        })
+        .detach();
         cx.notify();
     }
 
