@@ -409,7 +409,9 @@ impl Workspace {
         let tone = logic::sessions::status_tone(&s.status);
         let label = self.numbers.label(s);
         let issues = logic::plan::issue_refs(&s.issues);
-        let tooltip: SharedString = match &issues {
+        let missing = logic::sessions::missing_folder_text(&s.status);
+        let unavailable = missing.is_some();
+        let tooltip = match &issues {
             Some(refs) => format!(
                 "⎇ {}  ·  {}  ·  works on {refs}",
                 s.branch,
@@ -420,6 +422,10 @@ impl Workspace {
                 s.branch,
                 logic::sessions::status_label(&s.status)
             ),
+        };
+        let tooltip: SharedString = match missing {
+            Some(m) => format!("{m}\n{tooltip}"),
+            None => tooltip,
         }
         .into();
         let group: SharedString = format!("session-tab-{ix}").into();
@@ -427,6 +433,7 @@ impl Workspace {
         let id_close = s.id.clone();
         let id_menu = s.id.clone();
         let exited = logic::sessions::is_exited(&s.status);
+        let can_restart = logic::sessions::can_restart(&s.status);
         div()
             .id(("session-tab", ix))
             .group(group.clone())
@@ -451,6 +458,8 @@ impl Workspace {
                 el.text_color(theme.tab_foreground)
                     .hover(|st| st.bg(theme.secondary_hover))
             })
+            // Greyed out while its worktree folder is missing.
+            .when(unavailable, |el| el.opacity(0.55).italic())
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.select_session(id_select.clone(), cx)))
             .child(status_dot(tone, cx))
@@ -507,10 +516,19 @@ impl Workspace {
                         });
                     })
                 };
-                menu.item(item("Restart", Some(SessionAction::Restart), false).disabled(!exited))
-                    .item(item("Stop", Some(SessionAction::Stop), false).disabled(exited))
-                    .separator()
-                    .item(item("End session…", None, true))
+                if unavailable {
+                    return menu
+                        .item(item("Retry", Some(SessionAction::Restart), false))
+                        .item(item("Forget", Some(SessionAction::Forget), false))
+                        .separator()
+                        .item(item("End session…", None, true));
+                }
+                menu.item(
+                    item("Restart", Some(SessionAction::Restart), false).disabled(!can_restart),
+                )
+                .item(item("Stop", Some(SessionAction::Stop), false).disabled(exited))
+                .separator()
+                .item(item("End session…", None, true))
             })
             .into_any_element()
     }
