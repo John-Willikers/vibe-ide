@@ -900,7 +900,8 @@ pub(crate) fn startup(plans: &PlanStore) {
 /// worker, before the usual telemetry):
 ///
 /// - after a planner tool call (`mcp__vibe-plan__*`, failed ones too) the
-///   thread's state is reloaded and pushed: the tool server wrote it;
+///   thread's state is reloaded and pushed: the tool server wrote it (not
+///   after the read-only `github_*` tools, which write nothing);
 /// - when a spike's turn ends (`Stop`) and its spike is no longer running
 ///   (it reported findings, or was stopped), its agent is stopped.
 pub(crate) fn on_hook(state: &State, sid: &str, payload: &Value) {
@@ -909,7 +910,7 @@ pub(crate) fn on_hook(state: &State, sid: &str, payload: &Value) {
         && payload
             .get("tool_name")
             .and_then(Value::as_str)
-            .is_some_and(is_planner_tool);
+            .is_some_and(|t| is_planner_tool(t) && !is_github_tool(t));
     let turn_done = event == Some("Stop") && payload.get("agent_id").is_none();
     if !planner_tool && !turn_done {
         return;
@@ -951,6 +952,12 @@ fn is_planner_tool(name: &str) -> bool {
     name.strip_prefix("mcp__")
         .and_then(|rest| rest.strip_prefix(plan_prompts::MCP_SERVER))
         .is_some_and(|rest| rest.starts_with("__"))
+}
+
+/// One of the planner's read-only GitHub tools (`crate::plan_github`).
+fn is_github_tool(name: &str) -> bool {
+    name.rsplit_once("__")
+        .is_some_and(|(_, t)| crate::plan_github::TOOLS.contains(&t))
 }
 
 // ---- Issues → sessions ----
@@ -1179,6 +1186,8 @@ mod tests {
         assert!(is_planner_tool("mcp__vibe-plan__upsert_draft"));
         assert!(is_planner_tool("mcp__vibe-plan__add_spike_findings"));
         assert!(!is_planner_tool("mcp__vibe-planner__x"));
+        assert!(is_github_tool("mcp__vibe-plan__github_issue"));
+        assert!(!is_github_tool("mcp__vibe-plan__upsert_draft"));
         assert!(!is_planner_tool("mcp__other__upsert_draft"));
         assert!(!is_planner_tool("Write"));
     }

@@ -39,6 +39,7 @@ pub mod merge;
 mod notify;
 pub mod permission_mcp;
 mod permissions;
+pub mod plan_github;
 pub mod plan_mcp;
 mod plan_prompts;
 mod plans;
