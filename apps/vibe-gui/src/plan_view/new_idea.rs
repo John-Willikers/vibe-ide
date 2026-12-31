@@ -7,6 +7,10 @@
 //! kept. Escape or a click outside asks first when something would be
 //! lost. A recording stops when the dialog closes or the tab hides.
 //!
+//! An idea row's pencil opens the same dialog as **Edit idea**: its text,
+//! and its files fetched back into the composer; **Save** sends `EditIdea`
+//! with what the composer then holds.
+//!
 //! Idea rows show small thumbnails of their images (fetched with
 //! `GetIdeaAttachment`, downscaled, cached per idea and file name) and
 //! file chips for the rest; a thumbnail opens larger in a viewer.
@@ -35,16 +39,28 @@ use crate::chat::{Attachment, Composer, ComposerEvent, ComposerOptions, Composer
 use crate::logic::keymap::Command;
 use crate::logic::plan as rules;
 
-/// The open **New idea** dialog.
+/// The open **New idea** (or **Edit idea**) dialog.
 pub(super) struct NewIdeaDialog {
     composer: Entity<Composer>,
-    /// `AddIdea` in flight.
+    /// The inbox idea being edited (else a new one).
+    editing: Option<EditedIdea>,
+    /// The edited idea's files still being fetched into the composer
+    /// (or one failed): nothing can be saved yet.
+    loading: bool,
+    /// `AddIdea` / `EditIdea` in flight.
     busy: bool,
     error: Option<SharedString>,
     /// "Discard this idea?" being asked (Escape or a click outside with
     /// something in the dialog).
     confirm_discard: bool,
     _sub: Subscription,
+}
+
+/// The idea an **Edit idea** dialog started from.
+pub(super) struct EditedIdea {
+    id: String,
+    text: String,
+    files: Vec<String>,
 }
 
 /// An idea's picture, as fetched.
@@ -69,6 +85,102 @@ impl PlanView {
             d.composer.update(cx, |c, cx| c.request_focus(cx));
             return;
         }
+        self.open_idea_dialog(None, cx);
+    }
+
+    /// Open an inbox idea in the dialog to edit it: its text at once, its
+    /// files once fetched (in their order). Another dialog open: focus it.
+    pub(super) fn open_edit_idea(
+        &mut self,
+        idea_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(d) = &self.new_idea {
+            d.composer.update(cx, |c, cx| c.request_focus(cx));
+            return;
+        }
+        let Some(idea) = self.inbox.iter().find(|i| i.id == idea_id).cloned() else {
+            return;
+        };
+        let Some(b) = self.backend.clone() else {
+            cx.emit(PlanViewEvent::Error("Not connected to vibed.".into()));
+            return;
+        };
+        self.open_idea_dialog(
+            Some(EditedIdea {
+                id: idea.id.clone(),
+                text: idea.text.clone(),
+                files: idea.attachments.iter().map(|a| a.name.clone()).collect(),
+            }),
+            cx,
+        );
+        let Some(d) = &mut self.new_idea else { return };
+        d.composer
+            .update(cx, |c, cx| c.set_text(&idea.text, window, cx));
+        if idea.attachments.is_empty() {
+            return;
+        }
+        d.loading = true;
+        let composer = d.composer.downgrade();
+        let token = self.generation.current();
+        let fetches: Vec<_> = idea
+            .attachments
+            .iter()
+            .map(|a| {
+                let fut = b.request(ClientMsg::GetIdeaAttachment {
+                    project_id: self.project_id.clone(),
+                    idea_id: idea.id.clone(),
+                    name: a.name.clone(),
+                });
+                (a.name.clone(), fut)
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let mut files = Vec::with_capacity(fetches.len());
+            let mut failed = None;
+            for (name, fut) in fetches {
+                match fut.await {
+                    Ok(ServerMsg::FileContent { bytes, .. }) => files.push((name, bytes)),
+                    Ok(other) => {
+                        failed = Some(format!("{name}: unexpected reply {other:?}"));
+                        break;
+                    }
+                    Err(e) => {
+                        failed = Some(format!("{name}: {}", error_text(&e)));
+                        break;
+                    }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !this.generation.is_current(token) {
+                    return;
+                }
+                // Not if this dialog closed meanwhile.
+                let Some(d) = &mut this.new_idea else { return };
+                if composer.upgrade().as_ref() != Some(&d.composer) {
+                    return;
+                }
+                match failed {
+                    // Saving now would drop the file.
+                    Some(e) => d.error = Some(format!("Couldn't load {e}").into()),
+                    None => {
+                        d.loading = false;
+                        d.composer.update(cx, |c, cx| {
+                            for (name, bytes) in files {
+                                c.add_attachment(name, bytes, cx);
+                            }
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the dialog: a new idea, or `editing` one.
+    fn open_idea_dialog(&mut self, editing: Option<EditedIdea>, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         let composer = cx.new(|cx| {
             let mut c = Composer::new(
@@ -96,7 +208,7 @@ impl PlanView {
         let sub = cx.subscribe(&composer, |this, _, ev: &ComposerEvent, cx| match ev {
             ComposerEvent::Submit {
                 text, attachments, ..
-            } => this.add_idea(text.clone(), attachments, cx),
+            } => this.save_idea(text.clone(), attachments, cx),
             ComposerEvent::Changed => cx.notify(),
             ComposerEvent::Error(e) => {
                 if let Some(d) = &mut this.new_idea {
@@ -107,6 +219,8 @@ impl PlanView {
         });
         self.new_idea = Some(NewIdeaDialog {
             composer,
+            editing,
+            loading: false,
             busy: false,
             error: None,
             confirm_discard: false,
@@ -130,7 +244,16 @@ impl PlanView {
             return;
         }
         let c = d.composer.read(cx);
-        if c.has_content(cx) || c.voice_active() {
+        let changed = match &d.editing {
+            None => c.has_content(cx),
+            Some(e) => {
+                c.draft(cx).trim() != e.text
+                    || !c.attachments().iter().map(|a| &a.name).eq(e.files.iter())
+            }
+        };
+        // Still loading its files: nothing the user did yet.
+        let changed = changed && !d.loading;
+        if changed || c.voice_active() {
             d.confirm_discard = true;
             cx.notify();
             return;
@@ -155,10 +278,10 @@ impl PlanView {
         }
     }
 
-    /// The composer's submit (Enter, or **Add idea**): `AddIdea` with the
-    /// attachments. The dialog closes once the daemon took it; an error
-    /// stays in the dialog and keeps everything.
-    fn add_idea(
+    /// The composer's submit (Enter, **Add idea** or **Save**): `AddIdea`
+    /// (or `EditIdea`) with the attachments. The dialog closes once the
+    /// daemon took it; an error stays in the dialog and keeps everything.
+    fn save_idea(
         &mut self,
         text: Option<String>,
         attachments: &[Attachment],
@@ -168,7 +291,7 @@ impl PlanView {
         let project_id = self.project_id.clone();
         let token = self.generation.current();
         let Some(d) = &mut self.new_idea else { return };
-        if d.busy {
+        if d.busy || d.loading {
             return;
         }
         d.confirm_discard = false;
@@ -192,17 +315,33 @@ impl PlanView {
         }
         d.busy = true;
         d.error = None;
-        let fut = b.request(ClientMsg::AddIdea {
-            project_id,
-            text,
-            attachments: attachments
-                .iter()
-                .map(|a| IdeaUpload {
-                    name: a.name.clone(),
-                    bytes: a.bytes.to_vec(),
-                })
-                .collect(),
-        });
+        let attachments: Vec<IdeaUpload> = attachments
+            .iter()
+            .map(|a| IdeaUpload {
+                name: a.name.clone(),
+                bytes: a.bytes.to_vec(),
+            })
+            .collect();
+        let (msg, failed) = match &d.editing {
+            None => (
+                ClientMsg::AddIdea {
+                    project_id,
+                    text,
+                    attachments,
+                },
+                "Not added",
+            ),
+            Some(e) => (
+                ClientMsg::EditIdea {
+                    project_id,
+                    idea_id: e.id.clone(),
+                    text,
+                    attachments,
+                },
+                "Not saved",
+            ),
+        };
+        let fut = b.request(msg);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
@@ -216,7 +355,7 @@ impl PlanView {
                         None
                     }
                     Ok(other) => Some(format!("Unexpected reply {other:?}")),
-                    Err(e) => Some(format!("Not added: {}", error_text(&e))),
+                    Err(e) => Some(format!("{failed}: {}", error_text(&e))),
                 };
                 match error {
                     None => this.close_new_idea(cx),
@@ -252,10 +391,20 @@ impl PlanView {
         let connected = self.backend.is_some();
         let d = self.new_idea.as_ref()?;
         let composer = d.composer.clone();
-        let hint: SharedString = if connected {
-            "Enter adds the idea · Shift+Enter for a new line · Esc cancels".into()
-        } else {
-            "Not connected to vibed: the idea can't be added until it's back.".into()
+        let editing = d.editing.is_some();
+        let hint: SharedString = match (connected, editing) {
+            (true, false) => {
+                "Enter adds the idea · Shift+Enter for a new line · Esc cancels".into()
+            }
+            (true, true) => {
+                "Enter saves the idea · Shift+Enter for a new line · Esc cancels".into()
+            }
+            (false, false) => {
+                "Not connected to vibed: the idea can't be added until it's back.".into()
+            }
+            (false, true) => {
+                "Not connected to vibed: the idea can't be saved until it's back.".into()
+            }
         };
         let status = ComposerStatus {
             enabled: connected,
@@ -265,7 +414,8 @@ impl PlanView {
         };
         composer.update(cx, |c, cx| c.set_status(status, cx));
         let has_content = composer.read(cx).has_content(cx);
-        let (busy, confirm, error) = (d.busy, d.confirm_discard, d.error.clone());
+        let (busy, loading, confirm, error) =
+            (d.busy, d.loading, d.confirm_discard, d.error.clone());
         let theme = cx.theme();
         let footer = if confirm {
             crate::modal::footer()
@@ -274,7 +424,11 @@ impl PlanView {
                         .flex_1()
                         .text_sm()
                         .text_color(theme.warning)
-                        .child("Discard this idea?"),
+                        .child(if editing {
+                            "Discard your changes?"
+                        } else {
+                            "Discard this idea?"
+                        }),
                 )
                 .child(
                     Button::new("new-idea-keep")
@@ -301,33 +455,39 @@ impl PlanView {
                 .child(
                     Button::new("new-idea-add")
                         .primary()
-                        .label("Add idea")
-                        .loading(busy)
-                        .disabled(!connected || !has_content)
+                        .label(if editing { "Save" } else { "Add idea" })
+                        .loading(busy || (loading && error.is_none()))
+                        .disabled(!connected || !has_content || loading)
                         .on_click(move |_, window, cx| {
                             add_composer.update(cx, |c, cx| c.submit(window, cx))
                         }),
                 )
         };
         let drop_target = composer.clone();
-        let card = crate::modal::card(
-            640.,
-            "New idea",
-            Some(
+        let (title, description) = if editing {
+            (
+                "Edit idea",
+                "Change the words, add or remove pictures and files: it stays in the \
+                 inbox until you plan it.",
+            )
+        } else {
+            (
+                "New idea",
                 "A few words, a picture of the product or the bug, a file: it waits \
-                 in the inbox until you plan it."
-                    .into(),
-            ),
-            cx,
-        )
-        .id("new-idea-dialog")
-        .drag_over::<gpui::ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().info.opacity(0.06)))
-        .on_drop(move |paths: &gpui::ExternalPaths, _, cx| {
-            drop_target.update(cx, |c, cx| c.on_drop_paths(paths, cx))
-        })
-        .child(composer)
-        .when_some(error, |el, e| el.child(crate::modal::error_line(e, cx)))
-        .child(footer);
+                 in the inbox until you plan it.",
+            )
+        };
+        let card = crate::modal::card(640., title, Some(description.into()), cx)
+            .id("new-idea-dialog")
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, cx| {
+                style.bg(cx.theme().info.opacity(0.06))
+            })
+            .on_drop(move |paths: &gpui::ExternalPaths, _, cx| {
+                drop_target.update(cx, |c, cx| c.on_drop_paths(paths, cx))
+            })
+            .child(composer)
+            .when_some(error, |el, e| el.child(crate::modal::error_line(e, cx)))
+            .child(footer);
         Some(crate::modal::modal_dismissable(
             "new-idea-modal",
             card,

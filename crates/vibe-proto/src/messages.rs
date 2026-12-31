@@ -526,6 +526,18 @@ pub enum ClientMsg {
         project_id: String,
         idea_id: String,
     },
+    /// Rewrite an idea still waiting in the inbox (protocol 65): its text
+    /// and files become `text` and `attachments` (send the kept files
+    /// again; the same limits as [`ClientMsg::AddIdea`]). Refused
+    /// (`InvalidRequest`) once a Plan thread picked it up. Replies
+    /// [`ServerMsg::Inbox`] (also pushed).
+    EditIdea {
+        project_id: String,
+        idea_id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<IdeaUpload>,
+    },
     /// Start a Plan thread: a chat-view session of kind
     /// [`SessionKind::Plan`] whose agent can only read and search, and
     /// shapes issue drafts through the planner tools. With `idea_id`, the

@@ -135,6 +135,22 @@ pub(crate) fn delete_idea(
     Ok(ideas)
 }
 
+/// `ClientMsg::EditIdea`: also pushed to every connection.
+pub(crate) fn edit_idea(
+    state: &State,
+    project_id: &str,
+    idea_id: &str,
+    text: &str,
+    attachments: Vec<IdeaUpload>,
+) -> Result<Vec<InboxIdea>> {
+    state.projects.path_of(project_id)?;
+    let ideas = state
+        .plans
+        .edit_idea(project_id, idea_id, text, attachments)?;
+    push_inbox(state, project_id, &ideas);
+    Ok(ideas)
+}
+
 /// `ClientMsg::GetIdeaAttachment`: `(name, bytes, is_binary)`.
 pub(crate) fn idea_attachment(
     state: &State,

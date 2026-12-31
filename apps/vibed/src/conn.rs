@@ -1391,6 +1391,15 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             let ideas = plans::delete_idea(state, &project_id, &idea_id)?;
             ServerMsg::Inbox { project_id, ideas }
         }
+        ClientMsg::EditIdea {
+            project_id,
+            idea_id,
+            text,
+            attachments,
+        } => {
+            let ideas = plans::edit_idea(state, &project_id, &idea_id, &text, attachments)?;
+            ServerMsg::Inbox { project_id, ideas }
+        }
         ClientMsg::StartPlanThread {
             project_id,
             idea_id,

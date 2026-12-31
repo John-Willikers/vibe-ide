@@ -776,6 +776,7 @@ impl PlanView {
         for (ix, idea) in ideas.into_iter().enumerate() {
             let plan_id = idea.id.clone();
             let del_id = idea.id.clone();
+            let edit_id = idea.id.clone();
             let starting_this = self.starting.as_ref() == Some(&Some(idea.id.clone()));
             let group: SharedString = format!("idea-{ix}").into();
             let attachments = self.render_idea_attachments(ix, idea, cx);
@@ -821,9 +822,20 @@ impl PlanView {
                                     })),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .invisible()
                                     .group_hover(group, |st| st.visible())
+                                    .child(
+                                        Button::new(("idea-edit", ix))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(Lucide::Pencil)
+                                            .disabled(!connected || self.new_idea.is_some())
+                                            .tooltip("Edit this idea")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_edit_idea(&edit_id, window, cx)
+                                            })),
+                                    )
                                     .child(
                                         Button::new(("idea-delete", ix))
                                             .xsmall()
