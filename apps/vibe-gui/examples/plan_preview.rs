@@ -133,6 +133,7 @@ fn epic() -> SessionPlan {
         error: None,
         epic: false,
         reading: false,
+        proposals: Vec::new(),
     }
 }
 

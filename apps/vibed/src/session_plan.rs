@@ -920,6 +920,7 @@ fn empty(session_id: &str) -> SessionPlan {
         error: None,
         epic: false,
         reading: false,
+        proposals: Vec::new(),
     }
 }
 
@@ -961,6 +962,7 @@ fn build(
         error: t.error.clone(),
         epic: epic.is_some(),
         reading: t.readers > 0,
+        proposals: Vec::new(),
     }
 }
 

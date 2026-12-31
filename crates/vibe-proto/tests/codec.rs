@@ -858,6 +858,41 @@ fn client_samples() -> Vec<ClientMsg> {
             add: vec![],
             remove: vec![],
         },
+        ClientMsg::ProposePlanIssue {
+            session_id: "s1".into(),
+            kind: PlanProposalKind::New {
+                title: "Split the parser".into(),
+                body: "## Why\nBig.\n\n## Tasks\n- [ ] Split\n".into(),
+                labels: vec!["enhancement".into()],
+            },
+            reason: Some("It grew".into()),
+        },
+        ClientMsg::ProposePlanIssue {
+            session_id: "s1".into(),
+            kind: PlanProposalKind::Existing {
+                number: 45,
+                title: String::new(),
+            },
+            reason: None,
+        },
+        ClientMsg::AcceptPlanProposal {
+            session_id: "s1".into(),
+            id: "p1".into(),
+            edit: Some(ProposalEdit {
+                title: "Split it".into(),
+                body: "b".into(),
+                labels: vec![],
+            }),
+        },
+        ClientMsg::AcceptPlanProposal {
+            session_id: "s1".into(),
+            id: "p2".into(),
+            edit: None,
+        },
+        ClientMsg::DiscardPlanProposal {
+            session_id: "s1".into(),
+            id: "p1".into(),
+        },
     ]
 }
 
@@ -1699,6 +1734,27 @@ fn server_samples() -> Vec<ServerMsg> {
         error: None,
         epic: true,
         reading: true,
+        proposals: vec![
+            PlanProposal {
+                id: "p1".into(),
+                kind: PlanProposalKind::New {
+                    title: "Split".into(),
+                    body: "## Tasks\n- [ ] a\n".into(),
+                    labels: vec!["enhancement".into()],
+                },
+                reason: Some("big".into()),
+                error: Some("HTTP 503".into()),
+            },
+            PlanProposal {
+                id: "p2".into(),
+                kind: PlanProposalKind::Existing {
+                    number: 45,
+                    title: "Old one".into(),
+                },
+                reason: None,
+                error: None,
+            },
+        ],
     };
     v.push(ServerMsg::SessionPlan(Box::new(plan.clone())));
     v.push(ServerMsg::SessionPlanChanged(Box::new(plan)));
@@ -2808,8 +2864,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_62() {
-    assert_eq!(PROTOCOL_VERSION, 62);
+fn protocol_version_is_63() {
+    assert_eq!(PROTOCOL_VERSION, 63);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that
@@ -3014,6 +3070,7 @@ fn session_plan_reading_defaults_to_false() {
     let old = r#"{"session_id": "s", "items": [], "updated_at": 0, "error": null, "epic": true}"#;
     let plan = serde_json::from_str::<SessionPlan>(old).unwrap();
     assert!(plan.epic && !plan.reading);
+    assert!(plan.proposals.is_empty());
     let reading = SessionPlan {
         reading: true,
         ..plan

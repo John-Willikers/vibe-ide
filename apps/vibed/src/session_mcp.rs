@@ -878,6 +878,7 @@ mod tests {
                 error: None,
                 epic: false,
                 reading: false,
+                proposals: Vec::new(),
             },
             calls: Mutex::new(Vec::new()),
         }))
