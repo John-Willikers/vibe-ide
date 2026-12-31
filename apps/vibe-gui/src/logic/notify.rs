@@ -111,6 +111,7 @@ pub fn tone(n: &Notification) -> Tone {
             }
         }
         NotifyKind::ScheduleRun => Tone::Info,
+        NotifyKind::DevDrive => Tone::Warning,
     }
 }
 
@@ -189,6 +190,7 @@ pub fn kind_label(kind: NotifyKind) -> &'static str {
         NotifyKind::SessionInput => "An agent needs your input",
         NotifyKind::ActionsRunFinished => "A GitHub Actions run finishes",
         NotifyKind::ScheduleRun => "A schedule runs",
+        NotifyKind::DevDrive => "A Dev Drive is missing or needs care",
     }
 }
 

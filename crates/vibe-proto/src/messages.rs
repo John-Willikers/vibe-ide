@@ -1701,15 +1701,19 @@ pub enum NotifyKind {
     ActionsRunFinished,
     /// A schedule ran.
     ScheduleRun,
+    /// A Dev Drive Vibe made is not attached, or its startup task is out
+    /// of date (protocol 62). Links to `vibe://devdrive/<letter>`.
+    DevDrive,
 }
 
 impl NotifyKind {
     /// Every kind, in settings order.
-    pub const ALL: [NotifyKind; 4] = [
+    pub const ALL: [NotifyKind; 5] = [
         NotifyKind::SessionDone,
         NotifyKind::SessionInput,
         NotifyKind::ActionsRunFinished,
         NotifyKind::ScheduleRun,
+        NotifyKind::DevDrive,
     ];
 
     /// Its key in `[notifications.channels]` of `config.toml`.
@@ -1719,6 +1723,7 @@ impl NotifyKind {
             NotifyKind::SessionInput => "session_input",
             NotifyKind::ActionsRunFinished => "actions_run_finished",
             NotifyKind::ScheduleRun => "schedule_run",
+            NotifyKind::DevDrive => "dev_drive",
         }
     }
 

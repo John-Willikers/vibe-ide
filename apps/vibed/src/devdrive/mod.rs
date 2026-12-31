@@ -27,6 +27,7 @@ mod create;
 mod known;
 mod script;
 mod status;
+pub(crate) mod watch;
 #[cfg(windows)]
 mod windows;
 

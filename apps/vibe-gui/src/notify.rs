@@ -761,6 +761,7 @@ fn kind_icon(kind: NotifyKind) -> Lucide {
         NotifyKind::SessionInput => Lucide::MessageCircleQuestionMark,
         NotifyKind::ActionsRunFinished => Lucide::Workflow,
         NotifyKind::ScheduleRun => Lucide::Clock,
+        NotifyKind::DevDrive => Lucide::HardDrive,
     }
 }
 
