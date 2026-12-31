@@ -1,7 +1,7 @@
 //! End to end: a session started from GitHub issues, its live plan and the
 //! plan tool server (`vibed session-mcp`), against an in-process `vibed`
 //! and a fake `gh` on `PATH` that keeps each issue's JSON in a file (GET
-//! prints it, PATCH rewrites its body).
+//! prints it, PATCH rewrites its body, POST files a new one).
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, IssueStage, MergeStrategy, ServerMsg, SessionInfo, SessionPlan};
+use vibe_proto::{
+    ClientMsg, IssueStage, MergeStrategy, PlanProposalKind, ProposalEdit, ServerMsg, SessionInfo,
+    SessionPlan,
+};
 use vibe_transport::{Client, ClientEvent, Events};
 
 const T: Duration = Duration::from_secs(20);
@@ -34,6 +37,19 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ "$M" = POST ]; then
+  # Files issue 500, 501...: its input kept in created-<n>.json. A file
+  # `fail-post` makes the next one fail.
+  [ -f "$D/fail-post" ] && { rm "$D/fail-post"; echo "gh: Service Unavailable (HTTP 503)" >&2; exit 1; }
+  N=$(cat "$D/next" 2>/dev/null || echo 500); echo $((N + 1)) > "$D/next"
+  cat > "$D/created-$N.json"
+  H="{\"number\":$N,\"id\":$((9000 + N)),\"state\":\"open\",\"html_url\":\"https://github.com/o/r/issues/$N\""
+  printf '%s' "$H" > "$D/head-$N"
+  { printf '%s,' "$H"; tail -c +2 "$D/created-$N.json"; } > "$D/issue-$N.json.new"
+  mv "$D/issue-$N.json.new" "$D/issue-$N.json"
+  printf '%s}\n' "$H"
+  exit 0
+fi
 N=${E##*/}
 F="$D/issue-$N.json"
 [ -f "$F" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
@@ -291,6 +307,7 @@ async fn session_plans_end_to_end() {
     an_issue_sessions_plan_is_read_ticked_and_written_back().await;
     epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues().await;
     a_running_sessions_issues_change_and_everything_follows().await;
+    claude_changes_the_plan_and_its_proposals_wait_for_the_user().await;
 }
 
 /// Another code session in project `p` (made by [`issue_session`]), on
@@ -704,6 +721,214 @@ async fn an_issue_sessions_plan_is_read_ticked_and_written_back() {
         dirs.body(11),
         "## Tasks\n- [ ] Parse\n  - [x] Nested\n- [ ] Test\n\n## Found along the way\n\n- [x] Fix a typo in the README\n\n<!-- vibe:plan thread=t1 draft=d2 -->"
     );
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// What the fake GitHub was asked to file as issue `n` (`None`: nothing).
+fn created(dirs: &Dirs, n: u64) -> Option<Value> {
+    let text = std::fs::read_to_string(dirs.bin().join(format!("created-{n}.json"))).ok()?;
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+/// `GetSessionPlan`.
+async fn plan_of(c: &Client, sid: &str) -> SessionPlan {
+    match c
+        .request(ClientMsg::GetSessionPlan {
+            session_id: sid.into(),
+            refresh: false,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::SessionPlan(p) => *p,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `AcceptPlanProposal`; the reply, or the error's text.
+async fn accept(
+    c: &Client,
+    sid: &str,
+    id: &str,
+    edit: Option<ProposalEdit>,
+) -> Result<ServerMsg, String> {
+    c.request(ClientMsg::AcceptPlanProposal {
+        session_id: sid.into(),
+        id: id.into(),
+        edit,
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn claude_changes_the_plan_and_its_proposals_wait_for_the_user() {
+    let dirs = Dirs::new();
+    dirs.issue(12, "Dark mode", None, "## Tasks\n- [ ] Toggle\n");
+    dirs.issue(45, "Old bug", None, "## Tasks\n- [ ] Fix\n");
+    dirs.issue(46, "Asked for", None, "## Tasks\n- [ ] Do\n");
+    let sid = issue_session(&dirs, vec![12]).await;
+
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut ev) = daemon.client().await;
+    assert!(plan_of(&c, &sid).await.proposals.is_empty());
+
+    // Claude attaches and detaches an issue the user asked about, and
+    // proposes two new issues and an existing one.
+    let (sock, id) = (daemon.sock.clone(), sid.clone());
+    let replies = tokio::task::spawn_blocking(move || {
+        mcp(
+            &sock,
+            &id,
+            &[
+                ("attach_issue", json!({"issue": 46})),
+                ("detach_issue", json!({"issue": 46})),
+                (
+                    "propose_issue",
+                    json!({
+                        "title": "Split the parser",
+                        "body": "## Why\nBig.\n\n## Tasks\n- [ ] Split\n- [ ] Test",
+                        "reason": "It grew",
+                    }),
+                ),
+                (
+                    "propose_existing_issue",
+                    json!({"issue": 45, "reason": "Same bug"}),
+                ),
+                ("propose_existing_issue", json!({"issue": 12})),
+                ("propose_existing_issue", json!({"issue": 99})),
+                (
+                    "propose_issue",
+                    json!({"title": "Docs", "body": "## Tasks\n- [ ] Write", "labels": ["docs"]}),
+                ),
+                ("propose_issue", json!({"title": "docs", "body": "again"})),
+                ("get_plan", json!({})),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    for (i, r) in replies.iter().enumerate() {
+        let refused = [4, 5, 7].contains(&i);
+        assert_eq!(r["isError"], refused, "{i}: {r}");
+    }
+    assert!(
+        text(&replies[0]).starts_with("Added #46 \"Asked for\" to the plan"),
+        "{}",
+        text(&replies[0])
+    );
+    assert!(text(&replies[1]).starts_with("Removed #46"));
+    assert!(text(&replies[4]).contains("#12 is already in the plan"));
+    assert!(text(&replies[5]).contains("#99 isn't an issue on o/r"));
+    assert!(text(&replies[7]).contains("already proposed"));
+    let plan_text = text(&replies[8]);
+    assert!(
+        plan_text.contains(
+            "  - New issue \"Split the parser\" [enhancement]: It grew\n  - #45 \"Old bug\": Same \
+             bug\n  - New issue \"Docs\" [docs]\n"
+        ),
+        "{plan_text}"
+    );
+    let plan = pushed(&mut ev, |p| p.session_id == sid && p.proposals.len() == 3).await;
+    assert_eq!(numbers(&plan), [12]);
+    // Nothing filed yet.
+    assert!(created(&dirs, 500).is_none());
+    drop(c);
+    daemon.shutdown().await;
+
+    // The proposals survive a restart.
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut ev) = daemon.client().await;
+    let plan = plan_of(&c, &sid).await;
+    let ids: Vec<String> = plan.proposals.iter().map(|p| p.id.clone()).collect();
+    assert_eq!(ids.len(), 3);
+    assert!(matches!(
+        &plan.proposals[1].kind,
+        PlanProposalKind::Existing { number: 45, title } if title == "Old bug"
+    ));
+
+    // GitHub fails the filing: the proposal stays, with the error.
+    std::fs::write(dirs.bin().join("fail-post"), "").unwrap();
+    let err = accept(&c, &sid, &ids[0], None).await.unwrap_err();
+    assert!(err.contains("Couldn't file the issue on GitHub"), "{err}");
+    let plan = pushed(&mut ev, |p| {
+        p.proposals.first().is_some_and(|p| p.error.is_some())
+    })
+    .await;
+    assert!(matches!(
+        plan.proposals[0].kind,
+        PlanProposalKind::New { .. }
+    ));
+    assert_eq!(numbers(&plan), [12]);
+
+    // Accepted with the user's edits: filed (default labels), then added.
+    let edit = ProposalEdit {
+        title: "Split the parser in two".into(),
+        body: "## Why\nBig.\n\n## Tasks\n- [ ] Split\n- [ ] Test".into(),
+        labels: vec![],
+    };
+    let r = accept(&c, &sid, &ids[0], Some(edit)).await.unwrap();
+    assert!(matches!(r, ServerMsg::SessionPlan(_)), "{r:?}");
+    let filed = created(&dirs, 500).expect("filed");
+    assert_eq!(filed["title"], "Split the parser in two");
+    assert_eq!(filed["labels"], json!(["enhancement"]));
+    let plan = pushed(&mut ev, |p| {
+        p.session_id == sid && numbers(p) == [12, 500] && p.proposals.len() == 2
+    })
+    .await;
+    let new = &plan.items[1];
+    assert_eq!(new.title, "Split the parser in two");
+    assert_eq!(new.tasks.len(), 2);
+    assert!(plan.proposals.iter().all(|p| p.id != ids[0]));
+
+    // An existing issue is just added.
+    accept(&c, &sid, &ids[1], None).await.unwrap();
+    pushed(&mut ev, |p| {
+        numbers(p) == [12, 500, 45] && p.proposals.len() == 1
+    })
+    .await;
+    assert!(created(&dirs, 501).is_none());
+
+    // Discarded: gone, nothing filed.
+    let r = c
+        .request(ClientMsg::DiscardPlanProposal {
+            session_id: sid.clone(),
+            id: ids[2].clone(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::SessionPlan(plan) = r else {
+        panic!("{r:?}")
+    };
+    assert!(plan.proposals.is_empty());
+    assert!(created(&dirs, 501).is_none());
+    let err = c
+        .request(ClientMsg::DiscardPlanProposal {
+            session_id: sid.clone(),
+            id: ids[2].clone(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("No such plan proposal"), "{err}");
+    let err = accept(&c, &sid, &ids[0], None).await.unwrap_err();
+    assert!(err.contains("No such plan proposal"), "{err}");
+
+    // The session's issues are the accepted ones, after a restart too.
+    drop(c);
+    daemon.shutdown().await;
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    let listed = match c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Sessions(list) => list,
+        other => panic!("{other:?}"),
+    };
+    let s = listed.iter().find(|s| s.id == sid).unwrap();
+    assert_eq!(s.issues, [12, 500, 45]);
     drop(c);
     daemon.shutdown().await;
 }
