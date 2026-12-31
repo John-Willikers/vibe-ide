@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use vibe_core::agents::{AgentProtocol, AgentSpec};
 use vibe_core::sessions::{CreateOpts, SessionManager, claude_project_dir_name};
-use vibe_core::{Config, ProjectManager};
+use vibe_core::{Config, CoreError, ProjectManager};
 use vibe_git::CliGit;
 
 static ENV: Once = Once::new();
@@ -266,4 +266,109 @@ fn stray_folders_without_git_are_not_sessions() {
     fs::create_dir_all(&dir).unwrap();
     fs::create_dir_all(fx.config().worktrees_root().join("proj").join("not-an-id")).unwrap();
     assert!(sm.find_lost("proj").unwrap().is_empty());
+}
+
+// ----------------------------------------------------------------- recover
+
+#[test]
+fn recover_is_refused_for_sessions_that_are_not_lost() {
+    let fx = Fixture::new();
+    let info = made_session(&fx);
+    let sm = fx.manager();
+    assert!(matches!(
+        sm.recover("proj", &info.id),
+        Err(CoreError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        sm.recover("proj", "0b6c3a0e-1111-4222-8333-444455556666"),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        sm.recover("proj", "../etc"),
+        Err(CoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_gone_worktree_is_checked_out_again_from_its_branch() {
+    let fx = Fixture::new();
+    let info = made_session(&fx);
+    fx.forget_record(&info.id);
+    fs::remove_dir_all(&info.worktree_path).unwrap();
+
+    let sm = fx.manager();
+    let back = sm.recover("proj", &info.id).unwrap();
+    assert_eq!(back.worktree_path, info.worktree_path);
+    assert_eq!(back.branch, info.branch);
+    let wt = Path::new(&back.worktree_path);
+    assert_eq!(git(wt, &["branch", "--show-current"]), info.branch);
+    // The branch's commit is there again.
+    assert_eq!(fs::read_to_string(wt.join("work.txt")).unwrap(), "work\n");
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, &format!("ARGS:--resume {}|", info.id));
+}
+
+#[test]
+fn a_session_with_only_its_transcript_gets_a_fresh_worktree() {
+    let fx = Fixture::new();
+    let info = made_session(&fx);
+    fx.forget_record(&info.id);
+    fs::remove_dir_all(&info.worktree_path).unwrap();
+    git(&fx.project_path(), &["worktree", "prune"]);
+    git(&fx.project_path(), &["branch", "-D", &info.branch]);
+
+    let sm = fx.manager();
+    let back = sm.recover("proj", &info.id).unwrap();
+    assert_eq!(back.branch, format!("vibe/{}", &info.id[..8]));
+    assert_eq!(sm.base(&info.id).unwrap(), "master");
+    let wt = Path::new(&back.worktree_path);
+    assert_eq!(git(wt, &["branch", "--show-current"]), back.branch);
+    assert!(!wt.join("work.txt").exists());
+    // Where Claude looks for it from this worktree.
+    assert!(
+        fx.transcripts
+            .path()
+            .join(claude_project_dir_name(wt))
+            .join(format!("{}.jsonl", info.id))
+            .is_file()
+    );
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, &format!("ARGS:--resume {}|", info.id));
+}
+
+#[test]
+fn a_worktree_with_broken_links_is_repaired_before_it_is_adopted() {
+    let fx = Fixture::new();
+    let info = made_session(&fx);
+    fx.forget_record(&info.id);
+    let wt = PathBuf::from(&info.worktree_path);
+    // A crash left the worktree's `.git` file pointing nowhere.
+    fs::write(wt.join(".git"), "gitdir: /nonexistent/worktrees/x\n").unwrap();
+
+    let sm = fx.manager();
+    let lost = sm.find_lost("proj").unwrap();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].needs_repair);
+    let back = sm.recover("proj", &info.id).unwrap();
+    assert_eq!(back.branch, info.branch);
+    assert_eq!(git(&wt, &["branch", "--show-current"]), info.branch);
+    assert!(sm.find_lost("proj").unwrap().is_empty());
+}
+
+#[test]
+fn a_claude_session_without_a_transcript_restarts_afresh_under_its_id() {
+    let fx = Fixture::new();
+    let info = made_session(&fx);
+    fx.forget_record(&info.id);
+    fs::remove_dir_all(fx.transcripts.path()).unwrap();
+    fs::create_dir_all(fx.transcripts.path()).unwrap();
+
+    let sm = fx.manager();
+    let lost = sm.find_lost("proj").unwrap();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(!lost[0].has_transcript);
+    assert_eq!(lost[0].title, None);
+    sm.recover("proj", &info.id).unwrap();
+    sm.restart(&info.id).unwrap();
+    wait_output(&sm, &info.id, &format!("ARGS:--session-id {}|", info.id));
 }

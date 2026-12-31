@@ -132,9 +132,11 @@ pub trait GitBackend: Send + Sync {
     /// Every worktree registered in `repo` (`git worktree list
     /// --porcelain`), the main checkout first.
     fn list_worktrees(&self, repo: &Path) -> Result<Vec<WorktreeEntry>>;
-    /// `git worktree repair <worktree_path>` run in `repo`: mends the
-    /// links between the repository and a worktree folder (its `.git`
-    /// file and the `worktrees/<name>/gitdir` entry).
+    /// `git worktree repair`, then `git worktree repair <worktree_path>`,
+    /// run in `repo`: mends the links between the repository and a
+    /// worktree folder (its `.git` file and the `worktrees/<name>/gitdir`
+    /// entry). Fine when the second fails but the first made the folder a
+    /// working worktree again.
     fn repair_worktree(&self, repo: &Path, worktree_path: &Path) -> Result<()>;
     /// New worktree at absolute `worktree_path` on the existing local
     /// `branch` (`git worktree add <path> <branch>`). Parent directories
@@ -1105,12 +1107,20 @@ impl GitBackend for CliGit {
         if !worktree_path.is_absolute() {
             return Err(GitError::RelativePath(worktree_path.to_path_buf()));
         }
+        // Without a path it rewrites the `.git` file of every worktree the
+        // repository knows (a broken one can't name its repository); with
+        // it, the repository's entry for a folder that moved.
+        let all = run(repo, &["worktree", "repair"]);
         let args: [&OsStr; 3] = [
             "worktree".as_ref(),
             "repair".as_ref(),
             worktree_path.as_os_str(),
         ];
-        run(repo, &args).map(drop)
+        match run(repo, &args) {
+            Ok(_) => Ok(()),
+            Err(_) if all.is_ok() && self.is_repo(worktree_path) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn checkout_worktree(&self, repo: &Path, worktree_path: &Path, branch: &str) -> Result<()> {

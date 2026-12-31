@@ -280,6 +280,263 @@ impl SessionManager {
         out.sort_by(|a, b| (b.last_active, &a.id).cmp(&(a.last_active, &b.id)));
         Ok(out)
     }
+
+    /// Bring lost session `id` of `project_id` (one [`find_lost`] lists)
+    /// back into the list, exited: [`restart`](Self::restart) then resumes
+    /// its conversation (`--resume <id>`) in its worktree.
+    ///
+    /// - Its worktree folder is adopted as it is, after `git worktree
+    ///   repair` when git lost track of it or its links are broken.
+    /// - A gone folder whose branch is left is checked out again at the
+    ///   usual place ([`worktree_path_for`](Self::worktree_path_for)).
+    /// - With only the transcript left, a fresh worktree on `vibe/<id8>`
+    ///   from the default branch, resuming the conversation.
+    ///
+    /// The transcript is copied where Claude looks for it from a new
+    /// worktree path. Rebuilt: branch, base (the default branch), agent
+    /// (Claude when there is a transcript, else the project's default),
+    /// creation time (the transcript's or folder's) and title (the first
+    /// prompt).
+    ///
+    /// [`find_lost`]: Self::find_lost
+    pub fn recover(&self, project_id: &str, id: &str) -> Result<SessionInfo> {
+        let id = session_id(&id.to_ascii_lowercase())
+            .ok_or_else(|| CoreError::Invalid(format!("not a session id: {id:?}")))?;
+        let _starting = self.projects.begin_session_start(project_id)?;
+        if self.lock().contains_key(&id) {
+            return Err(CoreError::AlreadyExists(format!("session {id}")));
+        }
+        let c = self
+            .lost_candidates(project_id)?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| CoreError::NotFound(format!("lost session {id} of {project_id}")))?;
+        let repo = self.projects.path_of(project_id)?;
+        let base = self.git.default_branch(&repo)?;
+
+        // (worktree, branch, whether it was made here, and its branch too)
+        let (worktree, branch, made, made_branch) = match (&c.folder, &c.branch) {
+            (Some(folder), _) => {
+                if !has_git_link(folder) {
+                    return Err(CoreError::Invalid(format!(
+                        "{} is not a git worktree (it has no .git); move it aside to \
+                         recover the session from its branch or transcript",
+                        folder.display()
+                    )));
+                }
+                if c.needs_repair {
+                    eprintln!(
+                        "vibe-core: recovering session {id}: git worktree repair {}",
+                        folder.display()
+                    );
+                    self.git.repair_worktree(&repo, folder)?;
+                }
+                if !self.git.is_repo(folder) {
+                    return Err(CoreError::Invalid(format!(
+                        "{} is not a working git worktree, even after `git worktree repair`",
+                        folder.display()
+                    )));
+                }
+                let branch = self
+                    .git
+                    .current_branch(folder)?
+                    .or_else(|| c.branch.clone())
+                    .ok_or_else(|| {
+                        CoreError::Invalid(format!(
+                            "{} has no branch checked out (detached HEAD); check one out first",
+                            folder.display()
+                        ))
+                    })?;
+                (folder.clone(), branch, false, false)
+            }
+            (None, Some(branch)) => {
+                // The gone folder's stale registration holds the branch.
+                self.git.prune_worktrees(&repo)?;
+                if let Some(at) = self.git.branch_worktree(&repo, branch)? {
+                    return Err(vibe_git::GitError::BranchCheckedOut {
+                        branch: branch.clone(),
+                        worktree: at,
+                    }
+                    .into());
+                }
+                let wt = self.worktree_path_for(project_id, &id);
+                self.git.checkout_worktree(&repo, &wt, branch)?;
+                (wt, branch.clone(), true, false)
+            }
+            (None, None) => {
+                let branch = format!("vibe/{}", &id[..8]);
+                let wt = self.worktree_path_for(project_id, &id);
+                self.git.create_worktree(&repo, &wt, &branch, &base)?;
+                (wt, branch, true, true)
+            }
+        };
+        let rollback = || {
+            if made {
+                let _ = self.git.remove_worktree(
+                    &repo,
+                    &worktree,
+                    made_branch.then_some(branch.as_str()),
+                    true,
+                );
+                remove_empty_worktree_dirs(&worktree);
+            }
+        };
+
+        if let (Some(t), Some(root)) = (&c.transcript, self.transcript_root()) {
+            let dir = root.join(claude_project_dir_name(&worktree));
+            if let Err(e) = place_transcript(t, &dir, &id) {
+                eprintln!(
+                    "vibe-core: recovering session {id}: transcript not copied to {}: {e}",
+                    dir.display()
+                );
+            }
+        }
+
+        let table = self.agent_table();
+        let claude = || {
+            table
+                .agents
+                .get("claude")
+                .filter(|s| s.hooks == HookFlavor::Claude)
+                .map(|s| s.name.clone())
+                .or_else(|| {
+                    table
+                        .agents
+                        .values()
+                        .find(|s| s.hooks == HookFlavor::Claude && s.protocol != AgentProtocol::Acp)
+                        .map(|s| s.name.clone())
+                })
+        };
+        let agent = c
+            .transcript
+            .as_ref()
+            .and_then(|_| claude())
+            .or_else(|| {
+                self.projects
+                    .default_agent(project_id)
+                    .filter(|a| table.agents.contains_key(a))
+            })
+            .unwrap_or_else(|| table.default_agent.clone());
+        let Some(spec) = table.agents.get(&agent).cloned() else {
+            rollback();
+            return Err(CoreError::UnknownAgent(agent));
+        };
+        let acp = spec.protocol == AgentProtocol::Acp;
+        let created_at = [c.transcript.as_deref(), c.folder.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(ctime)
+            .min()
+            .unwrap_or_else(now);
+        let record = SessionRecord {
+            id: id.clone(),
+            project_id: project_id.to_string(),
+            branch: branch.clone(),
+            base,
+            worktree_path: worktree.clone(),
+            agent,
+            extra_args: Vec::new(),
+            created_at,
+            title: c.transcript.as_deref().and_then(transcript_title),
+            pr_url: None,
+            pr_number: None,
+            pr_author: None,
+            pr_adopted: false,
+            merged_at: None,
+            merged_files: None,
+            merged_head: None,
+            merge_title: None,
+            touched: BTreeMap::new(),
+            chat_view: acp,
+            acp,
+            kind: SessionKind::Code,
+            issues: Vec::new(),
+            env: Vec::new(),
+            session_mcp_args: Vec::new(),
+            scratch: false,
+        };
+        if spec.hooks == HookFlavor::Claude {
+            self.trust_worktree(&repo, &worktree);
+        }
+        let rt = match idle_runtime(&id, self.ring_capacity) {
+            Ok(rt) => rt,
+            Err(e) => {
+                rollback();
+                return Err(e);
+            }
+        };
+        let chat = ChatRuntime::new(&id, self.session_dir(&id), self.chat_notices.clone());
+        let acp_rt = AcpRuntime::new(
+            &id,
+            Arc::clone(&chat),
+            self.session_dir(&id),
+            self.acp_notices.clone(),
+        );
+        let session = Arc::new(Session::new(record, rt, chat, acp_rt));
+        let mut map = self.lock();
+        if map.contains_key(&id) {
+            drop(map);
+            rollback();
+            return Err(CoreError::AlreadyExists(format!("session {id}")));
+        }
+        map.insert(id.clone(), Arc::clone(&session));
+        if let Err(e) = self.persist(&map) {
+            map.remove(&id);
+            drop(map);
+            rollback();
+            return Err(e);
+        }
+        drop(map);
+        eprintln!(
+            "vibe-core: recovered session {id} of {project_id} in {} on {branch}",
+            worktree.display()
+        );
+        Ok(info(&session))
+    }
+}
+
+/// When `p` was made (its modification time where the creation time isn't
+/// known).
+fn ctime(p: &Path) -> Option<i64> {
+    let m = fs::metadata(p).ok()?;
+    let t = m.created().or_else(|_| m.modified()).ok()?;
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
+/// Make `transcript` (session `id`'s) `<dir>/<id>.jsonl`, with its
+/// `<id>/` folder (subagents) next to it, so Claude's `--resume <id>` run
+/// in the worktree `dir` stands for finds it. Nothing is overwritten.
+fn place_transcript(transcript: &Path, dir: &Path, id: &str) -> std::io::Result<()> {
+    let to = dir.join(format!("{id}.jsonl"));
+    if to.exists() {
+        return Ok(());
+    }
+    create_private_dir(dir).map_err(|e| std::io::Error::other(e.to_string()))?;
+    fs::copy(transcript, &to)?;
+    if let Some(from) = transcript.parent().map(|p| p.join(id))
+        && from.is_dir()
+    {
+        copy_tree(&from, &dir.join(id))?;
+    }
+    Ok(())
+}
+
+/// Copy the folder `from` to `to` (files and folders; nothing else).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let ty = e.file_type()?;
+        let dest = to.join(e.file_name());
+        if ty.is_dir() {
+            copy_tree(&e.path(), &dest)?;
+        } else if ty.is_file() && !dest.exists() {
+            fs::copy(e.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
