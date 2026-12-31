@@ -9,7 +9,11 @@
 //! waiting: no edit controls), `noplan` (a session without issues: "No
 //! plan yet"), `picker` (＋ Add issue open, two issues ticked), `typed`
 //! (the picker with `#77` typed, not in the list), `remove` (× asks
-//! "Remove #20…?").
+//! "Remove #20…?"), `proposed` (no plan yet, Claude proposed two new
+//! issues and an existing one, one filing failed: Generate plan above),
+//! `proposals` (the epic with proposals: Update plan in the header),
+//! `editprop` (a new proposal's title and body open in Edit), `busy` (no
+//! plan yet while Claude is mid-turn: Generate plan disabled).
 //! `PLAN_PREVIEW_THEME=light` for the light theme.
 
 use std::time::Duration;
@@ -18,7 +22,10 @@ use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::{ActiveTheme, Root, Theme, ThemeMode};
 use vibe_gui::plan_tab::PlanTabView;
-use vibe_proto::{IssueInfo, IssueList, IssueStage, PlanIssue, PlanTask, SessionPlan};
+use vibe_proto::{
+    IssueInfo, IssueList, IssueStage, PlanIssue, PlanProposal, PlanProposalKind, PlanTask,
+    SessionPlan, SessionStatus,
+};
 
 struct Preview {
     plan: Entity<PlanTabView>,
@@ -213,9 +220,54 @@ fn project_issues() -> IssueList {
     }
 }
 
+/// What Claude proposed after Generate plan: two new issues (the second's
+/// filing failed) and an existing one.
+fn proposals() -> Vec<PlanProposal> {
+    vec![
+        PlanProposal {
+            id: "p1".into(),
+            kind: PlanProposalKind::New {
+                title: "Plan tab: keyboard shortcuts for the task list".into(),
+                body: "## Why\nThe task list is mouse-only.\n\n## Tasks\n- [ ] `j`/`k` move between tasks\n- [ ] `Enter` opens the issue on GitHub\n- [ ] Logic tests for the key map\n".into(),
+                labels: vec!["enhancement".into(), "gui".into()],
+            },
+            reason: Some("The diff adds key handling to plan_tab.rs that no issue covers.".into()),
+            error: None,
+        },
+        PlanProposal {
+            id: "p2".into(),
+            kind: PlanProposalKind::Existing {
+                number: 29,
+                title: "Flaky: plan push races the first GetSessionPlan".into(),
+            },
+            reason: Some("the last two commits fix that race".into()),
+            error: None,
+        },
+        PlanProposal {
+            id: "p3".into(),
+            kind: PlanProposalKind::New {
+                title: "Docs: how Generate plan picks issues".into(),
+                body: "## Tasks\n- [ ] A README section\n".into(),
+                labels: Vec::new(),
+            },
+            reason: None,
+            error: Some("gh: HTTP 502: Server Error (https://api.github.com/repos/acme/app/issues)".into()),
+        },
+    ]
+}
+
 fn scene(name: &str) -> SessionPlan {
     match name {
-        "noplan" => SessionPlan {
+        "proposed" | "editprop" => SessionPlan {
+            items: Vec::new(),
+            proposals: proposals(),
+            ..epic()
+        },
+        "proposals" => SessionPlan {
+            proposals: proposals()[..2].to_vec(),
+            ..epic()
+        },
+        "noplan" | "busy" => SessionPlan {
             items: Vec::new(),
             ..epic()
         },
@@ -264,8 +316,18 @@ fn main() {
                         cx.new(|cx| PlanTabView::new(None, "preview".into(), "preview".into(), cx));
                     plan.update(cx, |p, cx| {
                         p.set_editable(true, cx);
+                        p.set_claude(true, cx);
+                        p.set_status(
+                            if name == "busy" {
+                                SessionStatus::Working
+                            } else {
+                                SessionStatus::Idle
+                            },
+                            cx,
+                        );
                         p.preview(scene(&name), cx);
                         match name.as_str() {
+                            "editprop" => p.preview_edit_proposal("p1", window, cx),
                             "picker" => {
                                 p.preview_picker(project_issues(), vec![29, 25], "", window, cx)
                             }

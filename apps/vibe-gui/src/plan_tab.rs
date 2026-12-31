@@ -1553,7 +1553,18 @@ impl Render for PlanTabView {
                                         })
                                         .child(add_issue_button("plan-add-first", cx).outline()),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                self.generate_blocked().filter(|_| self.can_generate()),
+                                |el, why| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(why),
+                                    )
+                                },
+                            ),
                     );
                 }
                 let next = rules::up_next(plan);
