@@ -5,7 +5,8 @@
 //! hook and pushes the new state to clients.
 //!
 //! ```text
-//! vibed plan-mcp --thread-dir <dir>                  planner tools
+//! vibed plan-mcp --thread-dir <dir>                  planner tools (drafts,
+//!                                                    spikes, read-only GitHub)
 //! vibed plan-mcp --thread-dir <dir> --spike <id>     spike tools
 //! ```
 //!
@@ -23,6 +24,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use vibe_plan::{PlanError, PlanFile, ThreadStore, blank_draft, body};
 use vibe_proto::{DraftSize, IssueDraft, SpikeStatus};
+
+use crate::plan_github;
 
 /// The `initialize`-handshake protocol revisions this server speaks,
 /// oldest first. A client asking for another one gets the newest.
@@ -70,6 +73,9 @@ pub struct Server {
     spike: Option<String>,
     /// Where spike file paths are relative to (the spike's worktree).
     cwd: PathBuf,
+    /// The planner's read-only GitHub tools' connector (see
+    /// [`crate::plan_github`]).
+    github: Box<dyn plan_github::Reader>,
 }
 
 impl Server {
@@ -91,7 +97,19 @@ impl Server {
 
     pub fn new(thread_dir: &Path, spike: Option<String>, cwd: PathBuf) -> Result<Self, String> {
         let store = ThreadStore::open(thread_dir).map_err(|e| e.to_string())?;
-        Ok(Self { store, spike, cwd })
+        let github = Box::new(plan_github::GhReader::new(cwd.clone()));
+        Ok(Self {
+            store,
+            spike,
+            cwd,
+            github,
+        })
+    }
+
+    /// Read GitHub through `r` instead of `gh` (tests).
+    pub fn with_github(mut self, r: Box<dyn plan_github::Reader>) -> Self {
+        self.github = r;
+        self
     }
 
     /// Answer one JSON-RPC line; `None` for notifications (and replies).
@@ -162,7 +180,8 @@ impl Server {
         match self.spike {
             None => {
                 "Issue drafts of this Plan thread. Shape them as you talk (upsert_draft), \
-                 propose a spike only when reading can't answer something. The user publishes."
+                 propose a spike only when reading can't answer something. The user publishes. \
+                 Read GitHub (issues, PRs, comments) with the github_* tools."
             }
             Some(_) => {
                 "Report this spike's findings (and key files) with add_spike_findings when done."
@@ -177,6 +196,9 @@ impl Server {
                 "upsert_draft",
                 "remove_draft",
                 "propose_spike",
+                plan_github::SEARCH,
+                plan_github::ISSUE,
+                plan_github::PULL_REQUEST,
             ],
             Some(_) => vec!["add_spike_findings", "list_drafts"],
         }
@@ -217,7 +239,7 @@ impl Server {
                 list,
             ];
         }
-        vec![
+        let mut tools = vec![
             list,
             json!({
                 "name": "upsert_draft",
@@ -266,7 +288,9 @@ impl Server {
                     "additionalProperties": false
                 }
             }),
-        ]
+        ];
+        tools.extend(plan_github::tools());
+        tools
     }
 
     /// Run a tool: the text for the model, or an error message.
@@ -287,6 +311,9 @@ impl Server {
             }
             "propose_spike" => self.propose_spike(args),
             "add_spike_findings" => self.add_spike_findings(args),
+            n if self.spike.is_none() && plan_github::TOOLS.contains(&n) => {
+                plan_github::call(&*self.github, n, args)
+            }
             other => Err(format!("unknown tool {other:?}")),
         }
     }

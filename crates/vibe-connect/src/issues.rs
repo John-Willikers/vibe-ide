@@ -159,6 +159,23 @@ impl GhIssues {
         }
     }
 
+    /// The same gh and host, another repository (`owner/name`).
+    pub fn with_repo(&self, repo: &str) -> Self {
+        Self {
+            gh: self.gh.clone(),
+            path_env: self.path_env.clone(),
+            env: self.env.clone(),
+            host: self.host.clone(),
+            repo: repo.to_string(),
+        }
+    }
+
+    /// `GET` a REST endpoint (relative to the API root, query included)
+    /// and its JSON. Read-only: the planner's GitHub tools use it.
+    pub fn get_json(&self, endpoint: &str) -> CResult<Value> {
+        self.api("GET", endpoint, None)
+    }
+
     /// `owner/name`.
     pub fn repo(&self) -> &str {
         &self.repo
