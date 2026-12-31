@@ -60,6 +60,7 @@ pub mod plan_tab;
 pub mod plan_view;
 pub mod presence;
 pub mod project_list;
+pub mod recover_sessions;
 pub mod run_view;
 pub mod schedules_view;
 pub mod session_view;

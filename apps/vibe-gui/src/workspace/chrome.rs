@@ -376,6 +376,7 @@ impl Workspace {
             );
         }
         let archived = self.render_archived_button(cx);
+        let lost = self.render_lost_hint(cx);
         row.child(
             div().px_1().child(
                 Button::new("new-session")
@@ -394,6 +395,7 @@ impl Workspace {
             ),
         )
         .children(archived)
+        .children(lost)
         .into_any_element()
     }
 

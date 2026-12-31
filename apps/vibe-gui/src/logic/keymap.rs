@@ -161,6 +161,8 @@ commands! {
     CreateGitHubRepo = "GitHub: create a repo for this project", "General", App, "", "", true;
     /// Copy the open project to another folder or drive (same id).
     MoveProject = "Move project to…", "General", App, "", "", true;
+    /// The project's sessions vibed lost track of, to bring back.
+    RecoverSessions = "Recover lost sessions…", "General", App, "", "", true;
     /// Talk a bug, a feature request or feedback through with Claude and
     /// file it as an issue on the Vibe IDE repository.
     SendFeedback = "Send feedback…", "General", App, "", "", true;
