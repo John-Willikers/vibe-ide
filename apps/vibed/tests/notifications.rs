@@ -228,6 +228,7 @@ async fn session(c: &Client, project: &str) -> SessionInfo {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

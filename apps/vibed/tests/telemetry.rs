@@ -314,6 +314,7 @@ async fn setup(daemon: &Daemon, agent: &str) -> (Client, Watch, SessionInfo) {
             base: None,
             agent: Some(agent.into()),
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

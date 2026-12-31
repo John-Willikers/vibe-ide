@@ -229,6 +229,7 @@ async fn chat_session(daemon: &Daemon) -> (Client, Watch) {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

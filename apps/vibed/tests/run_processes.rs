@@ -73,6 +73,7 @@ async fn watch_run_lists_the_runs_processes() {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

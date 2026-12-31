@@ -142,6 +142,7 @@ async fn project_session_merge_and_end_over_the_local_endpoint() {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

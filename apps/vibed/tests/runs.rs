@@ -126,6 +126,7 @@ args = ["-c", "exec cat"]
                 base: None,
                 agent: None,
                 prompt: None,
+                chat: false,
             })
             .await
             .unwrap()

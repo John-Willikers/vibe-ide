@@ -68,6 +68,10 @@ pub enum ClientMsg {
         agent: Option<String>,
         /// Optional initial prompt.
         prompt: Option<String>,
+        /// Start in the chat view, `prompt` its first chat message
+        /// (protocol 65); else the console (ACP agents: chat anyway).
+        #[serde(default)]
+        chat: bool,
     },
     ListSessions {
         project_id: Option<String>,

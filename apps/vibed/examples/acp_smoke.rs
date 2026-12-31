@@ -134,6 +134,7 @@ async fn run(sock: &str, project: &str, agent: &str, timeout: Duration) -> anyho
             base: None,
             agent: Some(agent.into()),
             prompt: None,
+            chat: false,
         })
         .await?
     {

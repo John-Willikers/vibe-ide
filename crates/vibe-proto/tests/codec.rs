@@ -192,12 +192,14 @@ fn client_samples() -> Vec<ClientMsg> {
             base: Some("main".into()),
             agent: Some("claude".into()),
             prompt: Some("do the thing".into()),
+            chat: true,
         },
         ClientMsg::CreateSession {
             project_id: "p".into(),
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         },
         ClientMsg::ListSessions {
             project_id: Some("my-app".into()),

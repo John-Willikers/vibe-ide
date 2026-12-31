@@ -126,6 +126,7 @@ async fn create_session(c: &Client, project: &str) -> vibe_proto::SessionInfo {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

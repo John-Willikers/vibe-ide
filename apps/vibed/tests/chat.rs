@@ -334,6 +334,14 @@ impl Watch {
 }
 
 async fn setup(daemon: &Daemon) -> (Client, Watch, SessionInfo) {
+    setup_with(daemon, None, false).await
+}
+
+async fn setup_with(
+    daemon: &Daemon,
+    prompt: Option<&str>,
+    chat: bool,
+) -> (Client, Watch, SessionInfo) {
     let c = Client::connect_unix(&daemon.sock).await.unwrap();
     let ev = c.events().unwrap();
     c.handshake().await.unwrap();
@@ -347,7 +355,8 @@ async fn setup(daemon: &Daemon) -> (Client, Watch, SessionInfo) {
             project_id: "p".into(),
             base: None,
             agent: None,
-            prompt: None,
+            prompt: prompt.map(Into::into),
+            chat,
         })
         .await
         .unwrap()
@@ -897,6 +906,51 @@ async fn chat_process_crash_is_reported() {
     w.until("idle", |s| s.status == SessionStatus::Idle).await;
     send(&c, &sid, text("ping")).await.unwrap();
     assert_eq!(w.turn(1).await.text, "pong");
+    drop(c);
+    daemon.shutdown().await;
+}
+
+/// Created in the chat: no console agent ever starts, and the prompt is
+/// the first chat message, answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn created_in_chat_sends_the_prompt_as_its_first_message() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _w, info) = setup_with(&daemon, Some("ping"), true).await;
+    let sid = info.id.clone();
+    assert_eq!(info.view, ViewMode::Chat);
+    let mut hist = Vec::new();
+    for _ in 0..500 {
+        hist = history(&c, &sid, None, 100).await.0;
+        if hist
+            .iter()
+            .any(|(_, e)| matches!(e, ChatEvent::TurnResult(_)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let events: Vec<ChatEvent> = hist.into_iter().map(|(_, e)| e).collect();
+    assert!(
+        matches!(&events[0], ChatEvent::UserMessage { blocks, .. } if *blocks == text("ping")),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::TurnResult(r) if r.text == "pong")),
+        "{events:?}"
+    );
+    // Only chat starts (a `--resume` first, then fresh): no console.
+    let argv = dirs.argv();
+    assert!(
+        argv.iter().all(|a| a.starts_with("-p ") || a == "EXIT"),
+        "{argv:?}"
+    );
+    assert!(
+        argv.iter().all(|a| !a.contains("ping")),
+        "not an argument: {argv:?}"
+    );
     drop(c);
     daemon.shutdown().await;
 }

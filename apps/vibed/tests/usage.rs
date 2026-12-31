@@ -177,6 +177,7 @@ async fn limits_reach_clients_on_connect_and_on_change() {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()
