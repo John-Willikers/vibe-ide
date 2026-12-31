@@ -8,7 +8,10 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use vibe_proto::{IssueInfo, IssueStage, PlanIssue, PlanTask, SessionPlan};
+use vibe_proto::{
+    IssueInfo, IssueStage, PlanIssue, PlanTask, SessionInfo, SessionKind, SessionPlan,
+    SessionStatus,
+};
 
 /// While the tab is shown, the plan is asked for this often: the daemon
 /// re-reads the issues that are due from GitHub (so edits made on
@@ -219,6 +222,16 @@ pub fn unsynced(i: &PlanIssue) -> usize {
 }
 
 // ---- editing the session's issues ----------------------------------------
+
+/// Under "No plan yet" (a session without issues).
+pub const EMPTY_PLAN_HINT: &str =
+    "Add the issues this session works on: their tasks show here, and its merge closes them.";
+
+/// Session `s` has a Plan tab: it works on issues, or it is a running
+/// code session that could ("No plan yet", ＋ Add issue).
+pub fn has_plan_tab(s: &SessionInfo) -> bool {
+    !s.issues.is_empty() || (s.kind == SessionKind::Code && s.status != SessionStatus::Ended)
+}
 
 /// `#123` or `123` typed in the picker's box (spaces around are fine).
 pub fn typed_number(query: &str) -> Option<u64> {
@@ -609,6 +622,20 @@ mod tests {
         );
         assert!(picker_empty(Some(40), &in_plan).starts_with("#40 isn't in the list"));
         assert_eq!(picker_empty(None, &in_plan), "No open issue to add.");
+    }
+
+    #[test]
+    fn running_code_sessions_have_a_plan_tab_even_without_issues() {
+        let mut s = crate::logic::sessions::tests::session("a", "p", 1);
+        assert!(has_plan_tab(&s));
+        s.status = SessionStatus::Ended;
+        assert!(!has_plan_tab(&s));
+        s.issues = vec![3];
+        assert!(has_plan_tab(&s));
+        s.issues.clear();
+        s.status = SessionStatus::Idle;
+        s.kind = SessionKind::Plan;
+        assert!(!has_plan_tab(&s));
     }
 
     #[test]

@@ -247,12 +247,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Plan tab of the selected session (one started from issues).
+    /// The Plan tab of the selected session (see
+    /// [`has_plan_tab`](crate::logic::session_plan::has_plan_tab)).
     pub(super) fn open_plan(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.selected_session().cloned() else {
             return;
         };
-        if s.issues.is_empty() {
+        if !crate::logic::session_plan::has_plan_tab(&s) {
             return;
         }
         self.follow_user_moved(None, cx);

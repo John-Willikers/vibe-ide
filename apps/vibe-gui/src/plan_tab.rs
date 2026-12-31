@@ -398,7 +398,10 @@ impl PlanTabView {
                 self.loading || self.plan.as_ref().is_some_and(|p| p.reading),
                 |el| el.child(Spinner::new().small()),
             )
-            .child(add_issue_button("plan-add-issue", cx))
+            .when(
+                self.plan.as_ref().is_some_and(|p| !p.items.is_empty()),
+                |el| el.child(add_issue_button("plan-add-issue", cx).ghost()),
+            )
             .child(
                 Button::new("plan-refresh")
                     .ghost()
@@ -700,7 +703,6 @@ impl PlanTabView {
 /// ＋ Add issue: opens the picker.
 fn add_issue_button(id: &'static str, cx: &Context<PlanTabView>) -> Button {
     Button::new(id)
-        .ghost()
         .small()
         .icon(Icon::new(Lucide::Plus))
         .label("Add issue")
@@ -941,10 +943,35 @@ impl Render for PlanTabView {
                 }
                 if plan.items.is_empty() && plan.error.is_none() {
                     body = body.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("This session isn't linked to any issue."),
+                        v_flex()
+                            .w_full()
+                            .pt_16()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Icon::new(Lucide::ListTodo)
+                                    .large()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("No plan yet"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(rules::EMPTY_PLAN_HINT),
+                            )
+                            // Room for more actions beside it (Generate plan).
+                            .child(
+                                h_flex()
+                                    .id("plan-empty-actions")
+                                    .gap_2()
+                                    .child(add_issue_button("plan-add-first", cx).outline()),
+                            ),
                     );
                 }
                 let next = rules::up_next(plan);
