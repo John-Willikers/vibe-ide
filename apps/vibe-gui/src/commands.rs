@@ -82,6 +82,8 @@ actions!(
         CreateGitHubRepo,
         /// Move the open project to another folder or drive.
         MoveProject,
+        /// Check the open project's repo for crash damage and repair it.
+        RepairRepo,
         /// The Send feedback view (an issue on the Vibe IDE repository).
         SendFeedback,
         /// The Dev Drive wizard ([`crate::dev_drive_dialog`]): dispatch it
@@ -136,6 +138,7 @@ pub fn action(cmd: Command) -> Box<dyn Action> {
         Command::ShowActions => Box::new(ShowActions),
         Command::CreateGitHubRepo => Box::new(CreateGitHubRepo),
         Command::MoveProject => Box::new(MoveProject),
+        Command::RepairRepo => Box::new(RepairRepo),
         Command::SendFeedback => Box::new(SendFeedback),
         Command::SetUpDevDrive => Box::new(SetUpDevDrive),
     }

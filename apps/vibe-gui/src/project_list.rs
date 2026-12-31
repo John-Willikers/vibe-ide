@@ -867,6 +867,7 @@ impl ProjectList {
     fn render_card(&self, p: &ProjectInfo, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = p.id.clone();
         let menu_id = p.id.clone();
+        let menu_name = p.name.clone();
         let weak = cx.entity().downgrade();
         let opening = self.opening.as_deref() == Some(p.id.as_str());
         let branch = logic::branch_label(p.branch.as_deref());
@@ -928,6 +929,7 @@ impl ProjectList {
             )
             .context_menu(move |menu, _, _| {
                 let (open_id, move_id) = (menu_id.clone(), menu_id.clone());
+                let (repair_id, repair_name) = (menu_id.clone(), menu_name.clone());
                 let weak = weak.clone();
                 menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
@@ -937,6 +939,13 @@ impl ProjectList {
                 .item(
                     PopupMenuItem::new(crate::move_project::ACTION_LABEL).on_click(
                         move |_, window, cx| crate::move_project::open(&move_id, None, window, cx),
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(crate::logic::repo_repair::ACTION_LABEL).on_click(
+                        move |_, window, cx| {
+                            crate::repo_repair::open(&repair_id, &repair_name, window, cx)
+                        },
                     ),
                 )
             })
