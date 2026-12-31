@@ -320,6 +320,44 @@ pub fn remove_confirmation(number: u64) -> String {
     format!("Remove #{number} from this session's plan? Its merge won't close it.")
 }
 
+// ---- Generate plan --------------------------------------------------------
+
+/// What Generate plan asks the session's agent (Claude, with its plan
+/// tools): propose the issues this work is about, existing and new, for
+/// the user to accept in the Plan tab. `update`: the plan already has
+/// issues (the button reads Update plan); Claude also says which of them
+/// look done or unrelated, without removing them.
+pub fn generate_prompt(update: bool) -> String {
+    let mut p = String::from(
+        "Make a plan for what this session is working on. Look at our conversation so far, \
+this branch's recent commits, and its changes against the branch it was started from \
+(`git diff <base>...HEAD`, where <base> is usually the project's default branch). For each \
+existing GitHub issue of this project that this work is about, call propose_existing_issue \
+with a one-line reason. For work no issue covers, call propose_issue with a short title and a \
+body that says why and has a `## Tasks` checklist (`- [ ]` items), one issue per piece of work. \
+Don't attach or detach issues directly: the user reviews your proposals in the Plan tab and \
+accepts the ones they want.",
+    );
+    if update {
+        p.push_str(
+            " This session already has issues (get_plan shows them): don't propose them again. \
+Also tell me which of them look done or unrelated to this work; don't remove them.",
+        );
+    }
+    p.push_str(" When you're done, sum up what you proposed in a few lines.");
+    p
+}
+
+/// The button: Generate plan for a session without issues, Update plan
+/// once it has some.
+pub fn generate_label(has_issues: bool) -> &'static str {
+    if has_issues {
+        "Update plan"
+    } else {
+        "Generate plan"
+    }
+}
+
 // ---- proposals ------------------------------------------------------------
 
 /// The Proposed section's note under its title.

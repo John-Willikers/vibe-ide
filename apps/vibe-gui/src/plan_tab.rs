@@ -35,8 +35,8 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, FontWeight, Hsla, Render, SharedString,
-    Subscription, Task, Window, div, px, relative,
+    Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, FontWeight, Hsla, Render,
+    SharedString, Subscription, Task, Window, div, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable,
@@ -81,6 +81,16 @@ struct ProposalEditor {
     body: Entity<TextareaState>,
 }
 
+/// What the tab asks of the workspace.
+pub enum PlanTabEvent {
+    /// Generate plan / Update plan: send this prompt to the session's
+    /// agent (`SessionView::submit_to_agent`) and show its chat or
+    /// console; answer with [`PlanTabView::generate_sent`].
+    Generate(String),
+}
+
+impl EventEmitter<PlanTabEvent> for PlanTabView {}
+
 pub struct PlanTabView {
     backend: Option<Backend>,
     session_id: String,
@@ -115,6 +125,13 @@ pub struct PlanTabView {
     proposal_requests: HashMap<String, Task<()>>,
     /// Why the last Accept / Discard of a proposal failed, by id.
     proposal_errors: HashMap<String, SharedString>,
+    /// The session runs Claude (its plan tools take Generate plan's
+    /// proposals), as the workspace said.
+    claude: bool,
+    /// Generate plan's prompt is on its way to the agent.
+    generating: bool,
+    /// Why the last Generate plan didn't go out.
+    generate_error: Option<SharedString>,
 }
 
 impl PlanTabView {
@@ -145,6 +162,9 @@ impl PlanTabView {
             editing: None,
             proposal_requests: HashMap::new(),
             proposal_errors: HashMap::new(),
+            claude: false,
+            generating: false,
+            generate_error: None,
         };
         me.fetch(false, cx);
         me
@@ -560,6 +580,56 @@ impl PlanTabView {
         cx.notify();
     }
 
+    // ---- Generate plan ---------------------------------------------------
+
+    /// The session runs Claude, whose plan tools Generate plan needs.
+    pub fn set_claude(&mut self, claude: bool, cx: &mut Context<Self>) {
+        if claude != self.claude {
+            self.claude = claude;
+            cx.notify();
+        }
+    }
+
+    /// Generate plan / Update plan shows.
+    fn can_generate(&self) -> bool {
+        self.claude && self.can_edit()
+    }
+
+    /// Generate plan / Update plan: the workspace sends the prompt to the
+    /// agent and shows it working.
+    fn generate(&mut self, cx: &mut Context<Self>) {
+        if !self.can_generate() || self.generating {
+            return;
+        }
+        let update = self.plan.as_ref().is_some_and(|p| !p.items.is_empty());
+        self.generating = true;
+        self.generate_error = None;
+        cx.emit(PlanTabEvent::Generate(rules::generate_prompt(update)));
+        cx.notify();
+    }
+
+    /// Generate plan's prompt went out (or why it didn't).
+    pub fn generate_sent(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.generating = false;
+        self.generate_error = result.err().map(Into::into);
+        cx.notify();
+    }
+
+    fn generate_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
+        let update = self.plan.as_ref().is_some_and(|p| !p.items.is_empty());
+        Button::new(id)
+            .small()
+            .icon(Icon::new(Lucide::Sparkles))
+            .label(rules::generate_label(update))
+            .loading(self.generating)
+            .tooltip(if update {
+                "Ask Claude which issues this work is about, and which look done: you accept its proposals"
+            } else {
+                "Ask Claude to propose the issues this work is about, existing and new: you accept them"
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.generate(cx)))
+    }
+
     // ---- rendering -------------------------------------------------------
 
     fn render_header(&self, cx: &Context<Self>) -> AnyElement {
@@ -627,7 +697,12 @@ impl PlanTabView {
             )
             .when(
                 self.can_edit() && self.plan.as_ref().is_some_and(|p| !p.items.is_empty()),
-                |el| el.child(add_issue_button("plan-add-issue", cx).ghost()),
+                |el| {
+                    el.when(self.can_generate(), |el| {
+                        el.child(self.generate_button("plan-generate", cx).ghost())
+                    })
+                    .child(add_issue_button("plan-add-issue", cx).ghost())
+                },
             )
             .child(
                 Button::new("plan-refresh")
@@ -1449,6 +1524,12 @@ impl Render for PlanTabView {
                                     h_flex()
                                         .id("plan-empty-actions")
                                         .gap_2()
+                                        .when(self.can_generate(), |el| {
+                                            el.child(
+                                                self.generate_button("plan-generate-first", cx)
+                                                    .primary(),
+                                            )
+                                        })
                                         .child(add_issue_button("plan-add-first", cx).outline()),
                                 )
                             }),
@@ -1469,6 +1550,9 @@ impl Render for PlanTabView {
             && let Some(e) = &self.edit_error
         {
             body = body.child(note(e.to_string(), theme.danger));
+        }
+        if let Some(e) = &self.generate_error {
+            body = body.child(note(format!("Generate plan: {e}"), theme.danger));
         }
         let picker = self.render_picker(cx);
         let confirm = self.render_confirm_remove(cx);

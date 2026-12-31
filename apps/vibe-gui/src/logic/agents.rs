@@ -108,6 +108,15 @@ pub fn is_chat_only(agents: &[AgentInfo], name: &str) -> bool {
         .any(|a| a.name == name && a.protocol == AgentProtocol::Acp)
 }
 
+/// Whether agent `name` is Claude Code (it speaks its hooks): its code
+/// sessions get the plan tools (`vibe-session`), so Generate plan works.
+/// Unknown agents aren't.
+pub fn has_plan_tools(agents: &[AgentInfo], name: &str) -> bool {
+    agents
+        .iter()
+        .any(|a| a.name == name && a.config.claude_hooks)
+}
+
 /// The name badge on a session tab: none for Claude Code.
 pub fn tab_badge(agent: &str) -> Option<&str> {
     (agent != CLAUDE).then_some(agent)
