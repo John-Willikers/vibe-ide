@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vibe_proto::{ClientMsg, IssueStage, ServerMsg, SessionPlan};
+use vibe_proto::{ClientMsg, IssueStage, MergeStrategy, ServerMsg, SessionInfo, SessionPlan};
 use vibe_transport::{Client, ClientEvent, Events};
 
 const T: Duration = Duration::from_secs(20);
@@ -290,6 +290,215 @@ async fn issue_session(dirs: &Dirs, issues: Vec<u64>) -> String {
 async fn session_plans_end_to_end() {
     an_issue_sessions_plan_is_read_ticked_and_written_back().await;
     epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues().await;
+    a_running_sessions_issues_change_and_everything_follows().await;
+}
+
+/// Another code session in project `p` (made by [`issue_session`]), on
+/// `issues`, with the daemon stopped; its info.
+fn another_session(dirs: &Dirs, issues: Vec<u64>) -> SessionInfo {
+    let config = vibe_core::Config::load(&dirs.state()).unwrap();
+    let git_be = Arc::new(vibe_git::CliGit);
+    let projects =
+        Arc::new(vibe_core::ProjectManager::new(config.clone(), git_be.clone()).unwrap());
+    let sessions = vibe_core::SessionManager::new(config, projects, git_be).unwrap();
+    let info = sessions
+        .create(
+            "p",
+            vibe_core::CreateOpts {
+                issues,
+                ..vibe_core::CreateOpts::default()
+            },
+        )
+        .unwrap();
+    sessions.shutdown();
+    info
+}
+
+/// `SetSessionIssues`; the session as replied, or the error's text.
+async fn set_issues(
+    c: &vibe_transport::Client,
+    sid: &str,
+    add: &[u64],
+    remove: &[u64],
+) -> Result<SessionInfo, String> {
+    match c
+        .request(ClientMsg::SetSessionIssues {
+            session_id: sid.into(),
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+        })
+        .await
+    {
+        Ok(ServerMsg::SessionUpdated(info)) => Ok(info),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn numbers(p: &SessionPlan) -> Vec<u64> {
+    p.items.iter().map(|i| i.number).collect()
+}
+
+async fn a_running_sessions_issues_change_and_everything_follows() {
+    let dirs = Dirs::new();
+    dirs.issue(
+        12,
+        "Dark mode",
+        None,
+        "## Tasks\n- [ ] Toggle\n- [ ] Theme\n",
+    );
+    dirs.issue(13, "Light mode", None, "## Tasks\n- [ ] Sun\n");
+    dirs.issue(14, "Contrast", None, "## Tasks\n- [ ] Check\n");
+    // A: added to and removed from, then merged.
+    let a = issue_session(&dirs, vec![12]).await;
+    // B: ticks a task of an issue, which is then removed, and is discarded.
+    let b = another_session(&dirs, vec![14]);
+    // C: an Epic session.
+    let epic = another_session(&dirs, vec![12]);
+    std::fs::write(
+        dirs.state().join("session-stages.json"),
+        json!({ epic.id.clone(): {} }).to_string(),
+    )
+    .unwrap();
+    // D: started with no issues at all.
+    let plain = another_session(&dirs, vec![]);
+    let a_path = {
+        let config = vibe_core::Config::load(&dirs.state()).unwrap();
+        let git_be = Arc::new(vibe_git::CliGit);
+        let projects =
+            Arc::new(vibe_core::ProjectManager::new(config.clone(), git_be.clone()).unwrap());
+        let sessions = vibe_core::SessionManager::new(config, projects, git_be).unwrap();
+        PathBuf::from(sessions.get(&a).unwrap().worktree_path)
+    };
+    std::fs::write(a_path.join("modes.txt"), "light").unwrap();
+
+    let daemon = Daemon::start(&dirs).await;
+    let (c, mut ev) = daemon.client().await;
+    let get = |sid: String| {
+        let c = &c;
+        async move {
+            match c
+                .request(ClientMsg::GetSessionPlan {
+                    session_id: sid,
+                    refresh: false,
+                })
+                .await
+                .unwrap()
+            {
+                ServerMsg::SessionPlan(p) => *p,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(numbers(&get(a.clone()).await), [12]);
+
+    // Typos are refused, and nothing changes.
+    let err = set_issues(&c, &a, &[13, 99], &[]).await.unwrap_err();
+    assert!(err.contains("#99 isn't an issue on o/r"), "{err}");
+    // An Epic session's issues don't change.
+    let err = set_issues(&c, &epic.id, &[13], &[]).await.unwrap_err();
+    assert!(err.contains("Epic"), "{err}");
+
+    // Added: to the end, the plan pushed with it.
+    let info = set_issues(&c, &a, &[13, 12], &[]).await.unwrap();
+    assert_eq!(info.issues, [12, 13]);
+    let plan = pushed(&mut ev, |p| p.session_id == a && numbers(p) == [12, 13]).await;
+    assert_eq!(plan.items[1].title, "Light mode");
+    assert_eq!(plan.items[1].tasks[0].text, "Sun");
+    // Removed.
+    let info = set_issues(&c, &a, &[], &[12, 77]).await.unwrap();
+    assert_eq!(info.issues, [13]);
+    pushed(&mut ev, |p| p.session_id == a && numbers(p) == [13]).await;
+
+    // A session with no issues gets some.
+    assert!(get(plain.id.clone()).await.items.is_empty());
+    let info = set_issues(&c, &plain.id, &[14], &[]).await.unwrap();
+    assert_eq!(info.issues, [14]);
+    pushed(&mut ev, |p| p.session_id == plain.id && numbers(p) == [14]).await;
+
+    // B ticks #14's task (through its tool server), then #14 is removed.
+    get(b.id.clone()).await;
+    let sock = daemon.sock.clone();
+    let id = b.id.clone();
+    let replies = tokio::task::spawn_blocking(move || {
+        mcp(
+            &sock,
+            &id,
+            &[("complete_task", json!({"issue": 14, "task": 1}))],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(replies[0]["isError"], false, "{}", replies[0]);
+    pushed(&mut ev, |p| {
+        p.session_id == b.id && p.items[0].tasks[0].done && p.items[0].tasks[0].synced
+    })
+    .await;
+    assert!(dirs.body(14).contains("- [x] Check"));
+    let info = set_issues(&c, &b.id, &[], &[14]).await.unwrap();
+    assert!(info.issues.is_empty());
+    // Its tick stays on GitHub...
+    assert!(dirs.body(14).contains("- [x] Check"));
+    drop(c);
+    daemon.shutdown().await;
+
+    // ...and the edits survive a restart.
+    let daemon = Daemon::start(&dirs).await;
+    let (c, _ev) = daemon.client().await;
+    let listed = match c
+        .request(ClientMsg::ListSessions { project_id: None })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Sessions(list) => list,
+        other => panic!("{other:?}"),
+    };
+    let issues_of = |id: &str| listed.iter().find(|s| s.id == id).unwrap().issues.clone();
+    assert_eq!(issues_of(&a), [13]);
+    assert_eq!(issues_of(&plain.id), [14]);
+    assert!(issues_of(&b.id).is_empty());
+
+    // B is thrown away: its tick on the removed #14 is undone.
+    c.request(ClientMsg::EndSession {
+        session_id: b.id.clone(),
+        cleanup: true,
+        keep_branch: false,
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + T;
+    while !dirs.body(14).contains("- [ ] Check") {
+        assert!(Instant::now() < deadline, "{}", dirs.body(14));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A's merge closes the issues it has now.
+    let r = match c
+        .request(ClientMsg::Merge {
+            session_id: a.clone(),
+            strategy: MergeStrategy::LocalWithMessage {
+                title: "Light mode".into(),
+                body: "Adds it.".into(),
+            },
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::MergeResult(r) => r,
+        other => panic!("{other:?}"),
+    };
+    assert!(r.ok, "{r:?}");
+    let project = dirs.tmp.path().join("projects/p");
+    let out = Command::new("git")
+        .args(["log", "-1", "--format=%B", "master"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(msg.ends_with("Closes #13"), "{msg}");
+    assert!(!msg.contains("#12"), "{msg}");
+    drop(c);
+    daemon.shutdown().await;
 }
 
 async fn epic_workers_tick_live_and_the_coordinator_completes_merged_sub_issues() {
