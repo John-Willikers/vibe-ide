@@ -1067,22 +1067,51 @@ fn sessions_survive_a_manager_restart_as_exited_and_can_resume() {
 }
 
 #[test]
-fn sessions_with_vanished_worktrees_are_dropped_on_load() {
+fn sessions_with_missing_worktrees_are_kept_as_unavailable() {
     let fx = Fixture::new();
     let (keep, gone) = {
         let sm = fx.manager();
         (
             sm.create("proj", opts("exit0")).unwrap(),
-            sm.create("proj", opts("exit0")).unwrap(),
+            sm.create("proj", opts("argv")).unwrap(),
         )
     };
-    std::fs::remove_dir_all(&gone.worktree_path).unwrap();
+    let before = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
+    // As if its drive weren't mounted yet.
+    let away = PathBuf::from(format!("{}.away", gone.worktree_path));
+    std::fs::rename(&gone.worktree_path, &away).unwrap();
     let sm = fx.manager();
-    let ids: Vec<_> = sm.list(None).into_iter().map(|s| s.id).collect();
-    assert_eq!(ids, vec![keep.id.clone()]);
-    // The pruned list was written back.
-    let text = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
-    assert!(!text.contains(&gone.id));
+    let mut ids: Vec<_> = sm.list(None).into_iter().map(|s| s.id).collect();
+    ids.sort();
+    let mut want = vec![keep.id.clone(), gone.id.clone()];
+    want.sort();
+    assert_eq!(ids, want);
+    assert_eq!(
+        sm.get(&gone.id).unwrap().status,
+        SessionStatus::Unavailable {
+            missing: gone.worktree_path.clone()
+        }
+    );
+    assert_eq!(
+        sm.get(&keep.id).unwrap().status,
+        SessionStatus::Exited { code: None }
+    );
+    // Loading never rewrites the file.
+    let after = std::fs::read_to_string(fx.state.path().join("sessions.json")).unwrap();
+    assert_eq!(before, after);
+    assert!(matches!(sm.restart(&gone.id), Err(CoreError::NotFound(_))));
+    drop(sm);
+
+    // Still there across another restart.
+    let sm = fx.manager();
+    assert!(matches!(
+        sm.get(&gone.id).unwrap().status,
+        SessionStatus::Unavailable { .. }
+    ));
+    // The folder is back: restart works without a new manager.
+    std::fs::rename(&away, &gone.worktree_path).unwrap();
+    sm.restart(&gone.id).unwrap();
+    wait_output(&sm, &gone.id, &format!("ARGS:resume {}|", gone.id));
 }
 
 #[test]

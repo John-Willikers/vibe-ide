@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -444,6 +445,10 @@ struct Session {
     /// A plugin cache clone that ran past [`CACHE_CLONE_TIMEOUT`] and is
     /// still stopping: joined before the worktree is removed.
     cache_clone: CacheClone,
+    /// The worktree folder was missing when last checked (e.g. its drive
+    /// isn't mounted yet): reported as [`SessionStatus::Unavailable`].
+    /// Shared like `meta`.
+    unavailable: Arc<AtomicBool>,
 }
 
 /// See [`Session::cache_clone`].
@@ -493,7 +498,12 @@ impl Session {
             meta: Arc::new(Mutex::new(meta)),
             hook_token: Arc::new(Mutex::new(None)),
             cache_clone: Arc::default(),
+            unavailable: Arc::default(),
         }
+    }
+
+    fn is_unavailable(&self) -> bool {
+        self.unavailable.load(Ordering::SeqCst)
     }
 
     fn meta(&self) -> MutexGuard<'_, Meta> {
@@ -588,8 +598,11 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Loads `sessions.json`, dropping sessions whose worktree is gone. A
-    /// corrupted file is an error; it is never overwritten.
+    /// Loads `sessions.json`. Sessions whose worktree folder is missing
+    /// (say its drive isn't mounted yet after a reboot) are kept as
+    /// [`SessionStatus::Unavailable`] and come back once it's there (see
+    /// [`recheck_unavailable`](Self::recheck_unavailable)); loading never
+    /// rewrites the file.
     pub fn new(
         config: Config,
         projects: Arc<ProjectManager>,
@@ -597,22 +610,25 @@ impl SessionManager {
     ) -> Result<Self> {
         fs::create_dir_all(&config.state_dir)?;
         let file = load_file(&config.state_dir.join(SESSIONS_FILE))?;
-        let total = file.sessions.len();
         let (chat_notices, _) = broadcast::channel(crate::chat::CHAT_BROADCAST_CAPACITY);
         let (acp_notices, acp_notices_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut sessions = BTreeMap::new();
         for record in file.sessions {
-            if !record.worktree_path.is_dir() {
-                continue;
+            let missing = !record.worktree_path.is_dir();
+            if missing {
+                eprintln!(
+                    "vibe-core: session {}: worktree {} is missing; kept as unavailable",
+                    record.id,
+                    record.worktree_path.display()
+                );
             }
             let rt = idle_runtime(&record.id, DEFAULT_RING_CAPACITY)?;
             let dir = config.state_dir.join(SESSION_DIRS).join(&record.id);
             let chat = ChatRuntime::new(&record.id, dir.clone(), chat_notices.clone());
             let acp = AcpRuntime::new(&record.id, Arc::clone(&chat), dir, acp_notices.clone());
-            sessions.insert(
-                record.id.clone(),
-                Arc::new(Session::new(record, rt, chat, acp)),
-            );
+            let session = Session::new(record, rt, chat, acp);
+            session.unavailable.store(missing, Ordering::SeqCst);
+            sessions.insert(session.record.id.clone(), Arc::new(session));
         }
         let agents = RwLock::new(AgentTable::of(&config));
         let manager = Self {
@@ -633,9 +649,6 @@ impl SessionManager {
             tools: Arc::new(ToolTerminals::default()),
             runs: Arc::new(ToolTerminals::with_prefix(RUN_PREFIX)),
         };
-        if manager.lock().len() != total {
-            manager.persist(&manager.lock())?;
-        }
         Ok(manager)
     }
 
@@ -1382,6 +1395,7 @@ impl SessionManager {
                 meta: Arc::clone(&old.meta),
                 hook_token: Arc::clone(&old.hook_token),
                 cache_clone: Arc::clone(&old.cache_clone),
+                unavailable: Arc::clone(&old.unavailable),
             }),
         );
         if let Err(e) = self.persist(&map) {
@@ -1418,6 +1432,14 @@ impl SessionManager {
     pub fn restart(&self, session_id: &str) -> Result<SessionInfo> {
         let s = self.session(session_id)?;
         let _op = lock_op(&s.chat);
+        if s.is_unavailable() {
+            if !s.record.worktree_path.is_dir() {
+                return Err(CoreError::NotFound(
+                    s.record.worktree_path.display().to_string(),
+                ));
+            }
+            s.unavailable.store(false, Ordering::SeqCst);
+        }
         if s.record.acp {
             if s.acp.is_running() {
                 return Err(CoreError::AlreadyRunning(session_id.to_string()));
@@ -2713,6 +2735,9 @@ fn info(s: &Session) -> SessionInfo {
     let chat_view = s.chat_view();
     let status = match s.rt.status() {
         SessionStatus::Ended => SessionStatus::Ended,
+        _ if s.is_unavailable() => SessionStatus::Unavailable {
+            missing: r.worktree_path.to_string_lossy().into_owned(),
+        },
         _ if chat_view => s.chat.status(),
         other => other,
     };
