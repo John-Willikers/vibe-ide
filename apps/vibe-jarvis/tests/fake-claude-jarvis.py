@@ -15,7 +15,7 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   crash always       exit mid-question every time
   fail               a result with is_error (like "Please run /login")
   context            answer with the context block it got
-  style              answer with the style it got
+  style[, ...]       answer with the style it got
   report ABOUT       answer in the style it got, with a <spoken> part and a
                      full text: brief = three spoken sentences, short = two,
                      more = "More about ABOUT: ..." (drilling into ABOUT)
@@ -187,7 +187,7 @@ def turn(n, line):
         say(f"msg_{n}", ctx)
         result()
         return
-    if q == "style":
+    if q == "style" or q.startswith("style,"):
         say(f"msg_{n}", "style: " + STYLE)
         result()
         return
