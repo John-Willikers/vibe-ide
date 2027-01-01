@@ -20,12 +20,14 @@
 //!   [`gist_writer`];
 //! - [`work`]: `find_work`, finding work by what it is about, and
 //!   [`transcripts`]: `search_transcripts`, when no card matches;
+//!   [`agents`]: `list_agents` / `read_agent`, sessions' sub-agents;
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
+pub mod agents;
 pub mod app;
 pub mod autostart;
 pub mod brain;

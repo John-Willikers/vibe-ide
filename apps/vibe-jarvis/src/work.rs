@@ -24,7 +24,8 @@ use crate::tools::ToolSpec;
 
 pub const FIND_WORK: &str = "find_work";
 
-/// The tools of this module (and of [`crate::transcripts`]), for the
+/// The tools of this module (and of [`crate::transcripts`] and
+/// [`crate::agents`]), for the
 /// registry.
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -47,6 +48,9 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         crate::transcripts::spec(),
     ]
+    .into_iter()
+    .chain(crate::agents::specs())
+    .collect()
 }
 
 /// A card and how well it matched.
@@ -278,7 +282,9 @@ pub async fn call(
                 .await
                 .map(|t| (t, None)),
         ),
-        _ => None,
+        _ => crate::agents::call(pool, store, name, args)
+            .await
+            .map(|r| r.map(|t| (t, None))),
     }
 }
 

@@ -382,7 +382,7 @@ async fn session_status(
 
 /// The sessions `q` names, over every connected host: an id (or its
 /// start), else a title or branch (exact, then containing).
-fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
+pub(crate) fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
     let q = q.trim().to_lowercase();
     let mut all = Vec::new();
     for slot in pool.hosts() {
@@ -662,6 +662,8 @@ mod tests {
                 crate::escalate::ESCALATE,
                 crate::work::FIND_WORK,
                 crate::transcripts::SEARCH_TRANSCRIPTS,
+                crate::agents::LIST_AGENTS,
+                crate::agents::READ_AGENT,
             ]
         );
         // Jobs get every tool but escalate.
