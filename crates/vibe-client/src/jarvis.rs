@@ -296,6 +296,9 @@ pub enum DebugKind {
     Event,
     Host,
     Brain,
+    /// Gist cards: one written, or which cards a search matched and the
+    /// pick.
+    Gist,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

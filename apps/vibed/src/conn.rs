@@ -1097,6 +1097,9 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::ListArchived { project_id } => {
             ServerMsg::Archived(merge::archived(state, &project_id)?)
         }
+        ClientMsg::SessionDigest { session_id } => {
+            ServerMsg::SessionDigest(Box::new(crate::session_text::digest(state, &session_id)?))
+        }
         ClientMsg::FindLostSessions { project_id } => ServerMsg::LostSessions {
             sessions: sessions.find_lost(&project_id)?,
             project_id,

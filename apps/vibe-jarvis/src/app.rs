@@ -36,6 +36,8 @@ pub struct Config {
     pub claude_recheck: std::time::Duration,
     /// Where the gist cards are kept ([`crate::gists`]).
     pub gists_dir: PathBuf,
+    /// How they are written ([`crate::gist_writer`]).
+    pub gist: crate::gist_writer::GistConfig,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -77,6 +79,7 @@ impl Config {
             brain,
             claude_recheck: crate::claude_check::RECHECK_EVERY,
             gists_dir: crate::gists::default_dir(),
+            gist: crate::gist_writer::GistConfig::default(),
         }
     }
 }
@@ -124,6 +127,18 @@ impl Jarvis {
             gists,
             recheck: tokio::sync::Notify::new(),
         });
+        let writer = {
+            let brain = Arc::clone(&jarvis.brain);
+            crate::gist_writer::GistWriter::new(
+                jarvis.cfg.gist.clone(),
+                Arc::clone(&jarvis.gists),
+                Arc::clone(&jarvis.pool),
+                Arc::clone(&jarvis.hub),
+                Arc::new(move || brain.found_claude()),
+                jarvis.cfg.brain.work_dir.join("gist-writer"),
+            )
+        };
+        tokio::spawn(writer.run(jarvis.pool.watch_work()));
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());

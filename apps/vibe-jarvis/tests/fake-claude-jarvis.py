@@ -17,7 +17,10 @@ picks what happens:
   context            answer with the context block it got
   anything else      answer "You asked: <question>"
 
-Every start appends its argv (JSON) to <state>/starts, the state folder
+Started with `--output-format json` it is the gist-card writer instead
+(see gist_writer() below): one prompt on stdin, one card out.
+
+Every brain start appends its argv (JSON) to <state>/starts, the state folder
 being --fake-state=DIR (or $FAKE_JARVIS_STATE).
 """
 
@@ -166,7 +169,42 @@ def turn(n, line):
     result()
 
 
+STOP = {"with", "that", "this", "from", "make", "write", "please", "into", "them", "then", "they"}
+
+
+def gist_writer():
+    """`--output-format json`: the gist-card writer (one prompt on stdin,
+    one JSON result). The card comes from the prompt: its first prompt's
+    first line and the last agent message; keywords from the title and the
+    first prompt. Each call is appended to <state>/gists."""
+    prompt = sys.stdin.read()
+    lines = prompt.split("\n")
+    field = lambda name: next((l[len(name) + 2:] for l in lines if l.startswith(name + ": ")), "")
+    session, title = field("Session"), field("Title")
+    first = ""
+    if "First prompt:" in lines:
+        i = lines.index("First prompt:")
+        first = lines[i + 1] if i + 1 < len(lines) else ""
+    agent = [l[7:] for l in lines if l.startswith("Agent: ")]
+    words = []
+    for w in (title + " " + first).replace("'s", " ").replace(".", " ").replace(",", " ").split():
+        w = w.lower()
+        if len(w) >= 4 and w.isalpha() and w not in STOP and w not in words:
+            words.append(w)
+    card = {
+        "intent": (first or title or "Something") + "\n" + ("Latest: " + agent[-1] if agent else "Just started."),
+        "keywords": words[:8],
+    }
+    if STATE:
+        with open(os.path.join(STATE, "gists"), "a") as f:
+            f.write(json.dumps({"session": session, "title": title, "latest": agent[-1] if agent else ""}) + "\n")
+    out({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(card)})
+
+
 if __name__ == "__main__":
+    if "--output-format" in ARGS and ARGS[ARGS.index("--output-format") + 1] == "json":
+        gist_writer()
+        sys.exit(0)
     if STATE:
         with open(os.path.join(STATE, "starts"), "a") as f:
             f.write(json.dumps(ARGS) + "\n")

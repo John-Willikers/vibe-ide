@@ -13,7 +13,8 @@
 //!   in front of each question;
 //! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
-//! - [`gists`]: the gist cards of sessions and Plan threads;
+//! - [`gists`]: the gist cards of sessions and Plan threads, written by
+//!   [`gist_writer`];
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -25,6 +26,7 @@ pub mod autostart;
 pub mod brain;
 pub mod claude_check;
 pub mod context;
+pub mod gist_writer;
 pub mod gists;
 pub mod hosts;
 pub mod hub;

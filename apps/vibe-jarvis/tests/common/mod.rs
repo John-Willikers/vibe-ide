@@ -41,6 +41,65 @@ pub fn daemon_dirs(tmp: &Path) -> (PathBuf, PathBuf) {
     (state, projects)
 }
 
+/// A fake chat agent for the daemon's sessions: answers every message
+/// with "All 3 tests pass." in stream-json.
+pub const FAKE_CHAT_AGENT: &str = r#"#!/bin/sh
+case " $* " in
+  *" -p "*) ;;
+  *) exec cat ;;
+esac
+n=0
+while IFS= read -r line; do
+  case "$line" in *'"control_request"'*)
+    echo '{"type":"control_response","response":{"subtype":"success"}}'; continue ;;
+  esac
+  n=$((n+1)); id="msg_$n"
+  echo '{"type":"system","subtype":"init","model":"fake-model","session_id":"s"}'
+  echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"'$id'","model":"fake-model"}},"parent_tool_use_id":null}'
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All 3 tests pass."}},"parent_tool_use_id":null}'
+  echo '{"type":"assistant","message":{"id":"'$id'","model":"fake-model","content":[{"type":"text","text":"All 3 tests pass."}]},"parent_tool_use_id":null}'
+  echo '{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}'
+  echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"All 3 tests pass.","usage":{"input_tokens":1,"output_tokens":1}}'
+done
+"#;
+
+/// A daemon state dir under `tmp` whose default agent is
+/// [`FAKE_CHAT_AGENT`] (or `agent`'s script, see [`daemon_with_agent_script`]).
+pub fn daemon_with_fake_agent(tmp: &Path) -> PathBuf {
+    daemon_with_agent_script(tmp, FAKE_CHAT_AGENT)
+}
+
+/// A daemon state dir under `tmp` whose default agent runs `script`.
+pub fn daemon_with_agent_script(tmp: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (state, projects) = daemon_dirs(tmp);
+    let agent = tmp.join("fake-agent");
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        state.join("config.toml"),
+        format!(
+            r#"projects_root = "{root}"
+default_agent = "fake"
+auto_title = false
+tool_summaries = false
+trust_projects = false
+
+[agents.fake]
+command = "{agent}"
+args = ["--session-id", "{{session_id}}"]
+resume_args = ["--resume", "{{session_id}}"]
+hooks = "claude"
+session_prompt = true
+"#,
+            root = projects.display(),
+            agent = agent.display(),
+        ),
+    )
+    .unwrap();
+    state
+}
+
 /// A running in-process daemon; dropping (or [`Daemon::stop`]) stops it.
 pub struct Daemon {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -171,6 +230,14 @@ pub fn app_config(
         brain,
         claude_recheck: Duration::from_millis(100),
         gists_dir: tmp.join("gists"),
+        gist: vibe_jarvis::gist_writer::GistConfig {
+            start_delay: Duration::from_millis(200),
+            refresh_delay: Duration::from_millis(100),
+            min_interval: Duration::ZERO,
+            timeout: Duration::from_secs(30),
+            extra_args: vec![format!("--fake-state={}", state.display())],
+            ..Default::default()
+        },
     }
 }
 

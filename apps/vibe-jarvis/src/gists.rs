@@ -38,6 +38,48 @@ pub fn safe_name(s: &str) -> String {
     }
 }
 
+/// Words that never tell one piece of work from another ("how we doing
+/// on the Dale work?" is about "dale").
+pub const STOPWORDS: &[&str] = &[
+    "a", "about", "after", "again", "all", "an", "and", "any", "are", "as", "at", "be", "been",
+    "boss", "but", "by", "can", "could", "did", "do", "does", "doing", "done", "for", "from",
+    "going", "got", "had", "has", "have", "he", "her", "him", "his", "how", "i", "if", "in",
+    "into", "is", "it", "its", "it's", "jarvis", "just", "let", "like", "make", "me", "my", "new",
+    "no", "not", "now", "of", "off", "on", "one", "or", "our", "out", "please", "session",
+    "sessions", "she", "so", "some", "stuff", "that", "the", "their", "them", "then", "there",
+    "these", "they", "thing", "things", "this", "those", "thread", "to", "up", "us", "was", "we",
+    "were", "what", "what's", "whats", "when", "where", "which", "who", "why", "will", "with",
+    "work", "working", "would", "write", "you", "your",
+];
+
+/// The words of `text` worth matching on: lowercase, split on anything
+/// but letters, digits and `'`, possessives and plurals folded ("Dale's"
+/// and "dales" are "dale"), [`STOPWORDS`] and one-letter words dropped.
+pub fn words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !(c.is_alphanumeric() || c == '\'')) {
+        let w = raw.trim_matches('\'').to_lowercase();
+        if w.chars().count() < 2 || STOPWORDS.contains(&w.as_str()) {
+            continue;
+        }
+        let w = stem(&w);
+        if w.chars().count() >= 2 && !STOPWORDS.contains(&w.as_str()) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// `dale's` → `dale`, `sprites` → `sprite` (not `class` or `bus`).
+pub fn stem(w: &str) -> String {
+    let w = w.strip_suffix("'s").unwrap_or(w);
+    if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") {
+        w[..w.len() - 1].to_string()
+    } else {
+        w.to_string()
+    }
+}
+
 /// Every card, in memory and on disk.
 pub struct GistStore {
     dir: PathBuf,
@@ -213,6 +255,16 @@ pub(crate) mod tests {
         assert_eq!(again.find(None, "s1").unwrap().host, "wsl:Ubuntu");
         assert_eq!(again.find(Some("other"), "s1").unwrap().host, "wsl:Ubuntu");
         assert!(again.find(None, "s3").is_none());
+    }
+
+    #[test]
+    fn words_worth_matching() {
+        assert_eq!(words("How we doing on the Dale work?"), ["dale"]);
+        assert_eq!(
+            words("Dale's sprites, the class bus & CI-fixes"),
+            ["dale", "sprite", "class", "bus", "ci", "fixe"]
+        );
+        assert_eq!(words("#209 jarvis gist"), ["209", "gist"]);
     }
 
     #[test]

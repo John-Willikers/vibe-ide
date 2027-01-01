@@ -687,6 +687,9 @@ fn client_samples() -> Vec<ClientMsg> {
                 bytes: b"\x89PNG\r\n\x1a\n..".to_vec(),
             }],
         },
+        ClientMsg::SessionDigest {
+            session_id: "s1".into(),
+        },
         ClientMsg::WatchSystem { on: true },
         ClientMsg::WatchSystem { on: false },
         ClientMsg::WatchRun {
@@ -1357,6 +1360,21 @@ fn server_samples() -> Vec<ServerMsg> {
         }));
     }
     v.push(ServerMsg::Archived(vec![]));
+    v.push(ServerMsg::SessionDigest(Box::new(SessionDigest {
+        session_id: sid(),
+        first_prompt: Some("Write Dale's dialogue for the tavern".into()),
+        recent: vec![
+            DigestLine {
+                user: true,
+                text: "Make him grumpier".into(),
+            },
+            DigestLine {
+                user: false,
+                text: "Done: 12 lines in dale.dialogue.".into(),
+            },
+        ],
+    })));
+    v.push(ServerMsg::SessionDigest(Box::default()));
     v.push(ServerMsg::LostSessions {
         project_id: "my-app".into(),
         sessions: vec![],
@@ -3011,8 +3029,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_65() {
-    assert_eq!(PROTOCOL_VERSION, 65);
+fn protocol_version_is_66() {
+    assert_eq!(PROTOCOL_VERSION, 66);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

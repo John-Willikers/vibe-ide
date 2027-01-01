@@ -140,6 +140,7 @@ pub fn debug_tag(kind: DebugKind) -> &'static str {
         DebugKind::Event => "event",
         DebugKind::Host => "host",
         DebugKind::Brain => "brain",
+        DebugKind::Gist => "gist",
     }
 }
 
