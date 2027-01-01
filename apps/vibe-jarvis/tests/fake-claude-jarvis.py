@@ -10,6 +10,9 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
                      real: it starts `vibe-jarvis mcp`), show the tool_use
                      and tool_result, then answer "NAME said: <result>"
   tools A, B         call A then B (empty arguments), answer with both
+  find QUERY         find_work QUERY, then answer like Sonnet picks: the one
+                     clear match, "which one: the A one or the B one?", or
+                     an offer to search the transcripts
   crash              exit mid-question (only the first time when there's a
                      state folder: the retry then answers)
   crash always       exit mid-question every time
@@ -22,6 +25,10 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
   anything else      answer "You asked: <question>"
+
+Started with `--output-format json` it is the gist-card writer instead
+(see gist_writer() below): one prompt on stdin, one card out (it logs
+{"session", "title", "latest"} to <state>/gists).
 
 Started with a --model other than `sonnet` it is a background job: one
 message, `<context>...</context>\\n\\n<request>\\nR\\n</request>...`, whose
@@ -41,6 +48,7 @@ being --fake-state=DIR (or $FAKE_JARVIS_STATE); every job appends
 """
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -203,6 +211,26 @@ def turn(n, line):
         say(f"msg_{n}_end", f"{name} said{' (error)' if is_error else ''}: {text}")
         result()
         return
+    if q.startswith("find "):
+        # find_work, then pick like Sonnet is told to: answer about one
+        # clear match, ask between close ones, offer transcripts for none.
+        text, is_error = call_tool(n, 0, "find_work", {"query": q[5:]})
+        head = text.split("\n", 1)[0]
+        names = re.findall(r'^\d+\. (?:session|plan thread|spike) "([^"]+)"', text, re.M)
+        if is_error:
+            answer = "find_work failed: " + text
+        elif "clear match" in head:
+            answer = f"That's the {names[0]} one, boss."
+        elif "close matches" in head:
+            k = int(head.split(" ", 1)[0])
+            answer = "Which one, boss: " + " or ".join(f"the {x} one" for x in names[:k]) + "?"
+        else:
+            answer = "I can't place that one, boss. Want me to search the full transcripts?"
+        # Spoken short, full text in the panel (the voice split).
+        spoken = "Which one, boss?" if answer.startswith("Which one") else answer
+        say(f"msg_{n}_end", f"<spoken>\n{spoken}\n</spoken>\n\n{answer}")
+        result()
+        return
     if q.startswith("tools "):
         answers = []
         for i, name in enumerate(x.strip() for x in q[6:].split(",")):
@@ -218,6 +246,38 @@ def turn(n, line):
         return
     say(f"msg_{n}", "You asked: " + q)
     result()
+
+
+STOP = {"with", "that", "this", "from", "make", "write", "please", "into", "them", "then", "they"}
+
+
+def gist_writer():
+    """`--output-format json`: the gist-card writer (one prompt on stdin,
+    one JSON result). The card comes from the prompt: its first prompt's
+    first line and the last agent message; keywords from the title and the
+    first prompt. Each call is appended to <state>/gists."""
+    prompt = sys.stdin.read()
+    lines = prompt.split("\n")
+    field = lambda name: next((l[len(name) + 2:] for l in lines if l.startswith(name + ": ")), "")
+    session, title = field("Session"), field("Title")
+    first = ""
+    if "First prompt:" in lines:
+        i = lines.index("First prompt:")
+        first = lines[i + 1] if i + 1 < len(lines) else ""
+    agent = [l[7:] for l in lines if l.startswith("Agent: ")]
+    words = []
+    for w in (title + " " + first).replace("'s", " ").replace(".", " ").replace(",", " ").split():
+        w = w.lower()
+        if len(w) >= 4 and w.isalpha() and w not in STOP and w not in words:
+            words.append(w)
+    card = {
+        "intent": (first or title or "Something") + "\n" + ("Latest: " + agent[-1] if agent else "Just started."),
+        "keywords": words[:8],
+    }
+    if STATE:
+        with open(os.path.join(STATE, "gists"), "a") as f:
+            f.write(json.dumps({"session": session, "title": title, "latest": agent[-1] if agent else ""}) + "\n")
+    out({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(card)})
 
 
 def model_of():
@@ -264,6 +324,9 @@ def job(model, line):
 
 
 if __name__ == "__main__":
+    if "--output-format" in ARGS and ARGS[ARGS.index("--output-format") + 1] == "json":
+        gist_writer()
+        sys.exit(0)
     MODEL = model_of()
     if MODEL != "sonnet":
         while True:

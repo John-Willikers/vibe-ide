@@ -68,7 +68,8 @@ pub fn apply(state: &mut Option<PanelState>, ev: Event) -> Applied {
         Event::Status(s) => push(state, |p| p.status = *s),
         // Replies to requests this panel didn't make (or did: the answer
         // also arrives as a `Said`).
-        Event::Answer { .. } | Event::ToolResult { .. } => Applied::default(),
+        // Gist cards are kept by the hover cache, not the panel.
+        Event::Answer { .. } | Event::ToolResult { .. } | Event::Gist { .. } => Applied::default(),
     }
 }
 
@@ -197,6 +198,7 @@ pub fn debug_tag(kind: DebugKind) -> &'static str {
         DebugKind::Event => "event",
         DebugKind::Host => "host",
         DebugKind::Brain => "brain",
+        DebugKind::Gist => "gist",
         DebugKind::Voice => "voice",
     }
 }
@@ -265,6 +267,50 @@ pub fn job_body(j: &JobView) -> &str {
         JobState::Done if !j.result.trim().is_empty() => &j.result,
         JobState::Failed if !j.error.trim().is_empty() => &j.error,
         _ => &j.request,
+    }
+}
+
+/// How long a hover card is kept before Jarvis is asked again.
+pub const GIST_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A card asked for at `fetched` is still good at `now`.
+pub fn gist_fresh(fetched: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(fetched) < GIST_TTL
+}
+
+/// A gist card as the hover shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GistLines {
+    /// "Jarvis's card · plan thread · ended".
+    pub header: String,
+    /// What it's for, where it stands.
+    pub intent: Vec<String>,
+    /// "dale · dialogue · tavern" (empty without keywords).
+    pub keywords: String,
+}
+
+/// The hover's lines for `c`.
+pub fn gist_lines(c: &vibe_client::jarvis::GistCard) -> GistLines {
+    let mut header = format!("Jarvis's card · {}", c.kind.noun());
+    if c.ended {
+        header.push_str(" · ended");
+    }
+    GistLines {
+        header,
+        intent: c
+            .intent
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        keywords: c
+            .keywords
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · "),
     }
 }
 
@@ -445,5 +491,26 @@ mod tests {
             host_state_text(HostState::VersionMismatch),
             "needs a vibed update"
         );
+    }
+
+    #[test]
+    fn gist_cards_for_the_hover() {
+        use vibe_client::jarvis::{GistCard, WorkKind};
+        let mut c = GistCard {
+            kind: WorkKind::PlanThread,
+            intent: "Inventory redesign.\n\n  Two drafts so far. ".into(),
+            keywords: vec!["inventory".into(), "items".into()],
+            ..Default::default()
+        };
+        let l = gist_lines(&c);
+        assert_eq!(l.header, "Jarvis's card · plan thread");
+        assert_eq!(l.intent, ["Inventory redesign.", "Two drafts so far."]);
+        assert_eq!(l.keywords, "inventory · items");
+        c.ended = true;
+        c.kind = WorkKind::Session;
+        assert_eq!(gist_lines(&c).header, "Jarvis's card · session · ended");
+        let t = std::time::Instant::now();
+        assert!(gist_fresh(t, t + std::time::Duration::from_secs(5)));
+        assert!(!gist_fresh(t, t + GIST_TTL));
     }
 }

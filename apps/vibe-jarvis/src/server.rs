@@ -1,6 +1,7 @@
 //! The app's side of the Jarvis pipe ([`vibe_client::jarvis`]): one task
 //! per client. GUIs subscribe to the panel; `vibe-jarvis mcp` sends tool
-//! calls; `vibe-jarvis ask` and the panel's box send questions.
+//! calls; `vibe-jarvis ask` and the panel's box send questions; GUIs
+//! ask for gist cards (their hover cards).
 
 use std::sync::Arc;
 
@@ -109,6 +110,21 @@ async fn client(stream: vibe_ipc::Stream, jarvis: Arc<Jarvis>) {
                 });
             }
             Request::ShowPanel => jarvis.open_panel(),
+            Request::Gist {
+                id,
+                host,
+                session_id,
+            } => {
+                let card = jarvis
+                    .gists
+                    .find(host.as_deref(), &session_id)
+                    .map(Box::new);
+                let _ = tx.send(Event::Gist {
+                    id,
+                    session_id,
+                    card,
+                });
+            }
             Request::SetVoice { settings } => jarvis.set_voice(settings),
             Request::StopSpeaking => jarvis.stop_speaking(),
         }

@@ -56,6 +56,7 @@ pub mod schedules;
 pub mod server;
 pub mod session_mcp;
 mod session_plan;
+mod session_text;
 mod setup;
 #[cfg(not(windows))]
 mod shells;

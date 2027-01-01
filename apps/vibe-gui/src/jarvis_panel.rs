@@ -7,16 +7,21 @@
 //! (what he was told, the tools he called with their inputs and results).
 //! Without Jarvis nothing shows and the GUI works as before.
 //!
+//! Hovering a session tab or a Plan thread shows its gist card under the
+//! usual tooltip ([`session_tooltip`]): [`GistCache`] asks Jarvis for it
+//! over the same pipe and keeps it a minute. Without Jarvis the tooltip
+//! is the plain one.
+//!
 //! The state itself is kept by [`crate::logic::jarvis`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, ScrollHandle, SharedString,
-    Task, Window, div, px,
+    AnyElement, AnyView, App, Context, Entity, EventEmitter, FontWeight, Global, Hsla,
+    ScrollHandle, SharedString, Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
@@ -30,7 +35,8 @@ use gpui_component::{
 use gpui_kit_assets::IconName as Lucide;
 use tokio::runtime::Handle;
 use vibe_client::jarvis::{
-    DebugKind, Event, Health, HostState, Link, PanelState, Request, VoiceSettings, VoiceState, Who,
+    DebugKind, Event, GistCard, Health, HostState, Link, PanelState, Request, VoiceSettings,
+    VoiceState, Who,
 };
 
 use crate::logic::jarvis::{self as logic, Tab};
@@ -65,6 +71,8 @@ pub struct JarvisCenter {
     next_id: u64,
     /// Jobs shown with their whole result (the others are clamped).
     expanded_jobs: HashSet<String>,
+    /// The hover cards.
+    gists: Entity<GistCache>,
     _link: Task<()>,
     /// Redraws every second while a job runs (its elapsed time).
     _tick: Task<()>,
@@ -88,6 +96,8 @@ impl JarvisCenter {
         let (tx, rx) = async_channel::unbounded::<Incoming>();
         let (asks, asks_rx) = async_channel::unbounded::<Request>();
         rt.spawn(link_loop(endpoint, tx, asks_rx));
+        let gists = cx.new(|_| GistCache::new(asks.clone()));
+        cx.set_global(GistHandle(gists.clone()));
         let link = cx.spawn(async move |this, cx| {
             while let Ok(msg) = rx.recv().await {
                 if this
@@ -132,6 +142,7 @@ impl JarvisCenter {
             asks,
             next_id: 0,
             expanded_jobs: HashSet::new(),
+            gists,
             _link: link,
             _tick: tick,
             _sub: sub,
@@ -160,6 +171,7 @@ impl JarvisCenter {
             Incoming::Up => {
                 log::info!("jarvis: connected to the tray app");
                 self.connected = true;
+                self.gists.update(cx, |g, _| g.set_connected(true));
             }
             Incoming::Down => {
                 if self.connected {
@@ -167,6 +179,20 @@ impl JarvisCenter {
                 }
                 self.connected = false;
                 self.state = None;
+                self.gists.update(cx, |g, cx| {
+                    g.set_connected(false);
+                    cx.notify();
+                });
+            }
+            // A hover card: the cache's, not the panel's.
+            Incoming::Event(Event::Gist {
+                session_id, card, ..
+            }) => {
+                self.gists.update(cx, |g, cx| {
+                    g.put(session_id, card.map(|c| *c));
+                    cx.notify();
+                });
+                return;
             }
             Incoming::Event(ev) => {
                 let said = matches!(ev, Event::Said(_) | Event::Panel(_));
@@ -230,6 +256,134 @@ impl JarvisCenter {
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
+}
+
+/// The gist cards the hover shows, by session id, asked of Jarvis as
+/// they're hovered and kept [`logic::GIST_TTL`].
+pub struct GistCache {
+    connected: bool,
+    /// Session id → (when asked, the card).
+    cards: HashMap<String, (Instant, Option<GistCard>)>,
+    /// Asked, no reply yet.
+    pending: HashSet<String>,
+    asks: async_channel::Sender<Request>,
+    next_id: u64,
+}
+
+/// The app's [`GistCache`], for [`session_tooltip`].
+struct GistHandle(Entity<GistCache>);
+
+impl Global for GistHandle {}
+
+impl GistCache {
+    fn new(asks: async_channel::Sender<Request>) -> Self {
+        Self {
+            connected: false,
+            cards: HashMap::new(),
+            pending: HashSet::new(),
+            asks,
+            next_id: 0,
+        }
+    }
+
+    pub fn global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GistHandle>().map(|h| h.0.clone())
+    }
+
+    fn set_connected(&mut self, on: bool) {
+        self.connected = on;
+        if !on {
+            self.cards.clear();
+            self.pending.clear();
+        }
+    }
+
+    fn put(&mut self, session_id: String, card: Option<GistCard>) {
+        self.pending.remove(&session_id);
+        self.cards.insert(session_id, (Instant::now(), card));
+    }
+
+    /// Ask Jarvis for `session_id`'s card unless a fresh one is here (or
+    /// asked for already).
+    pub fn want(&mut self, session_id: &str) {
+        if !self.connected || self.pending.contains(session_id) {
+            return;
+        }
+        if self
+            .cards
+            .get(session_id)
+            .is_some_and(|(at, _)| logic::gist_fresh(*at, Instant::now()))
+        {
+            return;
+        }
+        self.next_id += 1;
+        let sent = self.asks.try_send(Request::Gist {
+            id: self.next_id,
+            host: None,
+            session_id: session_id.to_string(),
+        });
+        if sent.is_ok() {
+            self.pending.insert(session_id.to_string());
+        }
+    }
+
+    /// The card kept for `session_id` (maybe a little old).
+    pub fn card(&self, session_id: &str) -> Option<&GistCard> {
+        self.cards.get(session_id).and_then(|(_, c)| c.as_ref())
+    }
+}
+
+/// The tooltip of a session tab or Plan thread: `base` (its usual text),
+/// and below it the session's gist card while Jarvis runs (asked for now,
+/// shown when it comes).
+pub fn session_tooltip(
+    session_id: &str,
+    base: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let Some(cache) = GistCache::global(cx).filter(|c| c.read(cx).connected) else {
+        return gpui_component::tooltip::Tooltip::new(base).build(window, cx);
+    };
+    cache.update(cx, |c, _| c.want(session_id));
+    let id = session_id.to_string();
+    gpui_component::tooltip::Tooltip::element(move |_, cx| render_tip(&cache, &id, &base, cx))
+        .build(window, cx)
+}
+
+fn render_tip(cache: &Entity<GistCache>, id: &str, base: &SharedString, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let mut tip = v_flex().max_w(px(380.)).py_0p5().gap_1();
+    for line in base.lines() {
+        tip = tip.child(div().child(line.to_string()));
+    }
+    if let Some(card) = cache.read(cx).card(id) {
+        let l = logic::gist_lines(card);
+        let mut body = v_flex()
+            .pt_1()
+            .gap_0p5()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(l.header),
+            );
+        for line in l.intent {
+            body = body.child(div().child(line));
+        }
+        if !l.keywords.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(l.keywords),
+            );
+        }
+        tip = tip.child(body);
+    }
+    tip.into_any_element()
 }
 
 /// Keep a link to Jarvis: connect, subscribe, forward events; on loss,
@@ -924,7 +1078,7 @@ fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
     for (ix, d) in state.debug.iter().enumerate().rev() {
         let tag_color = match d.kind {
             DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
-            DebugKind::Heard => theme.success,
+            DebugKind::Heard | DebugKind::Gist => theme.success,
             DebugKind::Brain | DebugKind::Voice => theme.warning,
             DebugKind::Event | DebugKind::Host => theme.muted_foreground,
         };

@@ -71,6 +71,15 @@ pub enum Request {
     /// Ask the GUIs watching to show the Jarvis panel (the tray's "Open
     /// panel", a second copy of the app being started).
     ShowPanel,
+    /// The gist card of a session or Plan thread (the GUI's hover card).
+    /// `host`: its host's key when known (else any host's card of that
+    /// session id). Replied to with [`Event::Gist`].
+    Gist {
+        id: u64,
+        #[serde(default)]
+        host: Option<String>,
+        session_id: String,
+    },
     /// Change how Jarvis talks (the panel's Voice tab); kept in his
     /// settings. The change shows in [`Status::voice`].
     SetVoice { settings: VoiceSettings },
@@ -106,6 +115,12 @@ pub enum Event {
     },
     /// Show the Jarvis panel.
     ShowPanel,
+    /// Reply to [`Request::Gist`]: the card, `None` when there is none.
+    Gist {
+        id: u64,
+        session_id: String,
+        card: Option<Box<GistCard>>,
+    },
 }
 
 /// The whole panel.
@@ -286,6 +301,30 @@ pub enum JobState {
     Declined,
 }
 
+/// What a [`GistCard`] is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    /// A coding session.
+    #[default]
+    Session,
+    /// A Plan-mode thread (its id is its Plan session's id).
+    PlanThread,
+    /// A Plan thread's throwaway spike.
+    Spike,
+}
+
+impl WorkKind {
+    /// In a sentence ("session", "plan thread").
+    pub fn noun(self) -> &'static str {
+        match self {
+            WorkKind::Session => "session",
+            WorkKind::PlanThread => "plan thread",
+            WorkKind::Spike => "spike",
+        }
+    }
+}
+
 /// How Jarvis talks: the engine (by id, see `vibe_jarvis::voice`), its
 /// voice, the speed and the output device. Kept in Jarvis's settings file
 /// and shown (and changed) in the GUI's Jarvis panel.
@@ -317,6 +356,38 @@ impl Default for VoiceSettings {
             output_device: String::new(),
         }
     }
+}
+
+/// A short card per session or Plan thread, so Jarvis finds a piece of
+/// work by what it is about ("the Dale work") rather than by its name:
+/// two lines of intent and some keywords, written by a cheap model.
+/// Kept on the PC running Jarvis, keyed by host and session id; a card
+/// of an ended session is kept, marked [`ended`](Self::ended).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GistCard {
+    /// The host's key ([`crate::HostChoice::presence_key`]).
+    pub host: String,
+    /// What the host is called (its machine name once known).
+    pub host_label: String,
+    pub session_id: String,
+    pub kind: WorkKind,
+    pub project_id: String,
+    /// The session's title when the card was written (may be empty).
+    pub title: String,
+    pub branch: String,
+    /// GitHub issues it works on.
+    pub issues: Vec<u64>,
+    /// Two short lines: what it is for, and where it stands.
+    pub intent: String,
+    /// Words it may be asked about ("dale", "dialogue", "godot").
+    pub keywords: Vec<String>,
+    /// The model that wrote it, or `"fallback"` when none could.
+    pub written_by: String,
+    /// Unix milliseconds, when it was last written.
+    pub updated_ms: u64,
+    /// The session ended (the card is kept for "what did we do on...").
+    pub ended: bool,
 }
 
 impl VoiceSettings {
@@ -373,6 +444,9 @@ pub enum DebugKind {
     Event,
     Host,
     Brain,
+    /// Gist cards: one written, or which cards a search matched and the
+    /// pick.
+    Gist,
     /// The voice: a silent engine fallback, the model download, breakage.
     Voice,
 }
@@ -513,7 +587,7 @@ pub async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
 /// (other events are skipped).
 pub async fn call(endpoint: &Path, req: Request) -> io::Result<Event> {
     let id = match &req {
-        Request::Ask { id, .. } | Request::Tool { id, .. } => Some(*id),
+        Request::Ask { id, .. } | Request::Tool { id, .. } | Request::Gist { id, .. } => Some(*id),
         _ => None,
     };
     let mut link = Link::connect(endpoint).await?;
@@ -523,7 +597,11 @@ pub async fn call(endpoint: &Path, req: Request) -> io::Result<Event> {
     };
     while let Some(ev) = link.next().await? {
         match &ev {
-            Event::Answer { id: got, .. } | Event::ToolResult { id: got, .. } if *got == id => {
+            Event::Answer { id: got, .. }
+            | Event::ToolResult { id: got, .. }
+            | Event::Gist { id: got, .. }
+                if *got == id =>
+            {
                 return Ok(ev);
             }
             _ => {}

@@ -18,6 +18,11 @@
 //! - [`escalate`]: the difficulty rubric and the `escalate` tool's
 //!   arguments;
 //!   [`jobs`]: the background Opus / Fable jobs it starts;
+//! - [`gists`]: the gist cards of sessions and Plan threads, written by
+//!   [`gist_writer`];
+//! - [`work`]: `find_work`, finding work by what it is about, and
+//!   [`transcripts`]: `search_transcripts`, when no card matches;
+//!   [`agents`]: `list_agents` / `read_agent`, sessions' sub-agents;
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -25,12 +30,15 @@
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
+pub mod agents;
 pub mod app;
 pub mod autostart;
 pub mod brain;
 pub mod claude_check;
 pub mod context;
 pub mod escalate;
+pub mod gist_writer;
+pub mod gists;
 pub mod hosts;
 pub mod hub;
 pub mod instance;
@@ -42,6 +50,8 @@ pub mod settings;
 pub mod snapshot;
 pub mod style;
 pub mod tools;
+pub mod transcripts;
 pub mod tray;
 pub mod ui;
 pub mod voice;
+pub mod work;
