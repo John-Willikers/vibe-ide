@@ -31,6 +31,9 @@ pub enum Command {
     Quit,
 }
 
+/// The icon's colour while the microphone is gone: grey.
+pub const MIC_LOST_RGB: [u8; 3] = [0x8c, 0x8c, 0x8c];
+
 /// The icon's colour for a health state (RGB).
 pub fn health_rgb(health: vibe_client::jarvis::Health) -> [u8; 3] {
     use vibe_client::jarvis::Health;

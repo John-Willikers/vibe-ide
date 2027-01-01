@@ -73,6 +73,8 @@ struct ScriptedMic {
     gone: Arc<AtomicBool>,
     /// The open stream fails (pulled mid-stream).
     fail_now: Arc<AtomicBool>,
+    /// It sends exact zeros (muted, or another app took it).
+    zeros: Arc<AtomicBool>,
     opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -115,7 +117,12 @@ impl AudioSource for Source {
                         n += 1;
                         // Faint noise: a real microphone is never all zeros.
                         let noise = ((n * 7919 % 211) as f32 / 211.0 - 0.5) * 0.0008;
-                        chunk.push(q.pop_front().unwrap_or(0.0) + noise);
+                        let s = q.pop_front().unwrap_or(0.0) + noise;
+                        chunk.push(if mic.zeros.load(Ordering::SeqCst) {
+                            0.0
+                        } else {
+                            s
+                        });
                     }
                 }
                 sink.push(&chunk, 1, 16_000);
@@ -130,6 +137,7 @@ struct Rig {
     _tmp: tempfile::TempDir,
     jarvis: Arc<Jarvis>,
     mic: ScriptedMic,
+    ui: Arc<RecordingUi>,
 }
 
 /// The user's voiceprint from the enrollment clips (made once).
@@ -258,7 +266,7 @@ async fn rig_full(enrolled: bool, talking: bool) -> Rig {
         });
     }
     let ui = Arc::new(RecordingUi::default());
-    let jarvis = Jarvis::start(cfg, ui).await.unwrap();
+    let jarvis = Jarvis::start(cfg, ui.clone()).await.unwrap();
     wait_for("the ears to listen", || {
         jarvis.hub.status().ears.state == EarsState::Listening
     })
@@ -267,6 +275,7 @@ async fn rig_full(enrolled: bool, talking: bool) -> Rig {
         _tmp: tmp,
         jarvis,
         mic,
+        ui,
     }
 }
 
@@ -640,4 +649,49 @@ async fn go_quiet_for_an_hour_mutes_the_wake_word_not_the_hotkey() {
     r.jarvis
         .ears_request(vibe_client::jarvis::Request::Mute { minutes: 0 });
     assert_eq!(r.jarvis.hub.status().ears.muted_until_ms, 0);
+}
+
+#[tokio::test]
+async fn a_lost_microphone_greys_out_and_comes_back_by_itself() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    let state = |r: &Rig| r.jarvis.hub.status().ears.state;
+    // The headset is pulled: the stream fails, and it can't be opened.
+    r.mic.gone.store(true, Ordering::SeqCst);
+    r.mic.fail_now.store(true, Ordering::SeqCst);
+    r.wait("the mic lost", || state(&r) == EarsState::MicLost)
+        .await;
+    r.wait_log("lost the microphone").await;
+    let toasts = |r: &Rig, needle: &str| r.ui.toasts_with(needle);
+    r.wait("a toast", || toasts(&r, "lost the microphone") == 1)
+        .await;
+    // Tried again and again, said once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(toasts(&r, "lost the microphone"), 1);
+    let opens = r.mic.opens.load(Ordering::SeqCst);
+    // Plugged back in: it recovers without a restart.
+    r.mic.gone.store(false, Ordering::SeqCst);
+    r.wait("the mic back", || state(&r) == EarsState::Listening)
+        .await;
+    assert!(r.mic.opens.load(Ordering::SeqCst) > opens);
+    r.wait("a toast", || toasts(&r, "microphone back") == 1)
+        .await;
+    r.mic.say("me-hey-running");
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    // Another app takes it: exact zeros (10 s of them, 2.5 s here).
+    r.mic.zeros.store(true, Ordering::SeqCst);
+    r.wait("the mic lost to silence", || {
+        state(&r) == EarsState::MicLost
+    })
+    .await;
+    assert!(
+        r.jarvis.hub.status().ears.detail.contains("only silence"),
+        "{:?}",
+        r.jarvis.hub.status().ears
+    );
+    r.mic.zeros.store(false, Ordering::SeqCst);
+    r.wait("the mic back again", || state(&r) == EarsState::Listening)
+        .await;
 }

@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Command, health_rgb, icon_pixels};
+use super::{Command, MIC_LOST_RGB, health_rgb, icon_pixels};
 use crate::ui::Ui;
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -149,7 +149,8 @@ struct State {
     commands: UnboundedSender<Command>,
     exe: PathBuf,
     hwnd: HWND,
-    icons: [HICON; 3],
+    /// Ok, host down, brain down, no microphone (grey).
+    icons: [HICON; 4],
     health: Health,
     tip: String,
     claude_missing: bool,
@@ -194,9 +195,18 @@ fn health_index(h: Health) -> usize {
     }
 }
 
-fn make_icon(health: Health) -> HICON {
+/// The icon to show: grey while the microphone is gone, else the health's.
+fn icon_index(s: &State) -> usize {
+    if s.ears == EarsState::MicLost {
+        3
+    } else {
+        health_index(s.health)
+    }
+}
+
+fn make_icon(rgb: [u8; 3]) -> HICON {
     const SIZE: u32 = 32;
-    let xor = icon_pixels(SIZE, health_rgb(health));
+    let xor = icon_pixels(SIZE, rgb);
     // All-zero AND mask: the alpha channel decides.
     let and = vec![0u8; (SIZE * SIZE / 8) as usize];
     unsafe {
@@ -234,7 +244,7 @@ fn add_icon(s: &State) {
     let mut nid = base_nid(s.hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = s.icons[health_index(s.health)];
+    nid.hIcon = s.icons[icon_index(s)];
     fill(&mut nid.szTip, &full_tip(s));
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
         log::warn!("tray: adding the icon failed");
@@ -244,7 +254,7 @@ fn add_icon(s: &State) {
 fn update_icon(s: &State) {
     let mut nid = base_nid(s.hwnd);
     nid.uFlags = NIF_ICON | NIF_TIP;
-    nid.hIcon = s.icons[health_index(s.health)];
+    nid.hIcon = s.icons[icon_index(s)];
     fill(&mut nid.szTip, &full_tip(s));
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
@@ -310,9 +320,10 @@ pub fn run(
             exe,
             hwnd,
             icons: [
-                make_icon(Health::Ok),
-                make_icon(Health::HostDown),
-                make_icon(Health::BrainDown),
+                make_icon(health_rgb(Health::Ok)),
+                make_icon(health_rgb(Health::HostDown)),
+                make_icon(health_rgb(Health::BrainDown)),
+                make_icon(MIC_LOST_RGB),
             ],
             health: Health::Ok,
             tip: crate::ui::health_tip(Health::Ok).into(),

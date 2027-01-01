@@ -40,6 +40,10 @@ pub struct ListenerConfig {
     pub poll: Duration,
     /// After the microphone failed, try it again this often.
     pub mic_retry: Duration,
+    /// No audio for this long: the microphone is gone.
+    pub stall_after: Duration,
+    /// Exact zeros for this long: muted or taken (real ones hiss).
+    pub blocked_after: Duration,
     /// An utterance ends after this much silence.
     pub end_silence: Duration,
     /// Audio before the wake word's hit kept with the utterance (the wake
@@ -61,6 +65,8 @@ impl Default for ListenerConfig {
             ring: Duration::from_secs(30),
             poll: Duration::from_millis(20),
             mic_retry: Duration::from_secs(2),
+            stall_after: Duration::from_secs(3),
+            blocked_after: Duration::from_secs(10),
             end_silence: Duration::from_secs(1),
             pre_roll: Duration::from_millis(1500),
             no_speech: Duration::from_secs(5),
@@ -244,6 +250,14 @@ impl Control {
 struct Mic {
     rec: Recorder,
     device: String,
+    /// When audio last came.
+    last_audio: Instant,
+    /// Exact zeros in a row.
+    zeros: usize,
+}
+
+fn samples_of(d: Duration) -> usize {
+    samples(d.as_secs_f32())
 }
 
 /// The thread's state.
@@ -327,7 +341,10 @@ impl Listener {
         }
     }
 
-    /// New audio from the microphone (opening it when needed).
+    /// New audio from the microphone (opening it when needed). A
+    /// microphone that fails, stalls or sends only zeros is lost: the
+    /// state says so and it is tried again every [`ListenerConfig::
+    /// mic_retry`] until real audio comes back.
     fn read(&mut self) -> Vec<f32> {
         let device = self.control.device();
         if self.mic.as_ref().is_some_and(|m| m.device != device)
@@ -344,26 +361,69 @@ impl Listener {
             match Recorder::start_with_source(source, Duration::from_secs(60)) {
                 Ok(rec) => {
                     log::info!("ears: microphone open ({})", shown(&device));
-                    self.mic = Some(Mic { rec, device });
-                    self.set_state(EarsState::Listening, "");
+                    self.mic = Some(Mic {
+                        rec,
+                        device,
+                        last_audio: Instant::now(),
+                        zeros: 0,
+                    });
+                    // Back only once real audio comes (a muted or taken
+                    // microphone opens fine and sends zeros).
+                    if self.state != EarsState::MicLost {
+                        self.set_state(EarsState::Listening, "");
+                    }
                 }
                 Err(e) => {
-                    log::warn!("ears: can't open the microphone: {e}");
+                    self.lost(&e.to_string());
                     return Vec::new();
                 }
             }
         }
-        let Some(m) = &self.mic else {
+        let Some(m) = &mut self.mic else {
             return Vec::new();
         };
         let samples = m.rec.drain();
-        if let Some(e) = m.rec.error() {
-            log::warn!("ears: the microphone failed: {e}");
+        let why = if let Some(e) = m.rec.error() {
+            Some(e)
+        } else if samples.is_empty() {
+            (m.last_audio.elapsed() >= self.cfg.stall_after)
+                .then(|| "the microphone stopped sending audio".to_string())
+        } else {
+            m.last_audio = Instant::now();
+            if samples.iter().all(|s| *s == 0.0) {
+                m.zeros += samples.len();
+            } else {
+                m.zeros = 0;
+            }
+            (m.zeros >= samples_of(self.cfg.blocked_after)).then(|| {
+                "the microphone sends only silence (muted, or another app has it)".to_string()
+            })
+        };
+        if let Some(why) = why {
             if let Some(m) = self.mic.take() {
                 m.rec.cancel();
             }
+            self.lost(&why);
+            return Vec::new();
+        }
+        if self.state == EarsState::MicLost
+            && self.mic.as_ref().is_some_and(|m| m.zeros == 0)
+            && !samples.is_empty()
+        {
+            self.debug("the microphone is back", "");
+            self.set_state(EarsState::Listening, "");
         }
         samples
+    }
+
+    /// The microphone is gone (unplugged, taken, muted): say so once.
+    fn lost(&mut self, why: &str) {
+        if self.state != EarsState::MicLost {
+            log::warn!("ears: lost the microphone: {why}");
+            self.debug("lost the microphone", why);
+            self.mode = Mode::Sleeping;
+            self.set_state(EarsState::MicLost, why);
+        }
     }
 
     /// Listen to a chunk.

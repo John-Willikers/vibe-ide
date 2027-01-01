@@ -258,7 +258,11 @@ impl Jarvis {
     async fn ears_events(self: &Arc<Self>, mut rx: UnboundedReceiver<EarsEvent>) {
         while let Some(ev) = rx.recv().await {
             match ev {
-                EarsEvent::State(state, detail) => self.set_ears_state(state, &detail),
+                EarsEvent::State(state, detail) => {
+                    let was = self.hub.status().ears.state;
+                    self.set_ears_state(state, &detail);
+                    self.mic_notice(was, state, &detail);
+                }
                 EarsEvent::Debug(text, detail) => self.hub.debug(DebugKind::Ears, &text, &detail),
                 EarsEvent::Heard(u) => self.heard(u),
                 EarsEvent::EnrollProgress(p) => {
@@ -425,6 +429,23 @@ impl Jarvis {
         let secs = ears.settings().follow_up_secs.clamp(1, 60);
         ears.control
             .request_follow_up(std::time::Duration::from_secs(u64::from(secs)));
+    }
+
+    /// The microphone went (grey icon, a toast) or came back (a toast).
+    fn mic_notice(&self, was: EarsState, now: EarsState, why: &str) {
+        let text = match (was, now) {
+            (EarsState::MicLost, EarsState::MicLost) => return,
+            (EarsState::Starting | EarsState::Downloading, EarsState::MicLost) => format!(
+                "I can't hear you, boss: no microphone ({why}). I'll start listening when one's \
+                 there."
+            ),
+            (_, EarsState::MicLost) => format!(
+                "I lost the microphone, boss ({why}). I'll pick it back up by myself when it's back."
+            ),
+            (EarsState::MicLost, _) => "Got the microphone back, boss. I'm listening.".to_string(),
+            _ => return,
+        };
+        self.hub.ui().toast("Jarvis", &text);
     }
 
     /// What the user told him to do with himself.
