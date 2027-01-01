@@ -313,3 +313,82 @@ async fn a_failed_fable_job_asks_again_before_each_retry() {
             .all(|r| r.0 == "claude-fable-5-1")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_job_is_reported_with_why_and_retried_on_a_yes() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, ui) = started(tmp.path()).await;
+
+    // A job that crashes: why (exit and stderr), and the question.
+    assert!(
+        ask_ok(&jarvis, &escalate("crash while digging", "opus"))
+            .await
+            .contains(CHEW)
+    );
+    wait_for("the crash reported", || {
+        said_with(&jarvis, "Want me to try again?") == 1
+    })
+    .await;
+    let j = job(&jarvis, "j1");
+    assert_eq!(j.state, JobState::Failed);
+    assert!(
+        j.error.contains("exit status: 4") && j.error.contains("boom"),
+        "{}",
+        j.error
+    );
+    let said = jarvis
+        .hub
+        .panel()
+        .conversation
+        .into_iter()
+        .rev()
+        .find(|c| c.text.contains("fell over"))
+        .unwrap()
+        .text;
+    assert!(
+        said.starts_with("The Opus job on \"crash while digging\" fell over, boss: claude exited"),
+        "{said}"
+    );
+    assert!(said.contains("boom. Want me to try again?"), "{said}");
+    assert_eq!(ui.toasts_with("fell over"), 1);
+    // No: left alone.
+    assert_eq!(
+        ask_ok(&jarvis, "no thanks").await,
+        "Alright, boss, I'll leave it."
+    );
+    assert!(!job(&jarvis, "j1").awaiting_yes);
+
+    // One that fails once: a yes retries it and the gist comes back.
+    ask_ok(
+        &jarvis,
+        &escalate("fail once then explain the build", "opus"),
+    )
+    .await;
+    wait_for("the failure reported", || {
+        said_with(&jarvis, "Want me to try again?") == 2
+    })
+    .await;
+    assert!(job(&jarvis, "j2").error.contains("Overloaded"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(jobs_run(tmp.path()).len(), 2, "retried without a yes");
+    assert_eq!(
+        ask_ok(&jarvis, "yes please").await,
+        format!("Trying again. {CHEW}")
+    );
+    wait_for("the retry done", || {
+        jarvis
+            .jobs
+            .get("j2")
+            .is_some_and(|j| j.state == JobState::Done && j.attempts == 2)
+    })
+    .await;
+    wait_for("the gist", || {
+        said_with(
+            &jarvis,
+            "Here's the gist, boss: Gist: fail once then explain",
+        ) == 1
+    })
+    .await;
+    assert!(job(&jarvis, "j2").error.is_empty());
+}

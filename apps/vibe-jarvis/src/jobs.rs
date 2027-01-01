@@ -549,15 +549,38 @@ impl Jobs {
         self.hub.jarvis_said(&said);
     }
 
-    /// A job failed: say so.
+    /// A job failed: say why and ask about retrying. A retry goes through
+    /// the same gate as a Fable offer: it runs only on the user's yes to
+    /// this question (Fable or Opus alike).
     fn report_failed(&self, job: &JobView) {
-        // A retry goes through the same gate as a Fable offer: it runs
-        // only on the user's yes to this question.
         self.offer(&job.id, Ask::Retry);
-        self.hub.notice(&format!(
-            "The {} job on \"{}\" fell over, boss: {}. Want me to try again?",
-            job.tier, job.title, job.error
-        ));
+        self.hub.notice(&failure_text(job));
+    }
+}
+
+/// What Jarvis says when `job` failed: why, and the retry question.
+pub fn failure_text(job: &JobView) -> String {
+    format!(
+        "The {} job on \"{}\" fell over, boss: {}. Want me to try again?",
+        job.tier,
+        job.title,
+        why_text(&job.error)
+    )
+}
+
+/// A job's error as Jarvis says it: one line, no trailing period.
+pub fn why_text(error: &str) -> String {
+    let line = error
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let line = line.trim_end_matches(['.', ';', ':', ' ']);
+    if line.is_empty() {
+        "it stopped without saying why".into()
+    } else {
+        clip(line, 240)
     }
 }
 
@@ -675,6 +698,29 @@ mod tests {
             "{r}"
         );
         assert!(r.contains("Result:\nA flaky test."));
+    }
+
+    #[test]
+    fn failure_words() {
+        assert_eq!(
+            why_text("Overloaded: try again later."),
+            "Overloaded: try again later"
+        );
+        assert_eq!(
+            why_text("claude exited (exit status: 4)\nboom\n"),
+            "claude exited (exit status: 4); boom"
+        );
+        assert_eq!(why_text("  "), "it stopped without saying why");
+        let job = JobView {
+            tier: "Fable".into(),
+            title: "audit".into(),
+            error: "Overloaded.".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            failure_text(&job),
+            "The Fable job on \"audit\" fell over, boss: Overloaded. Want me to try again?"
+        );
     }
 
     #[test]
