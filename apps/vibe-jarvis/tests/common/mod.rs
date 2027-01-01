@@ -164,6 +164,7 @@ pub fn app_config(
             max: Duration::from_millis(200),
         },
         brain,
+        claude_recheck: Duration::from_millis(100),
     }
 }
 

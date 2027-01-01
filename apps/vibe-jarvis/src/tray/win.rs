@@ -73,11 +73,6 @@ impl TrayUi {
             unsafe { PostMessageW(hwnd, WM_WAKE, 0, 0) };
         }
     }
-
-    /// Show or hide the "Install Claude Code…" items.
-    pub fn claude_missing(&self, missing: bool) {
-        self.push(UiMsg::ClaudeMissing(missing));
-    }
 }
 
 impl Ui for TrayUi {
@@ -97,6 +92,11 @@ impl Ui for TrayUi {
 
     fn quit(&self) {
         self.push(UiMsg::Quit);
+    }
+
+    /// Show or hide the "Install Claude Code…" items.
+    fn claude_missing(&self, missing: bool) {
+        self.push(UiMsg::ClaudeMissing(missing));
     }
 }
 

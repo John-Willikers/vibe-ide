@@ -227,6 +227,10 @@ pub struct Brain {
     /// The process; held for a whole question (questions go one by one).
     proc: tokio::sync::Mutex<Option<Proc>>,
     failures: Mutex<Failures>,
+    /// The `claude` to run (found by [`crate::claude_check`]).
+    claude: Mutex<PathBuf>,
+    /// Set while `claude` isn't installed: what to tell the user.
+    missing: Mutex<Option<String>>,
     generation: AtomicU64,
 }
 
@@ -235,18 +239,56 @@ const STDERR_TAIL: usize = 12;
 
 impl Brain {
     pub fn new(cfg: BrainConfig, hub: Arc<Hub>, context: ContextFn) -> Arc<Self> {
+        let claude = cfg.claude.clone();
         Arc::new(Self {
             cfg,
             hub,
             context,
             proc: tokio::sync::Mutex::new(None),
             failures: Mutex::new(Failures::default()),
+            claude: Mutex::new(claude),
+            missing: Mutex::new(None),
             generation: AtomicU64::new(0),
         })
     }
 
     pub fn config(&self) -> &BrainConfig {
         &self.cfg
+    }
+
+    /// The `claude` it runs.
+    pub fn claude(&self) -> PathBuf {
+        self.claude
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `claude` was found at `path`: run that from now on.
+    pub fn set_claude(&self, path: PathBuf) {
+        *self.claude.lock().unwrap_or_else(|e| e.into_inner()) = path;
+        let was = self
+            .missing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if was.is_some() {
+            self.set_state(BrainState::Starting, &self.cfg.model);
+        }
+    }
+
+    /// `claude` isn't installed: questions get `walkthrough` (nothing is
+    /// started until [`set_claude`](Self::set_claude)).
+    pub fn set_missing(&self, walkthrough: String) {
+        self.set_state(BrainState::Missing, &walkthrough);
+        *self.missing.lock().unwrap_or_else(|e| e.into_inner()) = Some(walkthrough);
+    }
+
+    pub fn is_missing(&self) -> bool {
+        self.missing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     fn set_state(&self, state: BrainState, detail: &str) {
@@ -261,6 +303,9 @@ impl Brain {
 
     /// Start `claude` now (so the first question doesn't wait for it).
     pub async fn warm_up(self: &Arc<Self>) {
+        if self.is_missing() {
+            return;
+        }
         let mut slot = self.proc.lock().await;
         if let Err(e) = self.ensure(&mut slot).await {
             log::warn!("brain: {e}");
@@ -269,6 +314,14 @@ impl Brain {
 
     /// Answer `question`.
     pub async fn ask(self: &Arc<Self>, question: &str) -> Result<Reply, String> {
+        if let Some(text) = self
+            .missing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(text);
+        }
         let mut slot = self.proc.lock().await;
         let mut retried = false;
         loop {
@@ -385,7 +438,7 @@ impl Brain {
                 Ok(())
             }
             Err(e) => {
-                let why = format!("couldn't start {}: {e}", self.cfg.claude.display());
+                let why = format!("couldn't start {}: {e}", self.claude().display());
                 self.failed(&why);
                 Err(self.gave_up_message(false).unwrap_or(why))
             }
@@ -395,7 +448,8 @@ impl Brain {
     fn spawn(self: &Arc<Self>) -> std::io::Result<Proc> {
         self.cfg.write_files()?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut cmd = Command::new(&self.cfg.claude);
+        let claude = self.claude();
+        let mut cmd = Command::new(&claude);
         cmd.args(self.cfg.args())
             .current_dir(&self.cfg.work_dir)
             .stdin(Stdio::piped())
@@ -416,18 +470,14 @@ impl Brain {
         let stderr = child.stderr.take().expect("piped");
         log::info!(
             "brain: started {} (pid {:?}, {})",
-            self.cfg.claude.display(),
+            claude.display(),
             child.id(),
             self.cfg.model
         );
         self.hub.debug(
             DebugKind::Brain,
             "claude started",
-            &format!(
-                "{} {}",
-                self.cfg.claude.display(),
-                self.cfg.args().join(" ")
-            ),
+            &format!("{} {}", claude.display(), self.cfg.args().join(" ")),
         );
         let (line_tx, lines) = mpsc::unbounded_channel();
         tokio::spawn(async move {

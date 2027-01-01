@@ -29,8 +29,11 @@ pub struct Config {
     pub hosts: HostSource,
     /// Reconnect delays.
     pub backoff: Backoff,
-    /// How the brain's `claude` runs.
+    /// How the brain's `claude` runs (`claude`: a name to look up, or a
+    /// path; see [`crate::claude_check`]).
     pub brain: BrainConfig,
+    /// How often a missing `claude` is looked for again.
+    pub claude_recheck: std::time::Duration,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -70,6 +73,7 @@ impl Config {
             hosts: HostSource::Saved(None),
             backoff: Backoff::default(),
             brain,
+            claude_recheck: crate::claude_check::RECHECK_EVERY,
         }
     }
 }
@@ -80,6 +84,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// "Check for Claude again".
+    recheck: tokio::sync::Notify,
 }
 
 impl Jarvis {
@@ -109,12 +115,10 @@ impl Jarvis {
             hub,
             pool,
             brain,
+            recheck: tokio::sync::Notify::new(),
         });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
-        {
-            let brain = Arc::clone(&jarvis.brain);
-            tokio::spawn(async move { brain.warm_up().await });
-        }
+        tokio::spawn(Arc::clone(&jarvis).watch_claude());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }
@@ -141,8 +145,57 @@ impl Jarvis {
                 });
             }
             Command::OpenPanel => self.open_panel(),
-            Command::InstallClaude | Command::RecheckClaude => {}
+            Command::InstallClaude => match crate::claude_check::open_installer() {
+                Ok(()) => self.hub.notice(
+                    "The Claude Code installer is running in a PowerShell window, boss. Log in \
+                     with `claude` there when it's done; I'll find it.",
+                ),
+                Err(e) => self
+                    .hub
+                    .notice(&format!("Couldn't open the installer: {e}")),
+            },
+            Command::RecheckClaude => self.recheck.notify_one(),
             Command::Quit => {}
+        }
+    }
+
+    /// Find `claude` (first run): when it's missing, say how to install
+    /// it and look again every [`Config::claude_recheck`] (or on "Check for
+    /// Claude again"); once found, start the brain.
+    async fn watch_claude(self: Arc<Self>) {
+        let mut told = false;
+        loop {
+            let command = self.cfg.brain.claude.clone();
+            let found = tokio::task::spawn_blocking(move || crate::claude_check::resolve(&command))
+                .await
+                .ok()
+                .flatten();
+            match found {
+                Some(path) => {
+                    log::info!("claude: {}", path.display());
+                    self.brain.set_claude(path);
+                    self.hub.ui().claude_missing(false);
+                    if told {
+                        self.hub
+                            .notice("Found Claude Code, boss. My brain's coming up.");
+                    }
+                    self.brain.warm_up().await;
+                    return;
+                }
+                None if !told => {
+                    let text = crate::claude_check::walkthrough();
+                    log::warn!("claude not found ({})", self.cfg.brain.claude.display());
+                    self.brain.set_missing(text.clone());
+                    self.hub.ui().claude_missing(true);
+                    self.hub.notice(&text);
+                    told = true;
+                }
+                None => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.cfg.claude_recheck) => {}
+                _ = self.recheck.notified() => {}
+            }
         }
     }
 

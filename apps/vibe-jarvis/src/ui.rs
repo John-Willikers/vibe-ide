@@ -15,6 +15,8 @@ pub trait Ui: Send + Sync {
     fn health(&self, health: Health, tip: &str);
     /// The app is quitting: close the tray.
     fn quit(&self);
+    /// `claude` is missing (the tray offers to install it) or found.
+    fn claude_missing(&self, _missing: bool) {}
 }
 
 /// No tray: everything goes to the log (Linux, tests, `--no-tray`).
