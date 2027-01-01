@@ -453,6 +453,14 @@ impl Jarvis {
 
     /// The user's `text` (already in the conversation): the answer.
     async fn answer(&self, text: &str) -> (String, bool) {
+        // "Not right now" / "what you got?" about what he brought up.
+        if let Some(reply) = self.on_hold_phrase(text) {
+            if reply.is_empty() {
+                return ("Here's what I held, boss.".into(), false);
+            }
+            self.hub.jarvis_said(&reply);
+            return (reply, false);
+        }
         // The answer to "want it?" (a Fable offer, a retry): the app's
         // own gate, the brain isn't asked.
         if let Some(reply) = self.jobs.answer(text) {

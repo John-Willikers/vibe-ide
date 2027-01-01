@@ -321,12 +321,22 @@ pub enum Action {
 pub struct Timing {
     /// People talking this long without a gap: one chime.
     pub patience_ms: u64,
+    /// Held this long with something waiting: one soft reminder chime.
+    pub remind_ms: u64,
+    /// "Not right now" this soon after he said something holds that too
+    /// (it's said again first on "what you got?").
+    pub hold_window_ms: u64,
 }
+
+/// How long he's held before the reminder chime.
+pub const REMIND_AFTER_MS: u64 = 15 * 60_000;
 
 impl Default for Timing {
     fn default() -> Self {
         Self {
             patience_ms: 20_000,
+            remind_ms: REMIND_AFTER_MS,
+            hold_window_ms: 2 * 60_000,
         }
     }
 }
@@ -344,6 +354,13 @@ pub struct Desk {
     waiting_since: Option<u64>,
     /// Chimed during this wait.
     chimed: bool,
+    /// Held ("not right now") since (Unix ms).
+    held_since: Option<u64>,
+    /// The reminder chime of this hold was given.
+    reminded: bool,
+    /// The user asked for it ("what you got?"): out with all of it, gap
+    /// or not.
+    asked: bool,
 }
 
 impl Desk {
@@ -368,19 +385,76 @@ impl Desk {
         self.waiting_since
     }
 
+    /// Held ("not right now") since (Unix ms).
+    pub fn held_since(&self) -> Option<u64> {
+        self.held_since
+    }
+
+    /// Something to hold: he said something a moment ago, or has
+    /// something waiting.
+    pub fn can_hold(&self, now: u64) -> bool {
+        !self.queue.is_empty() || self.recent(now).is_some()
+    }
+
+    /// The last item said, if within the hold window of `now`.
+    fn recent(&self, now: u64) -> Option<&Item> {
+        self.last
+            .as_ref()
+            .filter(|(_, at)| now.saturating_sub(*at) <= self.timing.hold_window_ms)
+            .map(|(i, _)| i)
+    }
+
+    /// "Not right now": keep everything for later. What he just said goes
+    /// back in front (it's said again first); what comes in meanwhile
+    /// stacks behind it quietly. Returns whether anything is held.
+    pub fn hold(&mut self, now: u64) -> bool {
+        if let Some(item) = self.recent(now).cloned() {
+            self.queue.put_back(item);
+        }
+        self.last = None;
+        self.held_since = Some(now);
+        self.reminded = false;
+        self.asked = false;
+        self.waiting_since = None;
+        self.chimed = false;
+        !self.queue.is_empty()
+    }
+
+    /// "What you got?": out with it, in order, from where he left off
+    /// (people talking or not: the user asked). Returns how many wait.
+    pub fn resume(&mut self) -> usize {
+        self.held_since = None;
+        self.reminded = false;
+        self.asked = !self.queue.is_empty();
+        self.queue.len()
+    }
+
     /// What to do at `now` in `env`: one item at a time, never over
     /// himself, and not over people talking: he waits for a gap, and
-    /// chimes once when it drags on past [`Timing::patience_ms`].
+    /// chimes once when it drags on past [`Timing::patience_ms`]. Held,
+    /// he says nothing, and chimes once after [`Timing::remind_ms`].
     pub fn step(&mut self, now: u64, env: Env) -> Action {
+        if let Some(since) = self.held_since {
+            if !self.reminded
+                && !self.queue.is_empty()
+                && !env.busy
+                && now.saturating_sub(since) >= self.timing.remind_ms
+            {
+                self.reminded = true;
+                return Action::Chime;
+            }
+            return Action::Idle;
+        }
         if self.queue.is_empty() {
             self.waiting_since = None;
             self.chimed = false;
+            self.asked = false;
             return Action::Idle;
         }
         if env.busy {
             return Action::Idle;
         }
-        if env.voices {
+        if env.voices && !self.asked {
             let since = *self.waiting_since.get_or_insert(now);
             if !self.chimed && now.saturating_sub(since) >= self.timing.patience_ms {
                 self.chimed = true;
@@ -495,6 +569,61 @@ impl crate::app::Jarvis {
         );
         self.announcer.push(item);
     }
+
+    /// The user's `text` is "not right now" or "what you got?" about what
+    /// he brings up: done here, and `Some` with what he says back (empty:
+    /// nothing, the items themselves follow). `None`: it isn't (nothing
+    /// to hold or resume, or other words): the brain hears it.
+    pub fn on_hold_phrase(&self, text: &str) -> Option<String> {
+        use crate::ears::phrases::{Hold, hold};
+        let h = hold(text)?;
+        let now = vibe_client::jarvis::now_ms();
+        let reply = match h {
+            Hold::Hold => {
+                let mut d = self.announcer.desk();
+                if !d.can_hold(now) && d.held_since().is_none() {
+                    return None;
+                }
+                d.hold(now);
+                let n = d.queue.len();
+                drop(d);
+                self.hub.stop_speaking();
+                if let Some(ears) = &self.ears {
+                    ears.control.cancel_follow_up();
+                }
+                self.hub.debug(
+                    vibe_client::jarvis::DebugKind::Event,
+                    &format!("held ({n} waiting)"),
+                    text,
+                );
+                "Sure thing, boss. I'll hold it.".to_string()
+            }
+            Hold::Resume => {
+                let mut d = self.announcer.desk();
+                if d.held_since().is_none() && d.queue.is_empty() {
+                    return None;
+                }
+                let n = d.resume();
+                drop(d);
+                self.hub.debug(
+                    vibe_client::jarvis::DebugKind::Event,
+                    &format!("resumed ({n} waiting)"),
+                    text,
+                );
+                self.announcer.poke();
+                if n == 0 {
+                    "Nothing waiting, boss.".to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        self.announced_changed();
+        Some(reply)
+    }
+
+    /// The queue or the hold changed (the panel shows them).
+    fn announced_changed(&self) {}
 
     /// What's going on right now, for the [`Desk`].
     fn moment(&self) -> Env {
@@ -710,6 +839,7 @@ mod tests {
     fn he_waits_for_a_gap_and_chimes_once_when_it_drags_on() {
         let mut d = Desk::new(Timing {
             patience_ms: 20_000,
+            ..Default::default()
         });
         assert_eq!(d.step(0, QUIET), Action::Idle);
         d.push(item(Kind::Done, "s1", 0));
@@ -734,6 +864,59 @@ mod tests {
         assert_eq!(d.step(120_000, TALK), Action::Chime);
         assert_eq!(said(d.step(120_500, QUIET)), "s2");
         assert_eq!(d.last().unwrap().1, 120_500);
+    }
+
+    #[test]
+    fn not_right_now_holds_new_ones_stack_and_what_you_got_resumes_in_order() {
+        let mut d = Desk::default();
+        let min = 60_000;
+        d.push(item(Kind::Done, "s1", 0));
+        assert_eq!(said(d.step(1_000, QUIET)), "s1");
+        // "Not right now", a moment after: s1 is held too.
+        assert!(d.can_hold(5_000));
+        assert!(d.hold(5_000));
+        // Three more stack quietly (a prompt among them).
+        d.push(item(Kind::CiFailed, "ci", 6_000));
+        d.push(item(Kind::Prompt, "s2", 7_000));
+        d.push(item(Kind::Done, "s3", 8_000));
+        for t in [10_000, min, 10 * min] {
+            assert_eq!(d.step(t, QUIET), Action::Idle, "held at {t}");
+        }
+        assert_eq!(d.queue.len(), 4);
+        // One soft chime after 15 minutes held, and only one.
+        assert_eq!(d.step(5_000 + REMIND_AFTER_MS - 1, QUIET), Action::Idle);
+        assert_eq!(d.step(5_000 + REMIND_AFTER_MS, QUIET), Action::Chime);
+        assert_eq!(d.step(5_000 + 2 * REMIND_AFTER_MS, QUIET), Action::Idle);
+        // "What you got?": where he left off, then by urgency; people
+        // talking don't stop it (the user asked).
+        assert_eq!(d.resume(), 4);
+        let t = 40 * min;
+        let order: Vec<String> = (0..4).map(|i| said(d.step(t + i, TALK))).collect();
+        assert_eq!(order, ["s1", "s2", "s3", "ci"]);
+        assert_eq!(d.step(t + 10, QUIET), Action::Idle);
+        // Once it's all out, a new one waits for a gap again.
+        d.push(item(Kind::Done, "s4", t));
+        assert_eq!(d.step(t + 20, TALK), Action::Idle);
+    }
+
+    #[test]
+    fn a_hold_long_after_the_last_item_keeps_only_whats_waiting() {
+        let mut d = Desk::default();
+        d.push(item(Kind::Done, "s1", 0));
+        assert_eq!(said(d.step(0, QUIET)), "s1");
+        // Nothing said recently, nothing waiting: nothing to hold.
+        assert!(!d.can_hold(10 * 60_000));
+        // A hold with nothing waiting still holds what comes next...
+        assert!(!d.hold(10 * 60_000));
+        d.push(item(Kind::Prompt, "s2", 0));
+        assert_eq!(d.step(11 * 60_000, QUIET), Action::Idle);
+        // ...and no reminder for an empty hold.
+        let mut e = Desk::default();
+        e.hold(0);
+        assert_eq!(e.step(REMIND_AFTER_MS, QUIET), Action::Idle);
+        assert_eq!(e.resume(), 0);
+        assert_eq!(d.resume(), 1);
+        assert_eq!(said(d.step(12 * 60_000, QUIET)), "s2");
     }
 
     #[test]
