@@ -2,7 +2,7 @@
 
 Jarvis is a tray app that keeps a connection to every Vibe IDE host you
 use (the hosts on the GUI's Connect screen) and answers questions about
-what's going on there. This first piece (#206) reads only: it can't start,
+what's going on there. It reads only (#206): it can't start,
 stop or change anything, and it has no voice yet (answers are toasts and
 lines in the GUI's Jarvis panel).
 
@@ -29,7 +29,22 @@ lines in the GUI's Jarvis panel).
   check, and tries again on the next question a minute later.
 - `vibe-jarvis mcp`: the tool server Claude starts. Its tools
   (`list_hosts`, `list_projects`, `session_status`, `read_last_answer`,
-  `host_load`) run in the app, over its local pipe.
+  `host_load`, `escalate`) run in the app, over its local pipe.
+- Escalation (#212): Sonnet scores each request by the rubric in
+  `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
+  rubric as code) and hands hard ones to `escalate`. Opus
+  (`claude-opus-5-5`) starts at once as a one-off background `claude -p`
+  with the same read-only tools (`vibe-jarvis mcp --jobs`: no `escalate`);
+  Jarvis says "Let me chew on that, boss." and, when it's done, the result
+  goes back to the brain, which gives the gist. Fable (`claude-fable-5-1`)
+  is only offered ("That's a Fable-size job, boss. Want it?"): the app
+  starts it only when your very next words are a yes (anything else lets
+  the offer lapse). A failed job says why and asks "Want me to try
+  again?", and the retry needs that yes too. "Think hard on this" sends a
+  request (or the question before) straight to Opus; "bring out Fable"
+  offers Fable. The brain itself stays on Sonnet. Jobs run in
+  `…\jarvis\jobs` and show in the panel's Jobs tab (model, state,
+  elapsed, the whole result on click).
 - The pipe: `\\.\pipe\vibe-jarvis-<user>` on Windows (only your user can
   open it), `$XDG_RUNTIME_DIR/.vibe-jarvis.sock` elsewhere;
   `VIBE_JARVIS_ENDPOINT` overrides it. Its messages are in
@@ -56,7 +71,9 @@ lines in the GUI's Jarvis panel).
 
 - `cargo test -p vibe-jarvis -p vibe-client`: the fake claude
   (`apps/vibe-jarvis/tests/fake-claude-jarvis.py`) calls the real MCP
-  server against in-process daemons (each tool, a crash, a host drop).
+  server against in-process daemons (each tool, a crash, a host drop);
+  `tests/escalate.rs`: Opus jobs and their gist, the Fable yes-gate,
+  retries, overrides, failed jobs.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
 ## Windows manual checklist

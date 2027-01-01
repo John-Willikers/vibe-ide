@@ -34,7 +34,8 @@ use crate::hub::{Hub, clip};
 pub const MCP_SERVER: &str = "vibe-jarvis";
 
 /// Who Jarvis is (Claude's whole system prompt).
-pub const SYSTEM_PROMPT: &str = "\
+pub const SYSTEM_PROMPT: &str = concat!(
+    "\
 You are Jarvis, the user's assistant for Vibe IDE. Vibe IDE runs coding agents (Claude Code \
 sessions) in projects on the user's hosts: their own PC and their servers. You keep an eye on \
 every host and answer the user's questions about what is going on there.
@@ -50,7 +51,15 @@ vibe-jarvis tools for details or anything the context doesn't show (all projects
 sessions, a session's last answer, a host's load).
 - Your tools only read. You can't start, stop, merge or change anything yet: if asked, say so.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \
-numbers.";
+numbers.
+- Hard requests: score them by the rubric below. Answer easy ones yourself; hand hard ones to \
+the escalate tool (opus runs at once: say \"Let me chew on that, boss.\"; fable is only offered: \
+say \"That's a Fable-size job, boss. Want it?\" and let the user answer, never call escalate \
+again to push it through). When a <job-result> comes in, give the user its gist.
+
+",
+    crate::escalate::rubric!()
+);
 
 /// How the brain's `claude` is started.
 #[derive(Debug, Clone)]
@@ -99,57 +108,12 @@ impl BrainConfig {
 
     /// The MCP config file's JSON.
     pub fn mcp_config(&self) -> Value {
-        let mut servers = serde_json::Map::new();
-        if let Some((exe, endpoint)) = &self.mcp {
-            servers.insert(
-                MCP_SERVER.into(),
-                json!({
-                    "type": "stdio",
-                    "command": exe.to_string_lossy(),
-                    "args": ["mcp", "--endpoint", endpoint.to_string_lossy()],
-                }),
-            );
-        }
-        json!({ "mcpServers": servers })
+        mcp_config(self.mcp.as_ref(), &[])
     }
 
     /// `claude`'s arguments (files under [`work_dir`](Self::work_dir)).
     pub fn args(&self) -> Vec<String> {
-        let allowed: Vec<String> = self
-            .tools
-            .iter()
-            .map(|t| format!("mcp__{MCP_SERVER}__{t}"))
-            .collect();
-        let mut args = vec![
-            "-p".to_string(),
-            "--input-format".into(),
-            "stream-json".into(),
-            "--output-format".into(),
-            "stream-json".into(),
-            "--verbose".into(),
-            "--model".into(),
-            self.model.clone(),
-            "--no-session-persistence".into(),
-            "--setting-sources".into(),
-            String::new(),
-            "--disable-slash-commands".into(),
-            "--system-prompt-file".into(),
-            self.work_dir
-                .join("system-prompt.md")
-                .to_string_lossy()
-                .into_owned(),
-            format!(
-                "--mcp-config={}",
-                self.work_dir.join("mcp.json").to_string_lossy()
-            ),
-            "--strict-mcp-config".into(),
-            "--tools=".into(),
-        ];
-        if !allowed.is_empty() {
-            args.push(format!("--allowedTools={}", allowed.join(",")));
-        }
-        args.extend(self.extra_args.iter().cloned());
-        args
+        lean_args(&self.model, &self.work_dir, &self.tools, &self.extra_args)
     }
 
     /// Write the system prompt and MCP config files.
@@ -161,6 +125,69 @@ impl BrainConfig {
             serde_json::to_vec_pretty(&self.mcp_config()).map_err(std::io::Error::other)?,
         )
     }
+}
+
+/// An MCP config with the `vibe-jarvis mcp` server (`exe` and the pipe),
+/// `extra` appended to its arguments (`--jobs`).
+pub fn mcp_config(mcp: Option<&(PathBuf, PathBuf)>, extra: &[&str]) -> Value {
+    let mut servers = serde_json::Map::new();
+    if let Some((exe, endpoint)) = mcp {
+        let mut args = vec![
+            "mcp".to_string(),
+            "--endpoint".into(),
+            endpoint.to_string_lossy().into_owned(),
+        ];
+        args.extend(extra.iter().map(|a| a.to_string()));
+        servers.insert(
+            MCP_SERVER.into(),
+            json!({
+                "type": "stdio",
+                "command": exe.to_string_lossy(),
+                "args": args,
+            }),
+        );
+    }
+    json!({ "mcpServers": servers })
+}
+
+/// A lean `claude -p` in stream-json on `model`: its system prompt and
+/// MCP config from `dir` (`system-prompt.md`, `mcp.json`), no settings
+/// files, no built-in tools, only the `vibe-jarvis` server with `tools`
+/// allowed. Shared by the brain and its background jobs.
+pub fn lean_args(
+    model: &str,
+    dir: &std::path::Path,
+    tools: &[String],
+    extra: &[String],
+) -> Vec<String> {
+    let allowed: Vec<String> = tools
+        .iter()
+        .map(|t| format!("mcp__{MCP_SERVER}__{t}"))
+        .collect();
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--model".into(),
+        model.to_string(),
+        "--no-session-persistence".into(),
+        "--setting-sources".into(),
+        String::new(),
+        "--disable-slash-commands".into(),
+        "--system-prompt-file".into(),
+        dir.join("system-prompt.md").to_string_lossy().into_owned(),
+        format!("--mcp-config={}", dir.join("mcp.json").to_string_lossy()),
+        "--strict-mcp-config".into(),
+        "--tools=".into(),
+    ];
+    if !allowed.is_empty() {
+        args.push(format!("--allowedTools={}", allowed.join(",")));
+    }
+    args.extend(extra.iter().cloned());
+    args
 }
 
 /// A finished answer.
@@ -626,18 +653,18 @@ impl Brain {
 
 /// The answer's text, gathered from a turn's events.
 #[derive(Default)]
-struct TurnText {
+pub(crate) struct TurnText {
     /// Top-level assistant messages: (id, text), in order.
     messages: Vec<(String, String)>,
     /// Index into `messages` after the last tool result.
     after_tools: usize,
     /// Sub-agent messages (ignored).
     sub: std::collections::HashSet<String>,
-    tools: Vec<(String, String)>,
+    pub(crate) tools: Vec<(String, String)>,
 }
 
 impl TurnText {
-    fn take(&mut self, ev: ChatEvent) {
+    pub(crate) fn take(&mut self, ev: ChatEvent) {
         match ev {
             ChatEvent::AssistantStart {
                 id,
@@ -674,7 +701,7 @@ impl TurnText {
     }
 
     /// The text after the last tool result, else all of it.
-    fn answer(&self) -> String {
+    pub(crate) fn answer(&self) -> String {
         let pick = |from: usize| {
             self.messages[from..]
                 .iter()

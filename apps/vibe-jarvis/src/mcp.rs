@@ -39,6 +39,8 @@ pub fn tool_result(text: &str, is_error: bool) -> Value {
 pub struct Server {
     endpoint: PathBuf,
     link: Option<Link>,
+    /// A background job's server: no `escalate`.
+    jobs: bool,
     next_id: u64,
 }
 
@@ -47,7 +49,25 @@ impl Server {
         Self {
             endpoint,
             link: None,
+            jobs: false,
             next_id: 0,
+        }
+    }
+
+    /// The server a background job's `claude` starts (`--jobs`): the
+    /// same read-only tools, without `escalate`.
+    pub fn for_jobs(endpoint: PathBuf) -> Self {
+        Self {
+            jobs: true,
+            ..Self::new(endpoint)
+        }
+    }
+
+    fn tools(&self) -> Vec<crate::tools::ToolSpec> {
+        if self.jobs {
+            crate::tools::job_registry()
+        } else {
+            crate::tools::registry()
         }
     }
 
@@ -90,15 +110,12 @@ impl Server {
             }
             "ping" => ok(id, json!({})),
             "tools/list" => {
-                let tools: Vec<Value> = crate::tools::registry()
-                    .iter()
-                    .map(|t| t.listing())
-                    .collect();
+                let tools: Vec<Value> = self.tools().iter().map(|t| t.listing()).collect();
                 ok(id, json!({"tools": tools}))
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default().to_string();
-                if !crate::tools::registry().iter().any(|t| t.name == name) {
+                if !self.tools().iter().any(|t| t.name == name) {
                     return Some(error(id, -32602, &format!("unknown tool {name:?}")));
                 }
                 let args = match &params["arguments"] {
@@ -157,8 +174,12 @@ impl Server {
 }
 
 /// Serve stdin/stdout until stdin closes.
-pub async fn serve_stdio(endpoint: PathBuf) {
-    let mut server = Server::new(endpoint);
+pub async fn serve_stdio(endpoint: PathBuf, jobs: bool) {
+    let mut server = if jobs {
+        Server::for_jobs(endpoint)
+    } else {
+        Server::new(endpoint)
+    };
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Ok(Some(line)) = lines.next_line().await {
