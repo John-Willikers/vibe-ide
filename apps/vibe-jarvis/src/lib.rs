@@ -1,0 +1,23 @@
+//! Jarvis: a tray app that keeps a connection to every Vibe IDE host the
+//! user has (the GUI's saved hosts), watches what happens there, and
+//! answers questions about it through one persistent Claude (Sonnet).
+//!
+//! - [`app`]: the core and its [`app::Config`];
+//! - [`hub`]: the panel's state (conversation, debug log, status) and its
+//!   subscribers; [`ui`]: the [`ui::Ui`] and [`ui::Speaker`] extension
+//!   points (the tray, the voice of #207);
+//! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
+//!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
+//! - [`tray`]: the Windows tray icon, menu and Ask box;
+//! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
+//!   instance, start with Windows, `jarvis.json`, the log file.
+
+pub mod app;
+pub mod autostart;
+pub mod hub;
+pub mod instance;
+pub mod logging;
+pub mod server;
+pub mod settings;
+pub mod tray;
+pub mod ui;

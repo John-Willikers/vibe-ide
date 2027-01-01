@@ -1,0 +1,94 @@
+//! The extension points between Jarvis's core and what the user sees or
+//! hears: [`Ui`] (the tray: toasts, the icon) and [`Speaker`] (text to
+//! the user). In this piece the speaker only raises toasts; #207 swaps in
+//! a voice ([`ToastSpeaker`] stays the fallback).
+
+use std::sync::Arc;
+
+use vibe_client::jarvis::Health;
+
+/// What the core asks of the tray (or of the log, headless).
+pub trait Ui: Send + Sync {
+    /// A desktop notification.
+    fn toast(&self, title: &str, text: &str);
+    /// The icon's state changed; `tip` is its tooltip.
+    fn health(&self, health: Health, tip: &str);
+    /// The app is quitting: close the tray.
+    fn quit(&self);
+}
+
+/// No tray: everything goes to the log (Linux, tests, `--no-tray`).
+#[derive(Debug, Default)]
+pub struct LogUi;
+
+impl Ui for LogUi {
+    fn toast(&self, title: &str, text: &str) {
+        log::info!("toast: {title}: {text}");
+    }
+
+    fn health(&self, health: Health, tip: &str) {
+        log::info!("tray: {health:?} ({tip})");
+    }
+
+    fn quit(&self) {}
+}
+
+/// Says things to the user. #207 replaces this with text-to-speech.
+pub trait Speaker: Send + Sync {
+    /// Say `text` (already the short, spoken form).
+    fn say(&self, text: &str);
+    /// Stop talking (nothing to stop for a toast).
+    fn stop(&self) {}
+}
+
+/// The stub speaker: a toast per utterance.
+pub struct ToastSpeaker {
+    ui: Arc<dyn Ui>,
+}
+
+impl ToastSpeaker {
+    pub fn new(ui: Arc<dyn Ui>) -> Self {
+        Self { ui }
+    }
+}
+
+impl Speaker for ToastSpeaker {
+    fn say(&self, text: &str) {
+        self.ui.toast("Jarvis", &toast_text(text));
+    }
+}
+
+/// Longest toast text (Windows shows about 255 characters of a balloon).
+pub const MAX_TOAST: usize = 250;
+
+/// `text` cut for a toast, with `…` when cut (the panel has it all).
+pub fn toast_text(text: &str) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(MAX_TOAST) {
+        Some((i, _)) => format!("{}…", text[..i].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// The tray tooltip for `health`.
+pub fn health_tip(health: Health) -> &'static str {
+    match health {
+        Health::Ok => "Jarvis: all good",
+        Health::HostDown => "Jarvis: a host is down",
+        Health::BrainDown => "Jarvis: my brain is down",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_toasts_are_cut() {
+        assert_eq!(toast_text("  short  "), "short");
+        let long = "word ".repeat(100);
+        let t = toast_text(&long);
+        assert!(t.ends_with('…'));
+        assert!(t.chars().count() <= MAX_TOAST + 1);
+    }
+}

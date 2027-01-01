@@ -1,0 +1,490 @@
+//! The local pipe to the Jarvis tray app (`vibe-jarvis`), shared by its
+//! clients: the GUI's Jarvis panel, the `vibe-jarvis mcp` server Claude
+//! starts, and `vibe-jarvis ask`.
+//!
+//! The endpoint ([`endpoint`]) is a per-user named pipe on Windows
+//! (`\\.\pipe\vibe-jarvis-<user>`, only the current user can open it,
+//! like vibed's) and a mode-0600 unix socket elsewhere. The wire is one
+//! JSON object per line: clients send [`Request`]s, the app sends
+//! [`Event`]s (replies carry the request's `id`).
+//!
+//! Nothing here depends on the app: the GUI works as before when no
+//! Jarvis runs ([`Link::connect`] just fails).
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+/// Env var: the endpoint to use instead of the default (tests, several
+/// development copies side by side).
+pub const ENDPOINT_ENV: &str = "VIBE_JARVIS_ENDPOINT";
+
+/// Longest line accepted from the pipe (a panel state with its history).
+pub const MAX_LINE: usize = 8 * 1024 * 1024;
+
+/// Where the Jarvis app listens: [`ENDPOINT_ENV`], else the per-user
+/// default (see the module docs).
+pub fn endpoint() -> PathBuf {
+    if let Some(p) = std::env::var_os(ENDPOINT_ENV).filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    default_endpoint()
+}
+
+#[cfg(windows)]
+fn default_endpoint() -> PathBuf {
+    let user: String = vibe_ipc::current_user_name()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    PathBuf::from(format!(r"\\.\pipe\vibe-jarvis-{user}"))
+}
+
+#[cfg(not(windows))]
+fn default_endpoint() -> PathBuf {
+    dirs::runtime_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".vibe-jarvis.sock")
+}
+
+/// What a client asks the app.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    /// The GUI's panel: send [`Event::Panel`] now, then every change.
+    Subscribe,
+    /// A typed question (the panel's box, `vibe-jarvis ask`). Replied to
+    /// with [`Event::Answer`]; the exchange also lands in the conversation.
+    Ask { id: u64, text: String },
+    /// A tool call from `vibe-jarvis mcp` (on Claude's behalf). Replied to
+    /// with [`Event::ToolResult`].
+    Tool {
+        id: u64,
+        name: String,
+        #[serde(default)]
+        args: Value,
+    },
+    /// Ask the GUIs watching to show the Jarvis panel (the tray's "Open
+    /// panel", a second copy of the app being started).
+    ShowPanel,
+}
+
+/// What the app sends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// Everything the panel shows (after [`Request::Subscribe`]).
+    Panel(Box<PanelState>),
+    /// A new line of the conversation.
+    Said(ConvEntry),
+    /// A new line of the debug log.
+    Debug(DebugEntry),
+    /// Hosts, the brain, held items or jobs changed.
+    Status(Box<Status>),
+    /// Reply to [`Request::Ask`].
+    Answer {
+        id: u64,
+        text: String,
+        #[serde(default)]
+        is_error: bool,
+    },
+    /// Reply to [`Request::Tool`].
+    ToolResult {
+        id: u64,
+        text: String,
+        #[serde(default)]
+        is_error: bool,
+    },
+    /// Show the Jarvis panel.
+    ShowPanel,
+}
+
+/// The whole panel.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelState {
+    pub status: Status,
+    /// Oldest first (the newest few hundred).
+    pub conversation: Vec<ConvEntry>,
+    /// Oldest first (the newest few hundred).
+    pub debug: Vec<DebugEntry>,
+}
+
+/// How Jarvis is doing: the tray icon's state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Health {
+    #[default]
+    Ok,
+    /// A host that was reachable isn't (or none is).
+    HostDown,
+    /// The brain (`claude`) isn't running and won't come back by itself.
+    BrainDown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    pub health: Health,
+    pub hosts: Vec<HostView>,
+    pub brain: BrainView,
+    /// Things Jarvis holds back to say later (filled by #211).
+    pub held: Vec<HeldItem>,
+    /// Background jobs (filled by #212).
+    pub jobs: Vec<JobView>,
+}
+
+/// One host's connection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostView {
+    /// [`crate::HostChoice::presence_key`].
+    pub key: String,
+    /// Its machine name, else the address.
+    pub label: String,
+    pub state: HostState,
+    /// Why it is down, or the version mismatch.
+    pub detail: String,
+    /// Sessions working or waiting for input there.
+    pub running: u32,
+    pub sessions: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostState {
+    #[default]
+    Connecting,
+    Up,
+    Down,
+    /// Its vibed speaks another protocol: the GUI updates it on connect.
+    VersionMismatch,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainView {
+    pub state: BrainState,
+    /// The model, or what went wrong and what to check.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainState {
+    #[default]
+    Starting,
+    Ready,
+    Thinking,
+    Restarting,
+    /// It kept failing: [`BrainView::detail`] says what to check.
+    GaveUp,
+    /// `claude` isn't installed.
+    Missing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeldItem {
+    pub id: String,
+    /// Unix milliseconds.
+    pub at_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobView {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+}
+
+/// Who said a conversation line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Who {
+    #[default]
+    User,
+    Jarvis,
+    /// Jarvis speaking up on his own (a host lost, the brain restarting).
+    Notice,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConvEntry {
+    /// Unix milliseconds.
+    pub at_ms: u64,
+    pub who: Who,
+    /// The full text (what is spoken may be shorter, from #207 on).
+    pub text: String,
+}
+
+/// What a debug-log line is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugKind {
+    /// What he heard (voice, #208) or was typed.
+    #[default]
+    Heard,
+    /// A tool call: `text` the tool, `detail` its input.
+    ToolCall,
+    /// A tool's result: `detail` the text.
+    ToolResult,
+    /// A host event (a session done, an agent started...).
+    Event,
+    Host,
+    Brain,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugEntry {
+    /// Unix milliseconds.
+    pub at_ms: u64,
+    pub kind: DebugKind,
+    pub text: String,
+    /// Inputs, results: may be long.
+    pub detail: String,
+}
+
+/// Milliseconds since the Unix epoch, now.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// One JSON line (with its newline) for `msg`.
+pub fn line<T: Serialize>(msg: &T) -> String {
+    let mut s = serde_json::to_string(msg).expect("pipe messages serialize");
+    s.push('\n');
+    s
+}
+
+/// A client's connection to the app.
+pub struct Link {
+    reader: LinkReader,
+    writer: LinkWriter,
+}
+
+impl Link {
+    /// Connect to the app at `endpoint`. Fails at once when none runs.
+    pub async fn connect(endpoint: &Path) -> io::Result<Self> {
+        let stream = vibe_ipc::Stream::connect(endpoint).await?;
+        let (r, w) = tokio::io::split(stream);
+        Ok(Self {
+            reader: LinkReader {
+                reader: BufReader::new(r),
+                buf: String::new(),
+            },
+            writer: LinkWriter { writer: w },
+        })
+    }
+
+    pub async fn send(&mut self, req: &Request) -> io::Result<()> {
+        self.writer.send(req).await
+    }
+
+    /// The next event; `Ok(None)` when the app closed the pipe.
+    pub async fn next(&mut self) -> io::Result<Option<Event>> {
+        self.reader.next().await
+    }
+
+    /// Split into the two halves, for a reader task and a writer.
+    pub fn split(self) -> (LinkReader, LinkWriter) {
+        (self.reader, self.writer)
+    }
+}
+
+/// The reading half of a [`Link`].
+pub struct LinkReader {
+    reader: BufReader<ReadHalf<vibe_ipc::Stream>>,
+    buf: String,
+}
+
+impl LinkReader {
+    /// See [`Link::next`].
+    pub async fn next(&mut self) -> io::Result<Option<Event>> {
+        loop {
+            self.buf.clear();
+            let n = read_line_capped(&mut self.reader, &mut self.buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let text = self.buf.trim();
+            if text.is_empty() {
+                continue;
+            }
+            match serde_json::from_str(text) {
+                Ok(ev) => return Ok(Some(ev)),
+                // A newer app's event this client doesn't know: skip it.
+                Err(e) => log::debug!("jarvis: skipping an unknown event ({e})"),
+            }
+        }
+    }
+}
+
+/// The writing half of a [`Link`].
+pub struct LinkWriter {
+    writer: WriteHalf<vibe_ipc::Stream>,
+}
+
+impl LinkWriter {
+    pub async fn send(&mut self, req: &Request) -> io::Result<()> {
+        self.writer.write_all(line(req).as_bytes()).await?;
+        self.writer.flush().await
+    }
+}
+
+/// `read_line`, failing on lines over [`MAX_LINE`].
+pub async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut String,
+) -> io::Result<usize> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = r.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        bytes.extend_from_slice(&chunk[..take]);
+        r.consume(take);
+        if bytes.len() > MAX_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "line too long on the Jarvis pipe",
+            ));
+        }
+        if done {
+            break;
+        }
+    }
+    let n = bytes.len();
+    buf.push_str(&String::from_utf8_lossy(&bytes));
+    Ok(n)
+}
+
+/// Send `req` to the app and wait for the event that replies to `id`
+/// (other events are skipped).
+pub async fn call(endpoint: &Path, req: Request) -> io::Result<Event> {
+    let id = match &req {
+        Request::Ask { id, .. } | Request::Tool { id, .. } => Some(*id),
+        _ => None,
+    };
+    let mut link = Link::connect(endpoint).await?;
+    link.send(&req).await?;
+    let Some(id) = id else {
+        return Ok(Event::ShowPanel);
+    };
+    while let Some(ev) = link.next().await? {
+        match &ev {
+            Event::Answer { id: got, .. } | Event::ToolResult { id: got, .. } if *got == id => {
+                return Ok(ev);
+            }
+            _ => {}
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "Jarvis closed the pipe before answering",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_shapes() {
+        assert_eq!(
+            line(&Request::Ask {
+                id: 3,
+                text: "hi".into()
+            }),
+            "{\"type\":\"ask\",\"id\":3,\"text\":\"hi\"}\n"
+        );
+        let t: Request =
+            serde_json::from_str(r#"{"type":"tool","id":1,"name":"list_hosts"}"#).unwrap();
+        assert_eq!(
+            t,
+            Request::Tool {
+                id: 1,
+                name: "list_hosts".into(),
+                args: Value::Null
+            }
+        );
+        let ev = Event::Status(Box::new(Status {
+            health: Health::HostDown,
+            ..Default::default()
+        }));
+        let back: Event = serde_json::from_str(&line(&ev)).unwrap();
+        assert_eq!(back, ev);
+        // Older/newer peers: missing fields default.
+        let s: Status = serde_json::from_str(r#"{"health":"brain_down"}"#).unwrap();
+        assert_eq!(s.health, Health::BrainDown);
+    }
+
+    #[tokio::test]
+    async fn call_waits_for_its_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let ep = dir.path().join("j.sock");
+        #[cfg(windows)]
+        let ep = {
+            let _ = &dir;
+            PathBuf::from(format!(r"\\.\pipe\vibe-jarvis-test-{}", std::process::id()))
+        };
+        let mut listener = vibe_ipc::Listener::bind(&ep).unwrap();
+        let server = tokio::spawn(async move {
+            let s = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(s);
+            let mut r = BufReader::new(r);
+            let mut l = String::new();
+            read_line_capped(&mut r, &mut l).await.unwrap();
+            let req: Request = serde_json::from_str(l.trim()).unwrap();
+            let Request::Ask { id, text } = req else {
+                panic!("{req:?}")
+            };
+            w.write_all(line(&Event::ShowPanel).as_bytes())
+                .await
+                .unwrap();
+            w.write_all(b"{\"type\":\"from_the_future\"}\n")
+                .await
+                .unwrap();
+            let reply = Event::Answer {
+                id,
+                text: format!("you said {text}"),
+                is_error: false,
+            };
+            w.write_all(line(&reply).as_bytes()).await.unwrap();
+        });
+        let ev = call(
+            &ep,
+            Request::Ask {
+                id: 9,
+                text: "hi".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ev,
+            Event::Answer {
+                id: 9,
+                text: "you said hi".into(),
+                is_error: false
+            }
+        );
+        server.await.unwrap();
+    }
+}

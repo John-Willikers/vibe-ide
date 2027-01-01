@@ -10013,6 +10013,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "vibe-config",
+ "vibe-ipc",
  "vibe-proto",
  "vibe-transport",
 ]
@@ -10163,6 +10164,31 @@ dependencies = [
  "libc",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "vibe-jarvis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "dirs 7.0.0",
+ "env_logger",
+ "jiff 1.1.1",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vibe-agent",
+ "vibe-client",
+ "vibe-core",
+ "vibe-ipc",
+ "vibe-proto",
+ "vibe-transport",
+ "vibed",
  "windows-sys 0.61.2",
 ]
 

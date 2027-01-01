@@ -5,12 +5,14 @@
 //! - [`hosts`]: [`HostChoice`] and the hosts saved in the GUI's settings
 //!   file ([`SavedHosts`]);
 //! - [`connect`]: open, handshake and drain events ([`connect::connect`]),
-//!   plus the error texts shared by every client.
+//!   plus the error texts shared by every client;
+//! - [`jarvis`]: the local pipe to the Jarvis tray app and its messages.
 //!
 //! Installing or upgrading vibed (the bootstrap) stays in the GUI.
 
 pub mod connect;
 pub mod hosts;
+pub mod jarvis;
 pub mod target;
 
 pub use connect::{Connected, Welcome, connect, error_text, is_version_mismatch};

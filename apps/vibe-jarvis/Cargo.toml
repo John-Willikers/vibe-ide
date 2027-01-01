@@ -1,0 +1,59 @@
+[package]
+name = "vibe-jarvis"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Jarvis: a tray app that watches every Vibe IDE host and answers questions about them"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibe-jarvis"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+clap.workspace = true
+dirs.workspace = true
+env_logger.workspace = true
+# Context snapshot times (America/Chicago).
+jiff.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+# Stream-json parsing of the brain's `claude` (the chat driver's parser).
+vibe-agent.workspace = true
+# Targets, saved hosts, connect, and the Jarvis pipe's messages.
+vibe-client.workspace = true
+# `find_command`: how sessions and Setup find `claude`.
+vibe-core.workspace = true
+vibe-ipc.workspace = true
+vibe-proto.workspace = true
+vibe-transport.workspace = true
+
+# The tray icon, menu, toasts, the Ask box (plain Win32), start with
+# Windows (HKCU Run key), the single-instance mutex and the log file.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# In-process daemons for the host-pool tests (the daemon is unix-only).
+[target.'cfg(unix)'.dev-dependencies]
+vibed.workspace = true
