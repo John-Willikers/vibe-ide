@@ -18,7 +18,7 @@ use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg, SessionInfo, SystemStats};
 use vibe_transport::{Client, ClientEvent};
 
 use crate::hub::Hub;
-use crate::snapshot::{HostEvent, RunningAgent};
+use crate::snapshot::{HostEvent, PermissionAsk, RunningAgent};
 
 /// One host to keep a connection to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +114,8 @@ pub struct SlotState {
     pub events: VecDeque<HostEvent>,
     /// Sub-agents running, by the launching call's `tool_use_id`.
     pub agents: BTreeMap<String, RunningAgent>,
+    /// Permission prompts waiting, by request id.
+    pub permissions: BTreeMap<String, PermissionAsk>,
     /// It was connected at least once.
     pub ever_up: bool,
     /// "Lost" was said and "back" wasn't yet.
@@ -382,6 +384,8 @@ impl HostPool {
             s.detail = why.to_string();
             s.client = None;
             s.agents.clear();
+            // Pushed again on reconnect while still waiting.
+            s.permissions.clear();
             let say = !s.lost;
             s.lost = true;
             say

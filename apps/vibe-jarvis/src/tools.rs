@@ -1,7 +1,6 @@
 //! The tool registry (what `vibe-jarvis mcp` lists to Claude) and the
-//! tools themselves, run in the app against the host pool. Read-only in
-//! this piece; #210 adds the write tools (and their confirmation gate)
-//! to the same registry.
+//! read-only tools, run in the app against the host pool. The write tools
+//! are in [`crate::actions`].
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -50,7 +49,7 @@ fn host_arg() -> Value {
 
 /// Every tool, in the order Claude sees them.
 pub fn registry() -> Vec<ToolSpec> {
-    vec![
+    let mut tools = vec![
         ToolSpec {
             name: LIST_HOSTS,
             description: "The user's hosts (their PC, servers, WSL distros): connected or not (and why), \
@@ -106,7 +105,10 @@ pub fn registry() -> Vec<ToolSpec> {
             }),
             read_only: true,
         },
-    ]
+    ];
+    // The write tools, after the read-only ones.
+    tools.extend(crate::actions::specs());
+    tools
 }
 
 /// The names of every tool (for `--allowedTools`).
@@ -356,7 +358,7 @@ async fn session_status(
 
 /// The sessions `q` names, over every connected host: an id (or its
 /// start), else a title or branch (exact, then containing).
-fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
+pub fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
     let q = q.trim().to_lowercase();
     let mut all = Vec::new();
     for slot in pool.hosts() {
@@ -623,10 +625,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_registry_is_read_only_and_well_formed() {
+    fn the_registry_is_well_formed() {
         let tools = registry();
+        let read_only: Vec<String> = tools
+            .iter()
+            .filter(|t| t.read_only)
+            .map(|t| t.name.to_string())
+            .collect();
         assert_eq!(
-            names(),
+            read_only,
             [
                 LIST_HOSTS,
                 LIST_PROJECTS,
@@ -636,7 +643,12 @@ mod tests {
             ]
         );
         for t in &tools {
-            assert!(t.read_only, "{}", t.name);
+            assert_eq!(
+                t.read_only,
+                !crate::actions::is_action(t.name),
+                "{}",
+                t.name
+            );
             let l = t.listing();
             assert_eq!(l["inputSchema"]["type"], "object");
             assert!(!t.description.is_empty());
