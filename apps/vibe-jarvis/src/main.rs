@@ -41,6 +41,9 @@ enum Cmd {
         /// The app's pipe. Default: this user's.
         #[arg(long, value_name = "PATH")]
         endpoint: Option<PathBuf>,
+        /// For a background job's `claude`: no `escalate` tool.
+        #[arg(long)]
+        jobs: bool,
     },
     /// Ask the running Jarvis something and print the answer.
     Ask {
@@ -74,9 +77,9 @@ fn main() -> ExitCode {
         }
     };
     let code = match cli.cmd {
-        Some(Cmd::Mcp { endpoint }) => {
+        Some(Cmd::Mcp { endpoint, jobs }) => {
             let endpoint = endpoint.unwrap_or_else(vibe_client::jarvis::endpoint);
-            rt.block_on(vibe_jarvis::mcp::serve_stdio(endpoint));
+            rt.block_on(vibe_jarvis::mcp::serve_stdio(endpoint, jobs));
             ExitCode::SUCCESS
         }
         Some(Cmd::Ask { text }) => rt.block_on(ask(text.join(" "))),

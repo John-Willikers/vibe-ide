@@ -19,10 +19,25 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   report ABOUT       answer in the style it got, with a <spoken> part and a
                      full text: brief = three spoken sentences, short = two,
                      more = "More about ABOUT: ..." (drilling into ABOUT)
+  <job-result ...>   (a finished job's result) answer "Here's the gist,
+                     boss: <the result's first paragraph>"
   anything else      answer "You asked: <question>"
 
-Every start appends its argv (JSON) to <state>/starts, the state folder
-being --fake-state=DIR (or $FAKE_JARVIS_STATE).
+Started with a --model other than `sonnet` it is a background job: one
+message, `<context>...</context>\\n\\n<request>\\nR\\n</request>...`, whose
+request R picks what happens:
+
+  ...fail always...  a result with is_error, every time
+  ...fail once...    a result with is_error the first time, then an answer
+  ...crash...        exit mid-job with "boom" on stderr
+  ...slow...         wait 1.5 s first
+  ...use list_hosts  call list_hosts on its MCP server and put the result in
+  anything else      "Gist: R boils down to one thing.\\n\\nThe long version,
+                     from MODEL: ..."
+
+Every brain start appends its argv (JSON) to <state>/starts, the state folder
+being --fake-state=DIR (or $FAKE_JARVIS_STATE); every job appends
+{"model", "request", "argv"} to <state>/jobs.
 """
 
 import json
@@ -196,11 +211,70 @@ def turn(n, line):
         say(f"msg_{n}_end", "\n".join(answers))
         result()
         return
+    if q.startswith("<job-result"):
+        body = q.split("Result:\n", 1)[-1].split("\n</job-result>", 1)[0]
+        say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0])
+        result()
+        return
     say(f"msg_{n}", "You asked: " + q)
     result()
 
 
+def model_of():
+    for i, a in enumerate(ARGS):
+        if a == "--model" and i + 1 < len(ARGS):
+            return ARGS[i + 1]
+        if a.startswith("--model="):
+            return a.split("=", 1)[1]
+    return "sonnet"
+
+
+def job(model, line):
+    """One background job, then exit."""
+    _, text = question_of(line)
+    req = text.split("<request>\n", 1)[-1].split("\n</request>", 1)[0].strip()
+    if STATE:
+        with open(os.path.join(STATE, "jobs"), "a") as f:
+            f.write(json.dumps({"model": model, "request": req, "argv": ARGS}) + "\n")
+    out({"type": "system", "subtype": "init", "model": model, "session_id": "job", "cwd": os.getcwd()})
+    if "slow" in req:
+        import time
+        time.sleep(1.5)
+    if "crash" in req:
+        sys.stderr.write("boom\n")
+        sys.stderr.flush()
+        sys.exit(4)
+    if "fail always" in req:
+        result(is_error=True, text="Overloaded: try again later")
+        return
+    if "fail once" in req:
+        slug = "".join(c for c in req if c.isalnum())[:40]
+        marker = os.path.join(STATE, "job-failed-" + slug) if STATE else ""
+        if not marker or not os.path.exists(marker):
+            if marker:
+                open(marker, "w").close()
+            result(is_error=True, text="Overloaded: try again later")
+            return
+    extra = ""
+    if "use list_hosts" in req:
+        tool_text, _ = call_tool(1, 0, "list_hosts", {})
+        extra = " Hosts: " + tool_text.strip()
+    say("msg_job", f"Gist: {req} boils down to one thing.{extra}\n\nThe long version, from {model}: it took some thinking.")
+    result()
+
+
 if __name__ == "__main__":
+    MODEL = model_of()
+    if MODEL != "sonnet":
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                sys.exit(0)
+            if '"control_request"' in line:
+                out({"type": "control_response", "response": {"subtype": "success"}})
+                continue
+            job(MODEL, line)
+            sys.exit(0)
     if STATE:
         with open(os.path.join(STATE, "starts"), "a") as f:
             f.write(json.dumps(ARGS) + "\n")

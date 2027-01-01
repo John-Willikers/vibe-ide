@@ -2,8 +2,8 @@
 //! over its pipe ([`vibe_client::jarvis`]): pure, unit tested.
 
 use vibe_client::jarvis::{
-    BrainState, ConvEntry, DebugEntry, DebugKind, Event, Health, HostState, PanelState, Status,
-    VoiceSettings, VoiceState, VoiceView, Who,
+    BrainState, ConvEntry, DebugEntry, DebugKind, Event, Health, HostState, JobState, JobView,
+    PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
 };
 
 /// Lines kept (the app sends at most about this many on subscribe).
@@ -211,6 +211,63 @@ pub fn clock(at_ms: u64) -> String {
         .unwrap_or_default()
 }
 
+/// `ms` as "45s", "3m 05s", "1h 02m".
+pub fn duration_text(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// A job's state in words, with how long it ran (or has been running,
+/// at `now_ms`).
+pub fn job_status_text(j: &JobView, now_ms: u64) -> String {
+    let ran = |end: u64| duration_text(end.saturating_sub(j.started_ms));
+    let retry = if j.attempts > 1 {
+        format!(" (try {})", j.attempts)
+    } else {
+        String::new()
+    };
+    match j.state {
+        JobState::Offered if j.awaiting_yes => "offered: waiting for your yes".into(),
+        JobState::Offered => "offered".into(),
+        JobState::Declined => "not run (no yes)".into(),
+        JobState::Running => format!("running for {}{retry}", ran(now_ms)),
+        JobState::Done => format!("done in {}{retry}", ran(j.finished_ms)),
+        JobState::Failed if j.awaiting_yes => {
+            format!("failed after {}{retry}: retry? say yes", ran(j.finished_ms))
+        }
+        JobState::Failed => format!("failed after {}{retry}", ran(j.finished_ms)),
+    }
+}
+
+/// The jobs, newest first (the panel's order).
+pub fn jobs_newest_first(s: &Status) -> impl Iterator<Item = &JobView> {
+    s.jobs.iter().rev()
+}
+
+/// What the Jobs tab's count shows: jobs running or waiting for a yes.
+pub fn jobs_active(s: &Status) -> usize {
+    s.jobs
+        .iter()
+        .filter(|j| j.state == JobState::Running || j.awaiting_yes)
+        .count()
+}
+
+/// A job's body text: the result, the error, or the request while it
+/// has neither.
+pub fn job_body(j: &JobView) -> &str {
+    match j.state {
+        JobState::Done if !j.result.trim().is_empty() => &j.result,
+        JobState::Failed if !j.error.trim().is_empty() => &j.error,
+        _ => &j.request,
+    }
+}
+
 /// The last conversation line (for a collapsed view / tests).
 pub fn last_said(p: &PanelState) -> Option<&ConvEntry> {
     p.conversation.last()
@@ -304,6 +361,53 @@ mod tests {
             "British man (George)"
         );
         assert_eq!(option_label(&opts, "", "Default"), "Default");
+    }
+
+    #[test]
+    fn job_words() {
+        assert_eq!(duration_text(45_000), "45s");
+        assert_eq!(duration_text(185_000), "3m 05s");
+        assert_eq!(duration_text(3_720_000), "1h 02m");
+        let mut j = JobView {
+            id: "j1".into(),
+            state: JobState::Running,
+            started_ms: 1_000,
+            attempts: 1,
+            request: "why?".into(),
+            ..Default::default()
+        };
+        assert_eq!(job_status_text(&j, 66_000), "running for 1m 05s");
+        assert_eq!(job_body(&j), "why?");
+        j.state = JobState::Done;
+        j.finished_ms = 11_000;
+        j.result = "Because.".into();
+        assert_eq!(job_status_text(&j, 99_000), "done in 10s");
+        assert_eq!(job_body(&j), "Because.");
+        j.state = JobState::Failed;
+        j.error = "Overloaded".into();
+        j.attempts = 2;
+        j.awaiting_yes = true;
+        assert_eq!(
+            job_status_text(&j, 0),
+            "failed after 10s (try 2): retry? say yes"
+        );
+        assert_eq!(job_body(&j), "Overloaded");
+        let offered = JobView {
+            id: "j2".into(),
+            awaiting_yes: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            job_status_text(&offered, 0),
+            "offered: waiting for your yes"
+        );
+        let st = Status {
+            jobs: vec![j, offered],
+            ..Default::default()
+        };
+        assert_eq!(jobs_active(&st), 2);
+        let order: Vec<&str> = jobs_newest_first(&st).map(|j| j.id.as_str()).collect();
+        assert_eq!(order, ["j2", "j1"]);
     }
 
     #[test]
