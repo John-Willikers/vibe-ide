@@ -284,7 +284,7 @@ async fn a_failing_engine_falls_back_to_the_local_one_silently() {
         has_debug(
             &jarvis,
             DebugKind::Voice,
-            "cloud failed; kokoro spoke instead",
+            "Fake cloud failed; Fake kokoro spoke instead",
         )
     })
     .await;
