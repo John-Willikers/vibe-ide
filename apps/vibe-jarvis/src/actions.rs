@@ -5,10 +5,11 @@
 //! user's "do it" (`confirm`). Every action, its tier and its
 //! confirmation goes in the debug log.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vibe_client::jarvis::DebugKind;
+use vibe_client::jarvis::{DebugKind, OpenProject};
 use vibe_proto::{ClientMsg, ContentBlock, MergeStrategy, ServerMsg, SessionInfo, ViewMode};
 
 use crate::context::short_id;
@@ -25,6 +26,7 @@ pub const END_SESSION: &str = "end_session";
 pub const DISCARD_BRANCH: &str = "discard_branch";
 pub const MERGE: &str = "merge";
 pub const CONFIRM: &str = "confirm";
+pub const OPEN_GUI: &str = "open_gui";
 
 fn session_arg() -> Value {
     json!({"type": "string", "description": "Session id (or its first 8 characters) or title."})
@@ -111,6 +113,25 @@ pub fn specs() -> Vec<ToolSpec> {
                     "pull_request": {"type": "boolean", "description": "Open a pull request instead of merging locally."}
                 },
                 "required": ["session"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+        },
+        ToolSpec {
+            name: OPEN_GUI,
+            description: "Open Vibe IDE (the GUI) on a project, on the host it's on: \"open vibe-ide\", \
+                          \"work on AOS-Godot\". A running Vibe IDE switches to it; else one starts. \
+                          Optionally shows a session, or starts a new one with a prompt.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "The project's name or id."},
+                    "host": {"type": "string", "description": "A host's name or key. Needed when the project is on several hosts."},
+                    "session": {"type": "string", "description": "Show this session (id or title)."},
+                    "start_session": {"type": "boolean", "description": "Start a new session in it."},
+                    "prompt": {"type": "string", "description": "The new session's first prompt (with start_session)."}
+                },
+                "required": ["project"],
                 "additionalProperties": false
             }),
             read_only: false,
@@ -246,7 +267,7 @@ pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<Stri
         END_SESSION => risky("it ends the session"),
         DISCARD_BRANCH => risky("it deletes the branch and its unmerged work"),
         MERGE => risky("it merges into the base branch"),
-        START_SESSION => match arg(args, "prompt").and_then(risky_text) {
+        START_SESSION | OPEN_GUI => match arg(args, "prompt").and_then(risky_text) {
             Some(why) => risky(&format!("the prompt says so: {why}")),
             None => (Tier::Everyday, None),
         },
@@ -284,13 +305,18 @@ pub async fn prepare(
 ) -> Result<(Value, String), String> {
     let mut exact = args.clone();
     let text = match name {
-        START_SESSION => {
+        START_SESSION | OPEN_GUI => {
             let project = arg(args, "project").ok_or("project is required.")?;
             let place = crate::projects::resolve(pool, project, arg(args, "host")).await?;
             exact["project"] = json!(place.project.id);
             exact["host"] = json!(place.slot.spec.key);
             format!(
-                "Start a session in {} on {} with the prompt {:?}",
+                "{} a session in {} on {} with the prompt {:?}",
+                if name == OPEN_GUI {
+                    "Open Vibe IDE and start"
+                } else {
+                    "Start"
+                },
                 place.project.name,
                 place.slot.label(),
                 arg(args, "prompt").unwrap_or_default()
@@ -352,6 +378,7 @@ pub async fn call(
     pool: &Arc<HostPool>,
     gate: &Gate,
     hub: &Hub,
+    gui: Option<&Path>,
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
@@ -369,7 +396,7 @@ pub async fn call(
             &format!("{} (risky): confirmed with \"do it\" ({id})", held.tool),
             &held.readback,
         );
-        let result = run(pool, &held.tool, &held.args).await;
+        let result = run_with(pool, hub, gui, &held.tool, &held.args).await;
         log_result(hub, &held.tool, &result);
         return result;
     }
@@ -394,9 +421,99 @@ pub async fn call(
         &format!("{name} ({}): running", tier.label()),
         &args.to_string(),
     );
-    let result = run(pool, name, args).await;
+    let result = run_with(pool, hub, gui, name, args).await;
     log_result(hub, name, &result);
     result
+}
+
+/// [`run`], and `open_gui` (which needs the GUIs watching and the GUI
+/// to start).
+pub async fn run_with(
+    pool: &Arc<HostPool>,
+    hub: &Hub,
+    gui: Option<&Path>,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    if name == OPEN_GUI {
+        open_gui(pool, hub, gui, args).await
+    } else {
+        run(pool, name, args).await
+    }
+}
+
+/// `open_gui`: a running GUI (one watching the pipe) is asked to switch
+/// ([`vibe_client::jarvis::Event::Open`]); else `gui` starts with
+/// `--remote HOST --project NAME` (or the host's local / WSL flags).
+pub async fn open_gui(
+    pool: &Arc<HostPool>,
+    hub: &Hub,
+    gui: Option<&Path>,
+    args: &Value,
+) -> Result<String, String> {
+    let project = arg(args, "project").ok_or("project is required.")?;
+    let place = crate::projects::resolve(pool, project, arg(args, "host")).await?;
+    let session = match arg(args, "session") {
+        Some(q) => {
+            let (slot, s) = one_session(pool, q)?;
+            if slot.spec.key != place.slot.spec.key || s.project_id != place.project.id {
+                return Err(format!(
+                    "{} isn't in {} on {}.",
+                    describe(&slot, &s),
+                    place.project.name,
+                    place.slot.label()
+                ));
+            }
+            Some(s.id)
+        }
+        None => None,
+    };
+    let new_session =
+        session.is_none() && args.get("start_session").and_then(Value::as_bool) == Some(true);
+    let req = OpenProject {
+        host: place.slot.spec.key.clone(),
+        project: place.project.id.clone(),
+        session,
+        new_session,
+        prompt: arg(args, "prompt")
+            .filter(|_| new_session)
+            .map(str::to_string),
+    };
+    let what = format!("{} on {}", place.project.name, place.slot.label());
+    let then = if new_session {
+        " and started a new session there"
+    } else if req.session.is_some() {
+        " on that session"
+    } else {
+        ""
+    };
+    if hub.open_project(req.clone()) {
+        return Ok(format!("Switched Vibe IDE to {what}{then}."));
+    }
+    let Some(gui) = gui else {
+        return Err("I couldn't find Vibe IDE (vibe-gui) next to me to start it.".into());
+    };
+    let gui_args = vibe_client::jarvis::gui_args(Some(&place.slot.spec.target), &req);
+    hub.debug(
+        DebugKind::Action,
+        "open_gui: starting Vibe IDE",
+        &format!("{} {}", gui.display(), gui_args.join(" ")),
+    );
+    let mut cmd = std::process::Command::new(gui);
+    cmd.args(&gui_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Reaped when it exits (no zombie while Jarvis runs).
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(format!("Opened Vibe IDE on {what}{then}."))
+        }
+        Err(e) => Err(format!("Couldn't start Vibe IDE ({}): {e}", gui.display())),
+    }
 }
 
 fn log_result(hub: &Hub, name: &str, result: &Result<String, String>) {
@@ -596,6 +713,7 @@ mod tests {
                 END_SESSION,
                 DISCARD_BRANCH,
                 MERGE,
+                OPEN_GUI,
                 CONFIRM
             ]
         );

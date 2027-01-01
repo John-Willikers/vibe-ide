@@ -23,7 +23,7 @@ pub struct Config {
     pub exe: PathBuf,
     /// The local `vibed` (for "This computer").
     pub vibed: PathBuf,
-    /// The GUI, started by "Open panel" when none runs.
+    /// The GUI, started by "Open panel" and `open_gui` when none runs.
     pub gui: Option<PathBuf>,
     /// Which hosts to watch.
     pub hosts: HostSource,
@@ -235,9 +235,16 @@ impl Jarvis {
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
         let result = if crate::actions::is_action(name) {
-            crate::actions::call(&self.pool, &self.gate, &self.hub, name, args)
-                .await
-                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+            crate::actions::call(
+                &self.pool,
+                &self.gate,
+                &self.hub,
+                self.cfg.gui.as_deref(),
+                name,
+                args,
+            )
+            .await
+            .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
         } else {
             crate::tools::call(&self.pool, name, args).await
         };

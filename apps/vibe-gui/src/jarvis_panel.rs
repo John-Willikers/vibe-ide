@@ -45,6 +45,9 @@ enum Incoming {
 pub enum JarvisEvent {
     /// Jarvis asks for the panel (the tray's "Open panel").
     Show,
+    /// Jarvis asks to open a project (switching hosts if needed), instead
+    /// of starting a second GUI.
+    Open(vibe_client::jarvis::OpenProject),
 }
 
 pub struct JarvisCenter {
@@ -129,6 +132,10 @@ impl JarvisCenter {
                 self.state = None;
             }
             Incoming::Event(ev) => {
+                if let Event::Open(req) = &ev {
+                    cx.emit(JarvisEvent::Open(req.clone()));
+                    return;
+                }
                 let said = matches!(ev, Event::Said(_) | Event::Panel(_));
                 let applied = logic::apply(&mut self.state, ev);
                 if said {

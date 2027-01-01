@@ -282,6 +282,7 @@ impl VibeApp {
                     window.activate_window();
                     this.set_jarvis_panel(true, window, cx);
                 }
+                JarvisEvent::Open(req) => this.open_from_jarvis(req.clone(), window, cx),
             },
         );
         let notify_seen = cx.observe(&notify, |_, _, cx| cx.notify());
@@ -2084,6 +2085,36 @@ impl VibeApp {
             });
         })
         .detach();
+    }
+
+    /// Jarvis asks to open `req` ("work on AOS-Godot"): on this host now,
+    /// or after switching to `req.host` (the connection drops, the new one
+    /// opens it once up).
+    fn open_from_jarvis(&mut self, req: OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+        window.activate_window();
+        let here = self.target_choice().map(|c| c.presence_key());
+        if req.host.is_empty() || here.as_deref() == Some(req.host.as_str()) {
+            if matches!(self.link, Link::Up) {
+                self.open_requested(req, window, cx);
+            } else {
+                // Connecting or reconnecting: once it's up.
+                self.pending_open = Some(req);
+            }
+            return;
+        }
+        log::info!(
+            "jarvis: switching to host {} for {:?}",
+            req.host,
+            req.project
+        );
+        let choice = HostChoice::from_presence_key(&req.host);
+        if self.busy() {
+            self.cancel_connect(window, cx);
+        } else {
+            self.show_picker(window, cx);
+        }
+        self.pending_open = Some(req);
+        self.choose(choice, cx);
     }
 
     /// Open project `req.project` on this host (by name or id), then its
