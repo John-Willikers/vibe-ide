@@ -1,0 +1,609 @@
+//! The Jarvis panel: the GUI's window onto the Jarvis tray app
+//! (`vibe-jarvis`), over its local pipe ([`vibe_client::jarvis`], only
+//! the current user can open it). [`JarvisCenter`] keeps connecting in
+//! the background; while Jarvis runs, a top-bar button ([`render_button`])
+//! opens a drop-down ([`render_panel`]) with the conversation (full
+//! answers, and a box to ask), held items, running jobs and the debug log
+//! (what he was told, the tools he called with their inputs and results).
+//! Without Jarvis nothing shows and the GUI works as before.
+//!
+//! The state itself is kept by [`crate::logic::jarvis`].
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, ScrollHandle, SharedString,
+    Task, Window, div, px,
+};
+use gpui_component::{
+    ActiveTheme, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
+use gpui_kit_assets::IconName as Lucide;
+use tokio::runtime::Handle;
+use vibe_client::jarvis::{DebugKind, Event, Health, HostState, Link, PanelState, Request, Who};
+
+use crate::logic::jarvis::{self as logic, Tab};
+
+/// How often a lost (or absent) Jarvis is looked for again.
+const RETRY: Duration = Duration::from_secs(3);
+
+/// What the background link reports.
+enum Incoming {
+    Up,
+    Event(Event),
+    Down,
+}
+
+/// Emitted to the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JarvisEvent {
+    /// Jarvis asks for the panel (the tray's "Open panel").
+    Show,
+}
+
+pub struct JarvisCenter {
+    connected: bool,
+    state: Option<PanelState>,
+    tab: Tab,
+    /// The conversation's scroll: kept at the newest line.
+    scroll: ScrollHandle,
+    input: Entity<InputState>,
+    asks: async_channel::Sender<Request>,
+    next_id: u64,
+    _link: Task<()>,
+    _sub: gpui::Subscription,
+}
+
+impl EventEmitter<JarvisEvent> for JarvisCenter {}
+
+impl JarvisCenter {
+    /// Start looking for Jarvis at its endpoint, on `rt`.
+    pub fn new(rt: &Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_endpoint(rt, vibe_client::jarvis::endpoint(), window, cx)
+    }
+
+    pub fn with_endpoint(
+        rt: &Handle,
+        endpoint: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (tx, rx) = async_channel::unbounded::<Incoming>();
+        let (asks, asks_rx) = async_channel::unbounded::<Request>();
+        rt.spawn(link_loop(endpoint, tx, asks_rx));
+        let link = cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                if this
+                    .update(cx, |this, cx| this.on_incoming(msg, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Ask Jarvis…"));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.ask(window, cx);
+            }
+        });
+        Self {
+            connected: false,
+            state: None,
+            tab: Tab::default(),
+            scroll: ScrollHandle::new(),
+            input,
+            asks,
+            next_id: 0,
+            _link: link,
+            _sub: sub,
+        }
+    }
+
+    /// Jarvis runs and the panel has its state.
+    pub fn connected(&self) -> bool {
+        self.connected && self.state.is_some()
+    }
+
+    pub fn state(&self) -> Option<&PanelState> {
+        self.state.as_ref()
+    }
+
+    fn on_incoming(&mut self, msg: Incoming, cx: &mut Context<Self>) {
+        match msg {
+            Incoming::Up => {
+                log::info!("jarvis: connected to the tray app");
+                self.connected = true;
+            }
+            Incoming::Down => {
+                if self.connected {
+                    log::info!("jarvis: the tray app went away");
+                }
+                self.connected = false;
+                self.state = None;
+            }
+            Incoming::Event(ev) => {
+                let said = matches!(ev, Event::Said(_) | Event::Panel(_));
+                let applied = logic::apply(&mut self.state, ev);
+                if said {
+                    // Applied at the next layout.
+                    self.scroll.scroll_to_bottom();
+                }
+                if applied.show {
+                    cx.emit(JarvisEvent::Show);
+                }
+                if !applied.changed {
+                    return;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.notify();
+    }
+
+    /// The ask box (focused when the panel opens).
+    pub fn input(&self) -> Entity<InputState> {
+        self.input.clone()
+    }
+
+    /// The panel opens: at the newest line.
+    pub fn opened(&self) {
+        self.scroll.scroll_to_bottom();
+    }
+
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().trim().to_string();
+        if text.is_empty() || !self.connected() {
+            return;
+        }
+        self.next_id += 1;
+        let _ = self.asks.try_send(Request::Ask {
+            id: self.next_id,
+            text,
+        });
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.tab = Tab::Conversation;
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+}
+
+/// Keep a link to Jarvis: connect, subscribe, forward events; on loss,
+/// try again every [`RETRY`]. Ends when the panel is gone.
+async fn link_loop(
+    endpoint: PathBuf,
+    tx: async_channel::Sender<Incoming>,
+    asks: async_channel::Receiver<Request>,
+) {
+    loop {
+        if let Ok(link) = Link::connect(&endpoint).await {
+            let (mut reader, mut writer) = link.split();
+            if writer.send(&Request::Subscribe).await.is_ok() {
+                if tx.send(Incoming::Up).await.is_err() {
+                    return;
+                }
+                // Questions from the panel go out on their own task (a
+                // read can't be cancelled halfway through a line).
+                let asks = asks.clone();
+                let out = tokio::spawn(async move {
+                    while let Ok(req) = asks.recv().await {
+                        if writer.send(&req).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                while let Ok(Some(ev)) = reader.next().await {
+                    if tx.send(Incoming::Event(ev)).await.is_err() {
+                        out.abort();
+                        return;
+                    }
+                }
+                out.abort();
+                if tx.send(Incoming::Down).await.is_err() {
+                    return;
+                }
+            }
+        }
+        if tx.is_closed() {
+            return;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+fn health_color(h: Health, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match h {
+        Health::Ok => theme.success,
+        Health::HostDown => theme.warning,
+        Health::BrainDown => theme.danger,
+    }
+}
+
+/// The top-bar button, while Jarvis runs (`None` otherwise).
+pub fn render_button(
+    center: &Entity<JarvisCenter>,
+    open: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
+    let c = center.read(cx);
+    let state = c.state.as_ref().filter(|_| c.connected)?;
+    let dot = health_color(state.status.health, cx);
+    let bg = cx.theme().title_bar;
+    let tip: SharedString = logic::button_tip(&state.status).into();
+    Some(
+        div()
+            .relative()
+            .child(
+                Button::new("jarvis-button")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::BotMessageSquare)
+                    .selected(open)
+                    .tooltip(tip)
+                    .on_click(move |_, window, cx| on_click(window, cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.))
+                    .right(px(2.))
+                    .size(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(bg)
+                    .bg(dot),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The drop-down.
+pub fn render_panel(
+    center: &Entity<JarvisCenter>,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let c = center.read(cx);
+    let Some(state) = c.state.as_ref() else {
+        return div().into_any_element();
+    };
+    let status = &state.status;
+    let dot = health_color(status.health, cx);
+    let header = h_flex()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Icon::new(Lucide::BotMessageSquare)
+                        .small()
+                        .text_color(theme.primary),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Jarvis"),
+                )
+                .child(div().size(px(7.)).rounded_full().bg(dot)),
+        )
+        .child(
+            Button::new("jarvis-panel-close")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .on_click(move |_, window, cx| close(window, cx)),
+        );
+    // Hosts and the brain, one line each.
+    let mut hosts = v_flex().gap_0p5().text_xs();
+    for (ix, h) in status.hosts.iter().enumerate() {
+        let color = match h.state {
+            HostState::Up => theme.success,
+            HostState::Connecting => theme.muted_foreground,
+            HostState::Down | HostState::VersionMismatch => theme.danger,
+        };
+        let mut line = format!("{}: {}", h.label, logic::host_state_text(h.state));
+        if h.state == HostState::Up {
+            line.push_str(&format!(
+                ", {} of {} session(s) running",
+                h.running, h.sessions
+            ));
+        }
+        hosts = hosts.child(
+            h_flex()
+                .id(("jarvis-host", ix))
+                .gap_1p5()
+                .child(div().size(px(6.)).rounded_full().bg(color))
+                .child(div().truncate().child(line))
+                .when(
+                    h.state != HostState::Up && !h.detail.trim().is_empty(),
+                    |el| {
+                        let detail: SharedString = h.detail.clone().into();
+                        el.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+                        })
+                    },
+                ),
+        );
+    }
+    if status.hosts.is_empty() {
+        hosts = hosts.child(
+            div()
+                .text_color(theme.muted_foreground)
+                .child("No hosts yet: connect to one here first."),
+        );
+    }
+    let brain = div()
+        .text_xs()
+        .text_color(if status.health == Health::BrainDown {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        })
+        .child(logic::brain_text(status));
+    // Tabs.
+    let weak = center.downgrade();
+    let mut tabs = h_flex().gap_1();
+    for tab in Tab::ALL {
+        let count = match tab {
+            Tab::Held => Some(status.held.len()),
+            Tab::Jobs => Some(status.jobs.len()),
+            _ => None,
+        };
+        let label = match count {
+            Some(n) if n > 0 => format!("{} ({n})", tab.label()),
+            _ => tab.label().to_string(),
+        };
+        let weak = weak.clone();
+        tabs = tabs.child(
+            Button::new(SharedString::from(format!("jarvis-tab-{}", tab.label())))
+                .ghost()
+                .xsmall()
+                .label(label)
+                .selected(c.tab == tab)
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |c, cx| c.set_tab(tab, cx));
+                }),
+        );
+    }
+    let body = match c.tab {
+        Tab::Conversation => render_conversation(state, &c.scroll, cx),
+        Tab::Held => render_simple_list(
+            "jarvis-held",
+            state.status.held.iter().map(|h| (h.at_ms, h.text.clone())),
+            "Nothing held. Things Jarvis keeps for later (\"not right now\") show here.",
+            cx,
+        ),
+        Tab::Jobs => render_simple_list(
+            "jarvis-jobs",
+            state
+                .status
+                .jobs
+                .iter()
+                .map(|j| (0, format!("{} ({})", j.title, j.state))),
+            "No jobs running. Longer work Jarvis hands off shows here.",
+            cx,
+        ),
+        Tab::Debug => render_debug(state, cx),
+    };
+    let ask_row = (c.tab == Tab::Conversation).then(|| {
+        let weak = weak.clone();
+        h_flex()
+            .gap_1()
+            .child(div().flex_1().min_w_0().child(Input::new(&c.input)))
+            .child(
+                Button::new("jarvis-ask")
+                    .small()
+                    .icon(Lucide::SendHorizontal)
+                    .tooltip("Ask (Enter)")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |c, cx| c.ask(window, cx));
+                    }),
+            )
+    });
+    v_flex()
+        .id("jarvis-panel")
+        .w(px(480.))
+        .h(px(620.))
+        .p_3()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .shadow_lg()
+        .occlude()
+        .child(header)
+        .child(hosts)
+        .child(brain)
+        .child(tabs)
+        .child(div().flex_1().min_h_0().child(body))
+        .children(ask_row)
+        .into_any_element()
+}
+
+fn render_conversation(state: &PanelState, scroll: &ScrollHandle, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let mut list = v_flex().gap_2();
+    for (ix, line) in state.conversation.iter().enumerate() {
+        let mine = line.who == Who::User;
+        let color = match line.who {
+            Who::User => theme.primary,
+            Who::Jarvis => theme.foreground,
+            Who::Notice => theme.warning,
+        };
+        list = list.child(
+            v_flex()
+                .id(("jarvis-said", ix))
+                .gap_0p5()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .when(mine, |el| el.bg(theme.primary.opacity(0.08)))
+                .when(!mine, |el| el.bg(theme.secondary))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(logic::who_label(line.who)),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(logic::clock(line.at_ms)),
+                        ),
+                )
+                .child(div().text_sm().child(line.text.clone())),
+        );
+    }
+    if state.conversation.is_empty() {
+        list = list.child(
+            div()
+                .px_2()
+                .py_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Ask Jarvis what's going on, e.g. \"what's running on the server?\""),
+        );
+    }
+    div()
+        .id("jarvis-conversation")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .child(list)
+        .into_any_element()
+}
+
+fn render_simple_list(
+    id: &'static str,
+    items: impl Iterator<Item = (u64, String)>,
+    empty: &'static str,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let mut list = v_flex().gap_1();
+    let mut n = 0;
+    for (at, text) in items {
+        n += 1;
+        list = list.child(
+            h_flex()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.secondary)
+                .text_sm()
+                .when(at > 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(logic::clock(at)),
+                    )
+                })
+                .child(div().flex_1().min_w_0().child(text)),
+        );
+    }
+    if n == 0 {
+        list = list.child(
+            div()
+                .px_2()
+                .py_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(empty),
+        );
+    }
+    div()
+        .id(id)
+        .size_full()
+        .overflow_y_scroll()
+        .child(list)
+        .into_any_element()
+}
+
+fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let mut list = v_flex().gap_1();
+    // Newest first: that's what one looks for.
+    for (ix, d) in state.debug.iter().enumerate().rev() {
+        let tag_color = match d.kind {
+            DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
+            DebugKind::Heard => theme.success,
+            DebugKind::Brain => theme.warning,
+            DebugKind::Event | DebugKind::Host => theme.muted_foreground,
+        };
+        list = list.child(
+            v_flex()
+                .id(("jarvis-debug", ix))
+                .gap_0p5()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.secondary)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(logic::clock(d.at_ms)),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tag_color)
+                                .child(logic::debug_tag(d.kind)),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(d.text.clone())),
+                )
+                .when(!d.detail.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(theme.foreground.opacity(0.8))
+                            .line_clamp(6)
+                            .child(d.detail.clone()),
+                    )
+                }),
+        );
+    }
+    if state.debug.is_empty() {
+        list = list.child(
+            div()
+                .px_2()
+                .py_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Nothing logged yet."),
+        );
+    }
+    div()
+        .id("jarvis-debug-list")
+        .size_full()
+        .overflow_y_scroll()
+        .child(list)
+        .into_any_element()
+}

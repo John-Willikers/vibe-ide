@@ -41,6 +41,7 @@ use crate::dev_drive_dialog::{DevDriveDialog, DevDriveEvent};
 use crate::events::{self, EventBatch};
 use crate::feedback::{FeedbackEvent, FeedbackView};
 use crate::host_picker::{HostPicker, HostPickerEvent};
+use crate::jarvis_panel::{JarvisCenter, JarvisEvent};
 use crate::logic::hosts;
 use crate::logic::keymap::Command;
 use crate::move_project::{MoveCenter, MoveEvent};
@@ -161,6 +162,10 @@ pub struct VibeApp {
     notify: Entity<NotifyCenter>,
     /// The bell's drop-down is open.
     notify_panel: bool,
+    /// The Jarvis tray app's panel (shown while Jarvis runs).
+    jarvis: Entity<JarvisCenter>,
+    /// The Jarvis drop-down is open.
+    jarvis_panel: bool,
     /// The Dev Drive wizard, when open ([`Command::SetUpDevDrive`]).
     dev_drive: Option<(Entity<DevDriveDialog>, gpui::Subscription)>,
     /// The "Move to…" dialog ([`crate::move_project::open`]).
@@ -262,6 +267,18 @@ impl VibeApp {
                     SetupEvent::Open => this.open_settings(Section::Setup, window, cx),
                 },
             );
+        let jarvis = cx.new(|cx| JarvisCenter::new(&rt, window, cx));
+        let jarvis_seen = cx.observe(&jarvis, |_, _, cx| cx.notify());
+        let jarvis_sub = cx.subscribe_in(
+            &jarvis,
+            window,
+            |this, _, ev: &JarvisEvent, window, cx| match ev {
+                JarvisEvent::Show => {
+                    window.activate_window();
+                    this.set_jarvis_panel(true, window, cx);
+                }
+            },
+        );
         let notify_seen = cx.observe(&notify, |_, _, cx| cx.notify());
         let notify_sub = cx.subscribe_in(
             &notify,
@@ -310,6 +327,8 @@ impl VibeApp {
                 setup_sub,
                 notify_seen,
                 notify_sub,
+                jarvis_seen,
+                jarvis_sub,
                 mover_seen,
                 mover_sub,
                 repairer_seen,
@@ -330,6 +349,8 @@ impl VibeApp {
             feedback_open: false,
             notify,
             notify_panel: false,
+            jarvis,
+            jarvis_panel: false,
             dev_drive: None,
             mover,
             repairer,
@@ -1029,6 +1050,20 @@ impl VibeApp {
                 cx,
             )
         });
+        let jarvis_button = {
+            let app = cx.entity().downgrade();
+            crate::jarvis_panel::render_button(
+                &self.jarvis,
+                self.jarvis_panel,
+                move |window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        let open = !this.jarvis_panel;
+                        this.set_jarvis_panel(open, window, cx);
+                    });
+                },
+                cx,
+            )
+        };
         let settings_hint = cmds::hint(Command::OpenSettings, cx);
         let update_pill = {
             let u = self.updates.read(cx);
@@ -1186,6 +1221,7 @@ impl VibeApp {
                                         this.set_usage_panel(false, cx);
                                         this.set_system_panel(false, cx);
                                         this.notify_panel = false;
+                                        this.jarvis_panel = false;
                                     }
                                     cx.notify();
                                 }))
@@ -1215,6 +1251,7 @@ impl VibeApp {
                     .child(
                         h_flex()
                             .gap_0p5()
+                            .children(jarvis_button)
                             .children(bell)
                             .when(had_connection, |el| {
                                 el.child(
@@ -1851,6 +1888,7 @@ impl VibeApp {
         self.feedback_open = true;
         self.update_panel = false;
         self.notify_panel = false;
+        self.jarvis_panel = false;
         self.set_usage_panel(false, cx);
         self.set_system_panel(false, cx);
         view.update(cx, |v, cx| v.shown(window, cx));
@@ -1900,6 +1938,7 @@ impl VibeApp {
             self.update_panel = false;
             self.system_panel = false;
             self.notify_panel = false;
+            self.jarvis_panel = false;
         }
         self.usage.update(cx, |u, cx| u.set_panel_open(open, cx));
         cx.notify();
@@ -1911,6 +1950,7 @@ impl VibeApp {
         if open {
             self.update_panel = false;
             self.notify_panel = false;
+            self.jarvis_panel = false;
             self.set_usage_panel(false, cx);
         }
         cx.notify();
@@ -1923,8 +1963,26 @@ impl VibeApp {
         if open {
             self.update_panel = false;
             self.system_panel = false;
+            self.jarvis_panel = false;
             self.set_usage_panel(false, cx);
             self.notify.update(cx, |n, cx| n.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    /// Open or close the Jarvis drop-down (only one top-bar panel at
+    /// once). Opening focuses its ask box.
+    fn set_jarvis_panel(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let open = open && self.jarvis.read(cx).connected();
+        self.jarvis_panel = open;
+        if open {
+            self.update_panel = false;
+            self.system_panel = false;
+            self.notify_panel = false;
+            self.set_usage_panel(false, cx);
+            self.jarvis.read(cx).opened();
+            let input = self.jarvis.read(cx).input();
+            input.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
     }
@@ -2527,6 +2585,20 @@ impl Render for VibeApp {
                 cx,
             )
         });
+        // Jarvis went away: its panel goes too.
+        if self.jarvis_panel && !self.jarvis.read(cx).connected() {
+            self.jarvis_panel = false;
+        }
+        let jarvis_panel = self.jarvis_panel.then(|| {
+            let app = cx.entity().downgrade();
+            crate::jarvis_panel::render_panel(
+                &self.jarvis,
+                move |window, cx| {
+                    let _ = app.update(cx, |this, cx| this.set_jarvis_panel(false, window, cx));
+                },
+                cx,
+            )
+        });
         // An HTML viewer's native webview would draw over these: hide it
         // while one is open (set before the children render). Settings has
         // its own key: a page inside it hides under the others only.
@@ -2545,7 +2617,8 @@ impl Render for VibeApp {
             || update_panel.is_some()
             || usage_panel.is_some()
             || system_panel.is_some()
-            || notify_panel.is_some();
+            || notify_panel.is_some()
+            || jarvis_panel.is_some();
         crate::html_view::set_window_covered("app-overlays", overlay_open, window, cx);
         let theme = cx.theme();
         let root = v_flex()
@@ -2637,6 +2710,21 @@ impl Render for VibeApp {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.set_notify_panel(false, cx)),
+                        )
+                        .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
+                )
+            })
+            .when_some(jarvis_panel, |el, panel| {
+                el.child(
+                    div()
+                        .id("jarvis-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_jarvis_panel(false, window, cx)
+                            }),
                         )
                         .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
                 )
