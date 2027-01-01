@@ -302,6 +302,39 @@ pub struct VoiceSettings {
     pub speed: f32,
     /// The output device's name; empty for the system default.
     pub output_device: String,
+    /// The ElevenLabs cloud voice's key and model (used when `engine` is
+    /// [`ELEVENLABS_TTS_ENGINE`]).
+    pub elevenlabs: ElevenLabsSettings,
+}
+
+/// The ElevenLabs engine's id.
+pub const ELEVENLABS_TTS_ENGINE: &str = "elevenlabs";
+
+/// The ElevenLabs key, like the cloud dictation key: a variable naming it
+/// (checked first), or the key itself (plain text), then
+/// `ELEVENLABS_API_KEY`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElevenLabsSettings {
+    /// Name of an environment variable holding the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// The key itself (stored in plain text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// The model id; empty for the default (Flash v2.5).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
+impl std::fmt::Debug for ElevenLabsSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElevenLabsSettings")
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// The local engine: the default, and what any other engine falls back to.
@@ -315,6 +348,7 @@ impl Default for VoiceSettings {
             voice: String::new(),
             speed: 1.0,
             output_device: String::new(),
+            elevenlabs: ElevenLabsSettings::default(),
         }
     }
 }

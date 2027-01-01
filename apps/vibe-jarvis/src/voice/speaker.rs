@@ -76,6 +76,16 @@ impl Shared {
         self.report(VoiceReport::Broken(why.to_string()));
     }
 
+    /// Hand the settings to the engine picked (made now if need be) and
+    /// the others made so far.
+    fn configure(&self) {
+        let settings = lock(&self.settings).clone();
+        let _ = self.registry.get(&settings.engine);
+        for e in self.registry.made() {
+            e.configure(&settings);
+        }
+    }
+
     fn spoke(&self) {
         if lock(&self.broken).take().is_some() {
             self.report(VoiceReport::Recovered);
@@ -110,6 +120,7 @@ impl VoiceSpeaker {
             broken: Mutex::new(None),
             quit: AtomicBool::new(false),
         });
+        shared.configure();
         let s = Arc::clone(&shared);
         if let Err(e) = std::thread::Builder::new()
             .name("jarvis-speaker".into())
@@ -132,6 +143,7 @@ impl VoiceSpeaker {
     /// Use `settings` from the next utterance on.
     pub fn set_settings(&self, settings: VoiceSettings) {
         *lock(&self.shared.settings) = settings;
+        self.shared.configure();
     }
 
     pub fn registry(&self) -> &Registry {

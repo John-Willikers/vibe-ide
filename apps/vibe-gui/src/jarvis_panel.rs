@@ -65,6 +65,13 @@ pub struct JarvisCenter {
     next_id: u64,
     /// Jobs shown with their whole result (the others are clamped).
     expanded_jobs: HashSet<String>,
+    /// The Voice tab's ElevenLabs fields: the key, the variable naming
+    /// it, and a voice id to paste.
+    eleven_key: Entity<InputState>,
+    eleven_key_env: Entity<InputState>,
+    eleven_voice: Entity<InputState>,
+    /// What those fields were last filled from (Jarvis's settings).
+    eleven_synced: Option<(vibe_client::jarvis::ElevenLabsSettings, String)>,
     _link: Task<()>,
     /// Redraws every second while a job runs (its elapsed time).
     _tick: Task<()>,
@@ -88,10 +95,10 @@ impl JarvisCenter {
         let (tx, rx) = async_channel::unbounded::<Incoming>();
         let (asks, asks_rx) = async_channel::unbounded::<Request>();
         rt.spawn(link_loop(endpoint, tx, asks_rx));
-        let link = cx.spawn(async move |this, cx| {
+        let link = cx.spawn_in(window, async move |this, cx| {
             while let Ok(msg) = rx.recv().await {
                 if this
-                    .update(cx, |this, cx| this.on_incoming(msg, cx))
+                    .update_in(cx, |this, window, cx| this.on_incoming(msg, window, cx))
                     .is_err()
                 {
                     return;
@@ -99,6 +106,16 @@ impl JarvisCenter {
             }
         });
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Ask Jarvis…"));
+        let mut field = |placeholder: &'static str, masked: bool| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(masked)
+            })
+        };
+        let eleven_key = field("sk_…  (stored in plain text)", true);
+        let eleven_key_env = field(concat!("default: ", "ELEVENLABS_API_KEY"), false);
+        let eleven_voice = field("or paste a voice id", false);
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.ask(window, cx);
@@ -132,6 +149,10 @@ impl JarvisCenter {
             asks,
             next_id: 0,
             expanded_jobs: HashSet::new(),
+            eleven_key,
+            eleven_key_env,
+            eleven_voice,
+            eleven_synced: None,
             _link: link,
             _tick: tick,
             _sub: sub,
@@ -155,7 +176,57 @@ impl JarvisCenter {
         self.state.as_ref()
     }
 
-    fn on_incoming(&mut self, msg: Incoming, cx: &mut Context<Self>) {
+    /// Fill the ElevenLabs fields from Jarvis's settings when those
+    /// changed (not while the user types: only on a change from Jarvis).
+    fn sync_eleven_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.state.as_ref().map(|s| &s.status.voice.settings) else {
+            return;
+        };
+        let voice = if logic::is_elevenlabs(s) {
+            s.voice.clone()
+        } else {
+            String::new()
+        };
+        let now = (s.elevenlabs.clone(), voice);
+        if self.eleven_synced.as_ref() == Some(&now) {
+            return;
+        }
+        let (e, voice) = &now;
+        let set = |f: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut Context<Self>| {
+            f.update(cx, |f, cx| f.set_value(v.to_string(), window, cx));
+        };
+        set(
+            &self.eleven_key,
+            e.api_key.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.eleven_key_env,
+            e.api_key_env.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(&self.eleven_voice, voice, window, cx);
+        self.eleven_synced = Some(now);
+    }
+
+    /// Send the ElevenLabs fields to Jarvis (the Voice tab's Save).
+    pub fn save_eleven(&mut self, cx: &mut Context<Self>) {
+        let Some(base) = self.state.as_ref().map(|s| s.status.voice.settings.clone()) else {
+            return;
+        };
+        let text = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        let settings = logic::with_elevenlabs(
+            &base,
+            &text(&self.eleven_key),
+            &text(&self.eleven_key_env),
+            &text(&self.eleven_voice),
+        );
+        self.set_voice(settings);
+    }
+
+    fn on_incoming(&mut self, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
             Incoming::Up => {
                 log::info!("jarvis: connected to the tray app");
@@ -181,6 +252,7 @@ impl JarvisCenter {
                 if !applied.changed {
                     return;
                 }
+                self.sync_eleven_fields(window, cx);
             }
         }
         cx.notify();
@@ -659,7 +731,15 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
         options.extend(v.voices.iter().map(|o| (o.id.clone(), o.label.clone())));
         menu(
             "jarvis-voice-voice",
-            logic::option_label(&v.voices, &s.voice, &default_voice),
+            logic::option_label(
+                &v.voices,
+                &s.voice,
+                if s.voice.is_empty() {
+                    &default_voice
+                } else {
+                    &s.voice
+                },
+            ),
             options,
             s.voice.clone(),
             std::rc::Rc::new(move |id| VoiceSettings {
@@ -719,6 +799,72 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
             )
             .into_any_element()
     };
+    let eleven = logic::is_elevenlabs(&s).then(|| {
+        let c = center.read(cx);
+        let weak = center.downgrade();
+        let model = {
+            let base = s.clone();
+            let options: Vec<(String, String)> = vibe_voice::elevenlabs::TTS_MODELS
+                .iter()
+                .map(|(id, label)| (id.to_string(), label.to_string()))
+                .collect();
+            let current = if s.elevenlabs.model.is_empty() {
+                vibe_voice::elevenlabs::DEFAULT_TTS_MODEL.to_string()
+            } else {
+                s.elevenlabs.model.clone()
+            };
+            let label = options
+                .iter()
+                .find(|(id, _)| *id == current)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| current.clone());
+            menu(
+                "jarvis-voice-eleven-model",
+                label,
+                options,
+                current,
+                std::rc::Rc::new(move |id| {
+                    let mut next = base.clone();
+                    next.elevenlabs.model = id;
+                    next
+                }),
+            )
+        };
+        v_flex()
+            .gap_2()
+            .child(row("Model", model))
+            .child(row(
+                "API key",
+                Input::new(&c.eleven_key).small().into_any_element(),
+            ))
+            .child(row(
+                "Key variable",
+                Input::new(&c.eleven_key_env).small().into_any_element(),
+            ))
+            .child(row(
+                "Voice id",
+                Input::new(&c.eleven_voice).small().into_any_element(),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("jarvis-voice-eleven-save")
+                            .small()
+                            .primary()
+                            .label("Save")
+                            .disabled(!on)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |c, cx| c.save_eleven(cx));
+                            }),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        "When ElevenLabs fails (bad key, no credit, no answer) \
+                                 Jarvis speaks with Kokoro and the Debug tab says why.",
+                    )),
+            )
+            .into_any_element()
+    });
     let note_color = if v.state == VoiceState::Broken {
         theme.warning
     } else {
@@ -734,6 +880,7 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
         .child(row("Talk out loud", toggle))
         .child(row("Engine", engine))
         .child(row("Voice", voice))
+        .children(eleven)
         .child(row("Speed", speed))
         .child(row("Output", device))
         .child(
