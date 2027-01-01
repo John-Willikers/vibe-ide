@@ -782,5 +782,28 @@ mod tests {
                 session_id: "s1".into()
             }]
         );
+        // A SessionDone notification linking the session: its turn is done.
+        let note = |kind| {
+            ServerMsg::NotificationPosted(Box::new(vibe_proto::Notification {
+                id: "n".into(),
+                at: 1,
+                host: "h".into(),
+                project_id: None,
+                kind,
+                title: "Dale".into(),
+                body: "Finished its turn".into(),
+                link: Some("vibe://session/s1".into()),
+                priority: vibe_proto::NotifyPriority::Normal,
+                read: false,
+            }))
+        };
+        assert_eq!(
+            signals_of("h", "H", &note(NotifyKind::SessionDone)),
+            [WorkSignal::Done {
+                host: "h".into(),
+                session_id: "s1".into()
+            }]
+        );
+        assert!(signals_of("h", "H", &note(NotifyKind::SessionInput)).is_empty());
     }
 }
