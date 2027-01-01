@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::hosts::{Backoff, HostPool, HostSource};
 use crate::hub::Hub;
 use crate::tray::Command;
 use crate::ui::{Speaker, ToastSpeaker, Ui};
@@ -22,6 +23,10 @@ pub struct Config {
     pub vibed: PathBuf,
     /// The GUI, started by "Open panel" when none runs.
     pub gui: Option<PathBuf>,
+    /// Which hosts to watch.
+    pub hosts: HostSource,
+    /// Reconnect delays.
+    pub backoff: Backoff,
 }
 
 impl Config {
@@ -39,6 +44,8 @@ impl Config {
             exe,
             vibed,
             gui,
+            hosts: HostSource::Saved(None),
+            backoff: Backoff::default(),
         }
     }
 }
@@ -47,6 +54,7 @@ impl Config {
 pub struct Jarvis {
     pub cfg: Config,
     pub hub: Arc<Hub>,
+    pub pool: Arc<HostPool>,
 }
 
 impl Jarvis {
@@ -57,7 +65,9 @@ impl Jarvis {
         let hub = Hub::new(ui, speaker);
         let listener = vibe_ipc::Listener::bind(&cfg.endpoint)
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.endpoint.display()))?;
-        let jarvis = Arc::new(Self { cfg, hub });
+        let pool = HostPool::new(Arc::clone(&hub), cfg.vibed.clone(), cfg.backoff);
+        pool.start(cfg.hosts.clone());
+        let jarvis = Arc::new(Self { cfg, hub, pool });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)

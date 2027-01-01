@@ -6,6 +6,8 @@
 //! - [`hub`]: the panel's state (conversation, debug log, status) and its
 //!   subscribers; [`ui`]: the [`ui::Ui`] and [`ui::Speaker`] extension
 //!   points (the tray, the voice of #207);
+//! - [`hosts`]: one connection per host, reconnecting with backoff;
+//!   [`snapshot`]: what each host pushed (sessions, events);
 //! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -14,10 +16,12 @@
 
 pub mod app;
 pub mod autostart;
+pub mod hosts;
 pub mod hub;
 pub mod instance;
 pub mod logging;
 pub mod server;
 pub mod settings;
+pub mod snapshot;
 pub mod tray;
 pub mod ui;
