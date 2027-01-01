@@ -128,7 +128,12 @@ pub async fn call(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Stri
             .filter(|v| !v.is_empty())
     };
     let text = match name {
-        LIST_HOSTS => Ok(list_hosts(pool)),
+        LIST_HOSTS => {
+            for slot in pool.hosts() {
+                pool.refresh(&slot).await;
+            }
+            Ok(list_hosts(pool))
+        }
         LIST_PROJECTS => list_projects(pool, s("host")).await,
         SESSION_STATUS => session_status(pool, s("host"), s("project")).await,
         READ_LAST_ANSWER => match s("session") {

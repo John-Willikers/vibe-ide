@@ -64,6 +64,8 @@ pub enum HostSource {
 pub const RELOAD_EVERY: Duration = Duration::from_secs(30);
 /// How long one request to a host may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a connected host's projects and sessions are listed again.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// Host events kept per host (newest last).
 pub const MAX_EVENTS: usize = 50;
 
@@ -446,14 +448,29 @@ impl HostPool {
 
     /// Take `events` until the connection ends; returns why it ended.
     async fn watch(&self, slot: &Slot, events: async_channel::Receiver<ClientEvent>) -> String {
-        while let Ok(ev) = events.recv().await {
-            match ev {
-                ClientEvent::Server(msg) => self.on_event(slot, msg),
-                ClientEvent::Pty { .. } => {}
-                ClientEvent::Disconnected => return "the connection closed".into(),
+        // Not everything is pushed (a project another client created):
+        // the lists are asked for again now and then.
+        let mut refresh = tokio::time::interval(REFRESH_EVERY);
+        refresh.tick().await;
+        loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Ok(ClientEvent::Server(msg)) => self.on_event(slot, msg),
+                    Ok(ClientEvent::Pty { .. }) => {}
+                    Ok(ClientEvent::Disconnected) | Err(_) => {
+                        return "the connection closed".into();
+                    }
+                },
+                _ = refresh.tick() => self.seed(slot).await,
             }
         }
-        "the connection closed".into()
+    }
+
+    /// Ask `slot` for its projects and sessions again.
+    pub async fn refresh(&self, slot: &Slot) {
+        if slot.client().is_some() {
+            self.seed(slot).await;
+        }
     }
 
     /// One pushed message (see [`crate::snapshot::apply`]).

@@ -63,6 +63,11 @@ impl Daemon {
                 Err(e) => panic!("bind: {e:#}"),
             }
         };
+        // Never the real ~/.claude.json or ~/.claude/projects.
+        let scratch = state.join("claude-scratch");
+        let server = server
+            .with_claude_config(None)
+            .with_transcript_root(Some(scratch));
         let task = tokio::spawn(async move {
             server
                 .run(async {
