@@ -13,6 +13,9 @@
 //!   in front of each question;
 //! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
+//! - [`escalate`]: the difficulty rubric and the `escalate` tool's
+//!   arguments;
+//!   [`jobs`]: the background Opus / Fable jobs it starts;
 //! - [`gists`]: the gist cards of sessions and Plan threads, written by
 //!   [`gist_writer`];
 //! - [`work`]: `find_work`, finding work by what it is about, and
@@ -28,11 +31,13 @@ pub mod autostart;
 pub mod brain;
 pub mod claude_check;
 pub mod context;
+pub mod escalate;
 pub mod gist_writer;
 pub mod gists;
 pub mod hosts;
 pub mod hub;
 pub mod instance;
+pub mod jobs;
 pub mod logging;
 pub mod mcp;
 pub mod server;

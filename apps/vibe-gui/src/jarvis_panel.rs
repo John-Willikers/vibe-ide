@@ -9,6 +9,7 @@
 //!
 //! The state itself is kept by [`crate::logic::jarvis`].
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ use crate::logic::jarvis::{self as logic, Tab};
 
 /// How often a lost (or absent) Jarvis is looked for again.
 const RETRY: Duration = Duration::from_secs(3);
+/// How often the Jobs tab redraws while a job runs.
+const JOB_TICK: Duration = Duration::from_secs(1);
 
 /// What the background link reports.
 enum Incoming {
@@ -56,7 +59,11 @@ pub struct JarvisCenter {
     input: Entity<InputState>,
     asks: async_channel::Sender<Request>,
     next_id: u64,
+    /// Jobs shown with their whole result (the others are clamped).
+    expanded_jobs: HashSet<String>,
     _link: Task<()>,
+    /// Redraws every second while a job runs (its elapsed time).
+    _tick: Task<()>,
     _sub: gpui::Subscription,
 }
 
@@ -93,6 +100,25 @@ impl JarvisCenter {
                 this.ask(window, cx);
             }
         });
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(JOB_TICK).await;
+                let alive = this.update(cx, |this, cx| {
+                    let running = this.state.as_ref().is_some_and(|s| {
+                        s.status
+                            .jobs
+                            .iter()
+                            .any(|j| j.state == vibe_client::jarvis::JobState::Running)
+                    });
+                    if running && this.tab == Tab::Jobs {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             connected: false,
             state: None,
@@ -101,9 +127,19 @@ impl JarvisCenter {
             input,
             asks,
             next_id: 0,
+            expanded_jobs: HashSet::new(),
             _link: link,
+            _tick: tick,
             _sub: sub,
         }
+    }
+
+    /// Show job `id`'s whole result, or clamp it again.
+    pub fn toggle_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_jobs.remove(id) {
+            self.expanded_jobs.insert(id.to_string());
+        }
+        cx.notify();
     }
 
     /// Jarvis runs and the panel has its state.
@@ -361,7 +397,7 @@ pub fn render_panel(
     for tab in Tab::ALL {
         let count = match tab {
             Tab::Held => Some(status.held.len()),
-            Tab::Jobs => Some(status.jobs.len()),
+            Tab::Jobs => Some(logic::jobs_active(status)),
             _ => None,
         };
         let label = match count {
@@ -388,19 +424,11 @@ pub fn render_panel(
             "Nothing held. Things Jarvis keeps for later (\"not right now\") show here.",
             cx,
         ),
-        Tab::Jobs => render_simple_list(
-            "jarvis-jobs",
-            state
-                .status
-                .jobs
-                .iter()
-                .map(|j| (0, format!("{} ({})", j.title, j.state))),
-            "No jobs running. Longer work Jarvis hands off shows here.",
-            cx,
-        ),
+        Tab::Jobs => render_jobs(center, state, &c.expanded_jobs, cx),
         Tab::Debug => render_debug(state, cx),
     };
-    let ask_row = (c.tab == Tab::Conversation).then(|| {
+    // On the Jobs tab too: that's where a "want it?" is answered.
+    let ask_row = matches!(c.tab, Tab::Conversation | Tab::Jobs).then(|| {
         let weak = weak.clone();
         h_flex()
             .gap_1()
@@ -536,6 +564,124 @@ fn render_simple_list(
     }
     div()
         .id(id)
+        .size_full()
+        .overflow_y_scroll()
+        .child(list)
+        .into_any_element()
+}
+
+/// The Jobs tab: newest first, each with its model, state and elapsed
+/// time, and its result (clamped; a click shows it whole).
+fn render_jobs(
+    center: &Entity<JarvisCenter>,
+    state: &PanelState,
+    expanded: &HashSet<String>,
+    cx: &App,
+) -> AnyElement {
+    use vibe_client::jarvis::JobState;
+    let theme = cx.theme();
+    let now = vibe_client::jarvis::now_ms();
+    let mut list = v_flex().gap_1();
+    let mut n = 0;
+    for (ix, j) in logic::jobs_newest_first(&state.status).enumerate() {
+        n += 1;
+        let open = expanded.contains(&j.id);
+        let state_color = match j.state {
+            JobState::Running => theme.primary,
+            JobState::Done => theme.success,
+            JobState::Failed => theme.danger,
+            JobState::Offered => theme.warning,
+            JobState::Declined => theme.muted_foreground,
+        };
+        let state_color = if j.awaiting_yes {
+            theme.warning
+        } else {
+            state_color
+        };
+        let weak = center.downgrade();
+        let id = j.id.clone();
+        let body: SharedString = logic::job_body(j).trim().to_string().into();
+        list = list.child(
+            v_flex()
+                .id(("jarvis-job", ix))
+                .gap_0p5()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme.secondary)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |c, cx| c.toggle_job(&id, cx));
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} · {}", j.tier, j.model)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(state_color)
+                                .child(logic::job_status_text(j, now)),
+                        )
+                        .when(j.started_ms > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(logic::clock(j.started_ms)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(j.title.clone()),
+                )
+                .when(!body.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(if j.state == JobState::Failed {
+                                theme.danger
+                            } else {
+                                theme.foreground.opacity(0.85)
+                            })
+                            .when(!open, |d| d.line_clamp(4))
+                            .child(body),
+                    )
+                })
+                .when(open && !j.reason.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Why: {}", j.reason)),
+                    )
+                }),
+        );
+    }
+    if n == 0 {
+        list = list.child(
+            div()
+                .px_2()
+                .py_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(
+                    "No jobs yet. Hard questions Jarvis hands to Opus (or, on your yes, Fable) \
+                     show here with their whole answer.",
+                ),
+        );
+    }
+    div()
+        .id("jarvis-jobs")
         .size_full()
         .overflow_y_scroll()
         .child(list)

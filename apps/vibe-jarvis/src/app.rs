@@ -92,6 +92,8 @@ pub struct Jarvis {
     pub brain: Arc<Brain>,
     /// The gist cards of every session and Plan thread.
     pub gists: Arc<crate::gists::GistStore>,
+    /// Background Opus / Fable jobs.
+    pub jobs: Arc<crate::jobs::Jobs>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -110,14 +112,30 @@ impl Jarvis {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
             Arc::new(move || {
-                crate::context::render(
+                let status = hub.status();
+                let text = crate::context::render(
                     &pool.hosts(),
-                    &hub.status().held,
+                    &status.held,
                     &crate::context::now_text(),
-                )
+                );
+                crate::jobs::with_jobs(text, &status.jobs)
             })
         };
-        let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), context);
+        let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
+        let jobs = {
+            let for_claude = Arc::clone(&brain);
+            let for_results = Arc::clone(&brain);
+            crate::jobs::Jobs::new(
+                crate::jobs::JobsConfig::from_brain(&cfg.brain),
+                Arc::clone(&hub),
+                Arc::new(move || for_claude.claude()),
+                context,
+                Arc::new(move |q: String| {
+                    let brain = Arc::clone(&for_results);
+                    Box::pin(async move { brain.ask(&q).await.map(|r| r.text) })
+                }),
+            )
+        };
         let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
         let jarvis = Arc::new(Self {
             cfg,
@@ -125,6 +143,7 @@ impl Jarvis {
             pool,
             brain,
             gists,
+            jobs,
             recheck: tokio::sync::Notify::new(),
         });
         let writer = {
@@ -225,20 +244,84 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
-        match self.brain.ask(text).await {
+        // The answer to "want it?" (a Fable offer, a retry): the app's
+        // own gate, the brain isn't asked.
+        if let Some(reply) = self.jobs.answer(text) {
+            self.hub.jarvis_said(&reply);
+            return (reply, false);
+        }
+        // "Think hard on this" / "bring out Fable": the user picked the
+        // tier; the brain isn't asked (Fable is still only offered).
+        if let Some(o) = crate::escalate::override_of(text) {
+            let reply = self.escalate_override(o);
+            self.hub.jarvis_said(&reply);
+            return (reply, false);
+        }
+        self.jobs.take_turn_lines();
+        let answer = self.brain.ask(text).await;
+        // What an escalation made during the turn has to say, whatever
+        // the brain's own words.
+        let lines = self.jobs.take_turn_lines();
+        match answer {
             Ok(reply) => {
-                let text = if reply.text.is_empty() {
+                let text = if reply.text.is_empty() && lines.is_empty() {
                     "I came up blank on that one, boss.".to_string()
                 } else {
-                    reply.text
+                    crate::jobs::with_lines(&reply.text, &lines)
                 };
                 self.hub.jarvis_said(&text);
                 (text, false)
             }
             Err(msg) => {
+                let msg = crate::jobs::with_lines(&msg, &lines);
                 self.hub.jarvis_said(&msg);
                 (msg, true)
             }
+        }
+    }
+
+    /// An override phrase: escalate its request (or, with just the
+    /// phrase, the question before) to the tier asked for.
+    fn escalate_override(&self, o: crate::escalate::Override) -> String {
+        let request = if o.request.is_empty() {
+            // The newest user line is this one; "this" is the one before.
+            self.hub
+                .panel()
+                .conversation
+                .iter()
+                .rev()
+                .filter(|c| c.who == vibe_client::jarvis::Who::User)
+                .nth(1)
+                .map(|c| c.text.trim().to_string())
+                .filter(|t| crate::escalate::override_of(t).is_none() && !t.is_empty())
+        } else {
+            Some(o.request.clone())
+        };
+        self.hub.debug(
+            DebugKind::Heard,
+            &format!("override: \"{}\" → {}", o.phrase, o.tier.name()),
+            request.as_deref().unwrap_or("(no request)"),
+        );
+        let Some(request) = request else {
+            return format!(
+                "{} on what, boss? Say the question with it.",
+                match o.tier {
+                    crate::escalate::Tier::Fable => "Fable",
+                    _ => "Think hard",
+                }
+            );
+        };
+        self.jobs.take_turn_lines();
+        let said = self.jobs.escalate(crate::escalate::EscalateArgs {
+            request,
+            tier: o.tier,
+            reason: format!("the user said \"{}\"", o.phrase),
+        });
+        let lines = self.jobs.take_turn_lines();
+        if lines.is_empty() {
+            said
+        } else {
+            lines.join(" ")
         }
     }
 
@@ -251,9 +334,12 @@ impl Jarvis {
             args.to_string()
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
-        let result = match crate::work::call(&self.pool, &self.gists, name, args).await {
-            Some(r) => r.map(|(text, _)| crate::hub::clip(&text, crate::tools::MAX_RESULT)),
-            None => crate::tools::call(&self.pool, name, args).await,
+        let result = if name == crate::escalate::ESCALATE {
+            crate::escalate::parse_args(args).map(|a| self.jobs.escalate(a))
+        } else if let Some(r) = crate::work::call(&self.pool, &self.gists, name, args).await {
+            r.map(|(text, _)| crate::hub::clip(&text, crate::tools::MAX_RESULT))
+        } else {
+            crate::tools::call(&self.pool, name, args).await
         };
         let (text, is_error) = match result {
             Ok(t) => (t, false),

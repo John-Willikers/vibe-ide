@@ -106,6 +106,14 @@ pub fn registry() -> Vec<ToolSpec> {
             }),
             read_only: true,
         },
+        ToolSpec {
+            name: crate::escalate::ESCALATE,
+            description: crate::escalate::DESCRIPTION,
+            schema: crate::escalate::schema(),
+            // It changes nothing on any host; Fable has its own yes-gate
+            // in the app (crate::jobs).
+            read_only: true,
+        },
     ];
     // Finding work by what it is about, transcripts, sub-agents (#209).
     tools.extend(crate::work::specs());
@@ -115,6 +123,20 @@ pub fn registry() -> Vec<ToolSpec> {
 /// The names of every tool (for `--allowedTools`).
 pub fn names() -> Vec<String> {
     registry().iter().map(|t| t.name.to_string()).collect()
+}
+
+/// The tools a background job gets: all but `escalate` (a job doesn't
+/// hand itself on).
+pub fn job_registry() -> Vec<ToolSpec> {
+    registry()
+        .into_iter()
+        .filter(|t| t.name != crate::escalate::ESCALATE)
+        .collect()
+}
+
+/// [`job_registry`]'s names.
+pub fn job_names() -> Vec<String> {
+    job_registry().iter().map(|t| t.name.to_string()).collect()
 }
 
 /// Longest tool result (Claude's context is precious).
@@ -144,6 +166,7 @@ pub async fn call(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Stri
             None => Err("session is required: a session id or title.".into()),
         },
         HOST_LOAD => host_load(pool, s("host")).await,
+        crate::escalate::ESCALATE => Err("escalate is handled by the app, not here.".into()),
         other => Err(format!("unknown tool {other:?}")),
     }?;
     Ok(crate::hub::clip(&text, MAX_RESULT))
@@ -636,10 +659,15 @@ mod tests {
                 SESSION_STATUS,
                 READ_LAST_ANSWER,
                 HOST_LOAD,
+                crate::escalate::ESCALATE,
                 crate::work::FIND_WORK,
                 crate::transcripts::SEARCH_TRANSCRIPTS,
             ]
         );
+        // Jobs get every tool but escalate.
+        let mut no_escalate = names();
+        no_escalate.retain(|n| n != crate::escalate::ESCALATE);
+        assert_eq!(job_names(), no_escalate);
         for t in &tools {
             assert!(t.read_only, "{}", t.name);
             let l = t.listing();
