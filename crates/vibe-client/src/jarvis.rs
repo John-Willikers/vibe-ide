@@ -71,6 +71,11 @@ pub enum Request {
     /// Ask the GUIs watching to show the Jarvis panel (the tray's "Open
     /// panel", a second copy of the app being started).
     ShowPanel,
+    /// Change how Jarvis talks (the panel's Voice tab); kept in his
+    /// settings. The change shows in [`Status::voice`].
+    SetVoice { settings: VoiceSettings },
+    /// Stop talking now, dropping what is queued.
+    StopSpeaking,
 }
 
 /// What the app sends.
@@ -136,6 +141,47 @@ pub struct Status {
     pub held: Vec<HeldItem>,
     /// Background jobs (filled by #212).
     pub jobs: Vec<JobView>,
+    /// The voice: its state and settings, and the choices for them.
+    pub voice: VoiceView,
+}
+
+/// The voice, for the panel.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceView {
+    pub state: VoiceState,
+    /// Why it can't speak, or the model download's progress.
+    pub detail: String,
+    pub settings: VoiceSettings,
+    /// The engines to pick from.
+    pub engines: Vec<VoiceOption>,
+    /// The picked engine's voices (its default first).
+    pub voices: Vec<VoiceOption>,
+    /// The output devices' names.
+    pub devices: Vec<String>,
+}
+
+/// One choice in a list: its id and what to show.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    /// No voice: answers are toasts (turned off, or no voice in this build).
+    #[default]
+    Off,
+    Ready,
+    Speaking,
+    /// The voice model is being downloaded (answers are toasts meanwhile).
+    Downloading,
+    /// It can't speak (model missing, audio device gone): answers are
+    /// toasts; [`VoiceView::detail`] says why.
+    Broken,
 }
 
 /// One host's connection.
