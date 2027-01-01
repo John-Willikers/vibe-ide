@@ -300,6 +300,9 @@ pub fn brief(item: &Item) -> String {
 pub struct Env {
     /// He's talking, thinking over a question or hearing one: not now.
     pub busy: bool,
+    /// People are talking (the ears heard a voice just now): wait for a
+    /// gap.
+    pub voices: bool,
 }
 
 /// What to do now ([`Desk::step`]).
@@ -309,6 +312,23 @@ pub enum Action {
     Idle,
     /// Say this item (taken from the queue).
     Say(Item),
+    /// Chime softly: something's waiting and the talk drags on.
+    Chime,
+}
+
+/// How long the [`Desk`] waits, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// People talking this long without a gap: one chime.
+    pub patience_ms: u64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            patience_ms: 20_000,
+        }
+    }
 }
 
 /// The announcer's state: the queue and what was said last. Pure: the
@@ -317,11 +337,23 @@ pub enum Action {
 #[derive(Debug, Default)]
 pub struct Desk {
     pub queue: Queue,
+    pub timing: Timing,
     /// The last item said, and when.
     last: Option<(Item, u64)>,
+    /// Waiting for a gap in the talk since (Unix ms).
+    waiting_since: Option<u64>,
+    /// Chimed during this wait.
+    chimed: bool,
 }
 
 impl Desk {
+    pub fn new(timing: Timing) -> Self {
+        Self {
+            timing,
+            ..Default::default()
+        }
+    }
+
     pub fn push(&mut self, item: Item) -> u64 {
         self.queue.push(item)
     }
@@ -331,15 +363,36 @@ impl Desk {
         self.last.as_ref()
     }
 
+    /// Waiting for a gap in the talk (since, Unix ms).
+    pub fn waiting_for_gap(&self) -> Option<u64> {
+        self.waiting_since
+    }
+
     /// What to do at `now` in `env`: one item at a time, never over
-    /// himself.
+    /// himself, and not over people talking: he waits for a gap, and
+    /// chimes once when it drags on past [`Timing::patience_ms`].
     pub fn step(&mut self, now: u64, env: Env) -> Action {
-        if self.queue.is_empty() || env.busy {
+        if self.queue.is_empty() {
+            self.waiting_since = None;
+            self.chimed = false;
+            return Action::Idle;
+        }
+        if env.busy {
+            return Action::Idle;
+        }
+        if env.voices {
+            let since = *self.waiting_since.get_or_insert(now);
+            if !self.chimed && now.saturating_sub(since) >= self.timing.patience_ms {
+                self.chimed = true;
+                return Action::Chime;
+            }
             return Action::Idle;
         }
         let Some(item) = self.queue.pop() else {
             return Action::Idle;
         };
+        self.waiting_since = None;
+        self.chimed = false;
         self.last = Some((item.clone(), now));
         Action::Say(item)
     }
@@ -350,12 +403,17 @@ impl Desk {
 pub struct AnnounceConfig {
     /// How often the moment is looked at again (is he still talking?).
     pub poll: std::time::Duration,
+    /// A voice heard this recently means people are talking.
+    pub gap: std::time::Duration,
+    pub timing: Timing,
 }
 
 impl Default for AnnounceConfig {
     fn default() -> Self {
         Self {
             poll: std::time::Duration::from_millis(300),
+            gap: std::time::Duration::from_millis(1500),
+            timing: Timing::default(),
         }
     }
 }
@@ -370,8 +428,8 @@ pub struct Announcer {
 impl Announcer {
     pub fn new(cfg: AnnounceConfig) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
+            desk: std::sync::Mutex::new(Desk::new(cfg.timing)),
             cfg,
-            desk: std::sync::Mutex::new(Desk::default()),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -444,7 +502,11 @@ impl crate::app::Jarvis {
         let busy = self.hub.is_speaking()
             || status.brain.state == vibe_client::jarvis::BrainState::Thinking
             || status.ears.state == vibe_client::jarvis::EarsState::Hearing;
-        Env { busy }
+        let voices = self
+            .ears
+            .as_ref()
+            .is_some_and(|e| e.voice_active(self.announcer.cfg.gap));
+        Env { busy, voices }
     }
 
     /// Step the desk and do what it says.
@@ -457,6 +519,15 @@ impl crate::app::Jarvis {
                 .step(vibe_client::jarvis::now_ms(), env);
             match action {
                 Action::Idle => return,
+                Action::Chime => {
+                    self.hub.debug(
+                        vibe_client::jarvis::DebugKind::Event,
+                        "chimed: something's waiting and people keep talking",
+                        "",
+                    );
+                    self.hub.chime();
+                    return;
+                }
                 Action::Say(item) => {
                     if !self.still_worth_it(&item) {
                         self.hub.debug(
@@ -617,6 +688,52 @@ mod tests {
         q.put_back(first);
         assert_eq!(q.len(), 1);
         assert_eq!(q.peek().unwrap().repeats, 1);
+    }
+
+    const QUIET: Env = Env {
+        busy: false,
+        voices: false,
+    };
+    const TALK: Env = Env {
+        busy: false,
+        voices: true,
+    };
+
+    fn said(a: Action) -> String {
+        match a {
+            Action::Say(i) => i.subject,
+            other => panic!("expected an item, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn he_waits_for_a_gap_and_chimes_once_when_it_drags_on() {
+        let mut d = Desk::new(Timing {
+            patience_ms: 20_000,
+        });
+        assert_eq!(d.step(0, QUIET), Action::Idle);
+        d.push(item(Kind::Done, "s1", 0));
+        // Never over himself.
+        let busy = Env {
+            busy: true,
+            voices: false,
+        };
+        assert_eq!(d.step(0, busy), Action::Idle);
+        // People talking: he waits...
+        assert_eq!(d.step(1_000, TALK), Action::Idle);
+        assert_eq!(d.step(20_000, TALK), Action::Idle);
+        // ...chimes once when it drags on...
+        assert_eq!(d.step(21_000, TALK), Action::Chime);
+        assert_eq!(d.step(40_000, TALK), Action::Idle);
+        assert_eq!(d.step(90_000, TALK), Action::Idle);
+        // ...and speaks in the gap.
+        assert_eq!(said(d.step(91_000, QUIET)), "s1");
+        // A new wait can chime again.
+        d.push(item(Kind::Done, "s2", 0));
+        assert_eq!(d.step(100_000, TALK), Action::Idle);
+        assert_eq!(d.step(120_000, TALK), Action::Chime);
+        assert_eq!(said(d.step(120_500, QUIET)), "s2");
+        assert_eq!(d.last().unwrap().1, 120_500);
     }
 
     #[test]

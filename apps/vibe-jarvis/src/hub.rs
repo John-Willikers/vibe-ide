@@ -143,6 +143,12 @@ impl Hub {
         self.speaker.stop();
     }
 
+    /// A soft chime (a reminder, "I've got something").
+    pub fn chime(&self) {
+        log::info!("chime");
+        self.speaker.chime();
+    }
+
     /// Talking right now.
     pub fn is_speaking(&self) -> bool {
         self.speaker.is_speaking()
