@@ -195,6 +195,15 @@ impl Jarvis {
             return;
         }
         self.set_ears_state(EarsState::Starting, "");
+        // A listener still stopping (turned off and on again) goes first.
+        let old = Arc::clone(&ears);
+        let _ = tokio::task::spawn_blocking(move || old.shut_down()).await;
+        ears.control.stop.store(false, Ordering::SeqCst);
+        // The microphones to pick from (the panel's Ears tab).
+        if let Ok(Ok(devices)) = tokio::task::spawn_blocking(vibe_voice::list_input_devices).await {
+            let names: Vec<String> = devices.into_iter().map(|d| d.name).collect();
+            self.hub.update_status(|s| s.ears.devices = names);
+        }
         let engines = Arc::clone(&ears.setup.engines);
         let hub = Arc::clone(&self.hub);
         let prepared = tokio::task::spawn_blocking(move || {
@@ -496,7 +505,7 @@ impl Jarvis {
     }
 
     /// A request about the ears (the panel, the tray).
-    pub fn ears_request(&self, req: vibe_client::jarvis::Request) {
+    pub fn ears_request(self: &Arc<Self>, req: vibe_client::jarvis::Request) {
         use vibe_client::jarvis::Request;
         let Some(ears) = &self.ears else {
             log::info!("ears: {req:?} (no ears in this build)");
@@ -610,17 +619,18 @@ impl Jarvis {
     }
 
     /// Change how Jarvis listens, and keep it.
-    pub fn set_ears(&self, settings: EarsSettings) {
-        let Some(ears) = &self.ears else {
+    pub fn set_ears(self: &Arc<Self>, settings: EarsSettings) {
+        let Some(ears) = self.ears.clone() else {
             return;
         };
+        let was = ears.settings();
         log::info!("ears: settings now {settings:?}");
         if let Err(e) = hotkey_of(&settings) {
             self.hub
                 .notice(&format!("That hotkey won't do, boss: {e}."));
             return;
         }
-        if settings.hotkey != ears.settings().hotkey {
+        if settings.hotkey != was.hotkey || settings.enabled != was.enabled {
             self.hub.ui().hotkey(&hotkey_spec(&settings));
         }
         *ears
@@ -637,7 +647,26 @@ impl Jarvis {
                 log::warn!("saving {}: {e}", path.display());
             }
         }
+        let enabled = settings.enabled;
         self.hub.update_status(|s| s.ears.settings = settings);
+        // Turned off: stop the listening thread (and let the microphone
+        // go); on again: start it.
+        match (was.enabled, enabled) {
+            (true, false) => {
+                ears.control.stop.store(true, Ordering::SeqCst);
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    let e = Arc::clone(&ears);
+                    let _ = tokio::task::spawn_blocking(move || e.shut_down()).await;
+                    me.set_ears_state(EarsState::Off, "");
+                    me.hub.debug(DebugKind::Ears, "the ears are off", "");
+                });
+            }
+            (false, true) => {
+                tokio::spawn(Arc::clone(self).run_ears());
+            }
+            _ => {}
+        }
     }
 
     /// Mute the wake word for `minutes` (0: unmute).

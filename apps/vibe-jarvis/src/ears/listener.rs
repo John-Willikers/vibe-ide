@@ -26,6 +26,10 @@ pub type SpeakingFn = Arc<dyn Fn() -> bool + Send + Sync>;
 /// question he asked); then it opens anyway.
 const SPEECH_GRACE: Duration = Duration::from_millis(500);
 
+/// A microphone lost this long is tried every [`LONG_GONE_RETRY`].
+const LONG_GONE: Duration = Duration::from_secs(60);
+const LONG_GONE_RETRY: Duration = Duration::from_secs(10);
+
 /// Barge-in's voice threshold, as a share of the usual one.
 const BARGE_FACTOR: f32 = 0.8;
 /// Audio checked for a barge-in's voice.
@@ -272,6 +276,8 @@ pub struct Listener {
     wake: Box<dyn Wake>,
     mic: Option<Mic>,
     next_try: Instant,
+    /// Since when the microphone is lost.
+    lost_since: Option<Instant>,
     state: EarsState,
     vad: Vad,
     /// The newest frames' voice activity, oldest first.
@@ -302,6 +308,7 @@ impl Listener {
             wake,
             mic: None,
             next_try: Instant::now(),
+            lost_since: None,
             state: EarsState::Starting,
             vad: Vad::default(),
             voiced: std::collections::VecDeque::with_capacity(VOICED_KEPT),
@@ -356,7 +363,15 @@ impl Listener {
             if Instant::now() < self.next_try {
                 return Vec::new();
             }
-            self.next_try = Instant::now() + self.cfg.mic_retry;
+            // Lost for a while (no microphone on this machine): try less
+            // often.
+            let long_gone = self.lost_since.is_some_and(|t| t.elapsed() >= LONG_GONE);
+            self.next_try = Instant::now()
+                + if long_gone {
+                    self.cfg.mic_retry.max(LONG_GONE_RETRY)
+                } else {
+                    self.cfg.mic_retry
+                };
             let source = (self.mic_fn)(&device);
             match Recorder::start_with_source(source, Duration::from_secs(60)) {
                 Ok(rec) => {
@@ -411,6 +426,7 @@ impl Listener {
             && !samples.is_empty()
         {
             self.debug("the microphone is back", "");
+            self.lost_since = None;
             self.set_state(EarsState::Listening, "");
         }
         samples
@@ -418,6 +434,7 @@ impl Listener {
 
     /// The microphone is gone (unplugged, taken, muted): say so once.
     fn lost(&mut self, why: &str) {
+        self.lost_since.get_or_insert_with(Instant::now);
         if self.state != EarsState::MicLost {
             log::warn!("ears: lost the microphone: {why}");
             self.debug("lost the microphone", why);

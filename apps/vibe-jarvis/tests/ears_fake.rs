@@ -224,3 +224,37 @@ async fn quiet_and_dismiss_and_barge_in() {
     r.wait_log("barge-in ignored").await;
     assert!(r.jarvis.hub.is_speaking());
 }
+
+#[tokio::test]
+async fn the_ears_turn_off_and_on_from_the_panel() {
+    let (r, e) = fake_rig(false).await;
+    let state = |r: &Rig| r.jarvis.hub.status().ears.state;
+    let mut settings = r.jarvis.hub.status().ears.settings;
+    settings.enabled = false;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars {
+            settings: settings.clone(),
+        });
+    r.wait("the ears off", || {
+        state(&r) == vibe_client::jarvis::EarsState::Off
+    })
+    .await;
+    // Off: nothing is heard.
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(answers(&r), 0);
+    // On again: a new listener, a fresh microphone.
+    let opens = r.mic.opens.load(std::sync::atomic::Ordering::SeqCst);
+    settings.enabled = true;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars { settings });
+    r.wait("the ears on", || {
+        state(&r) == vibe_client::jarvis::EarsState::Listening
+    })
+    .await;
+    assert!(r.mic.opens.load(std::sync::atomic::Ordering::SeqCst) > opens);
+    r.wait_idle().await;
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+}
