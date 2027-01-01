@@ -252,12 +252,48 @@ pub struct HeldItem {
     pub text: String,
 }
 
+/// A background job: a hard request handed to a bigger model (Opus at
+/// once, Fable only after the user's yes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JobView {
     pub id: String,
+    /// The request, shortened.
     pub title: String,
-    pub state: String,
+    pub state: JobState,
+    /// "Opus", "Fable".
+    pub tier: String,
+    /// The model it runs on (`claude-opus-5-5`...).
+    pub model: String,
+    /// The request in full.
+    pub request: String,
+    /// Why it was escalated.
+    pub reason: String,
+    /// Unix milliseconds the last run started; 0 while only offered.
+    pub started_ms: u64,
+    /// Unix milliseconds the last run ended; 0 while running.
+    pub finished_ms: u64,
+    /// The whole answer (done).
+    pub result: String,
+    /// Why it failed (failed).
+    pub error: String,
+    /// Runs so far (a retry adds one).
+    pub attempts: u32,
+    /// Waiting for the user's yes: to start (offered) or to retry (failed).
+    pub awaiting_yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// Offered (Fable), waiting for a yes.
+    #[default]
+    Offered,
+    Running,
+    Done,
+    Failed,
+    /// Offered, and the user said no (or moved on).
+    Declined,
 }
 
 /// Who said a conversation line.

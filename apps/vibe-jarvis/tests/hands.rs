@@ -211,3 +211,71 @@ async fn a_project_on_two_hosts_gets_which_host() {
         "{c}"
     );
 }
+
+/// A Fable offer and a "do it" read-back never take each other's answer:
+/// the answer is about the newer question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fable_offer_and_a_read_back_keep_their_own_answers() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, _daemons, server, _pc) = two_hosts(tmp.path()).await;
+    server
+        .request(ClientMsg::CreateProject {
+            name: "vibe-ide".into(),
+        })
+        .await
+        .unwrap();
+    ask_ok(
+        &jarvis,
+        r#"start one || tool start_session {"project": "vibe-ide", "prompt": "fix the tray icon"}"#,
+    )
+    .await;
+    let sid = sessions_of(&server, "vibe-ide").await.remove(0);
+    let wt = server.lock().sessions[&sid].worktree_path.clone();
+    std::fs::write(std::path::Path::new(&wt).join("tray.txt"), "fixed\n").unwrap();
+    let fable = format!(
+        "tool escalate {}",
+        serde_json::json!({"request": "audit the whole codebase", "tier": "fable", "reason": "huge"})
+    );
+
+    // Offer, then "merge the tray one": the offer lapses (the user moved
+    // on), the merge is read back, and "do it" merges; Fable never runs.
+    let a = ask_ok(&jarvis, &fable).await;
+    assert!(a.contains(vibe_jarvis::jobs::FABLE_ASK), "{a}");
+    let a = ask_ok(
+        &jarvis,
+        &format!(
+            r#"merge the tray one || tool merge {{"session": "{}"}}"#,
+            &sid[..8]
+        ),
+    )
+    .await;
+    assert!(a.starts_with("merge said: NOT DONE YET"), "{a}");
+    let a = ask_ok(&jarvis, r#"do it || tool confirm {"id": "c1"}"#).await;
+    assert!(a.starts_with("confirm said: Merged"), "{a}");
+    assert_ne!(
+        jarvis.jobs.get("j1").unwrap().state,
+        vibe_client::jarvis::JobState::Running
+    );
+
+    // A read-back waiting, then a newer Fable offer: "do it" answers the
+    // offer (it starts Fable), and the read-back isn't confirmed by it.
+    let a = ask_ok(
+        &jarvis,
+        &format!(
+            r#"end it || tool end_session {{"session": "{}"}}"#,
+            &sid[..8]
+        ),
+    )
+    .await;
+    assert!(a.starts_with("end_session said: NOT DONE YET"), "{a}");
+    ask_ok(&jarvis, &fable).await;
+    let a = ask_ok(&jarvis, "do it").await;
+    assert_eq!(a, "Fable it is, boss. I'll tell you when it's done.");
+    assert!(
+        server.lock().sessions.contains_key(&sid),
+        "ended on a Fable yes"
+    );
+    let log = actions_logged(&jarvis);
+    assert!(!log.iter().any(|t| t == "end_session: done"), "{log:?}");
+}

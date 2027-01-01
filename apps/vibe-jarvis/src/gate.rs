@@ -213,6 +213,18 @@ impl Gate {
         Ok(p)
     }
 
+    /// When the newest read-back still waiting was made (the app weighs
+    /// it against a Fable offer's yes question: the answer is about the
+    /// newer one).
+    pub fn latest_hold(&self) -> Option<Instant> {
+        self.lock()
+            .pending
+            .values()
+            .filter(|p| p.at.elapsed() < CONFIRM_TTL)
+            .map(|p| p.at)
+            .max()
+    }
+
     /// The calls waiting for "do it".
     pub fn pending(&self) -> Vec<Pending> {
         self.lock().pending.values().cloned().collect()

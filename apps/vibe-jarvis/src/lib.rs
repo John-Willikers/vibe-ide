@@ -13,11 +13,13 @@
 //!   in front of each question;
 //! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
+//! - [`escalate`]: the difficulty rubric and the `escalate` tool's
+//!   arguments;
+//!   [`jobs`]: the background Opus / Fable jobs it starts;
 //! - [`tools`]: the tool registry and the read-only tools; [`actions`]:
 //!   the write tools, behind [`gate`]'s "do it"; [`projects`]: which
-//!   host a project is on; [`mcp`]:
-//!   the `vibe-jarvis mcp` server Claude starts, which calls them over the
-//!   pipe;
+//!   host a project is on; [`mcp`]: the `vibe-jarvis mcp` server Claude
+//!   starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
@@ -28,10 +30,12 @@ pub mod autostart;
 pub mod brain;
 pub mod claude_check;
 pub mod context;
+pub mod escalate;
 pub mod gate;
 pub mod hosts;
 pub mod hub;
 pub mod instance;
+pub mod jobs;
 pub mod logging;
 pub mod mcp;
 pub mod projects;

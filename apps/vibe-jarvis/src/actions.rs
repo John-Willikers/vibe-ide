@@ -231,32 +231,18 @@ pub fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// `answer` as a yes or no (to a permission prompt), if it is one.
+/// `answer` as a yes or no (to a permission prompt), if it is one: the
+/// same yes and no as the Fable offer's ([`crate::escalate::is_yes`] /
+/// [`crate::escalate::is_no`]), plus "allow" / "approve" and "deny" /
+/// "reject", a permission prompt's own words.
 pub fn yes_or_no(answer: &str) -> Option<bool> {
-    let words = words(answer);
-    let has = |w: &[&str]| words.iter().any(|x| w.contains(&x.as_str()));
-    let no = has(&[
-        "no", "nope", "deny", "denied", "dont", "reject", "stop", "cancel", "never",
-    ]);
-    let yes = has(&[
-        "yes",
-        "yeah",
-        "yep",
-        "yup",
-        "sure",
-        "ok",
-        "okay",
-        "allow",
-        "approve",
-        "go",
-        "do",
-        "fine",
-        "affirmative",
-    ]);
-    match (yes, no) {
-        (_, true) => Some(false),
-        (true, false) => Some(true),
-        _ => None,
+    let first = words(answer).into_iter().next().unwrap_or_default();
+    if crate::escalate::is_no(answer) || matches!(first.as_str(), "deny" | "reject" | "block") {
+        Some(false)
+    } else if crate::escalate::is_yes(answer) || matches!(first.as_str(), "allow" | "approve") {
+        Some(true)
+    } else {
+        None
     }
 }
 
