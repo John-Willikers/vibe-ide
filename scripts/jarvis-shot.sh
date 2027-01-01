@@ -3,14 +3,18 @@
 # the Jarvis tray app headless with the fake claude
 # (apps/vibe-jarvis/tests/fake-claude-jarvis.py, which really calls the
 # vibe-jarvis MCP tools), two typed questions, then the GUI with the panel
-# open on its Conversation and Debug log tabs, and "Open panel" from a
-# second vibe-jarvis.
+# open on its Conversation, Voice and Debug log tabs, and "Open panel"
+# from a second vibe-jarvis. The voice is the real Kokoro engine (from your
+# voice models folder: downloaded there once if missing); with no sound
+# card the panel shows it can't speak and answers are toasts.
 #
 # usage: scripts/jarvis-shot.sh [OUT_DIR]     (default: ./shots/jarvis)
 #
 # Env: JARVIS_SHOT_WAIT (seconds per step, default 2),
 #      JARVIS_SHOT_KEEP=1 keeps the temp dir (logs, gui.json),
-#      JARVIS_SHOT_BUTTON_X: the Jarvis button's x (default 1466).
+#      JARVIS_SHOT_BUTTON_X: the Jarvis button's x (default 1466),
+#      JARVIS_SHOT_TABS_Y: the panel tabs' y (default 205),
+#      VIBE_MODELS_DIR: the voice models folder.
 set -euo pipefail
 export VIBED_UPDATES=off
 
@@ -31,6 +35,8 @@ echo "jarvis-shot: building vibed, vibe-jarvis, vibe-gui"
 BIN="$ROOT/target/debug"
 
 TMP=$(mktemp -d /tmp/vjs.XXXXXX)
+# The voice models stay where they are (not re-downloaded into $TMP).
+export VIBE_MODELS_DIR="${VIBE_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/vibe-ide/models}"
 export HOME="$TMP/home"
 STATE="$HOME/.vibe"
 PROJECTS="$HOME/vibed"
@@ -126,14 +132,18 @@ xdotool type --delay 30 "how loaded is it?"
 xdotool key Return
 sleep "$WAIT"
 shot 03-asked-from-the-panel.png
-click "${JARVIS_SHOT_DEBUG_X:-1309}" 159   # the Debug log tab
+TABS_Y=${JARVIS_SHOT_TABS_Y:-205}
+click "${JARVIS_SHOT_VOICE_X:-1295}" "$TABS_Y"   # the Voice tab
 sleep 1
-shot 04-debug-log.png
+shot 04-voice.png
+click "${JARVIS_SHOT_DEBUG_X:-1350}" "$TABS_Y"   # the Debug log tab
+sleep 1
+shot 05-debug-log.png
 click "$BUTTON_X" 21              # close
 sleep 1
 # A second Jarvis asks the first to show the panel.
 "$BIN/vibe-jarvis" >/dev/null 2>&1 </dev/null || true
 sleep "$WAIT"
-shot 05-open-panel-from-the-tray.png
+shot 06-open-panel-from-the-tray.png
 echo "jarvis-shot: jarvis log tail:"
 tail -20 "$TMP/jarvis.log"

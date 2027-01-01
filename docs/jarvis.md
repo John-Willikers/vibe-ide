@@ -3,14 +3,15 @@
 Jarvis is a tray app that keeps a connection to every Vibe IDE host you
 use (the hosts on the GUI's Connect screen) and answers questions about
 what's going on there. It reads only (#206): it can't start,
-stop or change anything, and it has no voice yet (answers are toasts and
-lines in the GUI's Jarvis panel).
+stop or change anything. It answers out loud (#207) with the full text in
+the GUI's Jarvis panel; when it can't talk, answers are toasts.
 
 ## How it fits together
 
 - `apps/vibe-jarvis`: the tray app. On Windows a notification-area icon
   (green: all good, amber: a host is down, red: the brain is down) with a
-  menu: Ask Jarvis…, Open panel, Install Claude Code… (only while it's
+  menu: Ask Jarvis…, Open panel, Stop talking (while he talks), why he
+  can't talk (when he can't), Install Claude Code… (only while it's
   missing), Start with Windows, Quit. Left click opens the Ask box. Off
   Windows it runs headless (`vibe-jarvis`, Ctrl-C to quit).
 - Hosts: read from the GUI's `gui.json` (re-read every 30 s): "This
@@ -45,15 +46,41 @@ lines in the GUI's Jarvis panel).
   offers Fable. The brain itself stays on Sonnet. Jobs run in
   `…\jarvis\jobs` and show in the panel's Jobs tab (model, state,
   elapsed, the whole result on click).
+- The voice (#207): `src/voice/`. A `TtsEngine` (text in, mono PCM out,
+  `stop()`) per engine id, in a registry; the one picked in the settings
+  speaks, and if it fails before any audio came out the local engine
+  (`kokoro`) speaks instead, logged in the Debug log only. The `Speaker`
+  queues utterances and plays them one at a time on the output device
+  picked (cpal); Stop talking (tray, panel) cuts the current one and drops
+  the queue. Kokoro runs through sherpa-onnx's offline TTS, loaded at
+  runtime from the same `sherpa-onnx-c-api` / `onnxruntime` libraries as
+  live dictation (`crates/vibe-voice/src/tts.rs`); its model (Kokoro
+  82M v0.19 int8, English, 11 voices, plus the US lexicon: about 105 MB)
+  is downloaded once at start into the voice models folder
+  (`…\Vibe IDE\models\tts-kokoro-int8-en-v0_19`). The default voice is
+  `bm_george` (a British man). When nothing can speak (the model missing,
+  no audio device), answers go to toasts and the panel, he says so once,
+  and the tray tooltip and menu show why.
+- Report styles: each question carries a `<style>` tag picked from what
+  you said (`src/style.rs`): the brief (the default: decisions, what needs
+  you, costs, risks, what's next; no plumbing; 30-60 s out loud), the short
+  and skinny ("short and skinny", "gimme the short version", "tl;dr": two
+  sentences), tell me more ("tell me more about X", "break it down": a
+  drill into X from the last answer). The brain puts what is said between
+  `<spoken>` tags and the full answer after it; the panel shows the full
+  text.
 - The pipe: `\\.\pipe\vibe-jarvis-<user>` on Windows (only your user can
   open it), `$XDG_RUNTIME_DIR/.vibe-jarvis.sock` elsewhere;
   `VIBE_JARVIS_ENDPOINT` overrides it. Its messages are in
   `crates/vibe-client/src/jarvis.rs`. The GUI's Jarvis panel and
   `vibe-jarvis ask <question>` use it too.
 - The GUI: while Jarvis runs, a robot button left of the bell opens the
-  Jarvis panel: hosts and the brain, then Conversation (full answers and an
-  Ask box), Held, Jobs and Debug log (what was typed, every tool call with
-  its input and result, host events).
+  Jarvis panel: hosts, the brain and the voice, then Conversation (full
+  answers and an Ask box), Held, Jobs, Voice (talk out loud or not, the
+  engine, its voice, the speed, the output device; kept in `jarvis.json`)
+  and Debug log (what was typed, the style picked, every tool call with
+  its input and result, host events, voice fallbacks). A Stop talking
+  button shows in its header while he talks.
 
 ## Files
 
@@ -61,7 +88,8 @@ lines in the GUI's Jarvis panel).
 | --- | --- |
 | Log | `%LOCALAPPDATA%\Vibe IDE\logs\vibe-jarvis.log` (the MCP server: `vibe-jarvis-mcp.log`) |
 | Brain's folder (system prompt, MCP config) | `%LOCALAPPDATA%\Vibe IDE\jarvis` |
-| Settings | `%APPDATA%\vibe-ide\jarvis.json` |
+| Settings (start with Windows, the voice) | `%APPDATA%\vibe-ide\jarvis.json` |
+| Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19` |
 | Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Vibe Jarvis` |
 
 `vibe-jarvis --console` logs to the terminal that started it instead.
@@ -73,7 +101,14 @@ lines in the GUI's Jarvis panel).
   (`apps/vibe-jarvis/tests/fake-claude-jarvis.py`) calls the real MCP
   server against in-process daemons (each tool, a crash, a host drop);
   `tests/escalate.rs`: Opus jobs and their gist, the Fable yes-gate,
-  retries, overrides, failed jobs.
+  retries, overrides, failed jobs; `tests/voice.rs`: the three styles
+  spoken and the full text in the panel, silent fallback, no Kokoro model
+  (toasts), Stop talking, the voice settings, spoken job gists (fake TTS
+  engines and output).
+- Kokoro for real: `cargo run --release -p vibe-voice --no-default-features
+  --features tts --example tts_say -- "Morning, boss." out.wav [voice 0-10]`
+  (downloads the model, writes a WAV); `VIBE_TEST_KOKORO_DIR=<model dir>
+  cargo test -p vibe-voice --features tts -- --ignored kokoro_speaks`.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
 ## Windows manual checklist
@@ -107,3 +142,26 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
    for Claude again": "Found Claude Code, boss."
 9. Quit from the menu: the icon goes away; the GUI's Jarvis button goes
    away within a few seconds and the GUI works as before.
+
+### The voice (#207)
+
+10. First start: the panel's voice line says "Downloading the Kokoro voice
+    model…" with a percentage, then "My voice is in, boss." is spoken.
+11. With headphones as the default output: ask "what's going on?". He
+    answers out loud in Kokoro's voice (a British man) in about 30-60 s,
+    no toast; the panel has the full text (with the names and numbers he
+    didn't say).
+12. "Give me the short and skinny": two sentences. "Tell me more about
+    the server": a drill into that part of the last answer.
+13. During a long brief, right-click the tray icon: "Stop talking" stops
+    him within a moment (and the panel's Stop talking button does too).
+14. Voice tab: pick another voice, speed 1.3×, the headphones by name:
+    the next answer uses them; restart Jarvis: still picked. Turn "Talk
+    out loud" off: answers are toasts again.
+15. Without the model: quit Jarvis, rename
+    `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19` and unplug
+    the network, start Jarvis: answers are toasts and in the panel; one
+    "I can't talk right now, boss…" notice; the tray tooltip says he can't
+    talk and the menu says why. Rename it back and restart: he talks.
+16. Unplug the headset mid-brief: the rest goes to a toast; plug it back
+    in: the next answer is spoken.

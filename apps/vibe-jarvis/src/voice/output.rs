@@ -43,10 +43,16 @@ fn device_name(d: &cpal::Device) -> String {
 impl AudioOut for CpalOut {
     fn devices(&self) -> Vec<String> {
         use cpal::traits::HostTrait;
-        cpal::default_host()
-            .output_devices()
-            .map(|ds| ds.map(|d| device_name(&d)).collect())
-            .unwrap_or_default()
+        // On a thread of its own: WASAPI sets up COM on the calling
+        // thread, which mustn't be one of tokio's.
+        std::thread::spawn(|| {
+            cpal::default_host()
+                .output_devices()
+                .map(|ds| ds.map(|d| device_name(&d)).collect())
+                .unwrap_or_default()
+        })
+        .join()
+        .unwrap_or_default()
     }
 
     fn open(&self, device: &str) -> Result<Box<dyn Playback>, String> {
