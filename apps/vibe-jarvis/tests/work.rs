@@ -98,6 +98,12 @@ async fn two_dale_sessions_ask_which_one_answers_directly_or_offers_transcripts(
         "{a}"
     );
     assert!(!a.contains("CI"), "{a}");
+    // Through the voice split: the short question is said, the panel has
+    // the full one.
+    let said = jarvis.hub.panel().conversation.last().unwrap().clone();
+    assert_eq!(said.text, a);
+    assert_eq!(said.spoken, "Which one, boss?");
+    assert!(!a.contains("<spoken>"), "{a}");
 
     // One word more makes it clear.
     let a = ask_ok(&jarvis, "find the Dale sprite").await;

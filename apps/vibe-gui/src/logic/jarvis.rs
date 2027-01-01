@@ -3,7 +3,7 @@
 
 use vibe_client::jarvis::{
     BrainState, ConvEntry, DebugEntry, DebugKind, Event, Health, HostState, JobState, JobView,
-    PanelState, Status, Who,
+    PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
 };
 
 /// Lines kept (the app sends at most about this many on subscribe).
@@ -16,17 +16,25 @@ pub enum Tab {
     Conversation,
     Held,
     Jobs,
+    Voice,
     Debug,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Conversation, Tab::Held, Tab::Jobs, Tab::Debug];
+    pub const ALL: [Tab; 5] = [
+        Tab::Conversation,
+        Tab::Held,
+        Tab::Jobs,
+        Tab::Voice,
+        Tab::Debug,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Conversation => "Conversation",
             Tab::Held => "Held",
             Tab::Jobs => "Jobs",
+            Tab::Voice => "Voice",
             Tab::Debug => "Debug log",
         }
     }
@@ -114,6 +122,54 @@ pub fn brain_text(s: &Status) -> String {
     }
 }
 
+/// The voice's state in words.
+pub fn voice_text(v: &VoiceView) -> String {
+    let detail = v.detail.trim();
+    match v.state {
+        VoiceState::Off => "Voice: off (answers show as notifications)".into(),
+        VoiceState::Ready => "Voice: ready".into(),
+        VoiceState::Speaking => "Voice: speaking…".into(),
+        VoiceState::Downloading if detail.is_empty() => "Voice: downloading the model…".into(),
+        VoiceState::Downloading => format!("Voice: {detail}"),
+        VoiceState::Broken if detail.is_empty() => {
+            "Voice: can't speak; answers show as notifications".into()
+        }
+        VoiceState::Broken => {
+            format!("Voice: can't speak ({detail}); answers show as notifications")
+        }
+    }
+}
+
+/// The label of the option `id` in `options` (`fallback` when it isn't
+/// there, or `id` is empty).
+pub fn option_label(
+    options: &[vibe_client::jarvis::VoiceOption],
+    id: &str,
+    fallback: &str,
+) -> String {
+    options
+        .iter()
+        .find(|o| o.id == id && !id.is_empty())
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// `settings` with the speed one step (0.1) up or down, kept in range.
+pub fn step_speed(settings: &VoiceSettings, up: bool) -> VoiceSettings {
+    let (lo, hi) = VoiceSettings::SPEEDS;
+    let step = if up { 0.1 } else { -0.1 };
+    let speed = ((settings.clamped_speed() + step) * 10.0).round() / 10.0;
+    VoiceSettings {
+        speed: speed.clamp(lo, hi),
+        ..settings.clone()
+    }
+}
+
+/// `1.2×`.
+pub fn speed_label(speed: f32) -> String {
+    format!("{speed:.1}\u{d7}")
+}
+
 /// A host's state in words.
 pub fn host_state_text(state: HostState) -> &'static str {
     match state {
@@ -143,6 +199,7 @@ pub fn debug_tag(kind: DebugKind) -> &'static str {
         DebugKind::Host => "host",
         DebugKind::Brain => "brain",
         DebugKind::Gist => "gist",
+        DebugKind::Voice => "voice",
     }
 }
 
@@ -277,6 +334,7 @@ mod tests {
             at_ms: 1,
             who: Who::Jarvis,
             text: text.into(),
+            ..Default::default()
         })
     }
 
@@ -313,6 +371,42 @@ mod tests {
         let p = s.unwrap();
         assert_eq!(p.conversation.len(), MAX_LINES);
         assert_eq!(p.conversation[0].text, "10");
+    }
+
+    #[test]
+    fn voice_words_and_speed_steps() {
+        let mut v = VoiceView::default();
+        assert_eq!(voice_text(&v), "Voice: off (answers show as notifications)");
+        v.state = VoiceState::Broken;
+        v.detail = "no audio output device".into();
+        assert_eq!(
+            voice_text(&v),
+            "Voice: can't speak (no audio output device); answers show as notifications"
+        );
+        v.state = VoiceState::Downloading;
+        v.detail = "Downloading the Kokoro voice model… 40%".into();
+        assert_eq!(
+            voice_text(&v),
+            "Voice: Downloading the Kokoro voice model… 40%"
+        );
+        let s = VoiceSettings::default();
+        assert_eq!(step_speed(&s, true).speed, 1.1);
+        assert_eq!(step_speed(&step_speed(&s, false), false).speed, 0.8);
+        let fast = VoiceSettings {
+            speed: 2.0,
+            ..s.clone()
+        };
+        assert_eq!(step_speed(&fast, true).speed, 2.0);
+        assert_eq!(speed_label(1.0), "1.0\u{d7}");
+        let opts = vec![vibe_client::jarvis::VoiceOption {
+            id: "bm_george".into(),
+            label: "British man (George)".into(),
+        }];
+        assert_eq!(
+            option_label(&opts, "bm_george", "Default"),
+            "British man (George)"
+        );
+        assert_eq!(option_label(&opts, "", "Default"), "Default");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::UnboundedSender;
-use vibe_client::jarvis::Health;
+use vibe_client::jarvis::{Health, VoiceState};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,6 +35,8 @@ const ID_INSTALL: usize = 12;
 const ID_RECHECK: usize = 13;
 const ID_AUTOSTART: usize = 14;
 const ID_QUIT: usize = 15;
+const ID_STOP: usize = 16;
+const ID_VOICE_NOTE: usize = 17;
 const ID_EDIT: usize = 100;
 const IDOK_: usize = 1;
 const IDCANCEL_: usize = 2;
@@ -44,6 +46,7 @@ enum UiMsg {
     Toast { title: String, text: String },
     Health { health: Health, tip: String },
     ClaudeMissing(bool),
+    Voice { state: VoiceState, detail: String },
     Quit,
 }
 
@@ -98,6 +101,15 @@ impl Ui for TrayUi {
     fn claude_missing(&self, missing: bool) {
         self.push(UiMsg::ClaudeMissing(missing));
     }
+
+    /// "Stop talking" while he talks; the voice's trouble in the menu and
+    /// the tooltip.
+    fn voice(&self, state: VoiceState, detail: &str) {
+        self.push(UiMsg::Voice {
+            state,
+            detail: detail.into(),
+        });
+    }
 }
 
 struct State {
@@ -109,6 +121,8 @@ struct State {
     health: Health,
     tip: String,
     claude_missing: bool,
+    voice: VoiceState,
+    voice_detail: String,
     ask: HWND,
     ask_edit: HWND,
     taskbar_created: u32,
@@ -170,12 +184,17 @@ fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
+/// The tooltip: the health's, and the voice's trouble.
+fn full_tip(s: &State) -> String {
+    format!("{}{}", s.tip, crate::ui::voice_tip(s.voice))
+}
+
 fn add_icon(s: &State) {
     let mut nid = base_nid(s.hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = s.icons[health_index(s.health)];
-    fill(&mut nid.szTip, &s.tip);
+    fill(&mut nid.szTip, &full_tip(s));
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
         log::warn!("tray: adding the icon failed");
     }
@@ -185,7 +204,7 @@ fn update_icon(s: &State) {
     let mut nid = base_nid(s.hwnd);
     nid.uFlags = NIF_ICON | NIF_TIP;
     nid.hIcon = s.icons[health_index(s.health)];
-    fill(&mut nid.szTip, &s.tip);
+    fill(&mut nid.szTip, &full_tip(s));
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
@@ -257,6 +276,8 @@ pub fn run(
             health: Health::Ok,
             tip: crate::ui::health_tip(Health::Ok).into(),
             claude_missing: false,
+            voice: VoiceState::Off,
+            voice_detail: String::new(),
             ask: std::ptr::null_mut(),
             ask_edit: std::ptr::null_mut(),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -353,6 +374,13 @@ fn drain() {
             UiMsg::ClaudeMissing(m) => {
                 with_state(|s| s.claude_missing = m);
             }
+            UiMsg::Voice { state, detail } => {
+                with_state(|s| {
+                    s.voice = state;
+                    s.voice_detail = detail;
+                    update_icon(s);
+                });
+            }
             UiMsg::Quit => {
                 let hwnd = with_state(|s| s.hwnd);
                 if let Some(hwnd) = hwnd {
@@ -371,7 +399,14 @@ fn drain() {
 }
 
 fn show_menu(hwnd: HWND) {
-    let Some((missing, exe)) = with_state(|s| (s.claude_missing, s.exe.clone())) else {
+    let Some((missing, exe, voice, voice_detail)) = with_state(|s| {
+        (
+            s.claude_missing,
+            s.exe.clone(),
+            s.voice,
+            s.voice_detail.clone(),
+        )
+    }) else {
         return;
     };
     let autostart = crate::autostart::is_enabled(&exe);
@@ -383,6 +418,25 @@ fn show_menu(hwnd: HWND) {
         };
         item(MF_STRING, ID_ASK, "Ask Jarvis…");
         item(MF_STRING, ID_PANEL, "Open panel");
+        item(
+            MF_STRING
+                | if voice == VoiceState::Speaking {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED
+                },
+            ID_STOP,
+            "Stop talking",
+        );
+        if voice == VoiceState::Broken {
+            let why = if voice_detail.trim().is_empty() {
+                "Can't talk: answers are notifications".to_string()
+            } else {
+                let d: String = voice_detail.chars().take(80).collect();
+                format!("Can't talk: {d}")
+            };
+            item(MF_STRING | MF_GRAYED, ID_VOICE_NOTE, &why);
+        }
         if missing {
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(MF_STRING, ID_INSTALL, "Install Claude Code…");
@@ -416,6 +470,7 @@ fn show_menu(hwnd: HWND) {
             ID_PANEL => send(Command::OpenPanel),
             ID_INSTALL => send(Command::InstallClaude),
             ID_RECHECK => send(Command::RecheckClaude),
+            ID_STOP => send(Command::StopSpeaking),
             ID_AUTOSTART => {
                 if let Err(e) = crate::autostart::set_enabled(&exe, !autostart) {
                     log::warn!("start with Windows: {e}");

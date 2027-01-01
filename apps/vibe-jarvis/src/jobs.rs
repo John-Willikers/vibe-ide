@@ -90,9 +90,9 @@ impl JobsConfig {
 pub type AskFn = Arc<
     dyn Fn(
             String,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
-        + Send
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<crate::brain::Reply, String>> + Send>,
+        > + Send
         + Sync,
 >;
 
@@ -538,15 +538,15 @@ impl Jobs {
 
     /// A job is done: its result to the brain, the gist to the user.
     async fn report_done(&self, job: &JobView) {
-        let said = match (self.ask_brain)(result_prompt(job)).await {
-            Ok(text) if !text.trim().is_empty() => text,
-            Ok(_) | Err(_) => format!(
+        match (self.ask_brain)(result_prompt(job)).await {
+            // Its spoken part out loud, all of it in the panel.
+            Ok(r) if !r.text.trim().is_empty() => self.hub.jarvis_answered(&r.text, &r.spoken),
+            Ok(_) | Err(_) => self.hub.jarvis_said(&format!(
                 "The {} job's done, boss: {}",
                 job.tier,
                 crate::ui::lead(&job.result)
-            ),
-        };
-        self.hub.jarvis_said(&said);
+            )),
+        }
     }
 
     /// A job failed: say why and ask about retrying. A retry goes through

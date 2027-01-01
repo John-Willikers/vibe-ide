@@ -7,7 +7,8 @@
 //! with whisper.cpp's C++ runtime or make every binary require them. The
 //! archive is the official v2.0.4 release, checked against its SHA-256; it
 //! is downloaded with `curl` and unpacked with `tar` (both on every
-//! supported OS), once, into `target/sherpa-onnx-prebuilt`. Offline,
+//! supported OS), once, into `target/sherpa-onnx-prebuilt`. Feature `tts`
+//! (offline text-to-speech, the same libraries) turns `streaming` on. Offline,
 //! `VIBE_SHERPA_ARCHIVE_DIR` may hold the archive. Any failure is a build
 //! warning, not an error: the app then runs with Whisper live text only.
 

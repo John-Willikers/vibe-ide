@@ -31,6 +31,8 @@ mod recording;
 #[cfg(feature = "streaming")]
 pub mod streaming;
 mod transcribe;
+#[cfg(feature = "tts")]
+pub mod tts;
 #[cfg(feature = "local-whisper")]
 mod whisper;
 

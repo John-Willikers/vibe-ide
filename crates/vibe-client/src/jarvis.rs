@@ -80,6 +80,11 @@ pub enum Request {
         host: Option<String>,
         session_id: String,
     },
+    /// Change how Jarvis talks (the panel's Voice tab); kept in his
+    /// settings. The change shows in [`Status::voice`].
+    SetVoice { settings: VoiceSettings },
+    /// Stop talking now, dropping what is queued.
+    StopSpeaking,
 }
 
 /// What the app sends.
@@ -151,6 +156,47 @@ pub struct Status {
     pub held: Vec<HeldItem>,
     /// Background jobs (filled by #212).
     pub jobs: Vec<JobView>,
+    /// The voice: its state and settings, and the choices for them.
+    pub voice: VoiceView,
+}
+
+/// The voice, for the panel.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceView {
+    pub state: VoiceState,
+    /// Why it can't speak, or the model download's progress.
+    pub detail: String,
+    pub settings: VoiceSettings,
+    /// The engines to pick from.
+    pub engines: Vec<VoiceOption>,
+    /// The picked engine's voices (its default first).
+    pub voices: Vec<VoiceOption>,
+    /// The output devices' names.
+    pub devices: Vec<String>,
+}
+
+/// One choice in a list: its id and what to show.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    /// No voice: answers are toasts (turned off, or no voice in this build).
+    #[default]
+    Off,
+    Ready,
+    Speaking,
+    /// The voice model is being downloaded (answers are toasts meanwhile).
+    Downloading,
+    /// It can't speak (model missing, audio device gone): answers are
+    /// toasts; [`VoiceView::detail`] says why.
+    Broken,
 }
 
 /// One host's connection.
@@ -279,6 +325,39 @@ impl WorkKind {
     }
 }
 
+/// How Jarvis talks: the engine (by id, see `vibe_jarvis::voice`), its
+/// voice, the speed and the output device. Kept in Jarvis's settings file
+/// and shown (and changed) in the GUI's Jarvis panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    /// Speak answers out loud (off: toasts only).
+    pub enabled: bool,
+    /// The engine's id (`kokoro`: local).
+    pub engine: String,
+    /// The engine's voice id; empty for its default.
+    pub voice: String,
+    /// 1.0 is normal; 0.5 to 2.0.
+    pub speed: f32,
+    /// The output device's name; empty for the system default.
+    pub output_device: String,
+}
+
+/// The local engine: the default, and what any other engine falls back to.
+pub const LOCAL_TTS_ENGINE: &str = "kokoro";
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: LOCAL_TTS_ENGINE.into(),
+            voice: String::new(),
+            speed: 1.0,
+            output_device: String::new(),
+        }
+    }
+}
+
 /// A short card per session or Plan thread, so Jarvis finds a piece of
 /// work by what it is about ("the Dale work") rather than by its name:
 /// two lines of intent and some keywords, written by a cheap model.
@@ -311,6 +390,20 @@ pub struct GistCard {
     pub ended: bool,
 }
 
+impl VoiceSettings {
+    /// Slowest and fastest speed.
+    pub const SPEEDS: (f32, f32) = (0.5, 2.0);
+
+    /// `speed` kept in [`SPEEDS`](Self::SPEEDS) (and 1.0 when not a number).
+    pub fn clamped_speed(&self) -> f32 {
+        if self.speed.is_finite() {
+            self.speed.clamp(Self::SPEEDS.0, Self::SPEEDS.1)
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Who said a conversation line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,8 +421,12 @@ pub struct ConvEntry {
     /// Unix milliseconds.
     pub at_ms: u64,
     pub who: Who,
-    /// The full text (what is spoken may be shorter, from #207 on).
+    /// The full text.
     pub text: String,
+    /// What was said out loud (Jarvis's answers; empty when it was the
+    /// text's first paragraph, as for notices).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub spoken: String,
 }
 
 /// What a debug-log line is about.
@@ -350,6 +447,8 @@ pub enum DebugKind {
     /// Gist cards: one written, or which cards a search matched and the
     /// pick.
     Gist,
+    /// The voice: a silent engine fallback, the model download, breakage.
+    Voice,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

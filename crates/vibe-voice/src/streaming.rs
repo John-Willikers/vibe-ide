@@ -159,11 +159,9 @@ struct Api {
     reset: unsafe extern "C" fn(Rec, Stream),
     input_finished: unsafe extern "C" fn(Stream),
     is_endpoint: unsafe extern "C" fn(Rec, Stream) -> i32,
-    // Keeps the libraries loaded (the function pointers point into them).
-    _libs: Vec<libloading::Library>,
 }
 
-fn lib_file(name: &str) -> String {
+pub(crate) fn lib_file(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.dll")
     } else if cfg!(target_os = "macos") {
@@ -192,7 +190,14 @@ fn lib_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn load_api() -> std::result::Result<Api, String> {
+/// The loaded sherpa-onnx libraries (with onnxruntime), shared by the
+/// streaming recognizer here and offline TTS (`crate::tts`).
+pub(crate) struct Libs {
+    pub(crate) lib: libloading::Library,
+    _ort: libloading::Library,
+}
+
+fn load_libs() -> std::result::Result<Libs, String> {
     let main = lib_file("sherpa-onnx-c-api");
     let dirs = lib_dirs();
     let dir = dirs
@@ -227,6 +232,18 @@ fn load_api() -> std::result::Result<Api, String> {
         .ok_or_else(|| "onnxruntime is not installed next to the app".to_string())?;
     let ort = load(&ort_name)?;
     let lib = load(&main)?;
+    log::info!("sherpa-onnx loaded from {}", dir.display());
+    Ok(Libs { lib, _ort: ort })
+}
+
+/// The sherpa-onnx libraries, loaded once per process.
+pub(crate) fn libs() -> std::result::Result<&'static Libs, String> {
+    static LIBS: OnceLock<std::result::Result<Libs, String>> = OnceLock::new();
+    LIBS.get_or_init(load_libs).as_ref().map_err(Clone::clone)
+}
+
+fn load_api() -> std::result::Result<Api, String> {
+    let lib = &libs()?.lib;
     macro_rules! sym {
         ($name:literal) => {
             // SAFETY: the signatures are sherpa-onnx-sys's, for the same
@@ -235,7 +252,7 @@ fn load_api() -> std::result::Result<Api, String> {
                 .map_err(|e| format!("{}: {e}", String::from_utf8_lossy($name)))?
         };
     }
-    let api = Api {
+    Ok(Api {
         create: sym!(b"SherpaOnnxCreateOnlineRecognizer\0"),
         destroy: sym!(b"SherpaOnnxDestroyOnlineRecognizer\0"),
         create_stream: sym!(b"SherpaOnnxCreateOnlineStream\0"),
@@ -248,10 +265,7 @@ fn load_api() -> std::result::Result<Api, String> {
         reset: sym!(b"SherpaOnnxOnlineStreamReset\0"),
         input_finished: sym!(b"SherpaOnnxOnlineStreamInputFinished\0"),
         is_endpoint: sym!(b"SherpaOnnxOnlineStreamIsEndpoint\0"),
-        _libs: vec![ort, lib],
-    };
-    log::info!("streaming: sherpa-onnx loaded from {}", dir.display());
-    Ok(api)
+    })
 }
 
 fn api() -> Result<&'static Api> {

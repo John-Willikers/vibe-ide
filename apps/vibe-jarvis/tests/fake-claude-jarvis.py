@@ -3,8 +3,8 @@
 pattern): stream-json in and out, one process serving many questions, in the
 shapes Claude Code 2.1.280 prints.
 
-Each user message is `<context>...</context>\\n\\n<question>`. The question
-picks what happens:
+Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
+(S: brief, short or more). The question picks what happens:
 
   tool NAME {json}   call NAME on the MCP server from --mcp-config (for
                      real: it starts `vibe-jarvis mcp`), show the tool_use
@@ -18,6 +18,10 @@ picks what happens:
   crash always       exit mid-question every time
   fail               a result with is_error (like "Please run /login")
   context            answer with the context block it got
+  style[, ...]       answer with the style it got
+  report ABOUT       answer in the style it got, with a <spoken> part and a
+                     full text: brief = three spoken sentences, short = two,
+                     more = "More about ABOUT: ..." (drilling into ABOUT)
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
   anything else      answer "You asked: <question>"
@@ -125,13 +129,35 @@ class Mcp:
 MCP = None
 
 
+STYLE = "brief"
+
+
 def question_of(line):
+    global STYLE
     msg = json.loads(line)
     text = "".join(b.get("text", "") for b in msg["message"]["content"] if b.get("type") == "text")
+    ctx = ""
     if "</context>" in text:
-        ctx, q = text.split("</context>", 1)
-        return ctx + "</context>", q.strip()
-    return "", text.strip()
+        ctx, text = text.split("</context>", 1)
+        ctx += "</context>"
+    q = text.strip()
+    STYLE = "none"
+    if q.startswith("<style>") and "</style>" in q:
+        STYLE, q = q[len("<style>"):].split("</style>", 1)
+        q = q.strip()
+    return ctx, q
+
+
+def report(about):
+    """A reply in STYLE's shape: <spoken>...</spoken> then the full text."""
+    if STYLE == "short":
+        spoken = f"Short and skinny on {about}, boss. That's the whole of it."
+    elif STYLE == "more":
+        spoken = f"More about {about}: here is the part you asked about, in depth. It goes on. And on."
+    else:
+        spoken = f"Here's the brief on {about}, boss. One thing needs you. Next up is the merge."
+    full = f"Full text ({STYLE}) on {about}:\n- detail one (src/main.rs)\n- detail two"
+    return f"<spoken>\n{spoken}\n</spoken>\n\n{full}"
 
 
 def call_tool(n, i, name, args):
@@ -169,6 +195,14 @@ def turn(n, line):
         say(f"msg_{n}", ctx)
         result()
         return
+    if q == "style" or q.startswith("style,"):
+        say(f"msg_{n}", "style: " + STYLE)
+        result()
+        return
+    if q.startswith("report "):
+        say(f"msg_{n}", report(q[len("report "):].strip()))
+        result()
+        return
     if q.startswith("tool "):
         rest = q[5:].strip()
         name, _, raw = rest.partition(" ")
@@ -192,7 +226,9 @@ def turn(n, line):
             answer = "Which one, boss: " + " or ".join(f"the {x} one" for x in names[:k]) + "?"
         else:
             answer = "I can't place that one, boss. Want me to search the full transcripts?"
-        say(f"msg_{n}_end", answer)
+        # Spoken short, full text in the panel (the voice split).
+        spoken = "Which one, boss?" if answer.startswith("Which one") else answer
+        say(f"msg_{n}_end", f"<spoken>\n{spoken}\n</spoken>\n\n{answer}")
         result()
         return
     if q.startswith("tools "):

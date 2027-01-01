@@ -17,6 +17,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-channel.workspace = true
 clap.workspace = true
+# Playing speech (the system's audio output).
+cpal.workspace = true
 dirs.workspace = true
 env_logger.workspace = true
 # Context snapshot times (America/Chicago).
@@ -34,6 +36,8 @@ vibe-core.workspace = true
 vibe-ipc.workspace = true
 vibe-proto.workspace = true
 vibe-transport.workspace = true
+# Kokoro (sherpa-onnx offline TTS) and its model download; no Whisper.
+vibe-voice = { path = "../../crates/vibe-voice", default-features = false, features = ["tts"] }
 
 # The tray icon, menu, toasts, the Ask box (plain Win32), start with
 # Windows (HKCU Run key), the single-instance mutex and the log file.
