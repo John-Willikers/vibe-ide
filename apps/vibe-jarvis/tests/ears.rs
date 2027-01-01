@@ -6,138 +6,37 @@
 //!
 //! The engines need the sherpa-onnx libraries (built next to the test
 //! binaries) and the models (the wake word spotter, the voice check and
-//! the streaming recognizer) in the voice models folder
-//! (`VIBE_MODELS_DIR`). Without them these tests say so and pass.
+//! the streaming recognizer, ~115 MB), downloaded into the voice models
+//! folder (`VIBE_MODELS_DIR`) on first use: so these tests are ignored by
+//! default; CI runs them with the models cached:
+//!
+//! ```sh
+//! cargo test -p vibe-jarvis --test ears -- --ignored
+//! ```
+//!
+//! `tests/ears_fake.rs` runs the same decisions on fake engines, always.
 #![cfg(unix)]
 
 mod common;
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use common::*;
-use vibe_client::jarvis::{DebugKind, EarsState, Who};
-use vibe_jarvis::app::Jarvis;
-use vibe_jarvis::ears::EarsSetup;
-use vibe_jarvis::ears::addressee::CheckConfig;
+use common::ears::*;
+use vibe_client::jarvis::{EarsState, Who};
 use vibe_jarvis::ears::engines::{Engines, SherpaEngines};
 use vibe_jarvis::ears::enroll::{self, Voiceprint};
-use vibe_jarvis::ears::listener::ListenerConfig;
-use vibe_jarvis::voice::VoiceSetup;
-use vibe_jarvis::voice::engine::{
-    LOCAL_ENGINE, PcmSink, Registry, SpeakOptions, TtsEngine, TtsError, VoiceChoice,
-};
-use vibe_jarvis::voice::output::{AudioOut, Playback};
-use vibe_voice::{AudioSink, AudioSource, SourceHandle, VoiceError};
 
-/// A fixture clip's samples (16 kHz mono s16).
-fn clip(name: &str) -> Vec<f32> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/ears")
-        .join(format!("{name}.wav"));
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let data = bytes.windows(4).position(|w| w == b"data").unwrap();
-    bytes[data + 8..]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
-        .collect()
-}
-
-/// Whether the real engines can run here.
+/// Whether the real engines can run here (the sherpa-onnx libraries
+/// next to the test binaries; the models are downloaded into the voice
+/// models folder on first use).
 fn engines_here() -> bool {
-    use vibe_voice::models::{EarsModel, Model, StreamingModel};
-    let ok = vibe_voice::kws::check().is_ok()
-        && EarsModel::ALL.iter().all(|m| m.is_installed())
-        && Model::Streaming(StreamingModel::ZipformerEn).is_installed();
+    let ok = vibe_voice::kws::check().is_ok();
     if !ok {
-        eprintln!(
-            "skipped: the ears' engines aren't here (sherpa-onnx libraries, or the models in \
-             the voice models folder: run `cargo run -p vibe-voice --no-default-features \
-             --features streaming --example ears_probe -- <a wav>` once)"
-        );
+        eprintln!("skipped: the sherpa-onnx libraries aren't next to the test binaries");
     }
     ok
-}
-
-/// A microphone the test talks into: clips queued with [`ScriptedMic::say`]
-/// are played (faster than real time), with faint noise between them.
-#[derive(Clone, Default)]
-struct ScriptedMic {
-    queue: Arc<Mutex<VecDeque<f32>>>,
-    /// Opening it fails (the headset is unplugged).
-    gone: Arc<AtomicBool>,
-    /// The open stream fails (pulled mid-stream).
-    fail_now: Arc<AtomicBool>,
-    /// It sends exact zeros (muted, or another app took it).
-    zeros: Arc<AtomicBool>,
-    opens: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl ScriptedMic {
-    fn say(&self, name: &str) {
-        let mut q = self.queue.lock().unwrap();
-        q.extend(clip(name));
-        // A pause after it, like a person's.
-        q.extend(std::iter::repeat_n(0.0, 16_000 * 2));
-    }
-
-    fn idle(&self) -> bool {
-        self.queue.lock().unwrap().is_empty()
-    }
-}
-
-struct Source(ScriptedMic);
-
-impl AudioSource for Source {
-    fn start(self: Box<Self>, sink: AudioSink) -> Result<SourceHandle, VoiceError> {
-        let mic = self.0;
-        if mic.gone.load(Ordering::SeqCst) {
-            return Err(VoiceError::NoMicrophone);
-        }
-        mic.opens.fetch_add(1, Ordering::SeqCst);
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !flag.load(Ordering::SeqCst) {
-                if mic.fail_now.swap(false, Ordering::SeqCst) {
-                    sink.error("the device was unplugged");
-                    return;
-                }
-                // 80 ms of audio every 20 ms: four times real time.
-                let mut chunk = Vec::with_capacity(1280);
-                {
-                    let mut q = mic.queue.lock().unwrap();
-                    for _ in 0..1280 {
-                        n += 1;
-                        // Faint noise: a real microphone is never all zeros.
-                        let noise = ((n * 7919 % 211) as f32 / 211.0 - 0.5) * 0.0008;
-                        let s = q.pop_front().unwrap_or(0.0) + noise;
-                        chunk.push(if mic.zeros.load(Ordering::SeqCst) {
-                            0.0
-                        } else {
-                            s
-                        });
-                    }
-                }
-                sink.push(&chunk, 1, 16_000);
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        });
-        Ok(SourceHandle::from_thread(stop, thread))
-    }
-}
-
-struct Rig {
-    _tmp: tempfile::TempDir,
-    jarvis: Arc<Jarvis>,
-    mic: ScriptedMic,
-    ui: Arc<RecordingUi>,
 }
 
 /// The user's voiceprint from the enrollment clips (made once).
@@ -159,195 +58,26 @@ fn voiceprint() -> Voiceprint {
         .clone()
 }
 
-/// A voice that talks until stopped: every utterance plays for 20 s.
-struct SlowEngine;
-
-impl TtsEngine for SlowEngine {
-    fn id(&self) -> &str {
-        LOCAL_ENGINE
-    }
-    fn label(&self) -> String {
-        "Slow".into()
-    }
-    fn voices(&self) -> Vec<VoiceChoice> {
-        Vec::new()
-    }
-    fn check(&self) -> Result<(), TtsError> {
-        Ok(())
-    }
-    fn synthesize(
-        &self,
-        _text: &str,
-        _o: &SpeakOptions,
-        sink: PcmSink<'_>,
-    ) -> Result<(), TtsError> {
-        if sink(&[0.1; 240], 24_000) {
-            Ok(())
-        } else {
-            Err(TtsError::Stopped)
-        }
-    }
-}
-
-struct SlowOut;
-
-struct SlowPlayback;
-
-impl Playback for SlowPlayback {
-    fn write(&mut self, _samples: &[f32], _rate: u32) -> Result<(), String> {
-        Ok(())
-    }
-    fn drain(&mut self, stop: &AtomicBool) -> Result<(), String> {
-        let until = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
-    }
-    fn clear(&mut self) {}
-}
-
-impl AudioOut for SlowOut {
-    fn devices(&self) -> Vec<String> {
-        vec!["Headphones".into()]
-    }
-    fn open(&self, _device: &str) -> Result<Box<dyn Playback>, String> {
-        Ok(Box::new(SlowPlayback))
-    }
-}
-
-/// The app with the ears on the scripted microphone, the user enrolled.
+/// The app with the real engines, the user enrolled.
 async fn rig() -> Rig {
-    rig_with(true).await
+    rig_full(true, false).await
 }
 
 async fn rig_with(enrolled: bool) -> Rig {
     rig_full(enrolled, false).await
 }
 
-/// `talking`: with a voice that talks (20 s per line, until stopped)
-/// instead of toasts.
 async fn rig_full(enrolled: bool, talking: bool) -> Rig {
-    setup_env();
-    let tmp = tempfile::tempdir().unwrap();
-    let print_path = tmp.path().join("voiceprint.json");
-    if enrolled {
-        voiceprint().save(&print_path).unwrap();
-    }
-    let mic = ScriptedMic::default();
-    let mut cfg = app_config(tmp.path(), vec![]);
-    let state = tmp.path().join("fake-state");
-    let m = mic.clone();
-    cfg.ears = Some(EarsSetup {
-        settings_path: None,
-        voiceprint_path: Some(print_path),
-        mic: Arc::new(move |_device: &str| Box::new(Source(m.clone())) as Box<dyn AudioSource>),
+    ears_rig(RigOpts {
         engines: Arc::new(SherpaEngines::default()),
-        check: CheckConfig {
-            extra_args: vec![format!("--fake-state={}", state.display())],
-            ..CheckConfig::default()
-        },
-        listener: ListenerConfig {
-            mic_retry: Duration::from_millis(100),
-            enroll_speech: Duration::from_secs(15),
-            ..ListenerConfig::default()
-        },
-    });
-    if talking {
-        cfg.voice = Some(VoiceSetup {
-            settings_path: None,
-            registry: Arc::new(|| {
-                let mut r = Registry::new();
-                r.register_engine(Arc::new(SlowEngine));
-                r
-            }),
-            out: Arc::new(SlowOut),
-            kokoro: None,
-        });
-    }
-    let ui = Arc::new(RecordingUi::default());
-    let jarvis = Jarvis::start(cfg, ui.clone()).await.unwrap();
-    wait_for("the ears to listen", || {
-        jarvis.hub.status().ears.state == EarsState::Listening
+        voiceprint: enrolled.then(voiceprint),
+        talking,
     })
-    .await;
-    Rig {
-        _tmp: tmp,
-        jarvis,
-        mic,
-        ui,
-    }
-}
-
-impl Rig {
-    fn ears_log(&self) -> Vec<String> {
-        self.jarvis
-            .hub
-            .panel()
-            .debug
-            .iter()
-            .filter(|d| d.kind == DebugKind::Ears)
-            .map(|d| format!("{} | {}", d.text, d.detail))
-            .collect()
-    }
-
-    async fn wait_log(&self, needle: &str) {
-        self.wait(&format!("\"{needle}\" in the ears' log"), || {
-            self.ears_log().iter().any(|l| l.contains(needle))
-        })
-        .await;
-    }
-
-    /// Wait for `cond`; on a timeout, show the ears' log and the
-    /// conversation.
-    async fn wait(&self, what: &str, mut cond: impl FnMut() -> bool) {
-        let start = std::time::Instant::now();
-        while !cond() {
-            if start.elapsed() > T {
-                panic!(
-                    "timed out waiting for {what}\nears: {:#?}\nconversation: {:#?}",
-                    self.ears_log(),
-                    self.conv()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// The conversation: `(who, text)`.
-    fn conv(&self) -> Vec<(Who, String)> {
-        self.jarvis
-            .hub
-            .panel()
-            .conversation
-            .iter()
-            .map(|c| (c.who, c.text.clone()))
-            .collect()
-    }
-
-    async fn wait_said(&self, who: Who, needle: &str) {
-        self.wait(&format!("{who:?} saying \"{needle}\""), || {
-            self.conv()
-                .iter()
-                .any(|(w, t)| *w == who && t.contains(needle))
-        })
-        .await;
-    }
-
-    async fn wait_idle(&self) {
-        wait_for("the clips to play", || self.mic.idle()).await;
-    }
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        if let Some(e) = &self.jarvis.ears {
-            e.shut_down();
-        }
-    }
+    .await
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn both_wake_phrases_are_spotted() {
     if !engines_here() {
         return;
@@ -373,6 +103,7 @@ async fn both_wake_phrases_are_spotted() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn after_the_wake_word_the_question_is_transcribed_and_answered() {
     if !engines_here() {
         return;
@@ -400,6 +131,7 @@ async fn after_the_wake_word_the_question_is_transcribed_and_answered() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn push_to_talk_listens_without_the_wake_word_even_when_muted() {
     if !engines_here() {
         return;
@@ -427,6 +159,7 @@ async fn push_to_talk_listens_without_the_wake_word_even_when_muted() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn enrolled_only_the_users_voice_is_answered() {
     if !engines_here() {
         return;
@@ -476,13 +209,19 @@ async fn enrolled_only_the_users_voice_is_answered() {
         );
     }
     assert_eq!(answers(&r), before);
-    // The user: answered.
+    // The user, both wake phrases: answered.
+    r.mic.say("me-yo-running");
+    r.wait_log("accepted: the user's voice").await;
+    r.wait("an answer", || answers(&r) == before + 1).await;
+    r.wait_idle().await;
+    let before = answers(&r);
     r.mic.say("me-hey-running");
     r.wait_log("accepted: the user's voice").await;
     r.wait("an answer", || answers(&r) == before + 1).await;
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn lines_about_him_are_ignored_and_logged() {
     if !engines_here() {
         return;
@@ -522,6 +261,7 @@ async fn lines_about_him_are_ignored_and_logged() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn a_mumble_gets_say_again() {
     if !engines_here() {
         return;
@@ -539,6 +279,7 @@ async fn a_mumble_gets_say_again() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn after_a_question_he_listens_for_the_answer_without_the_wake_word() {
     if !engines_here() {
         return;
@@ -577,6 +318,7 @@ async fn after_a_question_he_listens_for_the_answer_without_the_wake_word() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn hold_up_stops_him_mid_sentence_and_he_listens() {
     if !engines_here() {
         return;
@@ -620,6 +362,7 @@ async fn hold_up_stops_him_mid_sentence_and_he_listens() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn go_quiet_for_an_hour_mutes_the_wake_word_not_the_hotkey() {
     if !engines_here() {
         return;
@@ -652,6 +395,7 @@ async fn go_quiet_for_an_hour_mutes_the_wake_word_not_the_hotkey() {
 }
 
 #[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
 async fn a_lost_microphone_greys_out_and_comes_back_by_itself() {
     if !engines_here() {
         return;

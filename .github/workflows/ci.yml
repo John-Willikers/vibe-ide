@@ -95,6 +95,16 @@ jobs:
         env:
           VIBE_MODELS_DIR: ${{ runner.temp }}/whisper-models
         run: cargo test -p vibe-voice --test whisper_speech -- --ignored --nocapture
+      # Jarvis's ears on WAV clips: the wake word spotter, the voice check
+      # and the streaming recognizer (~115 MB, cached, hash-checked).
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ears-models
+          key: ears-models-kws-gigaspeech-campplus-zipformer-v1
+      - name: Jarvis ears test
+        env:
+          VIBE_MODELS_DIR: ${{ runner.temp }}/ears-models
+        run: cargo test -p vibe-jarvis --test ears -- --ignored --nocapture
 
   # Type-check the GUI and daemon on macOS; test the portable crates.
   macos:

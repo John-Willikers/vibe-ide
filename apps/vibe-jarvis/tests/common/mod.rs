@@ -2,6 +2,8 @@
 //! temp state dirs (never the real `~/.vibe`), a recording UI, waiting.
 #![allow(dead_code)]
 
+pub mod ears;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

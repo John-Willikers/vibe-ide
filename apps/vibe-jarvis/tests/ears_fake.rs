@@ -1,0 +1,226 @@
+//! The ears' decisions on fake engines, so they run everywhere (the real
+//! engines' tests, `tests/ears.rs`, need ~115 MB of models). Tones stand
+//! in for speech: a loud one's onset is the wake word, a quiet one is talk
+//! without it; the transcriber says what the test queued; the voice check
+//! hears a tone's pitch (the user talks at 200 Hz, others at 700 Hz).
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::ears::*;
+use vibe_client::jarvis::Who;
+use vibe_jarvis::ears::engines::{Engines, Heard, Phrase, Stt, VoiceCheck, Wake};
+use vibe_jarvis::ears::enroll::{self, Voiceprint};
+
+const USER_HZ: f32 = 200.0;
+const OTHER_HZ: f32 = 700.0;
+
+#[derive(Clone, Default)]
+struct FakeEngines {
+    /// What the transcriber hears next, one per utterance.
+    heard: Arc<Mutex<VecDeque<Heard>>>,
+}
+
+impl FakeEngines {
+    fn will_hear(&self, text: &str, confidence: f32) {
+        self.heard.lock().unwrap().push_back(Heard {
+            text: text.into(),
+            confidence: Some(confidence),
+        });
+    }
+}
+
+struct FakeWake {
+    loud: bool,
+}
+
+impl Wake for FakeWake {
+    fn push(&mut self, samples: &[f32]) -> Option<Phrase> {
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+        if rms > 0.15 && !self.loud {
+            self.loud = true;
+            return Some(Phrase::HeyJarvis);
+        }
+        if rms < 0.02 {
+            self.loud = false;
+        }
+        None
+    }
+}
+
+struct FakeStt(Arc<Mutex<VecDeque<Heard>>>);
+
+impl Stt for FakeStt {
+    fn push(&mut self, _samples: &[f32]) {}
+    fn finish(&mut self) -> Heard {
+        self.0.lock().unwrap().pop_front().unwrap_or_default()
+    }
+}
+
+/// The pitch, as a direction: 100 Hz and under one way, 700 Hz and over
+/// at a right angle.
+struct Pitch;
+
+impl VoiceCheck for Pitch {
+    fn embed(&self, s: &[f32]) -> Result<Vec<f32>, String> {
+        // Only the tone counts, not the microphone's faint noise.
+        let loud = |v: f32| v.abs() > 0.01;
+        let crossings = s
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0) && (loud(w[0]) || loud(w[1])))
+            .count();
+        let voiced = s.iter().filter(|v| loud(**v)).count().max(1);
+        let hz = crossings as f32 * 16_000.0 / (2.0 * voiced as f32);
+        let a = ((hz - 100.0) / 600.0).clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+        Ok(vec![a.cos(), a.sin()])
+    }
+}
+
+impl Engines for FakeEngines {
+    fn prepare(&self, _progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+        Ok(())
+    }
+    fn wake(&self) -> Result<Box<dyn Wake>, String> {
+        Ok(Box::new(FakeWake { loud: false }))
+    }
+    fn stt(&self) -> Result<Box<dyn Stt>, String> {
+        Ok(Box::new(FakeStt(Arc::clone(&self.heard))))
+    }
+    fn voice(&self) -> Result<Arc<dyn VoiceCheck>, String> {
+        Ok(Arc::new(Pitch))
+    }
+}
+
+/// `secs` of a tone.
+fn tone(hz: f32, amp: f32, secs: f32) -> Vec<f32> {
+    (0..(secs * 16_000.0) as usize)
+        .map(|i| (i as f32 * std::f32::consts::TAU * hz / 16_000.0).sin() * amp)
+        .collect()
+}
+
+/// The wake word and a request, in `hz`'s voice.
+fn wake(hz: f32) -> Vec<f32> {
+    tone(hz, 0.4, 1.5)
+}
+
+/// Talk without the wake word.
+fn talk(hz: f32) -> Vec<f32> {
+    tone(hz, 0.08, 1.2)
+}
+
+async fn fake_rig(talking: bool) -> (Rig, FakeEngines) {
+    let engines = FakeEngines::default();
+    let print = Voiceprint {
+        model: enroll::model_id().into(),
+        embedding: Pitch.embed(&tone(USER_HZ, 0.3, 1.0)).unwrap(),
+        made_ms: 1,
+        seconds: 20.0,
+    };
+    let rig = ears_rig(RigOpts {
+        engines: Arc::new(engines.clone()),
+        voiceprint: Some(print),
+        talking,
+    })
+    .await;
+    (rig, engines)
+}
+
+fn answers(r: &Rig) -> usize {
+    r.conv()
+        .iter()
+        .filter(|(w, t)| *w == Who::Jarvis && t.starts_with("You asked"))
+        .count()
+}
+
+#[tokio::test]
+async fn the_users_wake_is_answered_other_voices_are_not() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait_log("accepted: the user's voice").await;
+    // The same line in another voice (the TV): dropped, logged.
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(OTHER_HZ));
+    r.wait_log("ignored: another voice").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(answers(&r), 1, "{:#?}", r.conv());
+}
+
+#[tokio::test]
+async fn talking_about_him_is_ignored() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("I told jarvis to do that", 0.9);
+    r.jarvis.listen_now();
+    r.wait_log("push-to-talk: listening").await;
+    r.mic.play(&talk(USER_HZ));
+    r.wait_log("ignored: talking about me").await;
+    // Said to him, even "go quiet" inside it isn't a command.
+    e.will_hear("A jarvis I told jarvis to go quiet", 0.9);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.jarvis.hub.status().ears.muted_until_ms, 0);
+    assert_eq!(answers(&r), 0, "{:#?}", r.conv());
+}
+
+#[tokio::test]
+async fn a_mumble_gets_say_again_and_the_answer_is_heard_without_the_wake_word() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis sc obbora revolting", 0.3);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "Say again?").await;
+    r.wait_log("follow-up: listening 8 s").await;
+    r.wait_idle().await;
+    e.will_hear("Yeah do that", 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: Yeah do that").await;
+    // Someone else answering in the window: dropped.
+    r.wait_idle().await;
+    e.will_hear("A jarvis I don't know", 0.3);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("follow-up: listening").await;
+    r.wait_idle().await;
+    e.will_hear("Sure", 0.8);
+    r.mic.play(&talk(OTHER_HZ));
+    r.wait_log("in the follow-up window").await;
+    r.wait_log("ignored: another voice").await;
+}
+
+#[tokio::test]
+async fn quiet_and_dismiss_and_barge_in() {
+    let (r, e) = fake_rig(true).await;
+    // "Go quiet for twenty minutes": muted, he says till when.
+    e.will_hear("A jarvis go quiet for twenty minutes", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "Going quiet till").await;
+    let until = r.jarvis.hub.status().ears.muted_until_ms;
+    let expect = vibe_client::jarvis::now_ms() + 20 * 60_000;
+    assert!(until > expect - 60_000 && until <= expect, "{until}");
+    r.jarvis.mute(0);
+    r.jarvis.hub.stop_speaking();
+    r.wait("him to stop talking", || !r.jarvis.hub.is_speaking())
+        .await;
+    r.wait_idle().await;
+    // Talking: the wake word cuts in, "never mind" dismisses.
+    r.jarvis.hub.notice("A very long brief, boss.");
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    e.will_hear("A jarvis never mind", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("barge-in: \"hey Jarvis\"").await;
+    r.wait_log("command: Dismiss").await;
+    assert!(!r.jarvis.hub.is_speaking());
+    r.wait_idle().await;
+    // Another voice can't cut him off.
+    r.jarvis.hub.notice("Another long one, boss.");
+    r.wait("him talking again", || r.jarvis.hub.is_speaking())
+        .await;
+    r.mic.play(&wake(OTHER_HZ));
+    r.wait_log("barge-in ignored").await;
+    assert!(r.jarvis.hub.is_speaking());
+}
