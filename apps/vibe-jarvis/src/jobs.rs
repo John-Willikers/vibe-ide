@@ -552,9 +552,29 @@ impl Jobs {
     /// A job failed: say why and ask about retrying. A retry goes through
     /// the same gate as a Fable offer: it runs only on the user's yes to
     /// this question (Fable or Opus alike).
+    ///
+    /// Said when it's a good time (not over the user's talk, not while
+    /// he's held, [`crate::announce`]); the question is asked again then.
     fn report_failed(&self, job: &JobView) {
         self.offer(&job.id, Ask::Retry);
-        self.hub.notice(&failure_text(job));
+        let mut item = crate::announce::Item::new(
+            crate::announce::Kind::JobFailed,
+            "",
+            &job.id,
+            &job.title,
+            vibe_client::jarvis::now_ms(),
+        );
+        item.said = failure_text(job);
+        item.job = Some(job.id.clone());
+        self.hub.speak_up(item);
+    }
+
+    /// Job `id`'s failure was just said (maybe a while after it failed):
+    /// its retry question is the one waiting for a yes again.
+    pub fn ask_again(&self, id: &str) {
+        if self.get(id).is_some_and(|j| j.state == JobState::Failed) {
+            self.offer(id, Ask::Retry);
+        }
     }
 }
 

@@ -221,8 +221,14 @@ async fn each_tool_through_claude_and_the_mcp_server() {
             .count(),
         6
     );
-    // And the conversation has each question and answer.
-    let said: Vec<Who> = panel.conversation.iter().map(|c| c.who).collect();
+    // And the conversation has each question and answer (and what he
+    // spoke up about on his own: the session finishing its turn).
+    let said: Vec<Who> = panel
+        .conversation
+        .iter()
+        .map(|c| c.who)
+        .filter(|w| *w != Who::Notice)
+        .collect();
     assert_eq!(said.len(), 12, "{:?}", panel.conversation);
     assert!(said.chunks(2).all(|pair| pair == [Who::User, Who::Jarvis]));
 }

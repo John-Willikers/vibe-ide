@@ -246,6 +246,7 @@ pub fn app_config(
         },
         voice: None,
         ears: None,
+        announce: Default::default(),
     }
 }
 

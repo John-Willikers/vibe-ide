@@ -44,6 +44,8 @@ pub struct Config {
     pub voice: Option<VoiceSetup>,
     /// The ears; `None`: typed questions only.
     pub ears: Option<crate::ears::EarsSetup>,
+    /// How he paces speaking up on his own ([`crate::announce`]).
+    pub announce: crate::announce::AnnounceConfig,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -88,6 +90,7 @@ impl Config {
             gist: crate::gist_writer::GistConfig::default(),
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
             ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
+            announce: crate::announce::AnnounceConfig::default(),
         }
     }
 }
@@ -106,6 +109,8 @@ pub struct Jarvis {
     pub jobs: Arc<crate::jobs::Jobs>,
     /// The ears (when [`Config::ears`] is set).
     pub ears: Option<Arc<crate::ears::Ears>>,
+    /// What he'll speak up about, and when.
+    pub announcer: Arc<crate::announce::Announcer>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -143,7 +148,13 @@ impl Jarvis {
         let listener = vibe_ipc::Listener::bind(&cfg.endpoint)
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.endpoint.display()))?;
         let pool = HostPool::new(Arc::clone(&hub), cfg.vibed.clone(), cfg.backoff);
+        let host_events = pool.watch_events();
         pool.start(cfg.hosts.clone());
+        let announcer = crate::announce::Announcer::new(cfg.announce.clone());
+        {
+            let a = Arc::clone(&announcer);
+            hub.set_speak_up(Arc::new(move |item| a.push(item)));
+        }
         let context: crate::brain::ContextFn = {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
@@ -184,6 +195,7 @@ impl Jarvis {
             voice,
             jobs,
             ears: cfg_ears,
+            announcer,
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
@@ -203,6 +215,7 @@ impl Jarvis {
         tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
         tokio::spawn(Arc::clone(&jarvis).run_ears());
+        tokio::spawn(Arc::clone(&jarvis).run_announcer(host_events));
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }

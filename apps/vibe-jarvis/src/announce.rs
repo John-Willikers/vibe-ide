@@ -77,6 +77,9 @@ pub struct Item {
     pub repeats: u32,
     /// Announced, then held ("not right now"): it goes first again.
     pub again: bool,
+    /// The failed job it is about (its retry question is asked again
+    /// when it's said).
+    pub job: Option<String>,
 }
 
 impl Item {
@@ -94,6 +97,7 @@ impl Item {
             at_ms,
             repeats: 0,
             again: false,
+            job: None,
         }
     }
 
@@ -288,6 +292,248 @@ pub fn brief(item: &Item) -> String {
             item.repeats + 1
         ),
         Kind::AgentDone => format!("A background agent is back: {name}."),
+    }
+}
+
+/// What the announcer knows of the moment ([`Desk::step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Env {
+    /// He's talking, thinking over a question or hearing one: not now.
+    pub busy: bool,
+}
+
+/// What to do now ([`Desk::step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Nothing (nothing waiting, or not a good time).
+    Idle,
+    /// Say this item (taken from the queue).
+    Say(Item),
+}
+
+/// The announcer's state: the queue and what was said last. Pure: the
+/// time comes in as Unix milliseconds ([`Desk::step`]), so it's tested
+/// with a made-up clock.
+#[derive(Debug, Default)]
+pub struct Desk {
+    pub queue: Queue,
+    /// The last item said, and when.
+    last: Option<(Item, u64)>,
+}
+
+impl Desk {
+    pub fn push(&mut self, item: Item) -> u64 {
+        self.queue.push(item)
+    }
+
+    /// The last item said, and when (Unix ms).
+    pub fn last(&self) -> Option<&(Item, u64)> {
+        self.last.as_ref()
+    }
+
+    /// What to do at `now` in `env`: one item at a time, never over
+    /// himself.
+    pub fn step(&mut self, now: u64, env: Env) -> Action {
+        if self.queue.is_empty() || env.busy {
+            return Action::Idle;
+        }
+        let Some(item) = self.queue.pop() else {
+            return Action::Idle;
+        };
+        self.last = Some((item.clone(), now));
+        Action::Say(item)
+    }
+}
+
+/// How the announcer paces itself.
+#[derive(Debug, Clone)]
+pub struct AnnounceConfig {
+    /// How often the moment is looked at again (is he still talking?).
+    pub poll: std::time::Duration,
+}
+
+impl Default for AnnounceConfig {
+    fn default() -> Self {
+        Self {
+            poll: std::time::Duration::from_millis(300),
+        }
+    }
+}
+
+/// The running announcer: the [`Desk`] and its wake-up.
+pub struct Announcer {
+    pub cfg: AnnounceConfig,
+    desk: std::sync::Mutex<Desk>,
+    wake: tokio::sync::Notify,
+}
+
+impl Announcer {
+    pub fn new(cfg: AnnounceConfig) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            cfg,
+            desk: std::sync::Mutex::new(Desk::default()),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn desk(&self) -> std::sync::MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue `item` and look at the moment at once.
+    pub fn push(&self, item: Item) {
+        self.desk().push(item);
+        self.wake.notify_one();
+    }
+
+    /// Look at the moment again now (something changed).
+    pub fn poke(&self) {
+        self.wake.notify_one();
+    }
+}
+
+/// The first line of a gist card's intent, as a name ("Dale's tavern
+/// dialogue").
+pub fn card_name(c: &vibe_client::jarvis::GistCard) -> Option<String> {
+    c.intent
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| crate::hub::clip(l.trim_end_matches('.'), 80))
+}
+
+impl crate::app::Jarvis {
+    /// Speak up about what the hosts push (and what the hub is handed,
+    /// [`crate::hub::Hub::speak_up`]), one at a time, until the app
+    /// goes.
+    pub async fn run_announcer(
+        self: std::sync::Arc<Self>,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<(String, HostEvent)>,
+    ) {
+        loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Some((host, ev)) => self.on_host_event(&host, &ev),
+                    None => return,
+                },
+                _ = self.announcer.wake.notified() => {}
+                _ = tokio::time::sleep(self.announcer.cfg.poll) => {}
+            }
+            self.announce_now();
+        }
+    }
+
+    /// Host `host`'s event `ev`: queued when it is worth bringing up
+    /// (said when it's a good time).
+    pub fn on_host_event(&self, host: &str, ev: &HostEvent) {
+        let Some(item) = item_of(host, ev) else {
+            return;
+        };
+        let item = self.named(item);
+        self.hub.debug(
+            vibe_client::jarvis::DebugKind::Event,
+            &format!("to bring up: {}", item.kind.label()),
+            &brief(&item),
+        );
+        self.announcer.push(item);
+    }
+
+    /// What's going on right now, for the [`Desk`].
+    fn moment(&self) -> Env {
+        let status = self.hub.status();
+        let busy = self.hub.is_speaking()
+            || status.brain.state == vibe_client::jarvis::BrainState::Thinking
+            || status.ears.state == vibe_client::jarvis::EarsState::Hearing;
+        Env { busy }
+    }
+
+    /// Step the desk and do what it says.
+    fn announce_now(&self) {
+        loop {
+            let env = self.moment();
+            let action = self
+                .announcer
+                .desk()
+                .step(vibe_client::jarvis::now_ms(), env);
+            match action {
+                Action::Idle => return,
+                Action::Say(item) => {
+                    if !self.still_worth_it(&item) {
+                        self.hub.debug(
+                            vibe_client::jarvis::DebugKind::Event,
+                            &format!("dropped: {} (not any more)", item.kind.label()),
+                            &brief(&item),
+                        );
+                        continue;
+                    }
+                    self.say_item(&item);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Say `item`, and listen for "not right now" after it.
+    fn say_item(&self, item: &Item) {
+        if let Some(job) = &item.job {
+            self.jobs.ask_again(job);
+        }
+        self.hub.notice(&brief(item));
+        self.follow_up();
+    }
+
+    /// `item` still matters: a prompt's session still waits for input.
+    fn still_worth_it(&self, item: &Item) -> bool {
+        if item.kind != Kind::Prompt {
+            return true;
+        }
+        let Some(session) = &item.session_id else {
+            return true;
+        };
+        let Some(slot) = self
+            .pool
+            .hosts()
+            .into_iter()
+            .find(|s| s.spec.key == item.host)
+        else {
+            return true;
+        };
+        let s = slot.lock();
+        match s.sessions.get(session) {
+            Some(info) => info.status == vibe_proto::SessionStatus::NeedsInput,
+            // Not listed (yet): trust the notification.
+            None => true,
+        }
+    }
+
+    /// `item` named by its session's gist card, else the session's name
+    /// (else the notification's title, as it came).
+    fn named(&self, mut item: Item) -> Item {
+        if !matches!(item.kind, Kind::Prompt | Kind::Done) {
+            return item;
+        }
+        let Some(session) = item.session_id.clone() else {
+            return item;
+        };
+        if let Some(name) = self
+            .gists
+            .find(Some(&item.host), &session)
+            .as_ref()
+            .and_then(card_name)
+        {
+            item.name = name;
+            return item;
+        }
+        if let Some(slot) = self
+            .pool
+            .hosts()
+            .into_iter()
+            .find(|s| s.spec.key == item.host)
+            && let Some(info) = slot.lock().sessions.get(&session)
+        {
+            item.name = crate::snapshot::session_name(info);
+        }
+        item
     }
 }
 

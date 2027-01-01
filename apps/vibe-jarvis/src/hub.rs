@@ -28,7 +28,12 @@ pub struct Hub {
     tx: broadcast::Sender<Event>,
     ui: Arc<dyn Ui>,
     speaker: Arc<dyn Speaker>,
+    /// Where [`speak_up`](Hub::speak_up) items go (the announcer).
+    speak_up: Mutex<Option<SpeakUp>>,
 }
+
+/// Takes what Jarvis wants to bring up on his own ([`Hub::speak_up`]).
+pub type SpeakUp = Arc<dyn Fn(crate::announce::Item) + Send + Sync>;
 
 #[derive(Default)]
 struct Inner {
@@ -48,6 +53,7 @@ impl Hub {
             tx,
             ui,
             speaker,
+            speak_up: Mutex::new(None),
         });
         hub.ui.health(Health::Ok, health_tip(Health::Ok));
         hub
@@ -147,6 +153,25 @@ impl Hub {
         log::info!("notice: {text}");
         self.push_conv(Who::Notice, text, "");
         self.speaker.say(text);
+    }
+
+    /// Bring `item` up when it's a good time ([`crate::announce`]); with
+    /// no announcer, at once.
+    pub fn speak_up(&self, item: crate::announce::Item) {
+        let sink = self
+            .speak_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match sink {
+            Some(f) => f(item),
+            None => self.notice(&crate::announce::brief(&item)),
+        }
+    }
+
+    /// Where [`speak_up`](Self::speak_up) items go from now on.
+    pub fn set_speak_up(&self, f: SpeakUp) {
+        *self.speak_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// A debug-log line (also logged).
