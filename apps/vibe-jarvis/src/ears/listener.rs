@@ -11,8 +11,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use vibe_client::jarvis::EarsState;
 use vibe_voice::{AudioSource, Recorder};
 
-use super::engines::{Engines, Phrase, Wake};
-use super::ring::Ring;
+use super::engines::{Engines, Phrase, Stt, Wake};
+use super::ring::{Ring, samples};
+use super::vad::{FRAME, Vad};
 
 /// Makes the microphone for an input device name ("" for the default).
 pub type MicFn = Arc<dyn Fn(&str) -> Box<dyn AudioSource> + Send + Sync>;
@@ -26,6 +27,15 @@ pub struct ListenerConfig {
     pub poll: Duration,
     /// After the microphone failed, try it again this often.
     pub mic_retry: Duration,
+    /// An utterance ends after this much silence.
+    pub end_silence: Duration,
+    /// Audio before the wake word's hit kept with the utterance (the wake
+    /// phrase itself: the hit comes as it ends).
+    pub pre_roll: Duration,
+    /// After the hotkey, give up when nobody talks for this long.
+    pub no_speech: Duration,
+    /// Longest utterance.
+    pub max_utterance: Duration,
 }
 
 impl Default for ListenerConfig {
@@ -34,6 +44,10 @@ impl Default for ListenerConfig {
             ring: Duration::from_secs(30),
             poll: Duration::from_millis(20),
             mic_retry: Duration::from_secs(2),
+            end_silence: Duration::from_secs(1),
+            pre_roll: Duration::from_millis(1500),
+            no_speech: Duration::from_secs(5),
+            max_utterance: Duration::from_secs(20),
         }
     }
 }
@@ -45,9 +59,51 @@ pub enum EarsEvent {
     State(EarsState, String),
     /// A line for the debug log: `(text, detail)`.
     Debug(String, String),
-    /// A phrase was spotted.
-    Spotted(Phrase),
+    /// An utterance was heard.
+    Heard(Utterance),
 }
+
+/// What started listening for an utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The wake word.
+    Wake(Phrase),
+}
+
+/// An utterance heard: what was said, how sure the recognizer is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Utterance {
+    pub trigger: Trigger,
+    /// The transcript (the wake phrase still in front).
+    pub text: String,
+    pub confidence: Option<f32>,
+    /// Someone was already talking when the wake word came (it may be
+    /// part of a sentence, not a call).
+    pub speech_before: bool,
+    /// How long it was.
+    pub secs: f32,
+}
+
+/// Listening for an utterance.
+struct Capture {
+    trigger: Trigger,
+    /// Where its audio starts (ring position).
+    start: u64,
+    stt: Box<dyn Stt>,
+    /// Speech was heard (the wake phrase counts).
+    speech: bool,
+    /// The end of the last voiced frame.
+    last_voiced: u64,
+    speech_before: bool,
+}
+
+enum Mode {
+    Sleeping,
+    Capture(Capture),
+}
+
+/// Frames of voice activity kept (5 s).
+const VOICED_KEPT: usize = 250;
 
 /// Shared between the async side and the thread.
 #[derive(Default)]
@@ -89,6 +145,10 @@ pub struct Listener {
     mic: Option<Mic>,
     next_try: Instant,
     state: EarsState,
+    vad: Vad,
+    /// The newest frames' voice activity, oldest first.
+    voiced: std::collections::VecDeque<bool>,
+    mode: Mode,
 }
 
 impl Listener {
@@ -111,6 +171,9 @@ impl Listener {
             mic: None,
             next_try: Instant::now(),
             state: EarsState::Starting,
+            vad: Vad::default(),
+            voiced: std::collections::VecDeque::with_capacity(VOICED_KEPT),
+            mode: Mode::Sleeping,
         })
     }
 
@@ -185,25 +248,125 @@ impl Listener {
     }
 
     /// Listen to a chunk.
-    fn hear(&mut self, samples: &[f32]) {
-        let Some(phrase) = self.wake.push(samples) else {
+    fn hear(&mut self, chunk: &[f32]) {
+        // Voice activity, frame by frame, with each frame's end position.
+        let chunk_start = self.ring.end() - chunk.len() as u64;
+        let mut frames = Vec::new();
+        let mut pos = chunk_start;
+        self.vad.feed(chunk, |v| {
+            pos += FRAME as u64;
+            frames.push((v, pos));
+        });
+        for &(v, _) in &frames {
+            if self.voiced.len() == VOICED_KEPT {
+                self.voiced.pop_front();
+            }
+            self.voiced.push_back(v);
+        }
+        // The spotter hears everything (its clock stays whole).
+        let spotted = self.wake.push(chunk);
+        match &mut self.mode {
+            Mode::Sleeping => {
+                if let Some(p) = spotted {
+                    self.spotted(p);
+                }
+            }
+            Mode::Capture(c) => {
+                c.stt.push(chunk);
+                if let Some(&(_, end)) = frames.iter().rev().find(|(v, _)| *v) {
+                    c.speech = true;
+                    c.last_voiced = end;
+                }
+                let now = self.ring.end();
+                let len = now.saturating_sub(c.start);
+                let silent = now.saturating_sub(c.last_voiced);
+                let done = if c.speech {
+                    silent >= samples(self.cfg.end_silence.as_secs_f32()) as u64
+                } else {
+                    len >= samples(self.cfg.no_speech.as_secs_f32()) as u64
+                };
+                if done || len >= samples(self.cfg.max_utterance.as_secs_f32()) as u64 {
+                    self.finish();
+                }
+            }
+        }
+    }
+
+    /// A phrase was spotted while sleeping.
+    fn spotted(&mut self, phrase: Phrase) {
+        if !phrase.wakes() {
             return;
-        };
-        if phrase.wakes() && self.control.muted() {
+        }
+        if self.control.muted() {
             self.debug(
                 &format!("wake word while muted: \"{}\" ignored", phrase.text()),
                 "",
             );
             return;
         }
-        self.debug(&format!("wake word: \"{}\"", phrase.text()), "");
-        self.emit(EarsEvent::Spotted(phrase));
+        // Talk in the second before the wake phrase (~1 s long, heard as
+        // it ends): it may be a sentence about him, not a call.
+        let before = self
+            .voiced
+            .iter()
+            .rev()
+            .skip(50)
+            .take(50)
+            .filter(|v| **v)
+            .count();
+        let speech_before = before >= 15;
+        self.debug(
+            &format!("wake word: \"{}\"", phrase.text()),
+            if speech_before {
+                "someone was talking just before it"
+            } else {
+                ""
+            },
+        );
+        let start = self.ring.back(self.cfg.pre_roll.as_secs_f32());
+        self.capture(Trigger::Wake(phrase), start, true, speech_before);
     }
 
-    /// The engines (for what follows a wake).
-    #[allow(dead_code)]
-    fn engines(&self) -> &Arc<dyn Engines> {
-        &self.engines
+    /// Start hearing an utterance from `start` (ring position).
+    fn capture(&mut self, trigger: Trigger, start: u64, speech: bool, speech_before: bool) {
+        let mut stt = match self.engines.stt() {
+            Ok(s) => s,
+            Err(e) => {
+                self.debug("can't transcribe", &e);
+                return;
+            }
+        };
+        stt.push(&self.ring.since(start));
+        self.set_state(EarsState::Hearing, "");
+        self.mode = Mode::Capture(Capture {
+            trigger,
+            start,
+            stt,
+            speech,
+            last_voiced: self.ring.end(),
+            speech_before,
+        });
+    }
+
+    /// The utterance is over: report it, back to sleep.
+    fn finish(&mut self) {
+        let Mode::Capture(mut c) = std::mem::replace(&mut self.mode, Mode::Sleeping) else {
+            return;
+        };
+        self.set_state(EarsState::Listening, "");
+        if !c.speech {
+            self.debug("nobody talked: back to sleep", "");
+            return;
+        }
+        let heard = c.stt.finish();
+        let secs = self.ring.end().saturating_sub(c.start) as f32 / vibe_voice::SAMPLE_RATE as f32;
+        self.emit(EarsEvent::Heard(Utterance {
+            trigger: c.trigger,
+            text: heard.text,
+            confidence: heard.confidence,
+            speech_before: c.speech_before,
+            secs,
+        }));
     }
 }
 

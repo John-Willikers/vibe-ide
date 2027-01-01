@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use vibe_client::jarvis::{DebugKind, EarsState};
+use vibe_client::jarvis::{DebugKind, EarsState, Who};
 use vibe_jarvis::app::Jarvis;
 use vibe_jarvis::ears::EarsSetup;
 use vibe_jarvis::ears::engines::SherpaEngines;
@@ -172,6 +172,26 @@ impl Rig {
         .await;
     }
 
+    /// The conversation: `(who, text)`.
+    fn conv(&self) -> Vec<(Who, String)> {
+        self.jarvis
+            .hub
+            .panel()
+            .conversation
+            .iter()
+            .map(|c| (c.who, c.text.clone()))
+            .collect()
+    }
+
+    async fn wait_said(&self, who: Who, needle: &str) {
+        wait_for(&format!("{who:?} saying \"{needle}\""), || {
+            self.conv()
+                .iter()
+                .any(|(w, t)| *w == who && t.contains(needle))
+        })
+        .await;
+    }
+
     async fn wait_idle(&self) {
         wait_for("the clips to play", || self.mic.idle()).await;
     }
@@ -205,6 +225,33 @@ async fn both_wake_phrases_are_spotted() {
         !r.ears_log()[before..]
             .iter()
             .any(|l| l.contains("wake word")),
+        "{:#?}",
+        r.ears_log()
+    );
+}
+
+#[tokio::test]
+async fn after_the_wake_word_the_question_is_transcribed_and_answered() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    r.mic.say("me-hey-running");
+    r.wait_said(Who::User, "What's running").await;
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    // The wake phrase came off; the debug log has what was heard and how.
+    assert!(
+        !r.conv()
+            .iter()
+            .any(|(_, t)| t.to_lowercase().contains("jarvis")),
+        "{:#?}",
+        r.conv()
+    );
+    r.wait_log("heard: ").await;
+    assert!(
+        r.ears_log()
+            .iter()
+            .any(|l| l.contains("after \"hey Jarvis\"") && l.contains("confidence")),
         "{:#?}",
         r.ears_log()
     );

@@ -426,6 +426,17 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
+        self.answer(text).await
+    }
+
+    /// A spoken question (the ears heard it): like [`ask`](Self::ask).
+    pub async fn ask_heard(&self, text: &str) -> (String, bool) {
+        self.hub.user_spoke(text);
+        self.answer(text).await
+    }
+
+    /// The user's `text` (already in the conversation): the answer.
+    async fn answer(&self, text: &str) -> (String, bool) {
         // The answer to "want it?" (a Fable offer, a retry): the app's
         // own gate, the brain isn't asked.
         if let Some(reply) = self.jobs.answer(text) {

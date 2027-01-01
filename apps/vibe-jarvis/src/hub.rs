@@ -105,6 +105,13 @@ impl Hub {
         self.debug(DebugKind::Heard, &format!("typed: {text}"), "");
     }
 
+    /// The user said `text` out loud (the ears heard it).
+    pub fn user_spoke(&self, text: &str) {
+        log::info!("user (spoken): {text}");
+        self.push_conv(Who::User, text, "");
+        self.debug(DebugKind::Heard, &format!("said: {text}"), "");
+    }
+
     /// Jarvis's answer: all of it in the panel, its lead spoken.
     pub fn jarvis_said(&self, text: &str) {
         self.jarvis_answered(text, crate::ui::lead(text));

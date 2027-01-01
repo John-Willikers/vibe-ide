@@ -12,6 +12,7 @@
 
 pub mod engines;
 pub mod listener;
+pub mod phrases;
 pub mod ring;
 pub mod vad;
 
@@ -24,7 +25,7 @@ use vibe_client::jarvis::{DebugKind, EarsSettings, EarsState};
 
 use crate::app::Jarvis;
 use engines::{Engines, SherpaEngines};
-use listener::{Control, EarsEvent, Listener, ListenerConfig, MicFn};
+use listener::{Control, EarsEvent, Listener, ListenerConfig, MicFn, Trigger, Utterance};
 
 /// How the app's ears are set up ([`crate::app::Config::ears`]).
 #[derive(Clone)]
@@ -110,6 +111,22 @@ impl Drop for Ears {
     }
 }
 
+/// An utterance's particulars, for the debug log.
+pub fn describe(u: &Utterance) -> String {
+    let how = match u.trigger {
+        Trigger::Wake(p) => format!("after \"{}\"", p.text()),
+    };
+    let conf = u.confidence.map_or_else(
+        || "confidence unknown".to_string(),
+        |c| format!("confidence {c:.2}"),
+    );
+    let mut d = format!("{how}, {:.1} s, {conf}", u.secs);
+    if u.speech_before {
+        d.push_str(", someone was talking just before the wake word");
+    }
+    d
+}
+
 impl Jarvis {
     /// The ears' life: prepare the engines (downloads), start the
     /// listening thread, and act on what it hears until it stops.
@@ -174,9 +191,30 @@ impl Jarvis {
             match ev {
                 EarsEvent::State(state, detail) => self.set_ears_state(state, &detail),
                 EarsEvent::Debug(text, detail) => self.hub.debug(DebugKind::Ears, &text, &detail),
-                EarsEvent::Spotted(_) => {}
+                EarsEvent::Heard(u) => self.heard(u),
             }
         }
+    }
+
+    /// An utterance: what to do about it.
+    fn heard(self: &Arc<Self>, u: Utterance) {
+        let (text, _vocative) = match u.trigger {
+            Trigger::Wake(_) => phrases::strip_wake(&u.text),
+        };
+        self.hub.debug(
+            DebugKind::Ears,
+            &format!("heard: \"{}\"", u.text),
+            &describe(&u),
+        );
+        if text.is_empty() {
+            // Just the wake word: he's listening.
+            self.hub.jarvis_said("Yes, boss?");
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            me.ask_heard(&text).await;
+        });
     }
 
     /// A request about the ears (the panel, the tray).
