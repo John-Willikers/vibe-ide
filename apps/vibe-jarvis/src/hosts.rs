@@ -121,7 +121,7 @@ pub struct SlotState {
 }
 
 impl Slot {
-    fn new(spec: HostSpec) -> Arc<Self> {
+    pub fn new(spec: HostSpec) -> Arc<Self> {
         let (stats, _) = tokio::sync::watch::channel(None);
         Arc::new(Self {
             spec,

@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""A fake `claude` for Jarvis's brain tests (the scripts/fake-claude-stream.py
+pattern): stream-json in and out, one process serving many questions, in the
+shapes Claude Code 2.1.280 prints.
+
+Each user message is `<context>...</context>\\n\\n<question>`. The question
+picks what happens:
+
+  tool NAME {json}   call NAME on the MCP server from --mcp-config (for
+                     real: it starts `vibe-jarvis mcp`), show the tool_use
+                     and tool_result, then answer "NAME said: <result>"
+  tools A, B         call A then B (empty arguments), answer with both
+  crash              exit mid-question (only the first time when there's a
+                     state folder: the retry then answers)
+  crash always       exit mid-question every time
+  fail               a result with is_error (like "Please run /login")
+  context            answer with the context block it got
+  anything else      answer "You asked: <question>"
+
+Every start appends its argv (JSON) to <state>/starts, the state folder
+being --fake-state=DIR (or $FAKE_JARVIS_STATE).
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+ARGS = sys.argv[1:]
+STATE = os.environ.get("FAKE_JARVIS_STATE", "")
+for _a in ARGS:
+    if _a.startswith("--fake-state="):
+        STATE = _a.split("=", 1)[1]
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def se(event):
+    out({"type": "stream_event", "event": event, "parent_tool_use_id": None})
+
+
+def say(mid, text):
+    se({"type": "message_start", "message": {"id": mid, "model": "claude-sonnet-5", "type": "message", "role": "assistant", "content": []}})
+    se({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    se({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+    out({"type": "assistant", "message": {"id": mid, "model": "claude-sonnet-5", "content": [{"type": "text", "text": text}]}, "parent_tool_use_id": None})
+    se({"type": "message_stop"})
+
+
+def result(is_error=False, text="Done."):
+    out({
+        "type": "result",
+        "subtype": "success",
+        "is_error": is_error,
+        "duration_ms": 10,
+        "num_turns": 1,
+        "result": text,
+        "total_cost_usd": 0.001,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    })
+
+
+class Mcp:
+    """A minimal MCP client for the configured vibe-jarvis server."""
+
+    def __init__(self):
+        path = None
+        for a in ARGS:
+            if a.startswith("--mcp-config="):
+                path = a.split("=", 1)[1]
+        cfg = json.load(open(path))["mcpServers"]["vibe-jarvis"]
+        self.p = subprocess.Popen([cfg["command"]] + cfg["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.n = 0
+        init = self.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "1"}})
+        assert init["result"]["serverInfo"]["name"] == "vibe-jarvis", init
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        self.p.stdin.flush()
+
+    def call(self, method, params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError("the MCP server closed")
+            msg = json.loads(line)
+            if msg.get("id") == self.n:
+                return msg
+
+    def tool(self, name, args):
+        r = self.call("tools/call", {"name": name, "arguments": args})
+        if "error" in r:
+            return r["error"]["message"], True
+        res = r["result"]
+        return "".join(c.get("text", "") for c in res["content"]), res.get("isError", False)
+
+
+MCP = None
+
+
+def question_of(line):
+    msg = json.loads(line)
+    text = "".join(b.get("text", "") for b in msg["message"]["content"] if b.get("type") == "text")
+    if "</context>" in text:
+        ctx, q = text.split("</context>", 1)
+        return ctx + "</context>", q.strip()
+    return "", text.strip()
+
+
+def call_tool(n, i, name, args):
+    global MCP
+    if MCP is None:
+        MCP = Mcp()
+    mid = f"msg_{n}_{i}"
+    tid = f"toolu_{n}_{i}"
+    se({"type": "message_start", "message": {"id": mid, "model": "claude-sonnet-5", "type": "message", "role": "assistant", "content": []}})
+    out({"type": "assistant", "message": {"id": mid, "model": "claude-sonnet-5", "content": [{"type": "tool_use", "id": tid, "name": "mcp__vibe-jarvis__" + name, "input": args}]}, "parent_tool_use_id": None})
+    se({"type": "message_stop"})
+    text, is_error = MCP.tool(name, args)
+    out({"type": "user", "message": {"role": "user", "content": [{"tool_use_id": tid, "type": "tool_result", "content": text, "is_error": is_error}]}, "parent_tool_use_id": None})
+    return text, is_error
+
+
+def turn(n, line):
+    ctx, q = question_of(line)
+    out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
+    if q == "crash always":
+        sys.exit(3)
+    if q == "crash":
+        marker = os.path.join(STATE, "crashed") if STATE else ""
+        if not marker or not os.path.exists(marker):
+            if marker:
+                open(marker, "w").close()
+            sys.exit(3)
+        say(f"msg_{n}", "Back on my feet, boss.")
+        result()
+        return
+    if q == "fail":
+        result(is_error=True, text="Invalid API key · Please run /login")
+        return
+    if q == "context":
+        say(f"msg_{n}", ctx)
+        result()
+        return
+    if q.startswith("tool "):
+        rest = q[5:].strip()
+        name, _, raw = rest.partition(" ")
+        args = json.loads(raw) if raw.strip() else {}
+        text, is_error = call_tool(n, 0, name, args)
+        say(f"msg_{n}_end", f"{name} said{' (error)' if is_error else ''}: {text}")
+        result()
+        return
+    if q.startswith("tools "):
+        answers = []
+        for i, name in enumerate(x.strip() for x in q[6:].split(",")):
+            text, _ = call_tool(n, i, name, {})
+            answers.append(f"{name}: {text}")
+        say(f"msg_{n}_end", "\n".join(answers))
+        result()
+        return
+    say(f"msg_{n}", "You asked: " + q)
+    result()
+
+
+if __name__ == "__main__":
+    if STATE:
+        with open(os.path.join(STATE, "starts"), "a") as f:
+            f.write(json.dumps(ARGS) + "\n")
+    n = 0
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        if '"control_request"' in line:
+            out({"type": "control_response", "response": {"subtype": "success"}})
+            continue
+        n += 1
+        turn(n, line)

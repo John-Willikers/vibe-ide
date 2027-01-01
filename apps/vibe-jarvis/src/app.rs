@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::brain::{Brain, BrainConfig};
 use crate::hosts::{Backoff, HostPool, HostSource};
 use crate::hub::Hub;
 use crate::tray::Command;
@@ -27,6 +28,20 @@ pub struct Config {
     pub hosts: HostSource,
     /// Reconnect delays.
     pub backoff: Backoff,
+    /// How the brain's `claude` runs.
+    pub brain: BrainConfig,
+}
+
+/// Env var: the `claude` to run as the brain (tests, unusual installs).
+pub const CLAUDE_ENV: &str = "VIBE_JARVIS_CLAUDE";
+
+/// The brain's folder: `%LOCALAPPDATA%\Vibe IDE\jarvis` on Windows
+/// (`~/.local/share/Vibe IDE/jarvis` on Linux).
+pub fn default_work_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Vibe IDE")
+        .join("jarvis")
 }
 
 impl Config {
@@ -39,13 +54,20 @@ impl Config {
             .parent()
             .map(|d| d.join(format!("vibe-gui{}", std::env::consts::EXE_SUFFIX)))
             .filter(|p| p.is_file());
+        let endpoint = vibe_client::jarvis::endpoint();
+        let claude = std::env::var_os(CLAUDE_ENV)
+            .filter(|c| !c.is_empty())
+            .map_or_else(|| PathBuf::from("claude"), PathBuf::from);
+        let mut brain = BrainConfig::new(claude, default_work_dir());
+        brain.mcp = Some((exe.clone(), endpoint.clone()));
         Self {
-            endpoint: vibe_client::jarvis::endpoint(),
+            endpoint,
             exe,
             vibed,
             gui,
             hosts: HostSource::Saved(None),
             backoff: Backoff::default(),
+            brain,
         }
     }
 }
@@ -55,6 +77,7 @@ pub struct Jarvis {
     pub cfg: Config,
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
+    pub brain: Arc<Brain>,
 }
 
 impl Jarvis {
@@ -67,8 +90,29 @@ impl Jarvis {
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.endpoint.display()))?;
         let pool = HostPool::new(Arc::clone(&hub), cfg.vibed.clone(), cfg.backoff);
         pool.start(cfg.hosts.clone());
-        let jarvis = Arc::new(Self { cfg, hub, pool });
+        let context: crate::brain::ContextFn = {
+            let pool = Arc::clone(&pool);
+            let hub = Arc::clone(&hub);
+            Arc::new(move || {
+                crate::context::render(
+                    &pool.hosts(),
+                    &hub.status().held,
+                    &crate::context::now_text(),
+                )
+            })
+        };
+        let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), context);
+        let jarvis = Arc::new(Self {
+            cfg,
+            hub,
+            pool,
+            brain,
+        });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
+        {
+            let brain = Arc::clone(&jarvis.brain);
+            tokio::spawn(async move { brain.warm_up().await });
+        }
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }
@@ -104,9 +148,21 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
-        let answer = "My brain isn't wired up yet, boss.".to_string();
-        self.hub.jarvis_said(&answer);
-        (answer, true)
+        match self.brain.ask(text).await {
+            Ok(reply) => {
+                let text = if reply.text.is_empty() {
+                    "I came up blank on that one, boss.".to_string()
+                } else {
+                    reply.text
+                };
+                self.hub.jarvis_said(&text);
+                (text, false)
+            }
+            Err(msg) => {
+                self.hub.jarvis_said(&msg);
+                (msg, true)
+            }
+        }
     }
 
     /// A tool call from `vibe-jarvis mcp`.

@@ -57,3 +57,4 @@ tempfile.workspace = true
 # In-process daemons for the host-pool tests (the daemon is unix-only).
 [target.'cfg(unix)'.dev-dependencies]
 vibed.workspace = true
+libc.workspace = true

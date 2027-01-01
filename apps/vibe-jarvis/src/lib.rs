@@ -8,6 +8,8 @@
 //!   points (the tray, the voice of #207);
 //! - [`hosts`]: one connection per host, reconnecting with backoff;
 //!   [`snapshot`]: what each host pushed (sessions, events);
+//! - [`brain`]: the persistent `claude`; [`context`]: the snapshot put
+//!   in front of each question;
 //! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -16,6 +18,8 @@
 
 pub mod app;
 pub mod autostart;
+pub mod brain;
+pub mod context;
 pub mod hosts;
 pub mod hub;
 pub mod instance;
