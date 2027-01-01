@@ -8,6 +8,8 @@
 //!   points (the tray, the voice of #207);
 //! - [`hosts`]: one connection per host, reconnecting with backoff;
 //!   [`snapshot`]: what each host pushed (sessions, events);
+//! - [`style`]: the brief, the short and skinny, tell me more; spoken
+//!   text vs full text;
 //! - [`brain`]: the persistent `claude` ([`claude_check`]: finding it,
 //!   or how to install it); [`context`]: the snapshot put
 //!   in front of each question;
@@ -33,6 +35,7 @@ pub mod mcp;
 pub mod server;
 pub mod settings;
 pub mod snapshot;
+pub mod style;
 pub mod tools;
 pub mod tray;
 pub mod ui;

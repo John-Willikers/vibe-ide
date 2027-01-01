@@ -268,8 +268,12 @@ pub struct ConvEntry {
     /// Unix milliseconds.
     pub at_ms: u64,
     pub who: Who,
-    /// The full text (what is spoken may be shorter, from #207 on).
+    /// The full text.
     pub text: String,
+    /// What was said out loud (Jarvis's answers; empty when it was the
+    /// text's first paragraph, as for notices).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub spoken: String,
 }
 
 /// What a debug-log line is about.

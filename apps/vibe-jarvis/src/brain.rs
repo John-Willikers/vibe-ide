@@ -29,6 +29,7 @@ use vibe_client::jarvis::{BrainState, BrainView, DebugKind};
 use vibe_proto::{ChatEvent, ContentBlock};
 
 use crate::hub::{Hub, clip};
+use crate::style::Style;
 
 /// The MCP server's name (tools are `mcp__vibe-jarvis__<tool>` to Claude).
 pub const MCP_SERVER: &str = "vibe-jarvis";
@@ -39,11 +40,25 @@ You are Jarvis, the user's assistant for Vibe IDE. Vibe IDE runs coding agents (
 sessions) in projects on the user's hosts: their own PC and their servers. You keep an eye on \
 every host and answer the user's questions about what is going on there.
 
+Every reply has two parts:
+1. What you say out loud, between <spoken> and </spoken>, first. A voice reads it to the user, \
+so it is plain talk: whole sentences, no lists, no markdown, no code. Leave out the plumbing: no \
+file names, paths, commands, branch names, IDs, pipelines, protocols or tool names. Say numbers \
+the way a person would (\"about ten minutes ago\", \"three sessions\").
+2. After </spoken>, the full answer for the panel, where the user reads everything: the details, \
+names and numbers. Plain text; short lists are fine; no tables.
+
+How long the spoken part is: each message has a <style> tag after the context.
+- <style>brief</style> (the default) is the brief: what was decided, what needs the user, what \
+it costs (time, money, usage limits), the risks, and what's next, in that order, skipping what \
+doesn't apply. About 80 to 150 words: 30 to 60 seconds out loud.
+- <style>short</style> is the short and skinny: exactly two sentences, the heart of it.
+- <style>more</style> is tell me more / break it down: drill into the one part of your last \
+answer the user names (the most important one if they don't), in more depth: up to about 200 \
+words spoken, and as deep as useful in the full answer.
+
 How to answer:
-- Lead with the answer in one or two short sentences: it shows as a desktop notification (and \
-will be spoken aloud later), while the panel keeps your whole answer. Details, if useful, after \
-a blank line. Plain text, no tables.
-- Call the user \"boss\" now and then; be warm and brief, never chatty.
+- Call the user \"boss\" now and then; be warm and to the point, never chatty.
 - Every message starts with a <context> block: the hosts and whether they're connected, the \
 sessions running, recent events, items you are holding. Use it for quick answers, and the \
 vibe-jarvis tools for details or anything the context doesn't show (all projects, idle \
@@ -166,7 +181,10 @@ impl BrainConfig {
 /// A finished answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reply {
+    /// The full text (for the panel).
     pub text: String,
+    /// What is said out loud ([`crate::style::split_reply`]).
+    pub spoken: String,
     /// The tools it called: `(name, input JSON)`.
     pub tools: Vec<(String, String)>,
 }
@@ -312,8 +330,17 @@ impl Brain {
         }
     }
 
-    /// Answer `question`.
+    /// Answer `question`, in the style it asks for ([`Style::detect`]).
     pub async fn ask(self: &Arc<Self>, question: &str) -> Result<Reply, String> {
+        self.ask_styled(question, Style::detect(question)).await
+    }
+
+    /// Answer `question` in `style`.
+    pub async fn ask_styled(
+        self: &Arc<Self>,
+        question: &str,
+        style: Style,
+    ) -> Result<Reply, String> {
         if let Some(text) = self
             .missing
             .lock()
@@ -331,7 +358,12 @@ impl Brain {
             self.ensure(&mut slot).await?;
             let proc = slot.as_mut().expect("ensured");
             self.set_state(BrainState::Thinking, &self.cfg.model);
-            let prompt = format!("{}\n\n{}", (self.context)(), question.trim());
+            let prompt = format!(
+                "{}\n\n{}\n{}",
+                (self.context)(),
+                style.marker(),
+                question.trim()
+            );
             let result = self.turn(proc, &prompt).await;
             match result {
                 Ok(reply) => {
@@ -615,8 +647,10 @@ impl Brain {
                 } else {
                     text
                 };
+                let split = crate::style::split_reply(&text);
                 return Ok(Reply {
-                    text: text.trim().to_string(),
+                    text: split.full,
+                    spoken: split.spoken,
                     tools: turn.tools,
                 });
             }

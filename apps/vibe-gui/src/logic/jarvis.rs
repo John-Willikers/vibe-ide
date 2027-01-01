@@ -174,6 +174,7 @@ mod tests {
             at_ms: 1,
             who: Who::Jarvis,
             text: text.into(),
+            ..Default::default()
         })
     }
 

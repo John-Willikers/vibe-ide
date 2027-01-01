@@ -83,11 +83,12 @@ impl Hub {
         self.lock().status.clone()
     }
 
-    fn push_conv(&self, who: Who, text: &str) {
+    fn push_conv(&self, who: Who, text: &str, spoken: &str) {
         let entry = ConvEntry {
             at_ms: now_ms(),
             who,
             text: text.to_string(),
+            spoken: spoken.to_string(),
         };
         let mut inner = self.lock();
         if inner.conversation.len() == MAX_CONVERSATION {
@@ -100,21 +101,44 @@ impl Hub {
     /// The user typed (or, from #208, said) `text`.
     pub fn user_said(&self, text: &str) {
         log::info!("user: {text}");
-        self.push_conv(Who::User, text);
+        self.push_conv(Who::User, text, "");
         self.debug(DebugKind::Heard, &format!("typed: {text}"), "");
     }
 
-    /// Jarvis's answer: all of it in the panel, spoken (a toast for now).
+    /// Jarvis's answer: all of it in the panel, its lead spoken.
     pub fn jarvis_said(&self, text: &str) {
-        log::info!("jarvis: {text}");
-        self.push_conv(Who::Jarvis, text);
-        self.speaker.say(text);
+        self.jarvis_answered(text, crate::ui::lead(text));
+    }
+
+    /// Jarvis's answer: `full` in the panel, `spoken` said out loud (a
+    /// toast when the voice can't).
+    pub fn jarvis_answered(&self, full: &str, spoken: &str) {
+        log::info!("jarvis: {full}");
+        let spoken = spoken.trim();
+        let kept = if spoken == crate::ui::lead(full) {
+            ""
+        } else {
+            spoken
+        };
+        self.push_conv(Who::Jarvis, full, kept);
+        self.speaker
+            .say(if spoken.is_empty() { full } else { spoken });
+    }
+
+    /// Stop talking (the tray's "Stop talking", barge-in).
+    pub fn stop_speaking(&self) {
+        self.speaker.stop();
+    }
+
+    /// Talking right now.
+    pub fn is_speaking(&self) -> bool {
+        self.speaker.is_speaking()
     }
 
     /// Jarvis speaking up on his own (a host lost or back, the brain).
     pub fn notice(&self, text: &str) {
         log::info!("notice: {text}");
-        self.push_conv(Who::Notice, text);
+        self.push_conv(Who::Notice, text, "");
         self.speaker.say(text);
     }
 

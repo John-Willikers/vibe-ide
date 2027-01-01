@@ -279,15 +279,18 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
-        match self.brain.ask(text).await {
+        let style = crate::style::Style::detect(text);
+        self.hub
+            .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
+        match self.brain.ask_styled(text, style).await {
             Ok(reply) => {
-                let text = if reply.text.is_empty() {
-                    "I came up blank on that one, boss.".to_string()
-                } else {
-                    reply.text
-                };
-                self.hub.jarvis_said(&text);
-                (text, false)
+                if reply.text.is_empty() {
+                    let text = "I came up blank on that one, boss.".to_string();
+                    self.hub.jarvis_said(&text);
+                    return (text, false);
+                }
+                self.hub.jarvis_answered(&reply.text, &reply.spoken);
+                (reply.text, false)
             }
             Err(msg) => {
                 self.hub.jarvis_said(&msg);
