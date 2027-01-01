@@ -28,7 +28,9 @@ use vibe_client::jarvis::{DebugKind, EarsSettings, EarsState};
 
 use crate::app::Jarvis;
 use engines::{Engines, SherpaEngines};
-use listener::{Control, EarsEvent, Listener, ListenerConfig, MicFn, Trigger, Utterance};
+use listener::{
+    Control, EarsEvent, Listener, ListenerConfig, MicFn, Trigger, Utterance, VoiceScore,
+};
 
 /// How the app's ears are set up ([`crate::app::Config::ears`]).
 #[derive(Clone)]
@@ -78,6 +80,11 @@ pub struct Ears {
     pub control: Arc<Control>,
     settings: Mutex<EarsSettings>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Starting and stopping the listener, one at a time (off then on:
+    /// the off lands first).
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped by every off / on: a stale listener's events are dropped.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Ears {
@@ -100,6 +107,8 @@ impl Ears {
             control,
             settings: Mutex::new(settings),
             thread: Mutex::new(None),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+            generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -108,6 +117,17 @@ impl Ears {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// People are talking: someone's voice was heard within `within`,
+    /// wake word or not (#211 waits for a gap before speaking up).
+    pub fn voice_active(&self, within: std::time::Duration) -> bool {
+        self.control.voice_active(within)
+    }
+
+    /// When someone last talked (Unix ms; `None`: nobody yet).
+    pub fn last_voice_ms(&self) -> Option<u64> {
+        self.control.last_voice_ms()
     }
 
     /// Stop the listening thread (quitting, tests).
@@ -172,10 +192,7 @@ pub fn describe(u: &Utterance) -> String {
         || "confidence unknown".to_string(),
         |c| format!("confidence {c:.2}"),
     );
-    let voice = u.voice.map_or_else(
-        || "voice not checked".to_string(),
-        |v| format!("voice {v:.2}"),
-    );
+    let voice = u.voice.label();
     let mut d = format!("{how}, {:.1} s, {conf}, {voice}", u.secs);
     if u.speech_before {
         d.push_str(", someone was talking just before the wake word");
@@ -190,6 +207,8 @@ impl Jarvis {
         let Some(ears) = self.ears.clone() else {
             return;
         };
+        let lifecycle = ears.lifecycle.lock().await;
+        let generation = ears.generation.load(Ordering::SeqCst);
         if !ears.settings().enabled {
             self.set_ears_state(EarsState::Off, "");
             return;
@@ -261,11 +280,17 @@ impl Jarvis {
                 return;
             }
         }
-        self.ears_events(rx).await;
+        drop(lifecycle);
+        self.ears_events(rx, generation).await;
     }
 
-    async fn ears_events(self: &Arc<Self>, mut rx: UnboundedReceiver<EarsEvent>) {
+    async fn ears_events(self: &Arc<Self>, mut rx: UnboundedReceiver<EarsEvent>, generation: u64) {
         while let Some(ev) = rx.recv().await {
+            // Turned off (and maybe on again) since: not this listener's.
+            let Some(ears) = &self.ears else { return };
+            if ears.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
             match ev {
                 EarsEvent::State(state, detail) => {
                     let was = self.hub.status().ears.state;
@@ -310,17 +335,25 @@ impl Jarvis {
         // dropped. The hotkey is the user's own hand: no check.
         let settings = ears.settings();
         let threshold = settings.voice_threshold;
-        match (u.trigger, u.voice) {
+        match (u.trigger, &u.voice) {
             (Trigger::Hotkey, _) => {}
-            (_, Some(v)) if v < threshold => {
+            (_, VoiceScore::Score(v)) if *v < threshold => {
                 log(
                     &format!("ignored: another voice ({v:.2} < {threshold:.2})"),
                     &u.text,
                 );
                 return;
             }
-            (_, Some(v)) => log(&format!("accepted: the user's voice ({v:.2})"), ""),
-            (_, None) => log(
+            // Enrolled but unchecked: never taken for the user.
+            (_, VoiceScore::Failed(why)) => {
+                log(
+                    &format!("ignored: couldn't check the voice ({why})"),
+                    &u.text,
+                );
+                return;
+            }
+            (_, VoiceScore::Score(v)) => log(&format!("accepted: the user's voice ({v:.2})"), ""),
+            (_, VoiceScore::NotEnrolled) => log(
                 "accepted: no voiceprint to check against yet",
                 "teach me the user's voice (the tray's \"Teach Jarvis my voice\")",
             ),
@@ -653,16 +686,34 @@ impl Jarvis {
         // go); on again: start it.
         match (was.enabled, enabled) {
             (true, false) => {
+                ears.generation.fetch_add(1, Ordering::SeqCst);
                 ears.control.stop.store(true, Ordering::SeqCst);
                 let me = Arc::clone(self);
+                // Holding the lifecycle lock before anything awaits: a
+                // quick "on" again waits for this "off" to land.
+                let Ok(guard) = Arc::clone(&ears.lifecycle).try_lock_owned() else {
+                    // A start is in progress: it sees the stop flag / the
+                    // settings and ends; the listener is shut down below.
+                    tokio::spawn(async move {
+                        let _g = ears.lifecycle.lock().await;
+                        let e = Arc::clone(&ears);
+                        let _ = tokio::task::spawn_blocking(move || e.shut_down()).await;
+                        if !ears.settings().enabled {
+                            me.set_ears_state(EarsState::Off, "");
+                        }
+                    });
+                    return;
+                };
                 tokio::spawn(async move {
                     let e = Arc::clone(&ears);
                     let _ = tokio::task::spawn_blocking(move || e.shut_down()).await;
                     me.set_ears_state(EarsState::Off, "");
                     me.hub.debug(DebugKind::Ears, "the ears are off", "");
+                    drop(guard);
                 });
             }
             (false, true) => {
+                ears.generation.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(Arc::clone(self).run_ears());
             }
             _ => {}

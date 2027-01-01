@@ -5,7 +5,7 @@
 //!
 //! Clear cases are settled by [`rules`] (a vocative "hey Jarvis" at the
 //! front with nobody talking before it; "I told Jarvis..."; the hotkey);
-//! the rest go to a cheap one-off model call ([`Check`]): one word back,
+//! the rest go to a cheap one-off Haiku call ([`Check`]): one word back,
 //! TO_ME, ABOUT or UNCLEAR.
 
 use std::path::Path;
@@ -120,7 +120,7 @@ pub struct CheckConfig {
 impl Default for CheckConfig {
     fn default() -> Self {
         Self {
-            model: "sonnet".into(),
+            model: "haiku".into(),
             timeout: Duration::from_secs(20),
             extra_args: Vec::new(),
         }
@@ -320,7 +320,7 @@ mod tests {
         let args = check_args(&CheckConfig::default());
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--model" && w[1] == "sonnet")
+                .any(|w| w[0] == "--model" && w[1] == "haiku")
         );
         assert!(args.contains(&"--tools=".to_string()));
     }

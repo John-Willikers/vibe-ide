@@ -104,14 +104,15 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   (`mod.rs`, each step in the Debug log): the voice check (CAM++ speaker
   embeddings, `crates/vibe-voice/src/speaker_id.rs`, about 28 MB, against
   the voiceprint from enrollment; under 0.5: "ignored: another voice";
-  the hotkey isn't checked), "about me" rules ("I told Jarvis…", "Jarvis
+  a check that fails once enrolled is "ignored: couldn't check the voice",
+  never accepted, barge-ins too; the hotkey isn't checked), "about me" rules ("I told Jarvis…", "Jarvis
   is…": ignored), commands (`phrases.rs`: "fuck off" / "never mind" stop
   him at once; "hold up" / "stop" stop him and listen; "go quiet for an
   hour" or any spoken duration mutes the wake word, the hotkey still
   works; "you can listen again"), the recognizer's confidence (under
   0.45: "Say again?"), then "talking to me?" (`addressee.rs`: a vocative
   wake with nobody talking just before it, the hotkey, a plain yes/no in
-  the follow-up window are to him; the rest goes to a one-off Sonnet call
+  the follow-up window are to him; the rest goes to a one-off Haiku call
   answering TO_ME / ABOUT / UNCLEAR; ABOUT is ignored, UNCLEAR gets "Say
   again?"). Only then does the brain hear it. When his spoken answer ends
   in a question (and after "Yes, boss?" / "Say again?") he listens 8 s
@@ -125,6 +126,8 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   zeros for 10 s (muted, taken) is lost: the tray icon turns grey, one
   toast, and it is tried every 2 s until real audio comes back. The
   models are downloaded once at start into the voice models folder.
+  `Ears::voice_active(within)` / `last_voice_ms()` say whether anyone
+  talked lately (wake word or not), for speaking up only in a gap.
 - Report styles: each question carries a `<style>` tag picked from what
   you said (`src/style.rs`): the brief (the default: decisions, what needs
   you, costs, risks, what's next; no plumbing; 30-60 s out loud), the short

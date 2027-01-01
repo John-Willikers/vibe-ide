@@ -212,7 +212,8 @@ impl Engines for SherpaEngines {
     }
 
     fn wake(&self) -> Result<Box<dyn Wake>, String> {
-        Ok(Box::new(SherpaWake(self.loaded()?.kws.stream())))
+        let stream = self.loaded()?.kws.stream().map_err(|e| e.to_string())?;
+        Ok(Box::new(SherpaWake(stream)))
     }
 
     fn stt(&self) -> Result<Box<dyn Stt>, String> {

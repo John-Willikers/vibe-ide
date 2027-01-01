@@ -23,6 +23,8 @@ const OTHER_HZ: f32 = 700.0;
 struct FakeEngines {
     /// What the transcriber hears next, one per utterance.
     heard: Arc<Mutex<VecDeque<Heard>>>,
+    /// The voice check fails (its model broke, it errors).
+    check_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeEngines {
@@ -65,6 +67,18 @@ impl Stt for FakeStt {
 /// at a right angle.
 struct Pitch;
 
+/// [`Pitch`], unless the engines say the check fails.
+struct MaybePitch(Arc<std::sync::atomic::AtomicBool>);
+
+impl VoiceCheck for MaybePitch {
+    fn embed(&self, s: &[f32]) -> Result<Vec<f32>, String> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the speaker model failed".into());
+        }
+        Pitch.embed(s)
+    }
+}
+
 impl VoiceCheck for Pitch {
     fn embed(&self, s: &[f32]) -> Result<Vec<f32>, String> {
         // Only the tone counts, not the microphone's faint noise.
@@ -91,7 +105,7 @@ impl Engines for FakeEngines {
         Ok(Box::new(FakeStt(Arc::clone(&self.heard))))
     }
     fn voice(&self) -> Result<Arc<dyn VoiceCheck>, String> {
-        Ok(Arc::new(Pitch))
+        Ok(Arc::new(MaybePitch(Arc::clone(&self.check_fails))))
     }
 }
 
@@ -257,4 +271,77 @@ async fn the_ears_turn_off_and_on_from_the_panel() {
     r.wait_idle().await;
     r.mic.play(&wake(USER_HZ));
     r.wait_said(Who::Jarvis, "You asked: What's running").await;
+}
+
+#[tokio::test]
+async fn a_failed_voice_check_is_never_taken_for_the_user() {
+    let (r, e) = fake_rig(true).await;
+    e.check_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Enrolled, the check errors: the wake isn't answered.
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("ignored: couldn't check the voice").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(answers(&r), 0, "{:#?}", r.conv());
+    assert!(
+        !r.ears_log().iter().any(|l| l.starts_with("accepted")),
+        "{:#?}",
+        r.ears_log()
+    );
+    // Nor is a barge-in honoured: he keeps talking.
+    r.jarvis.hub.notice("A very long brief, boss.");
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("barge-in ignored").await;
+    assert!(r.jarvis.hub.is_speaking());
+    assert!(
+        r.ears_log()
+            .iter()
+            .any(|l| l.contains("couldn't check the voice")),
+        "{:#?}",
+        r.ears_log()
+    );
+}
+
+#[tokio::test]
+async fn voice_activity_is_seen_without_a_wake() {
+    let (r, _e) = fake_rig(false).await;
+    let ears = r.jarvis.ears.clone().unwrap();
+    // Faint hiss only: nobody talking.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ears.voice_active(Duration::from_secs(1)));
+    // Talk without the wake word: people are talking.
+    r.mic.play(&talk(OTHER_HZ));
+    r.wait("voice activity", || {
+        ears.voice_active(Duration::from_secs(1))
+    })
+    .await;
+    assert!(ears.last_voice_ms().is_some());
+    r.wait_idle().await;
+    r.wait("a gap", || !ears.voice_active(Duration::from_millis(300)))
+        .await;
+}
+
+#[tokio::test]
+async fn off_then_on_at_once_ends_listening() {
+    let (r, _e) = fake_rig(false).await;
+    let state = |r: &Rig| r.jarvis.hub.status().ears.state;
+    let mut settings = r.jarvis.hub.status().ears.settings;
+    settings.enabled = false;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars {
+            settings: settings.clone(),
+        });
+    settings.enabled = true;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars { settings });
+    r.wait("listening again", || {
+        state(&r) == vibe_client::jarvis::EarsState::Listening
+    })
+    .await;
+    // And it stays there (no late "off").
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(state(&r), vibe_client::jarvis::EarsState::Listening);
 }

@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut first: Option<Vec<f32>> = None;
     for f in &files {
         let samples = load(f)?;
-        let mut stream = kws.stream();
+        let mut stream = kws.stream()?;
         let mut hits = Vec::new();
         for chunk in samples
             .chunks(1600)

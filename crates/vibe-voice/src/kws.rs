@@ -12,7 +12,7 @@
 //! use vibe_voice::kws::{Keyword, KeywordSpotter};
 //! let dir = vibe_voice::models::EarsModel::KwsGigaspeech.dir()?;
 //! let kws = KeywordSpotter::new(&dir, &[Keyword::new("hey_jarvis", "▁HE Y ▁JA R VI S")])?;
-//! let mut stream = kws.stream();
+//! let mut stream = kws.stream()?;
 //! if let Some(hit) = stream.push(&[0.0; 1600]) {
 //!     println!("{} at {:.2}s", hit.keyword, hit.start_time);
 //! }
@@ -271,13 +271,18 @@ impl KeywordSpotter {
     }
 
     /// A new stream (one per microphone).
-    pub fn stream(&self) -> KwsStream {
+    pub fn stream(&self) -> Result<KwsStream> {
         // SAFETY: a valid spotter.
         let ptr = unsafe { (self.inner.api.create_stream)(self.inner.ptr) };
-        KwsStream {
+        if ptr.is_null() {
+            return Err(VoiceError::Local(
+                "could not start listening for the keywords".into(),
+            ));
+        }
+        Ok(KwsStream {
             inner: self.inner.clone(),
             ptr,
-        }
+        })
     }
 }
 

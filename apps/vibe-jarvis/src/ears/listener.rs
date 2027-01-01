@@ -94,7 +94,7 @@ pub enum EarsEvent {
     FollowUp(bool),
     /// Barge-in: the user said `phrase` while he talked (their voice, by
     /// `voice`): stop talking. A wake phrase is followed by an utterance.
-    Barge { phrase: Phrase, voice: Option<f32> },
+    Barge { phrase: Phrase, voice: VoiceScore },
     /// Enrolling: this much of the speech needed was heard (0 to 1).
     EnrollProgress(f32),
     /// Enrollment is over: the voiceprint, or why there is none.
@@ -124,9 +124,31 @@ pub struct Utterance {
     pub speech_before: bool,
     /// How long it was.
     pub secs: f32,
-    /// How much it sounds like the user's voiceprint (cosine); `None`:
-    /// no voiceprint yet, or the check failed.
-    pub voice: Option<f32>,
+    /// How much it sounds like the user's voiceprint.
+    pub voice: VoiceScore,
+}
+
+/// The voice check's outcome.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceScore {
+    /// Nobody enrolled yet: nothing to check against.
+    NotEnrolled,
+    /// Enrolled, but the check couldn't run or failed: why. Never
+    /// counts as the user.
+    Failed(String),
+    /// Similarity to the voiceprint (cosine).
+    Score(f32),
+}
+
+impl VoiceScore {
+    /// For the debug log.
+    pub fn label(&self) -> String {
+        match self {
+            Self::NotEnrolled => "voice not checked (not enrolled)".into(),
+            Self::Failed(why) => format!("voice check failed ({why})"),
+            Self::Score(v) => format!("voice {v:.2}"),
+        }
+    }
 }
 
 /// Listening for an utterance.
@@ -202,6 +224,9 @@ pub struct Control {
     /// He asked something: once he's done talking, listen for the
     /// answer without the wake word.
     pub follow_up: Mutex<Option<FollowUpRequest>>,
+    /// Unix milliseconds of the last voiced 20 ms frame (anyone talking,
+    /// wake word or not); 0: none yet. See [`Control::voice_active`].
+    pub last_voice_ms: AtomicU64,
     /// `f32` bits of [`vibe_client::jarvis::EarsSettings::voice_threshold`]
     /// (barge-in checks the voice here, on a short clip).
     pub voice_threshold: AtomicU32,
@@ -210,6 +235,25 @@ pub struct Control {
 impl Control {
     pub fn muted(&self) -> bool {
         self.muted_until_ms.load(Ordering::SeqCst) > vibe_client::jarvis::now_ms()
+    }
+
+    /// Someone is talking now (a voiced frame was heard).
+    pub fn heard_voice(&self) {
+        self.last_voice_ms
+            .store(vibe_client::jarvis::now_ms(), Ordering::SeqCst);
+    }
+
+    /// When someone last talked (Unix ms; `None`: nobody yet).
+    pub fn last_voice_ms(&self) -> Option<u64> {
+        Some(self.last_voice_ms.load(Ordering::SeqCst)).filter(|t| *t > 0)
+    }
+
+    /// People are talking: voice was heard within `within` (whether or
+    /// not anyone woke him). Who speaks up on his own waits for a gap.
+    pub fn voice_active(&self, within: Duration) -> bool {
+        self.last_voice_ms().is_some_and(|t| {
+            vibe_client::jarvis::now_ms().saturating_sub(t) <= within.as_millis() as u64
+        })
     }
 
     pub fn set_voice_threshold(&self, t: f32) {
@@ -439,6 +483,8 @@ impl Listener {
             log::warn!("ears: lost the microphone: {why}");
             self.debug("lost the microphone", why);
             self.mode = Mode::Sleeping;
+            // A push-to-talk pressed now isn't kept for when it's back.
+            self.control.listen_now.store(false, Ordering::SeqCst);
             self.set_state(EarsState::MicLost, why);
         }
     }
@@ -460,6 +506,9 @@ impl Listener {
                 self.voiced.pop_front();
             }
             self.voiced.push_back(v);
+            if v {
+                self.control.heard_voice();
+            }
             if v && self.quiet_frames >= PAUSE_FRAMES && onset.is_none() {
                 onset = Some(end - FRAME as u64);
             }
@@ -483,6 +532,7 @@ impl Listener {
         match self.control.enroll.swap(0, Ordering::SeqCst) {
             ENROLL_START => {
                 self.debug("enrolling: listening to the user's voice", "");
+                self.control.listen_now.store(false, Ordering::SeqCst);
                 self.set_state(EarsState::Enrolling, "");
                 self.mode = Mode::Enrolling(Enrolling {
                     audio: Vec::new(),
@@ -614,21 +664,24 @@ impl Listener {
         self.emit(EarsEvent::Enrolled(made));
     }
 
-    /// How much `audio` sounds like the user (`None`: not enrolled).
-    fn voice_score(&self, audio: &[f32]) -> Option<f32> {
-        let print = self.control.voiceprint()?;
+    /// How much `audio` sounds like the user.
+    fn voice_score(&self, audio: &[f32]) -> VoiceScore {
+        let Some(print) = self.control.voiceprint() else {
+            return VoiceScore::NotEnrolled;
+        };
         let check: Arc<dyn VoiceCheck> = match self.engines.voice() {
             Ok(c) => c,
             Err(e) => {
                 self.debug("the voice check can't run", &e);
-                return None;
+                return VoiceScore::Failed(e);
             }
         };
         match super::enroll::score(audio, &print, check.as_ref()) {
-            Ok(s) => Some(s),
+            Ok(s) if s.is_finite() => VoiceScore::Score(s),
+            Ok(s) => VoiceScore::Failed(format!("score {s}")),
             Err(e) => {
                 self.debug("the voice check failed", &e);
-                None
+                VoiceScore::Failed(e)
             }
         }
     }
@@ -678,21 +731,31 @@ impl Listener {
         let clip = self.ring.since(self.ring.back(BARGE_SECS));
         let voice = self.voice_score(&clip);
         let threshold = self.control.barge_threshold();
-        if let Some(v) = voice
-            && v < threshold
-        {
-            self.debug(
-                &format!(
-                    "barge-in ignored: \"{}\" in another voice ({v:.2} < {threshold:.2})",
-                    phrase.text()
-                ),
-                "",
-            );
-            return;
+        match &voice {
+            VoiceScore::Score(v) if *v < threshold => {
+                self.debug(
+                    &format!(
+                        "barge-in ignored: \"{}\" in another voice ({v:.2} < {threshold:.2})",
+                        phrase.text()
+                    ),
+                    "",
+                );
+                return;
+            }
+            VoiceScore::Failed(why) => {
+                self.debug(
+                    &format!(
+                        "barge-in ignored: \"{}\": couldn't check the voice ({why})",
+                        phrase.text()
+                    ),
+                    "",
+                );
+                return;
+            }
+            _ => {}
         }
-        let score = voice.map_or_else(|| "not checked".to_string(), |v| format!("{v:.2}"));
         self.debug(
-            &format!("barge-in: \"{}\" (voice {score})", phrase.text()),
+            &format!("barge-in: \"{}\" ({})", phrase.text(), voice.label()),
             "",
         );
         self.emit(EarsEvent::Barge { phrase, voice });
@@ -754,5 +817,23 @@ fn shown(device: &str) -> &str {
         "the default input"
     } else {
         device
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_activity_is_recent_talk() {
+        let c = Control::default();
+        assert_eq!(c.last_voice_ms(), None);
+        assert!(!c.voice_active(Duration::from_secs(5)));
+        c.heard_voice();
+        assert!(c.voice_active(Duration::from_secs(1)));
+        c.last_voice_ms
+            .store(vibe_client::jarvis::now_ms() - 3_000, Ordering::SeqCst);
+        assert!(!c.voice_active(Duration::from_secs(1)));
+        assert!(c.voice_active(Duration::from_secs(5)));
     }
 }
