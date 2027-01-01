@@ -204,6 +204,53 @@ pub struct JobView {
     pub state: String,
 }
 
+/// How Jarvis talks: the engine (by id, see `vibe_jarvis::voice`), its
+/// voice, the speed and the output device. Kept in Jarvis's settings file
+/// and shown (and changed) in the GUI's Jarvis panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    /// Speak answers out loud (off: toasts only).
+    pub enabled: bool,
+    /// The engine's id (`kokoro`: local).
+    pub engine: String,
+    /// The engine's voice id; empty for its default.
+    pub voice: String,
+    /// 1.0 is normal; 0.5 to 2.0.
+    pub speed: f32,
+    /// The output device's name; empty for the system default.
+    pub output_device: String,
+}
+
+/// The local engine: the default, and what any other engine falls back to.
+pub const LOCAL_TTS_ENGINE: &str = "kokoro";
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: LOCAL_TTS_ENGINE.into(),
+            voice: String::new(),
+            speed: 1.0,
+            output_device: String::new(),
+        }
+    }
+}
+
+impl VoiceSettings {
+    /// Slowest and fastest speed.
+    pub const SPEEDS: (f32, f32) = (0.5, 2.0);
+
+    /// `speed` kept in [`SPEEDS`](Self::SPEEDS) (and 1.0 when not a number).
+    pub fn clamped_speed(&self) -> f32 {
+        if self.speed.is_finite() {
+            self.speed.clamp(Self::SPEEDS.0, Self::SPEEDS.1)
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Who said a conversation line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

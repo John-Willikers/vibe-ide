@@ -16,6 +16,7 @@
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
+//! - [`voice`]: the text-to-speech engines and the speaker;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
@@ -35,3 +36,4 @@ pub mod snapshot;
 pub mod tools;
 pub mod tray;
 pub mod ui;
+pub mod voice;
