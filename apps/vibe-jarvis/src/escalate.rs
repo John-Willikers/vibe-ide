@@ -1,0 +1,382 @@
+//! Escalation: hard requests go to a bigger model than the brain's
+//! Sonnet, as one-off background jobs ([`crate::jobs`]).
+//!
+//! - [`RUBRIC`]: how hard a request is, in one place. Sonnet reads it (in
+//!   the `escalate` tool's description and the system prompt) and picks a
+//!   [`Tier`]; [`score`] is the same rubric as code, for the debug log and
+//!   for anything else that has to weigh requests (the dispatcher idea).
+//! - [`Tier::Opus`] runs at once; [`Tier::Fable`] is only ever offered:
+//!   the app starts it after the user's yes ([`crate::jobs`]).
+//! - [`override_of`]: "think hard on this" (Opus) and "bring out Fable"
+//!   (Fable, still offered first) from the user's own words.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The `escalate` tool.
+pub const ESCALATE: &str = "escalate";
+
+/// The Opus model jobs run on.
+pub const OPUS_MODEL: &str = "claude-opus-5-5";
+/// The Fable model: the biggest jobs, only after a yes.
+pub const FABLE_MODEL: &str = "claude-fable-5-1";
+
+/// Where a request is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// The brain answers it itself.
+    Sonnet,
+    /// A background Opus job, started at once.
+    Opus,
+    /// A background Fable job, offered first.
+    Fable,
+}
+
+impl Tier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sonnet" | "none" | "self" => Some(Self::Sonnet),
+            "opus" => Some(Self::Opus),
+            "fable" => Some(Self::Fable),
+            _ => None,
+        }
+    }
+
+    /// The model its jobs run on (`None`: the brain answers).
+    pub fn model(self) -> Option<&'static str> {
+        match self {
+            Self::Sonnet => None,
+            Self::Opus => Some(OPUS_MODEL),
+            Self::Fable => Some(FABLE_MODEL),
+        }
+    }
+
+    /// Its name as the user hears it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sonnet => "Sonnet",
+            Self::Opus => "Opus",
+            Self::Fable => "Fable",
+        }
+    }
+}
+
+/// The rubric (a macro so it can be `concat!`ed into tool descriptions).
+macro_rules! rubric {
+    () => {
+        "How hard is a request? Add a point for each that holds:\n\
+         - it asks why, for a root cause, or to debug something, not just what is going on;\n\
+         - it asks to design, plan, architect, or compare options and trade-offs;\n\
+         - it needs reading a lot: several sessions' answers, every host, whole logs or transcripts;\n\
+         - it asks to review, audit or assess work and judge its quality;\n\
+         - it is long or has several parts (more than one question);\n\
+         - it is about the whole project or codebase (a migration, a rewrite, a deep dive, a full audit): \
+           count this one twice.\n\
+         0-1 points: answer it yourself (Sonnet). 2-3 points: escalate to Opus (it runs at once). \
+         4 or more: it's a Fable-size job, offer Fable (it only runs after the user says yes). \
+         Status questions (what's running, is X done, what did Y say) are always 0."
+    };
+}
+pub(crate) use rubric;
+
+/// The rubric Sonnet follows.
+pub const RUBRIC: &str = rubric!();
+
+/// Points from which a request goes to Opus.
+pub const OPUS_FROM: u32 = 2;
+/// Points from which a request is offered to Fable.
+pub const FABLE_FROM: u32 = 4;
+
+/// A request's difficulty by [`RUBRIC`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Score {
+    pub points: u32,
+    pub tier: Tier,
+    /// Which rubric lines held.
+    pub signals: Vec<&'static str>,
+}
+
+impl Score {
+    /// One line for the debug log.
+    pub fn summary(&self) -> String {
+        if self.signals.is_empty() {
+            format!("{} point(s) → {}", self.points, self.tier.name())
+        } else {
+            format!(
+                "{} point(s) ({}) → {}",
+                self.points,
+                self.signals.join(", "),
+                self.tier.name()
+            )
+        }
+    }
+}
+
+/// The tier for `points`.
+pub fn tier_for(points: u32) -> Tier {
+    if points >= FABLE_FROM {
+        Tier::Fable
+    } else if points >= OPUS_FROM {
+        Tier::Opus
+    } else {
+        Tier::Sonnet
+    }
+}
+
+fn has_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| contains_word(text, w))
+}
+
+/// `needle` in `hay` starting and ending at word boundaries (both lower
+/// case). A needle ending in `*` matches any word starting with it.
+fn contains_word(hay: &str, needle: &str) -> bool {
+    let (needle, prefix) = match needle.strip_suffix('*') {
+        Some(n) => (n, true),
+        None => (needle, false),
+    };
+    let bytes = hay.as_bytes();
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        let before = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after = prefix || end == hay.len() || !bytes[end].is_ascii_alphanumeric();
+        if before && after {
+            return true;
+        }
+        from = start + needle.len().max(1);
+    }
+    false
+}
+
+/// Score `request` by [`RUBRIC`] (a heuristic: Sonnet's own reading is
+/// what picks the tier; this is the same rubric for code).
+pub fn score(request: &str) -> Score {
+    let text = request.trim().to_lowercase();
+    let mut points = 0;
+    let mut signals = Vec::new();
+    let status = has_any(
+        &text,
+        &[
+            "what's running",
+            "what is running",
+            "is it done",
+            "status",
+            "how's it going",
+            "how is it going",
+        ],
+    ) && text.len() < 80;
+    if status {
+        return Score {
+            points: 0,
+            tier: Tier::Sonnet,
+            signals: vec!["status question"],
+        };
+    }
+    let mut hit = |cond: bool, weight: u32, what: &'static str| {
+        if cond {
+            points += weight;
+            signals.push(what);
+        }
+    };
+    hit(
+        has_any(
+            &text,
+            &[
+                "why",
+                "root cause",
+                "debug*",
+                "figure out",
+                "diagnos*",
+                "what went wrong",
+            ],
+        ),
+        1,
+        "why / root cause",
+    );
+    hit(
+        has_any(
+            &text,
+            &[
+                "design*",
+                "plan",
+                "architect*",
+                "compare",
+                "trade-off*",
+                "tradeoff*",
+                "pros and cons",
+                "strategy",
+                "approach",
+            ],
+        ),
+        1,
+        "design / compare",
+    );
+    hit(
+        has_any(
+            &text,
+            &[
+                "every session",
+                "all sessions",
+                "all the sessions",
+                "every host",
+                "all hosts",
+                "all my hosts",
+                "transcript*",
+                "logs",
+                "everything",
+            ],
+        ),
+        1,
+        "reads a lot",
+    );
+    hit(
+        has_any(
+            &text,
+            &["review*", "audit*", "assess*", "evaluat*", "critique"],
+        ),
+        1,
+        "review / judge",
+    );
+    let questions = text.matches('?').count();
+    hit(text.len() > 280 || questions > 1, 1, "long / several parts");
+    hit(
+        has_any(
+            &text,
+            &[
+                "whole codebase",
+                "entire codebase",
+                "whole project",
+                "entire project",
+                "whole repo",
+                "migrat*",
+                "rewrite",
+                "deep dive",
+                "full audit",
+            ],
+        ),
+        2,
+        "whole project",
+    );
+    Score {
+        points,
+        tier: tier_for(points),
+        signals,
+    }
+}
+
+/// What the brain asked for with `escalate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalateArgs {
+    /// The request, complete enough for a fresh model to work on.
+    pub request: String,
+    pub tier: Tier,
+    /// Why this tier (for the panel and the debug log).
+    pub reason: String,
+}
+
+/// Parse `escalate`'s arguments.
+pub fn parse_args(args: &Value) -> Result<EscalateArgs, String> {
+    let s = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let request = s("request");
+    if request.is_empty() {
+        return Err("request is required: the user's request, in full.".into());
+    }
+    let tier_text = s("tier");
+    let tier = Tier::parse(&tier_text)
+        .ok_or_else(|| format!("tier must be \"opus\" or \"fable\" (got {tier_text:?})."))?;
+    if tier == Tier::Sonnet {
+        return Err("Answer Sonnet-tier requests yourself; escalate is for opus or fable.".into());
+    }
+    Ok(EscalateArgs {
+        request,
+        tier,
+        reason: s("reason"),
+    })
+}
+
+/// The `escalate` tool's description.
+pub const DESCRIPTION: &str = concat!(
+    "Hand a hard request to a bigger model as a background job, with the same read-only tools. \
+     tier \"opus\": the job starts at once; tell the user \"Let me chew on that, boss.\" and stop: \
+     the gist comes back to you when it's done. tier \"fable\": for the biggest jobs only; nothing \
+     runs yet, the user is asked first and the app starts it only on their yes. Give the request \
+     in full (the job doesn't see this conversation) and a short reason.\n\n",
+    rubric!()
+);
+
+/// The `escalate` tool's JSON Schema.
+pub fn schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "request": {"type": "string", "description": "The user's request in full, with what the job needs to know from this conversation."},
+            "tier": {"type": "string", "enum": ["opus", "fable"]},
+            "reason": {"type": "string", "description": "Why it's hard (which rubric lines hold), one line."}
+        },
+        "required": ["request", "tier"],
+        "additionalProperties": false
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_questions_stay_with_sonnet() {
+        for q in ["what's running on the server?", "is it done yet, status?"] {
+            let s = score(q);
+            assert_eq!(s.tier, Tier::Sonnet, "{q}: {s:?}");
+            assert_eq!(s.points, 0);
+        }
+        assert_eq!(score("hi there").tier, Tier::Sonnet);
+    }
+
+    #[test]
+    fn hard_requests_go_to_opus_and_the_biggest_to_fable() {
+        let s = score(
+            "Why does the parser session keep failing? Debug it and compare the two approaches.",
+        );
+        assert_eq!(s.tier, Tier::Opus, "{s:?}");
+        assert!(s.points >= OPUS_FROM);
+        let s = score(
+            "Do a full audit of the whole codebase and plan the migration to the new protocol",
+        );
+        assert_eq!(s.tier, Tier::Fable, "{s:?}");
+        assert!(s.summary().contains("whole project"), "{}", s.summary());
+        // Word boundaries: "display" isn't "plan", "reviewer" is "review*".
+        assert!(!contains_word("the display", "plan"));
+        assert!(contains_word("ask the reviewers", "review*"));
+    }
+
+    #[test]
+    fn tiers_by_points() {
+        assert_eq!(tier_for(0), Tier::Sonnet);
+        assert_eq!(tier_for(1), Tier::Sonnet);
+        assert_eq!(tier_for(OPUS_FROM), Tier::Opus);
+        assert_eq!(tier_for(FABLE_FROM), Tier::Fable);
+        assert_eq!(Tier::Opus.model(), Some(OPUS_MODEL));
+        assert_eq!(Tier::Fable.model(), Some(FABLE_MODEL));
+    }
+
+    #[test]
+    fn arguments() {
+        let a =
+            parse_args(&json!({"request": " dig in ", "tier": "Opus", "reason": "why"})).unwrap();
+        assert_eq!(a.request, "dig in");
+        assert_eq!(a.tier, Tier::Opus);
+        assert!(parse_args(&json!({"tier": "opus"})).is_err());
+        assert!(parse_args(&json!({"request": "x", "tier": "haiku"})).is_err());
+        assert!(parse_args(&json!({"request": "x", "tier": "sonnet"})).is_err());
+        assert!(DESCRIPTION.contains("0-1 points"));
+    }
+}

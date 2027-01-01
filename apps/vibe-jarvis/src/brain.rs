@@ -34,7 +34,8 @@ use crate::hub::{Hub, clip};
 pub const MCP_SERVER: &str = "vibe-jarvis";
 
 /// Who Jarvis is (Claude's whole system prompt).
-pub const SYSTEM_PROMPT: &str = "\
+pub const SYSTEM_PROMPT: &str = concat!(
+    "\
 You are Jarvis, the user's assistant for Vibe IDE. Vibe IDE runs coding agents (Claude Code \
 sessions) in projects on the user's hosts: their own PC and their servers. You keep an eye on \
 every host and answer the user's questions about what is going on there.
@@ -50,7 +51,15 @@ vibe-jarvis tools for details or anything the context doesn't show (all projects
 sessions, a session's last answer, a host's load).
 - Your tools only read. You can't start, stop, merge or change anything yet: if asked, say so.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \
-numbers.";
+numbers.
+- Hard requests: score them by the rubric below. Answer easy ones yourself; hand hard ones to \
+the escalate tool (opus runs at once: say \"Let me chew on that, boss.\"; fable is only offered: \
+say \"That's a Fable-size job, boss. Want it?\" and let the user answer, never call escalate \
+again to push it through). When a <job-result> comes in, give the user its gist.
+
+",
+    crate::escalate::rubric!()
+);
 
 /// How the brain's `claude` is started.
 #[derive(Debug, Clone)]
