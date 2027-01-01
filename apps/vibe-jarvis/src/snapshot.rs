@@ -5,7 +5,8 @@
 //! Actions run finished) and sub-agents starting and finishing
 //! (`ChatEvent::AgentStarted` / `AgentFinished`).
 //!
-//! In this piece they're only kept and logged; announcing them is #211.
+//! They're kept and logged, and Jarvis speaks up about some of them
+//! ([`crate::announce`]).
 
 use vibe_proto::{ChatEvent, NotifyKind, ServerMsg, SessionStatus};
 
@@ -35,6 +36,9 @@ pub struct HostEvent {
     pub title: String,
     /// More (the notification's body, the agent's summary).
     pub body: String,
+    /// A sub-agent's: it runs in the background (its end isn't the
+    /// session's turn ending).
+    pub background: bool,
 }
 
 impl HostEvent {
@@ -77,8 +81,9 @@ impl RunningAgent {
     }
 }
 
-fn push_event(s: &mut SlotState, ev: HostEvent, notes: &mut Vec<String>) {
+fn push_event(s: &mut SlotState, ev: HostEvent, notes: &mut Vec<String>, new: &mut Vec<HostEvent>) {
     notes.push(ev.line());
+    new.push(ev.clone());
     if s.events.len() == MAX_EVENTS {
         s.events.pop_front();
     }
@@ -103,7 +108,15 @@ fn name_of(s: &SlotState, id: &str) -> String {
 /// Apply a pushed message to `s`. Returns lines for the debug log and
 /// whether the panel's host line may have changed.
 pub fn apply(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool) {
+    let (notes, changed, _) = apply_events(s, msg);
+    (notes, changed)
+}
+
+/// [`apply`], with the events it kept (what Jarvis may speak up about,
+/// [`crate::announce`]).
+pub fn apply_events(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool, Vec<HostEvent>) {
     let mut notes = Vec::new();
+    let mut new = Vec::new();
     let changed = match msg {
         ServerMsg::SessionUpdated(info) | ServerMsg::SessionCreated(info) => {
             let before = s.sessions.get(&info.id).map(|x| x.status.clone());
@@ -143,7 +156,7 @@ pub fn apply(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool) {
                 NotifyKind::SessionDone => HostEventKind::SessionDone,
                 NotifyKind::SessionInput => HostEventKind::SessionInput,
                 NotifyKind::ActionsRunFinished => HostEventKind::ActionsRunFinished,
-                _ => return (notes, false),
+                _ => return (notes, false, new),
             };
             let ev = HostEvent {
                 at_ms: (n.at.max(0) as u64) * 1000,
@@ -152,8 +165,9 @@ pub fn apply(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool) {
                 project_id: n.project_id.clone(),
                 title: n.title.clone(),
                 body: n.body.clone(),
+                background: false,
             };
-            push_event(s, ev, &mut notes);
+            push_event(s, ev, &mut notes, &mut new);
             false
         }
         ServerMsg::ChatEvent {
@@ -181,9 +195,10 @@ pub fn apply(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool) {
                     title: format!("{} in {}", agent.what(), name_of(s, &session_id)),
                     session_id: Some(session_id),
                     body: String::new(),
+                    background: agent.background,
                 };
                 s.agents.insert(tool_use_id, agent);
-                push_event(s, ev, &mut notes);
+                push_event(s, ev, &mut notes, &mut new);
                 true
             }
             ChatEvent::AgentFinished {
@@ -192,10 +207,9 @@ pub fn apply(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool) {
                 summary,
                 ..
             } => {
-                let what = s
-                    .agents
-                    .remove(&tool_use_id)
-                    .map_or_else(|| "a sub-agent".to_string(), |a| a.what());
+                let agent = s.agents.remove(&tool_use_id);
+                let background = agent.as_ref().is_some_and(|a| a.background);
+                let what = agent.map_or_else(|| "a sub-agent".to_string(), |a| a.what());
                 let ev = HostEvent {
                     at_ms: vibe_client::jarvis::now_ms(),
                     kind: HostEventKind::AgentFinished,
@@ -203,15 +217,16 @@ pub fn apply(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool) {
                     title: format!("{what} in {}: {status}", name_of(s, &session_id)),
                     session_id: Some(session_id),
                     body: summary,
+                    background,
                 };
-                push_event(s, ev, &mut notes);
+                push_event(s, ev, &mut notes, &mut new);
                 true
             }
             _ => false,
         },
         _ => false,
     };
-    (notes, changed)
+    (notes, changed, new)
 }
 
 /// A session's name: its title, else its branch.

@@ -1,0 +1,438 @@
+//! Jarvis speaking up on his own: what happened on the hosts that needs
+//! the user (a prompt waiting, a session done, CI red, a background
+//! sub-agent back, a job that fell over) goes into a [`Queue`], most
+//! urgent first, and is announced one at a time.
+//!
+//! - [`Queue`]: the items, in the order they're said (prompts waiting
+//!   first), with one item per session and kind (a second "done" for the
+//!   same session replaces the first);
+//! - [`item_of`]: which host events are worth an item.
+
+use vibe_client::jarvis::HeldItem;
+
+use crate::snapshot::{HostEvent, HostEventKind};
+
+/// What an [`Item`] is about, most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    /// A session waits for the user's input.
+    Prompt,
+    /// A session finished its turn.
+    Done,
+    /// An Actions run failed.
+    CiFailed,
+    /// An Opus / Fable job fell over.
+    JobFailed,
+    /// A background sub-agent finished.
+    AgentDone,
+}
+
+impl Kind {
+    /// Its place in the order (0 first).
+    pub fn rank(self) -> u8 {
+        match self {
+            Kind::Prompt => 0,
+            Kind::Done => 1,
+            Kind::CiFailed => 2,
+            Kind::JobFailed => 3,
+            Kind::AgentDone => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Prompt => "prompt waiting",
+            Kind::Done => "session done",
+            Kind::CiFailed => "CI red",
+            Kind::JobFailed => "job failed",
+            Kind::AgentDone => "sub-agent back",
+        }
+    }
+}
+
+/// One thing to tell the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Given by the [`Queue`].
+    pub id: u64,
+    pub kind: Kind,
+    /// The host's key (empty for Jarvis's own, like a job).
+    pub host: String,
+    /// The session it is about, when it is about one.
+    pub session_id: Option<String>,
+    /// What it is about, for de-duping: the session id, else the title
+    /// without its run number ("CI on master").
+    pub subject: String,
+    /// What to call it (its gist card's, else the session's name, else
+    /// the notification's title).
+    pub name: String,
+    /// More (the prompt's question, the run's outcome); may be empty.
+    pub detail: String,
+    /// The whole sentence to say instead of the usual one (a job's
+    /// failure and its retry question); empty: [`brief`] makes one.
+    pub said: String,
+    /// Unix milliseconds (the newest of its repeats).
+    pub at_ms: u64,
+    /// How many more of the same came after the first.
+    pub repeats: u32,
+    /// Announced, then held ("not right now"): it goes first again.
+    pub again: bool,
+}
+
+impl Item {
+    /// An item of `kind` about `subject` (the rest empty).
+    pub fn new(kind: Kind, host: &str, subject: &str, name: &str, at_ms: u64) -> Self {
+        Self {
+            id: 0,
+            kind,
+            host: host.to_string(),
+            session_id: None,
+            subject: subject.to_string(),
+            name: name.to_string(),
+            detail: String::new(),
+            said: String::new(),
+            at_ms,
+            repeats: 0,
+            again: false,
+        }
+    }
+
+    /// The same thing as `other` (host, subject and kind).
+    pub fn same_as(&self, other: &Item) -> bool {
+        self.kind == other.kind && self.host == other.host && self.subject == other.subject
+    }
+
+    /// Its line in the panel's Held tab.
+    pub fn held_item(&self) -> HeldItem {
+        HeldItem {
+            id: self.id.to_string(),
+            at_ms: self.at_ms,
+            text: brief(self),
+        }
+    }
+
+    fn order(&self) -> (bool, u8, u64, u64) {
+        (!self.again, self.kind.rank(), self.at_ms, self.id)
+    }
+}
+
+/// The items waiting to be said, in the order they will be.
+#[derive(Debug, Default, Clone)]
+pub struct Queue {
+    items: Vec<Item>,
+    next_id: u64,
+}
+
+impl Queue {
+    /// Add `item`. The same thing already waiting is updated instead
+    /// (its newest detail and time, one more repeat; it keeps its
+    /// place). A session done drops its prompt still waiting (it moved
+    /// on). Returns the item's id.
+    pub fn push(&mut self, mut item: Item) -> u64 {
+        if item.kind == Kind::Done {
+            self.items.retain(|x| {
+                !(x.kind == Kind::Prompt && x.host == item.host && x.subject == item.subject)
+            });
+        }
+        if let Some(x) = self.items.iter_mut().find(|x| x.same_as(&item)) {
+            x.repeats += 1 + item.repeats;
+            x.at_ms = x.at_ms.max(item.at_ms);
+            if !item.detail.is_empty() {
+                x.detail = item.detail;
+            }
+            if !item.said.is_empty() {
+                x.said = item.said;
+            }
+            if !item.name.is_empty() {
+                x.name = item.name;
+            }
+            return x.id;
+        }
+        self.next_id += 1;
+        item.id = self.next_id;
+        let id = item.id;
+        self.items.push(item);
+        self.sort();
+        id
+    }
+
+    fn sort(&mut self) {
+        self.items.sort_by_key(Item::order);
+    }
+
+    /// Take the next one to say.
+    pub fn pop(&mut self) -> Option<Item> {
+        (!self.items.is_empty()).then(|| self.items.remove(0))
+    }
+
+    /// The next one to say.
+    pub fn peek(&self) -> Option<&Item> {
+        self.items.first()
+    }
+
+    /// `item` (just said, then held) back in front of the others. When
+    /// the same thing came in meanwhile, the two are one.
+    pub fn put_back(&mut self, mut item: Item) {
+        item.again = true;
+        if let Some(i) = self.items.iter().position(|x| x.same_as(&item)) {
+            let newer = self.items.remove(i);
+            item.repeats += 1 + newer.repeats;
+            item.at_ms = item.at_ms.max(newer.at_ms);
+            if !newer.detail.is_empty() {
+                item.detail = newer.detail;
+            }
+        }
+        self.items.push(item);
+        self.sort();
+    }
+
+    /// Keep only the items `keep` says to.
+    pub fn retain(&mut self, keep: impl FnMut(&Item) -> bool) {
+        self.items.retain(keep);
+    }
+
+    /// Take them all, in order.
+    pub fn take_all(&mut self) -> Vec<Item> {
+        std::mem::take(&mut self.items)
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// A run title without its run number ("CI #12 on master" → "CI on
+/// master"): the runs of one workflow and branch are one subject.
+fn without_run_number(title: &str) -> String {
+    title
+        .split_whitespace()
+        .filter(|w| !(w.starts_with('#') && w[1..].chars().all(|c| c.is_ascii_digit())))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An Actions run's outcome (the notification's body, "failure: Fix
+/// the build") is red.
+pub fn run_failed(body: &str) -> bool {
+    let outcome = body.split(':').next().unwrap_or("").trim().to_lowercase();
+    matches!(
+        outcome.as_str(),
+        "failure" | "timed out" | "startup failure" | "action required"
+    )
+}
+
+/// The item for host `host`'s event `ev`, if it is worth one: prompts
+/// waiting, sessions done, failed Actions runs, background sub-agents
+/// finished (not sub-agents starting, nor foreground ones: the session's
+/// turn ending says it).
+pub fn item_of(host: &str, ev: &HostEvent) -> Option<Item> {
+    let kind = match ev.kind {
+        HostEventKind::SessionInput => Kind::Prompt,
+        HostEventKind::SessionDone => Kind::Done,
+        HostEventKind::ActionsRunFinished if run_failed(&ev.body) => Kind::CiFailed,
+        HostEventKind::AgentFinished if ev.background => Kind::AgentDone,
+        _ => return None,
+    };
+    let subject = match (&ev.session_id, kind) {
+        (_, Kind::CiFailed) => format!(
+            "{}/{}",
+            ev.project_id.as_deref().unwrap_or(""),
+            without_run_number(&ev.title)
+        ),
+        (Some(s), _) => s.clone(),
+        (None, _) => ev.title.clone(),
+    };
+    let mut item = Item::new(kind, host, &subject, ev.title.trim(), ev.at_ms);
+    item.session_id = ev.session_id.clone();
+    item.detail = ev.body.trim().to_string();
+    Some(item)
+}
+
+/// What the notifications say when there's nothing more to say.
+fn is_boilerplate(detail: &str) -> bool {
+    matches!(
+        detail.trim().to_lowercase().as_str(),
+        "" | "needs your input" | "finished its turn"
+    )
+}
+
+/// `item` in a sentence, as he says it.
+pub fn brief(item: &Item) -> String {
+    if !item.said.trim().is_empty() {
+        return item.said.trim().to_string();
+    }
+    let name = item.name.trim().trim_end_matches('.');
+    let detail = crate::hub::clip(item.detail.trim().trim_end_matches('.'), 140);
+    match item.kind {
+        Kind::Prompt if is_boilerplate(&item.detail) => {
+            format!("Boss, {name} is waiting on you.")
+        }
+        Kind::Prompt => format!("Boss, {name} is waiting on you: {detail}."),
+        Kind::Done if item.repeats > 0 => {
+            format!("{name} is done, boss ({} turns).", item.repeats + 1)
+        }
+        Kind::Done => format!("{name} is done, boss."),
+        Kind::CiFailed if detail.is_empty() => format!("CI's red, boss: {name}."),
+        Kind::CiFailed => format!("CI's red, boss: {name}, {detail}."),
+        Kind::JobFailed => format!("A job fell over, boss: {name}."),
+        Kind::AgentDone if item.repeats > 0 => format!(
+            "{} background agents are back in {name}, boss.",
+            item.repeats + 1
+        ),
+        Kind::AgentDone => format!("A background agent is back: {name}."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: HostEventKind, session: Option<&str>, title: &str, body: &str) -> HostEvent {
+        HostEvent {
+            at_ms: 1_000,
+            kind,
+            session_id: session.map(str::to_string),
+            project_id: Some("vibe-ide".into()),
+            title: title.into(),
+            body: body.into(),
+            background: false,
+        }
+    }
+
+    fn item(kind: Kind, subject: &str, at_ms: u64) -> Item {
+        Item::new(kind, "box", subject, subject, at_ms)
+    }
+
+    #[test]
+    fn prompts_go_before_done_before_ci() {
+        let mut q = Queue::default();
+        q.push(item(Kind::CiFailed, "ci", 1));
+        q.push(item(Kind::Done, "s1", 2));
+        q.push(item(Kind::AgentDone, "s3", 0));
+        q.push(item(Kind::Prompt, "s2", 3));
+        q.push(item(Kind::Done, "s4", 1));
+        let order: Vec<_> = std::iter::from_fn(|| q.pop())
+            .map(|i| (i.kind, i.subject))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (Kind::Prompt, "s2".to_string()),
+                // Same kind: oldest first.
+                (Kind::Done, "s4".into()),
+                (Kind::Done, "s1".into()),
+                (Kind::CiFailed, "ci".into()),
+                (Kind::AgentDone, "s3".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_same_session_and_kind_is_one_item() {
+        let mut q = Queue::default();
+        let a = q.push(item(Kind::Done, "s1", 1));
+        q.push(item(Kind::Prompt, "s2", 2));
+        let mut again = item(Kind::Done, "s1", 5);
+        again.detail = "All tests pass".into();
+        assert_eq!(q.push(again), a);
+        assert_eq!(q.len(), 2);
+        let done = q.items().iter().find(|i| i.kind == Kind::Done).unwrap();
+        assert_eq!((done.repeats, done.at_ms), (1, 5));
+        assert_eq!(done.detail, "All tests pass");
+        // Another host's session of the same id is another thing.
+        let mut other = item(Kind::Done, "s1", 6);
+        other.host = "laptop".into();
+        q.push(other);
+        assert_eq!(q.len(), 3);
+        // A done drops its session's prompt: it moved on.
+        q.push(item(Kind::Done, "s2", 7));
+        assert!(q.items().iter().all(|i| i.kind == Kind::Done));
+    }
+
+    #[test]
+    fn a_held_item_goes_back_in_front() {
+        let mut q = Queue::default();
+        q.push(item(Kind::Prompt, "s1", 1));
+        let first = q.pop().unwrap();
+        q.push(item(Kind::Prompt, "s2", 0));
+        q.put_back(first.clone());
+        assert_eq!(q.pop().unwrap().subject, "s1");
+        assert_eq!(q.pop().unwrap().subject, "s2");
+        // The same thing came in meanwhile: one item.
+        q.push(item(Kind::Prompt, "s1", 9));
+        q.put_back(first);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.peek().unwrap().repeats, 1);
+    }
+
+    #[test]
+    fn which_events_are_announced() {
+        let prompt = item_of(
+            "box",
+            &ev(
+                HostEventKind::SessionInput,
+                Some("s1"),
+                "Fix the parser",
+                "Asks to use Bash: cargo test",
+            ),
+        )
+        .unwrap();
+        assert_eq!((prompt.kind, prompt.subject.as_str()), (Kind::Prompt, "s1"));
+        assert_eq!(
+            brief(&prompt),
+            "Boss, Fix the parser is waiting on you: Asks to use Bash: cargo test."
+        );
+        let done = item_of(
+            "box",
+            &ev(
+                HostEventKind::SessionDone,
+                Some("s1"),
+                "Fix the parser",
+                "Finished its turn",
+            ),
+        )
+        .unwrap();
+        assert_eq!(brief(&done), "Fix the parser is done, boss.");
+        // CI: only red runs, one subject per workflow and branch.
+        let red = |n: u32, body: &str| {
+            item_of(
+                "box",
+                &ev(
+                    HostEventKind::ActionsRunFinished,
+                    None,
+                    &format!("CI #{n} on master"),
+                    body,
+                ),
+            )
+        };
+        let a = red(12, "failure: Fix the build").unwrap();
+        assert_eq!(a.kind, Kind::CiFailed);
+        assert_eq!(a.subject, red(13, "timed out").unwrap().subject);
+        assert_eq!(
+            brief(&a),
+            "CI's red, boss: CI #12 on master, failure: Fix the build."
+        );
+        assert!(red(14, "success: Fix the build").is_none());
+        assert!(red(15, "cancelled").is_none());
+        // Sub-agents: only background ones finishing.
+        let mut agent = ev(
+            HostEventKind::AgentFinished,
+            Some("s1"),
+            "Explore in Fix the parser: completed",
+            "",
+        );
+        assert!(item_of("box", &agent).is_none());
+        agent.background = true;
+        assert_eq!(item_of("box", &agent).unwrap().kind, Kind::AgentDone);
+        agent.kind = HostEventKind::AgentStarted;
+        assert!(item_of("box", &agent).is_none());
+    }
+}
