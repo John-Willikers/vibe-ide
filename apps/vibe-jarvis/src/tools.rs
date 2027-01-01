@@ -50,7 +50,7 @@ fn host_arg() -> Value {
 
 /// Every tool, in the order Claude sees them.
 pub fn registry() -> Vec<ToolSpec> {
-    vec![
+    let mut tools = vec![
         ToolSpec {
             name: LIST_HOSTS,
             description: "The user's hosts (their PC, servers, WSL distros): connected or not (and why), \
@@ -114,7 +114,10 @@ pub fn registry() -> Vec<ToolSpec> {
             // in the app (crate::jobs).
             read_only: true,
         },
-    ]
+    ];
+    // Finding work by what it is about, transcripts, sub-agents (#209).
+    tools.extend(crate::work::specs());
+    tools
 }
 
 /// The names of every tool (for `--allowedTools`).
@@ -379,7 +382,7 @@ async fn session_status(
 
 /// The sessions `q` names, over every connected host: an id (or its
 /// start), else a title or branch (exact, then containing).
-fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
+pub(crate) fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
     let q = q.trim().to_lowercase();
     let mut all = Vec::new();
     for slot in pool.hosts() {
@@ -656,10 +659,17 @@ mod tests {
                 SESSION_STATUS,
                 READ_LAST_ANSWER,
                 HOST_LOAD,
-                crate::escalate::ESCALATE
+                crate::escalate::ESCALATE,
+                crate::work::FIND_WORK,
+                crate::transcripts::SEARCH_TRANSCRIPTS,
+                crate::agents::LIST_AGENTS,
+                crate::agents::READ_AGENT,
             ]
         );
-        assert_eq!(job_names(), names()[..5]);
+        // Jobs get every tool but escalate.
+        let mut no_escalate = names();
+        no_escalate.retain(|n| n != crate::escalate::ESCALATE);
+        assert_eq!(job_names(), no_escalate);
         for t in &tools {
             assert!(t.read_only, "{}", t.name);
             let l = t.listing();

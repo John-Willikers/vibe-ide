@@ -36,6 +36,10 @@ pub struct Config {
     pub brain: BrainConfig,
     /// How often a missing `claude` is looked for again.
     pub claude_recheck: std::time::Duration,
+    /// Where the gist cards are kept ([`crate::gists`]).
+    pub gists_dir: PathBuf,
+    /// How they are written ([`crate::gist_writer`]).
+    pub gist: crate::gist_writer::GistConfig,
     /// The voice; `None`: toasts only.
     pub voice: Option<VoiceSetup>,
 }
@@ -78,6 +82,8 @@ impl Config {
             backoff: Backoff::default(),
             brain,
             claude_recheck: crate::claude_check::RECHECK_EVERY,
+            gists_dir: crate::gists::default_dir(),
+            gist: crate::gist_writer::GistConfig::default(),
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
         }
     }
@@ -89,6 +95,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// The gist cards of every session and Plan thread.
+    pub gists: Arc<crate::gists::GistStore>,
     /// The voice (when [`Config::voice`] is set).
     pub voice: Option<Arc<VoiceSpeaker>>,
     /// Background Opus / Fable jobs.
@@ -160,16 +168,30 @@ impl Jarvis {
                 }),
             )
         };
+        let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
         let jarvis = Arc::new(Self {
             cfg,
             hub,
             pool,
             brain,
+            gists,
             voice,
             jobs,
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
+        let writer = {
+            let brain = Arc::clone(&jarvis.brain);
+            crate::gist_writer::GistWriter::new(
+                jarvis.cfg.gist.clone(),
+                Arc::clone(&jarvis.gists),
+                Arc::clone(&jarvis.pool),
+                Arc::clone(&jarvis.hub),
+                Arc::new(move || brain.found_claude()),
+                jarvis.cfg.brain.work_dir.join("gist-writer"),
+            )
+        };
+        tokio::spawn(writer.run(jarvis.pool.watch_work()));
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
         tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
@@ -419,6 +441,22 @@ impl Jarvis {
         let lines = self.jobs.take_turn_lines();
         match answer {
             Ok(reply) => {
+                // The brain's pick among what find_work matched.
+                if reply
+                    .tools
+                    .iter()
+                    .any(|(n, _)| n.rsplit("__").next() == Some(crate::work::FIND_WORK))
+                {
+                    let first = reply.text.lines().find(|l| !l.trim().is_empty());
+                    self.hub.debug(
+                        DebugKind::Gist,
+                        &format!(
+                            "pick: {}",
+                            crate::hub::clip(first.unwrap_or("").trim(), 200)
+                        ),
+                        "",
+                    );
+                }
                 if reply.text.is_empty() && lines.is_empty() {
                     let text = "I came up blank on that one, boss.".to_string();
                     self.hub.jarvis_said(&text);
@@ -493,6 +531,15 @@ impl Jarvis {
         self.hub.debug(DebugKind::ToolCall, name, &input);
         let result = if name == crate::escalate::ESCALATE {
             crate::escalate::parse_args(args).map(|a| self.jobs.escalate(a))
+        } else if let Some(r) = crate::work::call(&self.pool, &self.gists, name, args).await {
+            r.map(|(text, found)| {
+                if let Some((matches, verdict)) = found {
+                    let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
+                    let (line, detail) = crate::work::log_lines(query, &matches, verdict);
+                    self.hub.debug(DebugKind::Gist, &line, &detail);
+                }
+                crate::hub::clip(&text, crate::tools::MAX_RESULT)
+            })
         } else {
             crate::tools::call(&self.pool, name, args).await
         };

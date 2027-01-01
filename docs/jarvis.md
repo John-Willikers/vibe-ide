@@ -30,7 +30,8 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   check, and tries again on the next question a minute later.
 - `vibe-jarvis mcp`: the tool server Claude starts. Its tools
   (`list_hosts`, `list_projects`, `session_status`, `read_last_answer`,
-  `host_load`, `escalate`) run in the app, over its local pipe.
+  `host_load`, `escalate`, `find_work`, `search_transcripts`,
+  `list_agents`, `read_agent`) run in the app, over its local pipe.
 - Escalation (#212): Sonnet scores each request by the rubric in
   `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
   rubric as code) and hands hard ones to `escalate`. Opus
@@ -46,6 +47,23 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   offers Fable. The brain itself stays on Sonnet. Jobs run in
   `…\jarvis\jobs` and show in the panel's Jobs tab (model, state,
   elapsed, the whole result on click).
+- Gist cards (#209): Jarvis keeps a short card per session and Plan
+  thread (two lines: what it's for, where it stands; and some keywords),
+  written by a one-off `claude -p --model haiku` from the first prompt,
+  the linked issues, the branch and the latest answers (vibed's
+  `SessionDigest`, protocol 66). A card is written when a session is first
+  seen (new, or already running when Jarvis starts), again when it
+  finishes a turn or its title or issues change (at most once a minute);
+  an ended session's card is kept, marked ended. Without Claude a plain
+  card is made from the title and first prompt. They live on the PC only,
+  one JSON file per card. So "how we doing on the Dale work?" works
+  without names: `find_work` searches the cards (one clear match: the
+  answer; two close: "the Dale dialogue one or the Dale sprite one?";
+  none: an offer to `search_transcripts`, which searches every session's
+  full conversation on the hosts). `list_agents` / `read_agent` show a
+  chat session's sub-agents (the Agents tab's feed). The debug log has
+  every card written, each `find_work`'s matches and the pick. Hovering
+  a session tab or a Plan thread in the GUI shows its card.
 - The voice (#207): `src/voice/`. A `TtsEngine` (text in, mono PCM out,
   `stop()`) per engine id, in a registry; the one picked in the settings
   speaks, and if it fails before any audio came out the local engine
@@ -88,6 +106,7 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
 | --- | --- |
 | Log | `%LOCALAPPDATA%\Vibe IDE\logs\vibe-jarvis.log` (the MCP server: `vibe-jarvis-mcp.log`) |
 | Brain's folder (system prompt, MCP config) | `%LOCALAPPDATA%\Vibe IDE\jarvis` |
+| Gist cards | `%LOCALAPPDATA%\Vibe IDE\jarvis\gists\<host>\<session>.json` |
 | Settings (start with Windows, the voice) | `%APPDATA%\vibe-ide\jarvis.json` |
 | Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19` |
 | Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Vibe Jarvis` |
@@ -104,7 +123,11 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   retries, overrides, failed jobs; `tests/voice.rs`: the three styles
   spoken and the full text in the panel, silent fallback, no Kokoro model
   (toasts), Stop talking, the voice settings, spoken job gists (fake TTS
-  engines and output).
+  engines and output); `tests/gists.rs`, `tests/work.rs`,
+  `tests/agents.rs`: cards written and refreshed, two Dale sessions ask
+  which, one answers, none offers the transcripts, Plan threads, the
+  transcript search, sub-agents from the recorded
+  `tests/fixtures/stream-json/background-agents.jsonl`.
 - Kokoro for real: `cargo run --release -p vibe-voice --no-default-features
   --features tts --example tts_say -- "Morning, boss." out.wav [voice 0-10]`
   (downloads the model, writes a WAV); `VIBE_TEST_KOKORO_DIR=<model dir>
@@ -140,7 +163,13 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
    menu has "Install Claude Code…" (a PowerShell window with the official
    installer) and "Check for Claude again". Rename it back and pick "Check
    for Claude again": "Found Claude Code, boss."
-9. Quit from the menu: the icon goes away; the GUI's Jarvis button goes
+9. Gist cards: with two sessions about the same thing (e.g. two "Dale"
+   ones) and one unrelated, ask "how we doing on the Dale work?": Jarvis
+   asks which one; end one of them and ask again: he answers about the
+   other. Hover a session tab and a Plan thread: the tooltip shows the
+   card under the branch and state. `%LOCALAPPDATA%\Vibe IDE\jarvis\gists`
+   has the cards.
+10. Quit from the menu: the icon goes away; the GUI's Jarvis button goes
    away within a few seconds and the GUI works as before.
 
 ### The voice (#207)

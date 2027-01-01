@@ -17,6 +17,7 @@ use vibe_client::{HostChoice, SavedHosts, Target, Welcome};
 use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg, SessionInfo, SystemStats};
 use vibe_transport::{Client, ClientEvent};
 
+use crate::gist_writer::WorkSignal;
 use crate::hub::Hub;
 use crate::snapshot::{HostEvent, RunningAgent};
 
@@ -199,6 +200,9 @@ pub struct HostPool {
     vibed: PathBuf,
     backoff: Backoff,
     slots: Mutex<BTreeMap<String, Watched>>,
+    /// Who hears about sessions starting, finishing a turn and ending
+    /// (the gist-card writer).
+    work: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<WorkSignal>>>,
 }
 
 /// A host and the task keeping it connected.
@@ -211,7 +215,24 @@ impl HostPool {
             vibed,
             backoff,
             slots: Mutex::new(BTreeMap::new()),
+            work: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Hear about every session seen, finishing a turn or ending, on every
+    /// host, from now on.
+    pub fn watch_work(&self) -> tokio::sync::mpsc::UnboundedReceiver<WorkSignal> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.work.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+        rx
+    }
+
+    fn signal(&self, signals: Vec<WorkSignal>) {
+        if signals.is_empty() {
+            return;
+        }
+        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        work.retain(|tx| signals.iter().all(|s| tx.send(s.clone()).is_ok()));
     }
 
     /// Keep connections to the hosts of `source` (re-reading saved
@@ -441,7 +462,25 @@ impl HostPool {
             .request(ClientMsg::ListSessions { project_id: None })
             .await
         {
-            slot.lock().sessions = list.into_iter().map(|s| (s.id.clone(), s)).collect();
+            let mut signals = Vec::new();
+            let label = slot.label();
+            {
+                let mut s = slot.lock();
+                // Sessions gone from the list ended while we weren't looking.
+                for id in s.sessions.keys() {
+                    if !list.iter().any(|x| &x.id == id) {
+                        signals.push(WorkSignal::Ended {
+                            host: slot.spec.key.clone(),
+                            session_id: id.clone(),
+                        });
+                    }
+                }
+                s.sessions = list.iter().map(|x| (x.id.clone(), x.clone())).collect();
+            }
+            for info in list {
+                signals.push(crate::gist_writer::seen(&slot.spec.key, &label, info));
+            }
+            self.signal(signals);
         }
         self.publish();
     }
@@ -479,10 +518,12 @@ impl HostPool {
             let _ = slot.stats.send(Some(*stats));
             return;
         }
+        let signals = crate::gist_writer::signals_of(&slot.spec.key, &slot.label(), &msg);
         let (notes, changed) = {
             let mut s = slot.lock();
             crate::snapshot::apply(&mut s, msg)
         };
+        self.signal(signals);
         for note in notes {
             self.hub
                 .debug(DebugKind::Event, &format!("{}: {note}", slot.spec.key), "");

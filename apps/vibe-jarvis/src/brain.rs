@@ -64,6 +64,12 @@ How to answer:
 sessions running, recent events, items you are holding. Use it for quick answers, and the \
 vibe-jarvis tools for details or anything the context doesn't show (all projects, idle \
 sessions, a session's last answer, a host's load).
+- The user rarely knows sessions' or plan threads' names: they say what the work is about (\"how \
+we doing on the Dale work?\"). Then call find_work with their words first. One clear match: answer \
+about it. Several close matches: ask which one, naming each by what it is about (\"the Dale \
+dialogue one or the Dale sprite one?\"), and answer once they say. No match: say so and offer to \
+search the full conversations with search_transcripts.
+- Sub-agents: list_agents shows what a session's sub-agents are doing; read_agent reads one.
 - Your tools only read. You can't start, stop, merge or change anything yet: if asked, say so.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \
 numbers.
@@ -276,6 +282,9 @@ pub struct Brain {
     claude: Mutex<PathBuf>,
     /// Set while `claude` isn't installed: what to tell the user.
     missing: Mutex<Option<String>>,
+    /// `claude` was looked for ([`set_claude`](Self::set_claude) or
+    /// [`set_missing`](Self::set_missing) ran).
+    checked: std::sync::atomic::AtomicBool,
     generation: AtomicU64,
 }
 
@@ -293,6 +302,7 @@ impl Brain {
             failures: Mutex::new(Failures::default()),
             claude: Mutex::new(claude),
             missing: Mutex::new(None),
+            checked: std::sync::atomic::AtomicBool::new(false),
             generation: AtomicU64::new(0),
         })
     }
@@ -312,6 +322,7 @@ impl Brain {
     /// `claude` was found at `path`: run that from now on.
     pub fn set_claude(&self, path: PathBuf) {
         *self.claude.lock().unwrap_or_else(|e| e.into_inner()) = path;
+        self.checked.store(true, Ordering::SeqCst);
         let was = self
             .missing
             .lock()
@@ -327,6 +338,16 @@ impl Brain {
     pub fn set_missing(&self, walkthrough: String) {
         self.set_state(BrainState::Missing, &walkthrough);
         *self.missing.lock().unwrap_or_else(|e| e.into_inner()) = Some(walkthrough);
+        self.checked.store(true, Ordering::SeqCst);
+    }
+
+    /// The `claude` found: `None` while not looked for yet, `Some(None)`
+    /// when it isn't installed (other one-off `claude` runs use this).
+    pub fn found_claude(&self) -> Option<Option<PathBuf>> {
+        if !self.checked.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some((!self.is_missing()).then(|| self.claude()))
     }
 
     pub fn is_missing(&self) -> bool {

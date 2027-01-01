@@ -43,7 +43,6 @@ use gpui_component::{
     h_flex,
     resizable::{h_resizable, resizable_panel},
     spinner::Spinner,
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -885,6 +884,7 @@ impl PlanView {
             let selected = self.selected.as_deref() == Some(t.id.as_str());
             let showing = self.shown_chat.as_deref() == Some(t.id.as_str());
             let id = t.id.clone();
+            let tip_id = t.id.clone();
             let end_id = t.id.clone();
             let tone = session_logic::status_tone(&t.status);
             let tip: SharedString = session_logic::status_label(&t.status).into();
@@ -907,7 +907,10 @@ impl PlanView {
                     })
                     .when(!selected, |el| el.hover(|st| st.bg(theme.secondary_hover)))
                     .when(showing, |el| el.border_l_2().border_color(theme.primary))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    // With Jarvis running, the thread's gist card too.
+                    .tooltip(move |window, cx| {
+                        crate::jarvis_panel::session_tooltip(&tip_id, tip.clone(), window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.select_thread(id.clone(), cx)))
                     .child(status_dot(tone, cx))
                     .child(

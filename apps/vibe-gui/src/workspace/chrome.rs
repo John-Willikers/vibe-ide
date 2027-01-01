@@ -432,6 +432,7 @@ impl Workspace {
         .into();
         let group: SharedString = format!("session-tab-{ix}").into();
         let id_select = s.id.clone();
+        let id_tip = s.id.clone();
         let id_close = s.id.clone();
         let id_menu = s.id.clone();
         let exited = logic::sessions::is_exited(&s.status);
@@ -462,7 +463,10 @@ impl Workspace {
             })
             // Greyed out while its worktree folder is missing.
             .when(unavailable, |el| el.opacity(0.55).italic())
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            // With Jarvis running, its gist card under the usual text.
+            .tooltip(move |window, cx| {
+                crate::jarvis_panel::session_tooltip(&id_tip, tooltip.clone(), window, cx)
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.select_session(id_select.clone(), cx)))
             .child(status_dot(tone, cx))
             .child(div().min_w_0().truncate().child(label))
