@@ -50,7 +50,7 @@ fn host_arg() -> Value {
 
 /// Every tool, in the order Claude sees them.
 pub fn registry() -> Vec<ToolSpec> {
-    vec![
+    let mut tools = vec![
         ToolSpec {
             name: LIST_HOSTS,
             description: "The user's hosts (their PC, servers, WSL distros): connected or not (and why), \
@@ -106,7 +106,10 @@ pub fn registry() -> Vec<ToolSpec> {
             }),
             read_only: true,
         },
-    ]
+    ];
+    // Finding work by what it is about, transcripts, sub-agents (#209).
+    tools.extend(crate::work::specs());
+    tools
 }
 
 /// The names of every tool (for `--allowedTools`).
@@ -632,7 +635,8 @@ mod tests {
                 LIST_PROJECTS,
                 SESSION_STATUS,
                 READ_LAST_ANSWER,
-                HOST_LOAD
+                HOST_LOAD,
+                crate::work::FIND_WORK,
             ]
         );
         for t in &tools {

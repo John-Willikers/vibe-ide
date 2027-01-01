@@ -509,12 +509,15 @@ fn title_of(info: &SessionInfo) -> String {
         .to_string()
 }
 
-/// A card's title, else its branch.
+/// What to call a card's work: its title, else the first line of its
+/// intent, else its branch.
 pub fn display_name(c: &GistCard) -> String {
-    if c.title.trim().is_empty() {
-        c.branch.clone()
-    } else {
-        c.title.clone()
+    if !c.title.trim().is_empty() {
+        return c.title.trim().to_string();
+    }
+    match c.intent.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(l) => clip(l.trim_end_matches('.'), 80),
+        None => c.branch.clone(),
     }
 }
 

@@ -48,6 +48,12 @@ a blank line. Plain text, no tables.
 sessions running, recent events, items you are holding. Use it for quick answers, and the \
 vibe-jarvis tools for details or anything the context doesn't show (all projects, idle \
 sessions, a session's last answer, a host's load).
+- The user rarely knows sessions' or plan threads' names: they say what the work is about (\"how \
+we doing on the Dale work?\"). Then call find_work with their words first. One clear match: answer \
+about it. Several close matches: ask which one, naming each by what it is about (\"the Dale \
+dialogue one or the Dale sprite one?\"), and answer once they say. No match: say so and offer to \
+search the full conversations with search_transcripts.
+- Sub-agents: list_agents shows what a session's sub-agents are doing; read_agent reads one.
 - Your tools only read. You can't start, stop, merge or change anything yet: if asked, say so.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \
 numbers.";

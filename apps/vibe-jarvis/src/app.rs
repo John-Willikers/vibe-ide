@@ -251,7 +251,11 @@ impl Jarvis {
             args.to_string()
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
-        let (text, is_error) = match crate::tools::call(&self.pool, name, args).await {
+        let result = match crate::work::call(&self.pool, &self.gists, name, args) {
+            Some(r) => r.map(|(text, _)| crate::hub::clip(&text, crate::tools::MAX_RESULT)),
+            None => crate::tools::call(&self.pool, name, args).await,
+        };
+        let (text, is_error) = match result {
             Ok(t) => (t, false),
             Err(t) => (t, true),
         };

@@ -10,6 +10,9 @@ picks what happens:
                      real: it starts `vibe-jarvis mcp`), show the tool_use
                      and tool_result, then answer "NAME said: <result>"
   tools A, B         call A then B (empty arguments), answer with both
+  find QUERY         find_work QUERY, then answer like Sonnet picks: the one
+                     clear match, "which one: the A one or the B one?", or
+                     an offer to search the transcripts
   crash              exit mid-question (only the first time when there's a
                      state folder: the retry then answers)
   crash always       exit mid-question every time
@@ -25,6 +28,7 @@ being --fake-state=DIR (or $FAKE_JARVIS_STATE).
 """
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -155,6 +159,24 @@ def turn(n, line):
         args = json.loads(raw) if raw.strip() else {}
         text, is_error = call_tool(n, 0, name, args)
         say(f"msg_{n}_end", f"{name} said{' (error)' if is_error else ''}: {text}")
+        result()
+        return
+    if q.startswith("find "):
+        # find_work, then pick like Sonnet is told to: answer about one
+        # clear match, ask between close ones, offer transcripts for none.
+        text, is_error = call_tool(n, 0, "find_work", {"query": q[5:]})
+        head = text.split("\n", 1)[0]
+        names = re.findall(r'^\d+\. (?:session|plan thread|spike) "([^"]+)"', text, re.M)
+        if is_error:
+            answer = "find_work failed: " + text
+        elif "clear match" in head:
+            answer = f"That's the {names[0]} one, boss."
+        elif "close matches" in head:
+            k = int(head.split(" ", 1)[0])
+            answer = "Which one, boss: " + " or ".join(f"the {x} one" for x in names[:k]) + "?"
+        else:
+            answer = "I can't place that one, boss. Want me to search the full transcripts?"
+        say(f"msg_{n}_end", answer)
         result()
         return
     if q.startswith("tools "):
