@@ -308,6 +308,37 @@ async fn inbox_round_trip_and_push() {
     );
     assert_eq!(listed, ideas);
 
+    // Edited in place: same id, new text, pushed too.
+    let edited = inbox(
+        c.request(ClientMsg::EditIdea {
+            project_id: "p".into(),
+            idea_id: ideas[0].id.clone(),
+            text: " Dark mode, editor too ".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited[0].id, ideas[0].id);
+    assert_eq!(edited[0].text, "Dark mode, editor too");
+    let pushed = push(&mut other_ev, "inbox push", |m| match m {
+        ServerMsg::Inbox { ideas, .. } => Some(ideas),
+        _ => None,
+    })
+    .await;
+    assert_eq!(pushed, edited);
+    let err = c
+        .request(ClientMsg::EditIdea {
+            project_id: "p".into(),
+            idea_id: "nope".into(),
+            text: "x".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::NotFound));
+
     let left = inbox(
         c.request(ClientMsg::DeleteIdea {
             project_id: "p".into(),

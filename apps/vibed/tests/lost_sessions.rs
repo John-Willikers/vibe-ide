@@ -209,6 +209,7 @@ async fn a_dropped_session_is_found_recovered_and_resumed() {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

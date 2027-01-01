@@ -51,6 +51,7 @@ async fn run(sock: &str, project: &str, prompt: &str, timeout: Duration) -> anyh
             base: None,
             agent: None,
             prompt: Some(prompt.into()),
+            chat: false,
         })
         .await?
     {

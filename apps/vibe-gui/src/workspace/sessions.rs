@@ -44,11 +44,20 @@ impl Workspace {
         }
         self.creating = true;
         let stamp = self.clock.stamp();
+        let want_chat = chat.or_else(|| {
+            (crate::app_settings::get(cx).sessions.default_view
+                == crate::settings::DefaultView::Chat)
+                .then_some(true)
+        });
+        // The daemon starts it in the chat, the prompt its first message: a
+        // console started with it and switched after would be stopped
+        // before it answered.
         let fut = b.request(ClientMsg::CreateSession {
             project_id: self.project.id.clone(),
             base,
             agent,
             prompt,
+            chat: want_chat == Some(true),
         });
         let token = self.generation.current();
         cx.notify();
@@ -68,11 +77,6 @@ impl Workspace {
                             this.refocus_terminal(cx);
                         }
                         let id = info.id.clone();
-                        let want_chat = chat.or_else(|| {
-                            (crate::app_settings::get(cx).sessions.default_view
-                                == crate::settings::DefaultView::Chat)
-                                .then_some(true)
-                        });
                         let switch = want_chat
                             .filter(|c| *c != (info.view == vibe_proto::ViewMode::Chat))
                             .map(|c| {

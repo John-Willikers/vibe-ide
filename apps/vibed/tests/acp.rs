@@ -286,6 +286,7 @@ async fn create_session(c: &Client, agent: Option<&str>) -> SessionInfo {
             base: None,
             agent: agent.map(str::to_string),
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()
@@ -892,6 +893,7 @@ async fn agent_registry_edits_config_and_project_defaults() {
             base: None,
             agent: Some("ghost".into()),
             prompt: None,
+            chat: false,
         },
     )
     .await;

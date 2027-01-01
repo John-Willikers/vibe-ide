@@ -114,6 +114,7 @@ impl Daemon {
                 base: None,
                 agent: None,
                 prompt: None,
+                chat: false,
             })
             .await
             .unwrap()

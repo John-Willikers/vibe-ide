@@ -210,6 +210,7 @@ async fn run(sock: &str, project: &str, timeout: Duration) -> anyhow::Result<()>
             base: None,
             agent: None,
             prompt: Some("Reply with the word ready and nothing else. Use no tools.".into()),
+            chat: false,
         })
         .await?
     {

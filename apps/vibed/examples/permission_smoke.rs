@@ -148,6 +148,7 @@ async fn run(sock: &str, project: &str, timeout: Duration) -> anyhow::Result<()>
             base: None,
             agent: Some("claude".into()),
             prompt: None,
+            chat: false,
         })
         .await?
     {

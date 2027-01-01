@@ -330,6 +330,7 @@ async fn imports_a_repo_as_a_project() {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await
         .unwrap()

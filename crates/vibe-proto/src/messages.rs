@@ -68,6 +68,10 @@ pub enum ClientMsg {
         agent: Option<String>,
         /// Optional initial prompt.
         prompt: Option<String>,
+        /// Start in the chat view, `prompt` its first chat message
+        /// (protocol 65); else the console (ACP agents: chat anyway).
+        #[serde(default)]
+        chat: bool,
     },
     ListSessions {
         project_id: Option<String>,
@@ -525,6 +529,18 @@ pub enum ClientMsg {
     DeleteIdea {
         project_id: String,
         idea_id: String,
+    },
+    /// Rewrite an idea still waiting in the inbox (protocol 65): its text
+    /// and files become `text` and `attachments` (send the kept files
+    /// again; the same limits as [`ClientMsg::AddIdea`]). Refused
+    /// (`InvalidRequest`) once a Plan thread picked it up. Replies
+    /// [`ServerMsg::Inbox`] (also pushed).
+    EditIdea {
+        project_id: String,
+        idea_id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<IdeaUpload>,
     },
     /// Start a Plan thread: a chat-view session of kind
     /// [`SessionKind::Plan`] whose agent can only read and search, and

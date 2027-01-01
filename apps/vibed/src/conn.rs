@@ -959,13 +959,16 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             base,
             agent,
             prompt,
+            chat,
         } => {
             let opts = CreateOpts {
                 base,
                 agent,
                 // `claude [args] -- <prompt>` starts with that prompt; the
                 // `--` keeps a prompt like "--help" from being read as a flag.
+                // In the chat, it is the first chat message.
                 prompt,
+                chat,
                 ..CreateOpts::default()
             };
             ServerMsg::SessionCreated(sessions.create(&project_id, opts)?)
@@ -1389,6 +1392,15 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
             idea_id,
         } => {
             let ideas = plans::delete_idea(state, &project_id, &idea_id)?;
+            ServerMsg::Inbox { project_id, ideas }
+        }
+        ClientMsg::EditIdea {
+            project_id,
+            idea_id,
+            text,
+            attachments,
+        } => {
+            let ideas = plans::edit_idea(state, &project_id, &idea_id, &text, attachments)?;
             ServerMsg::Inbox { project_id, ideas }
         }
         ClientMsg::StartPlanThread {

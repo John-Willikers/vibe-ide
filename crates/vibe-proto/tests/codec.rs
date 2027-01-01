@@ -192,12 +192,14 @@ fn client_samples() -> Vec<ClientMsg> {
             base: Some("main".into()),
             agent: Some("claude".into()),
             prompt: Some("do the thing".into()),
+            chat: true,
         },
         ClientMsg::CreateSession {
             project_id: "p".into(),
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         },
         ClientMsg::ListSessions {
             project_id: Some("my-app".into()),
@@ -675,6 +677,15 @@ fn client_samples() -> Vec<ClientMsg> {
             project_id: "p".into(),
             idea_id: "ab12cd34".into(),
             name: "shot.png".into(),
+        },
+        ClientMsg::EditIdea {
+            project_id: "p".into(),
+            idea_id: "ab12cd34".into(),
+            text: "dark mode, also for the editor".into(),
+            attachments: vec![IdeaUpload {
+                name: "shot.png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n..".to_vec(),
+            }],
         },
         ClientMsg::WatchSystem { on: true },
         ClientMsg::WatchSystem { on: false },
@@ -3000,8 +3011,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_64() {
-    assert_eq!(PROTOCOL_VERSION, 64);
+fn protocol_version_is_65() {
+    assert_eq!(PROTOCOL_VERSION, 65);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

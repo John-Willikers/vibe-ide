@@ -214,6 +214,7 @@ async fn create_session_with(
             base: None,
             agent: agent.map(Into::into),
             prompt: prompt.map(Into::into),
+            chat: false,
         })
         .await
         .unwrap()
@@ -724,6 +725,7 @@ async fn option_like_base_is_rejected() {
                 base: Some(base.into()),
                 agent: None,
                 prompt: None,
+                chat: false,
             })
             .await;
         assert_eq!(server_code(r), ErrorCode::InvalidRequest, "{base}");
@@ -1294,6 +1296,7 @@ async fn a_zeroed_git_config_is_offered_for_repair_and_repaired() {
             base: None,
             agent: None,
             prompt: None,
+            chat: false,
         })
         .await;
     assert_eq!(server_code(r), ErrorCode::RepoDamaged);

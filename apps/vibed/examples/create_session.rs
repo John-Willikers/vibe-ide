@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
             base: None,
             agent: Some(args[3].clone()),
             prompt: None,
+            chat: false,
         })
         .await?
     {

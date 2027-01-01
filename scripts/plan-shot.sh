@@ -9,7 +9,9 @@
 # with + Idea (the New idea dialog), ask-before-discard on Escape, then a
 # second idea from "Plan: new idea" (Ctrl+Alt+I) with a picture pasted
 # (Ctrl+V; scripts/x11-clip-png.py serves it): the dialog and the inbox
-# row with its thumbnail are shot, and the thumbnail opens larger. "Plan
+# row with its thumbnail are shot, and the thumbnail opens larger. The
+# row's pencil opens it in Edit idea (picture fetched back) and a few
+# more words are saved. "Plan
 # it" on that one (a Plan thread starts with the picture in its first
 # message; the fake answers in its chat). The fake can't call the
 # planner tools, so the thread's drafts and spikes are seeded by writing
@@ -39,7 +41,9 @@
 #      the temp dir (logs), PLAN_SHOT_SETUP_WAIT (seconds for Server setup
 #      to open, default 3), PLAN_SHOT_HOLD=N idles N seconds once the Plan
 #      tab is open (prints DISPLAY and the window id, for calibrating
-#      coordinates), FAKE_CLAUDE_PACE scales the fake's delays.
+#      coordinates), FAKE_CLAUDE_PACE scales the fake's delays,
+#      SETUP_CLOSE_X/Y and DEMO_X/Y where Server setup closes and the
+#      demo card is.
 #      Binaries come from $CARGO_TARGET_DIR (default ./target).
 set -euo pipefail
 # The throwaway daemon never polls GitHub for app updates.
@@ -196,11 +200,11 @@ wait_idea() {
 # seconds for it to show (more on a busy machine).
 SETUP_WAIT=${PLAN_SHOT_SETUP_WAIT:-3}
 sleep "$SETUP_WAIT"
-click 1552 97
+click "${SETUP_CLOSE_X:-1552}" "${SETUP_CLOSE_Y:-97}"
 sleep 1
-click 360 285               # the demo card
+click "${DEMO_X:-360}" "${DEMO_Y:-285}"  # the demo card
 sleep "$SETUP_WAIT"
-click 1552 97
+click "${SETUP_CLOSE_X:-1552}" "${SETUP_CLOSE_Y:-97}"
 sleep "$WAIT"
 shot 00-workspace.png
 
@@ -260,10 +264,24 @@ shot 01d-picture.png
 xdotool key Escape
 sleep 1
 
+# The row's pencil (shown on hover) opens it in Edit idea: its text and
+# its picture back in the composer; more words, Enter saves it.
+xdotool mousemove --window "$WID" 120 "${PLAN_IT_Y:-143}"
+sleep 0.5
+click "${EDIT_IDEA_X:-227}" "${PLAN_IT_Y:-143}"
+sleep "$WAIT"
+shot 01e-edit-idea.png
+xdotool key End
+xdotool type --delay 15 " and the editor"
+xdotool key Return
+wait_idea "Dark mode for Settings and the editor"
+sleep "$WAIT"
+shot 01f-edited.png
+
 # "Plan it" on the newest idea (the first row, with the picture): a Plan
 # thread starts, its first message carries the picture.
 threads() { { find "$STATE/plans" -path '*/threads/*' -name plan.json 2>/dev/null || true; } | wc -l; }
-click "${PLAN_IT_X:-210}" "${PLAN_IT_Y:-143}"
+click "${PLAN_IT_X:-190}" "${PLAN_IT_Y:-143}"
 for _ in $(seq 150); do [ "$(threads)" -gt 0 ] && break; sleep 0.2; done
 [ "$(threads)" -gt 0 ] || { shot no-thread.png; echo "plan-shot: no Plan thread" >&2; tail -20 "$TMP/vibed.log" >&2; exit 1; }
 sleep 4                     # the fake answers in the chat
