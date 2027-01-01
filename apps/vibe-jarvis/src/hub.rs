@@ -149,10 +149,11 @@ impl Hub {
             if inner.status == before {
                 return;
             }
-            (before.health, inner.status.clone())
+            (before, inner.status.clone())
         };
-        if status.health != before {
-            self.ui.health(status.health, health_tip(status.health));
+        let tip = tip_of(&status);
+        if status.health != before.health || tip != tip_of(&before) {
+            self.ui.health(status.health, tip);
         }
         let _ = self.tx.send(Event::Status(Box::new(status)));
     }
@@ -199,6 +200,16 @@ pub fn health_of(s: &Status) -> Health {
         return Health::HostDown;
     }
     Health::Ok
+}
+
+/// The tray tooltip: "thinking…" while a typed question is being
+/// answered, else the health.
+pub fn tip_of(s: &Status) -> &'static str {
+    if s.health == Health::Ok && s.brain.state == BrainState::Thinking {
+        "Jarvis: thinking…"
+    } else {
+        health_tip(s.health)
+    }
 }
 
 /// `s` cut to at most `max` bytes (on a char boundary), with `…`.
