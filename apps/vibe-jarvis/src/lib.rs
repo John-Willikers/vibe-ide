@@ -8,6 +8,8 @@
 //!   points (the tray, the voice of #207);
 //! - [`hosts`]: one connection per host, reconnecting with backoff;
 //!   [`snapshot`]: what each host pushed (sessions, events);
+//! - [`style`]: the brief, the short and skinny, tell me more; spoken
+//!   text vs full text;
 //! - [`brain`]: the persistent `claude` ([`claude_check`]: finding it,
 //!   or how to install it); [`context`]: the snapshot put
 //!   in front of each question;
@@ -19,6 +21,7 @@
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
+//! - [`voice`]: the text-to-speech engines and the speaker;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
@@ -37,6 +40,8 @@ pub mod mcp;
 pub mod server;
 pub mod settings;
 pub mod snapshot;
+pub mod style;
 pub mod tools;
 pub mod tray;
 pub mod ui;
+pub mod voice;

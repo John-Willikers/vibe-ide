@@ -19,15 +19,19 @@ use gpui::{
     Task, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
 use tokio::runtime::Handle;
-use vibe_client::jarvis::{DebugKind, Event, Health, HostState, Link, PanelState, Request, Who};
+use vibe_client::jarvis::{
+    DebugKind, Event, Health, HostState, Link, PanelState, Request, VoiceSettings, VoiceState, Who,
+};
 
 use crate::logic::jarvis::{self as logic, Tab};
 
@@ -197,6 +201,20 @@ impl JarvisCenter {
         self.scroll.scroll_to_bottom();
     }
 
+    /// Change Jarvis's voice settings (he answers with a new status).
+    pub fn set_voice(&mut self, settings: VoiceSettings) {
+        if self.connected() {
+            let _ = self.asks.try_send(Request::SetVoice { settings });
+        }
+    }
+
+    /// Stop Jarvis talking.
+    pub fn stop_speaking(&mut self) {
+        if self.connected() {
+            let _ = self.asks.try_send(Request::StopSpeaking);
+        }
+    }
+
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() || !self.connected() {
@@ -338,11 +356,28 @@ pub fn render_panel(
                 .child(div().size(px(7.)).rounded_full().bg(dot)),
         )
         .child(
-            Button::new("jarvis-panel-close")
-                .ghost()
-                .xsmall()
-                .icon(IconName::Close)
-                .on_click(move |_, window, cx| close(window, cx)),
+            h_flex()
+                .gap_1()
+                .when(status.voice.state == VoiceState::Speaking, |el| {
+                    let weak = center.downgrade();
+                    el.child(
+                        Button::new("jarvis-stop-talking")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Square)
+                            .label("Stop talking")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |c, _| c.stop_speaking());
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("jarvis-panel-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(move |_, window, cx| close(window, cx)),
+                ),
         );
     // Hosts and the brain, one line each.
     let mut hosts = v_flex().gap_0p5().text_xs();
@@ -391,6 +426,14 @@ pub fn render_panel(
             theme.muted_foreground
         })
         .child(logic::brain_text(status));
+    let voice_line = div()
+        .text_xs()
+        .text_color(if status.voice.state == VoiceState::Broken {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        })
+        .child(logic::voice_text(&status.voice));
     // Tabs.
     let weak = center.downgrade();
     let mut tabs = h_flex().gap_1();
@@ -425,6 +468,7 @@ pub fn render_panel(
             cx,
         ),
         Tab::Jobs => render_jobs(center, state, &c.expanded_jobs, cx),
+        Tab::Voice => render_voice(state, center, cx),
         Tab::Debug => render_debug(state, cx),
     };
     // On the Jobs tab too: that's where a "want it?" is answered.
@@ -459,6 +503,7 @@ pub fn render_panel(
         .child(header)
         .child(hosts)
         .child(brain)
+        .child(voice_line)
         .child(tabs)
         .child(div().flex_1().min_h_0().child(body))
         .children(ask_row)
@@ -519,6 +564,190 @@ fn render_conversation(state: &PanelState, scroll: &ScrollHandle, cx: &App) -> A
         .overflow_y_scroll()
         .track_scroll(scroll)
         .child(list)
+        .into_any_element()
+}
+
+/// The Voice tab: talk out loud or not, the engine, its voice, the
+/// speed and the output device (changes go to Jarvis, who keeps them).
+fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let v = &state.status.voice;
+    let s = v.settings.clone();
+    let weak = center.downgrade();
+    let send = move |settings: VoiceSettings| {
+        let weak = weak.clone();
+        move |cx: &mut App| {
+            let _ = weak.update(cx, |c, _| c.set_voice(settings.clone()));
+        }
+    };
+    let row = |label: &'static str, control: AnyElement| {
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(96.))
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(control))
+    };
+    let on = s.enabled;
+    let toggle = {
+        let send = send.clone();
+        let next = VoiceSettings {
+            enabled: !on,
+            ..s.clone()
+        };
+        Switch::new("jarvis-voice-on")
+            .checked(on)
+            .on_click(move |_, _, cx| send(next.clone())(cx))
+            .into_any_element()
+    };
+    // A drop-down of `options` (id, label), `current` checked.
+    let menu = |id: &'static str,
+                label: String,
+                options: Vec<(String, String)>,
+                current: String,
+                apply: std::rc::Rc<dyn Fn(String) -> VoiceSettings>| {
+        let send = send.clone();
+        Button::new(id)
+            .small()
+            .outline()
+            .label(label)
+            .disabled(!on || options.is_empty())
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                options.iter().fold(menu, |menu, (oid, olabel)| {
+                    let apply = apply.clone();
+                    let send = send.clone();
+                    let oid = oid.clone();
+                    menu.item(
+                        PopupMenuItem::new(olabel.clone())
+                            .checked(*oid == current)
+                            .on_click(move |_, _, cx| send(apply(oid.clone()))(cx)),
+                    )
+                })
+            })
+            .into_any_element()
+    };
+    let engine = {
+        let base = s.clone();
+        menu(
+            "jarvis-voice-engine",
+            logic::option_label(&v.engines, &s.engine, &s.engine),
+            v.engines
+                .iter()
+                .map(|o| (o.id.clone(), o.label.clone()))
+                .collect(),
+            s.engine.clone(),
+            std::rc::Rc::new(move |id| VoiceSettings {
+                engine: id,
+                // Another engine's voices are its own.
+                voice: String::new(),
+                ..base.clone()
+            }),
+        )
+    };
+    let default_voice = v
+        .voices
+        .first()
+        .map(|o| format!("{} (default)", o.label))
+        .unwrap_or_else(|| "Default".into());
+    let voice = {
+        let base = s.clone();
+        let mut options = vec![(String::new(), default_voice.clone())];
+        options.extend(v.voices.iter().map(|o| (o.id.clone(), o.label.clone())));
+        menu(
+            "jarvis-voice-voice",
+            logic::option_label(&v.voices, &s.voice, &default_voice),
+            options,
+            s.voice.clone(),
+            std::rc::Rc::new(move |id| VoiceSettings {
+                voice: id,
+                ..base.clone()
+            }),
+        )
+    };
+    let device = {
+        let base = s.clone();
+        let mut options = vec![(String::new(), "System default".to_string())];
+        options.extend(v.devices.iter().map(|d| (d.clone(), d.clone())));
+        let label = if s.output_device.is_empty() {
+            "System default".to_string()
+        } else {
+            s.output_device.clone()
+        };
+        menu(
+            "jarvis-voice-device",
+            label,
+            options,
+            s.output_device.clone(),
+            std::rc::Rc::new(move |id| VoiceSettings {
+                output_device: id,
+                ..base.clone()
+            }),
+        )
+    };
+    let speed = {
+        let slower = logic::step_speed(&s, false);
+        let faster = logic::step_speed(&s, true);
+        let (send1, send2) = (send.clone(), send.clone());
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("jarvis-voice-slower")
+                    .small()
+                    .outline()
+                    .label("\u{2212}")
+                    .disabled(!on || slower.speed == s.clamped_speed())
+                    .on_click(move |_, _, cx| send1(slower.clone())(cx)),
+            )
+            .child(
+                div()
+                    .w(px(44.))
+                    .text_center()
+                    .text_sm()
+                    .child(logic::speed_label(s.clamped_speed())),
+            )
+            .child(
+                Button::new("jarvis-voice-faster")
+                    .small()
+                    .outline()
+                    .label("+")
+                    .disabled(!on || faster.speed == s.clamped_speed())
+                    .on_click(move |_, _, cx| send2(faster.clone())(cx)),
+            )
+            .into_any_element()
+    };
+    let note_color = if v.state == VoiceState::Broken {
+        theme.warning
+    } else {
+        theme.muted_foreground
+    };
+    v_flex()
+        .id("jarvis-voice")
+        .size_full()
+        .overflow_y_scroll()
+        .gap_2()
+        .px_1()
+        .py_1()
+        .child(row("Talk out loud", toggle))
+        .child(row("Engine", engine))
+        .child(row("Voice", voice))
+        .child(row("Speed", speed))
+        .child(row("Output", device))
+        .child(
+            div()
+                .pt_1()
+                .text_xs()
+                .text_color(note_color)
+                .child(logic::voice_text(v)),
+        )
+        .child(div().text_xs().text_color(theme.muted_foreground).child(
+            "Jarvis speaks a short brief of each answer; the full text stays in the \
+             conversation. Say \"short and skinny\" for two sentences, or \"tell me more \
+             about…\" to drill in.",
+        ))
         .into_any_element()
 }
 
@@ -696,7 +925,7 @@ fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
         let tag_color = match d.kind {
             DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
             DebugKind::Heard => theme.success,
-            DebugKind::Brain => theme.warning,
+            DebugKind::Brain | DebugKind::Voice => theme.warning,
             DebugKind::Event | DebugKind::Host => theme.muted_foreground,
         };
         list = list.child(

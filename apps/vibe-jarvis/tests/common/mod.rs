@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use vibe_client::jarvis::Health;
+use vibe_client::jarvis::{Health, VoiceState};
 use vibe_jarvis::hub::Hub;
 use vibe_jarvis::ui::{ToastSpeaker, Ui};
 
@@ -105,6 +105,7 @@ impl Drop for Daemon {
 pub struct RecordingUi {
     pub toasts: Mutex<Vec<String>>,
     pub health: Mutex<Vec<Health>>,
+    pub voice: Mutex<Vec<VoiceState>>,
 }
 
 impl Ui for RecordingUi {
@@ -115,6 +116,9 @@ impl Ui for RecordingUi {
         self.health.lock().unwrap().push(health);
     }
     fn quit(&self) {}
+    fn voice(&self, state: VoiceState, _detail: &str) {
+        self.voice.lock().unwrap().push(state);
+    }
 }
 
 impl RecordingUi {
@@ -170,6 +174,7 @@ pub fn app_config(
         },
         brain,
         claude_recheck: Duration::from_millis(100),
+        voice: None,
     }
 }
 

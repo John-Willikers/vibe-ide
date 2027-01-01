@@ -326,6 +326,251 @@ pub fn streaming_dir(model: StreamingModel) -> Result<PathBuf> {
     Ok(models_dir()?.join(format!("streaming-{}", model.id())))
 }
 
+/// A text-to-speech voice model ([`crate::tts`]), stored in its own folder.
+/// Kokoro ships as one `.tar.bz2` release asset: it is downloaded
+/// (verified, resumable), the files needed are unpacked with the system's
+/// `tar` (Windows 10+ has one), and the archive is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TtsModel {
+    /// Kokoro 82M v0.19, English, int8 (11 voices, 24 kHz), with the
+    /// US English lexicon sherpa-onnx 2.x reads instead of espeak-ng.
+    #[default]
+    #[serde(rename = "kokoro-int8-en-v0_19")]
+    KokoroEn,
+}
+
+/// The release the TTS archives come from.
+const TTS_RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models";
+
+impl TtsModel {
+    /// Folder (and settings) name.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::KokoroEn => "kokoro-int8-en-v0_19",
+        }
+    }
+
+    /// A name for settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::KokoroEn => "Kokoro (English)",
+        }
+    }
+
+    /// The archive: name, size, SHA-256 (GitHub's asset digest).
+    fn archive(self) -> ModelFile {
+        match self {
+            Self::KokoroEn => ModelFile {
+                name: "kokoro-int8-en-v0_19.tar.bz2",
+                size: 103_248_205,
+                sha256: "c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd",
+            },
+        }
+    }
+
+    /// The files unpacked from the archive (under its top folder).
+    fn unpacked(self) -> &'static [ModelFile] {
+        match self {
+            Self::KokoroEn => &[
+                ModelFile {
+                    name: "model.int8.onnx",
+                    size: 134_186_977,
+                    sha256: "e0530c5031c03c5dc957edfc6d72582c2246e9b4566643ff67eeb03610c11641",
+                },
+                ModelFile {
+                    name: "voices.bin",
+                    size: 5_755_904,
+                    sha256: "a372c67b056ef0b695c375d39b99630d23fb07ad4c8d87aa32a19a62fca523ad",
+                },
+                ModelFile {
+                    name: "tokens.txt",
+                    size: 1_078,
+                    sha256: "4f31c71282d14af4e926cd12462078fe9d20d00c589e63fe2750a8f56d6d7f7b",
+                },
+                ModelFile {
+                    name: "LICENSE",
+                    size: 11_358,
+                    sha256: "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+                },
+            ],
+        }
+    }
+
+    /// Files downloaded as they are, next to the unpacked ones.
+    fn extra(self) -> &'static [ModelFile] {
+        match self {
+            Self::KokoroEn => &[ModelFile {
+                name: "lexicon-en-us.txt",
+                size: 6_305_773,
+                sha256: "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
+            }],
+        }
+    }
+
+    /// The archive's top folder.
+    fn top(self) -> &'static str {
+        self.id()
+    }
+
+    /// The voices, by speaker id (`id`, label).
+    pub fn voices(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::KokoroEn => &[
+                ("af", "American woman (Alloy)"),
+                ("af_bella", "American woman (Bella)"),
+                ("af_nicole", "American woman (Nicole)"),
+                ("af_sarah", "American woman (Sarah)"),
+                ("af_sky", "American woman (Sky)"),
+                ("am_adam", "American man (Adam)"),
+                ("am_michael", "American man (Michael)"),
+                ("bf_emma", "British woman (Emma)"),
+                ("bf_isabella", "British woman (Isabella)"),
+                ("bm_george", "British man (George)"),
+                ("bm_lewis", "British man (Lewis)"),
+            ],
+        }
+    }
+
+    /// Download size in bytes.
+    pub fn size_bytes(self) -> u64 {
+        self.archive().size + self.extra().iter().map(|f| f.size).sum::<u64>()
+    }
+
+    /// `105 MB`.
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+
+    /// Where its files are (or will be).
+    pub fn dir(self) -> Result<PathBuf> {
+        Ok(models_dir()?.join(format!("tts-{}", self.id())))
+    }
+
+    /// Fully there (by size; hashes were checked on download).
+    pub fn is_installed(self) -> bool {
+        self.dir().is_ok_and(|d| {
+            self.unpacked()
+                .iter()
+                .chain(self.extra())
+                .all(|f| file_ok(&d.join(f.name), f.size))
+        })
+    }
+
+    /// Downloads and unpacks what is missing; `progress(done, total)`
+    /// over the downloads. Blocking.
+    pub fn ensure_with(
+        self,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf> {
+        let dir = self.dir()?;
+        let total = self.size_bytes();
+        let mut before = 0;
+        for f in self.extra() {
+            let dest = dir.join(f.name);
+            if !file_ok(&dest, f.size) {
+                let expected = Expected {
+                    size: f.size,
+                    sha256: f.sha256.to_string(),
+                };
+                let url = format!("{TTS_RELEASE}/{}", f.name);
+                download(&url, &dest, &expected, cancel, |d, _| {
+                    progress(before + d, total)
+                })?;
+            }
+            before += f.size;
+            progress(before, total);
+        }
+        if !self
+            .unpacked()
+            .iter()
+            .all(|f| file_ok(&dir.join(f.name), f.size))
+        {
+            let a = self.archive();
+            let archive = dir.join(a.name);
+            if !file_ok(&archive, a.size) {
+                let expected = Expected {
+                    size: a.size,
+                    sha256: a.sha256.to_string(),
+                };
+                let url = format!("{TTS_RELEASE}/{}", a.name);
+                download(&url, &archive, &expected, cancel, |d, _| {
+                    progress(before + d, total)
+                })?;
+            }
+            unpack(&dir, a.name, self.top(), self.unpacked())?;
+            let _ = fs::remove_file(&archive);
+        }
+        progress(total, total);
+        Ok(dir)
+    }
+
+    /// Deletes it (and any partial download).
+    pub fn delete(self) -> std::io::Result<()> {
+        let dir = self.dir().map_err(std::io::Error::other)?;
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The system's `tar`: Windows' own (bsdtar, reads bzip2), not a Git for
+/// Windows GNU tar earlier on PATH (it takes `C:` for a remote host).
+fn tar_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let system = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .filter(|p| p.is_file());
+        let mut cmd = std::process::Command::new(system.unwrap_or_else(|| "tar".into()));
+        // No console window from the tray app.
+        cmd.creation_flags(0x0800_0000);
+        cmd
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("tar")
+}
+
+/// Unpack `files` (under `top/`) from `archive` in `dir` into `dir`,
+/// checking each one's size and SHA-256.
+fn unpack(dir: &Path, archive: &str, top: &str, files: &[ModelFile]) -> Result<()> {
+    let mut cmd = tar_command();
+    cmd.arg("-xjf").arg(archive);
+    for f in files {
+        cmd.arg(format!("{top}/{}", f.name));
+    }
+    let out = cmd
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| VoiceError::Download(format!("running tar to unpack {archive}: {e}")))?;
+    let unpacked = dir.join(top);
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&unpacked);
+        return Err(VoiceError::Download(format!(
+            "unpacking {archive} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    for f in files {
+        let from = unpacked.join(f.name);
+        let bytes = fs::read(&from)?;
+        let actual = hex(&Sha256::digest(&bytes));
+        if bytes.len() as u64 != f.size || !actual.eq_ignore_ascii_case(f.sha256) {
+            let _ = fs::remove_dir_all(&unpacked);
+            return Err(VoiceError::Download(format!(
+                "{} in {archive} isn't the expected file",
+                f.name
+            )));
+        }
+        fs::rename(&from, dir.join(f.name))?;
+    }
+    let _ = fs::remove_dir_all(&unpacked);
+    Ok(())
+}
+
 /// Any downloadable model: what the download UI tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Model {

@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedReceiver;
-use vibe_client::jarvis::DebugKind;
+use vibe_client::jarvis::{DebugKind, VoiceOption, VoiceSettings, VoiceState};
 
 use crate::brain::{Brain, BrainConfig};
 use crate::hosts::{Backoff, HostPool, HostSource};
 use crate::hub::Hub;
 use crate::tray::Command;
 use crate::ui::{Speaker, ToastSpeaker, Ui};
+use crate::voice::VoiceSetup;
+use crate::voice::speaker::{VoiceReport, VoiceSpeaker};
 
 /// How the app is set up (the command line, tests).
 #[derive(Debug, Clone)]
@@ -34,6 +36,8 @@ pub struct Config {
     pub brain: BrainConfig,
     /// How often a missing `claude` is looked for again.
     pub claude_recheck: std::time::Duration,
+    /// The voice; `None`: toasts only.
+    pub voice: Option<VoiceSetup>,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -74,6 +78,7 @@ impl Config {
             backoff: Backoff::default(),
             brain,
             claude_recheck: crate::claude_check::RECHECK_EVERY,
+            voice: Some(VoiceSetup::real(crate::settings::default_path())),
         }
     }
 }
@@ -84,6 +89,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// The voice (when [`Config::voice`] is set).
+    pub voice: Option<Arc<VoiceSpeaker>>,
     /// Background Opus / Fable jobs.
     pub jobs: Arc<crate::jobs::Jobs>,
     /// "Check for Claude again".
@@ -94,8 +101,32 @@ impl Jarvis {
     /// Make the core with `ui` (the tray, or the log) and start serving
     /// the pipe. Must run inside a tokio runtime.
     pub async fn start(cfg: Config, ui: Arc<dyn Ui>) -> anyhow::Result<Arc<Self>> {
-        let speaker: Arc<dyn Speaker> = Arc::new(ToastSpeaker::new(Arc::clone(&ui)));
+        let voice = cfg.voice.as_ref().map(|v| {
+            let settings = v
+                .settings_path
+                .as_deref()
+                .map(|p| crate::settings::JarvisSettings::load_from(p).voice)
+                .unwrap_or_default();
+            VoiceSpeaker::new(
+                (v.registry)(),
+                Arc::clone(&v.out),
+                Arc::clone(&ui),
+                settings,
+            )
+        });
+        let speaker: Arc<dyn Speaker> = match &voice {
+            Some(v) => Arc::clone(v) as Arc<dyn Speaker>,
+            None => Arc::new(ToastSpeaker::new(Arc::clone(&ui))),
+        };
         let hub = Hub::new(ui, speaker);
+        if let Some(v) = &voice {
+            let weak = Arc::downgrade(&hub);
+            v.set_reporter(Arc::new(move |r| {
+                if let Some(hub) = weak.upgrade() {
+                    voice_report(&hub, r);
+                }
+            }));
+        }
         let listener = vibe_ipc::Listener::bind(&cfg.endpoint)
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.endpoint.display()))?;
         let pool = HostPool::new(Arc::clone(&hub), cfg.vibed.clone(), cfg.backoff);
@@ -124,7 +155,8 @@ impl Jarvis {
                 context,
                 Arc::new(move |q: String| {
                     let brain = Arc::clone(&for_results);
-                    Box::pin(async move { brain.ask(&q).await.map(|r| r.text) })
+                    // The gist in a sentence or two: the short and skinny.
+                    Box::pin(async move { brain.ask_styled(&q, crate::style::Style::Short).await })
                 }),
             )
         };
@@ -133,10 +165,13 @@ impl Jarvis {
             hub,
             pool,
             brain,
+            voice,
             jobs,
             recheck: tokio::sync::Notify::new(),
         });
+        jarvis.publish_voice();
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
+        tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
@@ -174,6 +209,7 @@ impl Jarvis {
                     .notice(&format!("Couldn't open the installer: {e}")),
             },
             Command::RecheckClaude => self.recheck.notify_one(),
+            Command::StopSpeaking => self.stop_speaking(),
             Command::Quit => {}
         }
     }
@@ -218,6 +254,152 @@ impl Jarvis {
         }
     }
 
+    /// Download the Kokoro model when it isn't there (once, at start).
+    async fn fetch_voice(self: Arc<Self>) {
+        let Some(kokoro) = self.cfg.voice.as_ref().and_then(|v| v.kokoro.clone()) else {
+            return;
+        };
+        if kokoro.is_installed() {
+            // Load it now: the first answer doesn't wait, and a missing
+            // library shows before he has anything to say.
+            let k = Arc::clone(&kokoro);
+            let checked = tokio::task::spawn_blocking(move || {
+                use crate::voice::engine::TtsEngine as _;
+                k.check()
+            })
+            .await;
+            if let Ok(Err(e)) = checked {
+                let why = e.to_string();
+                self.hub
+                    .debug(DebugKind::Voice, "the local voice can't load", &why);
+                voice_broke(&self.hub, &why);
+            }
+            return;
+        }
+        let size = kokoro.model().size_label();
+        let what = format!("the {} voice model ({size})", kokoro.model().label());
+        self.hub
+            .debug(DebugKind::Voice, &format!("downloading {what}"), "");
+        set_voice_state(
+            &self.hub,
+            VoiceState::Downloading,
+            &format!("Downloading {what}…"),
+        );
+        let k = Arc::clone(&kokoro);
+        let hub = Arc::clone(&self.hub);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut shown = 0;
+            k.download(&std::sync::atomic::AtomicBool::new(false), |done, total| {
+                let pct = (done * 100).checked_div(total).unwrap_or(0);
+                if pct >= shown + 5 {
+                    shown = pct;
+                    log::info!("voice: model download {pct}%");
+                    set_voice_state(
+                        &hub,
+                        VoiceState::Downloading,
+                        &format!("Downloading {what}… {pct}%"),
+                    );
+                }
+            })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match result {
+            Ok(()) => {
+                self.hub
+                    .debug(DebugKind::Voice, "the voice model is downloaded", "");
+                set_voice_state(&self.hub, VoiceState::Ready, "");
+                self.hub
+                    .notice("My voice is in, boss. I'll talk from now on.");
+            }
+            Err(e) => {
+                self.hub
+                    .debug(DebugKind::Voice, "the voice model download failed", &e);
+                set_voice_state(
+                    &self.hub,
+                    VoiceState::Broken,
+                    &format!("Couldn't download my voice: {e}"),
+                );
+            }
+        }
+    }
+
+    /// The voice's settings and the choices for them, into the status.
+    pub fn publish_voice(&self) {
+        let Some(v) = &self.voice else {
+            return;
+        };
+        let settings = v.settings();
+        let reg = v.registry();
+        let engines: Vec<VoiceOption> = reg
+            .engines()
+            .into_iter()
+            .map(|(id, label)| VoiceOption { id, label })
+            .collect();
+        let voices: Vec<VoiceOption> = reg
+            .get(&settings.engine)
+            .or_else(|| reg.local())
+            .map(|e| {
+                e.voices()
+                    .into_iter()
+                    .map(|c| VoiceOption {
+                        id: c.id,
+                        label: c.label,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let devices = v.devices();
+        self.hub.update_status(|s| {
+            let voice = &mut s.voice;
+            voice.settings = settings.clone();
+            voice.engines = engines;
+            voice.voices = voices;
+            voice.devices = devices;
+            if !settings.enabled {
+                voice.state = VoiceState::Off;
+                voice.detail.clear();
+            } else if voice.state == VoiceState::Off {
+                voice.state = VoiceState::Ready;
+            }
+        });
+    }
+
+    /// Change how Jarvis talks (the panel), and keep it.
+    pub fn set_voice(&self, settings: VoiceSettings) {
+        let Some(v) = &self.voice else {
+            return;
+        };
+        let mut settings = settings;
+        settings.speed = settings.clamped_speed();
+        if settings.engine.trim().is_empty() {
+            settings.engine = crate::voice::engine::LOCAL_ENGINE.into();
+        }
+        log::info!("voice: settings now {settings:?}");
+        if !settings.enabled {
+            v.stop();
+        }
+        v.set_settings(settings.clone());
+        if let Some(path) = self
+            .cfg
+            .voice
+            .as_ref()
+            .and_then(|c| c.settings_path.clone())
+        {
+            let mut s = crate::settings::JarvisSettings::load_from(&path);
+            s.voice = settings;
+            if let Err(e) = s.save_to(&path) {
+                log::warn!("saving {}: {e}", path.display());
+            }
+        }
+        self.publish_voice();
+    }
+
+    /// Stop talking now (the tray, the panel).
+    pub fn stop_speaking(&self) {
+        self.hub.stop_speaking();
+    }
+
     /// A typed question: into the conversation, to the brain, and the
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
@@ -236,19 +418,24 @@ impl Jarvis {
             return (reply, false);
         }
         self.jobs.take_turn_lines();
-        let answer = self.brain.ask(text).await;
+        let style = crate::style::Style::detect(text);
+        self.hub
+            .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
+        let answer = self.brain.ask_styled(text, style).await;
         // What an escalation made during the turn has to say, whatever
-        // the brain's own words.
+        // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
         match answer {
             Ok(reply) => {
-                let text = if reply.text.is_empty() && lines.is_empty() {
-                    "I came up blank on that one, boss.".to_string()
-                } else {
-                    crate::jobs::with_lines(&reply.text, &lines)
-                };
-                self.hub.jarvis_said(&text);
-                (text, false)
+                if reply.text.is_empty() && lines.is_empty() {
+                    let text = "I came up blank on that one, boss.".to_string();
+                    self.hub.jarvis_said(&text);
+                    return (text, false);
+                }
+                let full = crate::jobs::with_lines(&reply.text, &lines);
+                let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
+                self.hub.jarvis_answered(&full, &spoken);
+                (full, false)
             }
             Err(msg) => {
                 let msg = crate::jobs::with_lines(&msg, &lines);
@@ -350,6 +537,60 @@ impl Jarvis {
                 .hub
                 .notice("Open Vibe IDE to see my panel, boss (I couldn't find it next to me)."),
         }
+    }
+}
+
+/// The voice can't speak: say so once (in the panel and a toast: the
+/// notice itself can't be spoken), until it speaks again.
+fn voice_broke(hub: &Hub, why: &str) {
+    let was = hub.status().voice.state;
+    if was == VoiceState::Downloading {
+        // Of course: the panel says it's on its way.
+        return;
+    }
+    set_voice_state(hub, VoiceState::Broken, why);
+    if !matches!(was, VoiceState::Broken | VoiceState::Off) {
+        hub.notice(&format!(
+            "I can't talk right now, boss ({why}), so my answers go to notifications and the \
+             panel until my voice is back."
+        ));
+    }
+}
+
+/// Set the voice's state (not while it is off).
+fn set_voice_state(hub: &Hub, state: VoiceState, detail: &str) {
+    hub.update_status(|s| {
+        if s.voice.state != VoiceState::Off {
+            s.voice.state = state;
+            s.voice.detail = detail.to_string();
+        }
+    });
+}
+
+/// What the voice reports, into the hub (the status and the debug log).
+fn voice_report(hub: &Hub, r: VoiceReport) {
+    match r {
+        VoiceReport::Debug(text, detail) => hub.debug(DebugKind::Voice, &text, &detail),
+        VoiceReport::Broken(why) => {
+            hub.debug(
+                DebugKind::Voice,
+                "couldn't speak; the answer went to a toast",
+                &why,
+            );
+            voice_broke(hub, &why);
+        }
+        VoiceReport::Recovered => {
+            hub.debug(DebugKind::Voice, "speaking again", "");
+            set_voice_state(hub, VoiceState::Speaking, "");
+        }
+        VoiceReport::Speaking(on) => hub.update_status(|s| {
+            let v = &mut s.voice;
+            match (on, v.state) {
+                (true, VoiceState::Ready) => v.state = VoiceState::Speaking,
+                (false, VoiceState::Speaking) => v.state = VoiceState::Ready,
+                _ => {}
+            }
+        }),
     }
 }
 
