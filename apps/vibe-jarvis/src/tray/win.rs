@@ -14,7 +14,7 @@ use vibe_client::jarvis::{Health, VoiceState};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, SetFocus, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -37,6 +37,9 @@ const ID_AUTOSTART: usize = 14;
 const ID_QUIT: usize = 15;
 const ID_STOP: usize = 16;
 const ID_VOICE_NOTE: usize = 17;
+const ID_LISTEN: usize = 18;
+/// The push-to-talk hotkey's id (`RegisterHotKey`).
+const HOTKEY_ID: i32 = 1;
 const ID_EDIT: usize = 100;
 const IDOK_: usize = 1;
 const IDCANCEL_: usize = 2;
@@ -47,6 +50,7 @@ enum UiMsg {
     Health { health: Health, tip: String },
     ClaudeMissing(bool),
     Voice { state: VoiceState, detail: String },
+    Hotkey(String),
     Quit,
 }
 
@@ -110,6 +114,11 @@ impl Ui for TrayUi {
             detail: detail.into(),
         });
     }
+
+    /// (Re)register the push-to-talk hotkey.
+    fn hotkey(&self, spec: &str) {
+        self.push(UiMsg::Hotkey(spec.into()));
+    }
 }
 
 struct State {
@@ -123,6 +132,8 @@ struct State {
     claude_missing: bool,
     voice: VoiceState,
     voice_detail: String,
+    /// The push-to-talk hotkey registered ("" none).
+    hotkey: String,
     ask: HWND,
     ask_edit: HWND,
     taskbar_created: u32,
@@ -278,6 +289,7 @@ pub fn run(
             claude_missing: false,
             voice: VoiceState::Off,
             voice_detail: String::new(),
+            hotkey: String::new(),
             ask: std::ptr::null_mut(),
             ask_edit: std::ptr::null_mut(),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -327,6 +339,10 @@ unsafe extern "system" fn tray_proc(
         }
         WM_WAKE => {
             drain();
+            0
+        }
+        WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
+            send(Command::Listen);
             0
         }
         WM_DESTROY => {
@@ -381,6 +397,9 @@ fn drain() {
                     update_icon(s);
                 });
             }
+            UiMsg::Hotkey(spec) => {
+                with_state(|s| register_hotkey(s, &spec));
+            }
             UiMsg::Quit => {
                 let hwnd = with_state(|s| s.hwnd);
                 if let Some(hwnd) = hwnd {
@@ -398,13 +417,45 @@ fn drain() {
     }
 }
 
+/// Register `spec` as the push-to-talk hotkey, in place of the last one.
+/// Works over fullscreen games (it is a system-wide hotkey), unless
+/// another app holds the same combination.
+fn register_hotkey(s: &mut State, spec: &str) {
+    unsafe { UnregisterHotKey(s.hwnd, HOTKEY_ID) };
+    s.hotkey.clear();
+    if spec.trim().is_empty() {
+        return;
+    }
+    match crate::ears::hotkey::parse(spec) {
+        Ok(h) => {
+            if unsafe { RegisterHotKey(s.hwnd, HOTKEY_ID, h.modifiers(), h.vk) } == 0 {
+                let e = std::io::Error::last_os_error();
+                log::warn!("tray: couldn't register the hotkey {spec}: {e}");
+                balloon(
+                    s,
+                    "Jarvis",
+                    &format!(
+                        "Couldn't take the push-to-talk hotkey {spec} (another app may have it). \
+                         Pick another in my panel's Ears tab."
+                    ),
+                );
+            } else {
+                log::info!("tray: push-to-talk hotkey {spec}");
+                s.hotkey = spec.to_string();
+            }
+        }
+        Err(e) => log::warn!("tray: hotkey {spec}: {e}"),
+    }
+}
+
 fn show_menu(hwnd: HWND) {
-    let Some((missing, exe, voice, voice_detail)) = with_state(|s| {
+    let Some((missing, exe, voice, voice_detail, hotkey)) = with_state(|s| {
         (
             s.claude_missing,
             s.exe.clone(),
             s.voice,
             s.voice_detail.clone(),
+            s.hotkey.clone(),
         )
     }) else {
         return;
@@ -418,6 +469,15 @@ fn show_menu(hwnd: HWND) {
         };
         item(MF_STRING, ID_ASK, "Ask Jarvis…");
         item(MF_STRING, ID_PANEL, "Open panel");
+        item(
+            MF_STRING,
+            ID_LISTEN,
+            &if hotkey.is_empty() {
+                "Listen now".to_string()
+            } else {
+                format!("Listen now\t{hotkey}")
+            },
+        );
         item(
             MF_STRING
                 | if voice == VoiceState::Speaking {
@@ -471,6 +531,7 @@ fn show_menu(hwnd: HWND) {
             ID_INSTALL => send(Command::InstallClaude),
             ID_RECHECK => send(Command::RecheckClaude),
             ID_STOP => send(Command::StopSpeaking),
+            ID_LISTEN => send(Command::Listen),
             ID_AUTOSTART => {
                 if let Err(e) = crate::autostart::set_enabled(&exe, !autostart) {
                     log::warn!("start with Windows: {e}");

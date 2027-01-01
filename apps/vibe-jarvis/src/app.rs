@@ -240,6 +240,7 @@ impl Jarvis {
             },
             Command::RecheckClaude => self.recheck.notify_one(),
             Command::StopSpeaking => self.stop_speaking(),
+            Command::Listen => self.listen_now(),
             Command::Quit => {}
         }
     }

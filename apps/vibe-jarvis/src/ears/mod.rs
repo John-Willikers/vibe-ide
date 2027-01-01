@@ -11,6 +11,7 @@
 //! status ([`EarsView`]).
 
 pub mod engines;
+pub mod hotkey;
 pub mod listener;
 pub mod phrases;
 pub mod ring;
@@ -111,10 +112,27 @@ impl Drop for Ears {
     }
 }
 
+/// The settings' hotkey, parsed (`None`: none set).
+pub fn hotkey_of(settings: &EarsSettings) -> Result<Option<hotkey::Hotkey>, String> {
+    if !settings.enabled || settings.hotkey.trim().is_empty() {
+        return Ok(None);
+    }
+    hotkey::parse(&settings.hotkey).map(Some)
+}
+
+/// The hotkey the tray should register ("" for none).
+pub fn hotkey_spec(settings: &EarsSettings) -> String {
+    match hotkey_of(settings) {
+        Ok(Some(_)) => settings.hotkey.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
 /// An utterance's particulars, for the debug log.
 pub fn describe(u: &Utterance) -> String {
     let how = match u.trigger {
         Trigger::Wake(p) => format!("after \"{}\"", p.text()),
+        Trigger::Hotkey => "push-to-talk".to_string(),
     };
     let conf = u.confidence.map_or_else(
         || "confidence unknown".to_string(),
@@ -177,7 +195,15 @@ impl Jarvis {
             .name("jarvis-ears".into())
             .spawn(move || listener.run())
         {
-            Ok(t) => *ears.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
+            Ok(t) => {
+                *ears.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+                let settings = ears.settings();
+                if let Err(e) = hotkey_of(&settings) {
+                    self.hub
+                        .debug(DebugKind::Ears, "the push-to-talk hotkey won't do", &e);
+                }
+                self.hub.ui().hotkey(&hotkey_spec(&settings));
+            }
             Err(e) => {
                 self.set_ears_state(EarsState::Broken, &e.to_string());
                 return;
@@ -198,9 +224,7 @@ impl Jarvis {
 
     /// An utterance: what to do about it.
     fn heard(self: &Arc<Self>, u: Utterance) {
-        let (text, _vocative) = match u.trigger {
-            Trigger::Wake(_) => phrases::strip_wake(&u.text),
-        };
+        let (text, _vocative) = phrases::strip_wake(&u.text);
         self.hub.debug(
             DebugKind::Ears,
             &format!("heard: \"{}\"", u.text),
@@ -227,11 +251,26 @@ impl Jarvis {
         match req {
             Request::SetEars { settings } => self.set_ears(settings),
             Request::Mute { minutes } => self.mute(minutes),
+            Request::Listen => self.listen_now(),
             other => log::info!(
                 "ears: {other:?} isn't handled yet ({})",
                 ears.settings().hotkey
             ),
         }
+    }
+
+    /// Push-to-talk (the hotkey, the panel): listen now, without the wake
+    /// word, muted or not; stop talking first.
+    pub fn listen_now(&self) {
+        let Some(ears) = &self.ears else {
+            self.hub.notice("I've got no ears in this build, boss.");
+            return;
+        };
+        if self.hub.is_speaking() {
+            self.hub.stop_speaking();
+        }
+        self.hub.debug(DebugKind::Ears, "push-to-talk", "");
+        ears.control.listen_now.store(true, Ordering::SeqCst);
     }
 
     /// Change how Jarvis listens, and keep it.
@@ -240,6 +279,14 @@ impl Jarvis {
             return;
         };
         log::info!("ears: settings now {settings:?}");
+        if let Err(e) = hotkey_of(&settings) {
+            self.hub
+                .notice(&format!("That hotkey won't do, boss: {e}."));
+            return;
+        }
+        if settings.hotkey != ears.settings().hotkey {
+            self.hub.ui().hotkey(&hotkey_spec(&settings));
+        }
         *ears
             .control
             .device

@@ -20,6 +20,10 @@ pub trait Ui: Send + Sync {
     /// The voice's state changed (the tray offers "Stop talking" while
     /// he speaks, and says so when he can't).
     fn voice(&self, _state: VoiceState, _detail: &str) {}
+    /// Register `spec` as the push-to-talk hotkey (`Ctrl+Alt+J`; empty:
+    /// none), replacing the last one. Pressing it sends
+    /// [`crate::tray::Command::Listen`].
+    fn hotkey(&self, _spec: &str) {}
 }
 
 /// No tray: everything goes to the log (Linux, tests, `--no-tray`).

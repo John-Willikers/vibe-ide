@@ -166,10 +166,26 @@ impl Rig {
     }
 
     async fn wait_log(&self, needle: &str) {
-        wait_for(&format!("\"{needle}\" in the ears' log"), || {
+        self.wait(&format!("\"{needle}\" in the ears' log"), || {
             self.ears_log().iter().any(|l| l.contains(needle))
         })
         .await;
+    }
+
+    /// Wait for `cond`; on a timeout, show the ears' log and the
+    /// conversation.
+    async fn wait(&self, what: &str, mut cond: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            if start.elapsed() > T {
+                panic!(
+                    "timed out waiting for {what}\nears: {:#?}\nconversation: {:#?}",
+                    self.ears_log(),
+                    self.conv()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The conversation: `(who, text)`.
@@ -184,7 +200,7 @@ impl Rig {
     }
 
     async fn wait_said(&self, who: Who, needle: &str) {
-        wait_for(&format!("{who:?} saying \"{needle}\""), || {
+        self.wait(&format!("{who:?} saying \"{needle}\""), || {
             self.conv()
                 .iter()
                 .any(|(w, t)| *w == who && t.contains(needle))
@@ -255,4 +271,31 @@ async fn after_the_wake_word_the_question_is_transcribed_and_answered() {
         "{:#?}",
         r.ears_log()
     );
+}
+
+#[tokio::test]
+async fn push_to_talk_listens_without_the_wake_word_even_when_muted() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    r.jarvis.mute(60);
+    // Muted: the wake word does nothing.
+    r.mic.say("me-hey-running");
+    r.wait_log("wake word while muted").await;
+    r.wait_idle().await;
+    // The hotkey (the tray sends Command::Listen) still works.
+    r.jarvis.handle(vibe_jarvis::tray::Command::Listen).await;
+    r.wait_log("push-to-talk: listening").await;
+    r.mic.say("enroll-3");
+    r.wait_said(Who::Jarvis, "You asked: What's running on the")
+        .await;
+    assert!(
+        r.ears_log().iter().any(|l| l.contains("push-to-talk,")),
+        "{:#?}",
+        r.ears_log()
+    );
+    // Nobody talks after the hotkey: back to sleep.
+    r.jarvis.listen_now();
+    r.wait_log("nobody talked").await;
 }

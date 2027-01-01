@@ -1,7 +1,8 @@
 //! The tray: what the user clicks. On Windows a notification-area icon
 //! (plain Win32, see [`win`]) in three states (all good / a host down /
 //! the brain down), with a menu: Ask Jarvis…, Open panel, Stop talking
-//! (while he talks), the voice's trouble (when he can't), Install Claude
+//! (while he talks), Listen now (push-to-talk, also the global hotkey),
+//! the voice's trouble (when he can't), Install Claude
 //! Code… (while it's missing), Start with Windows, Quit. Toasts are the
 //! icon's balloons. Elsewhere Jarvis runs headless ([`crate::ui::LogUi`]).
 //!
@@ -21,6 +22,8 @@ pub enum Command {
     RecheckClaude,
     /// Stop talking (a long brief), dropping what is queued.
     StopSpeaking,
+    /// Push-to-talk: listen now, without the wake word.
+    Listen,
     Quit,
 }
 

@@ -68,6 +68,8 @@ pub enum EarsEvent {
 pub enum Trigger {
     /// The wake word.
     Wake(Phrase),
+    /// The push-to-talk hotkey (or the panel's button).
+    Hotkey,
 }
 
 /// An utterance heard: what was said, how sure the recognizer is.
@@ -113,6 +115,8 @@ pub struct Control {
     pub muted_until_ms: AtomicU64,
     /// The input device ("" default); a change reopens the microphone.
     pub device: Mutex<String>,
+    /// Push-to-talk: listen now, no wake word (also while muted).
+    pub listen_now: AtomicBool,
 }
 
 impl Control {
@@ -267,7 +271,11 @@ impl Listener {
         let spotted = self.wake.push(chunk);
         match &mut self.mode {
             Mode::Sleeping => {
-                if let Some(p) = spotted {
+                if self.control.listen_now.swap(false, Ordering::SeqCst) {
+                    self.debug("push-to-talk: listening", "");
+                    let start = self.ring.back(0.3);
+                    self.capture(Trigger::Hotkey, start, false, false);
+                } else if let Some(p) = spotted {
                     self.spotted(p);
                 }
             }
@@ -354,6 +362,7 @@ impl Listener {
             return;
         };
         self.set_state(EarsState::Listening, "");
+        self.control.listen_now.store(false, Ordering::SeqCst);
         if !c.speech {
             self.debug("nobody talked: back to sleep", "");
             return;
