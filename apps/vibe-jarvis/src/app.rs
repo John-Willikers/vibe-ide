@@ -264,6 +264,22 @@ impl Jarvis {
         let lines = self.jobs.take_turn_lines();
         match answer {
             Ok(reply) => {
+                // The brain's pick among what find_work matched.
+                if reply
+                    .tools
+                    .iter()
+                    .any(|(n, _)| n.rsplit("__").next() == Some(crate::work::FIND_WORK))
+                {
+                    let first = reply.text.lines().find(|l| !l.trim().is_empty());
+                    self.hub.debug(
+                        DebugKind::Gist,
+                        &format!(
+                            "pick: {}",
+                            crate::hub::clip(first.unwrap_or("").trim(), 200)
+                        ),
+                        "",
+                    );
+                }
                 let text = if reply.text.is_empty() && lines.is_empty() {
                     "I came up blank on that one, boss.".to_string()
                 } else {
@@ -337,7 +353,14 @@ impl Jarvis {
         let result = if name == crate::escalate::ESCALATE {
             crate::escalate::parse_args(args).map(|a| self.jobs.escalate(a))
         } else if let Some(r) = crate::work::call(&self.pool, &self.gists, name, args).await {
-            r.map(|(text, _)| crate::hub::clip(&text, crate::tools::MAX_RESULT))
+            r.map(|(text, found)| {
+                if let Some((matches, verdict)) = found {
+                    let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
+                    let (line, detail) = crate::work::log_lines(query, &matches, verdict);
+                    self.hub.debug(DebugKind::Gist, &line, &detail);
+                }
+                crate::hub::clip(&text, crate::tools::MAX_RESULT)
+            })
         } else {
             crate::tools::call(&self.pool, name, args).await
         };

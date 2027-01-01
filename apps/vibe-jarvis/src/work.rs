@@ -210,6 +210,34 @@ pub fn card_line(pool: &HostPool, m: &Match) -> String {
     )
 }
 
+/// The debug-log entry for a `find_work`: which cards matched (with their
+/// scores and matched words) and the verdict.
+pub fn log_lines(query: &str, matches: &[Match], v: Verdict) -> (String, String) {
+    let line = format!(
+        "find_work {query:?}: {} card(s) matched, {}",
+        matches.len(),
+        v.text()
+    );
+    let detail = matches
+        .iter()
+        .take(MAX_LISTED)
+        .map(|m| {
+            format!(
+                "{:.1} {} \"{}\" on {} ({}{}) [{}]",
+                m.score,
+                m.card.kind.noun(),
+                crate::gist_writer::display_name(&m.card),
+                m.card.host,
+                crate::context::short_id(&m.card.session_id),
+                if m.card.ended { ", ended" } else { "" },
+                m.hits.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (line, detail)
+}
+
 /// The `find_work` answer: the verdict, what to do, the candidates.
 pub fn find_work(pool: &HostPool, store: &GistStore, query: &str) -> (String, Vec<Match>, Verdict) {
     let cards = store.all();

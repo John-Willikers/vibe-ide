@@ -152,6 +152,44 @@ async fn two_dale_sessions_ask_which_one_answers_directly_or_offers_transcripts(
         .filter(|d| d.kind == DebugKind::ToolCall && d.text == "find_work")
         .count();
     assert_eq!(calls, 5);
+
+    // The debug log says which cards matched, the verdict, and the pick.
+    let gist: Vec<(String, String)> = jarvis
+        .hub
+        .panel()
+        .debug
+        .iter()
+        .filter(|d| {
+            d.kind == DebugKind::Gist
+                && (d.text.starts_with("find_work") || d.text.starts_with("pick"))
+        })
+        .map(|d| (d.text.clone(), d.detail.clone()))
+        .collect();
+    assert_eq!(
+        gist[0].0,
+        "find_work \"how we doing on the Dale work?\": 2 card(s) matched, 2 close matches: ask which"
+    );
+    assert!(
+        gist[0]
+            .1
+            .contains("\"Write Dale's tavern dialogue\" on box"),
+        "{gist:?}"
+    );
+    assert!(gist[0].1.contains("[dale]"), "{gist:?}");
+    // (Tied cards come newest first: either order.)
+    assert!(
+        gist[1].0.starts_with("pick: Which one, boss: the "),
+        "{gist:?}"
+    );
+    assert!(
+        gist[1].0.contains("the Write Dale's tavern dialogue one"),
+        "{gist:?}"
+    );
+    assert_eq!(
+        gist[4].0,
+        "find_work \"the weather app\": 0 card(s) matched, no match"
+    );
+    assert!(gist[3].0.starts_with("pick: That's the Draw"), "{gist:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
