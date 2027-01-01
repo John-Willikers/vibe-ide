@@ -26,94 +26,9 @@ pub enum DiffLayout {
     Unified,
 }
 
-/// Where the GUI connects.
-///
-/// Stored as `{"kind": "local"}` or `{"kind": "remote", "host": …}`; a WSL
-/// distro is a remote "host" named `wsl:<distro>` ([`WSL_PREFIX`]), in
-/// `last_host` and in `recent_hosts` alike, so older GUIs still load the
-/// file (they would try `wsl:<distro>` over ssh, and fail harmlessly).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "StoredHost", into = "StoredHost")]
-pub enum HostChoice {
-    /// The daemon on this computer (default state dir).
-    Local,
-    /// The daemon on an ssh host.
-    Remote(String),
-    /// The daemon inside a WSL distro on this computer (Windows).
-    Wsl(String),
-}
-
-/// Prefix of a WSL distro in `recent_hosts` and `last_host`.
-pub const WSL_PREFIX: &str = "wsl:";
-
-/// [`HostChoice`] as gui.json has always spelled it.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", content = "host", rename_all = "lowercase")]
-enum StoredHost {
-    Local,
-    Remote(String),
-}
-
-impl From<StoredHost> for HostChoice {
-    fn from(s: StoredHost) -> Self {
-        match s {
-            StoredHost::Local => HostChoice::Local,
-            StoredHost::Remote(h) => HostChoice::from_recent(&h),
-        }
-    }
-}
-
-impl From<HostChoice> for StoredHost {
-    fn from(c: HostChoice) -> Self {
-        match c.recent_key() {
-            Some(key) => StoredHost::Remote(key),
-            None => StoredHost::Local,
-        }
-    }
-}
-
-impl HostChoice {
-    pub fn label(&self) -> String {
-        match self {
-            HostChoice::Local => "This computer".into(),
-            HostChoice::Remote(h) => h.clone(),
-            HostChoice::Wsl(d) => format!("WSL: {d}"),
-        }
-    }
-
-    /// The entry in `recent_hosts`: the ssh host, or `wsl:<distro>`.
-    /// `None` for this computer (never listed).
-    pub fn recent_key(&self) -> Option<String> {
-        match self {
-            HostChoice::Local => None,
-            HostChoice::Remote(h) => Some(h.clone()),
-            HostChoice::Wsl(d) => Some(format!("{WSL_PREFIX}{d}")),
-        }
-    }
-
-    /// Its key in [`SessionSettings::presence_hosts`]: the recent key, or
-    /// `local` for this computer.
-    pub fn presence_key(&self) -> String {
-        self.recent_key().unwrap_or_else(|| "local".into())
-    }
-
-    /// [`presence_key`](Self::presence_key) back.
-    pub fn from_presence_key(key: &str) -> Self {
-        if key == "local" {
-            HostChoice::Local
-        } else {
-            HostChoice::from_recent(key)
-        }
-    }
-
-    /// The choice a `recent_hosts` entry stands for.
-    pub fn from_recent(key: &str) -> Self {
-        match key.strip_prefix(WSL_PREFIX) {
-            Some(d) if !d.is_empty() => HostChoice::Wsl(d.to_string()),
-            _ => HostChoice::Remote(key.to_string()),
-        }
-    }
-}
+// Where the GUI connects: shared with Jarvis, which reads the saved hosts
+// from this file (`vibe_client::SavedHosts`).
+pub use vibe_client::hosts::{HostChoice, WSL_PREFIX};
 
 /// Light or dark: the theme of GUIs before named themes, and still the
 /// `theme` key (see [`AppearanceSettings::theme_name`]).
@@ -445,7 +360,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 
 /// `<config dir>/vibe-ide/gui.json`; `None` when there is no config dir.
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("vibe-ide").join("gui.json"))
+    vibe_client::hosts::gui_settings_path()
 }
 
 /// User themes, next to the settings file: `<config dir>/vibe-ide/themes`

@@ -10001,6 +10001,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "dirs 7.0.0",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vibe-config",
+ "vibe-ipc",
+ "vibe-proto",
+ "vibe-transport",
+]
+
+[[package]]
 name = "vibe-config"
 version = "0.1.0"
 dependencies = [
@@ -10117,6 +10135,7 @@ dependencies = [
  "tokio",
  "usvg",
  "uuid",
+ "vibe-client",
  "vibe-config",
  "vibe-diff",
  "vibe-launch",
@@ -10145,6 +10164,32 @@ dependencies = [
  "libc",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "vibe-jarvis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "dirs 7.0.0",
+ "env_logger",
+ "jiff 1.1.1",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vibe-agent",
+ "vibe-client",
+ "vibe-core",
+ "vibe-ipc",
+ "vibe-proto",
+ "vibe-transport",
+ "vibed",
  "windows-sys 0.61.2",
 ]
 

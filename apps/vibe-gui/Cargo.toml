@@ -85,6 +85,8 @@ vibe-launch.workspace = true
 vibe-page.workspace = true
 vibe-term.workspace = true
 vibe-transport.workspace = true
+# Targets, saved hosts and connect (shared with vibe-jarvis).
+vibe-client.workspace = true
 # Push-to-talk in the chat composer (native TLS on Windows/macOS). Its
 # default `local-whisper` feature builds whisper.cpp in (offline speech to
 # text, the default provider): needs cmake and a C/C++ toolchain. `cloud`:

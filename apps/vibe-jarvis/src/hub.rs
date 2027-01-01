@@ -1,0 +1,310 @@
+//! The panel's state and its subscribers: the conversation, the debug
+//! log, and the [`Status`] (hosts, brain, held items, jobs) that decides
+//! the tray icon. Every change is broadcast to the GUIs watching over the
+//! pipe ([`Hub::subscribe`]).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::broadcast;
+use vibe_client::jarvis::{
+    BrainState, ConvEntry, DebugEntry, DebugKind, Event, Health, HostState, PanelState, Status,
+    Who, now_ms,
+};
+
+use crate::ui::{Speaker, Ui, health_tip};
+
+/// Conversation lines kept.
+pub const MAX_CONVERSATION: usize = 300;
+/// Debug-log lines kept.
+pub const MAX_DEBUG: usize = 600;
+/// How long an "Open panel" waits for a GUI to start and subscribe.
+pub const PANEL_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(90);
+/// Longest debug detail kept (a tool's whole result can be long).
+pub const MAX_DETAIL: usize = 16 * 1024;
+
+pub struct Hub {
+    inner: Mutex<Inner>,
+    tx: broadcast::Sender<Event>,
+    ui: Arc<dyn Ui>,
+    speaker: Arc<dyn Speaker>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// "Open panel" with no GUI watching: the GUI started for it shows
+    /// the panel when it subscribes (within [`PANEL_REQUEST_TTL`]).
+    panel_requested: Option<std::time::Instant>,
+    status: Status,
+    conversation: VecDeque<ConvEntry>,
+    debug: VecDeque<DebugEntry>,
+}
+
+impl Hub {
+    pub fn new(ui: Arc<dyn Ui>, speaker: Arc<dyn Speaker>) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(1024);
+        let hub = Arc::new(Self {
+            inner: Mutex::new(Inner::default()),
+            tx,
+            ui,
+            speaker,
+        });
+        hub.ui.health(Health::Ok, health_tip(Health::Ok));
+        hub
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn ui(&self) -> &Arc<dyn Ui> {
+        &self.ui
+    }
+
+    /// The panel as it is now, and every change from here on (taken
+    /// together, so nothing falls between them).
+    pub fn subscribe(&self) -> (PanelState, broadcast::Receiver<Event>) {
+        let inner = self.lock();
+        let rx = self.tx.subscribe();
+        let panel = PanelState {
+            status: inner.status.clone(),
+            conversation: inner.conversation.iter().cloned().collect(),
+            debug: inner.debug.iter().cloned().collect(),
+        };
+        (panel, rx)
+    }
+
+    /// A copy of the panel (tests, the context snapshot).
+    pub fn panel(&self) -> PanelState {
+        self.subscribe().0
+    }
+
+    pub fn status(&self) -> Status {
+        self.lock().status.clone()
+    }
+
+    fn push_conv(&self, who: Who, text: &str) {
+        let entry = ConvEntry {
+            at_ms: now_ms(),
+            who,
+            text: text.to_string(),
+        };
+        let mut inner = self.lock();
+        if inner.conversation.len() == MAX_CONVERSATION {
+            inner.conversation.pop_front();
+        }
+        inner.conversation.push_back(entry.clone());
+        let _ = self.tx.send(Event::Said(entry));
+    }
+
+    /// The user typed (or, from #208, said) `text`.
+    pub fn user_said(&self, text: &str) {
+        log::info!("user: {text}");
+        self.push_conv(Who::User, text);
+        self.debug(DebugKind::Heard, &format!("typed: {text}"), "");
+    }
+
+    /// Jarvis's answer: all of it in the panel, spoken (a toast for now).
+    pub fn jarvis_said(&self, text: &str) {
+        log::info!("jarvis: {text}");
+        self.push_conv(Who::Jarvis, text);
+        self.speaker.say(text);
+    }
+
+    /// Jarvis speaking up on his own (a host lost or back, the brain).
+    pub fn notice(&self, text: &str) {
+        log::info!("notice: {text}");
+        self.push_conv(Who::Notice, text);
+        self.speaker.say(text);
+    }
+
+    /// A debug-log line (also logged).
+    pub fn debug(&self, kind: DebugKind, text: &str, detail: &str) {
+        if detail.is_empty() {
+            log::info!("[{kind:?}] {text}");
+        } else {
+            log::info!("[{kind:?}] {text}: {}", clip(detail, 2000));
+        }
+        let entry = DebugEntry {
+            at_ms: now_ms(),
+            kind,
+            text: text.to_string(),
+            detail: clip(detail, MAX_DETAIL),
+        };
+        let mut inner = self.lock();
+        if inner.debug.len() == MAX_DEBUG {
+            inner.debug.pop_front();
+        }
+        inner.debug.push_back(entry.clone());
+        let _ = self.tx.send(Event::Debug(entry));
+    }
+
+    /// Change the status; the tray icon follows its health.
+    pub fn update_status(&self, change: impl FnOnce(&mut Status)) {
+        let (before, status) = {
+            let mut inner = self.lock();
+            let before = inner.status.clone();
+            change(&mut inner.status);
+            inner.status.health = health_of(&inner.status);
+            if inner.status == before {
+                return;
+            }
+            (before, inner.status.clone())
+        };
+        let tip = tip_of(&status);
+        if status.health != before.health || tip != tip_of(&before) {
+            self.ui.health(status.health, tip);
+        }
+        let _ = self.tx.send(Event::Status(Box::new(status)));
+    }
+
+    /// Ask the GUIs watching to show the panel. Returns false when none
+    /// watches: the request waits for the next one to subscribe.
+    pub fn show_panel(&self) -> bool {
+        let mut inner = self.lock();
+        if self.tx.receiver_count() > 0 {
+            inner.panel_requested = None;
+            let _ = self.tx.send(Event::ShowPanel);
+            true
+        } else {
+            inner.panel_requested = Some(std::time::Instant::now());
+            false
+        }
+    }
+
+    /// A panel request waiting for a GUI ([`show_panel`](Self::show_panel)),
+    /// taken.
+    pub fn take_panel_request(&self) -> bool {
+        self.lock()
+            .panel_requested
+            .take()
+            .is_some_and(|at| at.elapsed() < PANEL_REQUEST_TTL)
+    }
+
+    /// How many GUIs (and other subscribers) watch.
+    pub fn watchers(&self) -> usize {
+        self.tx.receiver_count()
+    }
+}
+
+/// The icon's state: the brain first (nothing works without it), then
+/// any host that can't be reached.
+pub fn health_of(s: &Status) -> Health {
+    if matches!(s.brain.state, BrainState::GaveUp | BrainState::Missing) {
+        return Health::BrainDown;
+    }
+    if s.hosts
+        .iter()
+        .any(|h| matches!(h.state, HostState::Down | HostState::VersionMismatch))
+    {
+        return Health::HostDown;
+    }
+    Health::Ok
+}
+
+/// The tray tooltip: "thinking…" while a typed question is being
+/// answered, else the health.
+pub fn tip_of(s: &Status) -> &'static str {
+    if s.health == Health::Ok && s.brain.state == BrainState::Thinking {
+        "Jarvis: thinking…"
+    } else {
+        health_tip(s.health)
+    }
+}
+
+/// `s` cut to at most `max` bytes (on a char boundary), with `…`.
+pub fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &s[..cut])
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use vibe_client::jarvis::HostView;
+
+    /// Records what the core asked of the UI.
+    #[derive(Default)]
+    pub struct RecordingUi {
+        pub toasts: Mutex<Vec<String>>,
+        pub health: Mutex<Vec<Health>>,
+    }
+
+    impl Ui for RecordingUi {
+        fn toast(&self, _title: &str, text: &str) {
+            self.toasts.lock().unwrap().push(text.to_string());
+        }
+        fn health(&self, health: Health, _tip: &str) {
+            self.health.lock().unwrap().push(health);
+        }
+        fn quit(&self) {}
+    }
+
+    pub fn hub() -> (Arc<Hub>, Arc<RecordingUi>) {
+        let ui = Arc::new(RecordingUi::default());
+        let speaker = Arc::new(crate::ui::ToastSpeaker::new(ui.clone()));
+        (Hub::new(ui.clone(), speaker), ui)
+    }
+
+    #[test]
+    fn health_follows_the_status() {
+        let (hub, ui) = hub();
+        let (_, mut rx) = hub.subscribe();
+        hub.update_status(|s| {
+            s.brain.state = BrainState::Ready;
+            s.hosts.push(HostView {
+                key: "box".into(),
+                state: HostState::Up,
+                ..Default::default()
+            });
+        });
+        hub.update_status(|s| s.hosts[0].state = HostState::Down);
+        hub.update_status(|s| s.brain.state = BrainState::GaveUp);
+        // No change: no event, no icon update.
+        hub.update_status(|_| {});
+        assert_eq!(
+            *ui.health.lock().unwrap(),
+            [Health::Ok, Health::HostDown, Health::BrainDown]
+        );
+        let mut statuses = 0;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(matches!(ev, Event::Status(_)));
+            statuses += 1;
+        }
+        assert_eq!(statuses, 3);
+    }
+
+    #[test]
+    fn conversation_and_debug_are_kept_and_capped() {
+        let (hub, ui) = hub();
+        for i in 0..MAX_CONVERSATION + 5 {
+            hub.notice(&format!("n{i}"));
+        }
+        hub.user_said("what's running?");
+        let panel = hub.panel();
+        assert_eq!(panel.conversation.len(), MAX_CONVERSATION);
+        assert_eq!(panel.conversation.last().unwrap().who, Who::User);
+        assert_eq!(panel.debug.last().unwrap().kind, DebugKind::Heard);
+        // Notices are spoken; the user's own words aren't.
+        assert_eq!(ui.toasts.lock().unwrap().len(), MAX_CONVERSATION + 5);
+        assert_eq!(clip("héllo", 2), "h…");
+    }
+
+    #[test]
+    fn a_panel_request_waits_for_a_gui() {
+        let (hub, _) = hub();
+        assert!(!hub.show_panel());
+        assert!(hub.take_panel_request());
+        assert!(!hub.take_panel_request());
+        let (_, mut rx) = hub.subscribe();
+        assert!(hub.show_panel());
+        assert_eq!(rx.try_recv().unwrap(), Event::ShowPanel);
+        assert!(!hub.take_panel_request());
+    }
+}

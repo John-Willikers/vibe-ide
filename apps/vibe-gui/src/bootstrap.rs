@@ -43,15 +43,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+// Shared with Jarvis (the `vibe-client` crate).
 use sha2::{Digest as _, Sha256};
+pub use vibe_client::connect::missing_vibed_text;
+pub use vibe_client::target::{SSH_ENV, SSH_OPTIONS, WSL_PROGRAM, ssh_program};
 
 /// Bundled daemon binaries are named `<BUNDLE_PREFIX><arch>`, e.g.
 /// `vibed-linux-x86_64`.
 pub const BUNDLE_PREFIX: &str = "vibed-linux-";
-
-/// Env var: the ssh program to run (default `ssh`). For tests and for
-/// unusual setups (e.g. a wrapper script).
-pub const SSH_ENV: &str = "VIBE_SSH";
 
 /// Env var: an extra directory searched for bundled `vibed-linux-<arch>`
 /// binaries, before the GUI executable's own directory.
@@ -156,13 +155,6 @@ pub fn file_digest(path: &Path) -> io::Result<(u64, String)> {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     Ok((size, hex))
-}
-
-/// The ssh program: `$VIBE_SSH`, else `ssh`.
-pub fn ssh_program() -> OsString {
-    std::env::var_os(SSH_ENV)
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "ssh".into())
 }
 
 /// A `vibed` build: its crate version, wire protocol and CI build.
@@ -478,22 +470,6 @@ impl SshShell {
     }
 }
 
-/// ssh options for every call: no tty (binary protocol), no password
-/// prompts (the GUI has no terminal for them), give up on an unreachable
-/// host after 15 s instead of the TCP default of minutes, and notice a
-/// dead connection within ~45 s (keepalives every 15 s, 3 missed).
-pub const SSH_OPTIONS: [&str; 9] = [
-    "-T",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=15",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-];
-
 /// `'…'` for a POSIX shell.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -519,9 +495,6 @@ impl RemoteShell for SshShell {
     }
 }
 
-/// The WSL launcher (on PATH: `C:\\Windows\\System32\\wsl.exe`).
-pub const WSL_PROGRAM: &str = "wsl.exe";
-
 /// A WSL distro on this (Windows) computer:
 /// `wsl.exe -d DISTRO --exec sh -c '<script>'`. `--exec` hands the
 /// arguments to `sh` as Windows split them (the inverse of how std quotes
@@ -541,17 +514,7 @@ impl WslShell {
 
     /// argv running `script` with `sh` in the distro.
     pub fn argv(&self, script: &str) -> Vec<OsString> {
-        [
-            WSL_PROGRAM,
-            "-d",
-            &self.distro,
-            "--exec",
-            "sh",
-            "-c",
-            script,
-        ]
-        .map(OsString::from)
-        .to_vec()
+        vibe_client::target::wsl_argv(&self.distro, script)
     }
 }
 
@@ -682,26 +645,6 @@ pub fn check_bundled(path: &Path, stdout: &str) -> anyhow::Result<VibedVersion> 
         );
     }
     Ok(v)
-}
-
-/// The error when the local `vibed` (`vibed.exe` on Windows) can't be run:
-/// it ships next to `vibe-gui`, so it is missing from this install (or this
-/// is a development build without it).
-pub fn missing_vibed_text(vibed: &Path, exe_dir: Option<&Path>) -> String {
-    let next_to = exe_dir.map_or_else(
-        || "next to vibe-gui".to_string(),
-        |d| format!("next to vibe-gui in {}", d.display()),
-    );
-    let where_ = if vibed.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
-        format!("at {}", vibed.display())
-    } else {
-        format!("{next_to} or on PATH")
-    };
-    format!(
-        "vibed.exe (the Vibe IDE daemon) was not found {where_}. It ships with Vibe IDE: \
-         reinstall it. For a development build, run `cargo build -p vibed` and copy \
-         vibed.exe {next_to}, or pass --vibed PATH."
-    )
 }
 
 /// Runs scripts locally with `HOME` set to `home`: a fake server for tests.
