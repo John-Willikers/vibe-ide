@@ -24,25 +24,29 @@ use crate::tools::ToolSpec;
 
 pub const FIND_WORK: &str = "find_work";
 
-/// The tools of this module, for the registry.
+/// The tools of this module (and of [`crate::transcripts`]), for the
+/// registry.
 pub fn specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        name: FIND_WORK,
-        description: "Find the sessions and plan threads the user means when they describe work by what \
+    vec![
+        ToolSpec {
+            name: FIND_WORK,
+            description: "Find the sessions and plan threads the user means when they describe work by what \
                       it is about (\"the Dale work\", \"that login bug\") instead of by name: a keyword \
                       search over every piece of work's gist card (what it is for, where it stands, \
                       keywords), live and ended, on every host. Says whether there is one clear match, \
                       several close ones (then ask the user which), or none.",
-        schema: json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "The user's words for the work, e.g. \"Dale work\"."}
-            },
-            "required": ["query"],
-            "additionalProperties": false
-        }),
-        read_only: true,
-    }]
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The user's words for the work, e.g. \"Dale work\"."}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            read_only: true,
+        },
+        crate::transcripts::spec(),
+    ]
 }
 
 /// A card and how well it matched.
@@ -243,13 +247,17 @@ pub fn find_work(pool: &HostPool, store: &GistStore, query: &str) -> (String, Ve
     (out, matches, v)
 }
 
-/// Run one of this module's tools (`None`: not one of them).
-pub fn call(
+/// What a tool of [`specs`] found: its text, and for `find_work` the
+/// matches and the verdict (for the debug log).
+pub type Found = (String, Option<(Vec<Match>, Verdict)>);
+
+/// Run one of the tools of [`specs`] (`None`: not one of them).
+pub async fn call(
     pool: &Arc<HostPool>,
     store: &GistStore,
     name: &str,
     args: &Value,
-) -> Option<Result<(String, Option<(Vec<Match>, Verdict)>), String>> {
+) -> Option<Result<Found, String>> {
     match name {
         FIND_WORK => Some(
             match args
@@ -264,6 +272,11 @@ pub fn call(
                 }
                 None => Err("query is required: the user's words for the work.".into()),
             },
+        ),
+        crate::transcripts::SEARCH_TRANSCRIPTS => Some(
+            crate::transcripts::call(pool, store, args)
+                .await
+                .map(|t| (t, None)),
         ),
         _ => None,
     }

@@ -15,7 +15,8 @@
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
 //! - [`gists`]: the gist cards of sessions and Plan threads, written by
 //!   [`gist_writer`];
-//! - [`work`]: `find_work`, finding work by what it is about;
+//! - [`work`]: `find_work`, finding work by what it is about, and
+//!   [`transcripts`]: `search_transcripts`, when no card matches;
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -38,6 +39,7 @@ pub mod server;
 pub mod settings;
 pub mod snapshot;
 pub mod tools;
+pub mod transcripts;
 pub mod tray;
 pub mod ui;
 pub mod work;

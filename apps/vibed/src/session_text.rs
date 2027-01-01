@@ -1,6 +1,7 @@
 //! A session's conversation as plain text, for Jarvis (protocol 66):
 //! [`digest`] (its first prompt and latest messages, what Jarvis's gist
-//! cards are written from).
+//! cards are written from) and [`search`] (every session's conversation
+//! searched for some words, when no card matches).
 //!
 //! The conversation is the session's chat log when it has one (chat-view
 //! sessions, Plan threads), else Claude's transcript of it
@@ -152,9 +153,183 @@ pub(crate) fn digest_of(id: &str, conv: &Conversation) -> SessionDigest {
     }
 }
 
+/// Most hits [`search`] returns.
+pub(crate) const MAX_HITS: u32 = 50;
+/// Matching passages per hit.
+const SNIPPETS: usize = 3;
+/// About this many bytes of text around a passage's first match.
+const SNIPPET: usize = 300;
+
+/// The query's words: lowercase, split on whitespace and punctuation.
+pub(crate) fn terms(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in query.split(|c: char| !(c.is_alphanumeric() || c == '\'')) {
+        let w = w.trim_matches('\'').to_lowercase();
+        if w.chars().count() >= 2 && !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// How `messages` match `terms`: (distinct words found, occurrences,
+/// passages). `None` when no word is found.
+pub(crate) fn match_messages(
+    messages: &[(bool, String)],
+    terms: &[String],
+) -> Option<(u32, u32, Vec<String>)> {
+    let mut found = vec![false; terms.len()];
+    let mut count = 0u32;
+    // (words in it, index, first match byte) per matching message.
+    let mut best: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, (_, text)) in messages.iter().enumerate() {
+        let lower = text.to_lowercase();
+        let mut here = 0;
+        let mut first = usize::MAX;
+        for (t, term) in terms.iter().enumerate() {
+            let n = lower.matches(term.as_str()).count();
+            if n > 0 {
+                found[t] = true;
+                here += 1;
+                count = count.saturating_add(n as u32);
+                first = first.min(lower.find(term.as_str()).unwrap_or(0));
+            }
+        }
+        if here > 0 {
+            best.push((here, i, first));
+        }
+    }
+    let words = found.iter().filter(|f| **f).count() as u32;
+    if words == 0 {
+        return None;
+    }
+    // Passages with the most words first, then the newest.
+    best.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let snippets = best
+        .iter()
+        .take(SNIPPETS)
+        .map(|&(_, i, at)| {
+            let (user, text) = &messages[i];
+            let who = if *user { "User" } else { "Agent" };
+            format!("{who}: {}", passage(text, at))
+        })
+        .collect();
+    Some((words, count, snippets))
+}
+
+/// About [`SNIPPET`] bytes of `text` around byte `at` (of its lowercase
+/// form: close enough), on one line.
+fn passage(text: &str, at: usize) -> String {
+    let at = at.min(text.len());
+    let mut start = at.saturating_sub(SNIPPET / 3);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + SNIPPET).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut s = text[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < text.len() {
+        s.push('…');
+    }
+    s
+}
+
+/// Search every session's conversation (see
+/// [`vibe_proto::ClientMsg::SearchTranscripts`]).
+pub(crate) fn search(state: &State, query: &str, limit: u32) -> Vec<vibe_proto::TranscriptHit> {
+    let terms = terms(query);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for s in state.sessions.list(None) {
+        seen.insert(s.id.clone());
+        let Ok(conv) = conversation(state, &s.id) else {
+            continue;
+        };
+        if let Some((words, count, snippets)) = match_messages(&messages(&conv.events), &terms) {
+            hits.push(vibe_proto::TranscriptHit {
+                session_id: s.id,
+                project_id: s.project_id,
+                title: s.title,
+                branch: s.branch,
+                ended: false,
+                score: words * 1000 + count.min(999),
+                words,
+                snippets,
+            });
+        }
+    }
+    // Ended sessions: their transcripts, while Claude keeps them.
+    for p in state.projects.list().unwrap_or_default() {
+        for a in state.sessions.archived(&p.id).unwrap_or_default() {
+            if !seen.insert(a.id.clone()) {
+                continue;
+            }
+            let Some(text) = state
+                .sessions
+                .find_transcript(&a.id)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+            else {
+                continue;
+            };
+            let events = import_transcript(text.lines());
+            if let Some((words, count, snippets)) = match_messages(&messages(&events), &terms) {
+                hits.push(vibe_proto::TranscriptHit {
+                    session_id: a.id,
+                    project_id: a.project_id,
+                    title: a.title,
+                    branch: a.branch,
+                    ended: true,
+                    score: words * 1000 + count.min(999),
+                    words,
+                    snippets,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.ended.cmp(&b.ended)));
+    hits.truncate(limit.clamp(1, MAX_HITS) as usize);
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_counts_words_then_occurrences_and_quotes_passages() {
+        let msgs = vec![
+            (true, "Write Dale's tavern dialogue".to_string()),
+            (
+                false,
+                format!("{} Dale grumbles at the bar.", "x ".repeat(300)),
+            ),
+            (true, "nothing here".to_string()),
+        ];
+        let t = terms("Dale, TAVERN!");
+        assert_eq!(t, ["dale", "tavern"]);
+        let (words, count, snippets) = match_messages(&msgs, &t).unwrap();
+        assert_eq!((words, count), (2, 3));
+        assert_eq!(snippets[0], "User: Write Dale's tavern dialogue");
+        assert!(snippets[1].starts_with("Agent: …x x"), "{}", snippets[1]);
+        assert!(
+            snippets[1].ends_with("Dale grumbles at the bar."),
+            "{}",
+            snippets[1]
+        );
+        assert!(match_messages(&msgs, &terms("weather")).is_none());
+        assert!(terms("a ! ?").is_empty());
+    }
 
     fn user(text: &str) -> ChatEvent {
         ChatEvent::UserMessage {

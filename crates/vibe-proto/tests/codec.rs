@@ -690,6 +690,10 @@ fn client_samples() -> Vec<ClientMsg> {
         ClientMsg::SessionDigest {
             session_id: "s1".into(),
         },
+        ClientMsg::SearchTranscripts {
+            query: "dale tavern".into(),
+            limit: 10,
+        },
         ClientMsg::WatchSystem { on: true },
         ClientMsg::WatchSystem { on: false },
         ClientMsg::WatchRun {
@@ -1375,6 +1379,19 @@ fn server_samples() -> Vec<ServerMsg> {
         ],
     })));
     v.push(ServerMsg::SessionDigest(Box::default()));
+    v.push(ServerMsg::TranscriptHits {
+        query: "dale tavern".into(),
+        hits: vec![TranscriptHit {
+            session_id: sid(),
+            project_id: "aos-godot".into(),
+            title: None,
+            branch: "vibe/0b6c3a0e".into(),
+            ended: true,
+            score: 2003,
+            words: 2,
+            snippets: vec!["User: …write Dale's tavern lines…".into()],
+        }],
+    });
     v.push(ServerMsg::LostSessions {
         project_id: "my-app".into(),
         sessions: vec![],

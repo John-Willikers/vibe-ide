@@ -200,3 +200,109 @@ async fn plan_threads_are_found_the_same_way() {
         "{text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_transcripts_reads_chat_logs_console_transcripts_and_ended_sessions() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_fake_agent(&tmp.path().join("srv"));
+    let _daemon = Daemon::start(&state).await;
+    let jarvis = started(tmp.path(), &state).await;
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    slot.request(ClientMsg::CreateProject {
+        name: "aos-godot".into(),
+    })
+    .await
+    .unwrap();
+    let chat = session_with_card(&jarvis, "Write Dale's tavern dialogue").await;
+    // A console session: only Claude's transcript has its conversation.
+    let console = match slot
+        .request(ClientMsg::CreateSession {
+            project_id: "aos-godot".into(),
+            base: None,
+            agent: None,
+            prompt: None,
+            chat: false,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::SessionCreated(s) => s.id,
+        other => panic!("{other:?}"),
+    };
+    let dir = state.join("claude-scratch").join("-w-aos-godot");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{console}.jsonl")),
+        [
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Fix the grumpy bartender's idle animation"}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"opus","content":[{"type":"text","text":"The bartender loops now."}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let a = ask_ok(
+        &jarvis,
+        r#"tool search_transcripts {"query": "the grumpy bartender"}"#,
+    )
+    .await;
+    assert!(
+        a.starts_with("search_transcripts said: 1 conversation(s) mention \"grumpy bartender\""),
+        "{a}"
+    );
+    assert!(a.contains(&format!("(id {};", &console[..8])), "{a}");
+    assert!(a.contains("2 of 2 word(s)"), "{a}");
+    assert!(
+        a.contains("User: Fix the grumpy bartender's idle animation"),
+        "{a}"
+    );
+    assert!(a.contains("Agent: The bartender loops now."), "{a}");
+
+    // A chat session's own log, named by its card.
+    let (text, _) = pipe_tool(
+        &jarvis.cfg.endpoint,
+        "search_transcripts",
+        serde_json::json!({"query": "tavern"}),
+    )
+    .await;
+    // (The host is called by its machine name once connected.)
+    assert!(
+        text.contains("1. \"Write Dale's tavern dialogue\" on "),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("project aos-godot (id {};", &chat[..8])),
+        "{text}"
+    );
+
+    // Ended: still found, through its transcript.
+    slot.request(ClientMsg::EndSession {
+        session_id: console.clone(),
+        cleanup: true,
+        keep_branch: false,
+    })
+    .await
+    .unwrap();
+    let (text, _) = pipe_tool(
+        &jarvis.cfg.endpoint,
+        "search_transcripts",
+        serde_json::json!({"query": "bartender"}),
+    )
+    .await;
+    assert!(
+        text.contains(&format!("(id {}; ended)", &console[..8])),
+        "{text}"
+    );
+
+    let (text, _) = pipe_tool(
+        &jarvis.cfg.endpoint,
+        "search_transcripts",
+        serde_json::json!({"query": "weather app"}),
+    )
+    .await;
+    assert!(
+        text.starts_with("No conversation mentions \"weather app\""),
+        "{text}"
+    );
+}

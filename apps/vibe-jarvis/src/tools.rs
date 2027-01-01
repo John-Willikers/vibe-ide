@@ -637,6 +637,7 @@ mod tests {
                 READ_LAST_ANSWER,
                 HOST_LOAD,
                 crate::work::FIND_WORK,
+                crate::transcripts::SEARCH_TRANSCRIPTS,
             ]
         );
         for t in &tools {

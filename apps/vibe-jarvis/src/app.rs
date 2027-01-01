@@ -251,7 +251,7 @@ impl Jarvis {
             args.to_string()
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
-        let result = match crate::work::call(&self.pool, &self.gists, name, args) {
+        let result = match crate::work::call(&self.pool, &self.gists, name, args).await {
             Some(r) => r.map(|(text, _)| crate::hub::clip(&text, crate::tools::MAX_RESULT)),
             None => crate::tools::call(&self.pool, name, args).await,
         };

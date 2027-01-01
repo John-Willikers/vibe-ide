@@ -1336,6 +1336,15 @@ pub enum ClientMsg {
     SessionDigest {
         session_id: String,
     },
+    /// Search the conversations of every session (live ones and the
+    /// archived, ended ones whose Claude transcript is still there) for
+    /// `query`'s words, case-insensitively: Jarvis's fallback when no gist
+    /// card matches. Best first, at most `limit` (at most 50). Replies
+    /// [`ServerMsg::TranscriptHits`].
+    SearchTranscripts {
+        query: String,
+        limit: u32,
+    },
 }
 
 /// What [`ClientMsg::StartPrSession`] does with a teammate's shared Claude
@@ -1786,6 +1795,30 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::SessionDigest`] (protocol 66).
     SessionDigest(Box<SessionDigest>),
+    /// Reply to [`ClientMsg::SearchTranscripts`] (protocol 66).
+    TranscriptHits {
+        query: String,
+        hits: Vec<TranscriptHit>,
+    },
+}
+
+/// A session whose conversation matched a [`ClientMsg::SearchTranscripts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptHit {
+    pub session_id: String,
+    pub project_id: String,
+    pub title: Option<String>,
+    pub branch: String,
+    /// It ended (found among the archived sessions).
+    pub ended: bool,
+    /// How many of the query's words it has, then how often (higher is
+    /// better).
+    pub score: u32,
+    /// How many of the query's words it has.
+    pub words: u32,
+    /// A few matching passages, `User: ...` / `Agent: ...`, each at most
+    /// about 300 bytes.
+    pub snippets: Vec<String>,
 }
 
 /// What a session is about ([`ClientMsg::SessionDigest`]).

@@ -1100,6 +1100,10 @@ fn handle_blocking(state: &State, msg: ClientMsg) -> Reply {
         ClientMsg::SessionDigest { session_id } => {
             ServerMsg::SessionDigest(Box::new(crate::session_text::digest(state, &session_id)?))
         }
+        ClientMsg::SearchTranscripts { query, limit } => ServerMsg::TranscriptHits {
+            hits: crate::session_text::search(state, &query, limit),
+            query,
+        },
         ClientMsg::FindLostSessions { project_id } => ServerMsg::LostSessions {
             sessions: sessions.find_lost(&project_id)?,
             project_id,
