@@ -15,6 +15,7 @@ picks what happens:
   crash always       exit mid-question every time
   fail               a result with is_error (like "Please run /login")
   context            answer with the context block it got
+  WORDS || ANY       the user said WORDS; do ANY of the above
   anything else      answer "You asked: <question>"
 
 Every start appends its argv (JSON) to <state>/starts, the state folder
@@ -127,6 +128,10 @@ def call_tool(n, i, name, args):
 
 def turn(n, line):
     ctx, q = question_of(line)
+    # "WORDS || SCRIPT": the user's words (what the app's gate hears) and
+    # what to do (the script below).
+    if " || " in q:
+        q = q.split(" || ", 1)[1].strip()
     out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
     if q == "crash always":
         sys.exit(3)

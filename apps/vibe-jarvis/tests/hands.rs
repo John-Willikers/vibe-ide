@@ -1,0 +1,213 @@
+//! Jarvis's hands in scripted conversations, end to end (the fake claude
+//! calling the real `vibe-jarvis mcp`, in-process daemons behind it): an
+//! everyday action runs at once on a plain "yeah"; a merge isn't done
+//! without "do it" and is with it; a project on two hosts gets "which
+//! host?". Questions are `WORDS || SCRIPT` (see `fake-claude-jarvis.py`):
+//! the gate hears the words, the fake claude follows the script.
+#![cfg(unix)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use vibe_client::jarvis::DebugKind;
+use vibe_jarvis::app::Jarvis;
+use vibe_proto::{ClientMsg, ServerMsg};
+
+async fn ask_ok(j: &Jarvis, q: &str) -> String {
+    let (text, is_error) = j.ask(q).await;
+    assert!(!is_error, "{q}: {text}");
+    text
+}
+
+/// The session ids of project `project` on `slot`.
+async fn sessions_of(slot: &vibe_jarvis::hosts::Slot, project: &str) -> Vec<String> {
+    match slot
+        .request(ClientMsg::ListSessions {
+            project_id: Some(project.into()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMsg::Sessions(list) => list
+            .into_iter()
+            .filter(|s| !matches!(s.status, vibe_proto::SessionStatus::Ended))
+            .map(|s| s.id)
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn actions_logged(j: &Jarvis) -> Vec<String> {
+    j.hub
+        .panel()
+        .debug
+        .into_iter()
+        .filter(|d| d.kind == DebugKind::Action)
+        .map(|d| d.text)
+        .collect()
+}
+
+async fn two_hosts(
+    tmp: &std::path::Path,
+) -> (
+    Arc<Jarvis>,
+    Vec<Daemon>,
+    Arc<vibe_jarvis::hosts::Slot>,
+    Arc<vibe_jarvis::hosts::Slot>,
+) {
+    let a = daemon_with_echo_agent(&tmp.join("a"));
+    let b = daemon_with_echo_agent(&tmp.join("b"));
+    let daemons = vec![Daemon::start(&a).await, Daemon::start(&b).await];
+    let (jarvis, _ui) = start_app(app_config(
+        tmp,
+        vec![local_host("a", "server", &a), local_host("b", "pc", &b)],
+    ))
+    .await;
+    all_up(&jarvis).await;
+    let slot_a = jarvis.pool.find(Some("a")).unwrap().remove(0);
+    let slot_b = jarvis.pool.find(Some("b")).unwrap().remove(0);
+    (jarvis, daemons, slot_a, slot_b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everyday_runs_on_yeah_and_merge_needs_do_it() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, _daemons, server, _pc) = two_hosts(tmp.path()).await;
+    server
+        .request(ClientMsg::CreateProject {
+            name: "vibe-ide".into(),
+        })
+        .await
+        .unwrap();
+
+    // "Start a session on vibe-ide to fix the tray icon": it's only on the
+    // server, and it starts at once, no read-back.
+    let a = ask_ok(
+        &jarvis,
+        r#"start a session on vibe-ide to fix the tray icon || tool start_session {"project": "vibe-ide", "prompt": "fix the tray icon"}"#,
+    )
+    .await;
+    assert!(a.starts_with("start_session said: Started \""), "{a}");
+    assert!(!a.contains("NOT DONE YET"), "{a}");
+    let started = sessions_of(&server, "vibe-ide").await;
+    assert_eq!(started.len(), 1);
+
+    // An everyday action after Jarvis's "shall I?": a plain "yeah" does it.
+    let a = ask_ok(
+        &jarvis,
+        &format!(
+            r#"yeah || tool answer_prompt {{"session": "{}", "answer": "run the tests too"}}"#,
+            &started[0][..8]
+        ),
+    )
+    .await;
+    assert!(a.starts_with("answer_prompt said: Sent"), "{a}");
+
+    // Work to merge: a file in the session's worktree.
+    let wt = server.lock().sessions[&started[0]].worktree_path.clone();
+    std::fs::write(std::path::Path::new(&wt).join("tray.txt"), "fixed\n").unwrap();
+
+    // "Merge the tray one": read back, not done.
+    let a = ask_ok(
+        &jarvis,
+        &format!(
+            r#"merge the tray one || tool merge {{"session": "{}"}}"#,
+            &started[0][..8]
+        ),
+    )
+    .await;
+    assert!(a.starts_with("merge said: NOT DONE YET"), "{a}");
+    assert!(a.contains("Merge \"") && a.contains("into master"), "{a}");
+    assert!(a.contains("confirm with id \"c1\""), "{a}");
+
+    // Claude confirming on a "yeah": refused, nothing merged.
+    let a = ask_ok(&jarvis, r#"yeah || tool confirm {"id": "c1"}"#).await;
+    assert!(a.starts_with("confirm said (error): Refused"), "{a}");
+    assert!(a.contains("not \"do it\""), "{a}");
+    let log = actions_logged(&jarvis);
+    assert!(!log.iter().any(|t| t == "merge: done"), "{log:?}");
+
+    // "Do it": merged.
+    let a = ask_ok(&jarvis, r#"do it || tool confirm {"id": "c1"}"#).await;
+    assert!(a.starts_with("confirm said: Merged \""), "{a}");
+    let log = actions_logged(&jarvis);
+    for want in [
+        "start_session (everyday): running",
+        "answer_prompt (everyday): running",
+        "merge (risky): held for \"do it\" (c1)",
+        "confirm c1: refused",
+        "merge (risky): confirmed with \"do it\" (c1)",
+        "merge: done",
+    ] {
+        assert!(log.iter().any(|t| t == want), "{want}: {log:?}");
+    }
+    // Once only.
+    let a = ask_ok(&jarvis, r#"do it || tool confirm {"id": "c1"}"#).await;
+    assert!(a.contains("No confirmation"), "{a}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_on_two_hosts_gets_which_host() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, _daemons, server, pc) = two_hosts(tmp.path()).await;
+    for slot in [&server, &pc] {
+        slot.request(ClientMsg::CreateProject {
+            name: "shared".into(),
+        })
+        .await
+        .unwrap();
+    }
+    pc.request(ClientMsg::CreateProject {
+        name: "AOS-Godot".into(),
+    })
+    .await
+    .unwrap();
+
+    let a = ask_ok(
+        &jarvis,
+        r#"start something on shared || tool start_session {"project": "shared"}"#,
+    )
+    .await;
+    assert!(
+        a.starts_with("start_session said (error): Which host?"),
+        "{a}"
+    );
+    assert!(
+        a.contains("[host key a]") && a.contains("[host key b]"),
+        "{a}"
+    );
+    assert!(sessions_of(&server, "shared").await.is_empty());
+    assert!(sessions_of(&pc, "shared").await.is_empty());
+
+    // The answer ("the PC"): Claude asks again with the host.
+    let a = ask_ok(
+        &jarvis,
+        r#"the pc || tool start_session {"project": "shared", "host": "pc"}"#,
+    )
+    .await;
+    assert!(a.starts_with("start_session said: Started"), "{a}");
+    assert_eq!(sessions_of(&pc, "shared").await.len(), 1);
+    assert!(sessions_of(&server, "shared").await.is_empty());
+
+    // "Work on AOS-Godot": only on the PC, so no question; no GUI to
+    // start in this test, which it says.
+    let a = ask_ok(
+        &jarvis,
+        r#"work on AOS-Godot || tool open_gui {"project": "AOS-Godot"}"#,
+    )
+    .await;
+    assert!(
+        a.starts_with("open_gui said (error): I couldn't find Vibe IDE"),
+        "{a}"
+    );
+    // And the context shows the brain where everything is.
+    let c = ask_ok(&jarvis, "context").await;
+    assert!(
+        c.contains("Projects (and the hosts they're on): AOS-Godot ("),
+        "{c}"
+    );
+}
