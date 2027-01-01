@@ -14,7 +14,7 @@ use common::*;
 use serde_json::Value;
 use vibe_client::jarvis::{JobState, JobView, Who};
 use vibe_jarvis::app::Jarvis;
-use vibe_jarvis::jobs::CHEW;
+use vibe_jarvis::jobs::{CHEW, FABLE_ASK};
 
 async fn started(tmp: &Path) -> (Arc<Jarvis>, Arc<RecordingUi>) {
     let ui = Arc::new(RecordingUi::default());
@@ -140,4 +140,112 @@ async fn a_hard_request_becomes_an_opus_job_and_its_gist_is_read_back() {
     let models = brain_models(tmp.path());
     assert!(!models.is_empty());
     assert!(models.iter().all(|m| m == "sonnet"), "{models:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fable_is_offered_and_only_starts_after_a_yes() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, _ui) = started(tmp.path()).await;
+    let request = "audit the whole codebase";
+
+    // Offered, not run; a different question lets the offer lapse, and a
+    // "yes" after that starts nothing.
+    let a = ask_ok(&jarvis, &escalate(request, "fable")).await;
+    assert!(a.contains(FABLE_ASK), "{a}");
+    let j = job(&jarvis, "j1");
+    assert_eq!((j.state, j.awaiting_yes), (JobState::Offered, true));
+    assert_eq!(j.model, "claude-fable-5-1");
+    assert_eq!(jarvis.jobs.pending().as_deref(), Some("j1"));
+    let a = ask_ok(&jarvis, "what's running?").await;
+    assert_eq!(a, "You asked: what's running?");
+    assert_eq!(job(&jarvis, "j1").state, JobState::Declined);
+    let a = ask_ok(&jarvis, "yes").await;
+    assert_eq!(a, "You asked: yes");
+
+    // A no drops it.
+    ask_ok(&jarvis, &escalate(request, "fable")).await;
+    let a = ask_ok(&jarvis, "nah").await;
+    assert_eq!(a, "Alright, boss, I'll leave it.");
+    assert_eq!(job(&jarvis, "j2").state, JobState::Declined);
+    assert!(jarvis.jobs.pending().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(jobs_run(tmp.path()).is_empty(), "Fable ran without a yes");
+
+    // A yes starts it, on Fable.
+    ask_ok(&jarvis, &escalate(request, "fable")).await;
+    let a = ask_ok(&jarvis, "Yeah, go for it.").await;
+    assert_eq!(a, "Fable it is, boss. I'll tell you when it's done.");
+    wait_for("the Fable job done", || {
+        jarvis
+            .jobs
+            .get("j3")
+            .is_some_and(|j| j.state == JobState::Done)
+    })
+    .await;
+    wait_for("the gist", || {
+        said_with(
+            &jarvis,
+            "Here's the gist, boss: Gist: audit the whole codebase",
+        ) == 1
+    })
+    .await;
+    let run = jobs_run(tmp.path());
+    assert_eq!(run.len(), 1);
+    assert_eq!(run[0].0, "claude-fable-5-1");
+    assert!(brain_models(tmp.path()).iter().all(|m| m == "sonnet"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_fable_job_asks_again_before_each_retry() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, ui) = started(tmp.path()).await;
+
+    ask_ok(
+        &jarvis,
+        &escalate("fail always: migrate the whole project", "fable"),
+    )
+    .await;
+    ask_ok(&jarvis, "yes").await;
+    let failed = |attempts: u32| {
+        jarvis.jobs.get("j1").is_some_and(|j| {
+            j.state == JobState::Failed && j.attempts == attempts && j.awaiting_yes
+        })
+    };
+    wait_for("the first failure", || failed(1)).await;
+    wait_for("the retry question", || {
+        said_with(&jarvis, "Want me to try again?") == 1
+    })
+    .await;
+    assert_eq!(
+        ui.toasts_with(
+            "The Fable job on \"fail always: migrate the whole project\" fell over, boss"
+        ),
+        1
+    );
+    // Nothing retries by itself.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(jobs_run(tmp.path()).len(), 1);
+
+    // A yes retries it; it fails again and asks again.
+    let a = ask_ok(&jarvis, "yep").await;
+    assert_eq!(a, "Trying Fable again, boss.");
+    wait_for("the second failure", || failed(2)).await;
+    wait_for("the second retry question", || {
+        said_with(&jarvis, "Want me to try again?") == 2
+    })
+    .await;
+    assert_eq!(jobs_run(tmp.path()).len(), 2);
+    // Moving on lets it lapse: a later yes retries nothing.
+    ask_ok(&jarvis, "what's running?").await;
+    assert!(!job(&jarvis, "j1").awaiting_yes);
+    assert_eq!(ask_ok(&jarvis, "yes").await, "You asked: yes");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(jobs_run(tmp.path()).len(), 2);
+    assert!(
+        jobs_run(tmp.path())
+            .iter()
+            .all(|r| r.0 == "claude-fable-5-1")
+    );
 }

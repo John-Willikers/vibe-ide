@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -22,6 +22,8 @@ use crate::hub::{Hub, clip};
 
 /// What Jarvis says when an Opus job starts.
 pub const CHEW: &str = "Let me chew on that, boss.";
+/// What Jarvis asks when he offers Fable.
+pub const FABLE_ASK: &str = "That's a Fable-size job, boss. Want it?";
 
 /// A job's whole system prompt.
 pub const JOB_PROMPT: &str = "\
@@ -113,7 +115,28 @@ struct Inner {
     /// What Jarvis must say for the escalations of the question being
     /// answered ([`Jobs::take_turn_lines`]).
     turn_lines: Vec<String>,
+    /// The one question waiting for the user's yes.
+    pending: Option<Pending>,
 }
+
+/// What a yes would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Start an offered (Fable) job.
+    Start,
+    /// Run a failed job again.
+    Retry,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    job: String,
+    ask: Ask,
+    at: Instant,
+}
+
+/// How long an offer waits for its yes.
+pub const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 
 impl Jobs {
     pub fn new(
@@ -240,10 +263,97 @@ impl Jobs {
                     job.id, job.model
                 )
             }
-            Tier::Fable | Tier::Sonnet => {
-                "Fable jobs aren't available yet: escalate to opus, or answer it yourself.".into()
+            Tier::Fable => {
+                let job = self.add(Tier::Fable, &args.request, &args.reason);
+                self.offer(&job.id, Ask::Start);
+                self.turn_line(FABLE_ASK);
+                format!(
+                    "Offered Fable as job {}: it has NOT started. Ask the user: \"{FABLE_ASK}\" \
+                     Only the user's yes starts it (the app hears it, not you): don't call \
+                     escalate again to push it through.",
+                    job.id
+                )
             }
+            Tier::Sonnet => "Answer Sonnet-tier requests yourself.".into(),
         }
+    }
+
+    /// Ask the user's yes for job `id` (the one question waiting: an older
+    /// one lapses).
+    fn offer(&self, id: &str, ask: Ask) {
+        let old = self.lock().pending.replace(Pending {
+            job: id.to_string(),
+            ask,
+            at: Instant::now(),
+        });
+        if let Some(old) = old {
+            self.lapse(old, "another question came up");
+        }
+        self.update(id, |j| j.awaiting_yes = true);
+        self.hub.debug(
+            DebugKind::Brain,
+            &format!("job {id}: waiting for the user's yes"),
+            match ask {
+                Ask::Start => "to start",
+                Ask::Retry => "to retry",
+            },
+        );
+    }
+
+    /// A question nobody said yes to: an offer is declined, a retry isn't
+    /// asked about any more.
+    fn lapse(&self, p: Pending, why: &str) {
+        self.update(&p.job, |j| {
+            j.awaiting_yes = false;
+            if p.ask == Ask::Start && j.state == JobState::Offered {
+                j.state = JobState::Declined;
+            }
+        });
+        self.hub
+            .debug(DebugKind::Brain, &format!("job {}: no yes", p.job), why);
+    }
+
+    /// The job waiting for a yes, if any.
+    pub fn pending(&self) -> Option<String> {
+        self.lock().pending.as_ref().map(|p| p.job.clone())
+    }
+
+    /// The user said `text`: when Jarvis is waiting for a yes, this is the
+    /// answer. A yes starts (or retries) the job, a no drops it; either way
+    /// the reply is what Jarvis says (the brain isn't asked). Anything else
+    /// lets the question lapse (a later "yes" can't start it) and goes to
+    /// the brain (`None`).
+    ///
+    /// This is the Fable gate: nothing else starts a Fable job, and every
+    /// retry comes through here too.
+    pub fn answer(self: &Arc<Self>, text: &str) -> Option<String> {
+        let p = self.lock().pending.take()?;
+        if p.at.elapsed() > OFFER_TTL {
+            self.lapse(p, "the offer timed out");
+            return None;
+        }
+        let job = self.get(&p.job)?;
+        if crate::escalate::is_yes(text) {
+            self.hub.debug(
+                DebugKind::Brain,
+                &format!("job {}: yes heard", job.id),
+                text,
+            );
+            self.start(&job.id);
+            return Some(match p.ask {
+                Ask::Start => format!("{} it is, boss. I'll tell you when it's done.", job.tier),
+                Ask::Retry if job.tier == Tier::Opus.name() => {
+                    format!("Trying again. {CHEW}")
+                }
+                Ask::Retry => format!("Trying {} again, boss.", job.tier),
+            });
+        }
+        if crate::escalate::is_no(text) {
+            self.lapse(p, "the user said no");
+            return Some("Alright, boss, I'll leave it.".into());
+        }
+        self.lapse(p, "the user moved on");
+        None
     }
 
     /// Run job `id` (again): a new attempt in the background.
@@ -441,8 +551,11 @@ impl Jobs {
 
     /// A job failed: say so.
     fn report_failed(&self, job: &JobView) {
+        // A retry goes through the same gate as a Fable offer: it runs
+        // only on the user's yes to this question.
+        self.offer(&job.id, Ask::Retry);
         self.hub.notice(&format!(
-            "The {} job on \"{}\" fell over, boss: {}",
+            "The {} job on \"{}\" fell over, boss: {}. Want me to try again?",
             job.tier, job.title, job.error
         ));
     }

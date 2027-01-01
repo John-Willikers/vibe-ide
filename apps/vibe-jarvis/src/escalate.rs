@@ -302,6 +302,96 @@ pub fn parse_args(args: &Value) -> Result<EscalateArgs, String> {
     })
 }
 
+/// `text` in lower case, punctuation to spaces, as words.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' || c == '’' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .replace('’', "'")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `w` starts with the words of `phrase`.
+fn starts_with_words(w: &[String], phrase: &str) -> bool {
+    let p: Vec<&str> = phrase.split_whitespace().collect();
+    w.len() >= p.len() && w.iter().zip(&p).all(|(a, b)| a == b)
+}
+
+/// Most words a yes or a no may have (a longer reply is something else).
+pub const MAX_ANSWER_WORDS: usize = 8;
+
+const YES: [&str; 22] = [
+    "yes",
+    "yeah",
+    "yea",
+    "yep",
+    "yup",
+    "sure",
+    "ok",
+    "okay",
+    "aye",
+    "absolutely",
+    "definitely",
+    "please",
+    "do it",
+    "go ahead",
+    "go for it",
+    "let's do it",
+    "lets do it",
+    "let's go",
+    "bring it",
+    "fire it up",
+    "send it",
+    "run it",
+];
+
+const NO: [&str; 14] = [
+    "no",
+    "nah",
+    "nope",
+    "don't",
+    "dont",
+    "do not",
+    "not now",
+    "not right now",
+    "never mind",
+    "nevermind",
+    "cancel",
+    "skip it",
+    "forget it",
+    "leave it",
+];
+
+/// The user's reply is a yes to a question Jarvis asked ("want it?").
+/// Short, no question in it, no "not"/"don't" anywhere.
+pub fn is_yes(text: &str) -> bool {
+    let w = words(text);
+    if w.is_empty() || w.len() > MAX_ANSWER_WORDS || text.contains('?') || is_no(text) {
+        return false;
+    }
+    if w.iter()
+        .any(|x| matches!(x.as_str(), "not" | "don't" | "dont" | "no" | "wait"))
+    {
+        return false;
+    }
+    YES.iter().any(|p| starts_with_words(&w, p))
+}
+
+/// The user's reply is a no.
+pub fn is_no(text: &str) -> bool {
+    let w = words(text);
+    !w.is_empty() && w.len() <= MAX_ANSWER_WORDS && NO.iter().any(|p| starts_with_words(&w, p))
+}
+
 /// The `escalate` tool's description.
 pub const DESCRIPTION: &str = concat!(
     "Hand a hard request to a bigger model as a background job, with the same read-only tools. \
@@ -366,6 +456,45 @@ mod tests {
         assert_eq!(tier_for(FABLE_FROM), Tier::Fable);
         assert_eq!(Tier::Opus.model(), Some(OPUS_MODEL));
         assert_eq!(Tier::Fable.model(), Some(FABLE_MODEL));
+    }
+
+    #[test]
+    fn yes_and_no() {
+        for y in [
+            "yes",
+            "Yeah, go for it.",
+            "yep",
+            "sure thing boss",
+            "OK do it",
+            "go ahead",
+            "let’s do it",
+            "bring it on",
+        ] {
+            assert!(is_yes(y), "{y}");
+            assert!(!is_no(y), "{y}");
+        }
+        for n in [
+            "no",
+            "Nah.",
+            "nope, not now",
+            "don't",
+            "never mind",
+            "not right now",
+        ] {
+            assert!(is_no(n), "{n}");
+            assert!(!is_yes(n), "{n}");
+        }
+        for other in [
+            "",
+            "yes but how much will it cost?",
+            "sure, wait, no",
+            "yes I think the parser session needs a restart and a new prompt too",
+            "what's running?",
+            "okay not that one",
+            "the answer is yes",
+        ] {
+            assert!(!is_yes(other), "{other}");
+        }
     }
 
     #[test]

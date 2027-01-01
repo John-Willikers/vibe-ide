@@ -222,6 +222,12 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
+        // The answer to "want it?" (a Fable offer, a retry): the app's
+        // own gate, the brain isn't asked.
+        if let Some(reply) = self.jobs.answer(text) {
+            self.hub.jarvis_said(&reply);
+            return (reply, false);
+        }
         self.jobs.take_turn_lines();
         let answer = self.brain.ask(text).await;
         // What an escalation made during the turn has to say, whatever
