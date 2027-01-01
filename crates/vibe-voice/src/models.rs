@@ -571,6 +571,194 @@ fn unpack(dir: &Path, archive: &str, top: &str, files: &[ModelFile]) -> Result<(
     Ok(())
 }
 
+/// A model for Jarvis's ears ([`crate::kws`], [`crate::speaker_id`]):
+/// wake-word spotting and speaker verification, each in its own folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EarsModel {
+    /// sherpa-onnx keyword spotter, a 3.3M-parameter streaming Zipformer
+    /// trained on GigaSpeech (English, BPE tokens), int8. One release
+    /// archive, unpacked like Kokoro.
+    #[serde(rename = "kws-zipformer-gigaspeech-3.3M-2024-01-01")]
+    KwsGigaspeech,
+    /// 3D-Speaker CAM++ speaker embeddings (VoxCeleb, English, 16 kHz):
+    /// one `.onnx` file.
+    #[serde(rename = "speaker-campplus-en-voxceleb-16k")]
+    SpeakerCampplus,
+}
+
+/// The releases the ears' models come from.
+const KWS_RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models";
+const SPEAKER_RELEASE: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models";
+
+impl EarsModel {
+    pub const ALL: [EarsModel; 2] = [Self::KwsGigaspeech, Self::SpeakerCampplus];
+
+    /// Folder (and settings) name.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::KwsGigaspeech => "kws-zipformer-gigaspeech-3.3M-2024-01-01",
+            Self::SpeakerCampplus => "speaker-campplus-en-voxceleb-16k",
+        }
+    }
+
+    /// A name for settings and notices.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::KwsGigaspeech => "wake word spotter",
+            Self::SpeakerCampplus => "voice check",
+        }
+    }
+
+    /// The archive (unpacked), if it comes as one.
+    fn archive(self) -> Option<ModelFile> {
+        match self {
+            Self::KwsGigaspeech => Some(ModelFile {
+                name: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+                size: 17_626_723,
+                sha256: "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a",
+            }),
+            Self::SpeakerCampplus => None,
+        }
+    }
+
+    /// The archive's top folder.
+    fn top(self) -> &'static str {
+        "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+    }
+
+    /// The files it is made of (unpacked from the archive, or downloaded).
+    fn files(self) -> &'static [ModelFile] {
+        match self {
+            Self::KwsGigaspeech => &[
+                ModelFile {
+                    name: "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                    size: 4_807_159,
+                    sha256: "1e721676515bcd42a186979733981213c66c80db680e1cc582dfedf3be76e678",
+                },
+                ModelFile {
+                    name: "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                    size: 277_985,
+                    sha256: "e40ff43297abe815e8898494c17e71bba2152d9d40fa3eb803f75d0f7533329a",
+                },
+                ModelFile {
+                    name: "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                    size: 163_380,
+                    sha256: "eae9da0c7e1e6c6a3f4cc42d167899c388f6c6701b94cb96320e4f55df79624c",
+                },
+                ModelFile {
+                    name: "tokens.txt",
+                    size: 5_006,
+                    sha256: "fd2ded4050a55d2b1578870ba8697d02371980217806b7558bd0a5cc60f3ba53",
+                },
+            ],
+            Self::SpeakerCampplus => &[ModelFile {
+                name: "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+                size: 29_596_979,
+                sha256: "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5",
+            }],
+        }
+    }
+
+    /// Download size in bytes.
+    pub fn size_bytes(self) -> u64 {
+        match self.archive() {
+            Some(a) => a.size,
+            None => self.files().iter().map(|f| f.size).sum(),
+        }
+    }
+
+    /// `17 MB`.
+    pub fn size_label(self) -> String {
+        size_label(self.size_bytes())
+    }
+
+    /// Where its files are (or will be).
+    pub fn dir(self) -> Result<PathBuf> {
+        Ok(models_dir()?.join(format!("ears-{}", self.id())))
+    }
+
+    /// Its first file (the speaker model's one file).
+    pub fn file(self) -> Result<PathBuf> {
+        Ok(self.dir()?.join(self.files()[0].name))
+    }
+
+    /// Fully there (by size; hashes were checked on download).
+    pub fn is_installed(self) -> bool {
+        self.dir().is_ok_and(|d| {
+            self.files()
+                .iter()
+                .all(|f| file_ok(&d.join(f.name), f.size))
+        })
+    }
+
+    /// Downloads (and unpacks) what is missing; `progress(done, total)`.
+    /// Blocking.
+    pub fn ensure_with(
+        self,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf> {
+        let dir = self.dir()?;
+        let total = self.size_bytes();
+        if self.is_installed() {
+            progress(total, total);
+            return Ok(dir);
+        }
+        match self.archive() {
+            Some(a) => {
+                let archive = dir.join(a.name);
+                if !file_ok(&archive, a.size) {
+                    let expected = Expected {
+                        size: a.size,
+                        sha256: a.sha256.to_string(),
+                    };
+                    download(
+                        &format!("{KWS_RELEASE}/{}", a.name),
+                        &archive,
+                        &expected,
+                        cancel,
+                        &mut progress,
+                    )?;
+                }
+                unpack(&dir, a.name, self.top(), self.files())?;
+                let _ = fs::remove_file(&archive);
+            }
+            None => {
+                let mut before = 0;
+                for f in self.files() {
+                    let dest = dir.join(f.name);
+                    if !file_ok(&dest, f.size) {
+                        let expected = Expected {
+                            size: f.size,
+                            sha256: f.sha256.to_string(),
+                        };
+                        download(
+                            &format!("{SPEAKER_RELEASE}/{}", f.name),
+                            &dest,
+                            &expected,
+                            cancel,
+                            |d, _| progress(before + d, total),
+                        )?;
+                    }
+                    before += f.size;
+                }
+            }
+        }
+        progress(total, total);
+        Ok(dir)
+    }
+
+    /// Deletes it (and any partial download).
+    pub fn delete(self) -> std::io::Result<()> {
+        let dir = self.dir().map_err(std::io::Error::other)?;
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Any downloadable model: what the download UI tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Model {
@@ -1037,6 +1225,29 @@ mod tests {
         assert_eq!(
             ModelKind::BaseEn.url(),
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+        );
+    }
+
+    #[test]
+    fn ears_model_table() {
+        for m in EarsModel::ALL {
+            assert!(!m.files().is_empty());
+            for f in m.files() {
+                assert_eq!(f.sha256.len(), 64);
+            }
+            assert!(m.dir().unwrap().ends_with(format!("ears-{}", m.id())));
+            assert_eq!(
+                serde_json::to_string(&m).unwrap(),
+                format!("\"{}\"", m.id())
+            );
+        }
+        assert_eq!(EarsModel::KwsGigaspeech.size_label(), "17 MB");
+        assert_eq!(EarsModel::SpeakerCampplus.size_label(), "28 MB");
+        assert!(
+            EarsModel::KwsGigaspeech
+                .files()
+                .iter()
+                .any(|f| f.name == "tokens.txt")
         );
     }
 

@@ -243,6 +243,7 @@ pub fn app_config(
             ..Default::default()
         },
         voice: None,
+        ears: None,
     }
 }
 

@@ -1078,7 +1078,7 @@ fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
     for (ix, d) in state.debug.iter().enumerate().rev() {
         let tag_color = match d.kind {
             DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
-            DebugKind::Heard | DebugKind::Gist => theme.success,
+            DebugKind::Heard | DebugKind::Gist | DebugKind::Ears => theme.success,
             DebugKind::Brain | DebugKind::Voice => theme.warning,
             DebugKind::Event | DebugKind::Host => theme.muted_foreground,
         };

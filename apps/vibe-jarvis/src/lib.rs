@@ -26,7 +26,8 @@
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
-//! - [`voice`]: the text-to-speech engines and the speaker;
+//! - [`voice`]: the text-to-speech engines and the speaker; [`ears`]:
+//!   the always-on microphone, wake word, push-to-talk and voice check;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
@@ -36,6 +37,7 @@ pub mod autostart;
 pub mod brain;
 pub mod claude_check;
 pub mod context;
+pub mod ears;
 pub mod escalate;
 pub mod gist_writer;
 pub mod gists;

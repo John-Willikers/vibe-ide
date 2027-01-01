@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 /// The C API's types, as in sherpa-onnx v2.0.4's `c-api.h` (the version
 /// build.rs installs; layouts copied from sherpa-onnx-sys 2.0.4).
 #[allow(dead_code)]
-mod sys {
+pub(crate) mod sys {
     use std::ffi::{c_char, c_float};
 
     #[repr(C)]
@@ -317,7 +317,7 @@ impl std::fmt::Debug for StreamingRecognizer {
 
 /// The file in `dir` whose name starts with `prefix` and ends in `.onnx`
 /// (int8 preferred).
-fn find(dir: &Path, prefix: &str) -> Result<PathBuf> {
+pub(crate) fn find(dir: &Path, prefix: &str) -> Result<PathBuf> {
     let mut found: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| VoiceError::Config(format!("{}: {e}", dir.display())))?
         .filter_map(|e| e.ok())
@@ -341,7 +341,7 @@ fn threads() -> i32 {
         .unwrap_or(1)
 }
 
-fn cstring(p: &Path) -> Result<CString> {
+pub(crate) fn cstring(p: &Path) -> Result<CString> {
     CString::new(p.to_string_lossy().as_bytes())
         .map_err(|_| VoiceError::Config(format!("bad path {}", p.display())))
 }
@@ -457,6 +457,8 @@ impl StreamingRecognizer {
             ptr,
             done: String::new(),
             current: String::new(),
+            done_probs: Vec::new(),
+            current_probs: Vec::new(),
         }
     }
 }
@@ -469,6 +471,10 @@ pub struct LiveStream {
     done: String,
     /// The utterance in progress.
     current: String,
+    /// The tokens' log probabilities, finished utterances and the one in
+    /// progress ([`LiveStream::confidence`]).
+    done_probs: Vec<f32>,
+    current_probs: Vec<f32>,
 }
 
 // SAFETY: a stream is used from one thread at a time (`&mut self`).
@@ -485,22 +491,25 @@ impl Drop for LiveStream {
 struct JsonResult {
     #[serde(default)]
     text: String,
+    /// Each token's log probability (greedy search).
+    #[serde(default)]
+    ys_probs: Vec<f32>,
 }
 
 impl LiveStream {
-    fn result(&self) -> String {
+    fn result(&self) -> (String, Vec<f32>) {
         let api = self.rec.api;
         // SAFETY: valid recognizer and stream; the string is freed once.
         unsafe {
             let s = (api.result_json)(self.rec.ptr, self.ptr);
             if s.is_null() {
-                return String::new();
+                return (String::new(), Vec::new());
             }
-            let text = serde_json::from_slice::<JsonResult>(CStr::from_ptr(s).to_bytes())
-                .map(|r| r.text)
+            let r = serde_json::from_slice::<JsonResult>(CStr::from_ptr(s).to_bytes())
+                .map(|r| (r.text, r.ys_probs))
                 .unwrap_or_default();
             (api.free_json)(s);
-            text
+            r
         }
     }
 
@@ -521,11 +530,15 @@ impl LiveStream {
                 (api.decode)(self.rec.ptr, self.ptr);
             }
         }
-        self.current = tidy(&self.result());
+        let (text, probs) = self.result();
+        self.current = tidy(&text);
+        self.current_probs = probs;
         // SAFETY: as above.
         if unsafe { (api.is_endpoint)(self.rec.ptr, self.ptr) } != 0 {
             let current = std::mem::take(&mut self.current);
             append(&mut self.done, &current);
+            let probs = std::mem::take(&mut self.current_probs);
+            self.done_probs.extend(probs);
             // SAFETY: as above.
             unsafe { (api.reset)(self.rec.ptr, self.ptr) };
         }
@@ -542,7 +555,15 @@ impl LiveStream {
         self.push(&[]);
         let current = std::mem::take(&mut self.current);
         append(&mut self.done, &current);
+        let probs = std::mem::take(&mut self.current_probs);
+        self.done_probs.extend(probs);
         self.done.clone()
+    }
+
+    /// How sure the model is of the text so far: the geometric mean of
+    /// its tokens' probabilities (0 to 1; `None` before any token).
+    pub fn confidence(&self) -> Option<f32> {
+        confidence_of(self.done_probs.iter().chain(&self.current_probs).copied())
     }
 
     /// Finished utterances plus the one in progress.
@@ -551,6 +572,15 @@ impl LiveStream {
         append(&mut t, &self.current);
         t
     }
+}
+
+/// The geometric mean of the probabilities whose logs are `log_probs`.
+pub fn confidence_of(log_probs: impl IntoIterator<Item = f32>) -> Option<f32> {
+    let (sum, n) = log_probs
+        .into_iter()
+        .filter(|p| p.is_finite())
+        .fold((0.0f64, 0usize), |(s, n), p| (s + f64::from(p), n + 1));
+    (n > 0).then(|| (sum / n as f64).exp().clamp(0.0, 1.0) as f32)
 }
 
 fn append(out: &mut String, text: &str) {
@@ -601,6 +631,15 @@ mod tests {
         );
         assert_eq!(tidy(""), "");
         assert_eq!(tidy("I THINK"), "I think");
+    }
+
+    #[test]
+    fn confidence_is_the_mean_probability() {
+        assert_eq!(confidence_of([]), None);
+        let c = confidence_of([0.0, 0.0]).unwrap();
+        assert!((c - 1.0).abs() < 1e-6);
+        let c = confidence_of([(0.25f32).ln(), 1.0f32.ln()]).unwrap();
+        assert!((c - 0.5).abs() < 1e-6, "{c}");
     }
 
     #[test]

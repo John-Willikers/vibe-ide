@@ -1,0 +1,256 @@
+//! Jarvis's ears: an always-on microphone (the user wears headphones, so
+//! no echo cancellation) listening for "hey Jarvis" / "yo Jarvis".
+//!
+//! - [`listener`]: the listening thread: the microphone drained into a
+//!   [`ring::Ring`], the wake word spotter on every chunk, what follows;
+//! - [`engines`]: the spotter, transcriber and voice check it runs on
+//!   (sherpa-onnx, or fakes in tests); [`vad`]: is someone talking?
+//!
+//! The thread only hears; this module decides what to do about it
+//! ([`crate::app::Jarvis::run_ears`]) and keeps the ears' part of the
+//! status ([`EarsView`]).
+
+pub mod engines;
+pub mod listener;
+pub mod ring;
+pub mod vad;
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc::UnboundedReceiver;
+use vibe_client::jarvis::{DebugKind, EarsSettings, EarsState};
+
+use crate::app::Jarvis;
+use engines::{Engines, SherpaEngines};
+use listener::{Control, EarsEvent, Listener, ListenerConfig, MicFn};
+
+/// How the app's ears are set up ([`crate::app::Config::ears`]).
+#[derive(Clone)]
+pub struct EarsSetup {
+    /// Where the ears' settings are kept (`jarvis.json`); `None`: not kept.
+    pub settings_path: Option<PathBuf>,
+    /// The microphone.
+    pub mic: MicFn,
+    pub engines: Arc<dyn Engines>,
+    pub listener: ListenerConfig,
+}
+
+impl std::fmt::Debug for EarsSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EarsSetup")
+            .field("settings_path", &self.settings_path)
+            .field("listener", &self.listener)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EarsSetup {
+    /// The real thing: the system's microphone, sherpa-onnx, settings in
+    /// `settings_path`.
+    pub fn real(settings_path: Option<PathBuf>) -> Self {
+        Self {
+            settings_path,
+            mic: Arc::new(|device: &str| {
+                let device = (!device.is_empty()).then(|| device.to_string());
+                Box::new(vibe_voice::CpalSource::new(device)) as Box<dyn vibe_voice::AudioSource>
+            }),
+            engines: Arc::new(SherpaEngines::default()),
+            listener: ListenerConfig::default(),
+        }
+    }
+}
+
+/// The running ears.
+pub struct Ears {
+    pub setup: EarsSetup,
+    pub control: Arc<Control>,
+    settings: Mutex<EarsSettings>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Ears {
+    pub fn new(setup: EarsSetup) -> Arc<Self> {
+        let settings = setup
+            .settings_path
+            .as_deref()
+            .map(|p| crate::settings::JarvisSettings::load_from(p).ears)
+            .unwrap_or_default();
+        let control = Arc::new(Control::default());
+        *control.device.lock().unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
+        Arc::new(Self {
+            setup,
+            control,
+            settings: Mutex::new(settings),
+            thread: Mutex::new(None),
+        })
+    }
+
+    pub fn settings(&self) -> EarsSettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stop the listening thread (quitting, tests).
+    pub fn shut_down(&self) {
+        self.control.stop.store(true, Ordering::SeqCst);
+        let t = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = t {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Ears {
+    fn drop(&mut self) {
+        self.control.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Jarvis {
+    /// The ears' life: prepare the engines (downloads), start the
+    /// listening thread, and act on what it hears until it stops.
+    pub async fn run_ears(self: Arc<Self>) {
+        let Some(ears) = self.ears.clone() else {
+            return;
+        };
+        if !ears.settings().enabled {
+            self.set_ears_state(EarsState::Off, "");
+            return;
+        }
+        self.set_ears_state(EarsState::Starting, "");
+        let engines = Arc::clone(&ears.setup.engines);
+        let hub = Arc::clone(&self.hub);
+        let prepared = tokio::task::spawn_blocking(move || {
+            engines.prepare(&mut |line: &str| {
+                hub.update_status(|s| {
+                    s.ears.state = EarsState::Downloading;
+                    s.ears.detail = line.to_string();
+                });
+            })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(why) = prepared {
+            self.hub
+                .debug(DebugKind::Ears, "the ears can't start", &why);
+            self.set_ears_state(EarsState::Broken, &why);
+            return;
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = match Listener::new(
+            ears.setup.listener.clone(),
+            Arc::clone(&ears.setup.mic),
+            Arc::clone(&ears.setup.engines),
+            Arc::clone(&ears.control),
+            tx,
+        ) {
+            Ok(l) => l,
+            Err(why) => {
+                self.hub
+                    .debug(DebugKind::Ears, "the ears can't start", &why);
+                self.set_ears_state(EarsState::Broken, &why);
+                return;
+            }
+        };
+        match std::thread::Builder::new()
+            .name("jarvis-ears".into())
+            .spawn(move || listener.run())
+        {
+            Ok(t) => *ears.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
+            Err(e) => {
+                self.set_ears_state(EarsState::Broken, &e.to_string());
+                return;
+            }
+        }
+        self.ears_events(rx).await;
+    }
+
+    async fn ears_events(self: &Arc<Self>, mut rx: UnboundedReceiver<EarsEvent>) {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                EarsEvent::State(state, detail) => self.set_ears_state(state, &detail),
+                EarsEvent::Debug(text, detail) => self.hub.debug(DebugKind::Ears, &text, &detail),
+                EarsEvent::Spotted(_) => {}
+            }
+        }
+    }
+
+    /// A request about the ears (the panel, the tray).
+    pub fn ears_request(&self, req: vibe_client::jarvis::Request) {
+        use vibe_client::jarvis::Request;
+        let Some(ears) = &self.ears else {
+            log::info!("ears: {req:?} (no ears in this build)");
+            return;
+        };
+        match req {
+            Request::SetEars { settings } => self.set_ears(settings),
+            Request::Mute { minutes } => self.mute(minutes),
+            other => log::info!(
+                "ears: {other:?} isn't handled yet ({})",
+                ears.settings().hotkey
+            ),
+        }
+    }
+
+    /// Change how Jarvis listens, and keep it.
+    pub fn set_ears(&self, settings: EarsSettings) {
+        let Some(ears) = &self.ears else {
+            return;
+        };
+        log::info!("ears: settings now {settings:?}");
+        *ears
+            .control
+            .device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
+        *ears.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+        if let Some(path) = &ears.setup.settings_path {
+            let mut s = crate::settings::JarvisSettings::load_from(path);
+            s.ears = settings.clone();
+            if let Err(e) = s.save_to(path) {
+                log::warn!("saving {}: {e}", path.display());
+            }
+        }
+        self.hub.update_status(|s| s.ears.settings = settings);
+    }
+
+    /// Mute the wake word for `minutes` (0: unmute).
+    pub fn mute(&self, minutes: u32) {
+        let Some(ears) = &self.ears else {
+            return;
+        };
+        let until = if minutes == 0 {
+            0
+        } else {
+            vibe_client::jarvis::now_ms() + u64::from(minutes) * 60_000
+        };
+        ears.control.muted_until_ms.store(until, Ordering::SeqCst);
+        self.hub.debug(
+            DebugKind::Ears,
+            &if until == 0 {
+                "the wake word is on again".to_string()
+            } else {
+                format!(
+                    "the wake word is muted until {}",
+                    crate::context::clock(until)
+                )
+            },
+            "",
+        );
+        self.hub.update_status(|s| s.ears.muted_until_ms = until);
+    }
+
+    /// The ears' state, into the status.
+    pub fn set_ears_state(&self, state: EarsState, detail: &str) {
+        let settings = self.ears.as_ref().map(|e| e.settings()).unwrap_or_default();
+        self.hub.update_status(|s| {
+            s.ears.state = state;
+            s.ears.detail = detail.to_string();
+            s.ears.settings = settings;
+        });
+    }
+}

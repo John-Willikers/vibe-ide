@@ -1,0 +1,211 @@
+//! The ears, end to end, on WAV clips (`tests/fixtures/ears/`, made by
+//! `scripts/jarvis-ears-fixtures.sh`: two Kokoro voices stand in for the
+//! user and for other people, nobody records the user on a build box).
+//! A scripted microphone plays them into the real sherpa-onnx engines;
+//! the questions go to the fake claude.
+//!
+//! The engines need the sherpa-onnx libraries (built next to the test
+//! binaries) and the models (the wake word spotter, the voice check and
+//! the streaming recognizer) in the voice models folder
+//! (`VIBE_MODELS_DIR`). Without them these tests say so and pass.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::*;
+use vibe_client::jarvis::{DebugKind, EarsState};
+use vibe_jarvis::app::Jarvis;
+use vibe_jarvis::ears::EarsSetup;
+use vibe_jarvis::ears::engines::SherpaEngines;
+use vibe_jarvis::ears::listener::ListenerConfig;
+use vibe_voice::{AudioSink, AudioSource, SourceHandle, VoiceError};
+
+/// A fixture clip's samples (16 kHz mono s16).
+fn clip(name: &str) -> Vec<f32> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ears")
+        .join(format!("{name}.wav"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+    bytes[data + 8..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
+        .collect()
+}
+
+/// Whether the real engines can run here.
+fn engines_here() -> bool {
+    use vibe_voice::models::{EarsModel, Model, StreamingModel};
+    let ok = vibe_voice::kws::check().is_ok()
+        && EarsModel::ALL.iter().all(|m| m.is_installed())
+        && Model::Streaming(StreamingModel::ZipformerEn).is_installed();
+    if !ok {
+        eprintln!(
+            "skipped: the ears' engines aren't here (sherpa-onnx libraries, or the models in \
+             the voice models folder: run `cargo run -p vibe-voice --no-default-features \
+             --features streaming --example ears_probe -- <a wav>` once)"
+        );
+    }
+    ok
+}
+
+/// A microphone the test talks into: clips queued with [`ScriptedMic::say`]
+/// are played (faster than real time), with faint noise between them.
+#[derive(Clone, Default)]
+struct ScriptedMic {
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    /// Opening it fails (the headset is unplugged).
+    gone: Arc<AtomicBool>,
+    /// The open stream fails (pulled mid-stream).
+    fail_now: Arc<AtomicBool>,
+    opens: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedMic {
+    fn say(&self, name: &str) {
+        let mut q = self.queue.lock().unwrap();
+        q.extend(clip(name));
+        // A pause after it, like a person's.
+        q.extend(std::iter::repeat_n(0.0, 16_000 * 2));
+    }
+
+    fn idle(&self) -> bool {
+        self.queue.lock().unwrap().is_empty()
+    }
+}
+
+struct Source(ScriptedMic);
+
+impl AudioSource for Source {
+    fn start(self: Box<Self>, sink: AudioSink) -> Result<SourceHandle, VoiceError> {
+        let mic = self.0;
+        if mic.gone.load(Ordering::SeqCst) {
+            return Err(VoiceError::NoMicrophone);
+        }
+        mic.opens.fetch_add(1, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !flag.load(Ordering::SeqCst) {
+                if mic.fail_now.swap(false, Ordering::SeqCst) {
+                    sink.error("the device was unplugged");
+                    return;
+                }
+                // 80 ms of audio every 20 ms: four times real time.
+                let mut chunk = Vec::with_capacity(1280);
+                {
+                    let mut q = mic.queue.lock().unwrap();
+                    for _ in 0..1280 {
+                        n += 1;
+                        // Faint noise: a real microphone is never all zeros.
+                        let noise = ((n * 7919 % 211) as f32 / 211.0 - 0.5) * 0.0008;
+                        chunk.push(q.pop_front().unwrap_or(0.0) + noise);
+                    }
+                }
+                sink.push(&chunk, 1, 16_000);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Ok(SourceHandle::from_thread(stop, thread))
+    }
+}
+
+struct Rig {
+    _tmp: tempfile::TempDir,
+    jarvis: Arc<Jarvis>,
+    mic: ScriptedMic,
+}
+
+async fn rig() -> Rig {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let mic = ScriptedMic::default();
+    let mut cfg = app_config(tmp.path(), vec![]);
+    let m = mic.clone();
+    cfg.ears = Some(EarsSetup {
+        settings_path: None,
+        mic: Arc::new(move |_device: &str| Box::new(Source(m.clone())) as Box<dyn AudioSource>),
+        engines: Arc::new(SherpaEngines::default()),
+        listener: ListenerConfig {
+            mic_retry: Duration::from_millis(100),
+            ..ListenerConfig::default()
+        },
+    });
+    let ui = Arc::new(RecordingUi::default());
+    let jarvis = Jarvis::start(cfg, ui).await.unwrap();
+    wait_for("the ears to listen", || {
+        jarvis.hub.status().ears.state == EarsState::Listening
+    })
+    .await;
+    Rig {
+        _tmp: tmp,
+        jarvis,
+        mic,
+    }
+}
+
+impl Rig {
+    fn ears_log(&self) -> Vec<String> {
+        self.jarvis
+            .hub
+            .panel()
+            .debug
+            .iter()
+            .filter(|d| d.kind == DebugKind::Ears)
+            .map(|d| format!("{} | {}", d.text, d.detail))
+            .collect()
+    }
+
+    async fn wait_log(&self, needle: &str) {
+        wait_for(&format!("\"{needle}\" in the ears' log"), || {
+            self.ears_log().iter().any(|l| l.contains(needle))
+        })
+        .await;
+    }
+
+    async fn wait_idle(&self) {
+        wait_for("the clips to play", || self.mic.idle()).await;
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(e) = &self.jarvis.ears {
+            e.shut_down();
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_wake_phrases_are_spotted() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    r.mic.say("me-hey-running");
+    r.wait_log("wake word: \"hey Jarvis\"").await;
+    r.mic.say("me-yo-running");
+    r.wait_log("wake word: \"yo Jarvis\"").await;
+    r.wait_idle().await;
+    // Talk without the wake word: nothing.
+    let before = r.ears_log().len();
+    r.mic.say("enroll-2");
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !r.ears_log()[before..]
+            .iter()
+            .any(|l| l.contains("wake word")),
+        "{:#?}",
+        r.ears_log()
+    );
+}

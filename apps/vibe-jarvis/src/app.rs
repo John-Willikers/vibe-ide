@@ -42,6 +42,8 @@ pub struct Config {
     pub gist: crate::gist_writer::GistConfig,
     /// The voice; `None`: toasts only.
     pub voice: Option<VoiceSetup>,
+    /// The ears; `None`: typed questions only.
+    pub ears: Option<crate::ears::EarsSetup>,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -85,6 +87,7 @@ impl Config {
             gists_dir: crate::gists::default_dir(),
             gist: crate::gist_writer::GistConfig::default(),
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
+            ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
         }
     }
 }
@@ -101,6 +104,8 @@ pub struct Jarvis {
     pub voice: Option<Arc<VoiceSpeaker>>,
     /// Background Opus / Fable jobs.
     pub jobs: Arc<crate::jobs::Jobs>,
+    /// The ears (when [`Config::ears`] is set).
+    pub ears: Option<Arc<crate::ears::Ears>>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -169,6 +174,7 @@ impl Jarvis {
             )
         };
         let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
+        let cfg_ears = cfg.ears.clone().map(crate::ears::Ears::new);
         let jarvis = Arc::new(Self {
             cfg,
             hub,
@@ -177,6 +183,7 @@ impl Jarvis {
             gists,
             voice,
             jobs,
+            ears: cfg_ears,
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
@@ -195,6 +202,7 @@ impl Jarvis {
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
         tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
+        tokio::spawn(Arc::clone(&jarvis).run_ears());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }
