@@ -76,6 +76,26 @@ impl Shared {
         self.report(VoiceReport::Broken(why.to_string()));
     }
 
+    /// Hand the settings to the engine picked (made now if need be) and
+    /// the others made so far.
+    fn configure(&self) {
+        let settings = lock(&self.settings).clone();
+        let _ = self.registry.get(&settings.engine);
+        for e in self.registry.made() {
+            e.configure(&settings);
+        }
+    }
+
+    /// Engine `id`'s name (the id when it isn't registered).
+    fn label(&self, id: &str) -> String {
+        self.registry
+            .engines()
+            .into_iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, l)| l)
+            .unwrap_or_else(|| id.to_string())
+    }
+
     fn spoke(&self) {
         if lock(&self.broken).take().is_some() {
             self.report(VoiceReport::Recovered);
@@ -110,6 +130,7 @@ impl VoiceSpeaker {
             broken: Mutex::new(None),
             quit: AtomicBool::new(false),
         });
+        shared.configure();
         let s = Arc::clone(&shared);
         if let Err(e) = std::thread::Builder::new()
             .name("jarvis-speaker".into())
@@ -132,6 +153,7 @@ impl VoiceSpeaker {
     /// Use `settings` from the next utterance on.
     pub fn set_settings(&self, settings: VoiceSettings) {
         *lock(&self.shared.settings) = settings;
+        self.shared.configure();
     }
 
     pub fn registry(&self) -> &Registry {
@@ -279,11 +301,20 @@ fn say_one(
     }
     match result {
         Ok(spoken) => {
+            // Silent for the user (he heard the local voice); the debug
+            // log says why. Nothing is kept: the next utterance tries the
+            // engine picked again.
             if let Some(why) = spoken.fell_back {
+                log::warn!(
+                    "voice: {} failed, {} spoke instead: {why}",
+                    settings.engine,
+                    spoken.engine
+                );
                 s.report(VoiceReport::Debug(
                     format!(
                         "{} failed; {} spoke instead",
-                        settings.engine, spoken.engine
+                        s.label(&settings.engine),
+                        s.label(&spoken.engine)
                     ),
                     why,
                 ));

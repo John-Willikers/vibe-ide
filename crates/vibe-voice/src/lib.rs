@@ -23,6 +23,7 @@ pub mod cloud;
 mod config;
 mod cpal_source;
 pub mod dsp;
+pub mod elevenlabs;
 mod error;
 pub mod job;
 pub mod live;
