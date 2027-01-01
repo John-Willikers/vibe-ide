@@ -1,0 +1,520 @@
+//! [`VoiceSpeaker`]: the [`Speaker`] that talks. Utterances queue up and
+//! are spoken one at a time on its own thread, through the engine picked
+//! in the [`VoiceSettings`] ([`super::engine::speak`]: a failing engine
+//! falls back to the local one) and played on the output device picked.
+//! [`Speaker::stop`] cuts the current one short and drops the queue (the
+//! tray's "Stop talking", barge-in from #208).
+//!
+//! When nothing can speak (the model is missing, the device is gone) the
+//! text goes to a toast instead, like the stub speaker, and the breakage
+//! is reported ([`VoiceReport::Broken`]) for the tray and the panel.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use vibe_client::jarvis::VoiceSettings;
+
+use super::engine::{Registry, SpeakOptions, TtsError, speak};
+use super::output::{AudioOut, Playback};
+use crate::ui::{Speaker, Ui, lead, toast_text};
+
+/// What the speaker tells the core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceReport {
+    /// Started (true) or finished (false) talking.
+    Speaking(bool),
+    /// An utterance couldn't be spoken (it went to a toast): why.
+    Broken(String),
+    /// Spoke again after being broken.
+    Recovered,
+    /// A line for the debug log: `(text, detail)` (a silent fallback).
+    Debug(String, String),
+}
+
+/// Where [`VoiceReport`]s go.
+pub type Reporter = Arc<dyn Fn(VoiceReport) + Send + Sync>;
+
+struct Shared {
+    registry: Registry,
+    out: Arc<dyn AudioOut>,
+    ui: Arc<dyn Ui>,
+    settings: Mutex<VoiceSettings>,
+    queue: Mutex<VecDeque<String>>,
+    wake: Condvar,
+    speaking: AtomicBool,
+    /// The utterance being spoken's stop flag.
+    current: Mutex<Arc<AtomicBool>>,
+    reporter: Mutex<Option<Reporter>>,
+    /// Why the last utterance couldn't be spoken (None: it could).
+    broken: Mutex<Option<String>>,
+    quit: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn report(&self, r: VoiceReport) {
+        let f = lock(&self.reporter).clone();
+        match f {
+            Some(f) => f(r),
+            None => log::info!("voice: {r:?}"),
+        }
+    }
+
+    fn toast(&self, text: &str) {
+        self.ui.toast("Jarvis", &toast_text(lead(text)));
+    }
+
+    /// `text` couldn't be spoken because of `why`: a toast instead.
+    fn broke(&self, text: &str, why: &str) {
+        log::warn!("voice: couldn't speak ({why}); toasting instead");
+        self.toast(text);
+        *lock(&self.broken) = Some(why.to_string());
+        self.report(VoiceReport::Broken(why.to_string()));
+    }
+
+    fn spoke(&self) {
+        if lock(&self.broken).take().is_some() {
+            self.report(VoiceReport::Recovered);
+        }
+    }
+}
+
+/// The talking [`Speaker`].
+pub struct VoiceSpeaker {
+    shared: Arc<Shared>,
+}
+
+impl VoiceSpeaker {
+    /// A speaker using `registry`'s engines and playing on `out`; `ui`
+    /// gets the toasts when it can't speak. Starts its thread.
+    pub fn new(
+        registry: Registry,
+        out: Arc<dyn AudioOut>,
+        ui: Arc<dyn Ui>,
+        settings: VoiceSettings,
+    ) -> Arc<Self> {
+        let shared = Arc::new(Shared {
+            registry,
+            out,
+            ui,
+            settings: Mutex::new(settings),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            speaking: AtomicBool::new(false),
+            current: Mutex::new(Arc::new(AtomicBool::new(false))),
+            reporter: Mutex::new(None),
+            broken: Mutex::new(None),
+            quit: AtomicBool::new(false),
+        });
+        let s = Arc::clone(&shared);
+        if let Err(e) = std::thread::Builder::new()
+            .name("jarvis-speaker".into())
+            .spawn(move || worker(&s))
+        {
+            log::warn!("voice: couldn't start the speaker thread: {e}");
+        }
+        Arc::new(Self { shared })
+    }
+
+    /// Reports go to `f` from now on.
+    pub fn set_reporter(&self, f: Reporter) {
+        *lock(&self.shared.reporter) = Some(f);
+    }
+
+    pub fn settings(&self) -> VoiceSettings {
+        lock(&self.shared.settings).clone()
+    }
+
+    /// Use `settings` from the next utterance on.
+    pub fn set_settings(&self, settings: VoiceSettings) {
+        *lock(&self.shared.settings) = settings;
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.shared.registry
+    }
+
+    /// The output devices.
+    pub fn devices(&self) -> Vec<String> {
+        self.shared.out.devices()
+    }
+
+    /// Why the last utterance couldn't be spoken, if it couldn't.
+    pub fn broken(&self) -> Option<String> {
+        lock(&self.shared.broken).clone()
+    }
+}
+
+impl Drop for VoiceSpeaker {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::SeqCst);
+        lock(&self.shared.current).store(true, Ordering::SeqCst);
+        self.shared.wake.notify_all();
+    }
+}
+
+impl Speaker for VoiceSpeaker {
+    fn say(&self, text: &str) {
+        let spoken = speech_text(text);
+        if spoken.is_empty() {
+            return;
+        }
+        lock(&self.shared.queue).push_back(spoken);
+        self.shared.wake.notify_all();
+    }
+
+    fn stop(&self) {
+        let dropped = {
+            let mut q = lock(&self.shared.queue);
+            let n = q.len();
+            q.clear();
+            lock(&self.shared.current).store(true, Ordering::SeqCst);
+            n
+        };
+        for e in self.shared.registry.made() {
+            e.stop();
+        }
+        if dropped > 0 || self.is_speaking() {
+            log::info!("voice: stopped ({dropped} queued dropped)");
+        }
+    }
+
+    fn is_speaking(&self) -> bool {
+        self.shared.speaking.load(Ordering::SeqCst)
+    }
+}
+
+/// The speaker's thread: speak what's queued, one at a time.
+fn worker(s: &Shared) {
+    loop {
+        {
+            let mut q = lock(&s.queue);
+            while q.is_empty() && !s.quit.load(Ordering::SeqCst) {
+                q = s.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if s.quit.load(Ordering::SeqCst) {
+            return;
+        }
+        s.speaking.store(true, Ordering::SeqCst);
+        s.report(VoiceReport::Speaking(true));
+        // One output stream for a run of utterances, closed when the
+        // queue is empty (or it failed: reopened for the next).
+        let mut playback: Option<Box<dyn Playback>> = None;
+        loop {
+            // Taken with its stop flag under the queue's lock, so a stop
+            // can't fall between them.
+            let stop = Arc::new(AtomicBool::new(false));
+            let text = {
+                let mut q = lock(&s.queue);
+                let Some(text) = q.pop_front() else {
+                    break;
+                };
+                *lock(&s.current) = Arc::clone(&stop);
+                text
+            };
+            let settings = lock(&s.settings).clone();
+            if !settings.enabled {
+                s.toast(&text);
+                continue;
+            }
+            if playback.is_none() {
+                match s.out.open(&settings.output_device) {
+                    Ok(p) => playback = Some(p),
+                    Err(e) => {
+                        s.broke(&text, &e);
+                        continue;
+                    }
+                }
+            }
+            let pb = playback.as_mut().expect("opened");
+            if let Err(why) = say_one(s, pb.as_mut(), &settings, &text, &stop) {
+                playback = None;
+                s.broke(&text, &why);
+            }
+        }
+        drop(playback);
+        s.speaking.store(false, Ordering::SeqCst);
+        s.report(VoiceReport::Speaking(false));
+    }
+}
+
+/// Speak `text` on `pb`. `Err`: why it couldn't (not for a stop).
+fn say_one(
+    s: &Shared,
+    pb: &mut dyn Playback,
+    settings: &VoiceSettings,
+    text: &str,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let opts = SpeakOptions {
+        voice: settings.voice.clone(),
+        speed: settings.clamped_speed(),
+    };
+    let mut write_err = None;
+    let result = speak(
+        &s.registry,
+        &settings.engine,
+        text,
+        &opts,
+        &mut |pcm, rate| {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            match pb.write(pcm, rate) {
+                Ok(()) => true,
+                Err(e) => {
+                    write_err = Some(e);
+                    false
+                }
+            }
+        },
+    );
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    match result {
+        Ok(spoken) => {
+            if let Some(why) = spoken.fell_back {
+                s.report(VoiceReport::Debug(
+                    format!(
+                        "{} failed; {} spoke instead",
+                        settings.engine, spoken.engine
+                    ),
+                    why,
+                ));
+            }
+            pb.drain(stop)?;
+            s.spoke();
+            Ok(())
+        }
+        Err(TtsError::Stopped) => {
+            pb.clear();
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `text` as it should be read out: no markdown marks, code or links.
+pub fn speech_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut l = line.trim();
+        // Headings, bullets and quotes.
+        l = l.trim_start_matches('#').trim_start();
+        for p in ["- ", "* ", "• ", "> "] {
+            if let Some(rest) = l.strip_prefix(p) {
+                l = rest;
+            }
+        }
+        if l.is_empty() {
+            continue;
+        }
+        let words: Vec<String> = l
+            .split_whitespace()
+            .map(|w| {
+                if w.starts_with("http://") || w.starts_with("https://") {
+                    "a link".to_string()
+                } else {
+                    w.replace(['*', '`', '_'], "")
+                }
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            // Lines read as sentences.
+            if !out.ends_with(['.', '!', '?', ':', ';', ',']) {
+                out.push('.');
+            }
+            out.push(' ');
+        }
+        out.push_str(&words.join(" "));
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::voice::engine::LOCAL_ENGINE;
+    use crate::voice::engine::tests::FakeEngine;
+    use std::time::{Duration, Instant};
+
+    /// A fake output: records samples; draining takes `drain_ms` (or until
+    /// stopped); opening can fail.
+    #[derive(Default)]
+    pub struct FakeOut {
+        pub played: Arc<Mutex<Vec<f32>>>,
+        pub opened: Mutex<Vec<String>>,
+        pub fail_open: Mutex<Option<String>>,
+        pub drain_ms: u64,
+    }
+
+    struct FakePlayback {
+        played: Arc<Mutex<Vec<f32>>>,
+        drain_ms: u64,
+    }
+
+    impl Playback for FakePlayback {
+        fn write(&mut self, samples: &[f32], _rate: u32) -> Result<(), String> {
+            self.played.lock().unwrap().extend_from_slice(samples);
+            Ok(())
+        }
+        fn drain(&mut self, stop: &AtomicBool) -> Result<(), String> {
+            let until = Instant::now() + Duration::from_millis(self.drain_ms);
+            while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn clear(&mut self) {}
+    }
+
+    impl AudioOut for FakeOut {
+        fn devices(&self) -> Vec<String> {
+            vec!["Headphones".into(), "Speakers".into()]
+        }
+        fn open(&self, device: &str) -> Result<Box<dyn Playback>, String> {
+            self.opened.lock().unwrap().push(device.to_string());
+            if let Some(e) = self.fail_open.lock().unwrap().clone() {
+                return Err(e);
+            }
+            Ok(Box::new(FakePlayback {
+                played: Arc::clone(&self.played),
+                drain_ms: self.drain_ms,
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Toasts(pub Mutex<Vec<String>>);
+
+    impl Ui for Toasts {
+        fn toast(&self, _: &str, text: &str) {
+            self.0.lock().unwrap().push(text.to_string());
+        }
+        fn health(&self, _: vibe_client::jarvis::Health, _: &str) {}
+        fn quit(&self) {}
+    }
+
+    struct Rig {
+        speaker: Arc<VoiceSpeaker>,
+        local: Arc<FakeEngine>,
+        out: Arc<FakeOut>,
+        toasts: Arc<Toasts>,
+        reports: Arc<Mutex<Vec<VoiceReport>>>,
+    }
+
+    fn rig(drain_ms: u64, settings: VoiceSettings) -> Rig {
+        let local = FakeEngine::new(LOCAL_ENGINE);
+        let mut reg = Registry::new();
+        reg.register_engine(local.clone());
+        let out = Arc::new(FakeOut {
+            drain_ms,
+            ..Default::default()
+        });
+        let toasts = Arc::new(Toasts::default());
+        let speaker = VoiceSpeaker::new(reg, out.clone(), toasts.clone(), settings);
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let r = Arc::clone(&reports);
+        speaker.set_reporter(Arc::new(move |x| r.lock().unwrap().push(x)));
+        Rig {
+            speaker,
+            local,
+            out,
+            toasts,
+            reports,
+        }
+    }
+
+    fn wait(what: &str, cond: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn utterances_are_spoken_in_order_on_the_device_picked() {
+        let r = rig(
+            0,
+            VoiceSettings {
+                output_device: "Headphones".into(),
+                voice: "v1".into(),
+                speed: 9.0,
+                ..Default::default()
+            },
+        );
+        r.speaker.say("First **thing**.");
+        r.speaker.say("Second `thing`.");
+        wait("both spoken", || r.local.said.lock().unwrap().len() == 2);
+        wait("done talking", || {
+            r.reports.lock().unwrap().last() == Some(&VoiceReport::Speaking(false))
+        });
+        let said = r.local.said.lock().unwrap();
+        assert_eq!(said[0].0, "First thing.");
+        assert_eq!(said[1].0, "Second thing.");
+        // Speed kept in range.
+        assert_eq!(said[0].1.speed, 2.0);
+        assert_eq!(said[0].1.voice, "v1");
+        assert_eq!(r.out.opened.lock().unwrap()[0], "Headphones");
+        assert!(!r.out.played.lock().unwrap().is_empty());
+        assert!(r.toasts.0.lock().unwrap().is_empty());
+        assert!(!r.speaker.is_speaking());
+    }
+
+    #[test]
+    fn stop_cuts_it_short_and_drops_the_queue() {
+        let r = rig(5_000, VoiceSettings::default());
+        r.speaker.say("A long brief.");
+        r.speaker.say("Another one.");
+        r.speaker.say("And a third.");
+        wait("speaking", || r.speaker.is_speaking());
+        wait("first one made", || r.local.said.lock().unwrap().len() == 1);
+        let t = Instant::now();
+        r.speaker.stop();
+        wait("stopped", || !r.speaker.is_speaking());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(r.local.stopped.load(Ordering::SeqCst));
+        // The queued ones were dropped, not spoken or toasted.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.local.said.lock().unwrap().len(), 1);
+        assert!(r.toasts.0.lock().unwrap().is_empty());
+        // It talks again afterwards.
+        r.speaker.say("Back again.");
+        wait("spoken again", || r.local.said.lock().unwrap().len() == 2);
+    }
+
+    #[test]
+    fn voice_off_means_toasts() {
+        let r = rig(
+            0,
+            VoiceSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        r.speaker.say("Quiet, boss.");
+        wait("toasted", || r.toasts.0.lock().unwrap().len() == 1);
+        assert!(r.local.said.lock().unwrap().is_empty());
+        assert!(r.out.opened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn speech_text_drops_the_marks() {
+        assert_eq!(
+            speech_text("## Heads up\n- **two** sessions wait\n- see https://x.y/z\n\n`cargo` ok"),
+            "Heads up. two sessions wait. see a link. cargo ok"
+        );
+        assert_eq!(speech_text("  \n\n "), "");
+    }
+}

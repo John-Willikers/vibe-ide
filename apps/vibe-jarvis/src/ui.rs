@@ -1,7 +1,7 @@
 //! The extension points between Jarvis's core and what the user sees or
 //! hears: [`Ui`] (the tray: toasts, the icon) and [`Speaker`] (text to
-//! the user). In this piece the speaker only raises toasts; #207 swaps in
-//! a voice ([`ToastSpeaker`] stays the fallback).
+//! the user): the voice ([`crate::voice`]), or toasts ([`ToastSpeaker`],
+//! also what the voice falls back to when it can't speak).
 
 use std::sync::Arc;
 
@@ -35,12 +35,17 @@ impl Ui for LogUi {
     fn quit(&self) {}
 }
 
-/// Says things to the user. #207 replaces this with text-to-speech.
+/// Says things to the user: out loud
+/// ([`crate::voice::speaker::VoiceSpeaker`]) or as toasts ([`ToastSpeaker`]).
 pub trait Speaker: Send + Sync {
     /// Say `text` (already the short, spoken form).
     fn say(&self, text: &str);
-    /// Stop talking (nothing to stop for a toast).
+    /// Stop talking, dropping what is queued (nothing to stop for a toast).
     fn stop(&self) {}
+    /// Talking right now.
+    fn is_speaking(&self) -> bool {
+        false
+    }
 }
 
 /// The stub speaker: a toast per utterance.

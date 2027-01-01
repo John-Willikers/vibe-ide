@@ -10174,6 +10174,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "clap",
+ "cpal",
  "dirs 7.0.0",
  "env_logger",
  "jiff 1.1.1",

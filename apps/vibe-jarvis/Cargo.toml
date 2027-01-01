@@ -17,6 +17,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-channel.workspace = true
 clap.workspace = true
+# Playing speech (the system's audio output).
+cpal.workspace = true
 dirs.workspace = true
 env_logger.workspace = true
 # Context snapshot times (America/Chicago).
