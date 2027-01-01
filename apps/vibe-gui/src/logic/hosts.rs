@@ -112,18 +112,7 @@ pub fn preselect(entries: &[HostChoice], last: Option<&HostChoice>) -> usize {
         .unwrap_or(0)
 }
 
-/// Check a host typed by the user (or given with `--remote`): non-empty,
-/// and nothing ssh could parse as an option.
-pub fn validate_host(host: &str) -> Result<String, String> {
-    let host = host.trim();
-    if host.is_empty() {
-        return Err("Enter a host name.".into());
-    }
-    if host.starts_with('-') || host.chars().any(char::is_whitespace) {
-        return Err(format!("Invalid host {host:?}."));
-    }
-    Ok(host.to_string())
-}
+pub use vibe_client::target::validate_host;
 
 /// Delay before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s, …
 /// capped at [`MAX_RECONNECT_DELAY`].
