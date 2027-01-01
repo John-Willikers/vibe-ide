@@ -145,10 +145,14 @@ pub fn hotkey_spec(settings: &EarsSettings) -> String {
 pub const SAY_AGAIN: &str = "Say again?";
 
 /// How an utterance was heard, for the model check.
-pub fn how_heard(u: &Utterance) -> String {
+pub fn how_heard(u: &Utterance, last_question: &str) -> String {
     let mut how = match u.trigger {
         Trigger::Wake(p) => format!("right after the wake phrase \"{}\"", p.text()),
         Trigger::Hotkey => "the user pressed the push-to-talk key".to_string(),
+        Trigger::FollowUp => format!(
+            "no wake phrase: in the seconds after Jarvis asked the user \"{}\"",
+            last_question.trim()
+        ),
     };
     if u.speech_before {
         how.push_str("; someone was already talking just before the wake phrase");
@@ -161,6 +165,7 @@ pub fn describe(u: &Utterance) -> String {
     let how = match u.trigger {
         Trigger::Wake(p) => format!("after \"{}\"", p.text()),
         Trigger::Hotkey => "push-to-talk".to_string(),
+        Trigger::FollowUp => "in the follow-up window".to_string(),
     };
     let conf = u.confidence.map_or_else(
         || "confidence unknown".to_string(),
@@ -211,11 +216,13 @@ impl Jarvis {
             return;
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Arc::clone(&self.hub);
         let listener = match Listener::new(
             ears.setup.listener.clone(),
             Arc::clone(&ears.setup.mic),
             Arc::clone(&ears.setup.engines),
             Arc::clone(&ears.control),
+            Arc::new(move || hub.is_speaking()),
             tx,
         ) {
             Ok(l) => l,
@@ -258,6 +265,7 @@ impl Jarvis {
                         .update_status(|s| s.ears.enroll_progress = p.min(1.0));
                 }
                 EarsEvent::Enrolled(made) => self.enrolled(made),
+                EarsEvent::FollowUp(open) => self.hub.update_status(|s| s.ears.follow_up = open),
             }
         }
     }
@@ -299,6 +307,7 @@ impl Jarvis {
             if matches!(u.trigger, Trigger::Wake(_)) {
                 // Just the wake word: he's listening.
                 self.hub.jarvis_said("Yes, boss?");
+                self.follow_up();
             }
             return;
         }
@@ -328,7 +337,12 @@ impl Jarvis {
                 };
                 let dir = self.cfg.brain.work_dir.join("ears");
                 match check
-                    .ask(&self.brain.claude(), &dir, &u.text, &how_heard(&u))
+                    .ask(
+                        &self.brain.claude(),
+                        &dir,
+                        &u.text,
+                        &how_heard(&u, &self.last_spoken()),
+                    )
                     .await
                 {
                     Ok(v) => {
@@ -356,11 +370,45 @@ impl Jarvis {
         }
         log("accepted", &text);
         self.ask_heard(&text).await;
+        // He asked something back: listen for the answer.
+        if self.last_spoken().trim_end().ends_with('?') {
+            self.follow_up();
+        }
+    }
+
+    /// What he last said out loud (his newest answer's spoken part).
+    fn last_spoken(&self) -> String {
+        let panel = self.hub.panel();
+        panel
+            .conversation
+            .iter()
+            .rev()
+            .find(|c| c.who == vibe_client::jarvis::Who::Jarvis)
+            .map(|c| {
+                if c.spoken.is_empty() {
+                    crate::ui::lead(&c.text).to_string()
+                } else {
+                    c.spoken.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// Listen for the user's answer, without the wake word, for the
+    /// follow-up window once he's done talking.
+    pub fn follow_up(&self) {
+        let Some(ears) = &self.ears else {
+            return;
+        };
+        let secs = ears.settings().follow_up_secs.clamp(1, 60);
+        ears.control
+            .request_follow_up(std::time::Duration::from_secs(u64::from(secs)));
     }
 
     /// He didn't get it: "Say again?" (and he listens for the answer).
     fn say_again(&self) {
         self.hub.jarvis_said(SAY_AGAIN);
+        self.follow_up();
     }
 
     /// A request about the ears (the panel, the tray).

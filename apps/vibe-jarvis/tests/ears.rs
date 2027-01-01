@@ -448,3 +448,41 @@ async fn a_mumble_gets_say_again() {
         r.conv()
     );
 }
+
+#[tokio::test]
+async fn after_a_question_he_listens_for_the_answer_without_the_wake_word() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    // A mumble: "Say again?", and the window opens.
+    r.mic.say("me-hey-mumble");
+    r.wait_said(Who::Jarvis, "Say again?").await;
+    r.wait_log("follow-up: listening 8 s").await;
+    assert!(r.jarvis.hub.status().ears.follow_up);
+    r.wait_idle().await;
+    // The answer, no wake word.
+    r.mic.say("me-yeah");
+    r.wait_log("follow-up: hearing an answer").await;
+    r.wait_said(Who::Jarvis, "You asked: Yeah do that").await;
+    assert!(
+        r.ears_log()
+            .iter()
+            .any(|l| l.contains("in the follow-up window")),
+        "{:#?}",
+        r.ears_log()
+    );
+    assert!(!r.jarvis.hub.status().ears.follow_up);
+    // His answer asked nothing: no window; talk without the wake word is
+    // not heard.
+    r.wait_idle().await;
+    let before = r.conv().len();
+    r.mic.say("me-yeah");
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.conv().len(), before, "{:#?}", r.conv());
+    // A bare wake: "Yes, boss?", and the window closes when nobody answers.
+    r.mic.say("me-hey");
+    r.wait_said(Who::Jarvis, "Yes, boss?").await;
+    r.wait_log("follow-up: nobody answered").await;
+}

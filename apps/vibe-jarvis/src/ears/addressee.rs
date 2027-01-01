@@ -84,6 +84,12 @@ pub fn rules(text: &str, vocative: bool, trigger: Trigger, speech_before: bool) 
     match trigger {
         // The user's own hand on the hotkey.
         Trigger::Hotkey => Some(Verdict::ToMe),
+        // An answer to what he asked: a plain yes or no is for him; the
+        // rest (it may be said to someone else) goes to the model.
+        Trigger::FollowUp if crate::escalate::is_yes(text) || crate::escalate::is_no(text) => {
+            Some(Verdict::ToMe)
+        }
+        Trigger::FollowUp => None,
         // Called by name, nobody talking just before: a call.
         Trigger::Wake(_) if vocative && !speech_before => Some(Verdict::ToMe),
         Trigger::Wake(_) => None,
@@ -274,6 +280,20 @@ mod tests {
         );
         // Mentioned mid-sentence, neither way: the model decides.
         assert_eq!(rules("so jarvis and me went", true, WAKE, false), None);
+        // In the follow-up window: a plain yes/no is an answer; the rest
+        // is the model's call.
+        assert_eq!(
+            rules("Yeah do that", false, Trigger::FollowUp, false),
+            Some(Verdict::ToMe)
+        );
+        assert_eq!(
+            rules("Nah", false, Trigger::FollowUp, false),
+            Some(Verdict::ToMe)
+        );
+        assert_eq!(
+            rules("Babe want pizza tonight", false, Trigger::FollowUp, false),
+            None
+        );
         // The hotkey: the user's own hand.
         assert_eq!(
             rules("What's running", false, Trigger::Hotkey, false),

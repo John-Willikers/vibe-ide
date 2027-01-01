@@ -19,6 +19,13 @@ use super::vad::{FRAME, Vad};
 /// Makes the microphone for an input device name ("" for the default).
 pub type MicFn = Arc<dyn Fn(&str) -> Box<dyn AudioSource> + Send + Sync>;
 
+/// Whether Jarvis is talking right now.
+pub type SpeakingFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A follow-up window waits this long for him to start talking (the
+/// question he asked); then it opens anyway.
+const SPEECH_GRACE: Duration = Duration::from_millis(500);
+
 /// Timings.
 #[derive(Debug, Clone)]
 pub struct ListenerConfig {
@@ -68,6 +75,8 @@ pub enum EarsEvent {
     Debug(String, String),
     /// An utterance was heard.
     Heard(Utterance),
+    /// The follow-up window opened (true) or closed (false).
+    FollowUp(bool),
     /// Enrolling: this much of the speech needed was heard (0 to 1).
     EnrollProgress(f32),
     /// Enrollment is over: the voiceprint, or why there is none.
@@ -81,6 +90,8 @@ pub enum Trigger {
     Wake(Phrase),
     /// The push-to-talk hotkey (or the panel's button).
     Hotkey,
+    /// Talk in the follow-up window, after he asked something.
+    FollowUp,
 }
 
 /// An utterance heard: what was said, how sure the recognizer is.
@@ -126,6 +137,22 @@ enum Mode {
     Sleeping,
     Capture(Capture),
     Enrolling(Enrolling),
+    /// Listening for an answer without the wake word, until `until`
+    /// (ring position).
+    FollowUp {
+        until: u64,
+    },
+}
+
+/// A follow-up asked for ([`Control::follow_up`]).
+#[derive(Debug, Clone, Copy)]
+pub struct FollowUpRequest {
+    /// When it was asked for.
+    pub at: Instant,
+    /// How long the window stays open.
+    pub open_for: Duration,
+    /// He was seen talking since.
+    pub spoke: bool,
 }
 
 /// [`Control::enroll`]: start.
@@ -154,11 +181,28 @@ pub struct Control {
     pub voiceprint: Mutex<Option<Vec<f32>>>,
     /// [`ENROLL_START`] / [`ENROLL_CANCEL`], taken by the thread.
     pub enroll: AtomicU8,
+    /// He asked something: once he's done talking, listen for the
+    /// answer without the wake word.
+    pub follow_up: Mutex<Option<FollowUpRequest>>,
 }
 
 impl Control {
     pub fn muted(&self) -> bool {
         self.muted_until_ms.load(Ordering::SeqCst) > vibe_client::jarvis::now_ms()
+    }
+
+    /// Listen for an answer for `open_for` once he's done talking.
+    pub fn request_follow_up(&self, open_for: Duration) {
+        *self.follow_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(FollowUpRequest {
+            at: Instant::now(),
+            open_for,
+            spoke: false,
+        });
+    }
+
+    /// Drop a follow-up asked for (dismissed).
+    pub fn cancel_follow_up(&self) {
+        *self.follow_up.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn voiceprint(&self) -> Option<Vec<f32>> {
@@ -187,6 +231,7 @@ pub struct Listener {
     mic_fn: MicFn,
     engines: Arc<dyn Engines>,
     control: Arc<Control>,
+    speaking: SpeakingFn,
     tx: UnboundedSender<EarsEvent>,
     ring: Ring,
     wake: Box<dyn Wake>,
@@ -207,6 +252,7 @@ impl Listener {
         mic_fn: MicFn,
         engines: Arc<dyn Engines>,
         control: Arc<Control>,
+        speaking: SpeakingFn,
         tx: UnboundedSender<EarsEvent>,
     ) -> Result<Self, String> {
         let wake = engines.wake()?;
@@ -216,6 +262,7 @@ impl Listener {
             mic_fn,
             engines,
             control,
+            speaking,
             tx,
             wake,
             mic: None,
@@ -361,6 +408,31 @@ impl Listener {
                     self.capture(Trigger::Hotkey, start, false, false);
                 } else if let Some(p) = spotted {
                     self.spotted(p);
+                } else {
+                    self.maybe_open_follow_up();
+                }
+            }
+            Mode::FollowUp { until } => {
+                let until = *until;
+                let onset = frames.iter().find(|(v, _)| *v).map(|&(_, end)| end);
+                if self.control.listen_now.swap(false, Ordering::SeqCst) {
+                    self.emit(EarsEvent::FollowUp(false));
+                    self.debug("push-to-talk: listening", "");
+                    let start = self.ring.back(0.3);
+                    self.capture(Trigger::Hotkey, start, false, false);
+                } else if let Some(p) = spotted.filter(|p| p.wakes()) {
+                    self.emit(EarsEvent::FollowUp(false));
+                    self.spotted(p);
+                } else if let Some(end) = onset {
+                    // The answer: hear it from a moment before it started.
+                    self.emit(EarsEvent::FollowUp(false));
+                    self.debug("follow-up: hearing an answer", "");
+                    let start = end.saturating_sub(FRAME as u64 + samples(0.3) as u64);
+                    self.capture(Trigger::FollowUp, start, true, false);
+                } else if self.ring.end() >= until {
+                    self.mode = Mode::Sleeping;
+                    self.emit(EarsEvent::FollowUp(false));
+                    self.debug("follow-up: nobody answered, back to sleep", "");
                 }
             }
             Mode::Capture(c) => {
@@ -396,6 +468,39 @@ impl Listener {
                 }
             }
         }
+    }
+
+    /// A follow-up asked for: open the window once he's done talking.
+    fn maybe_open_follow_up(&mut self) {
+        let speaking = (self.speaking)();
+        let open_for = {
+            let mut slot = self
+                .control
+                .follow_up
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(req) = slot.as_mut() else {
+                return;
+            };
+            req.spoke |= speaking;
+            if speaking || (!req.spoke && req.at.elapsed() < SPEECH_GRACE) {
+                return;
+            }
+            let open_for = req.open_for;
+            *slot = None;
+            open_for
+        };
+        self.debug(
+            &format!(
+                "follow-up: listening {} s for an answer",
+                open_for.as_secs()
+            ),
+            "",
+        );
+        self.emit(EarsEvent::FollowUp(true));
+        self.mode = Mode::FollowUp {
+            until: self.ring.end() + samples(open_for.as_secs_f32()) as u64,
+        };
     }
 
     /// Enough of the user's voice (or time's up): make the voiceprint.

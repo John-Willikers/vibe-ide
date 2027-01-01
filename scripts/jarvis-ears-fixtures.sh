@@ -65,6 +65,6 @@ ffmpeg -loglevel error -y -i "$tmp/mumble.24k.wav" -af "areverse,volume=0.6" -ac
 ffmpeg -loglevel error -y -i "$out/me-hey.wav" -i "$tmp/mumble.wav" \
     -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1" -ac 1 -ar 16000 -sample_fmt s16 \
     "$out/me-hey-mumble.wav"
-rm "$out/me-hey.wav"
+# me-hey.wav stays: a bare wake ("Yes, boss?").
 
 ls -l "$out"
