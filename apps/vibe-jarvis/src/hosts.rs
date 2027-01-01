@@ -66,6 +66,9 @@ pub const RELOAD_EVERY: Duration = Duration::from_secs(30);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a connected host's projects and sessions are listed again.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// Least time between two project lists asked for because a session
+/// named a project not known yet.
+pub const PROJECTS_AGAIN: Duration = Duration::from_secs(10);
 /// Host events kept per host (newest last).
 pub const MAX_EVENTS: usize = 50;
 
@@ -456,10 +459,28 @@ impl HostPool {
         // the lists are asked for again now and then.
         let mut refresh = tokio::time::interval(REFRESH_EVERY);
         refresh.tick().await;
+        // A session in a project we don't know: a project made by another
+        // client (those aren't pushed). The project map asks again, at
+        // most every PROJECTS_AGAIN.
+        let mut projects_asked: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 ev = events.recv() => match ev {
-                    Ok(ClientEvent::Server(msg)) => self.on_event(slot, msg),
+                    Ok(ClientEvent::Server(msg)) => {
+                        let unknown = match &msg {
+                            ServerMsg::SessionCreated(i) | ServerMsg::SessionUpdated(i) => {
+                                !slot.lock().projects.iter().any(|p| p.id == i.project_id)
+                            }
+                            _ => false,
+                        };
+                        self.on_event(slot, msg);
+                        if unknown
+                            && projects_asked.is_none_or(|at| at.elapsed() >= PROJECTS_AGAIN)
+                        {
+                            projects_asked = Some(std::time::Instant::now());
+                            self.seed(slot).await;
+                        }
+                    }
                     Ok(ClientEvent::Pty { .. }) => {}
                     Ok(ClientEvent::Disconnected) | Err(_) => {
                         return "the connection closed".into();

@@ -76,16 +76,28 @@ pub fn pick(project: &str, host: Option<&str>, found: Vec<Place>) -> Result<Plac
         many => {
             // The same project on several hosts (or several projects
             // matching): ask.
+            // Two hosts with the same machine name: told apart by key.
+            let labels: Vec<String> = many.iter().map(|p| p.slot.label()).collect();
+            let host_of = |p: &Place| {
+                let l = p.slot.label();
+                if labels.iter().filter(|x| **x == l).count() > 1 {
+                    format!("{l} [host key {}]", p.slot.spec.key)
+                } else {
+                    l
+                }
+            };
             let names: Vec<String> = many
                 .iter()
-                .map(|p| format!("{} on {}", p.project.name, p.slot.label()))
+                .map(|p| format!("{} on {}", p.project.name, host_of(p)))
                 .collect();
-            let same = many.iter().all(|p| p.project.name == many[0].project.name);
+            let same = many
+                .iter()
+                .all(|p| p.project.name.eq_ignore_ascii_case(&many[0].project.name));
             return Err(if same {
                 format!(
                     "Which host? {} is on {}. Ask the user which one, then call again with host.",
                     many[0].project.name,
-                    join_or(&many.iter().map(|p| p.slot.label()).collect::<Vec<_>>())
+                    join_or(&many.iter().map(host_of).collect::<Vec<_>>())
                 )
             } else {
                 format!(
@@ -109,6 +121,70 @@ pub fn pick(project: &str, host: Option<&str>, found: Vec<Place>) -> Result<Plac
     ))
 }
 
+/// One project name and the hosts it's on (labels, in host order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEntry {
+    pub name: String,
+    pub hosts: Vec<String>,
+}
+
+/// The project map: every project name (any case counts as the same
+/// project) and the hosts it's on, sorted by name.
+pub fn map(hosts: &[Arc<Slot>]) -> Vec<MapEntry> {
+    let mut by_name: std::collections::BTreeMap<String, MapEntry> = Default::default();
+    let labels: Vec<String> = hosts.iter().map(|s| s.label()).collect();
+    for (slot, label) in hosts.iter().zip(&labels) {
+        // Two hosts with the same machine name: told apart by key.
+        let label = if labels.iter().filter(|x| *x == label).count() > 1 {
+            format!("{label} [host key {}]", slot.spec.key)
+        } else {
+            label.clone()
+        };
+        let names: Vec<String> = slot
+            .lock()
+            .projects
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        for name in names {
+            let e = by_name
+                .entry(name.to_lowercase())
+                .or_insert_with(|| MapEntry {
+                    name: name.clone(),
+                    hosts: Vec::new(),
+                });
+            if !e.hosts.contains(&label) {
+                e.hosts.push(label.clone());
+            }
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// Most projects in the context's map line.
+pub const MAX_IN_CONTEXT: usize = 60;
+
+/// The context's line: "Projects (and their hosts): a (server), b (PC,
+/// server)"; `None` with no projects.
+pub fn context_line(hosts: &[Arc<Slot>]) -> Option<String> {
+    let m = map(hosts);
+    if m.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = m
+        .iter()
+        .take(MAX_IN_CONTEXT)
+        .map(|e| format!("{} ({})", e.name, e.hosts.join(", ")))
+        .collect();
+    if m.len() > MAX_IN_CONTEXT {
+        parts.push(format!("… and {} more", m.len() - MAX_IN_CONTEXT));
+    }
+    Some(format!(
+        "Projects (and the hosts they're on): {}\n",
+        parts.join(", ")
+    ))
+}
+
 /// "a, b or c".
 pub fn join_or(items: &[String]) -> String {
     match items {
@@ -121,6 +197,80 @@ pub fn join_or(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hosts::HostSpec;
+    use vibe_client::Target;
+
+    fn project(name: &str) -> ProjectInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": name.to_lowercase(),
+            "name": name,
+            "path": format!("/p/{name}"),
+            "branch": "master",
+            "active_sessions": 0,
+            "external": false,
+            "share_transcripts": false,
+        }))
+        .unwrap()
+    }
+
+    fn host(label: &str, projects: &[&str]) -> Arc<Slot> {
+        let slot = Slot::new(HostSpec {
+            key: label.to_lowercase(),
+            label: label.into(),
+            target: Target::Remote {
+                host: label.to_lowercase(),
+            },
+        });
+        slot.lock().projects = projects.iter().map(|p| project(p)).collect();
+        slot
+    }
+
+    #[test]
+    fn the_map_lists_each_project_with_its_hosts() {
+        let hosts = [
+            host("server-1", &["vibe-ide", "demo"]),
+            host("PC", &["AOS-Godot", "Demo"]),
+        ];
+        assert_eq!(
+            map(&hosts),
+            [
+                MapEntry {
+                    name: "AOS-Godot".into(),
+                    hosts: vec!["PC".into()]
+                },
+                MapEntry {
+                    name: "demo".into(),
+                    hosts: vec!["server-1".into(), "PC".into()]
+                },
+                MapEntry {
+                    name: "vibe-ide".into(),
+                    hosts: vec!["server-1".into()]
+                },
+            ]
+        );
+        assert_eq!(
+            context_line(&hosts).unwrap(),
+            "Projects (and the hosts they're on): AOS-Godot (PC), demo (server-1, PC), vibe-ide (server-1)\n"
+        );
+        assert_eq!(context_line(&[]), None);
+    }
+
+    #[test]
+    fn two_hosts_ask_which() {
+        let hosts = [host("server-1", &["demo"]), host("PC", &["demo"])];
+        let found: Vec<Place> = hosts
+            .iter()
+            .map(|h| Place {
+                slot: Arc::clone(h),
+                project: project("demo"),
+            })
+            .collect();
+        // Not connected: nobody to ask, so it says it's down.
+        let Err(e) = pick("demo", None, found) else {
+            panic!("picked one")
+        };
+        assert!(e.contains("isn't connected"), "{e}");
+    }
 
     #[test]
     fn lists_read_well() {
