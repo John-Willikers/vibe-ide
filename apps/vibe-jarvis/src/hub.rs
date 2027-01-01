@@ -179,6 +179,9 @@ impl Hub {
         if status.health != before.health || tip != tip_of(&before) {
             self.ui.health(status.health, tip);
         }
+        if status.voice.state != before.voice.state || status.voice.detail != before.voice.detail {
+            self.ui.voice(status.voice.state, &status.voice.detail);
+        }
         let _ = self.tx.send(Event::Status(Box::new(status)));
     }
 

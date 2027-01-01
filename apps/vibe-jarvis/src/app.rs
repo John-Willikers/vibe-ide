@@ -189,6 +189,7 @@ impl Jarvis {
                     .notice(&format!("Couldn't open the installer: {e}")),
             },
             Command::RecheckClaude => self.recheck.notify_one(),
+            Command::StopSpeaking => self.stop_speaking(),
             Command::Quit => {}
         }
     }
@@ -239,6 +240,20 @@ impl Jarvis {
             return;
         };
         if kokoro.is_installed() {
+            // Load it now: the first answer doesn't wait, and a missing
+            // library shows before he has anything to say.
+            let k = Arc::clone(&kokoro);
+            let checked = tokio::task::spawn_blocking(move || {
+                use crate::voice::engine::TtsEngine as _;
+                k.check()
+            })
+            .await;
+            if let Ok(Err(e)) = checked {
+                let why = e.to_string();
+                self.hub
+                    .debug(DebugKind::Voice, "the local voice can't load", &why);
+                voice_broke(&self.hub, &why);
+            }
             return;
         }
         let size = kokoro.model().size_label();
@@ -434,6 +449,23 @@ impl Jarvis {
     }
 }
 
+/// The voice can't speak: say so once (in the panel and a toast: the
+/// notice itself can't be spoken), until it speaks again.
+fn voice_broke(hub: &Hub, why: &str) {
+    let was = hub.status().voice.state;
+    if was == VoiceState::Downloading {
+        // Of course: the panel says it's on its way.
+        return;
+    }
+    set_voice_state(hub, VoiceState::Broken, why);
+    if !matches!(was, VoiceState::Broken | VoiceState::Off) {
+        hub.notice(&format!(
+            "I can't talk right now, boss ({why}), so my answers go to notifications and the \
+             panel until my voice is back."
+        ));
+    }
+}
+
 /// Set the voice's state (not while it is off).
 fn set_voice_state(hub: &Hub, state: VoiceState, detail: &str) {
     hub.update_status(|s| {
@@ -454,7 +486,7 @@ fn voice_report(hub: &Hub, r: VoiceReport) {
                 "couldn't speak; the answer went to a toast",
                 &why,
             );
-            set_voice_state(hub, VoiceState::Broken, &why);
+            voice_broke(hub, &why);
         }
         VoiceReport::Recovered => {
             hub.debug(DebugKind::Voice, "speaking again", "");

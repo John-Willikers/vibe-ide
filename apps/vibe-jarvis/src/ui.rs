@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use vibe_client::jarvis::Health;
+use vibe_client::jarvis::{Health, VoiceState};
 
 /// What the core asks of the tray (or of the log, headless).
 pub trait Ui: Send + Sync {
@@ -17,6 +17,9 @@ pub trait Ui: Send + Sync {
     fn quit(&self);
     /// `claude` is missing (the tray offers to install it) or found.
     fn claude_missing(&self, _missing: bool) {}
+    /// The voice's state changed (the tray offers "Stop talking" while
+    /// he speaks, and says so when he can't).
+    fn voice(&self, _state: VoiceState, _detail: &str) {}
 }
 
 /// No tray: everything goes to the log (Linux, tests, `--no-tray`).
@@ -33,6 +36,10 @@ impl Ui for LogUi {
     }
 
     fn quit(&self) {}
+
+    fn voice(&self, state: VoiceState, detail: &str) {
+        log::info!("tray: voice {state:?} {detail}");
+    }
 }
 
 /// Says things to the user: out loud
@@ -81,6 +88,16 @@ pub fn toast_text(text: &str) -> String {
     match text.char_indices().nth(MAX_TOAST) {
         Some((i, _)) => format!("{}…", text[..i].trim_end()),
         None => text.to_string(),
+    }
+}
+
+/// What the tray adds to its tooltip for the voice (nothing when fine).
+pub fn voice_tip(state: VoiceState) -> &'static str {
+    match state {
+        VoiceState::Broken => " (can't talk: answers are notifications)",
+        VoiceState::Downloading => " (downloading his voice)",
+        VoiceState::Speaking => " (talking)",
+        VoiceState::Off | VoiceState::Ready => "",
     }
 }
 
