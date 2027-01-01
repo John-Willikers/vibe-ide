@@ -18,6 +18,8 @@ rm -rf "$stage" && mkdir -p "$stage"
 cp "$bin/vibe-gui.exe" "$stage/"
 # The local daemon ("This computer"): the GUI starts the one next to it.
 cp "$bin/vibed.exe" "$stage/"
+# Jarvis, the tray app (builds from before it existed don't have it).
+if [[ -f "$bin/vibe-jarvis.exe" ]]; then cp "$bin/vibe-jarvis.exe" "$stage/"; else echo "warning: $bin/vibe-jarvis.exe not found" >&2; fi
 # Streaming live dictation (sherpa-onnx + onnxruntime, loaded at runtime;
 # the app falls back to Whisper without them). Copied next to the exe by
 # sherpa-onnx-sys's build script.

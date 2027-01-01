@@ -150,10 +150,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check -p vibe-gui
-      - run: cargo clippy -p vibed -p vibe-core -p vibe-ipc -p vibe-plugin -p vibe-run --all-targets -- -D warnings
+      - run: cargo clippy -p vibed -p vibe-core -p vibe-ipc -p vibe-plugin -p vibe-run -p vibe-client -p vibe-jarvis --all-targets -- -D warnings
       # --no-fail-fast: one failing crate doesn't hide the others' results.
       - run: cargo test --no-fail-fast -p vibed -p vibe-core -p vibe-config -p vibe-git -p vibe-plan -p vibe-hook -p vibe-ipc -p vibe-launch -p vibe-plugin -p vibe-run
-      - run: cargo test -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice
+      - run: cargo test -p vibe-proto -p vibe-term -p vibe-transport -p vibe-diff -p vibe-voice -p vibe-client -p vibe-jarvis
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/whisper-models
@@ -252,13 +252,14 @@ jobs:
           shared-key: windows-ci-release
           cache-on-failure: true
       - name: Build
-        run: cargo build --locked --profile ci-release -p vibe-gui -p vibed
-      # Both start (all DLLs resolve) and print their version, no window.
+        run: cargo build --locked --profile ci-release -p vibe-gui -p vibed -p vibe-jarvis
+      # They start (all DLLs resolve) and print their version, no window.
       - name: Smoke test
         shell: bash
         run: |
           target/ci-release/vibe-gui.exe --version
           target/ci-release/vibed.exe --version
+          target/ci-release/vibe-jarvis.exe --version
       - name: Wait for vibed-linux
         shell: bash
         env:
