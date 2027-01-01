@@ -165,6 +165,30 @@ pub fn step_speed(settings: &VoiceSettings, up: bool) -> VoiceSettings {
     }
 }
 
+/// Whether `settings` pick the ElevenLabs cloud voice (its key fields show).
+pub fn is_elevenlabs(settings: &VoiceSettings) -> bool {
+    settings.engine == vibe_client::jarvis::ELEVENLABS_TTS_ENGINE
+}
+
+/// `base` with the Voice tab's ElevenLabs fields: the key, the variable
+/// naming it (empty: none), and a voice id pasted in (empty: the voice
+/// picked stays).
+pub fn with_elevenlabs(
+    base: &VoiceSettings,
+    key: &str,
+    key_env: &str,
+    voice_id: &str,
+) -> VoiceSettings {
+    let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut s = base.clone();
+    s.elevenlabs.api_key = opt(key);
+    s.elevenlabs.api_key_env = opt(key_env);
+    if let Some(v) = opt(voice_id) {
+        s.voice = v;
+    }
+    s
+}
+
 /// `1.2×`.
 pub fn speed_label(speed: f32) -> String {
     format!("{speed:.1}\u{d7}")
@@ -408,6 +432,28 @@ mod tests {
             "British man (George)"
         );
         assert_eq!(option_label(&opts, "", "Default"), "Default");
+    }
+
+    #[test]
+    fn elevenlabs_fields_fill_the_settings() {
+        let base = VoiceSettings {
+            engine: vibe_client::jarvis::ELEVENLABS_TTS_ENGINE.into(),
+            voice: "JBFqnCBsd6RMkjVDRZzb".into(),
+            ..Default::default()
+        };
+        assert!(is_elevenlabs(&base));
+        assert!(!is_elevenlabs(&VoiceSettings::default()));
+        let s = with_elevenlabs(&base, " sk_abc ", "", "");
+        assert_eq!(s.elevenlabs.api_key.as_deref(), Some("sk_abc"));
+        assert_eq!(s.elevenlabs.api_key_env, None);
+        assert_eq!(s.voice, base.voice);
+        let s = with_elevenlabs(&s, "", "MY_KEY", "customVoice123");
+        assert_eq!(s.elevenlabs.api_key, None);
+        assert_eq!(s.elevenlabs.api_key_env.as_deref(), Some("MY_KEY"));
+        assert_eq!(s.voice, "customVoice123");
+        // The key never shows in a debug print.
+        let s = with_elevenlabs(&base, "sk_secret", "", "");
+        assert!(!format!("{s:?}").contains("sk_secret"));
     }
 
     #[test]

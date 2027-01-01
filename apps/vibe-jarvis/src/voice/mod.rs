@@ -1,7 +1,9 @@
 //! Jarvis's voice: the swappable text-to-speech slot ([`engine`]), the
-//! local engine ([`kokoro`]), the speaker that queues and plays
+//! local engine ([`kokoro`]), the optional cloud one ([`elevenlabs`]),
+//! the speaker that queues and plays
 //! utterances ([`speaker`]) and where they are played ([`output`]).
 
+pub mod elevenlabs;
 pub mod engine;
 pub mod kokoro;
 pub mod output;
@@ -37,8 +39,8 @@ impl std::fmt::Debug for VoiceSetup {
 }
 
 impl VoiceSetup {
-    /// The real thing: Kokoro on the system's audio output, settings in
-    /// `settings_path`.
+    /// The real thing: Kokoro (and ElevenLabs, when picked) on the
+    /// system's audio output, settings in `settings_path`.
     pub fn real(settings_path: Option<PathBuf>) -> Self {
         let kokoro = Arc::new(KokoroEngine::default());
         let k = Arc::clone(&kokoro);
@@ -47,6 +49,11 @@ impl VoiceSetup {
             registry: Arc::new(move || {
                 let mut r = Registry::new();
                 r.register_engine(k.clone());
+                r.register(
+                    elevenlabs::ENGINE_ID,
+                    "ElevenLabs (cloud)",
+                    Arc::new(|| Arc::new(elevenlabs::ElevenLabsEngine::default())),
+                );
                 r
             }),
             out: Arc::new(CpalOut),

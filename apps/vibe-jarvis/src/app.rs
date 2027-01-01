@@ -354,43 +354,35 @@ impl Jarvis {
         }
     }
 
-    /// The voice's settings and the choices for them, into the status.
+    /// The voice's settings and the choices for them, into the status;
+    /// and the picked engine's voices read again in the background (an
+    /// ElevenLabs account's), shown when they come.
     pub fn publish_voice(&self) {
         let Some(v) = &self.voice else {
             return;
         };
-        let settings = v.settings();
-        let reg = v.registry();
-        let engines: Vec<VoiceOption> = reg
-            .engines()
-            .into_iter()
-            .map(|(id, label)| VoiceOption { id, label })
-            .collect();
-        let voices: Vec<VoiceOption> = reg
-            .get(&settings.engine)
-            .or_else(|| reg.local())
-            .map(|e| {
-                e.voices()
-                    .into_iter()
-                    .map(|c| VoiceOption {
-                        id: c.id,
-                        label: c.label,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let devices = v.devices();
-        self.hub.update_status(|s| {
-            let voice = &mut s.voice;
-            voice.settings = settings.clone();
-            voice.engines = engines;
-            voice.voices = voices;
-            voice.devices = devices;
-            if !settings.enabled {
-                voice.state = VoiceState::Off;
-                voice.detail.clear();
-            } else if voice.state == VoiceState::Off {
-                voice.state = VoiceState::Ready;
+        publish_voice(&self.hub, v);
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(engine) = v.registry().get(&v.settings().engine) else {
+            return;
+        };
+        let (hub, v) = (Arc::clone(&self.hub), Arc::clone(v));
+        rt.spawn(async move {
+            let id = engine.id().to_string();
+            let r = tokio::task::spawn_blocking(move || engine.refresh_voices()).await;
+            match r {
+                Ok(Ok(true)) => {
+                    hub.debug(DebugKind::Voice, &format!("read the {id} voices"), "");
+                    publish_voice(&hub, &v);
+                }
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Err(e)) => hub.debug(
+                    DebugKind::Voice,
+                    &format!("couldn't read the {id} voices"),
+                    &e.to_string(),
+                ),
             }
         });
     }
@@ -623,6 +615,44 @@ fn set_voice_state(hub: &Hub, state: VoiceState, detail: &str) {
 }
 
 /// What the voice reports, into the hub (the status and the debug log).
+/// The voice's settings and the choices for them, into the status.
+fn publish_voice(hub: &Hub, v: &VoiceSpeaker) {
+    let settings = v.settings();
+    let reg = v.registry();
+    let engines: Vec<VoiceOption> = reg
+        .engines()
+        .into_iter()
+        .map(|(id, label)| VoiceOption { id, label })
+        .collect();
+    let voices: Vec<VoiceOption> = reg
+        .get(&settings.engine)
+        .or_else(|| reg.local())
+        .map(|e| {
+            e.voices()
+                .into_iter()
+                .map(|c| VoiceOption {
+                    id: c.id,
+                    label: c.label,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let devices = v.devices();
+    hub.update_status(|s| {
+        let voice = &mut s.voice;
+        voice.settings = settings.clone();
+        voice.engines = engines;
+        voice.voices = voices;
+        voice.devices = devices;
+        if !settings.enabled {
+            voice.state = VoiceState::Off;
+            voice.detail.clear();
+        } else if voice.state == VoiceState::Off {
+            voice.state = VoiceState::Ready;
+        }
+    });
+}
+
 fn voice_report(hub: &Hub, r: VoiceReport) {
     match r {
         VoiceReport::Debug(text, detail) => hub.debug(DebugKind::Voice, &text, &detail),

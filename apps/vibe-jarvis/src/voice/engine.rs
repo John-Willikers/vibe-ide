@@ -83,6 +83,14 @@ pub trait TtsEngine: Send + Sync {
     ) -> Result<(), TtsError>;
     /// Stop what it is making now (called from another thread).
     fn stop(&self) {}
+    /// Take what it needs from the voice settings (a cloud key, a model);
+    /// called when they change.
+    fn configure(&self, _settings: &vibe_client::jarvis::VoiceSettings) {}
+    /// Read its voices again from where they live (blocking: an account's
+    /// voices over the network). `Ok(true)`: [`Self::voices`] changed.
+    fn refresh_voices(&self) -> Result<bool, TtsError> {
+        Ok(false)
+    }
 }
 
 /// Makes an engine (the first time it is asked for).

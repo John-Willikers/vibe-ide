@@ -79,6 +79,19 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   `bm_george` (a British man). When nothing can speak (the model missing,
   no audio device), answers go to toasts and the panel, he says so once,
   and the tray tooltip and menu show why.
+- ElevenLabs (#213), optional: `src/voice/elevenlabs.rs` on
+  `crates/vibe-voice/src/elevenlabs.rs` (ElevenLabs' streaming TTS:
+  `POST /v1/text-to-speech/<voice>/stream?output_format=pcm_24000`, the
+  key in `xi-api-key`). Picked in the Voice tab, which then shows the
+  model (Flash v2.5 by default), the key (plain text in `jarvis.json`),
+  a variable naming it, and a voice id to paste; the key is found like
+  the cloud dictation key: the variable, the key, then
+  `ELEVENLABS_API_KEY`. The Voice list has ElevenLabs' premade voices
+  (George first), then the account's own once read (`GET /v1/voices`).
+  A refused key, no credit (`quota_exceeded`, 402), no answer within 6 s
+  or no network: Kokoro speaks that utterance instead, silently, and the
+  Debug log says "ElevenLabs (cloud) failed; Kokoro (local) spoke
+  instead" with the reason; the next utterance tries ElevenLabs again.
 - Report styles: each question carries a `<style>` tag picked from what
   you said (`src/style.rs`): the brief (the default: decisions, what needs
   you, costs, risks, what's next; no plumbing; 30-60 s out loud), the short
@@ -123,7 +136,9 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   retries, overrides, failed jobs; `tests/voice.rs`: the three styles
   spoken and the full text in the panel, silent fallback, no Kokoro model
   (toasts), Stop talking, the voice settings, spoken job gists (fake TTS
-  engines and output); `tests/gists.rs`, `tests/work.rs`,
+  engines and output); `tests/elevenlabs.rs`: ElevenLabs against a mock
+  HTTP server (a good key, 401, quota exceeded, a timeout, no service:
+  Kokoro; the next utterance retries; the app's debug log); `tests/gists.rs`, `tests/work.rs`,
   `tests/agents.rs`: cards written and refreshed, two Dale sessions ask
   which, one answers, none offers the transcripts, Plan threads, the
   transcript search, sub-agents from the recorded
@@ -194,3 +209,16 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     talk and the menu says why. Rename it back and restart: he talks.
 16. Unplug the headset mid-brief: the rest goes to a toast; plug it back
     in: the next answer is spoken.
+
+### ElevenLabs (#213)
+
+17. Voice tab: pick "ElevenLabs (cloud)", paste a valid key, Save. The
+    Voice list fills with the account's voices; pick one. Ask "what's
+    going on?": he answers in that voice.
+18. Change one letter of the key, Save, ask again: he answers in Kokoro,
+    no toast; the Debug log has "ElevenLabs (cloud) failed; Kokoro
+    (local) spoke instead" and "the ElevenLabs key was refused". Put the
+    key back: the next answer is ElevenLabs again.
+19. With an account out of credit (or the network unplugged): Kokoro
+    speaks and the Debug log says "out of ElevenLabs credit" (or
+    "couldn't reach ElevenLabs" / "timed out").
