@@ -10190,6 +10190,7 @@ dependencies = [
  "vibe-ipc",
  "vibe-proto",
  "vibe-transport",
+ "vibe-voice",
  "vibed",
  "windows-sys 0.61.2",
 ]

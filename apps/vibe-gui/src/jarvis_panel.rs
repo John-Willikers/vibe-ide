@@ -550,7 +550,7 @@ fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
         let tag_color = match d.kind {
             DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
             DebugKind::Heard => theme.success,
-            DebugKind::Brain => theme.warning,
+            DebugKind::Brain | DebugKind::Voice => theme.warning,
             DebugKind::Event | DebugKind::Host => theme.muted_foreground,
         };
         list = list.child(

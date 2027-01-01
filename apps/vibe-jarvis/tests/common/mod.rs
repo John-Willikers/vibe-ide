@@ -170,6 +170,7 @@ pub fn app_config(
         },
         brain,
         claude_recheck: Duration::from_millis(100),
+        voice: None,
     }
 }
 

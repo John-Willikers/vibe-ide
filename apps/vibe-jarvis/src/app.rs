@@ -13,6 +13,8 @@ use crate::hosts::{Backoff, HostPool, HostSource};
 use crate::hub::Hub;
 use crate::tray::Command;
 use crate::ui::{Speaker, ToastSpeaker, Ui};
+use crate::voice::VoiceSetup;
+use crate::voice::speaker::{VoiceReport, VoiceSpeaker};
 
 /// How the app is set up (the command line, tests).
 #[derive(Debug, Clone)]
@@ -34,6 +36,8 @@ pub struct Config {
     pub brain: BrainConfig,
     /// How often a missing `claude` is looked for again.
     pub claude_recheck: std::time::Duration,
+    /// The voice; `None`: toasts only.
+    pub voice: Option<VoiceSetup>,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -74,6 +78,7 @@ impl Config {
             backoff: Backoff::default(),
             brain,
             claude_recheck: crate::claude_check::RECHECK_EVERY,
+            voice: Some(VoiceSetup::real(crate::settings::default_path())),
         }
     }
 }
@@ -84,6 +89,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// The voice (when [`Config::voice`] is set).
+    pub voice: Option<Arc<VoiceSpeaker>>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -92,8 +99,32 @@ impl Jarvis {
     /// Make the core with `ui` (the tray, or the log) and start serving
     /// the pipe. Must run inside a tokio runtime.
     pub async fn start(cfg: Config, ui: Arc<dyn Ui>) -> anyhow::Result<Arc<Self>> {
-        let speaker: Arc<dyn Speaker> = Arc::new(ToastSpeaker::new(Arc::clone(&ui)));
+        let voice = cfg.voice.as_ref().map(|v| {
+            let settings = v
+                .settings_path
+                .as_deref()
+                .map(|p| crate::settings::JarvisSettings::load_from(p).voice)
+                .unwrap_or_default();
+            VoiceSpeaker::new(
+                (v.registry)(),
+                Arc::clone(&v.out),
+                Arc::clone(&ui),
+                settings,
+            )
+        });
+        let speaker: Arc<dyn Speaker> = match &voice {
+            Some(v) => Arc::clone(v) as Arc<dyn Speaker>,
+            None => Arc::new(ToastSpeaker::new(Arc::clone(&ui))),
+        };
         let hub = Hub::new(ui, speaker);
+        if let Some(v) = &voice {
+            let weak = Arc::downgrade(&hub);
+            v.set_reporter(Arc::new(move |r| {
+                if let Some(hub) = weak.upgrade() {
+                    voice_report(&hub, r);
+                }
+            }));
+        }
         let listener = vibe_ipc::Listener::bind(&cfg.endpoint)
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.endpoint.display()))?;
         let pool = HostPool::new(Arc::clone(&hub), cfg.vibed.clone(), cfg.backoff);
@@ -115,9 +146,11 @@ impl Jarvis {
             hub,
             pool,
             brain,
+            voice,
             recheck: tokio::sync::Notify::new(),
         });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
+        tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
@@ -199,6 +232,49 @@ impl Jarvis {
         }
     }
 
+    /// Download the Kokoro model when it isn't there (once, at start).
+    async fn fetch_voice(self: Arc<Self>) {
+        let Some(kokoro) = self.cfg.voice.as_ref().and_then(|v| v.kokoro.clone()) else {
+            return;
+        };
+        if kokoro.is_installed() {
+            return;
+        }
+        let size = kokoro.model().size_label();
+        self.hub.debug(
+            DebugKind::Voice,
+            &format!(
+                "downloading the {} voice model ({size})",
+                kokoro.model().label()
+            ),
+            "",
+        );
+        let k = Arc::clone(&kokoro);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut shown = 0;
+            k.download(&std::sync::atomic::AtomicBool::new(false), |done, total| {
+                let pct = (done * 100).checked_div(total).unwrap_or(0);
+                if pct >= shown + 10 {
+                    shown = pct;
+                    log::info!("voice: model download {pct}%");
+                }
+            })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match result {
+            Ok(()) => {
+                self.hub
+                    .debug(DebugKind::Voice, "the voice model is downloaded", "");
+                self.hub
+                    .notice("My voice is in, boss. I'll talk from now on.");
+            }
+            Err(e) => self
+                .hub
+                .debug(DebugKind::Voice, "the voice model download failed", &e),
+        }
+    }
+
     /// A typed question: into the conversation, to the brain, and the
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
@@ -262,6 +338,16 @@ impl Jarvis {
                 .hub
                 .notice("Open Vibe IDE to see my panel, boss (I couldn't find it next to me)."),
         }
+    }
+}
+
+/// What the voice reports, into the hub.
+fn voice_report(hub: &Hub, r: VoiceReport) {
+    match r {
+        VoiceReport::Debug(text, detail) => hub.debug(DebugKind::Voice, &text, &detail),
+        VoiceReport::Broken(why) => hub.debug(DebugKind::Voice, "couldn't speak", &why),
+        VoiceReport::Recovered => hub.debug(DebugKind::Voice, "speaking again", ""),
+        VoiceReport::Speaking(_) => {}
     }
 }
 

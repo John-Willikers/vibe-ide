@@ -287,6 +287,8 @@ pub enum DebugKind {
     Event,
     Host,
     Brain,
+    /// The voice: a silent engine fallback, the model download, breakage.
+    Voice,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

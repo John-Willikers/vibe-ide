@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use vibe_client::jarvis::VoiceSettings;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -12,6 +13,8 @@ pub struct JarvisSettings {
     /// The first run turned "Start with Windows" on (only once: after
     /// that it is the user's choice in the tray menu).
     pub autostart_set_up: bool,
+    /// How Jarvis talks (engine, voice, speed, output device).
+    pub voice: VoiceSettings,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -51,12 +54,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("jarvis.json");
         assert_eq!(JarvisSettings::load_from(&p), JarvisSettings::default());
-        std::fs::write(&p, r#"{"voice":{"engine":"kokoro"}}"#).unwrap();
+        std::fs::write(&p, r#"{"voice":{"speed":1.5},"wake":{"phrase":"jarvis"}}"#).unwrap();
         let mut s = JarvisSettings::load_from(&p);
         s.autostart_set_up = true;
         s.save_to(&p).unwrap();
         let back = JarvisSettings::load_from(&p);
         assert!(back.autostart_set_up);
-        assert!(back.extra.contains_key("voice"));
+        assert!(back.extra.contains_key("wake"));
+        // Voice settings missing a key get its default.
+        assert_eq!(back.voice.speed, 1.5);
+        assert_eq!(back.voice.engine, vibe_client::jarvis::LOCAL_TTS_ENGINE);
+        assert!(back.voice.enabled);
     }
 }
