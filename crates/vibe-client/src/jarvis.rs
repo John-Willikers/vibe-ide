@@ -240,6 +240,9 @@ pub enum DebugKind {
     Event,
     Host,
     Brain,
+    /// A write tool: `text` the action and its tier (run, held for "do
+    /// it", confirmed, refused), `detail` what it did.
+    Action,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

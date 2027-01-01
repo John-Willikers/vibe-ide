@@ -84,6 +84,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// Risky actions waiting for "do it", and what the user last said.
+    pub gate: crate::gate::Gate,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -115,6 +117,7 @@ impl Jarvis {
             hub,
             pool,
             brain,
+            gate: crate::gate::Gate::default(),
             recheck: tokio::sync::Notify::new(),
         });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
@@ -203,6 +206,8 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
+        // Before the brain sees it: a "do it" confirms what was read back.
+        self.gate.heard(text);
         match self.brain.ask(text).await {
             Ok(reply) => {
                 let text = if reply.text.is_empty() {
@@ -230,7 +235,7 @@ impl Jarvis {
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
         let result = if crate::actions::is_action(name) {
-            crate::actions::run(&self.pool, name, args)
+            crate::actions::call(&self.pool, &self.gate, &self.hub, name, args)
                 .await
                 .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
         } else {

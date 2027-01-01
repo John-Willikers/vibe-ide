@@ -1,14 +1,20 @@
 //! Jarvis's hands: the write tools (start, stop and end sessions, answer
 //! their prompts, merge, discard a branch), sending the same client
-//! messages the GUI sends.
+//! messages the GUI sends, behind the safety tiers of [`crate::gate`]:
+//! [`call`] runs everyday actions at once and holds risky ones for the
+//! user's "do it" (`confirm`). Every action, its tier and its
+//! confirmation goes in the debug log.
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vibe_client::jarvis::DebugKind;
 use vibe_proto::{ClientMsg, ContentBlock, MergeStrategy, ServerMsg, SessionInfo, ViewMode};
 
 use crate::context::short_id;
+use crate::gate::{Gate, Tier, risky_text};
 use crate::hosts::{HostPool, Slot, is_running};
+use crate::hub::Hub;
 use crate::snapshot::{PermissionAsk, session_name, status_text};
 use crate::tools::ToolSpec;
 
@@ -18,6 +24,7 @@ pub const ANSWER_PROMPT: &str = "answer_prompt";
 pub const END_SESSION: &str = "end_session";
 pub const DISCARD_BRANCH: &str = "discard_branch";
 pub const MERGE: &str = "merge";
+pub const CONFIRM: &str = "confirm";
 
 fn session_arg() -> Value {
     json!({"type": "string", "description": "Session id (or its first 8 characters) or title."})
@@ -73,7 +80,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: END_SESSION,
             description: "End a session: its agent stops and its worktree is removed; its branch \
-                          is kept (with any unmerged commits).",
+                          is kept (with any unmerged commits). Risky: needs the user's \"do it\" (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {"session": session_arg()},
@@ -84,7 +91,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: DISCARD_BRANCH,
-            description: "End a session and delete its branch: its unmerged work is thrown away.",
+            description: "End a session and delete its branch: its unmerged work is thrown away. Risky: needs the user's \"do it\" (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {"session": session_arg()},
@@ -96,7 +103,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: MERGE,
             description: "Merge a session's branch into its base branch (locally), or push it and \
-                          open a pull request.",
+                          open a pull request. Risky: needs the user's \"do it\" (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -104,6 +111,19 @@ pub fn specs() -> Vec<ToolSpec> {
                     "pull_request": {"type": "boolean", "description": "Open a pull request instead of merging locally."}
                 },
                 "required": ["session"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+        },
+        ToolSpec {
+            name: CONFIRM,
+            description: "Run a risky action that was read back to the user, by its confirmation id. \
+                          Only after the user answered the read-back with \"do it\": anything else \
+                          (\"yeah\", \"sure\") is refused, and so is calling it before they answered.",
+            schema: json!({
+                "type": "object",
+                "properties": {"id": {"type": "string", "description": "The confirmation id the risky tool returned (like c1)."}},
+                "required": ["id"],
                 "additionalProperties": false
             }),
             read_only: false,
@@ -216,6 +236,173 @@ pub fn yes_or_no(answer: &str) -> Option<bool> {
         (_, true) => Some(false),
         (true, false) => Some(true),
         _ => None,
+    }
+}
+
+/// How risky write tool `name(args)` is, and why when risky.
+pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<String>) {
+    let risky = |why: &str| (Tier::Risky, Some(why.to_string()));
+    match name {
+        END_SESSION => risky("it ends the session"),
+        DISCARD_BRANCH => risky("it deletes the branch and its unmerged work"),
+        MERGE => risky("it merges into the base branch"),
+        START_SESSION => match arg(args, "prompt").and_then(risky_text) {
+            Some(why) => risky(&format!("the prompt says so: {why}")),
+            None => (Tier::Everyday, None),
+        },
+        ANSWER_PROMPT => {
+            let answer = arg(args, "answer").unwrap_or_default();
+            if let Some(why) = risky_text(answer) {
+                return risky(&format!("the answer says so: {why}"));
+            }
+            // Allowing a permission prompt that deletes or force-pushes.
+            let permission = arg(args, "session")
+                .and_then(|q| one_session(pool, q).ok())
+                .and_then(|(slot, s)| waiting_permission(&slot, &s.id));
+            if let Some(ask) = permission
+                && yes_or_no(answer) == Some(true)
+                && let Some(why) = risky_text(&format!("{} {}", ask.tool_name, ask.summary))
+            {
+                return risky(&format!(
+                    "it allows {} ({}): {why}",
+                    ask.tool_name, ask.summary
+                ));
+            }
+            (Tier::Everyday, None)
+        }
+        _ => (Tier::Everyday, None),
+    }
+}
+
+/// A risky call made exact (the session or project resolved to its id
+/// and host, so `confirm` runs what was read back), and its read-back.
+pub async fn prepare(
+    pool: &Arc<HostPool>,
+    name: &str,
+    args: &Value,
+    why: &str,
+) -> Result<(Value, String), String> {
+    let mut exact = args.clone();
+    let text = match name {
+        START_SESSION => {
+            let project = arg(args, "project").ok_or("project is required.")?;
+            let place = crate::projects::resolve(pool, project, arg(args, "host")).await?;
+            exact["project"] = json!(place.project.id);
+            exact["host"] = json!(place.slot.spec.key);
+            format!(
+                "Start a session in {} on {} with the prompt {:?}",
+                place.project.name,
+                place.slot.label(),
+                arg(args, "prompt").unwrap_or_default()
+            )
+        }
+        _ => {
+            let (slot, s) = session_of(pool, args)?;
+            exact["session"] = json!(s.id);
+            let who = describe(&slot, &s);
+            let unmerged = match slot
+                .request(ClientMsg::UnmergedCommits {
+                    session_id: s.id.clone(),
+                })
+                .await
+            {
+                Ok(ServerMsg::UnmergedCommits { base, count, .. }) => Some((base, count)),
+                _ => None,
+            };
+            match name {
+                END_SESSION => format!(
+                    "End {who}: its agent stops and its worktree is removed; branch {} is kept",
+                    s.branch
+                ),
+                DISCARD_BRANCH => match unmerged {
+                    Some((_, n)) if n > 0 => format!(
+                        "Discard {who}: end it and delete branch {}, throwing away {n} unmerged commit(s)",
+                        s.branch
+                    ),
+                    _ => format!("Discard {who}: end it and delete branch {}", s.branch),
+                },
+                MERGE if args.get("pull_request").and_then(Value::as_bool) == Some(true) => {
+                    format!("Push {who} and open a pull request")
+                }
+                MERGE => match unmerged {
+                    Some((base, n)) => {
+                        format!("Merge {who} into {base} ({n} commit(s) plus any uncommitted work)")
+                    }
+                    None => format!("Merge {who} into its base branch"),
+                },
+                ANSWER_PROMPT => {
+                    let answer = arg(args, "answer").unwrap_or_default();
+                    match waiting_permission(&slot, &s.id) {
+                        Some(ask) => {
+                            format!("Allow {} in {who}: {}", ask.tool_name, ask.summary.trim())
+                        }
+                        None => format!("Answer {who} with {answer:?}"),
+                    }
+                }
+                _ => format!("{name} on {who}"),
+            }
+        }
+    };
+    Ok((exact, format!("{text} (risky: {why})")))
+}
+
+/// Write tool `name(args)` from Claude, through the gate: everyday ones
+/// run, risky ones are held for "do it"; `confirm` runs a held one.
+pub async fn call(
+    pool: &Arc<HostPool>,
+    gate: &Gate,
+    hub: &Hub,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    if name == CONFIRM {
+        let id = arg(args, "id").ok_or("id is required: the confirmation id.")?;
+        let held = match gate.confirm(id) {
+            Ok(p) => p,
+            Err(why) => {
+                hub.debug(DebugKind::Action, &format!("confirm {id}: refused"), &why);
+                return Err(why);
+            }
+        };
+        hub.debug(
+            DebugKind::Action,
+            &format!("{} (risky): confirmed with \"do it\" ({id})", held.tool),
+            &held.readback,
+        );
+        let result = run(pool, &held.tool, &held.args).await;
+        log_result(hub, &held.tool, &result);
+        return result;
+    }
+    let (tier, why) = classify(pool, name, args);
+    if tier == Tier::Risky {
+        let why = why.unwrap_or_default();
+        let (exact, readback) = prepare(pool, name, args, &why).await?;
+        let id = gate.hold(name, exact, &readback);
+        hub.debug(
+            DebugKind::Action,
+            &format!("{name} (risky): held for \"do it\" ({id})"),
+            &readback,
+        );
+        return Ok(format!(
+            "NOT DONE YET: this needs the user's confirmation. Read it back to them: \"{readback}\". \
+             Ask them to say \"do it\". Only when they answer \"do it\", call confirm with id \"{id}\"; \
+             anything else and it doesn't happen."
+        ));
+    }
+    hub.debug(
+        DebugKind::Action,
+        &format!("{name} ({}): running", tier.label()),
+        &args.to_string(),
+    );
+    let result = run(pool, name, args).await;
+    log_result(hub, name, &result);
+    result
+}
+
+fn log_result(hub: &Hub, name: &str, result: &Result<String, String>) {
+    match result {
+        Ok(t) => hub.debug(DebugKind::Action, &format!("{name}: done"), t),
+        Err(e) => hub.debug(DebugKind::Action, &format!("{name}: failed"), e),
     }
 }
 
@@ -408,7 +595,8 @@ mod tests {
                 ANSWER_PROMPT,
                 END_SESSION,
                 DISCARD_BRANCH,
-                MERGE
+                MERGE,
+                CONFIRM
             ]
         );
         assert!(specs().iter().all(|t| !t.read_only));

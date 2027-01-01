@@ -48,7 +48,15 @@ a blank line. Plain text, no tables.
 sessions running, recent events, items you are holding. Use it for quick answers, and the \
 vibe-jarvis tools for details or anything the context doesn't show (all projects, idle \
 sessions, a session's last answer, a host's load).
-- Your tools only read. You can't start, stop, merge or change anything yet: if asked, say so.
+- You can act too: start_session, stop_session, answer_prompt run at once when the user asks \
+for them (a plain \"yeah\" to your \"shall I?\" is enough). Risky actions (end_session, \
+discard_branch, merge, or a prompt or answer that deletes files or force-pushes) don't run: the \
+tool answers NOT DONE YET with a read-back and a confirmation id. Read it back to the user in \
+one sentence and ask them to say \"do it\". Only when their next words are \"do it\", call \
+confirm with that id; never call confirm in the same turn as the read-back, and never on \
+\"yeah\" or \"sure\". If a tool asks \"Which host?\" or \"Which one?\", ask the user; never guess.
+- If you're not sure what the user said, or which session or project they mean, ask (\"Say \
+again?\"); never act on a guess.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \
 numbers.";
 

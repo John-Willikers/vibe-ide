@@ -104,6 +104,49 @@ async fn start_answer_stop_merge_end_and_discard() {
     let (text, err) = pipe_tool(&endpoint, actions::START_SESSION, json!({})).await;
     assert!(err && text.contains("project is required"), "{text}");
 
+    // Risky over the pipe: held, with a read-back; confirm without the
+    // user saying "do it" is refused, and nothing happened.
+    let (text, err) = pipe_tool(&endpoint, actions::MERGE, json!({"session": sid8})).await;
+    assert!(!err, "{text}");
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+    assert!(text.contains("Merge \""), "{text}");
+    assert!(text.contains("call confirm with id \"c1\""), "{text}");
+    let (text, err) = pipe_tool(&endpoint, actions::CONFIRM, json!({"id": "c1"})).await;
+    assert!(err && text.starts_with("Refused"), "{text}");
+    assert!(slot.lock().sessions.contains_key(&sid));
+    let (text, err) = pipe_tool(&endpoint, actions::CONFIRM, json!({"id": "c9"})).await;
+    assert!(err && text.contains("No confirmation"), "{text}");
+    // A risky prompt is held too.
+    let (text, _) = pipe_tool(
+        &endpoint,
+        actions::START_SESSION,
+        json!({"project": "demo-app", "prompt": "rm -rf the build folder"}),
+    )
+    .await;
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+    assert!(text.contains("it deletes files"), "{text}");
+    // Every step is in the debug log with its tier.
+    let actions_logged: Vec<String> = jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .filter(|d| d.kind == vibe_client::jarvis::DebugKind::Action)
+        .map(|d| d.text)
+        .collect();
+    for want in [
+        "start_session (everyday): running",
+        "answer_prompt (everyday): running",
+        "merge (risky): held for \"do it\" (c1)",
+        "confirm c1: refused",
+        "start_session (risky): held for \"do it\" (c2)",
+    ] {
+        assert!(
+            actions_logged.iter().any(|t| t == want),
+            "{want}: {actions_logged:?}"
+        );
+    }
+
     // Stop (straight through the actions: no gate involved here).
     let text = actions::run(
         &jarvis.pool,
