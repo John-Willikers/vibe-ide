@@ -141,6 +141,9 @@ pub fn hotkey_spec(settings: &EarsSettings) -> String {
     }
 }
 
+/// What he says when he didn't get it.
+pub const SAY_AGAIN: &str = "Say again?";
+
 /// How an utterance was heard, for the model check.
 pub fn how_heard(u: &Utterance) -> String {
     let mut how = match u.trigger {
@@ -299,6 +302,20 @@ impl Jarvis {
             }
             return;
         }
+        // Never a guess: a mumble gets "Say again?".
+        if let Some(c) = u.confidence
+            && c < settings.min_confidence
+        {
+            log(
+                &format!(
+                    "not sure what I heard ({c:.2} < {:.2}): asking again",
+                    settings.min_confidence
+                ),
+                &text,
+            );
+            self.say_again();
+            return;
+        }
         // Talking to him, or about him?
         let verdict = match addressee::rules(&text, vocative, u.trigger, u.speech_before) {
             Some(v) => {
@@ -331,13 +348,19 @@ impl Jarvis {
                 return;
             }
             addressee::Verdict::Unclear => {
-                log("ignored: unclear who it was for", &text);
+                log("unclear: asking again", &text);
+                self.say_again();
                 return;
             }
             addressee::Verdict::ToMe => {}
         }
         log("accepted", &text);
         self.ask_heard(&text).await;
+    }
+
+    /// He didn't get it: "Say again?" (and he listens for the answer).
+    fn say_again(&self) {
+        self.hub.jarvis_said(SAY_AGAIN);
     }
 
     /// A request about the ears (the panel, the tray).

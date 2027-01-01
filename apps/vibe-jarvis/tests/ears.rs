@@ -431,3 +431,20 @@ async fn lines_about_him_are_ignored_and_logged() {
         std::fs::read_to_string(r._tmp.path().join("fake-state").join("ears-checks")).unwrap();
     assert_eq!(checks.lines().count(), 1, "{checks}");
 }
+
+#[tokio::test]
+async fn a_mumble_gets_say_again() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    r.mic.say("me-hey-mumble");
+    r.wait_said(Who::Jarvis, "Say again?").await;
+    r.wait_log("not sure what I heard").await;
+    // Nothing went to the brain.
+    assert!(
+        !r.conv().iter().any(|(w, _)| *w == Who::User),
+        "{:#?}",
+        r.conv()
+    );
+}
