@@ -296,3 +296,55 @@ async fn a_daemon_session_gets_its_card_from_its_first_prompt() {
     })
     .await;
 }
+
+/// The GUI's hover asks for a card over the pipe.
+#[tokio::test]
+async fn the_gui_gets_a_card_over_the_pipe() {
+    use vibe_client::jarvis::{Event, Request, call};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let jarvis = vibe_jarvis::app::Jarvis::start(
+        app_config(tmp.path(), vec![]),
+        Arc::new(RecordingUi::default()),
+    )
+    .await
+    .unwrap();
+    let mut card = vibe_client::jarvis::GistCard {
+        host: "devbox".into(),
+        session_id: "s1".into(),
+        intent: "Dale's tavern dialogue.\nDrafted.".into(),
+        keywords: vec!["dale".into()],
+        ..Default::default()
+    };
+    jarvis.gists.put(card.clone()).unwrap();
+    let ask = |host: Option<&str>, id: &str| Request::Gist {
+        id: 4,
+        host: host.map(str::to_string),
+        session_id: id.into(),
+    };
+    let got = call(&jarvis.cfg.endpoint, ask(None, "s1")).await.unwrap();
+    assert_eq!(
+        got,
+        Event::Gist {
+            id: 4,
+            session_id: "s1".into(),
+            card: Some(Box::new(card.clone())),
+        }
+    );
+    // Another host's key still finds it by session id; none: no card.
+    card.ended = true;
+    jarvis.gists.put(card.clone()).unwrap();
+    let Event::Gist { card: got, .. } = call(&jarvis.cfg.endpoint, ask(Some("local"), "s1"))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(got.unwrap().ended);
+    let Event::Gist { card: none, .. } =
+        call(&jarvis.cfg.endpoint, ask(None, "nope")).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(none.is_none());
+}

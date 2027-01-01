@@ -71,6 +71,15 @@ pub enum Request {
     /// Ask the GUIs watching to show the Jarvis panel (the tray's "Open
     /// panel", a second copy of the app being started).
     ShowPanel,
+    /// The gist card of a session or Plan thread (the GUI's hover card).
+    /// `host`: its host's key when known (else any host's card of that
+    /// session id). Replied to with [`Event::Gist`].
+    Gist {
+        id: u64,
+        #[serde(default)]
+        host: Option<String>,
+        session_id: String,
+    },
 }
 
 /// What the app sends.
@@ -101,6 +110,12 @@ pub enum Event {
     },
     /// Show the Jarvis panel.
     ShowPanel,
+    /// Reply to [`Request::Gist`]: the card, `None` when there is none.
+    Gist {
+        id: u64,
+        session_id: String,
+        card: Option<Box<GistCard>>,
+    },
 }
 
 /// The whole panel.
@@ -473,7 +488,7 @@ pub async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
 /// (other events are skipped).
 pub async fn call(endpoint: &Path, req: Request) -> io::Result<Event> {
     let id = match &req {
-        Request::Ask { id, .. } | Request::Tool { id, .. } => Some(*id),
+        Request::Ask { id, .. } | Request::Tool { id, .. } | Request::Gist { id, .. } => Some(*id),
         _ => None,
     };
     let mut link = Link::connect(endpoint).await?;
@@ -483,7 +498,11 @@ pub async fn call(endpoint: &Path, req: Request) -> io::Result<Event> {
     };
     while let Some(ev) = link.next().await? {
         match &ev {
-            Event::Answer { id: got, .. } | Event::ToolResult { id: got, .. } if *got == id => {
+            Event::Answer { id: got, .. }
+            | Event::ToolResult { id: got, .. }
+            | Event::Gist { id: got, .. }
+                if *got == id =>
+            {
                 return Ok(ev);
             }
             _ => {}
