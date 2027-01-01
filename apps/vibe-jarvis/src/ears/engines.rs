@@ -87,6 +87,8 @@ pub struct Heard {
 pub trait Wake: Send {
     /// Feed 16 kHz mono audio; the phrase heard, if one was.
     fn push(&mut self, samples: &[f32]) -> Option<Phrase>;
+    /// A pause: start over (each phrase is heard from a clean state).
+    fn reset(&mut self) {}
 }
 
 /// A transcriber for one utterance.
@@ -112,6 +114,13 @@ pub trait Engines: Send + Sync {
     fn stt(&self) -> Result<Box<dyn Stt>, String>;
     fn voice(&self) -> Result<Arc<dyn VoiceCheck>, String>;
 }
+
+/// The spotter's boost for the phrases (sherpa-onnx's default is 1.0).
+const KWS_SCORE: f32 = 1.5;
+/// Its trigger threshold (lower: easier; sherpa-onnx's default is 0.25).
+/// A bit eager on purpose: a false wake still has to pass the voice
+/// check, the "talking to me?" check and the recognizer's confidence.
+const KWS_THRESHOLD: f32 = 0.2;
 
 /// The real engines: sherpa-onnx, models in the voice models folder.
 #[derive(Default)]
@@ -162,7 +171,8 @@ impl SherpaEngines {
             .map(|p| Keyword::new(p.name(), p.tokens()))
             .collect();
         let kws_dir = EarsModel::KwsGigaspeech.dir().map_err(|e| e.to_string())?;
-        let kws = KeywordSpotter::new(&kws_dir, &keywords).map_err(|e| e.to_string())?;
+        let kws = KeywordSpotter::with_tuning(&kws_dir, &keywords, KWS_SCORE, KWS_THRESHOLD)
+            .map_err(|e| e.to_string())?;
         let stt_dir = Model::Streaming(StreamingModel::ZipformerEn)
             .path()
             .map_err(|e| e.to_string())?;
@@ -220,6 +230,10 @@ impl Wake for SherpaWake {
     fn push(&mut self, samples: &[f32]) -> Option<Phrase> {
         let hit = self.0.push(samples)?;
         Phrase::from_name(&hit.keyword)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
     }
 }
 

@@ -3,7 +3,7 @@
 //! wake. It only hears and reports ([`EarsEvent`]); what to do about it is
 //! decided on the async side ([`super`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use vibe_client::jarvis::EarsState;
 use vibe_voice::{AudioSource, Recorder};
 
-use super::engines::{Engines, Phrase, Stt, Wake};
+use super::engines::{Engines, Phrase, Stt, VoiceCheck, Wake};
+use super::enroll::Voiceprint;
 use super::ring::{Ring, samples};
 use super::vad::{FRAME, Vad};
 
@@ -36,6 +37,10 @@ pub struct ListenerConfig {
     pub no_speech: Duration,
     /// Longest utterance.
     pub max_utterance: Duration,
+    /// Speech needed to enroll the user's voice.
+    pub enroll_speech: Duration,
+    /// Enrollment gives up after this long.
+    pub enroll_timeout: Duration,
 }
 
 impl Default for ListenerConfig {
@@ -48,6 +53,8 @@ impl Default for ListenerConfig {
             pre_roll: Duration::from_millis(1500),
             no_speech: Duration::from_secs(5),
             max_utterance: Duration::from_secs(20),
+            enroll_speech: Duration::from_secs(20),
+            enroll_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -61,6 +68,10 @@ pub enum EarsEvent {
     Debug(String, String),
     /// An utterance was heard.
     Heard(Utterance),
+    /// Enrolling: this much of the speech needed was heard (0 to 1).
+    EnrollProgress(f32),
+    /// Enrollment is over: the voiceprint, or why there is none.
+    Enrolled(Result<Voiceprint, String>),
 }
 
 /// What started listening for an utterance.
@@ -84,6 +95,9 @@ pub struct Utterance {
     pub speech_before: bool,
     /// How long it was.
     pub secs: f32,
+    /// How much it sounds like the user's voiceprint (cosine); `None`:
+    /// no voiceprint yet, or the check failed.
+    pub voice: Option<f32>,
 }
 
 /// Listening for an utterance.
@@ -99,13 +113,32 @@ struct Capture {
     speech_before: bool,
 }
 
+/// Learning the user's voice.
+struct Enrolling {
+    /// Everything heard since it started.
+    audio: Vec<f32>,
+    voiced_frames: usize,
+    /// The progress last reported.
+    shown: f32,
+}
+
 enum Mode {
     Sleeping,
     Capture(Capture),
+    Enrolling(Enrolling),
 }
+
+/// [`Control::enroll`]: start.
+pub const ENROLL_START: u8 = 1;
+/// [`Control::enroll`]: cancel.
+pub const ENROLL_CANCEL: u8 = 2;
 
 /// Frames of voice activity kept (5 s).
 const VOICED_KEPT: usize = 250;
+/// Unvoiced frames that make a pause (0.6 s).
+const PAUSE_FRAMES: usize = 30;
+/// After a pause the spotter starts over this long before the talk.
+const ONSET_LEAD: f32 = 0.3;
 
 /// Shared between the async side and the thread.
 #[derive(Default)]
@@ -117,11 +150,22 @@ pub struct Control {
     pub device: Mutex<String>,
     /// Push-to-talk: listen now, no wake word (also while muted).
     pub listen_now: AtomicBool,
+    /// The user's voiceprint; `None`: not enrolled (nothing is checked).
+    pub voiceprint: Mutex<Option<Vec<f32>>>,
+    /// [`ENROLL_START`] / [`ENROLL_CANCEL`], taken by the thread.
+    pub enroll: AtomicU8,
 }
 
 impl Control {
     pub fn muted(&self) -> bool {
         self.muted_until_ms.load(Ordering::SeqCst) > vibe_client::jarvis::now_ms()
+    }
+
+    pub fn voiceprint(&self) -> Option<Vec<f32>> {
+        self.voiceprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn device(&self) -> String {
@@ -152,6 +196,8 @@ pub struct Listener {
     vad: Vad,
     /// The newest frames' voice activity, oldest first.
     voiced: std::collections::VecDeque<bool>,
+    /// Unvoiced frames in a row.
+    quiet_frames: usize,
     mode: Mode,
 }
 
@@ -177,6 +223,7 @@ impl Listener {
             state: EarsState::Starting,
             vad: Vad::default(),
             voiced: std::collections::VecDeque::with_capacity(VOICED_KEPT),
+            quiet_frames: 0,
             mode: Mode::Sleeping,
         })
     }
@@ -256,19 +303,56 @@ impl Listener {
         // Voice activity, frame by frame, with each frame's end position.
         let chunk_start = self.ring.end() - chunk.len() as u64;
         let mut frames = Vec::new();
-        let mut pos = chunk_start;
+        let mut pos = chunk_start - self.vad.pending() as u64;
         self.vad.feed(chunk, |v| {
             pos += FRAME as u64;
             frames.push((v, pos));
         });
-        for &(v, _) in &frames {
+        // Where speech starts again after a pause (the frame's start).
+        let mut onset = None;
+        for &(v, end) in &frames {
             if self.voiced.len() == VOICED_KEPT {
                 self.voiced.pop_front();
             }
             self.voiced.push_back(v);
+            if v && self.quiet_frames >= PAUSE_FRAMES && onset.is_none() {
+                onset = Some(end - FRAME as u64);
+            }
+            self.quiet_frames = if v { 0 } else { self.quiet_frames + 1 };
         }
-        // The spotter hears everything (its clock stays whole).
-        let spotted = self.wake.push(chunk);
+        // The spotter hears everything. When talk starts after a pause it
+        // starts over, a moment before the talk: every phrase is heard
+        // from the same clean state, however long the silence was and
+        // however the audio came in.
+        let spotted = match onset {
+            Some(at) => {
+                let first = self
+                    .wake
+                    .push(&chunk[..(at.saturating_sub(chunk_start) as usize).min(chunk.len())]);
+                self.wake.reset();
+                let from = at.saturating_sub(samples(ONSET_LEAD) as u64);
+                first.or(self.wake.push(&self.ring.since(from)))
+            }
+            None => self.wake.push(chunk),
+        };
+        match self.control.enroll.swap(0, Ordering::SeqCst) {
+            ENROLL_START => {
+                self.debug("enrolling: listening to the user's voice", "");
+                self.set_state(EarsState::Enrolling, "");
+                self.mode = Mode::Enrolling(Enrolling {
+                    audio: Vec::new(),
+                    voiced_frames: 0,
+                    shown: 0.0,
+                });
+            }
+            ENROLL_CANCEL if matches!(self.mode, Mode::Enrolling(_)) => {
+                self.debug("enrollment cancelled", "");
+                self.mode = Mode::Sleeping;
+                self.set_state(EarsState::Listening, "");
+                return;
+            }
+            _ => {}
+        }
         match &mut self.mode {
             Mode::Sleeping => {
                 if self.control.listen_now.swap(false, Ordering::SeqCst) {
@@ -296,6 +380,52 @@ impl Listener {
                 if done || len >= samples(self.cfg.max_utterance.as_secs_f32()) as u64 {
                     self.finish();
                 }
+            }
+            Mode::Enrolling(e) => {
+                e.audio.extend_from_slice(chunk);
+                e.voiced_frames += frames.iter().filter(|(v, _)| *v).count();
+                let need = samples(self.cfg.enroll_speech.as_secs_f32()).max(1);
+                let progress = (e.voiced_frames * FRAME) as f32 / need as f32;
+                if progress >= 1.0
+                    || e.audio.len() >= samples(self.cfg.enroll_timeout.as_secs_f32())
+                {
+                    self.enrolled();
+                } else if progress >= e.shown + 0.05 {
+                    e.shown = progress;
+                    self.emit(EarsEvent::EnrollProgress(progress));
+                }
+            }
+        }
+    }
+
+    /// Enough of the user's voice (or time's up): make the voiceprint.
+    fn enrolled(&mut self) {
+        let Mode::Enrolling(e) = std::mem::replace(&mut self.mode, Mode::Sleeping) else {
+            return;
+        };
+        self.set_state(EarsState::Listening, "");
+        let made = self
+            .engines
+            .voice()
+            .and_then(|check| super::enroll::make(&e.audio, check.as_ref()));
+        self.emit(EarsEvent::Enrolled(made));
+    }
+
+    /// How much `audio` sounds like the user (`None`: not enrolled).
+    fn voice_score(&self, audio: &[f32]) -> Option<f32> {
+        let print = self.control.voiceprint()?;
+        let check: Arc<dyn VoiceCheck> = match self.engines.voice() {
+            Ok(c) => c,
+            Err(e) => {
+                self.debug("the voice check can't run", &e);
+                return None;
+            }
+        };
+        match super::enroll::score(audio, &print, check.as_ref()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                self.debug("the voice check failed", &e);
+                None
             }
         }
     }
@@ -368,13 +498,16 @@ impl Listener {
             return;
         }
         let heard = c.stt.finish();
-        let secs = self.ring.end().saturating_sub(c.start) as f32 / vibe_voice::SAMPLE_RATE as f32;
+        let audio = self.ring.since(c.start);
+        let secs = audio.len() as f32 / vibe_voice::SAMPLE_RATE as f32;
+        let voice = self.voice_score(&audio);
         self.emit(EarsEvent::Heard(Utterance {
             trigger: c.trigger,
             text: heard.text,
             confidence: heard.confidence,
             speech_before: c.speech_before,
             secs,
+            voice,
         }));
     }
 }

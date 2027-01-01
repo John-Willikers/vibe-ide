@@ -15,14 +15,15 @@ mod common;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use common::*;
 use vibe_client::jarvis::{DebugKind, EarsState, Who};
 use vibe_jarvis::app::Jarvis;
 use vibe_jarvis::ears::EarsSetup;
-use vibe_jarvis::ears::engines::SherpaEngines;
+use vibe_jarvis::ears::engines::{Engines, SherpaEngines};
+use vibe_jarvis::ears::enroll::{self, Voiceprint};
 use vibe_jarvis::ears::listener::ListenerConfig;
 use vibe_voice::{AudioSink, AudioSource, SourceHandle, VoiceError};
 
@@ -125,18 +126,48 @@ struct Rig {
     mic: ScriptedMic,
 }
 
+/// The user's voiceprint from the enrollment clips (made once).
+fn voiceprint() -> Voiceprint {
+    static PRINT: OnceLock<Voiceprint> = OnceLock::new();
+    PRINT
+        .get_or_init(|| {
+            let engines = SherpaEngines::default();
+            engines.prepare(&mut |_| {}).unwrap();
+            let audio: Vec<f32> = (1..=6)
+                .flat_map(|i| {
+                    let mut c = clip(&format!("enroll-{i}"));
+                    c.extend(vec![0.0; 8000]);
+                    c
+                })
+                .collect();
+            enroll::make(&audio, engines.voice().unwrap().as_ref()).unwrap()
+        })
+        .clone()
+}
+
+/// The app with the ears on the scripted microphone, the user enrolled.
 async fn rig() -> Rig {
+    rig_with(true).await
+}
+
+async fn rig_with(enrolled: bool) -> Rig {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
+    let print_path = tmp.path().join("voiceprint.json");
+    if enrolled {
+        voiceprint().save(&print_path).unwrap();
+    }
     let mic = ScriptedMic::default();
     let mut cfg = app_config(tmp.path(), vec![]);
     let m = mic.clone();
     cfg.ears = Some(EarsSetup {
         settings_path: None,
+        voiceprint_path: Some(print_path),
         mic: Arc::new(move |_device: &str| Box::new(Source(m.clone())) as Box<dyn AudioSource>),
         engines: Arc::new(SherpaEngines::default()),
         listener: ListenerConfig {
             mic_retry: Duration::from_millis(100),
+            enroll_speech: Duration::from_secs(15),
             ..ListenerConfig::default()
         },
     });
@@ -298,4 +329,60 @@ async fn push_to_talk_listens_without_the_wake_word_even_when_muted() {
     // Nobody talks after the hotkey: back to sleep.
     r.jarvis.listen_now();
     r.wait_log("nobody talked").await;
+}
+
+#[tokio::test]
+async fn enrolled_only_the_users_voice_is_answered() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig_with(false).await;
+    // Not enrolled yet: wakes go through, unchecked.
+    r.mic.say("her-hey-running");
+    r.wait_log("accepted: no voiceprint").await;
+    r.wait_idle().await;
+    // Enroll: the user reads the lines.
+    r.jarvis.enroll();
+    assert_eq!(
+        r.jarvis.hub.status().ears.enroll_lines.len(),
+        enroll::LINES.len()
+    );
+    for i in 1..=6 {
+        r.mic.say(&format!("enroll-{i}"));
+    }
+    r.wait_said(Who::Notice, "Got your voice").await;
+    let ears = r.jarvis.hub.status().ears;
+    assert!(ears.enrolled && ears.enroll_lines.is_empty());
+    assert!(r._tmp.path().join("voiceprint.json").is_file());
+    r.wait_idle().await;
+    let answers = |r: &Rig| {
+        r.conv()
+            .iter()
+            .filter(|(w, t)| *w == Who::Jarvis && t.contains("You asked"))
+            .count()
+    };
+    let before = answers(&r);
+    // Someone else in the room: woken, checked, dropped and logged.
+    r.mic.say("her-hey-running");
+    r.wait_log("ignored: another voice").await;
+    r.wait_idle().await;
+    // The TV (another man's voice): the spotter may not even wake on it;
+    // when it does, the voice check drops it. Either way: nothing.
+    let log_before = r.ears_log().len();
+    r.mic.say("tv-hey-running");
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let tv: Vec<String> = r.ears_log()[log_before..].to_vec();
+    assert!(!tv.iter().any(|l| l.starts_with("accepted")), "{tv:#?}");
+    if tv.iter().any(|l| l.starts_with("heard")) {
+        assert!(
+            tv.iter().any(|l| l.contains("ignored: another voice")),
+            "{tv:#?}"
+        );
+    }
+    assert_eq!(answers(&r), before);
+    // The user: answered.
+    r.mic.say("me-hey-running");
+    r.wait_log("accepted: the user's voice").await;
+    r.wait("an answer", || answers(&r) == before + 1).await;
 }

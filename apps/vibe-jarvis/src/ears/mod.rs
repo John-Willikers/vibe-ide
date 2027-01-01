@@ -11,6 +11,7 @@
 //! status ([`EarsView`]).
 
 pub mod engines;
+pub mod enroll;
 pub mod hotkey;
 pub mod listener;
 pub mod phrases;
@@ -33,6 +34,8 @@ use listener::{Control, EarsEvent, Listener, ListenerConfig, MicFn, Trigger, Utt
 pub struct EarsSetup {
     /// Where the ears' settings are kept (`jarvis.json`); `None`: not kept.
     pub settings_path: Option<PathBuf>,
+    /// Where the user's voiceprint is kept; `None`: not kept (tests).
+    pub voiceprint_path: Option<PathBuf>,
     /// The microphone.
     pub mic: MicFn,
     pub engines: Arc<dyn Engines>,
@@ -54,6 +57,7 @@ impl EarsSetup {
     pub fn real(settings_path: Option<PathBuf>) -> Self {
         Self {
             settings_path,
+            voiceprint_path: Some(enroll::default_path()),
             mic: Arc::new(|device: &str| {
                 let device = (!device.is_empty()).then(|| device.to_string());
                 Box::new(vibe_voice::CpalSource::new(device)) as Box<dyn vibe_voice::AudioSource>
@@ -81,6 +85,11 @@ impl Ears {
             .unwrap_or_default();
         let control = Arc::new(Control::default());
         *control.device.lock().unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
+        let print = setup
+            .voiceprint_path
+            .as_deref()
+            .and_then(enroll::Voiceprint::load);
+        *control.voiceprint.lock().unwrap_or_else(|e| e.into_inner()) = print.map(|p| p.embedding);
         Arc::new(Self {
             setup,
             control,
@@ -138,7 +147,11 @@ pub fn describe(u: &Utterance) -> String {
         || "confidence unknown".to_string(),
         |c| format!("confidence {c:.2}"),
     );
-    let mut d = format!("{how}, {:.1} s, {conf}", u.secs);
+    let voice = u.voice.map_or_else(
+        || "voice not checked".to_string(),
+        |v| format!("voice {v:.2}"),
+    );
+    let mut d = format!("{how}, {:.1} s, {conf}, {voice}", u.secs);
     if u.speech_before {
         d.push_str(", someone was talking just before the wake word");
     }
@@ -169,6 +182,9 @@ impl Jarvis {
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
+        self.hub.update_status(|s| {
+            s.ears.enrolled = ears.control.voiceprint().is_some();
+        });
         if let Err(why) = prepared {
             self.hub
                 .debug(DebugKind::Ears, "the ears can't start", &why);
@@ -218,6 +234,11 @@ impl Jarvis {
                 EarsEvent::State(state, detail) => self.set_ears_state(state, &detail),
                 EarsEvent::Debug(text, detail) => self.hub.debug(DebugKind::Ears, &text, &detail),
                 EarsEvent::Heard(u) => self.heard(u),
+                EarsEvent::EnrollProgress(p) => {
+                    self.hub
+                        .update_status(|s| s.ears.enroll_progress = p.min(1.0));
+                }
+                EarsEvent::Enrolled(made) => self.enrolled(made),
             }
         }
     }
@@ -230,6 +251,33 @@ impl Jarvis {
             &format!("heard: \"{}\"", u.text),
             &describe(&u),
         );
+        // Only the user: other voices (someone in the room, the TV) are
+        // dropped. The hotkey is the user's own hand: no check.
+        let threshold = self
+            .ears
+            .as_ref()
+            .map_or(0.5, |e| e.settings().voice_threshold);
+        match (u.trigger, u.voice) {
+            (Trigger::Hotkey, _) => {}
+            (_, Some(v)) if v < threshold => {
+                self.hub.debug(
+                    DebugKind::Ears,
+                    &format!("ignored: another voice ({v:.2} < {threshold:.2})"),
+                    &u.text,
+                );
+                return;
+            }
+            (_, Some(v)) => self.hub.debug(
+                DebugKind::Ears,
+                &format!("accepted: the user's voice ({v:.2})"),
+                "",
+            ),
+            (_, None) => self.hub.debug(
+                DebugKind::Ears,
+                "accepted: no voiceprint to check against yet",
+                "teach me the user's voice (the tray's \"Teach Jarvis my voice\")",
+            ),
+        }
         if text.is_empty() {
             // Just the wake word: he's listening.
             self.hub.jarvis_said("Yes, boss?");
@@ -252,10 +300,92 @@ impl Jarvis {
             Request::SetEars { settings } => self.set_ears(settings),
             Request::Mute { minutes } => self.mute(minutes),
             Request::Listen => self.listen_now(),
-            other => log::info!(
-                "ears: {other:?} isn't handled yet ({})",
-                ears.settings().hotkey
-            ),
+            Request::Enroll => self.enroll(),
+            Request::CancelEnroll => {
+                ears.control
+                    .enroll
+                    .store(listener::ENROLL_CANCEL, Ordering::SeqCst);
+                self.hub.update_status(|s| {
+                    s.ears.enroll_lines.clear();
+                    s.ears.enroll_progress = 0.0;
+                });
+            }
+            other => log::info!("ears: {other:?}"),
+        }
+    }
+
+    /// Start learning the user's voice: the lines to read go to the
+    /// panel (shown), and he listens for about 30 seconds of speech.
+    pub fn enroll(&self) {
+        let Some(ears) = &self.ears else {
+            self.hub.notice("I've got no ears in this build, boss.");
+            return;
+        };
+        let state = self.hub.status().ears.state;
+        if !matches!(
+            state,
+            EarsState::Listening | EarsState::Hearing | EarsState::Enrolling
+        ) {
+            self.hub.notice(
+                "I can't learn your voice right now, boss: my ears aren't working (see my \
+                 panel's Ears tab).",
+            );
+            return;
+        }
+        self.hub.update_status(|s| {
+            s.ears.enroll_lines = enroll::LINES.iter().map(|l| l.to_string()).collect();
+            s.ears.enroll_progress = 0.0;
+        });
+        ears.control
+            .enroll
+            .store(listener::ENROLL_START, Ordering::SeqCst);
+        self.hub.show_panel();
+        self.hub.notice(
+            "Read the lines in my panel out loud, boss, in your normal voice. I'll say when \
+             I've got you.",
+        );
+    }
+
+    /// Enrollment is over.
+    fn enrolled(&self, made: Result<enroll::Voiceprint, String>) {
+        let Some(ears) = &self.ears else {
+            return;
+        };
+        self.hub.update_status(|s| {
+            s.ears.enroll_lines.clear();
+            s.ears.enroll_progress = 0.0;
+        });
+        match made {
+            Ok(print) => {
+                if let Some(path) = &ears.setup.voiceprint_path
+                    && let Err(e) = print.save(path)
+                {
+                    log::warn!("saving {}: {e}", path.display());
+                }
+                self.hub.debug(
+                    DebugKind::Ears,
+                    &format!(
+                        "enrolled the user's voice ({:.0} s of speech)",
+                        print.seconds
+                    ),
+                    "",
+                );
+                *ears
+                    .control
+                    .voiceprint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(print.embedding);
+                self.hub.update_status(|s| s.ears.enrolled = true);
+                self.hub
+                    .notice("Got your voice, boss. From now on I only answer you.");
+            }
+            Err(why) => {
+                self.hub.debug(DebugKind::Ears, "enrollment failed", &why);
+                self.hub.notice(&format!(
+                    "I couldn't learn your voice, boss ({why}). Try again from the tray when \
+                     it's quiet."
+                ));
+            }
         }
     }
 

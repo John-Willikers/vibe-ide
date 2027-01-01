@@ -38,6 +38,7 @@ const ID_QUIT: usize = 15;
 const ID_STOP: usize = 16;
 const ID_VOICE_NOTE: usize = 17;
 const ID_LISTEN: usize = 18;
+const ID_ENROLL: usize = 19;
 /// The push-to-talk hotkey's id (`RegisterHotKey`).
 const HOTKEY_ID: i32 = 1;
 const ID_EDIT: usize = 100;
@@ -488,6 +489,7 @@ fn show_menu(hwnd: HWND) {
             ID_STOP,
             "Stop talking",
         );
+        item(MF_STRING, ID_ENROLL, "Teach Jarvis my voice…");
         if voice == VoiceState::Broken {
             let why = if voice_detail.trim().is_empty() {
                 "Can't talk: answers are notifications".to_string()
@@ -532,6 +534,7 @@ fn show_menu(hwnd: HWND) {
             ID_RECHECK => send(Command::RecheckClaude),
             ID_STOP => send(Command::StopSpeaking),
             ID_LISTEN => send(Command::Listen),
+            ID_ENROLL => send(Command::Enroll),
             ID_AUTOSTART => {
                 if let Err(e) = crate::autostart::set_enabled(&exe, !autostart) {
                     log::warn!("start with Windows: {e}");

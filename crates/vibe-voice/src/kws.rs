@@ -308,6 +308,12 @@ struct JsonHit {
 }
 
 impl KwsStream {
+    /// Starts over (in a pause: whatever was half heard is dropped).
+    pub fn reset(&mut self) {
+        // SAFETY: valid spotter and stream.
+        unsafe { (self.inner.api.reset)(self.inner.ptr, self.ptr) }
+    }
+
     /// Feeds 16 kHz mono `samples`; the keyword heard, if one was. After a
     /// hit the stream is reset (its clock starts again).
     pub fn push(&mut self, samples: &[f32]) -> Option<Hit> {

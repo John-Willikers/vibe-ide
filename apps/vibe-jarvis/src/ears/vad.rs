@@ -28,6 +28,11 @@ impl Default for Vad {
 }
 
 impl Vad {
+    /// Samples waiting for the rest of their frame.
+    pub fn pending(&self) -> usize {
+        self.partial.len()
+    }
+
     /// Feed audio; `on_frame(voiced)` for each whole 20 ms frame.
     pub fn feed(&mut self, samples: &[f32], mut on_frame: impl FnMut(bool)) {
         for &s in samples {

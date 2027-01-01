@@ -24,6 +24,8 @@ pub enum Command {
     StopSpeaking,
     /// Push-to-talk: listen now, without the wake word.
     Listen,
+    /// Learn the user's voice (the lines to read show in the panel).
+    Enroll,
     Quit,
 }
 
