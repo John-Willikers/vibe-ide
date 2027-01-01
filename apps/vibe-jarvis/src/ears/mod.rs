@@ -89,6 +89,7 @@ impl Ears {
             .unwrap_or_default();
         let control = Arc::new(Control::default());
         *control.device.lock().unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
+        control.set_voice_threshold(settings.voice_threshold);
         let print = setup
             .voiceprint_path
             .as_deref()
@@ -266,6 +267,15 @@ impl Jarvis {
                 }
                 EarsEvent::Enrolled(made) => self.enrolled(made),
                 EarsEvent::FollowUp(open) => self.hub.update_status(|s| s.ears.follow_up = open),
+                EarsEvent::Barge { phrase, .. } => {
+                    // Cut him off at once; "hold up" / "Jarvis, stop" then
+                    // listen for what the user wants (a wake phrase is
+                    // already being heard).
+                    self.hub.stop_speaking();
+                    if !phrase.wakes() {
+                        self.follow_up();
+                    }
+                }
             }
         }
     }
@@ -303,6 +313,18 @@ impl Jarvis {
             ),
         }
         let (text, vocative) = phrases::strip_wake(&u.text);
+        // About him ("I told Jarvis to go quiet"): never a command.
+        let rules = addressee::rules(&text, vocative, u.trigger, u.speech_before);
+        if rules == Some(addressee::Verdict::AboutMe) {
+            log("talking to me? about me, by the rules", "");
+            log("ignored: talking about me, not to me", &text);
+            return;
+        }
+        // Dismissed, muted, stopped: at once, no questions asked.
+        if let Some(c) = phrases::command(&text) {
+            self.obey(c, &text);
+            return;
+        }
         if text.is_empty() {
             if matches!(u.trigger, Trigger::Wake(_)) {
                 // Just the wake word: he's listening.
@@ -326,7 +348,7 @@ impl Jarvis {
             return;
         }
         // Talking to him, or about him?
-        let verdict = match addressee::rules(&text, vocative, u.trigger, u.speech_before) {
+        let verdict = match rules {
             Some(v) => {
                 log(&format!("talking to me? {}, by the rules", v.label()), "");
                 v
@@ -403,6 +425,47 @@ impl Jarvis {
         let secs = ears.settings().follow_up_secs.clamp(1, 60);
         ears.control
             .request_follow_up(std::time::Duration::from_secs(u64::from(secs)));
+    }
+
+    /// What the user told him to do with himself.
+    fn obey(&self, c: phrases::Command, text: &str) {
+        use phrases::Command;
+        let Some(ears) = &self.ears else {
+            return;
+        };
+        self.hub
+            .debug(DebugKind::Ears, &format!("command: {c:?}"), text);
+        match c {
+            Command::Dismiss => {
+                // Stop at once, drop the question, say nothing.
+                self.hub.stop_speaking();
+                ears.control.cancel_follow_up();
+            }
+            Command::Stop => {
+                self.hub.stop_speaking();
+                self.follow_up();
+            }
+            Command::Quiet(minutes) => {
+                self.hub.stop_speaking();
+                ears.control.cancel_follow_up();
+                self.mute(minutes);
+                let until = self.hub.status().ears.muted_until_ms;
+                let hotkey = hotkey_spec(&ears.settings());
+                let key = if hotkey.is_empty() {
+                    "the tray's Listen now".to_string()
+                } else {
+                    hotkey
+                };
+                self.hub.jarvis_said(&format!(
+                    "Going quiet till {}, boss. {key} still gets me.",
+                    crate::context::clock(until)
+                ));
+            }
+            Command::Unmute => {
+                self.mute(0);
+                self.hub.jarvis_said("I'm all ears, boss.");
+            }
+        }
     }
 
     /// He didn't get it: "Say again?" (and he listens for the answer).
@@ -544,6 +607,7 @@ impl Jarvis {
             .device
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
+        ears.control.set_voice_threshold(settings.voice_threshold);
         *ears.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
         if let Some(path) = &ears.setup.settings_path {
             let mut s = crate::settings::JarvisSettings::load_from(path);

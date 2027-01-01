@@ -52,6 +52,225 @@ pub fn capitalize(text: &str) -> String {
     }
 }
 
+/// What the user told him to do with himself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// "Fuck off", "never mind": stop at once, drop the question.
+    Dismiss,
+    /// "Hold up", "stop": stop talking, and listen.
+    Stop,
+    /// "Go quiet for an hour": mute the wake word for this many minutes.
+    Quiet(u32),
+    /// "You can listen again": unmute.
+    Unmute,
+}
+
+/// How long "go quiet" lasts without a duration.
+pub const DEFAULT_QUIET_MINUTES: u32 = 60;
+/// Longest quiet (a day).
+pub const MAX_QUIET_MINUTES: u32 = 24 * 60;
+
+const DISMISS: [&[&str]; 11] = [
+    &["fuck", "off"],
+    &["never", "mind"],
+    &["nevermind"],
+    &["forget", "it"],
+    &["piss", "off"],
+    &["go", "away"],
+    &["cancel", "that"],
+    &["scratch", "that"],
+    &["nothing"],
+    &["not", "you"],
+    &["wasn't", "talking", "to", "you"],
+];
+
+const STOP: [&[&str]; 10] = [
+    &["stop"],
+    &["stop", "talking"],
+    &["hold", "up"],
+    &["hold", "on"],
+    &["wait"],
+    &["shush"],
+    &["shut", "up"],
+    &["be", "quiet"],
+    &["enough"],
+    &["that's", "enough"],
+];
+
+/// Muting phrases (a duration may follow: "for an hour").
+const QUIET: [&[&str]; 12] = [
+    &["go", "quiet"],
+    &["be", "quiet", "for"],
+    &["stay", "quiet"],
+    &["keep", "quiet"],
+    &["quiet", "for"],
+    &["shut", "up", "for"],
+    &["mute"],
+    &["stop", "listening"],
+    &["don't", "listen"],
+    &["leave", "me", "alone"],
+    &["go", "to", "sleep"],
+    &["take", "a", "break"],
+];
+
+const UNMUTE: [&[&str]; 7] = [
+    &["unmute"],
+    &["you", "can", "listen", "again"],
+    &["listen", "again"],
+    &["start", "listening"],
+    &["wake", "up"],
+    &["i'm", "back"],
+    &["come", "back"],
+];
+
+/// Where `phrase` starts in `w`, if it is there.
+fn find(w: &[String], phrase: &[&str]) -> Option<usize> {
+    (0..=w.len().checked_sub(phrase.len())?)
+        .find(|&i| phrase.iter().enumerate().all(|(k, p)| w[i + k] == *p))
+}
+
+/// `w` is little more than `phrase` (at most `slack` other words: "oh
+/// never mind", "just stop").
+fn is(w: &[String], phrase: &[&str], slack: usize) -> bool {
+    find(w, phrase).is_some() && w.len() <= phrase.len() + slack
+}
+
+/// What `text` tells him to do with himself, if anything.
+pub fn command(text: &str) -> Option<Command> {
+    // Politeness and fillers don't change what it means.
+    let w: Vec<String> = words(text)
+        .into_iter()
+        .filter(|x| {
+            !matches!(
+                x.as_str(),
+                "please"
+                    | "jarvis"
+                    | "just"
+                    | "now"
+                    | "ok"
+                    | "okay"
+                    | "oh"
+                    | "uh"
+                    | "um"
+                    | "hey"
+                    | "yo"
+                    | "so"
+                    | "alright"
+                    | "right"
+            )
+        })
+        .collect();
+    if w.is_empty() {
+        return None;
+    }
+    for q in QUIET {
+        // At the front ("go quiet for an hour", "can you go quiet"), not
+        // inside another sentence ("the kids won't go to sleep").
+        if let Some(i) = find(&w, q).filter(|i| *i <= 2) {
+            let rest = &w[i + q.len()..];
+            let rest = rest.strip_prefix(&["for".to_string()]).unwrap_or(rest);
+            let minutes = minutes_of(rest).unwrap_or(DEFAULT_QUIET_MINUTES);
+            return Some(Command::Quiet(minutes.clamp(1, MAX_QUIET_MINUTES)));
+        }
+    }
+    if UNMUTE.iter().any(|p| is(&w, p, 2)) {
+        return Some(Command::Unmute);
+    }
+    if DISMISS.iter().any(|p| is(&w, p, 2)) {
+        return Some(Command::Dismiss);
+    }
+    if STOP.iter().any(|p| is(&w, p, 1)) {
+        return Some(Command::Stop);
+    }
+    None
+}
+
+/// A number word's value ("twenty" 20, "5" 5).
+fn number(word: &str) -> Option<u32> {
+    if let Ok(n) = word.parse() {
+        return Some(n);
+    }
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    if let Some(i) = ONES.iter().position(|x| *x == word) {
+        return Some(i as u32);
+    }
+    TENS.iter()
+        .position(|x| *x == word)
+        .map(|i| (i as u32 + 2) * 10)
+}
+
+/// Minutes in a spoken duration ("an hour", "twenty five minutes", "half
+/// an hour", "an hour and a half", "a bit", "2 hours").
+pub fn minutes_of(w: &[String]) -> Option<u32> {
+    let w: Vec<&str> = w.iter().map(String::as_str).collect();
+    let has = |x: &str| w.contains(&x);
+    if has("half") && (has("hour") || has("hours")) {
+        // "half an hour" / "an hour and a half" / "two and a half hours".
+        let whole = w
+            .iter()
+            .take_while(|x| **x != "and" && **x != "half")
+            .find_map(|x| number(x))
+            .unwrap_or(if w.first() == Some(&"half") { 0 } else { 1 });
+        return Some(whole * 60 + 30);
+    }
+    if has("bit") || has("while") {
+        return Some(30);
+    }
+    if has("day") || has("night") || has("today") || has("tonight") {
+        return Some(8 * 60);
+    }
+    // A number, maybe two words ("twenty five"); "a"/"an" is one.
+    let mut n: Option<u32> = None;
+    let mut unit = None;
+    for x in &w {
+        match *x {
+            "a" | "an" if n.is_none() => n = Some(1),
+            "few" | "couple" => n = Some(if *x == "few" { 3 } else { 2 }),
+            "minute" | "minutes" | "min" | "mins" => {
+                unit = Some(1);
+                break;
+            }
+            "hour" | "hours" | "hr" | "hrs" => {
+                unit = Some(60);
+                break;
+            }
+            other => {
+                if let Some(v) = number(other) {
+                    n = Some(match n {
+                        Some(t) if t >= 20 && t % 10 == 0 && v < 10 => t + v,
+                        _ => v,
+                    });
+                }
+            }
+        }
+    }
+    Some(n? * unit?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +292,44 @@ mod tests {
         );
         assert_eq!(strip_wake("Jarvis, stop."), ("Stop.".into(), true));
         assert_eq!(words("Yeah, do THAT!"), ["yeah", "do", "that"]);
+    }
+
+    #[test]
+    fn commands() {
+        use Command::*;
+        assert_eq!(command("Fuck off"), Some(Dismiss));
+        assert_eq!(command("Oh never mind"), Some(Dismiss));
+        assert_eq!(command("Nevermind"), Some(Dismiss));
+        assert_eq!(command("Hold up"), Some(Stop));
+        assert_eq!(command("Jarvis stop"), Some(Stop));
+        assert_eq!(command("Be quiet"), Some(Stop));
+        assert_eq!(command("Go quiet for an hour"), Some(Quiet(60)));
+        assert_eq!(command("Go quiet"), Some(Quiet(DEFAULT_QUIET_MINUTES)));
+        assert_eq!(command("Be quiet for twenty five minutes"), Some(Quiet(25)));
+        assert_eq!(command("Shut up for 2 hours"), Some(Quiet(120)));
+        assert_eq!(command("Stay quiet for half an hour"), Some(Quiet(30)));
+        assert_eq!(command("Go quiet for an hour and a half"), Some(Quiet(90)));
+        assert_eq!(command("Mute for a bit"), Some(Quiet(30)));
+        assert_eq!(command("Can you go quiet for ten minutes"), Some(Quiet(10)));
+        assert_eq!(
+            command("Go quiet for the rest of the day"),
+            Some(Quiet(480))
+        );
+        assert_eq!(
+            command("Stop listening for a couple of hours"),
+            Some(Quiet(120))
+        );
+        assert_eq!(command("You can listen again"), Some(Unmute));
+        assert_eq!(command("Wake up"), Some(Unmute));
+        // Not commands.
+        assert_eq!(command("What's running"), None);
+        assert_eq!(command("The kids won't go to sleep"), None);
+        assert_eq!(command("Stop the build on the server"), None);
+        assert_eq!(command("Never mind the tests, merge it"), None);
+        assert_eq!(command(""), None);
+        assert_eq!(minutes_of(&words("forty minutes")), Some(40));
+        assert_eq!(minutes_of(&words("an hour")), Some(60));
+        assert_eq!(minutes_of(&words("a few minutes")), Some(3));
+        assert_eq!(minutes_of(&words("banana")), None);
     }
 }

@@ -242,6 +242,7 @@ impl Jarvis {
             Command::StopSpeaking => self.stop_speaking(),
             Command::Listen => self.listen_now(),
             Command::Enroll => self.enroll(),
+            Command::Mute(minutes) => self.mute(minutes),
             Command::Quit => {}
         }
     }

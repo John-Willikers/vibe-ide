@@ -53,6 +53,7 @@ say me-said-hey-jarvis $ME "So then I said hey Jarvis, what's running, and he ju
 
 # Dismissals and barge-in.
 say me-hold-up $ME "Hold up."
+say me-hey-never-mind $ME "Hey Jarvis, never mind."
 say me-go-quiet $ME "Hey Jarvis, go quiet for an hour."
 say me-yeah $ME "Yeah, do that."
 

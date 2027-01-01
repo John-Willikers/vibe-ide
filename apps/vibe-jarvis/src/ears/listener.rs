@@ -3,7 +3,7 @@
 //! wake. It only hears and reports ([`EarsEvent`]); what to do about it is
 //! decided on the async side ([`super`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,11 @@ pub type SpeakingFn = Arc<dyn Fn() -> bool + Send + Sync>;
 /// A follow-up window waits this long for him to start talking (the
 /// question he asked); then it opens anyway.
 const SPEECH_GRACE: Duration = Duration::from_millis(500);
+
+/// Barge-in's voice threshold, as a share of the usual one.
+const BARGE_FACTOR: f32 = 0.8;
+/// Audio checked for a barge-in's voice.
+const BARGE_SECS: f32 = 1.5;
 
 /// Timings.
 #[derive(Debug, Clone)]
@@ -77,6 +82,9 @@ pub enum EarsEvent {
     Heard(Utterance),
     /// The follow-up window opened (true) or closed (false).
     FollowUp(bool),
+    /// Barge-in: the user said `phrase` while he talked (their voice, by
+    /// `voice`): stop talking. A wake phrase is followed by an utterance.
+    Barge { phrase: Phrase, voice: Option<f32> },
     /// Enrolling: this much of the speech needed was heard (0 to 1).
     EnrollProgress(f32),
     /// Enrollment is over: the voiceprint, or why there is none.
@@ -184,11 +192,24 @@ pub struct Control {
     /// He asked something: once he's done talking, listen for the
     /// answer without the wake word.
     pub follow_up: Mutex<Option<FollowUpRequest>>,
+    /// `f32` bits of [`vibe_client::jarvis::EarsSettings::voice_threshold`]
+    /// (barge-in checks the voice here, on a short clip).
+    pub voice_threshold: AtomicU32,
 }
 
 impl Control {
     pub fn muted(&self) -> bool {
         self.muted_until_ms.load(Ordering::SeqCst) > vibe_client::jarvis::now_ms()
+    }
+
+    pub fn set_voice_threshold(&self, t: f32) {
+        self.voice_threshold.store(t.to_bits(), Ordering::SeqCst);
+    }
+
+    /// Barge-in's voice threshold: a bit under the usual one (a "hold up"
+    /// is short, its score noisier).
+    fn barge_threshold(&self) -> f32 {
+        f32::from_bits(self.voice_threshold.load(Ordering::SeqCst)) * BARGE_FACTOR
     }
 
     /// Listen for an answer for `open_for` once he's done talking.
@@ -537,6 +558,10 @@ impl Listener {
 
     /// A phrase was spotted while sleeping.
     fn spotted(&mut self, phrase: Phrase) {
+        if (self.speaking)() {
+            self.barge(phrase);
+            return;
+        }
         if !phrase.wakes() {
             return;
         }
@@ -568,6 +593,36 @@ impl Listener {
         );
         let start = self.ring.back(self.cfg.pre_roll.as_secs_f32());
         self.capture(Trigger::Wake(phrase), start, true, speech_before);
+    }
+
+    /// A phrase while he talks: the user cuts in ("hold up", "Jarvis,
+    /// stop", or the wake word). Only the user's voice stops him.
+    fn barge(&mut self, phrase: Phrase) {
+        let clip = self.ring.since(self.ring.back(BARGE_SECS));
+        let voice = self.voice_score(&clip);
+        let threshold = self.control.barge_threshold();
+        if let Some(v) = voice
+            && v < threshold
+        {
+            self.debug(
+                &format!(
+                    "barge-in ignored: \"{}\" in another voice ({v:.2} < {threshold:.2})",
+                    phrase.text()
+                ),
+                "",
+            );
+            return;
+        }
+        let score = voice.map_or_else(|| "not checked".to_string(), |v| format!("{v:.2}"));
+        self.debug(
+            &format!("barge-in: \"{}\" (voice {score})", phrase.text()),
+            "",
+        );
+        self.emit(EarsEvent::Barge { phrase, voice });
+        if phrase.wakes() && !self.control.muted() {
+            let start = self.ring.back(self.cfg.pre_roll.as_secs_f32());
+            self.capture(Trigger::Wake(phrase), start, true, false);
+        }
     }
 
     /// Start hearing an utterance from `start` (ring position).

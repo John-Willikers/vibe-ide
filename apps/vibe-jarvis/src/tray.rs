@@ -26,6 +26,8 @@ pub enum Command {
     Listen,
     /// Learn the user's voice (the lines to read show in the panel).
     Enroll,
+    /// Mute the wake word for this many minutes (0: unmute).
+    Mute(u32),
     Quit,
 }
 

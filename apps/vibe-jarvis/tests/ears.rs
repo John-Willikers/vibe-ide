@@ -26,6 +26,11 @@ use vibe_jarvis::ears::addressee::CheckConfig;
 use vibe_jarvis::ears::engines::{Engines, SherpaEngines};
 use vibe_jarvis::ears::enroll::{self, Voiceprint};
 use vibe_jarvis::ears::listener::ListenerConfig;
+use vibe_jarvis::voice::VoiceSetup;
+use vibe_jarvis::voice::engine::{
+    LOCAL_ENGINE, PcmSink, Registry, SpeakOptions, TtsEngine, TtsError, VoiceChoice,
+};
+use vibe_jarvis::voice::output::{AudioOut, Playback};
 use vibe_voice::{AudioSink, AudioSource, SourceHandle, VoiceError};
 
 /// A fixture clip's samples (16 kHz mono s16).
@@ -146,12 +151,75 @@ fn voiceprint() -> Voiceprint {
         .clone()
 }
 
+/// A voice that talks until stopped: every utterance plays for 20 s.
+struct SlowEngine;
+
+impl TtsEngine for SlowEngine {
+    fn id(&self) -> &str {
+        LOCAL_ENGINE
+    }
+    fn label(&self) -> String {
+        "Slow".into()
+    }
+    fn voices(&self) -> Vec<VoiceChoice> {
+        Vec::new()
+    }
+    fn check(&self) -> Result<(), TtsError> {
+        Ok(())
+    }
+    fn synthesize(
+        &self,
+        _text: &str,
+        _o: &SpeakOptions,
+        sink: PcmSink<'_>,
+    ) -> Result<(), TtsError> {
+        if sink(&[0.1; 240], 24_000) {
+            Ok(())
+        } else {
+            Err(TtsError::Stopped)
+        }
+    }
+}
+
+struct SlowOut;
+
+struct SlowPlayback;
+
+impl Playback for SlowPlayback {
+    fn write(&mut self, _samples: &[f32], _rate: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn drain(&mut self, stop: &AtomicBool) -> Result<(), String> {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+    fn clear(&mut self) {}
+}
+
+impl AudioOut for SlowOut {
+    fn devices(&self) -> Vec<String> {
+        vec!["Headphones".into()]
+    }
+    fn open(&self, _device: &str) -> Result<Box<dyn Playback>, String> {
+        Ok(Box::new(SlowPlayback))
+    }
+}
+
 /// The app with the ears on the scripted microphone, the user enrolled.
 async fn rig() -> Rig {
     rig_with(true).await
 }
 
 async fn rig_with(enrolled: bool) -> Rig {
+    rig_full(enrolled, false).await
+}
+
+/// `talking`: with a voice that talks (20 s per line, until stopped)
+/// instead of toasts.
+async fn rig_full(enrolled: bool, talking: bool) -> Rig {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let print_path = tmp.path().join("voiceprint.json");
@@ -177,6 +245,18 @@ async fn rig_with(enrolled: bool) -> Rig {
             ..ListenerConfig::default()
         },
     });
+    if talking {
+        cfg.voice = Some(VoiceSetup {
+            settings_path: None,
+            registry: Arc::new(|| {
+                let mut r = Registry::new();
+                r.register_engine(Arc::new(SlowEngine));
+                r
+            }),
+            out: Arc::new(SlowOut),
+            kokoro: None,
+        });
+    }
     let ui = Arc::new(RecordingUi::default());
     let jarvis = Jarvis::start(cfg, ui).await.unwrap();
     wait_for("the ears to listen", || {
@@ -485,4 +565,79 @@ async fn after_a_question_he_listens_for_the_answer_without_the_wake_word() {
     r.mic.say("me-hey");
     r.wait_said(Who::Jarvis, "Yes, boss?").await;
     r.wait_log("follow-up: nobody answered").await;
+}
+
+#[tokio::test]
+async fn hold_up_stops_him_mid_sentence_and_he_listens() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig_full(true, true).await;
+    let speaking = |r: &Rig| r.jarvis.hub.is_speaking();
+    // A long brief is playing.
+    r.jarvis
+        .hub
+        .notice("Here is a very long brief about everything, boss.");
+    r.wait("him talking", || speaking(&r)).await;
+    // "Hold up": he stops at once and listens for what's next.
+    r.mic.say("me-hold-up");
+    r.wait_log("barge-in: \"hold up\"").await;
+    r.wait("him to stop", || !speaking(&r)).await;
+    r.wait_log("follow-up: listening").await;
+    r.wait_log("follow-up: nobody answered").await;
+    r.wait_idle().await;
+    // "Hey Jarvis, never mind" while he talks: stopped, dismissed, quiet.
+    r.jarvis.hub.notice("Another long one, boss.");
+    r.wait("him talking again", || speaking(&r)).await;
+    let said = r.conv().len();
+    r.mic.say("me-hey-never-mind");
+    r.wait_log("barge-in: \"hey Jarvis\"").await;
+    r.wait_log("command: Dismiss").await;
+    assert!(!speaking(&r));
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.conv().len(), said, "{:#?}", r.conv());
+    assert!(!r.jarvis.hub.status().ears.follow_up);
+    // Not talking: "hold up" is just talk (no wake word), nothing happens.
+    let log = r.ears_log().len();
+    r.mic.say("me-hold-up");
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !r.ears_log()[log..].iter().any(|l| l.contains("barge-in")),
+        "{:#?}",
+        r.ears_log()
+    );
+}
+
+#[tokio::test]
+async fn go_quiet_for_an_hour_mutes_the_wake_word_not_the_hotkey() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    r.mic.say("me-go-quiet");
+    r.wait_said(Who::Jarvis, "Going quiet till").await;
+    let until = r.jarvis.hub.status().ears.muted_until_ms;
+    let hour = vibe_client::jarvis::now_ms() + 60 * 60_000;
+    assert!(until > hour - 60_000 && until <= hour, "{until} vs {hour}");
+    r.wait_log("command: Quiet(60)").await;
+    r.wait_idle().await;
+    r.mic.say("me-hey-running");
+    r.wait_log("wake word while muted").await;
+    r.wait_idle().await;
+    assert!(
+        !r.conv().iter().any(|(_, t)| t.contains("You asked")),
+        "{:#?}",
+        r.conv()
+    );
+    // The hotkey still gets him.
+    r.jarvis.listen_now();
+    r.wait_log("push-to-talk: listening").await;
+    r.mic.say("me-hey-running");
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    // Unmuted from the panel (Request::Mute { minutes: 0 }).
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::Mute { minutes: 0 });
+    assert_eq!(r.jarvis.hub.status().ears.muted_until_ms, 0);
 }
