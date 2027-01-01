@@ -301,6 +301,30 @@ pub fn clock(at_ms: u64) -> String {
         .unwrap_or_default()
 }
 
+/// The Held tab's line above its list: held since when (and how to get
+/// them), or why he keeps quiet; `None` with nothing waiting.
+pub fn held_text(s: &Status) -> Option<String> {
+    if s.held.is_empty() {
+        return None;
+    }
+    let h = &s.hold;
+    if h.held_since_ms > 0 {
+        let mut t = format!(
+            "Held since {} (\"not right now\"). Say \"what you got?\" or press Go ahead when \
+             you're ready.",
+            clock(h.held_since_ms)
+        );
+        if h.reminded {
+            t.push_str(" He chimed once to remind you.");
+        }
+        return Some(t);
+    }
+    if !h.quiet.trim().is_empty() {
+        return Some(format!("Keeping quiet: {}.", h.quiet.trim()));
+    }
+    Some("Coming up next.".into())
+}
+
 /// `ms` as "45s", "3m 05s", "1h 02m".
 pub fn duration_text(ms: u64) -> String {
     let s = ms / 1000;
@@ -625,6 +649,30 @@ mod tests {
             host_state_text(HostState::VersionMismatch),
             "needs a vibed update"
         );
+    }
+
+    #[test]
+    fn held_words() {
+        use vibe_client::jarvis::{HeldItem, HoldView};
+        let mut st = Status::default();
+        assert_eq!(held_text(&st), None);
+        st.held.push(HeldItem {
+            id: "1".into(),
+            at_ms: 0,
+            text: "Fix the parser is done, boss.".into(),
+        });
+        assert_eq!(held_text(&st).unwrap(), "Coming up next.");
+        st.hold.quiet = "you're away".into();
+        assert_eq!(held_text(&st).unwrap(), "Keeping quiet: you're away.");
+        st.hold = HoldView {
+            held_since_ms: 1,
+            reminded: true,
+            quiet: String::new(),
+        };
+        let t = held_text(&st).unwrap();
+        assert!(t.starts_with("Held since "), "{t}");
+        assert!(t.contains("what you got?"), "{t}");
+        assert!(t.ends_with("He chimed once to remind you."), "{t}");
     }
 
     #[test]

@@ -396,6 +396,27 @@ impl Desk {
         !self.queue.is_empty() || self.recent(now).is_some()
     }
 
+    /// Drop everything waiting, unsaid, and the hold.
+    pub fn clear(&mut self) -> usize {
+        let n = self.queue.take_all().len();
+        self.held_since = None;
+        self.reminded = false;
+        self.asked = false;
+        self.last = None;
+        n
+    }
+
+    /// The panel's view: what waits, in order, and the hold.
+    pub fn view(&self) -> (Vec<HeldItem>, vibe_client::jarvis::HoldView) {
+        let items = self.queue.items().iter().map(Item::held_item).collect();
+        let hold = vibe_client::jarvis::HoldView {
+            held_since_ms: self.held_since.unwrap_or(0),
+            reminded: self.reminded,
+            quiet: String::new(),
+        };
+        (items, hold)
+    }
+
     /// The last item said, if within the hold window of `now`.
     fn recent(&self, now: u64) -> Option<&Item> {
         self.last
@@ -618,12 +639,52 @@ impl crate::app::Jarvis {
                 }
             }
         };
-        self.announced_changed();
+        self.publish_held("");
         Some(reply)
     }
 
-    /// The queue or the hold changed (the panel shows them).
-    fn announced_changed(&self) {}
+    /// Out with what's held (the panel's "Go ahead").
+    pub fn resume_held(&self) {
+        let n = self.announcer.desk().resume();
+        self.hub.debug(
+            vibe_client::jarvis::DebugKind::Event,
+            &format!("resumed from the panel ({n} waiting)"),
+            "",
+        );
+        self.announcer.poke();
+        self.publish_held("");
+    }
+
+    /// Drop what's held and waiting, unsaid (the panel's "Drop all").
+    pub fn clear_held(&self) {
+        let n = self.announcer.desk().clear();
+        self.hub.debug(
+            vibe_client::jarvis::DebugKind::Event,
+            &format!("dropped {n} held item(s) from the panel"),
+            "",
+        );
+        self.publish_held("");
+    }
+
+    /// What waits and why, into the status (the panel's Held tab, the
+    /// brain's context). `quiet`: why he keeps quiet, if not a hold.
+    fn publish_held(&self, quiet: &str) {
+        let (items, mut hold) = {
+            let d = self.announcer.desk();
+            let (items, mut hold) = d.view();
+            if hold.held_since_ms == 0 && !items.is_empty() && d.waiting_for_gap().is_some() {
+                hold.quiet = "waiting for a gap in the talk".into();
+            }
+            (items, hold)
+        };
+        if hold.quiet.is_empty() && !items.is_empty() {
+            hold.quiet = quiet.to_string();
+        }
+        self.hub.update_status(|s| {
+            s.held = items;
+            s.hold = hold;
+        });
+    }
 
     /// What's going on right now, for the [`Desk`].
     fn moment(&self) -> Env {
@@ -640,18 +701,28 @@ impl crate::app::Jarvis {
 
     /// Step the desk and do what it says.
     fn announce_now(&self) {
+        self.step_desk();
+        self.publish_held("");
+    }
+
+    fn step_desk(&self) {
         loop {
             let env = self.moment();
-            let action = self
-                .announcer
-                .desk()
-                .step(vibe_client::jarvis::now_ms(), env);
+            let (action, held) = {
+                let mut d = self.announcer.desk();
+                let a = d.step(vibe_client::jarvis::now_ms(), env);
+                (a, d.held_since().is_some())
+            };
             match action {
                 Action::Idle => return,
                 Action::Chime => {
                     self.hub.debug(
                         vibe_client::jarvis::DebugKind::Event,
-                        "chimed: something's waiting and people keep talking",
+                        if held {
+                            "chimed: a reminder, things are held"
+                        } else {
+                            "chimed: something's waiting and people keep talking"
+                        },
                         "",
                     );
                     self.hub.chime();

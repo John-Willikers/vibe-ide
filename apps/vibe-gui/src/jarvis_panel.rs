@@ -694,12 +694,7 @@ pub fn render_panel(
     }
     let body = match c.tab {
         Tab::Conversation => render_conversation(state, &c.scroll, cx),
-        Tab::Held => render_simple_list(
-            "jarvis-held",
-            state.status.held.iter().map(|h| (h.at_ms, h.text.clone())),
-            "Nothing held. Things Jarvis keeps for later (\"not right now\") show here.",
-            cx,
-        ),
+        Tab::Held => render_held(state, center, cx),
         Tab::Jobs => render_jobs(center, state, &c.expanded_jobs, cx),
         Tab::Voice => render_voice(state, center, cx),
         Tab::Ears => render_ears(state, center, cx),
@@ -1250,6 +1245,61 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
              conversation. Say \"short and skinny\" for two sentences, or \"tell me more \
              about…\" to drill in.",
         ))
+        .into_any_element()
+}
+
+/// The Held tab: why they wait, Go ahead / Drop all, and the items in
+/// the order he'll say them.
+fn render_held(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let list = render_simple_list(
+        "jarvis-held",
+        state.status.held.iter().map(|h| (h.at_ms, h.text.clone())),
+        "Nothing held. What Jarvis has to tell you and keeps for later (\"not right now\", \
+         while you're away or he's muted) shows here.",
+        cx,
+    );
+    let Some(line) = logic::held_text(&state.status) else {
+        return list;
+    };
+    let weak = center.downgrade();
+    let send = move |req: Request| {
+        let weak = weak.clone();
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |c, _| c.send(req.clone()));
+        }
+    };
+    v_flex()
+        .size_full()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(line),
+                )
+                .child(
+                    Button::new("jarvis-held-resume")
+                        .xsmall()
+                        .label("Go ahead")
+                        .tooltip("Tell me now, in order (\"what you got?\")")
+                        .on_click(send(Request::ResumeHeld)),
+                )
+                .child(
+                    Button::new("jarvis-held-clear")
+                        .ghost()
+                        .xsmall()
+                        .label("Drop all")
+                        .tooltip("Forget these without saying them")
+                        .on_click(send(Request::ClearHeld)),
+                ),
+        )
+        .child(div().flex_1().min_h_0().child(list))
         .into_any_element()
 }
 

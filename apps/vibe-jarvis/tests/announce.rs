@@ -122,9 +122,22 @@ async fn not_right_now_holds_three_more_stack_and_what_you_got_resumes_in_order(
             "failure: Fix the build",
         ),
     );
-    // Quiet while held.
+    // Quiet while held; the panel's Held tab lists them, in the order
+    // he'll say them.
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     assert_eq!(notices(&j).len(), 1);
+    let status = j.hub.status();
+    assert!(status.hold.held_since_ms > 0);
+    let held: Vec<&str> = status.held.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(
+        held,
+        [
+            "Fix the parser is done, boss.",
+            "Boss, The tavern is waiting on you: Asks to use Bash: cargo test.",
+            "Dale's sprites is done, boss.",
+            "CI's red, boss: CI #12 on master, failure: Fix the build.",
+        ]
+    );
     let (_, is_error) = j.ask("what you got?").await;
     assert!(!is_error);
     wait_for("the rest", || notices(&j).len() == 5).await;
@@ -140,4 +153,38 @@ async fn not_right_now_holds_three_more_stack_and_what_you_got_resumes_in_order(
     );
     // Nothing held now: the brain hears "what you got?".
     assert_eq!(j.on_hold_phrase("what you got?"), None);
+    wait_for("the Held tab empty", || {
+        let s = j.hub.status();
+        s.held.is_empty() && s.hold.held_since_ms == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_panel_can_resume_or_drop_what_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (j, _ui) = started(tmp.path()).await;
+    j.on_host_event(
+        "box",
+        &event(HostEventKind::SessionDone, "s1", "Fix the parser", ""),
+    );
+    wait_for("the first", || notices(&j).len() == 1).await;
+    j.ask("give me a sec").await;
+    j.on_host_event(
+        "box",
+        &event(HostEventKind::SessionDone, "s2", "Dale's sprites", ""),
+    );
+    wait_for("two held", || j.hub.status().held.len() == 2).await;
+    j.clear_held();
+    wait_for("none held", || j.hub.status().held.is_empty()).await;
+    // Not held any more: the next one is said.
+    j.on_host_event(
+        "box",
+        &event(HostEventKind::SessionDone, "s3", "The tavern", ""),
+    );
+    wait_for("the next", || notices(&j).len() == 2).await;
+    j.ask("not right now").await;
+    j.resume_held();
+    wait_for("said again", || notices(&j).len() == 3).await;
+    assert_eq!(notices(&j)[2], "The tavern is done, boss.");
 }
