@@ -22,6 +22,7 @@ use common::*;
 use vibe_client::jarvis::{DebugKind, EarsState, Who};
 use vibe_jarvis::app::Jarvis;
 use vibe_jarvis::ears::EarsSetup;
+use vibe_jarvis::ears::addressee::CheckConfig;
 use vibe_jarvis::ears::engines::{Engines, SherpaEngines};
 use vibe_jarvis::ears::enroll::{self, Voiceprint};
 use vibe_jarvis::ears::listener::ListenerConfig;
@@ -159,12 +160,17 @@ async fn rig_with(enrolled: bool) -> Rig {
     }
     let mic = ScriptedMic::default();
     let mut cfg = app_config(tmp.path(), vec![]);
+    let state = tmp.path().join("fake-state");
     let m = mic.clone();
     cfg.ears = Some(EarsSetup {
         settings_path: None,
         voiceprint_path: Some(print_path),
         mic: Arc::new(move |_device: &str| Box::new(Source(m.clone())) as Box<dyn AudioSource>),
         engines: Arc::new(SherpaEngines::default()),
+        check: CheckConfig {
+            extra_args: vec![format!("--fake-state={}", state.display())],
+            ..CheckConfig::default()
+        },
         listener: ListenerConfig {
             mic_retry: Duration::from_millis(100),
             enroll_speech: Duration::from_secs(15),
@@ -385,4 +391,43 @@ async fn enrolled_only_the_users_voice_is_answered() {
     r.mic.say("me-hey-running");
     r.wait_log("accepted: the user's voice").await;
     r.wait("an answer", || answers(&r) == before + 1).await;
+}
+
+#[tokio::test]
+async fn lines_about_him_are_ignored_and_logged() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig().await;
+    let answers = |r: &Rig| r.conv().iter().filter(|(w, _)| *w == Who::Jarvis).count();
+    // "I told Jarvis to do that", said to someone else (the hotkey was
+    // pressed, or he was listening for an answer): the rules see it.
+    r.jarvis.listen_now();
+    r.wait_log("push-to-talk: listening").await;
+    r.mic.say("me-told-jarvis");
+    r.wait_log("ignored: talking about me").await;
+    assert!(
+        r.ears_log()
+            .iter()
+            .any(|l| l.contains("about me, by the rules")),
+        "{:#?}",
+        r.ears_log()
+    );
+    r.wait_idle().await;
+    // The wake phrase inside a sentence about him: someone was talking
+    // before it, so the model decides (the fake says ABOUT: "he").
+    r.mic.say("me-said-hey-jarvis");
+    r.wait_log("about me, the model says").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(answers(&r), 0, "{:#?}", r.conv());
+    let checks =
+        std::fs::read_to_string(r._tmp.path().join("fake-state").join("ears-checks")).unwrap();
+    assert!(checks.contains("he just sat there"), "{checks}");
+    // A plain call needs no model.
+    r.mic.say("me-hey-running");
+    r.wait_said(Who::Jarvis, "You asked").await;
+    let checks =
+        std::fs::read_to_string(r._tmp.path().join("fake-state").join("ears-checks")).unwrap();
+    assert_eq!(checks.lines().count(), 1, "{checks}");
 }

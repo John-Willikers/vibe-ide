@@ -48,6 +48,8 @@ say tv-hey-running $TV "Hey Jarvis, what's running?"
 
 # Talking about him, not to him (a follow-up window or the hotkey hears it).
 say me-told-jarvis $ME "I told Jarvis to do that."
+# The wake phrase inside a sentence about him (the model check decides).
+say me-said-hey-jarvis $ME "So then I said hey Jarvis, what's running, and he just sat there."
 
 # Dismissals and barge-in.
 say me-hold-up $ME "Hold up."

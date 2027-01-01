@@ -10,6 +10,7 @@
 //! ([`crate::app::Jarvis::run_ears`]) and keeps the ears' part of the
 //! status ([`EarsView`]).
 
+pub mod addressee;
 pub mod engines;
 pub mod enroll;
 pub mod hotkey;
@@ -40,6 +41,8 @@ pub struct EarsSetup {
     pub mic: MicFn,
     pub engines: Arc<dyn Engines>,
     pub listener: ListenerConfig,
+    /// The "talking to me?" model check.
+    pub check: addressee::CheckConfig,
 }
 
 impl std::fmt::Debug for EarsSetup {
@@ -64,6 +67,7 @@ impl EarsSetup {
             }),
             engines: Arc::new(SherpaEngines::default()),
             listener: ListenerConfig::default(),
+            check: addressee::CheckConfig::default(),
         }
     }
 }
@@ -135,6 +139,18 @@ pub fn hotkey_spec(settings: &EarsSettings) -> String {
         Ok(Some(_)) => settings.hotkey.trim().to_string(),
         _ => String::new(),
     }
+}
+
+/// How an utterance was heard, for the model check.
+pub fn how_heard(u: &Utterance) -> String {
+    let mut how = match u.trigger {
+        Trigger::Wake(p) => format!("right after the wake phrase \"{}\"", p.text()),
+        Trigger::Hotkey => "the user pressed the push-to-talk key".to_string(),
+    };
+    if u.speech_before {
+        how.push_str("; someone was already talking just before the wake phrase");
+    }
+    how
 }
 
 /// An utterance's particulars, for the debug log.
@@ -243,50 +259,85 @@ impl Jarvis {
         }
     }
 
-    /// An utterance: what to do about it.
+    /// An utterance: what to do about it (on its own task: the
+    /// "talking to me?" check may ask a model).
     fn heard(self: &Arc<Self>, u: Utterance) {
-        let (text, _vocative) = phrases::strip_wake(&u.text);
-        self.hub.debug(
-            DebugKind::Ears,
-            &format!("heard: \"{}\"", u.text),
-            &describe(&u),
-        );
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.act_on(u).await });
+    }
+
+    async fn act_on(self: Arc<Self>, u: Utterance) {
+        let Some(ears) = self.ears.clone() else {
+            return;
+        };
+        let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
+        log(&format!("heard: \"{}\"", u.text), &describe(&u));
         // Only the user: other voices (someone in the room, the TV) are
         // dropped. The hotkey is the user's own hand: no check.
-        let threshold = self
-            .ears
-            .as_ref()
-            .map_or(0.5, |e| e.settings().voice_threshold);
+        let settings = ears.settings();
+        let threshold = settings.voice_threshold;
         match (u.trigger, u.voice) {
             (Trigger::Hotkey, _) => {}
             (_, Some(v)) if v < threshold => {
-                self.hub.debug(
-                    DebugKind::Ears,
+                log(
                     &format!("ignored: another voice ({v:.2} < {threshold:.2})"),
                     &u.text,
                 );
                 return;
             }
-            (_, Some(v)) => self.hub.debug(
-                DebugKind::Ears,
-                &format!("accepted: the user's voice ({v:.2})"),
-                "",
-            ),
-            (_, None) => self.hub.debug(
-                DebugKind::Ears,
+            (_, Some(v)) => log(&format!("accepted: the user's voice ({v:.2})"), ""),
+            (_, None) => log(
                 "accepted: no voiceprint to check against yet",
                 "teach me the user's voice (the tray's \"Teach Jarvis my voice\")",
             ),
         }
+        let (text, vocative) = phrases::strip_wake(&u.text);
         if text.is_empty() {
-            // Just the wake word: he's listening.
-            self.hub.jarvis_said("Yes, boss?");
+            if matches!(u.trigger, Trigger::Wake(_)) {
+                // Just the wake word: he's listening.
+                self.hub.jarvis_said("Yes, boss?");
+            }
             return;
         }
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            me.ask_heard(&text).await;
-        });
+        // Talking to him, or about him?
+        let verdict = match addressee::rules(&text, vocative, u.trigger, u.speech_before) {
+            Some(v) => {
+                log(&format!("talking to me? {}, by the rules", v.label()), "");
+                v
+            }
+            None => {
+                let check = addressee::Check {
+                    cfg: ears.setup.check.clone(),
+                };
+                let dir = self.cfg.brain.work_dir.join("ears");
+                match check
+                    .ask(&self.brain.claude(), &dir, &u.text, &how_heard(&u))
+                    .await
+                {
+                    Ok(v) => {
+                        log(&format!("talking to me? {}, the model says", v.label()), "");
+                        v
+                    }
+                    Err(e) => {
+                        log("talking to me? couldn't check: unclear", &e);
+                        addressee::Verdict::Unclear
+                    }
+                }
+            }
+        };
+        match verdict {
+            addressee::Verdict::AboutMe => {
+                log("ignored: talking about me, not to me", &text);
+                return;
+            }
+            addressee::Verdict::Unclear => {
+                log("ignored: unclear who it was for", &text);
+                return;
+            }
+            addressee::Verdict::ToMe => {}
+        }
+        log("accepted", &text);
+        self.ask_heard(&text).await;
     }
 
     /// A request about the ears (the panel, the tray).
