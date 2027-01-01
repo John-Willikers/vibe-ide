@@ -36,7 +36,8 @@ vibe-core.workspace = true
 vibe-ipc.workspace = true
 vibe-proto.workspace = true
 vibe-transport.workspace = true
-# Kokoro (sherpa-onnx offline TTS) and its model download; no Whisper.
+# Kokoro (sherpa-onnx offline TTS) and the ears (keyword spotting, speaker
+# embeddings, the streaming recognizer); no Whisper.
 vibe-voice = { path = "../../crates/vibe-voice", default-features = false, features = ["tts"] }
 
 # The tray icon, menu, toasts, the Ask box (plain Win32), start with

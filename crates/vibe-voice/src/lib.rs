@@ -26,9 +26,13 @@ pub mod dsp;
 pub mod elevenlabs;
 mod error;
 pub mod job;
+#[cfg(feature = "streaming")]
+pub mod kws;
 pub mod live;
 pub mod models;
 mod recording;
+#[cfg(feature = "streaming")]
+pub mod speaker_id;
 #[cfg(feature = "streaming")]
 pub mod streaming;
 mod transcribe;

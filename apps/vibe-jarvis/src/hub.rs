@@ -105,6 +105,13 @@ impl Hub {
         self.debug(DebugKind::Heard, &format!("typed: {text}"), "");
     }
 
+    /// The user said `text` out loud (the ears heard it).
+    pub fn user_spoke(&self, text: &str) {
+        log::info!("user (spoken): {text}");
+        self.push_conv(Who::User, text, "");
+        self.debug(DebugKind::Heard, &format!("said: {text}"), "");
+    }
+
     /// Jarvis's answer: all of it in the panel, its lead spoken.
     pub fn jarvis_said(&self, text: &str) {
         self.jarvis_answered(text, crate::ui::lead(text));
@@ -181,6 +188,10 @@ impl Hub {
         }
         if status.voice.state != before.voice.state || status.voice.detail != before.voice.detail {
             self.ui.voice(status.voice.state, &status.voice.detail);
+        }
+        let (e, b) = (&status.ears, &before.ears);
+        if e.state != b.state || e.detail != b.detail || e.muted_until_ms != b.muted_until_ms {
+            self.ui.ears(e.state, &e.detail, e.muted_until_ms);
         }
         let _ = self.tx.send(Event::Status(Box::new(status)));
     }

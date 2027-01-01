@@ -42,6 +42,8 @@ pub struct Config {
     pub gist: crate::gist_writer::GistConfig,
     /// The voice; `None`: toasts only.
     pub voice: Option<VoiceSetup>,
+    /// The ears; `None`: typed questions only.
+    pub ears: Option<crate::ears::EarsSetup>,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -85,6 +87,7 @@ impl Config {
             gists_dir: crate::gists::default_dir(),
             gist: crate::gist_writer::GistConfig::default(),
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
+            ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
         }
     }
 }
@@ -101,6 +104,8 @@ pub struct Jarvis {
     pub voice: Option<Arc<VoiceSpeaker>>,
     /// Background Opus / Fable jobs.
     pub jobs: Arc<crate::jobs::Jobs>,
+    /// The ears (when [`Config::ears`] is set).
+    pub ears: Option<Arc<crate::ears::Ears>>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -169,6 +174,7 @@ impl Jarvis {
             )
         };
         let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
+        let cfg_ears = cfg.ears.clone().map(crate::ears::Ears::new);
         let jarvis = Arc::new(Self {
             cfg,
             hub,
@@ -177,6 +183,7 @@ impl Jarvis {
             gists,
             voice,
             jobs,
+            ears: cfg_ears,
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
@@ -195,6 +202,7 @@ impl Jarvis {
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
         tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
+        tokio::spawn(Arc::clone(&jarvis).run_ears());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }
@@ -232,6 +240,9 @@ impl Jarvis {
             },
             Command::RecheckClaude => self.recheck.notify_one(),
             Command::StopSpeaking => self.stop_speaking(),
+            Command::Listen => self.listen_now(),
+            Command::Enroll => self.enroll(),
+            Command::Mute(minutes) => self.mute(minutes),
             Command::Quit => {}
         }
     }
@@ -418,6 +429,17 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
+        self.answer(text).await
+    }
+
+    /// A spoken question (the ears heard it): like [`ask`](Self::ask).
+    pub async fn ask_heard(&self, text: &str) -> (String, bool) {
+        self.hub.user_spoke(text);
+        self.answer(text).await
+    }
+
+    /// The user's `text` (already in the conversation): the answer.
+    async fn answer(&self, text: &str) -> (String, bool) {
         // The answer to "want it?" (a Fable offer, a retry): the app's
         // own gate, the brain isn't asked.
         if let Some(reply) = self.jobs.answer(text) {

@@ -42,6 +42,12 @@ request R picks what happens:
   anything else      "Gist: R boils down to one thing.\\n\\nThe long version,
                      from MODEL: ..."
 
+With a --system-prompt starting "You are Jarvis's ears" it is the ears'
+"talking to me?" check (`-p --output-format json`, the line on stdin as
+<line>...</line><how>...</how>): ABOUT when the line has " he ", "told" or
+"said" in it, UNCLEAR when it has under two words, else TO_ME; each check
+is appended to <state>/ears-checks.
+
 Every brain start appends its argv (JSON) to <state>/starts, the state folder
 being --fake-state=DIR (or $FAKE_JARVIS_STATE); every job appends
 {"model", "request", "argv"} to <state>/jobs.
@@ -280,6 +286,23 @@ def gist_writer():
     out({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(card)})
 
 
+def ears_check():
+    """The ears' "talking to me?" check: one line in, one word out."""
+    prompt = sys.stdin.read()
+    line = prompt.split("<line>", 1)[-1].split("</line>", 1)[0].strip()
+    low = " " + line.lower() + " "
+    if " he " in low or "told" in low or "said" in low:
+        verdict = "ABOUT"
+    elif len(line.split()) < 2:
+        verdict = "UNCLEAR"
+    else:
+        verdict = "TO_ME"
+    if STATE:
+        with open(os.path.join(STATE, "ears-checks"), "a") as f:
+            f.write(json.dumps({"line": line, "verdict": verdict, "argv": ARGS}) + "\n")
+    out({"type": "result", "subtype": "success", "is_error": False, "result": verdict})
+
+
 def model_of():
     for i, a in enumerate(ARGS):
         if a == "--model" and i + 1 < len(ARGS):
@@ -324,6 +347,9 @@ def job(model, line):
 
 
 if __name__ == "__main__":
+    if "--system-prompt" in ARGS and ARGS[ARGS.index("--system-prompt") + 1].startswith("You are Jarvis's ears"):
+        ears_check()
+        sys.exit(0)
     if "--output-format" in ARGS and ARGS[ARGS.index("--output-format") + 1] == "json":
         gist_writer()
         sys.exit(0)

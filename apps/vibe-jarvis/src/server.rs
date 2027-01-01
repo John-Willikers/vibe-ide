@@ -127,6 +127,11 @@ async fn client(stream: vibe_ipc::Stream, jarvis: Arc<Jarvis>) {
             }
             Request::SetVoice { settings } => jarvis.set_voice(settings),
             Request::StopSpeaking => jarvis.stop_speaking(),
+            Request::Listen
+            | Request::Enroll
+            | Request::CancelEnroll
+            | Request::SetEars { .. }
+            | Request::Mute { .. } => jarvis.ears_request(req),
         }
     }
     if let Some(f) = forward {

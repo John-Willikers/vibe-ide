@@ -306,6 +306,13 @@ impl JarvisCenter {
         }
     }
 
+    /// Send `req` to Jarvis (the Ears tab's buttons).
+    pub fn send(&mut self, req: Request) {
+        if self.connected() {
+            let _ = self.asks.try_send(req);
+        }
+    }
+
     /// Stop Jarvis talking.
     pub fn stop_speaking(&mut self) {
         if self.connected() {
@@ -695,6 +702,7 @@ pub fn render_panel(
         ),
         Tab::Jobs => render_jobs(center, state, &c.expanded_jobs, cx),
         Tab::Voice => render_voice(state, center, cx),
+        Tab::Ears => render_ears(state, center, cx),
         Tab::Debug => render_debug(state, cx),
     };
     // On the Jobs tab too: that's where a "want it?" is answered.
@@ -795,6 +803,199 @@ fn render_conversation(state: &PanelState, scroll: &ScrollHandle, cx: &App) -> A
 
 /// The Voice tab: talk out loud or not, the engine, its voice, the
 /// speed and the output device (changes go to Jarvis, who keeps them).
+/// The Ears tab: what he hears, the voiceprint (and the lines to read
+/// while learning it), push-to-talk, mute, the hotkey and microphone.
+fn render_ears(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let e = &state.status.ears;
+    let s = e.settings.clone();
+    let weak = center.downgrade();
+    let send = move |req: Request| {
+        let weak = weak.clone();
+        move |cx: &mut App| {
+            let _ = weak.update(cx, |c, _| c.send(req.clone()));
+        }
+    };
+    let now = vibe_client::jarvis::now_ms();
+    let muted = e.muted_until_ms > now;
+    let enrolling =
+        e.state == vibe_client::jarvis::EarsState::Enrolling || !e.enroll_lines.is_empty();
+    let row = |label: &'static str, control: AnyElement| {
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(96.))
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(control))
+    };
+    let on = s.enabled;
+    let toggle = {
+        let send = send.clone();
+        let next = vibe_client::jarvis::EarsSettings {
+            enabled: !on,
+            ..s.clone()
+        };
+        Switch::new("jarvis-ears-on")
+            .checked(on)
+            .on_click(move |_, _, cx| {
+                send(Request::SetEars {
+                    settings: next.clone(),
+                })(cx)
+            })
+            .into_any_element()
+    };
+    let hotkey = {
+        let send = send.clone();
+        let base = s.clone();
+        Button::new("jarvis-ears-hotkey")
+            .small()
+            .outline()
+            .label(logic::hotkey_label(&s.hotkey))
+            .disabled(!on)
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                logic::HOTKEY_PRESETS.iter().fold(menu, |menu, spec| {
+                    let send = send.clone();
+                    let next = vibe_client::jarvis::EarsSettings {
+                        hotkey: spec.to_string(),
+                        ..base.clone()
+                    };
+                    menu.item(
+                        PopupMenuItem::new(logic::hotkey_label(spec))
+                            .checked(base.hotkey.trim() == *spec)
+                            .on_click(move |_, _, cx| {
+                                send(Request::SetEars {
+                                    settings: next.clone(),
+                                })(cx)
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    };
+    let device = {
+        let send = send.clone();
+        let base = s.clone();
+        let mut options = vec![(String::new(), "System default".to_string())];
+        options.extend(e.devices.iter().map(|d| (d.clone(), d.clone())));
+        let label = if s.input_device.is_empty() {
+            "System default".to_string()
+        } else {
+            s.input_device.clone()
+        };
+        Button::new("jarvis-ears-device")
+            .small()
+            .outline()
+            .label(label)
+            .disabled(!on)
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                options.iter().fold(menu, |menu, (id, label)| {
+                    let send = send.clone();
+                    let next = vibe_client::jarvis::EarsSettings {
+                        input_device: id.clone(),
+                        ..base.clone()
+                    };
+                    menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(*id == base.input_device)
+                            .on_click(move |_, _, cx| {
+                                send(Request::SetEars {
+                                    settings: next.clone(),
+                                })(cx)
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    };
+    let buttons = {
+        let (s1, s2, s3) = (send.clone(), send.clone(), send.clone());
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                Button::new("jarvis-ears-listen")
+                    .small()
+                    .primary()
+                    .label("Listen now")
+                    .disabled(!on)
+                    .on_click(move |_, _, cx| s1(Request::Listen)(cx)),
+            )
+            .child(
+                Button::new("jarvis-ears-mute")
+                    .small()
+                    .outline()
+                    .label(if muted {
+                        "Unmute the wake word"
+                    } else {
+                        "Mute for an hour"
+                    })
+                    .disabled(!on)
+                    .on_click(move |_, _, cx| {
+                        s2(Request::Mute {
+                            minutes: if muted { 0 } else { 60 },
+                        })(cx)
+                    }),
+            )
+            .child(
+                Button::new("jarvis-ears-enroll")
+                    .small()
+                    .outline()
+                    .label(if enrolling {
+                        "Cancel"
+                    } else if e.enrolled {
+                        "Teach me your voice again"
+                    } else {
+                        "Teach me your voice"
+                    })
+                    .disabled(!on)
+                    .on_click(move |_, _, cx| {
+                        s3(if enrolling {
+                            Request::CancelEnroll
+                        } else {
+                            Request::Enroll
+                        })(cx)
+                    }),
+            )
+    };
+    let mut body = v_flex()
+        .gap_3()
+        .p_3()
+        .child(div().text_sm().child(logic::ears_text(e, now)))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(logic::enrolled_text(e)),
+        )
+        .child(buttons);
+    if enrolling {
+        let pct = (e.enroll_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let mut lines =
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!(
+                            "Read these out loud, in your normal voice ({pct}%):"
+                        )),
+                );
+        for l in &e.enroll_lines {
+            lines = lines.child(div().text_sm().child(format!("\u{201c}{l}\u{201d}")));
+        }
+        body = body.child(lines);
+    }
+    body.child(row("Listening", toggle))
+        .child(row("Hotkey", hotkey))
+        .child(row("Microphone", device))
+        .into_any_element()
+}
+
 fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let v = &state.status.voice;
@@ -1225,7 +1426,7 @@ fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
     for (ix, d) in state.debug.iter().enumerate().rev() {
         let tag_color = match d.kind {
             DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
-            DebugKind::Heard | DebugKind::Gist => theme.success,
+            DebugKind::Heard | DebugKind::Gist | DebugKind::Ears => theme.success,
             DebugKind::Brain | DebugKind::Voice => theme.warning,
             DebugKind::Event | DebugKind::Host => theme.muted_foreground,
         };

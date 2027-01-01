@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vibe_client::jarvis::VoiceSettings;
+use vibe_client::jarvis::{EarsSettings, VoiceSettings};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +15,8 @@ pub struct JarvisSettings {
     pub autostart_set_up: bool,
     /// How Jarvis talks (engine, voice, speed, output device).
     pub voice: VoiceSettings,
+    /// How Jarvis listens (wake word, hotkey, microphone, thresholds).
+    pub ears: EarsSettings,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

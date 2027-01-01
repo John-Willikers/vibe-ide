@@ -2,8 +2,8 @@
 //! over its pipe ([`vibe_client::jarvis`]): pure, unit tested.
 
 use vibe_client::jarvis::{
-    BrainState, ConvEntry, DebugEntry, DebugKind, Event, Health, HostState, JobState, JobView,
-    PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
+    BrainState, ConvEntry, DebugEntry, DebugKind, EarsState, EarsView, Event, Health, HostState,
+    JobState, JobView, PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
 };
 
 /// Lines kept (the app sends at most about this many on subscribe).
@@ -17,15 +17,17 @@ pub enum Tab {
     Held,
     Jobs,
     Voice,
+    Ears,
     Debug,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Conversation,
         Tab::Held,
         Tab::Jobs,
         Tab::Voice,
+        Tab::Ears,
         Tab::Debug,
     ];
 
@@ -35,6 +37,7 @@ impl Tab {
             Tab::Held => "Held",
             Tab::Jobs => "Jobs",
             Tab::Voice => "Voice",
+            Tab::Ears => "Ears",
             Tab::Debug => "Debug log",
         }
     }
@@ -140,6 +143,66 @@ pub fn voice_text(v: &VoiceView) -> String {
     }
 }
 
+/// The ears' state in words (`now_ms`: for the mute).
+pub fn ears_text(e: &EarsView, now_ms: u64) -> String {
+    let detail = e.detail.trim();
+    let with = |s: &str| {
+        if detail.is_empty() {
+            s.to_string()
+        } else {
+            format!("{s} ({detail})")
+        }
+    };
+    let mut t = match e.state {
+        EarsState::Off => "Ears: off (typed questions only)".to_string(),
+        EarsState::Starting => "Ears: starting…".to_string(),
+        EarsState::Downloading if detail.is_empty() => "Ears: downloading the models…".into(),
+        EarsState::Downloading => format!("Ears: {detail}"),
+        EarsState::Listening if e.follow_up => "Ears: listening for your answer".to_string(),
+        EarsState::Listening => "Ears: listening for \"hey Jarvis\"".to_string(),
+        EarsState::Hearing => "Ears: hearing you…".to_string(),
+        EarsState::Enrolling => "Ears: learning your voice…".to_string(),
+        EarsState::MicLost => with("Ears: no microphone"),
+        EarsState::Broken => with("Ears: can't listen"),
+    };
+    if e.muted_until_ms > now_ms {
+        t.push_str(&format!(
+            " · wake word muted till {} (the hotkey still works)",
+            clock(e.muted_until_ms)
+        ));
+    }
+    t
+}
+
+/// The voiceprint in words.
+pub fn enrolled_text(e: &EarsView) -> &'static str {
+    if e.enrolled {
+        "Knows your voice: other voices are ignored."
+    } else {
+        "Doesn't know your voice yet: anyone saying \"hey Jarvis\" wakes him."
+    }
+}
+
+/// Push-to-talk hotkeys to pick from ("" none).
+pub const HOTKEY_PRESETS: [&str; 7] = [
+    "Ctrl+Alt+J",
+    "Ctrl+Shift+Space",
+    "Ctrl+Alt+Space",
+    "Alt+`",
+    "F13",
+    "Pause",
+    "",
+];
+
+/// A hotkey for showing ("" is none).
+pub fn hotkey_label(spec: &str) -> String {
+    if spec.trim().is_empty() {
+        "None".into()
+    } else {
+        spec.trim().to_string()
+    }
+}
+
 /// The label of the option `id` in `options` (`fallback` when it isn't
 /// there, or `id` is empty).
 pub fn option_label(
@@ -224,6 +287,7 @@ pub fn debug_tag(kind: DebugKind) -> &'static str {
         DebugKind::Brain => "brain",
         DebugKind::Gist => "gist",
         DebugKind::Voice => "voice",
+        DebugKind::Ears => "ears",
     }
 }
 
@@ -395,6 +459,30 @@ mod tests {
         let p = s.unwrap();
         assert_eq!(p.conversation.len(), MAX_LINES);
         assert_eq!(p.conversation[0].text, "10");
+    }
+
+    #[test]
+    fn ears_words() {
+        let mut e = EarsView::default();
+        assert_eq!(ears_text(&e, 0), "Ears: off (typed questions only)");
+        e.state = EarsState::Listening;
+        assert_eq!(ears_text(&e, 0), "Ears: listening for \"hey Jarvis\"");
+        e.follow_up = true;
+        assert_eq!(ears_text(&e, 0), "Ears: listening for your answer");
+        e.state = EarsState::MicLost;
+        e.detail = "the device was unplugged".into();
+        assert_eq!(
+            ears_text(&e, 0),
+            "Ears: no microphone (the device was unplugged)"
+        );
+        e.muted_until_ms = 10_000;
+        assert!(ears_text(&e, 5_000).contains("muted till"));
+        assert!(!ears_text(&e, 20_000).contains("muted"));
+        assert!(enrolled_text(&e).starts_with("Doesn't"));
+        e.enrolled = true;
+        assert!(enrolled_text(&e).starts_with("Knows"));
+        assert_eq!(hotkey_label(""), "None");
+        assert!(HOTKEY_PRESETS.contains(&vibe_client::jarvis::DEFAULT_HOTKEY));
     }
 
     #[test]

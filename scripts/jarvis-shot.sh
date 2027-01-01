@@ -3,7 +3,7 @@
 # the Jarvis tray app headless with the fake claude
 # (apps/vibe-jarvis/tests/fake-claude-jarvis.py, which really calls the
 # vibe-jarvis MCP tools), two typed questions, then the GUI with the panel
-# open on its Conversation, Voice and Debug log tabs, and "Open panel"
+# open on its Conversation, Voice, Ears and Debug log tabs, and "Open panel"
 # from a second vibe-jarvis. The voice is the real Kokoro engine (from your
 # voice models folder: downloaded there once if missing); with no sound
 # card the panel shows it can't speak and answers are toasts.
@@ -136,14 +136,17 @@ TABS_Y=${JARVIS_SHOT_TABS_Y:-205}
 click "${JARVIS_SHOT_VOICE_X:-1295}" "$TABS_Y"   # the Voice tab
 sleep 1
 shot 04-voice.png
-click "${JARVIS_SHOT_DEBUG_X:-1350}" "$TABS_Y"   # the Debug log tab
+click "${JARVIS_SHOT_EARS_X:-1345}" "$TABS_Y"   # the Ears tab
 sleep 1
-shot 05-debug-log.png
+shot 05-ears.png
+click "${JARVIS_SHOT_DEBUG_X:-1400}" "$TABS_Y"   # the Debug log tab
+sleep 1
+shot 06-debug-log.png
 click "$BUTTON_X" 21              # close
 sleep 1
 # A second Jarvis asks the first to show the panel.
 "$BIN/vibe-jarvis" >/dev/null 2>&1 </dev/null || true
 sleep "$WAIT"
-shot 06-open-panel-from-the-tray.png
+shot 07-open-panel-from-the-tray.png
 echo "jarvis-shot: jarvis log tail:"
 tail -20 "$TMP/jarvis.log"

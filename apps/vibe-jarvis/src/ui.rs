@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use vibe_client::jarvis::{Health, VoiceState};
+use vibe_client::jarvis::{EarsState, Health, VoiceState};
 
 /// What the core asks of the tray (or of the log, headless).
 pub trait Ui: Send + Sync {
@@ -20,6 +20,14 @@ pub trait Ui: Send + Sync {
     /// The voice's state changed (the tray offers "Stop talking" while
     /// he speaks, and says so when he can't).
     fn voice(&self, _state: VoiceState, _detail: &str) {}
+    /// The ears' state changed, or the wake word was muted (until
+    /// `muted_until_ms`, Unix ms; 0: not muted). The tray greys its icon
+    /// while the microphone is gone and says when he's muted.
+    fn ears(&self, _state: EarsState, _detail: &str, _muted_until_ms: u64) {}
+    /// Register `spec` as the push-to-talk hotkey (`Ctrl+Alt+J`; empty:
+    /// none), replacing the last one. Pressing it sends
+    /// [`crate::tray::Command::Listen`].
+    fn hotkey(&self, _spec: &str) {}
 }
 
 /// No tray: everything goes to the log (Linux, tests, `--no-tray`).
@@ -39,6 +47,13 @@ impl Ui for LogUi {
 
     fn voice(&self, state: VoiceState, detail: &str) {
         log::info!("tray: voice {state:?} {detail}");
+    }
+
+    fn ears(&self, state: EarsState, detail: &str, muted_until_ms: u64) {
+        log::info!(
+            "tray: ears {state:?} {detail}{}",
+            ears_tip(state, muted_until_ms)
+        );
     }
 }
 
@@ -101,6 +116,21 @@ pub fn voice_tip(state: VoiceState) -> &'static str {
     }
 }
 
+/// What the tray adds to its tooltip for the ears (nothing when fine).
+pub fn ears_tip(state: EarsState, muted_until_ms: u64) -> String {
+    let mut t = String::new();
+    if state == EarsState::MicLost {
+        t.push_str(" (no microphone)");
+    }
+    if muted_until_ms > vibe_client::jarvis::now_ms() {
+        t.push_str(&format!(
+            " (muted till {})",
+            crate::context::clock(muted_until_ms)
+        ));
+    }
+    t
+}
+
 /// The tray tooltip for `health`.
 pub fn health_tip(health: Health) -> &'static str {
     match health {
@@ -121,6 +151,16 @@ mod tests {
         let t = toast_text(&long);
         assert!(t.ends_with('…'));
         assert!(t.chars().count() <= MAX_TOAST + 1);
+    }
+
+    #[test]
+    fn the_tip_says_when_he_cant_hear_or_is_muted() {
+        assert_eq!(ears_tip(EarsState::Listening, 0), "");
+        assert_eq!(ears_tip(EarsState::MicLost, 0), " (no microphone)");
+        let soon = vibe_client::jarvis::now_ms() + 60_000;
+        assert!(ears_tip(EarsState::Listening, soon).starts_with(" (muted till "));
+        // A mute that ran out says nothing.
+        assert_eq!(ears_tip(EarsState::Listening, 1), "");
     }
 
     #[test]

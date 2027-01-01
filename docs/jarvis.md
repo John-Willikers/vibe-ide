@@ -92,6 +92,42 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   or no network: Kokoro speaks that utterance instead, silently, and the
   Debug log says "ElevenLabs (cloud) failed; Kokoro (local) spoke
   instead" with the reason; the next utterance tries ElevenLabs again.
+- The ears (#208): `src/ears/`. An always-on microphone (cpal, the one
+  picked in the Ears tab; the user wears headphones, so no echo
+  cancellation) drained into a 30 s ring buffer on its own thread
+  (`listener.rs`). On every chunk: an energy VAD (`vad.rs`) and the
+  sherpa-onnx keyword spotter (`crates/vibe-voice/src/kws.rs`, the 3.3M
+  GigaSpeech Zipformer, about 17 MB) for "hey Jarvis" / "yo Jarvis" (and,
+  while he talks, "Jarvis, stop" / "hold up"). After a wake the streaming
+  Zipformer of live dictation transcribes from just before the wake word
+  until a second of silence. Every utterance then goes through, in order
+  (`mod.rs`, each step in the Debug log): the voice check (CAM++ speaker
+  embeddings, `crates/vibe-voice/src/speaker_id.rs`, about 28 MB, against
+  the voiceprint from enrollment; under 0.5: "ignored: another voice";
+  a check that fails once enrolled is "ignored: couldn't check the voice",
+  never accepted, barge-ins too; the hotkey isn't checked), "about me" rules ("I told Jarvis…", "Jarvis
+  is…": ignored), commands (`phrases.rs`: "fuck off" / "never mind" stop
+  him at once; "hold up" / "stop" stop him and listen; "go quiet for an
+  hour" or any spoken duration mutes the wake word, the hotkey still
+  works; "you can listen again"), the recognizer's confidence (under
+  0.45: "Say again?"), then "talking to me?" (`addressee.rs`: a vocative
+  wake with nobody talking just before it, the hotkey, a plain yes/no in
+  the follow-up window are to him; the rest goes to a one-off Haiku call
+  answering TO_ME / ABOUT / UNCLEAR; ABOUT is ignored, UNCLEAR gets "Say
+  again?"). Only then does the brain hear it. When his spoken answer ends
+  in a question (and after "Yes, boss?" / "Say again?") he listens 8 s
+  for the answer without the wake word, once he's done talking.
+  Push-to-talk: a global hotkey (`Ctrl+Alt+J` by default; the tray
+  registers it with `RegisterHotKey`), the tray's Listen now and the Ears
+  tab's button. Enrollment ("Teach Jarvis my voice…" in the tray, or the
+  Ears tab): the lines to read show in the panel; about 20 s of speech is
+  cut into 3 s pieces whose embeddings are averaged into
+  `voiceprint.json`. A microphone that fails, stops sending or sends only
+  zeros for 10 s (muted, taken) is lost: the tray icon turns grey, one
+  toast, and it is tried every 2 s until real audio comes back. The
+  models are downloaded once at start into the voice models folder.
+  `Ears::voice_active(within)` / `last_voice_ms()` say whether anyone
+  talked lately (wake word or not), for speaking up only in a gap.
 - Report styles: each question carries a `<style>` tag picked from what
   you said (`src/style.rs`): the brief (the default: decisions, what needs
   you, costs, risks, what's next; no plumbing; 30-60 s out loud), the short
@@ -108,8 +144,10 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
 - The GUI: while Jarvis runs, a robot button left of the bell opens the
   Jarvis panel: hosts, the brain and the voice, then Conversation (full
   answers and an Ask box), Held, Jobs, Voice (talk out loud or not, the
-  engine, its voice, the speed, the output device; kept in `jarvis.json`)
-  and Debug log (what was typed, the style picked, every tool call with
+  engine, its voice, the speed, the output device; kept in `jarvis.json`),
+  Ears (what he hears, the voiceprint and the lines to read while
+  learning it, Listen now, mute, on/off, the hotkey, the microphone) and
+  Debug log (what was typed, the style picked, every tool call with
   its input and result, host events, voice fallbacks). A Stop talking
   button shows in its header while he talks.
 
@@ -122,6 +160,8 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
 | Gist cards | `%LOCALAPPDATA%\Vibe IDE\jarvis\gists\<host>\<session>.json` |
 | Settings (start with Windows, the voice) | `%APPDATA%\vibe-ide\jarvis.json` |
 | Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19` |
+| Ears' models (wake word, voice check; the recognizer is live dictation's) | `%LOCALAPPDATA%\Vibe IDE\models\ears-*`, `streaming-zipformer-en-2023-06-26` |
+| The user's voiceprint | `%LOCALAPPDATA%\Vibe IDE\jarvis\voiceprint.json` |
 | Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Vibe Jarvis` |
 
 `vibe-jarvis --console` logs to the terminal that started it instead.
@@ -147,6 +187,19 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   --features tts --example tts_say -- "Morning, boss." out.wav [voice 0-10]`
   (downloads the model, writes a WAV); `VIBE_TEST_KOKORO_DIR=<model dir>
   cargo test -p vibe-voice --features tts -- --ignored kokoro_speaks`.
+- The ears: `tests/ears_fake.rs` (every `cargo test`): the decisions on
+  fake engines (tones for voices): the user's wake answered, another
+  voice dropped, lines about him ignored, a mumble gets "Say again?" and
+  the answer is heard in the follow-up window, quiet / dismiss /
+  barge-in, turning the ears off and on. `tests/ears.rs` plays WAV clips
+  (`tests/fixtures/ears/`, made by `scripts/jarvis-ears-fixtures.sh`:
+  Kokoro voices stand in for the user and for others) into the real
+  engines; it downloads the models (~115 MB) once, so it's ignored by
+  default: `cargo test -p vibe-jarvis --test ears -- --ignored` (CI runs
+  it with the models cached). `cargo run --release -p vibe-voice
+  --no-default-features --features streaming --example ears_probe --
+  a.wav b.wav` prints each file's wake hits, transcript, confidence and
+  voice similarity to the first.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
 ## Windows manual checklist
@@ -222,3 +275,45 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 19. With an account out of credit (or the network unplugged): Kokoro
     speaks and the Debug log says "out of ElevenLabs credit" (or
     "couldn't reach ElevenLabs" / "timed out").
+
+### The ears (#208)
+
+20. Microphone permission: first start with the headset plugged in. If
+    Windows asks, allow the microphone (Settings > Privacy & security >
+    Microphone: "Let desktop apps access your microphone" on). The Ears
+    tab says "Downloading the wake word spotter…", then "listening for
+    "hey Jarvis"". With the permission off it says "no microphone (…only
+    silence…)" and the tray icon is grey; turn it on: it recovers by
+    itself within a few seconds, a "Got the microphone back" toast.
+21. Enrollment: tray > "Teach Jarvis my voice…": the panel opens on the
+    lines; read them; "Got your voice, boss." The Ears tab says he knows
+    your voice.
+22. "Hey Jarvis, what's running?": he answers. The Debug log has the wake
+    hit, "heard: …" with the confidence and the voice score, "accepted",
+    and what went to the brain. "Yo Jarvis" works too.
+23. Someone else (or a video on the TV / speakers) says "hey Jarvis,
+    what's running?": nothing; the Debug log has "ignored: another voice
+    (0.xx < 0.50)". Tell a friend on Discord "I told Jarvis to do that":
+    nothing (if he woke at all: "ignored: talking about me").
+24. "Hey Jarvis" then a mumble: "Say again?", and he takes the answer
+    without the wake word for 8 s. "Hey Jarvis" alone: "Yes, boss?".
+25. During a long brief, "hold up" (or "Jarvis, stop"): he stops
+    mid-sentence and listens. "Hey Jarvis, never mind" while he talks:
+    he stops and says nothing.
+26. "Hey Jarvis, go quiet for an hour": "Going quiet till …"; the tray
+    tooltip says muted till when and the menu has "Unmute the wake word".
+    "Hey Jarvis" does nothing now; Ctrl+Alt+J then "what's running?":
+    he answers.
+27. Hotkey during a fullscreen game (exclusive fullscreen too): press
+    Ctrl+Alt+J, ask something: he answers without the game losing focus.
+    If another app holds Ctrl+Alt+J a toast says so; pick another in the
+    Ears tab.
+28. Pull the headset mid-idle: the tray icon turns grey, one "I lost the
+    microphone" toast. Plug it back: within a few seconds "Got the
+    microphone back", the icon's colour returns, "hey Jarvis" works, no
+    restart.
+29. Another app takes the microphone (exclusive mode: Sound settings >
+    the microphone > Properties > Advanced > "Allow applications to take
+    exclusive control", then start a recorder that uses it): grey icon
+    and "only silence" / "couldn't open" in the Ears tab; close that app:
+    it recovers by itself.

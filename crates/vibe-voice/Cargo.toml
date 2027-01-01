@@ -86,3 +86,7 @@ required-features = ["cloud"]
 [[example]]
 name = "tts_say"
 required-features = ["tts"]
+
+[[example]]
+name = "ears_probe"
+required-features = ["streaming"]

@@ -10,18 +10,18 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::UnboundedSender;
-use vibe_client::jarvis::{Health, VoiceState};
+use vibe_client::jarvis::{EarsState, Health, VoiceState};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, SetFocus, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Command, health_rgb, icon_pixels};
+use super::{Command, MIC_LOST_RGB, health_rgb, icon_pixels};
 use crate::ui::Ui;
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -37,16 +37,35 @@ const ID_AUTOSTART: usize = 14;
 const ID_QUIT: usize = 15;
 const ID_STOP: usize = 16;
 const ID_VOICE_NOTE: usize = 17;
+const ID_LISTEN: usize = 18;
+const ID_ENROLL: usize = 19;
+const ID_MUTE: usize = 20;
+/// The push-to-talk hotkey's id (`RegisterHotKey`).
+const HOTKEY_ID: i32 = 1;
 const ID_EDIT: usize = 100;
 const IDOK_: usize = 1;
 const IDCANCEL_: usize = 2;
 
 /// Messages for the tray thread.
 enum UiMsg {
-    Toast { title: String, text: String },
-    Health { health: Health, tip: String },
+    Toast {
+        title: String,
+        text: String,
+    },
+    Health {
+        health: Health,
+        tip: String,
+    },
     ClaudeMissing(bool),
-    Voice { state: VoiceState, detail: String },
+    Voice {
+        state: VoiceState,
+        detail: String,
+    },
+    Hotkey(String),
+    Ears {
+        state: EarsState,
+        muted_until_ms: u64,
+    },
     Quit,
 }
 
@@ -110,6 +129,19 @@ impl Ui for TrayUi {
             detail: detail.into(),
         });
     }
+
+    /// The microphone's state (grey icon while it's gone), muted or not.
+    fn ears(&self, state: EarsState, _detail: &str, muted_until_ms: u64) {
+        self.push(UiMsg::Ears {
+            state,
+            muted_until_ms,
+        });
+    }
+
+    /// (Re)register the push-to-talk hotkey.
+    fn hotkey(&self, spec: &str) {
+        self.push(UiMsg::Hotkey(spec.into()));
+    }
 }
 
 struct State {
@@ -117,12 +149,17 @@ struct State {
     commands: UnboundedSender<Command>,
     exe: PathBuf,
     hwnd: HWND,
-    icons: [HICON; 3],
+    /// Ok, host down, brain down, no microphone (grey).
+    icons: [HICON; 4],
     health: Health,
     tip: String,
     claude_missing: bool,
     voice: VoiceState,
     voice_detail: String,
+    /// The push-to-talk hotkey registered ("" none).
+    hotkey: String,
+    ears: EarsState,
+    muted_until_ms: u64,
     ask: HWND,
     ask_edit: HWND,
     taskbar_created: u32,
@@ -158,9 +195,18 @@ fn health_index(h: Health) -> usize {
     }
 }
 
-fn make_icon(health: Health) -> HICON {
+/// The icon to show: grey while the microphone is gone, else the health's.
+fn icon_index(s: &State) -> usize {
+    if s.ears == EarsState::MicLost {
+        3
+    } else {
+        health_index(s.health)
+    }
+}
+
+fn make_icon(rgb: [u8; 3]) -> HICON {
     const SIZE: u32 = 32;
-    let xor = icon_pixels(SIZE, health_rgb(health));
+    let xor = icon_pixels(SIZE, rgb);
     // All-zero AND mask: the alpha channel decides.
     let and = vec![0u8; (SIZE * SIZE / 8) as usize];
     unsafe {
@@ -186,14 +232,19 @@ fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
 
 /// The tooltip: the health's, and the voice's trouble.
 fn full_tip(s: &State) -> String {
-    format!("{}{}", s.tip, crate::ui::voice_tip(s.voice))
+    format!(
+        "{}{}{}",
+        s.tip,
+        crate::ui::voice_tip(s.voice),
+        crate::ui::ears_tip(s.ears, s.muted_until_ms)
+    )
 }
 
 fn add_icon(s: &State) {
     let mut nid = base_nid(s.hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = s.icons[health_index(s.health)];
+    nid.hIcon = s.icons[icon_index(s)];
     fill(&mut nid.szTip, &full_tip(s));
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
         log::warn!("tray: adding the icon failed");
@@ -203,7 +254,7 @@ fn add_icon(s: &State) {
 fn update_icon(s: &State) {
     let mut nid = base_nid(s.hwnd);
     nid.uFlags = NIF_ICON | NIF_TIP;
-    nid.hIcon = s.icons[health_index(s.health)];
+    nid.hIcon = s.icons[icon_index(s)];
     fill(&mut nid.szTip, &full_tip(s));
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
@@ -269,15 +320,19 @@ pub fn run(
             exe,
             hwnd,
             icons: [
-                make_icon(Health::Ok),
-                make_icon(Health::HostDown),
-                make_icon(Health::BrainDown),
+                make_icon(health_rgb(Health::Ok)),
+                make_icon(health_rgb(Health::HostDown)),
+                make_icon(health_rgb(Health::BrainDown)),
+                make_icon(MIC_LOST_RGB),
             ],
             health: Health::Ok,
             tip: crate::ui::health_tip(Health::Ok).into(),
             claude_missing: false,
             voice: VoiceState::Off,
             voice_detail: String::new(),
+            hotkey: String::new(),
+            ears: EarsState::Off,
+            muted_until_ms: 0,
             ask: std::ptr::null_mut(),
             ask_edit: std::ptr::null_mut(),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -327,6 +382,10 @@ unsafe extern "system" fn tray_proc(
         }
         WM_WAKE => {
             drain();
+            0
+        }
+        WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
+            send(Command::Listen);
             0
         }
         WM_DESTROY => {
@@ -381,6 +440,19 @@ fn drain() {
                     update_icon(s);
                 });
             }
+            UiMsg::Ears {
+                state,
+                muted_until_ms,
+            } => {
+                with_state(|s| {
+                    s.ears = state;
+                    s.muted_until_ms = muted_until_ms;
+                    update_icon(s);
+                });
+            }
+            UiMsg::Hotkey(spec) => {
+                with_state(|s| register_hotkey(s, &spec));
+            }
             UiMsg::Quit => {
                 let hwnd = with_state(|s| s.hwnd);
                 if let Some(hwnd) = hwnd {
@@ -398,13 +470,46 @@ fn drain() {
     }
 }
 
+/// Register `spec` as the push-to-talk hotkey, in place of the last one.
+/// Works over fullscreen games (it is a system-wide hotkey), unless
+/// another app holds the same combination.
+fn register_hotkey(s: &mut State, spec: &str) {
+    unsafe { UnregisterHotKey(s.hwnd, HOTKEY_ID) };
+    s.hotkey.clear();
+    if spec.trim().is_empty() {
+        return;
+    }
+    match crate::ears::hotkey::parse(spec) {
+        Ok(h) => {
+            if unsafe { RegisterHotKey(s.hwnd, HOTKEY_ID, h.modifiers(), h.vk) } == 0 {
+                let e = std::io::Error::last_os_error();
+                log::warn!("tray: couldn't register the hotkey {spec}: {e}");
+                balloon(
+                    s,
+                    "Jarvis",
+                    &format!(
+                        "Couldn't take the push-to-talk hotkey {spec} (another app may have it). \
+                         Pick another in my panel's Ears tab."
+                    ),
+                );
+            } else {
+                log::info!("tray: push-to-talk hotkey {spec}");
+                s.hotkey = spec.to_string();
+            }
+        }
+        Err(e) => log::warn!("tray: hotkey {spec}: {e}"),
+    }
+}
+
 fn show_menu(hwnd: HWND) {
-    let Some((missing, exe, voice, voice_detail)) = with_state(|s| {
+    let Some((missing, exe, voice, voice_detail, hotkey, muted_until)) = with_state(|s| {
         (
             s.claude_missing,
             s.exe.clone(),
             s.voice,
             s.voice_detail.clone(),
+            s.hotkey.clone(),
+            s.muted_until_ms,
         )
     }) else {
         return;
@@ -419,6 +524,15 @@ fn show_menu(hwnd: HWND) {
         item(MF_STRING, ID_ASK, "Ask Jarvis…");
         item(MF_STRING, ID_PANEL, "Open panel");
         item(
+            MF_STRING,
+            ID_LISTEN,
+            &if hotkey.is_empty() {
+                "Listen now".to_string()
+            } else {
+                format!("Listen now\t{hotkey}")
+            },
+        );
+        item(
             MF_STRING
                 | if voice == VoiceState::Speaking {
                     MF_ENABLED
@@ -428,6 +542,20 @@ fn show_menu(hwnd: HWND) {
             ID_STOP,
             "Stop talking",
         );
+        let muted = muted_until > vibe_client::jarvis::now_ms();
+        item(
+            MF_STRING,
+            ID_MUTE,
+            &if muted {
+                format!(
+                    "Unmute the wake word (muted till {})",
+                    crate::context::clock(muted_until)
+                )
+            } else {
+                "Mute the wake word for an hour".to_string()
+            },
+        );
+        item(MF_STRING, ID_ENROLL, "Teach Jarvis my voice…");
         if voice == VoiceState::Broken {
             let why = if voice_detail.trim().is_empty() {
                 "Can't talk: answers are notifications".to_string()
@@ -471,6 +599,9 @@ fn show_menu(hwnd: HWND) {
             ID_INSTALL => send(Command::InstallClaude),
             ID_RECHECK => send(Command::RecheckClaude),
             ID_STOP => send(Command::StopSpeaking),
+            ID_LISTEN => send(Command::Listen),
+            ID_ENROLL => send(Command::Enroll),
+            ID_MUTE => send(Command::Mute(if muted { 0 } else { 60 })),
             ID_AUTOSTART => {
                 if let Err(e) = crate::autostart::set_enabled(&exe, !autostart) {
                     log::warn!("start with Windows: {e}");

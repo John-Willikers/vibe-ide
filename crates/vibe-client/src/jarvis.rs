@@ -85,6 +85,19 @@ pub enum Request {
     SetVoice { settings: VoiceSettings },
     /// Stop talking now, dropping what is queued.
     StopSpeaking,
+    /// Push-to-talk: listen now, without the wake word (also while the
+    /// wake word is muted).
+    Listen,
+    /// Start teaching Jarvis the user's voice: he shows lines to read
+    /// ([`EarsView::enroll_lines`]) and listens for about 30 seconds.
+    Enroll,
+    /// Stop the enrollment without keeping anything.
+    CancelEnroll,
+    /// Change how Jarvis listens (the panel); kept in his settings.
+    SetEars { settings: EarsSettings },
+    /// Mute the wake word for `minutes` (0: unmute). Push-to-talk still
+    /// works while muted.
+    Mute { minutes: u32 },
 }
 
 /// What the app sends.
@@ -158,6 +171,91 @@ pub struct Status {
     pub jobs: Vec<JobView>,
     /// The voice: its state and settings, and the choices for them.
     pub voice: VoiceView,
+    /// The ears: the microphone, the wake word, the user's voiceprint.
+    pub ears: EarsView,
+}
+
+/// The ears (the microphone and wake word), for the panel and the tray.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EarsView {
+    pub state: EarsState,
+    /// Why he can't listen, or the model download's progress.
+    pub detail: String,
+    pub settings: EarsSettings,
+    /// Unix milliseconds the wake word is muted until; 0: not muted.
+    pub muted_until_ms: u64,
+    /// The user's voice is enrolled (wakes are checked against it).
+    pub enrolled: bool,
+    /// While enrolling: the lines to read out loud.
+    pub enroll_lines: Vec<String>,
+    /// While enrolling: how much of the speech needed was heard (0 to 1).
+    pub enroll_progress: f32,
+    /// The input devices' names.
+    pub devices: Vec<String>,
+    /// He asked something and listens for the answer without the wake
+    /// word (the follow-up window).
+    pub follow_up: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EarsState {
+    /// Not listening (turned off, or no ears in this build).
+    #[default]
+    Off,
+    /// Loading the models, opening the microphone.
+    Starting,
+    /// The wake word and voice check models are being downloaded.
+    Downloading,
+    /// Waiting for the wake word.
+    Listening,
+    /// Hearing a request (after the wake word, the hotkey, a follow-up).
+    Hearing,
+    /// Learning the user's voice.
+    Enrolling,
+    /// The microphone is gone or taken: the tray icon is grey until it
+    /// is back ([`EarsView::detail`] says why).
+    MicLost,
+    /// The ears can't work (the engine's libraries or models):
+    /// [`EarsView::detail`] says why.
+    Broken,
+}
+
+/// How Jarvis listens. Kept in Jarvis's settings file and shown (and
+/// changed) in the GUI's Jarvis panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EarsSettings {
+    /// Listen at all (off: no microphone, no wake word, no hotkey).
+    pub enabled: bool,
+    /// The push-to-talk hotkey, like `Ctrl+Alt+J` (empty: none).
+    pub hotkey: String,
+    /// The input device's name; empty for the system default.
+    pub input_device: String,
+    /// Voices scoring below this against the user's voiceprint are
+    /// someone else (0 to 1).
+    pub voice_threshold: f32,
+    /// Transcripts less sure than this get "Say again?" (0 to 1).
+    pub min_confidence: f32,
+    /// How long he listens for an answer after asking something.
+    pub follow_up_secs: u32,
+}
+
+/// The push-to-talk hotkey's default.
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+J";
+
+impl Default for EarsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: DEFAULT_HOTKEY.into(),
+            input_device: String::new(),
+            voice_threshold: 0.5,
+            min_confidence: 0.45,
+            follow_up_secs: 8,
+        }
+    }
 }
 
 /// The voice, for the panel.
@@ -483,6 +581,9 @@ pub enum DebugKind {
     Gist,
     /// The voice: a silent engine fallback, the model download, breakage.
     Voice,
+    /// The ears: wake hits, voice check scores, ignored or accepted lines
+    /// and why, the microphone.
+    Ears,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -679,6 +780,13 @@ mod tests {
         // Older/newer peers: missing fields default.
         let s: Status = serde_json::from_str(r#"{"health":"brain_down"}"#).unwrap();
         assert_eq!(s.health, Health::BrainDown);
+        assert_eq!(s.ears.settings, EarsSettings::default());
+        let m: Request = serde_json::from_str(r#"{"type":"mute","minutes":60}"#).unwrap();
+        assert_eq!(m, Request::Mute { minutes: 60 });
+        assert_eq!(line(&Request::Listen), "{\"type\":\"listen\"}\n");
+        let e: EarsSettings = serde_json::from_str(r#"{"hotkey":"F9"}"#).unwrap();
+        assert_eq!(e.hotkey, "F9");
+        assert_eq!(e.follow_up_secs, 8);
     }
 
     #[tokio::test]

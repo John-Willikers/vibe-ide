@@ -1,7 +1,8 @@
 //! The tray: what the user clicks. On Windows a notification-area icon
 //! (plain Win32, see [`win`]) in three states (all good / a host down /
 //! the brain down), with a menu: Ask Jarvis…, Open panel, Stop talking
-//! (while he talks), the voice's trouble (when he can't), Install Claude
+//! (while he talks), Listen now (push-to-talk, also the global hotkey),
+//! the voice's trouble (when he can't), Install Claude
 //! Code… (while it's missing), Start with Windows, Quit. Toasts are the
 //! icon's balloons. Elsewhere Jarvis runs headless ([`crate::ui::LogUi`]).
 //!
@@ -21,8 +22,17 @@ pub enum Command {
     RecheckClaude,
     /// Stop talking (a long brief), dropping what is queued.
     StopSpeaking,
+    /// Push-to-talk: listen now, without the wake word.
+    Listen,
+    /// Learn the user's voice (the lines to read show in the panel).
+    Enroll,
+    /// Mute the wake word for this many minutes (0: unmute).
+    Mute(u32),
     Quit,
 }
+
+/// The icon's colour while the microphone is gone: grey.
+pub const MIC_LOST_RGB: [u8; 3] = [0x8c, 0x8c, 0x8c];
 
 /// The icon's colour for a health state (RGB).
 pub fn health_rgb(health: vibe_client::jarvis::Health) -> [u8; 3] {
