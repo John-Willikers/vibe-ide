@@ -101,6 +101,62 @@ pub enum Event {
     },
     /// Show the Jarvis panel.
     ShowPanel,
+    /// Open a project (on another host: switch to it first). Jarvis sends
+    /// it to a GUI that runs instead of starting a second one.
+    Open(OpenProject),
+}
+
+/// "Open project X on host Y" (and maybe a session in it, or a new one):
+/// what `vibe-gui --project` asks for on its command line, and Jarvis
+/// over the pipe ([`Event::Open`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenProject {
+    /// [`crate::HostChoice::presence_key`] of the host; empty: the one
+    /// the GUI is on (or starts on).
+    pub host: String,
+    /// The project's name or id.
+    pub project: String,
+    /// Show this session (an id, or its first 8 characters).
+    pub session: Option<String>,
+    /// Start a new session in it.
+    pub new_session: bool,
+    /// The new session's first prompt.
+    pub prompt: Option<String>,
+}
+
+/// `vibe-gui`'s arguments to open `req` on `target`: `--remote HOST`,
+/// `--wsl DISTRO` or `--state-dir DIR` (none: the GUI's own choice), then
+/// `--project NAME` and `--session ID` or `--new-session [--prompt TEXT]`.
+/// The GUI's `cli.rs` parses them back (tested there).
+pub fn gui_args(target: Option<&crate::Target>, req: &OpenProject) -> Vec<String> {
+    let mut args = Vec::new();
+    match target {
+        Some(crate::Target::Remote { host }) => {
+            args.push("--remote".to_string());
+            args.push(host.clone());
+        }
+        Some(crate::Target::Wsl { distro }) => {
+            args.push("--wsl".to_string());
+            args.push(distro.clone());
+        }
+        Some(crate::Target::Local { state_dir }) => {
+            args.push("--state-dir".to_string());
+            args.push(state_dir.to_string_lossy().into_owned());
+        }
+        None => {}
+    }
+    // `--flag=value`: a value starting with '-' stays a value.
+    args.push(format!("--project={}", req.project));
+    if let Some(s) = &req.session {
+        args.push(format!("--session={s}"));
+    } else if req.new_session {
+        args.push("--new-session".into());
+        if let Some(p) = &req.prompt {
+            args.push(format!("--prompt={p}"));
+        }
+    }
+    args
 }
 
 /// The whole panel.

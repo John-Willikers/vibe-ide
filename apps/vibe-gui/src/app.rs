@@ -35,7 +35,7 @@ use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg};
 use crate::app_settings;
 use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome};
 use crate::bootstrap::Step;
-use crate::cli::Target;
+use crate::cli::{OpenProject, Target};
 use crate::commands as cmds;
 use crate::dev_drive_dialog::{DevDriveDialog, DevDriveEvent};
 use crate::events::{self, EventBatch};
@@ -96,6 +96,8 @@ pub struct VibeApp {
     rt: Handle,
     /// `None` while the host picker is shown.
     target: Option<Target>,
+    /// A project to open once connected (`--project`, Jarvis).
+    pending_open: Option<OpenProject>,
     vibed: PathBuf,
     screen: Screen,
     link: Link,
@@ -178,9 +180,12 @@ pub struct VibeApp {
 
 impl VibeApp {
     /// `target`: from the command line; `None` opens the host picker.
+    /// `open`: `--project` (and its session options), opened once
+    /// connected; without a target it's on this computer.
     pub fn new(
         rt: Handle,
         target: Option<Target>,
+        open: Option<OpenProject>,
         vibed: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -290,6 +295,7 @@ impl VibeApp {
         let mut app = Self {
             rt,
             target: None,
+            pending_open: None,
             vibed,
             screen: Screen::Picker,
             link: Link::Idle,
@@ -360,6 +366,13 @@ impl VibeApp {
         let resume = app_settings::get(cx).resume_after_update.clone();
         if resume.is_some() {
             app_settings::change(cx, |s| s.resume_after_update = None);
+        }
+        if let Some(req) = open {
+            app.pending_open = Some(req);
+            if target.is_none() {
+                app.choose(HostChoice::Local, cx);
+                return app;
+            }
         }
         let target = match (target, resume) {
             (None, Some(choice)) => {
@@ -2073,6 +2086,69 @@ impl VibeApp {
         .detach();
     }
 
+    /// Open project `req.project` on this host (by name or id), then its
+    /// session `req.session` or a new session (`--project`, Jarvis).
+    fn open_requested(&mut self, req: OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            self.pending_open = Some(req);
+            return;
+        };
+        log::info!("opening project {:?} ({req:?})", req.project);
+        let list = backend.request(ClientMsg::ListProjects);
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let projects = match list.await {
+                Ok(ServerMsg::Projects(ps)) => Ok(ps),
+                Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(vibe_client::error_text(&e)),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let picked = projects
+                    .and_then(|ps| crate::logic::jarvis::pick_project(&ps, &req.project).cloned());
+                match picked {
+                    Ok(p) => this.open_picked(p, req, window, cx),
+                    Err(e) => window.push_notification(
+                        Notification::error(e).title("Could not open project"),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// [`open_requested`](Self::open_requested) found project `p`.
+    fn open_picked(
+        &mut self,
+        p: ProjectInfo,
+        req: OpenProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .workspace()
+            .is_some_and(|ws| ws.read(cx).project().id == p.id);
+        if !open {
+            self.settings = None;
+            self.close_feedback(window, cx);
+            self.open_workspace(p, window, cx);
+        }
+        if let Screen::Workspace(ws) = &self.screen {
+            ws.update(cx, |ws, cx| {
+                if let Some(id) = req.session {
+                    ws.reveal_session(id, cx);
+                } else if req.new_session {
+                    ws.start_session(req.prompt, cx);
+                }
+            });
+        }
+        window.activate_window();
+        cx.notify();
+    }
+
     /// The daemon runs on this machine (a local target: one merged
     /// section in the system drop-down; ssh and WSL hosts are elsewhere).
     fn same_host(&self) -> bool {
@@ -2482,6 +2558,13 @@ fn command_icon(c: Command) -> Lucide {
 
 impl Render for VibeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A project to open, once connected (needs the window: here).
+        if matches!(self.link, Link::Up)
+            && self.backend.is_some()
+            && let Some(req) = self.pending_open.take()
+        {
+            self.open_requested(req, window, cx);
+        }
         if window.focused(cx).is_none() {
             // Keep key bindings alive: they dispatch from the focused element.
             let focus = self.focus.clone();
@@ -2852,7 +2935,7 @@ fn register_global_commands(
 }
 
 /// Start the gpui app and open the main window. Blocks until the app quits.
-pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
+pub fn run(rt: Handle, target: Option<Target>, open: Option<OpenProject>, vibed: PathBuf) {
     crate::html_view::application()
         // Every Lucide icon: the chat uses some beyond the default set.
         .with_assets(gpui_kit_assets::AllAssets)
@@ -2880,7 +2963,7 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let app = cx.new(|cx| VibeApp::new(rt, target, vibed, window, cx));
+                    let app = cx.new(|cx| VibeApp::new(rt, target, open, vibed, window, cx));
                     register_global_commands(app.downgrade(), window.window_handle(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },
