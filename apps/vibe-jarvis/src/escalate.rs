@@ -131,6 +131,11 @@ fn has_any(text: &str, words: &[&str]) -> bool {
 /// `needle` in `hay` starting and ending at word boundaries (both lower
 /// case). A needle ending in `*` matches any word starting with it.
 fn contains_word(hay: &str, needle: &str) -> bool {
+    find_word(hay, needle).is_some()
+}
+
+/// Where [`contains_word`] finds `needle`: its byte range in `hay`.
+fn find_word(hay: &str, needle: &str) -> Option<std::ops::Range<usize>> {
     let (needle, prefix) = match needle.strip_suffix('*') {
         Some(n) => (n, true),
         None => (needle, false),
@@ -143,11 +148,115 @@ fn contains_word(hay: &str, needle: &str) -> bool {
         let before = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
         let after = prefix || end == hay.len() || !bytes[end].is_ascii_alphanumeric();
         if before && after {
-            return true;
+            return Some(start..end);
         }
         from = start + needle.len().max(1);
     }
-    false
+    None
+}
+
+/// The user asked for a tier in so many words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Override {
+    pub tier: Tier,
+    /// The request with the phrase taken out (empty: "this" is the
+    /// question before).
+    pub request: String,
+    /// The phrase heard.
+    pub phrase: &'static str,
+}
+
+/// Phrases that send a request to Opus, longest first.
+pub const OPUS_PHRASES: [&str; 11] = [
+    "think really hard about",
+    "think hard on this",
+    "think hard about this",
+    "think hard about it",
+    "think hard on it",
+    "think hard about",
+    "think hard on",
+    "think harder",
+    "think hard",
+    "put opus on",
+    "use opus",
+];
+
+/// Phrases that offer Fable (still only on a yes), longest first.
+pub const FABLE_PHRASES: [&str; 6] = [
+    "bring out the fable",
+    "bring out fable",
+    "put fable on",
+    "get fable on",
+    "use fable",
+    "fable this",
+];
+
+/// "think hard on this" (Opus) or "bring out Fable" (Fable) in `text`:
+/// which tier and the rest of the request. The Fable phrases win (the
+/// bigger ask), and Fable is still only offered.
+pub fn override_of(text: &str) -> Option<Override> {
+    // ASCII lower case keeps byte offsets, so the rest comes from `text`.
+    let lower = text.to_ascii_lowercase();
+    let found = FABLE_PHRASES
+        .iter()
+        .map(|p| (Tier::Fable, *p))
+        .chain(OPUS_PHRASES.iter().map(|p| (Tier::Opus, *p)))
+        .find_map(|(tier, p)| find_word(&lower, p).map(|r| (tier, p, r)))?;
+    let (tier, phrase, range) = found;
+    let rest = format!("{} {}", &text[..range.start], &text[range.end..]);
+    Some(Override {
+        tier,
+        request: tidy_rest(&rest),
+        phrase,
+    })
+}
+
+/// What's left around an override phrase, without filler ("on this",
+/// "boss", leading "and"/"please", stray punctuation).
+fn tidy_rest(rest: &str) -> String {
+    const FILLER: [&str; 11] = [
+        "on this",
+        "about this",
+        "on it",
+        "about it",
+        "for this",
+        "for me",
+        "please",
+        "and",
+        "boss",
+        "jarvis",
+        "hey",
+    ];
+    let mut s = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let before = s.clone();
+        s = s
+            .trim_matches(|c: char| c.is_whitespace() || ",.;:!-–—".contains(c))
+            .to_string();
+        for f in FILLER {
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with(f)
+                && s[f.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric())
+            {
+                s = s[f.len()..].to_string();
+            }
+            let lower = s.to_ascii_lowercase();
+            if lower.ends_with(f)
+                && s[..s.len() - f.len()]
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !c.is_alphanumeric())
+            {
+                s.truncate(s.len() - f.len());
+            }
+        }
+        if s == before {
+            return s;
+        }
+    }
 }
 
 /// Score `request` by [`RUBRIC`] (a heuristic: Sonnet's own reading is
@@ -494,6 +603,36 @@ mod tests {
             "the answer is yes",
         ] {
             assert!(!is_yes(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn override_phrases() {
+        let o = override_of("Think hard on this: why is the parser session stuck?").unwrap();
+        assert_eq!(o.tier, Tier::Opus);
+        assert_eq!(o.request, "why is the parser session stuck?");
+        let o = override_of("why is CI red? think hard about it, boss").unwrap();
+        assert_eq!((o.tier, o.request.as_str()), (Tier::Opus, "why is CI red?"));
+        // Alone: "this" is the question before.
+        let o = override_of("Think hard on this.").unwrap();
+        assert_eq!((o.tier, o.request.as_str()), (Tier::Opus, ""));
+        let o = override_of("Bring out Fable for this: audit every session").unwrap();
+        assert_eq!(o.tier, Tier::Fable);
+        assert_eq!(o.request, "audit every session");
+        let o = override_of("bring out the Fable").unwrap();
+        assert_eq!((o.tier, o.request.as_str()), (Tier::Fable, ""));
+        // Fable wins when both are said.
+        assert_eq!(
+            override_of("think hard, no, bring out fable").unwrap().tier,
+            Tier::Fable
+        );
+        for none in [
+            "what's running?",
+            "I think hardware is the problem",
+            "a fable about a fox",
+            "rethink hard choices",
+        ] {
+            assert_eq!(override_of(none), None, "{none}");
         }
     }
 

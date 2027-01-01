@@ -228,6 +228,13 @@ impl Jarvis {
             self.hub.jarvis_said(&reply);
             return (reply, false);
         }
+        // "Think hard on this" / "bring out Fable": the user picked the
+        // tier; the brain isn't asked (Fable is still only offered).
+        if let Some(o) = crate::escalate::override_of(text) {
+            let reply = self.escalate_override(o);
+            self.hub.jarvis_said(&reply);
+            return (reply, false);
+        }
         self.jobs.take_turn_lines();
         let answer = self.brain.ask(text).await;
         // What an escalation made during the turn has to say, whatever
@@ -248,6 +255,51 @@ impl Jarvis {
                 self.hub.jarvis_said(&msg);
                 (msg, true)
             }
+        }
+    }
+
+    /// An override phrase: escalate its request (or, with just the
+    /// phrase, the question before) to the tier asked for.
+    fn escalate_override(&self, o: crate::escalate::Override) -> String {
+        let request = if o.request.is_empty() {
+            // The newest user line is this one; "this" is the one before.
+            self.hub
+                .panel()
+                .conversation
+                .iter()
+                .rev()
+                .filter(|c| c.who == vibe_client::jarvis::Who::User)
+                .nth(1)
+                .map(|c| c.text.trim().to_string())
+                .filter(|t| crate::escalate::override_of(t).is_none() && !t.is_empty())
+        } else {
+            Some(o.request.clone())
+        };
+        self.hub.debug(
+            DebugKind::Heard,
+            &format!("override: \"{}\" → {}", o.phrase, o.tier.name()),
+            request.as_deref().unwrap_or("(no request)"),
+        );
+        let Some(request) = request else {
+            return format!(
+                "{} on what, boss? Say the question with it.",
+                match o.tier {
+                    crate::escalate::Tier::Fable => "Fable",
+                    _ => "Think hard",
+                }
+            );
+        };
+        self.jobs.take_turn_lines();
+        let said = self.jobs.escalate(crate::escalate::EscalateArgs {
+            request,
+            tier: o.tier,
+            reason: format!("the user said \"{}\"", o.phrase),
+        });
+        let lines = self.jobs.take_turn_lines();
+        if lines.is_empty() {
+            said
+        } else {
+            lines.join(" ")
         }
     }
 

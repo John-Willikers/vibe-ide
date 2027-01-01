@@ -197,6 +197,70 @@ async fn fable_is_offered_and_only_starts_after_a_yes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn override_phrases_pick_the_tier() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, _ui) = started(tmp.path()).await;
+
+    // "Think hard on this": Opus at once, the brain isn't asked.
+    let a = ask_ok(&jarvis, "Think hard on this: why is the parser stuck?").await;
+    assert_eq!(a, CHEW);
+    let j = job(&jarvis, "j1");
+    assert_eq!(
+        (j.tier.as_str(), j.request.as_str()),
+        ("Opus", "why is the parser stuck?")
+    );
+    assert!(j.reason.contains("think hard on this"), "{}", j.reason);
+    wait_for("the gist", || {
+        said_with(
+            &jarvis,
+            "Here's the gist, boss: Gist: why is the parser stuck?",
+        ) == 1
+    })
+    .await;
+
+    // Just the phrase: the question before.
+    assert_eq!(
+        ask_ok(&jarvis, "how do the two plans compare").await,
+        "You asked: how do the two plans compare"
+    );
+    assert_eq!(ask_ok(&jarvis, "think hard on it").await, CHEW);
+    assert_eq!(job(&jarvis, "j2").request, "how do the two plans compare");
+
+    // "Bring out Fable": offered, not run, until the yes.
+    let a = ask_ok(&jarvis, "Bring out Fable: audit every session").await;
+    assert_eq!(a, FABLE_ASK);
+    let j = job(&jarvis, "j3");
+    assert_eq!((j.state, j.tier.as_str()), (JobState::Offered, "Fable"));
+    assert_eq!(j.request, "audit every session");
+    wait_for("the Opus jobs done", || jobs_run(tmp.path()).len() == 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        jobs_run(tmp.path())
+            .iter()
+            .all(|r| r.0 == "claude-opus-5-5")
+    );
+    ask_ok(&jarvis, "do it").await;
+    wait_for("the Fable job done", || {
+        jarvis
+            .jobs
+            .get("j3")
+            .is_some_and(|j| j.state == JobState::Done)
+    })
+    .await;
+    assert_eq!(jobs_run(tmp.path()).last().unwrap().0, "claude-fable-5-1");
+    // No request at all: asks what.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (fresh, _ui) = started(tmp2.path()).await;
+    assert_eq!(
+        ask_ok(&fresh, "bring out the fable").await,
+        "Fable on what, boss? Say the question with it."
+    );
+    assert!(fresh.jobs.list().is_empty());
+    assert!(brain_models(tmp.path()).iter().all(|m| m == "sonnet"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_fable_job_asks_again_before_each_retry() {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
