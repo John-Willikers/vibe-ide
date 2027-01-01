@@ -34,6 +34,8 @@ pub struct Config {
     pub brain: BrainConfig,
     /// How often a missing `claude` is looked for again.
     pub claude_recheck: std::time::Duration,
+    /// Where the gist cards are kept ([`crate::gists`]).
+    pub gists_dir: PathBuf,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -74,6 +76,7 @@ impl Config {
             backoff: Backoff::default(),
             brain,
             claude_recheck: crate::claude_check::RECHECK_EVERY,
+            gists_dir: crate::gists::default_dir(),
         }
     }
 }
@@ -84,6 +87,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// The gist cards of every session and Plan thread.
+    pub gists: Arc<crate::gists::GistStore>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -110,11 +115,13 @@ impl Jarvis {
             })
         };
         let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), context);
+        let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
         let jarvis = Arc::new(Self {
             cfg,
             hub,
             pool,
             brain,
+            gists,
             recheck: tokio::sync::Notify::new(),
         });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));

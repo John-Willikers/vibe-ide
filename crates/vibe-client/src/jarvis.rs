@@ -204,6 +204,62 @@ pub struct JobView {
     pub state: String,
 }
 
+/// What a [`GistCard`] is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    /// A coding session.
+    #[default]
+    Session,
+    /// A Plan-mode thread (its id is its Plan session's id).
+    PlanThread,
+    /// A Plan thread's throwaway spike.
+    Spike,
+}
+
+impl WorkKind {
+    /// In a sentence ("session", "plan thread").
+    pub fn noun(self) -> &'static str {
+        match self {
+            WorkKind::Session => "session",
+            WorkKind::PlanThread => "plan thread",
+            WorkKind::Spike => "spike",
+        }
+    }
+}
+
+/// A short card per session or Plan thread, so Jarvis finds a piece of
+/// work by what it is about ("the Dale work") rather than by its name:
+/// two lines of intent and some keywords, written by a cheap model.
+/// Kept on the PC running Jarvis, keyed by host and session id; a card
+/// of an ended session is kept, marked [`ended`](Self::ended).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GistCard {
+    /// The host's key ([`crate::HostChoice::presence_key`]).
+    pub host: String,
+    /// What the host is called (its machine name once known).
+    pub host_label: String,
+    pub session_id: String,
+    pub kind: WorkKind,
+    pub project_id: String,
+    /// The session's title when the card was written (may be empty).
+    pub title: String,
+    pub branch: String,
+    /// GitHub issues it works on.
+    pub issues: Vec<u64>,
+    /// Two short lines: what it is for, and where it stands.
+    pub intent: String,
+    /// Words it may be asked about ("dale", "dialogue", "godot").
+    pub keywords: Vec<String>,
+    /// The model that wrote it, or `"fallback"` when none could.
+    pub written_by: String,
+    /// Unix milliseconds, when it was last written.
+    pub updated_ms: u64,
+    /// The session ended (the card is kept for "what did we do on...").
+    pub ended: bool,
+}
+
 /// Who said a conversation line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
