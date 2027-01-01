@@ -149,6 +149,12 @@ impl Gate {
         s.last = text.to_string();
     }
 
+    /// The user's last words were an answer to something else (a Fable
+    /// offer, an override phrase): they confirm no read-back.
+    pub fn spend(&self) {
+        self.lock().last.clear();
+    }
+
     /// Hold `tool(args)` until confirmed; its confirmation id.
     pub fn hold(&self, tool: &str, args: Value, readback: &str) -> String {
         let mut s = self.lock();
@@ -314,5 +320,19 @@ mod tests {
         assert_eq!(g.confirm(&new).unwrap().tool, "discard_branch");
         // The older one went with it: that "do it" was spent.
         assert!(g.confirm(&old).unwrap_err().contains("No confirmation"));
+    }
+
+    #[test]
+    fn words_spent_on_something_else_confirm_nothing() {
+        let g = Gate::default();
+        g.heard("end it");
+        let id = g.hold("end_session", json!({}), "End \"Dale\"");
+        // "do it" answered a newer Fable offer: spent.
+        g.heard("do it");
+        g.spend();
+        let e = g.confirm(&id).unwrap_err();
+        assert!(e.contains("not \"do it\""), "{e}");
+        assert_eq!(g.pending().len(), 1);
+        assert!(g.latest_hold().is_some());
     }
 }

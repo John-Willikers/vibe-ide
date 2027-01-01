@@ -202,6 +202,25 @@ pub async fn pipe_tool(endpoint: &Path, name: &str, args: serde_json::Value) -> 
     }
 }
 
+/// Call tool `name` the way the brain does in a user's turn: the fake
+/// claude asked "tool NAME {args}" (write tools only run in such a turn).
+/// Its text, and whether it was an error.
+pub async fn brain_tool(
+    jarvis: &vibe_jarvis::app::Jarvis,
+    name: &str,
+    args: serde_json::Value,
+) -> (String, bool) {
+    let (text, is_error) = jarvis.ask(&format!("tool {name} {args}")).await;
+    assert!(!is_error, "{name}: {text}");
+    if let Some(t) = text.strip_prefix(&format!("{name} said (error): ")) {
+        return (t.to_string(), true);
+    }
+    match text.strip_prefix(&format!("{name} said: ")) {
+        Some(t) => (t.to_string(), false),
+        None => panic!("{name}: {text}"),
+    }
+}
+
 /// Wait until `cond` holds (polling), or panic with `what`.
 pub async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     let start = Instant::now();

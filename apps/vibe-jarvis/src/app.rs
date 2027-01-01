@@ -236,18 +236,21 @@ impl Jarvis {
             _ => false,
         };
         if !readback_newer && let Some(reply) = self.jobs.answer(text) {
+            // Those words answered the offer: they confirm nothing else.
+            self.gate.spend();
             self.hub.jarvis_said(&reply);
             return (reply, false);
         }
         // "Think hard on this" / "bring out Fable": the user picked the
         // tier; the brain isn't asked (Fable is still only offered).
         if let Some(o) = crate::escalate::override_of(text) {
+            self.gate.spend();
             let reply = self.escalate_override(o);
             self.hub.jarvis_said(&reply);
             return (reply, false);
         }
         self.jobs.take_turn_lines();
-        let answer = self.brain.ask(text).await;
+        let answer = self.brain.ask_user(text).await;
         // What an escalation made during the turn has to say, whatever
         // the brain's own words.
         let lines = self.jobs.take_turn_lines();
@@ -331,6 +334,7 @@ impl Jarvis {
                 &self.gate,
                 &self.hub,
                 self.cfg.gui.as_deref(),
+                self.brain.in_user_turn(),
                 name,
                 args,
             )

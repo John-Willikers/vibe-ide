@@ -43,7 +43,12 @@ toasts and lines in the GUI's Jarvis panel).
   when your next words after the read-back are "do it" ("yeah", Claude
   confirming on its own, or "do it" to a newer question are refused). A
   Fable offer and a read-back each keep their own answer: it goes to the
-  newer question. Every action, its tier and its confirmation is in the
+  newer question, and words that answered an offer confirm nothing. Write
+  tools only run while the brain answers your own words: never in the turn
+  where it reads a job's result, nor for another pipe client. A confirmed
+  answer goes to exactly the permission prompt that was read back (refused
+  if it's gone), and a plain yes never allows a prompt that turned risky
+  meanwhile. Every action, its tier and its confirmation is in the
   Debug log (kind "action").
 - Project map (`src/projects.rs`): which host each project is on, from
   each host's project list (on connect, every minute, when a session names

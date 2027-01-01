@@ -8,6 +8,7 @@ mod common;
 use common::*;
 use serde_json::json;
 use vibe_jarvis::actions;
+use vibe_jarvis::snapshot::PermissionAsk;
 use vibe_proto::{ChatEvent, ClientMsg, ServerMsg, SessionStatus};
 
 /// The chat history of session `sid` has `n` results.
@@ -43,6 +44,103 @@ pub fn id_in(text: &str) -> String {
     text[at..].chars().take(8).collect()
 }
 
+/// The confirmation id in a "NOT DONE YET" text.
+fn confirmation_in(text: &str) -> String {
+    let at = text.find("confirm with id \"").expect("a confirmation id") + 17;
+    text[at..].split('"').next().unwrap().to_string()
+}
+
+/// A permission prompt waiting in `sid` (as the host would push it).
+fn ask_permission(slot: &vibe_jarvis::hosts::Slot, sid: &str, rid: &str, summary: &str) {
+    slot.lock().permissions.insert(
+        rid.into(),
+        PermissionAsk {
+            session_id: sid.into(),
+            request_id: rid.into(),
+            tool_name: "Bash".into(),
+            summary: summary.into(),
+        },
+    );
+}
+
+/// A held `answer_prompt` answers the very prompt it read back (or as a
+/// message when it read back a message), and the everyday path won't
+/// allow a risky prompt on a plain yes.
+async fn permission_prompts_are_pinned(
+    jarvis: &vibe_jarvis::app::Jarvis,
+    slot: &vibe_jarvis::hosts::Slot,
+    sid: &str,
+) {
+    let sid8 = &sid[..8];
+    // "rm -rf build" read back; then it's answered elsewhere and another
+    // (harmless) prompt is waiting: "do it" allows neither.
+    ask_permission(slot, sid, "r1", "rm -rf build");
+    let (text, _) = brain_tool(
+        jarvis,
+        actions::ANSWER_PROMPT,
+        json!({"session": sid8, "answer": "yes"}),
+    )
+    .await;
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+    assert!(
+        text.contains("Allow Bash in") && text.contains("rm -rf build"),
+        "{text}"
+    );
+    let id = confirmation_in(&text);
+    slot.lock().permissions.remove("r1");
+    ask_permission(slot, sid, "r2", "ls");
+    let (text, _) = jarvis
+        .ask(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .await;
+    assert!(
+        text.starts_with(
+            "confirm said (error): Refused: the permission prompt that was read back isn't waiting"
+        ),
+        "{text}"
+    );
+    assert!(
+        slot.lock().permissions.contains_key("r2"),
+        "r2 was answered"
+    );
+    slot.lock().permissions.clear();
+
+    // The everyday path: a risky prompt turned up between the tier check
+    // and the run: a plain yes is refused, the prompt stays.
+    ask_permission(slot, sid, "r3", "git push --force origin master");
+    let e = actions::run(
+        &jarvis.pool,
+        actions::ANSWER_PROMPT,
+        &json!({"session": sid8, "answer": "yes"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("that needs a read-back"), "{e}");
+    assert!(slot.lock().permissions.contains_key("r3"));
+    slot.lock().permissions.clear();
+
+    // A risky message read back, then a permission prompt turns up: the
+    // confirmed answer still goes as the message, the prompt stays.
+    let (text, _) = brain_tool(
+        jarvis,
+        actions::ANSWER_PROMPT,
+        json!({"session": sid8, "answer": "yes, delete the old fixtures"}),
+    )
+    .await;
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+    assert!(text.contains("Answer \""), "{text}");
+    let id = confirmation_in(&text);
+    ask_permission(slot, sid, "r4", "rm -rf /");
+    let (text, _) = jarvis
+        .ask(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .await;
+    assert!(
+        text.starts_with("confirm said: Sent \"yes, delete the old fixtures\""),
+        "{text}"
+    );
+    assert!(slot.lock().permissions.contains_key("r4"));
+    slot.lock().permissions.clear();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_answer_stop_merge_end_and_discard() {
     setup_env();
@@ -63,8 +161,8 @@ async fn start_answer_stop_merge_end_and_discard() {
     assert!(matches!(r, ServerMsg::ProjectOpened(_)), "{r:?}");
 
     // Start: over the pipe, as Claude calls it.
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::START_SESSION,
         json!({"project": "demo-app", "prompt": "fix the tray icon"}),
     )
@@ -83,8 +181,8 @@ async fn start_answer_stop_merge_end_and_discard() {
     answered(&slot, &sid, 1).await;
 
     // Answer it: a chat session gets the answer as a message.
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::ANSWER_PROMPT,
         json!({"session": sid8, "answer": "run them again"}),
     )
@@ -94,31 +192,31 @@ async fn start_answer_stop_merge_end_and_discard() {
     answered(&slot, &sid, 2).await;
 
     // Unknown sessions and missing arguments are errors.
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::STOP_SESSION,
         json!({"session": "nothing like it"}),
     )
     .await;
     assert!(err && text.contains("No session matches"), "{text}");
-    let (text, err) = pipe_tool(&endpoint, actions::START_SESSION, json!({})).await;
+    let (text, err) = brain_tool(&jarvis, actions::START_SESSION, json!({})).await;
     assert!(err && text.contains("project is required"), "{text}");
 
     // Risky over the pipe: held, with a read-back; confirm without the
     // user saying "do it" is refused, and nothing happened.
-    let (text, err) = pipe_tool(&endpoint, actions::MERGE, json!({"session": sid8})).await;
+    let (text, err) = brain_tool(&jarvis, actions::MERGE, json!({"session": sid8})).await;
     assert!(!err, "{text}");
     assert!(text.starts_with("NOT DONE YET"), "{text}");
     assert!(text.contains("Merge \""), "{text}");
     assert!(text.contains("call confirm with id \"c1\""), "{text}");
-    let (text, err) = pipe_tool(&endpoint, actions::CONFIRM, json!({"id": "c1"})).await;
+    let (text, err) = brain_tool(&jarvis, actions::CONFIRM, json!({"id": "c1"})).await;
     assert!(err && text.starts_with("Refused"), "{text}");
     assert!(slot.lock().sessions.contains_key(&sid));
-    let (text, err) = pipe_tool(&endpoint, actions::CONFIRM, json!({"id": "c9"})).await;
+    let (text, err) = brain_tool(&jarvis, actions::CONFIRM, json!({"id": "c9"})).await;
     assert!(err && text.contains("No confirmation"), "{text}");
     // A risky prompt is held too.
-    let (text, _) = pipe_tool(
-        &endpoint,
+    let (text, _) = brain_tool(
+        &jarvis,
         actions::START_SESSION,
         json!({"project": "demo-app", "prompt": "rm -rf the build folder"}),
     )
@@ -146,6 +244,23 @@ async fn start_answer_stop_merge_end_and_discard() {
             "{want}: {actions_logged:?}"
         );
     }
+
+    // Outside a user's turn (straight over the pipe, as a job's result
+    // turn or another client would): every write tool is refused.
+    for (name, args) in [
+        (actions::START_SESSION, json!({"project": "demo-app"})),
+        (actions::CONFIRM, json!({"id": "c2"})),
+        (actions::STOP_SESSION, json!({"session": sid8})),
+    ] {
+        let (text, err) = pipe_tool(&endpoint, name, args).await;
+        assert!(
+            err && text.contains("only runs while answering the user's own words"),
+            "{name}: {text}"
+        );
+    }
+    assert_eq!(slot.lock().sessions.len(), 1);
+
+    permission_prompts_are_pinned(&jarvis, &slot, &sid).await;
 
     // Stop (straight through the actions: no gate involved here).
     let text = actions::run(

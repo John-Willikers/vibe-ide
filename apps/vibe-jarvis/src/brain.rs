@@ -268,6 +268,18 @@ pub struct Brain {
     /// Set while `claude` isn't installed: what to tell the user.
     missing: Mutex<Option<String>>,
     generation: AtomicU64,
+    /// The question being answered now is the user's ([`Brain::ask_user`]),
+    /// not a job's result: only then may the write tools run.
+    user_turn: std::sync::atomic::AtomicBool,
+}
+
+/// Clears [`Brain::user_turn`] when the turn ends, however it ends.
+struct TurnFlag<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for TurnFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Stderr lines kept for error messages.
@@ -285,6 +297,7 @@ impl Brain {
             claude: Mutex::new(claude),
             missing: Mutex::new(None),
             generation: AtomicU64::new(0),
+            user_turn: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -348,8 +361,25 @@ impl Brain {
         }
     }
 
-    /// Answer `question`.
+    /// Whether the brain is answering the user's own words right now
+    /// (the write tools' gate checks it: a job-result turn can't act).
+    pub fn in_user_turn(&self) -> bool {
+        self.user_turn.load(Ordering::SeqCst)
+    }
+
+    /// Answer the user's `question`: a turn in which the write tools may
+    /// run ([`in_user_turn`](Self::in_user_turn)).
+    pub async fn ask_user(self: &Arc<Self>, question: &str) -> Result<Reply, String> {
+        self.ask_as(question, true).await
+    }
+
+    /// Answer `question` (not the user's words: a job's result). The write
+    /// tools refuse during it.
     pub async fn ask(self: &Arc<Self>, question: &str) -> Result<Reply, String> {
+        self.ask_as(question, false).await
+    }
+
+    async fn ask_as(self: &Arc<Self>, question: &str, user: bool) -> Result<Reply, String> {
         if let Some(text) = self
             .missing
             .lock()
@@ -359,6 +389,10 @@ impl Brain {
             return Err(text);
         }
         let mut slot = self.proc.lock().await;
+        // Set once this turn holds the process (a job's turn queued behind
+        // it never sees it), cleared when it ends.
+        self.user_turn.store(user, Ordering::SeqCst);
+        let _turn = TurnFlag(&self.user_turn);
         let mut retried = false;
         loop {
             if let Some(msg) = self.gave_up_message(true) {

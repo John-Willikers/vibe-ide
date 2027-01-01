@@ -253,6 +253,9 @@ pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<Stri
         END_SESSION => risky("it ends the session"),
         DISCARD_BRANCH => risky("it deletes the branch and its unmerged work"),
         MERGE => risky("it merges into the base branch"),
+        OPEN_GUI if args.get("start_session").and_then(Value::as_bool) != Some(true) => {
+            (Tier::Everyday, None)
+        }
         START_SESSION | OPEN_GUI => match arg(args, "prompt").and_then(risky_text) {
             Some(why) => risky(&format!("the prompt says so: {why}")),
             None => (Tier::Everyday, None),
@@ -346,9 +349,17 @@ pub async fn prepare(
                     let answer = arg(args, "answer").unwrap_or_default();
                     match waiting_permission(&slot, &s.id) {
                         Some(ask) => {
-                            format!("Allow {} in {who}: {}", ask.tool_name, ask.summary.trim())
+                            exact["request_id"] = json!(ask.request_id);
+                            let verb = match yes_or_no(answer) {
+                                Some(false) => "Deny",
+                                _ => "Allow",
+                            };
+                            format!("{verb} {} in {who}: {}", ask.tool_name, ask.summary.trim())
                         }
-                        None => format!("Answer {who} with {answer:?}"),
+                        None => {
+                            exact["as_message"] = json!(true);
+                            format!("Answer {who} with {answer:?}")
+                        }
                     }
                 }
                 _ => format!("{name} on {who}"),
@@ -359,15 +370,32 @@ pub async fn prepare(
 }
 
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
-/// run, risky ones are held for "do it"; `confirm` runs a held one.
+/// run, risky ones are held for "do it"; `confirm` runs a held one. All of
+/// them refuse unless `user_turn` (the brain is answering the user's own
+/// words, see [`crate::brain::Brain::in_user_turn`]).
 pub async fn call(
     pool: &Arc<HostPool>,
     gate: &Gate,
     hub: &Hub,
     gui: Option<&Path>,
+    user_turn: bool,
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
+    // Only in a turn the user started (their words in front of the
+    // brain): not while it reads a job's result, not from another client.
+    if !user_turn {
+        let why = format!(
+            "Refused: {name} only runs while answering the user's own words (this turn isn't \
+             theirs). Nothing was done; tell the user, and let them ask for it."
+        );
+        hub.debug(
+            DebugKind::Action,
+            &format!("{name}: refused outside a user turn"),
+            &args.to_string(),
+        );
+        return Err(why);
+    }
     if name == CONFIRM {
         let id = arg(args, "id").ok_or("id is required: the confirmation id.")?;
         let held = match gate.confirm(id) {
@@ -566,7 +594,33 @@ pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Strin
         ANSWER_PROMPT => {
             let (slot, s) = session_of(pool, args)?;
             let answer = arg(args, "answer").ok_or("answer is required.")?;
-            if let Some(ask) = waiting_permission(&slot, &s.id) {
+            // A confirmed read-back is pinned: to that very permission
+            // prompt (`request_id`), or as a message (`as_message`).
+            let pinned = arg(args, "request_id");
+            let as_message = args.get("as_message").and_then(Value::as_bool) == Some(true);
+            let permission = match pinned {
+                Some(rid) => {
+                    let ask = slot
+                        .lock()
+                        .permissions
+                        .get(rid)
+                        .filter(|p| p.session_id == s.id)
+                        .cloned();
+                    match ask {
+                        Some(ask) => Some(ask),
+                        None => {
+                            return Err(format!(
+                                "Refused: the permission prompt that was read back isn't waiting \
+                                 in {} any more (answered or gone). Nothing was sent.",
+                                describe(&slot, &s)
+                            ));
+                        }
+                    }
+                }
+                None if as_message => None,
+                None => waiting_permission(&slot, &s.id),
+            };
+            if let Some(ask) = permission {
                 let Some(allow) = yes_or_no(answer) else {
                     return Err(format!(
                         "{} is asking permission for {} ({}): answer yes or no.",
@@ -575,6 +629,21 @@ pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Strin
                         ask.summary
                     ));
                 };
+                // Not read back (the everyday path): a prompt that turned
+                // up risky since (or in the meantime) isn't allowed on a
+                // plain yes.
+                if allow
+                    && pinned.is_none()
+                    && let Some(why) = risky_text(&format!("{} {}", ask.tool_name, ask.summary))
+                {
+                    return Err(format!(
+                        "Refused: {} now asks to allow {} ({}), and {why}: that needs a read-back. \
+                         Call answer_prompt again to read it back to the user. Nothing was sent.",
+                        describe(&slot, &s),
+                        ask.tool_name,
+                        ask.summary.trim()
+                    ));
+                }
                 slot.request(ClientMsg::PermissionReply {
                     session_id: s.id.clone(),
                     request_id: ask.request_id.clone(),
@@ -705,6 +774,25 @@ mod tests {
         );
         assert!(specs().iter().all(|t| !t.read_only));
         assert!(is_action(MERGE) && !is_action("list_hosts"));
+    }
+
+    #[tokio::test]
+    async fn open_gui_is_risky_only_when_it_starts_a_risky_session() {
+        let (hub, _) = crate::hub::tests::hub();
+        let pool = HostPool::new(hub, "vibed".into(), Default::default());
+        let tier = |args: Value| classify(&pool, OPEN_GUI, &args).0;
+        assert_eq!(
+            tier(json!({"project": "p", "prompt": "rm -rf x"})),
+            Tier::Everyday
+        );
+        assert_eq!(
+            tier(json!({"project": "p", "start_session": true, "prompt": "rm -rf x"})),
+            Tier::Risky
+        );
+        assert_eq!(
+            tier(json!({"project": "p", "start_session": true, "prompt": "fix it"})),
+            Tier::Everyday
+        );
     }
 
     #[test]

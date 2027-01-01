@@ -49,7 +49,7 @@ async fn open_gui_starts_the_gui_or_switches_the_running_one() {
     .unwrap();
 
     // No GUI running: it's started on that host and project.
-    let (text, err) = pipe_tool(&endpoint, actions::OPEN_GUI, json!({"project": "demo"})).await;
+    let (text, err) = brain_tool(&jarvis, actions::OPEN_GUI, json!({"project": "demo"})).await;
     assert!(!err, "{text}");
     assert!(
         text.starts_with("Opened Vibe IDE on demo-app on "),
@@ -68,8 +68,8 @@ async fn open_gui_starts_the_gui_or_switches_the_running_one() {
     gui.send(&Request::Subscribe).await.unwrap();
     assert!(matches!(gui.next().await.unwrap(), Some(Event::Panel(_))));
     wait_for("the GUI watching", || jarvis.hub.watchers() > 0).await;
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::OPEN_GUI,
         json!({"project": "demo-app", "start_session": true, "prompt": "fix the tray icon"}),
     )
@@ -105,8 +105,8 @@ async fn open_gui_starts_the_gui_or_switches_the_running_one() {
     assert!(!args_file.exists(), "a second GUI was started");
 
     // A risky first prompt waits for "do it" here too.
-    let (text, _) = pipe_tool(
-        &endpoint,
+    let (text, _) = brain_tool(
+        &jarvis,
         actions::OPEN_GUI,
         json!({"project": "demo-app", "start_session": true, "prompt": "git push --force"}),
     )

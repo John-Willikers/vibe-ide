@@ -25,7 +25,6 @@ async fn a_project_on_two_hosts_asks_which() {
             local_host("b", "server-b", &b),
         ],
     );
-    let endpoint = cfg.endpoint.clone();
     let (jarvis, _ui) = start_app(cfg).await;
     all_up(&jarvis).await;
     let slot_a = jarvis.pool.find(Some("a")).unwrap().remove(0);
@@ -41,8 +40,8 @@ async fn a_project_on_two_hosts_asks_which() {
     }
 
     // Made after the hosts were listed: found by listing them again.
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::START_SESSION,
         json!({"project": "only-b", "prompt": "fix the tray icon"}),
     )
@@ -54,8 +53,8 @@ async fn a_project_on_two_hosts_asks_which() {
     assert!(text.contains(&format!("only-b on {host}")), "{text}");
 
     // On both: the question, naming both hosts; nothing started.
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::START_SESSION,
         json!({"project": "shared"}),
     )
@@ -70,8 +69,8 @@ async fn a_project_on_two_hosts_asks_which() {
     assert!(slot_a.lock().sessions.is_empty());
 
     // With the host: started there.
-    let (text, err) = pipe_tool(
-        &endpoint,
+    let (text, err) = brain_tool(
+        &jarvis,
         actions::START_SESSION,
         json!({"project": "shared", "host": "server-a"}),
     )
@@ -91,11 +90,6 @@ async fn a_project_on_two_hosts_asks_which() {
     );
 
     // A project nowhere.
-    let (text, err) = pipe_tool(
-        &endpoint,
-        actions::START_SESSION,
-        json!({"project": "mars"}),
-    )
-    .await;
+    let (text, err) = brain_tool(&jarvis, actions::START_SESSION, json!({"project": "mars"})).await;
     assert!(err && text.contains("No project called \"mars\""), "{text}");
 }
