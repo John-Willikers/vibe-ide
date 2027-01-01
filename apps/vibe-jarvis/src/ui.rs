@@ -54,8 +54,15 @@ impl ToastSpeaker {
 
 impl Speaker for ToastSpeaker {
     fn say(&self, text: &str) {
-        self.ui.toast("Jarvis", &toast_text(text));
+        self.ui.toast("Jarvis", &toast_text(lead(text)));
     }
+}
+
+/// The lead of an answer: its first paragraph (the brain is asked to put
+/// the answer there; details follow a blank line and stay in the panel).
+pub fn lead(text: &str) -> &str {
+    let text = text.trim();
+    text.split("\n\n").next().unwrap_or(text).trim()
 }
 
 /// Longest toast text (Windows shows about 255 characters of a balloon).
@@ -90,5 +97,14 @@ mod tests {
         let t = toast_text(&long);
         assert!(t.ends_with('…'));
         assert!(t.chars().count() <= MAX_TOAST + 1);
+    }
+
+    #[test]
+    fn toasts_carry_the_lead() {
+        assert_eq!(
+            lead("Nothing's running, boss.\n\nDetails: CPU 4%."),
+            "Nothing's running, boss."
+        );
+        assert_eq!(lead("one line"), "one line");
     }
 }

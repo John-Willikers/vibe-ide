@@ -75,9 +75,9 @@ fn main() -> ExitCode {
     };
     let code = match cli.cmd {
         Some(Cmd::Mcp { endpoint }) => {
-            let _ = endpoint;
-            eprintln!("vibe-jarvis mcp: not built yet");
-            ExitCode::FAILURE
+            let endpoint = endpoint.unwrap_or_else(vibe_client::jarvis::endpoint);
+            rt.block_on(vibe_jarvis::mcp::serve_stdio(endpoint));
+            ExitCode::SUCCESS
         }
         Some(Cmd::Ask { text }) => rt.block_on(ask(text.join(" "))),
         None => run_app(&rt, cli.no_tray, cli.vibed),

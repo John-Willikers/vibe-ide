@@ -12,6 +12,8 @@
 //!   in front of each question;
 //! - [`server`]: the local pipe clients talk to (the GUI's Jarvis panel,
 //!   `vibe-jarvis mcp`, `vibe-jarvis ask`);
+//! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
+//!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
@@ -24,8 +26,10 @@ pub mod hosts;
 pub mod hub;
 pub mod instance;
 pub mod logging;
+pub mod mcp;
 pub mod server;
 pub mod settings;
 pub mod snapshot;
+pub mod tools;
 pub mod tray;
 pub mod ui;

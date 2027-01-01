@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedReceiver;
+use vibe_client::jarvis::DebugKind;
 
 use crate::brain::{Brain, BrainConfig};
 use crate::hosts::{Backoff, HostPool, HostSource};
@@ -60,6 +61,7 @@ impl Config {
             .map_or_else(|| PathBuf::from("claude"), PathBuf::from);
         let mut brain = BrainConfig::new(claude, default_work_dir());
         brain.mcp = Some((exe.clone(), endpoint.clone()));
+        brain.tools = crate::tools::names();
         Self {
             endpoint,
             exe,
@@ -165,9 +167,25 @@ impl Jarvis {
         }
     }
 
-    /// A tool call from `vibe-jarvis mcp`.
-    pub async fn tool(&self, name: &str, _args: &serde_json::Value) -> (String, bool) {
-        (format!("unknown tool {name:?}"), true)
+    /// A tool call from `vibe-jarvis mcp` (Claude's): run it, with the
+    /// call and its result in the debug log.
+    pub async fn tool(&self, name: &str, args: &serde_json::Value) -> (String, bool) {
+        let input = if args.is_null() {
+            "{}".to_string()
+        } else {
+            args.to_string()
+        };
+        self.hub.debug(DebugKind::ToolCall, name, &input);
+        let (text, is_error) = match crate::tools::call(&self.pool, name, args).await {
+            Ok(t) => (t, false),
+            Err(t) => (t, true),
+        };
+        self.hub.debug(
+            DebugKind::ToolResult,
+            &format!("{name}{}", if is_error { " (error)" } else { "" }),
+            &text,
+        );
+        (text, is_error)
     }
 
     /// "Open panel": the GUIs watching show it; with none, start the GUI
