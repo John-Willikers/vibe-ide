@@ -394,7 +394,7 @@ pub fn render_panel(
                 .status
                 .jobs
                 .iter()
-                .map(|j| (0, format!("{} ({})", j.title, j.state))),
+                .map(|j| (0, format!("{} ({:?})", j.title, j.state))),
             "No jobs running. Longer work Jarvis hands off shows here.",
             cx,
         ),

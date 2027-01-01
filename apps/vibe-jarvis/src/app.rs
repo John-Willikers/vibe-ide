@@ -84,6 +84,8 @@ pub struct Jarvis {
     pub hub: Arc<Hub>,
     pub pool: Arc<HostPool>,
     pub brain: Arc<Brain>,
+    /// Background Opus / Fable jobs.
+    pub jobs: Arc<crate::jobs::Jobs>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -102,19 +104,36 @@ impl Jarvis {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
             Arc::new(move || {
-                crate::context::render(
+                let status = hub.status();
+                let text = crate::context::render(
                     &pool.hosts(),
-                    &hub.status().held,
+                    &status.held,
                     &crate::context::now_text(),
-                )
+                );
+                crate::jobs::with_jobs(text, &status.jobs)
             })
         };
-        let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), context);
+        let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
+        let jobs = {
+            let for_claude = Arc::clone(&brain);
+            let for_results = Arc::clone(&brain);
+            crate::jobs::Jobs::new(
+                crate::jobs::JobsConfig::from_brain(&cfg.brain),
+                Arc::clone(&hub),
+                Arc::new(move || for_claude.claude()),
+                context,
+                Arc::new(move |q: String| {
+                    let brain = Arc::clone(&for_results);
+                    Box::pin(async move { brain.ask(&q).await.map(|r| r.text) })
+                }),
+            )
+        };
         let jarvis = Arc::new(Self {
             cfg,
             hub,
             pool,
             brain,
+            jobs,
             recheck: tokio::sync::Notify::new(),
         });
         tokio::spawn(crate::server::serve(listener, Arc::clone(&jarvis)));
@@ -203,17 +222,23 @@ impl Jarvis {
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
         self.hub.user_said(text);
-        match self.brain.ask(text).await {
+        self.jobs.take_turn_lines();
+        let answer = self.brain.ask(text).await;
+        // What an escalation made during the turn has to say, whatever
+        // the brain's own words.
+        let lines = self.jobs.take_turn_lines();
+        match answer {
             Ok(reply) => {
-                let text = if reply.text.is_empty() {
+                let text = if reply.text.is_empty() && lines.is_empty() {
                     "I came up blank on that one, boss.".to_string()
                 } else {
-                    reply.text
+                    crate::jobs::with_lines(&reply.text, &lines)
                 };
                 self.hub.jarvis_said(&text);
                 (text, false)
             }
             Err(msg) => {
+                let msg = crate::jobs::with_lines(&msg, &lines);
                 self.hub.jarvis_said(&msg);
                 (msg, true)
             }
@@ -229,7 +254,12 @@ impl Jarvis {
             args.to_string()
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
-        let (text, is_error) = match crate::tools::call(&self.pool, name, args).await {
+        let result = if name == crate::escalate::ESCALATE {
+            crate::escalate::parse_args(args).map(|a| self.jobs.escalate(a))
+        } else {
+            crate::tools::call(&self.pool, name, args).await
+        };
+        let (text, is_error) = match result {
             Ok(t) => (t, false),
             Err(t) => (t, true),
         };
