@@ -165,6 +165,39 @@ pub fn negated_at(before: &str) -> bool {
     false
 }
 
+/// Why-texts of risky calls that delete or throw away for good: the
+/// close and delete keys ([`crate::computer::keys::Combo::risky`]), a
+/// command or words that delete files or throw work away
+/// ([`risky_text`]), a computer-use intent that empties the Recycle Bin,
+/// uninstalls, formats or discards unsaved work
+/// ([`crate::computer::intent_risk`]), discarding a branch's work.
+const PERMANENT: [&str; 9] = [
+    DELETES_FILES,
+    THROWS_WORK_AWAY,
+    "it throws unsaved work away",
+    "it deletes for good",
+    "it closes the window",
+    "it closes a tab",
+    "it uninstalls, formats or resets",
+    "it empties the recycle bin",
+    "it deletes the branch and its unmerged work",
+];
+
+/// A risky call's reason (`why`, from [`crate::actions::classify`]) says
+/// it deletes something for good: never run just because skip permissions
+/// is on ([`SKIP_REFUSED`]).
+pub fn permanent_delete(why: &str) -> bool {
+    let why = why.to_lowercase();
+    PERMANENT.iter().any(|p| why.contains(&p.to_lowercase()))
+}
+
+/// What a permanent delete gets while skip permissions is on.
+pub const SKIP_REFUSED: &str = "Refused: that deletes something for good, and permanent deletes \
+                                are off-limits while skip permissions is on, even when asked. \
+                                Nothing was done. Tell the user plainly: they can turn skip \
+                                permissions off in the Jarvis panel's Safety tab and ask again (I \
+                                ask first then), or do the delete themselves.";
+
 /// The user's words say "do it" (and not "don't do it").
 pub fn is_do_it(text: &str) -> bool {
     let w = words(text);
@@ -527,6 +560,36 @@ mod tests {
             assert_eq!(risky_text(fine), None, "{fine}");
         }
         assert_eq!(risky_text("force-push it"), Some("it force-pushes"));
+    }
+
+    #[test]
+    fn permanent_deletes_by_their_reasons() {
+        for why in [
+            "it deletes for good, past the Recycle Bin",
+            "it closes the window (unsaved work may be lost)",
+            "the prompt says so: it deletes files",
+            "it allows Bash (rm -rf build): it deletes files",
+            "it types and runs something that says so: it throws work away",
+            "it empties the Recycle Bin for good",
+            "it uninstalls, formats or resets something",
+            "it throws unsaved work away",
+            "it deletes the branch and its unmerged work",
+        ] {
+            assert!(permanent_delete(why), "{why}");
+        }
+        for why in [
+            crate::computer::SENDS,
+            "it merges into the base branch",
+            "it ends the session",
+            "it spends money",
+            "the prompt says so: it force-pushes",
+            "it confirms something that can't be taken back",
+            // Removing a song from a queue, blocking a user: not a delete
+            // of files or work.
+            "it deletes or removes something",
+        ] {
+            assert!(!permanent_delete(why), "{why}");
+        }
     }
 
     #[test]

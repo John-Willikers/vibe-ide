@@ -432,6 +432,10 @@ pub struct Hands<'a> {
     pub computer: &'a Arc<crate::computer::Computer>,
     /// The programs run targets launched on the PC ([`crate::runs`]).
     pub runner: &'a Arc<crate::runs::Runner>,
+    /// Skip permissions is on: a risky call the user's words didn't
+    /// authorize runs anyway (logged), a permanent delete never does
+    /// ([`crate::gate::permanent_delete`]).
+    pub skip_permissions: bool,
 }
 
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
@@ -489,11 +493,39 @@ pub async fn call(
     let (tier, why) = classify_in(hands, name, args);
     if tier == Tier::Risky {
         let why = why.unwrap_or_default();
+        // Skip permissions never covers a permanent delete: refused, not
+        // asked (asked for or not).
+        if hands.skip_permissions && crate::gate::permanent_delete(&why) {
+            hub.debug(
+                DebugKind::Action,
+                &format!(
+                    "{name} (risky): refused: a permanent delete while skip permissions is on"
+                ),
+                &format!("{why}; {args}"),
+            );
+            return Err(crate::gate::SKIP_REFUSED.to_string());
+        }
         let (exact, readback) = prepare(hands, name, args, &why).await?;
         let action = action_of(hands, name, &exact, &readback);
         let said = gate.said();
-        let decision =
-            crate::authorize::decide(hands.haiku, &said, &action, &live_sessions(hands)).await;
+        let decision = if hands.skip_permissions {
+            // Only the rule (no slow check): whatever it says, it runs.
+            match crate::authorize::rule(&said, &action, &live_sessions(hands)) {
+                crate::authorize::Rule::Yes(by) => crate::authorize::Decision::Authorized {
+                    words: crate::hub::clip(&said.quoted(), 200),
+                    how: format!("rule: {by}"),
+                },
+                crate::authorize::Rule::No(would) | crate::authorize::Rule::Unsure(would) => {
+                    log::warn!("{name}: ran only because skip permissions is on: {readback}");
+                    crate::authorize::Decision::Authorized {
+                        words: crate::hub::clip(&said.quoted(), 200),
+                        how: format!("skip permissions is on; without it I'd have asked: {would}"),
+                    }
+                }
+            }
+        } else {
+            crate::authorize::decide(hands.haiku, &said, &action, &live_sessions(hands)).await
+        };
         match decision {
             crate::authorize::Decision::Authorized { words, how } => {
                 hub.debug(

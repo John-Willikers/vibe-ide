@@ -809,6 +809,17 @@ pub fn intent_risk(intent: &str) -> Option<&'static str> {
     let text = w.join(" ");
     let phrase = |list: &[&str]| list.iter().any(|p| text.contains(p));
     if phrase(&[
+        "empty the recycle bin",
+        "empty recycle bin",
+        "emptying the recycle bin",
+        "empty the bin",
+        "empty the trash",
+        "empty trash",
+        "emptying the trash",
+    ]) {
+        return Some("it empties the Recycle Bin for good");
+    }
+    if phrase(&[
         "dont save",
         "do not save",
         "without saving",

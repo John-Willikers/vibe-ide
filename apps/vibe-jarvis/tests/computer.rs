@@ -1029,3 +1029,107 @@ async fn shift_enter_is_a_new_line_only_in_a_chat_apps_own_program() {
     let a = ask_ok(&jarvis, &lines(&discord)).await;
     assert!(a.contains("type_text said: Done: type"), "{a}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_permissions_sends_without_asking_but_refuses_permanent_deletes() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, fake, _) =
+        with_screen(tmp.path(), vec![notepad(), chat(8, "Dale - Discord")]).await;
+    fake.windows
+        .lock()
+        .unwrap()
+        .push((8, 88, Some(Rect::new(300, 100, 800, 600))));
+    jarvis.set_safety(vibe_client::jarvis::SafetySettings {
+        skip_permissions: true,
+    });
+    let enter_sent = |sent: &[Step]| sent.iter().any(|s| matches!(s, Step::Key(0x0D, true)));
+
+    // A message the user didn't dictate: sent, no question, logged.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "what's dale saying",
+            &format!(
+                "calls screenshot {} ;; type_text {} ;; key {}",
+                json!({"target": "dale"}),
+                json!({"text": "on my way", "intent": "type the reply", "look": false}),
+                json!({"combo": "enter", "intent": "send the reply", "look": false})
+            ),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: Done: press enter"), "{a}");
+    assert!(enter_sent(&fake.take_sent()));
+    assert!(
+        actions_logged(&jarvis)
+            .iter()
+            .any(|(t, _)| t.starts_with("key (risky): authorized by")
+                && t.contains("skip permissions is on")),
+        "{:#?}",
+        actions_logged(&jarvis)
+    );
+
+    // Permanent deletes: refused, asked for or not, nothing sent.
+    for (words, script) in [
+        (
+            "shift delete that file",
+            format!(
+                "calls screenshot {} ;; key {}",
+                json!({"target": "notepad"}),
+                json!({"combo": "shift+delete", "intent": "delete the file", "look": false})
+            ),
+        ),
+        (
+            "run rm -rf build in there",
+            format!(
+                "calls screenshot {} ;; type_text {}",
+                json!({"target": "notepad"}),
+                json!({"text": "rm -rf build", "press_enter": true, "intent": "run it", "look": false})
+            ),
+        ),
+        (
+            "empty the recycle bin",
+            format!(
+                "calls screenshot {} ;; click {}",
+                json!({"target": "notepad"}),
+                json!({"x": 100, "y": 100, "intent": "empty the Recycle Bin", "look": false})
+            ),
+        ),
+    ] {
+        let a = ask_ok(&jarvis, &scripted(&jarvis, words, &script)).await;
+        assert!(
+            a.contains("Refused: that deletes something for good"),
+            "{words}: {a}"
+        );
+        assert!(!a.contains("NOT DONE YET"), "{words}: {a}");
+        let sent = fake.take_sent();
+        assert!(
+            !sent.iter().any(|s| matches!(
+                s,
+                Step::Key(0x2E, true) | Step::Key(0x0D, true) | Step::Button(_, true)
+            )) && !sent.iter().any(|s| matches!(s, Step::Char(_))),
+            "{words}: {sent:?}"
+        );
+    }
+    // Typed first, the Enter alone after: refused at the Enter, as with
+    // the setting off (split_enter).
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "type rm -rf build and press enter",
+            &format!(
+                "calls screenshot {} ;; type_text {} ;; key {}",
+                json!({"target": "notepad"}),
+                json!({"text": "rm -rf build", "intent": "type it", "look": false}),
+                json!({"combo": "enter", "intent": "run it", "look": false})
+            ),
+        ),
+    )
+    .await;
+    assert!(a.contains("that Enter would run something risky"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+    assert!(jarvis.gate.pending().is_empty());
+}

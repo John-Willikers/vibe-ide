@@ -469,3 +469,135 @@ async fn start_answer_stop_merge_end_and_discard() {
     .unwrap();
     assert!(text.contains("deleted branch vibe/"), "{text}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_permissions_runs_risky_calls_but_never_permanent_deletes() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_echo_agent(&tmp.path().join("srv"));
+    let _daemon = Daemon::start(&state).await;
+    let mut cfg = app_config(tmp.path(), vec![local_host("box", "server-1", &state)]);
+    let settings = tmp.path().join("jarvis.json");
+    cfg.settings_path = Some(settings.clone());
+    let (jarvis, _ui) = start_app(cfg).await;
+    all_up(&jarvis).await;
+    // Off on a fresh install.
+    assert!(!jarvis.skip_permissions());
+    assert!(!jarvis.hub.status().safety.skip_permissions);
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    let r = slot
+        .request(ClientMsg::CreateProject {
+            name: "demo-app".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::ProjectOpened(_)), "{r:?}");
+    let (text, _) = brain_tool(
+        &jarvis,
+        actions::START_SESSION,
+        json!({"project": "demo-app", "prompt": "fix the tray icon"}),
+    )
+    .await;
+    let sid8 = id_in(&text);
+    let sid = slot
+        .lock()
+        .sessions
+        .keys()
+        .find(|k| k.starts_with(&sid8))
+        .cloned()
+        .unwrap();
+    answered(&slot, &sid, 1).await;
+
+    // Off: an unasked force-push prompt is held.
+    let risky_prompt = json!({"project": "demo-app", "prompt": "fix it, then git push --force"});
+    let (text, _) = brain_tool_unasked(&jarvis, actions::START_SESSION, risky_prompt.clone()).await;
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+
+    // On (the panel's Safety tab): saved, shown.
+    jarvis.set_safety(vibe_client::jarvis::SafetySettings {
+        skip_permissions: true,
+    });
+    assert!(jarvis.hub.status().safety.skip_permissions);
+    let saved = vibe_jarvis::settings::JarvisSettings::load_from(&settings);
+    assert!(saved.safety.skip_permissions);
+
+    // The same prompt, and an unasked merge: they run, no question.
+    let (text, err) = brain_tool_unasked(&jarvis, actions::START_SESSION, risky_prompt).await;
+    assert!(!err && text.starts_with("Started \""), "{text}");
+    let (text, _) = brain_tool_unasked(&jarvis, actions::MERGE, json!({"session": sid8})).await;
+    assert!(!text.starts_with("NOT DONE YET"), "{text}");
+    assert!(
+        text.starts_with("Merged") || text.starts_with("Couldn't merge"),
+        "{text}"
+    );
+    // Each one logged as run only because of the setting.
+    let logged: Vec<String> = jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .filter(|d| d.kind == vibe_client::jarvis::DebugKind::Action)
+        .map(|d| d.text)
+        .collect();
+    for tool in ["start_session", "merge"] {
+        assert!(
+            logged
+                .iter()
+                .any(|t| t.starts_with(&format!("{tool} (risky): authorized by"))
+                    && t.contains("skip permissions is on; without it I'd have asked")),
+            "{tool}: {logged:#?}"
+        );
+    }
+
+    // Permanent deletes: refused outright (no question), asked for or
+    // not. A prompt that deletes files...
+    for words in [
+        "what's new",
+        "start a session that deletes the build folder",
+    ] {
+        let q = scripted(
+            &jarvis,
+            words,
+            &format!(
+                "tool {} {}",
+                actions::START_SESSION,
+                json!({"project": "demo-app", "prompt": "rm -rf the build folder"})
+            ),
+        );
+        let (text, _) = jarvis.ask(&q).await;
+        assert!(
+            text.contains("(error): Refused: that deletes something for good")
+                && text.contains("skip permissions"),
+            "{words}: {text}"
+        );
+    }
+    // ...and allowing a permission prompt that does.
+    ask_permission(&slot, &sid, "r1", "rm -rf build");
+    let (text, err) = brain_tool_unasked(
+        &jarvis,
+        actions::ANSWER_PROMPT,
+        json!({"session": sid8, "answer": "yes"}),
+    )
+    .await;
+    assert!(err && text.contains("permanent deletes"), "{text}");
+    assert!(slot.lock().permissions.contains_key("r1"));
+    let sessions = slot.lock().sessions.len();
+    assert_eq!(sessions, 2, "the rm -rf session never started");
+    // Only the question asked while it was off waits: nothing new held.
+    assert_eq!(
+        jarvis.gate.pending().len(),
+        1,
+        "{:?}",
+        jarvis.gate.pending()
+    );
+
+    // Off again: asked first, as before.
+    jarvis.set_safety(Default::default());
+    let (text, _) = brain_tool_unasked(
+        &jarvis,
+        actions::ANSWER_PROMPT,
+        json!({"session": sid8, "answer": "yes"}),
+    )
+    .await;
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+}

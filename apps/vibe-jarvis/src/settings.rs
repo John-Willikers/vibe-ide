@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vibe_client::jarvis::{EarsSettings, VoiceSettings};
+use vibe_client::jarvis::{EarsSettings, SafetySettings, VoiceSettings};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +19,8 @@ pub struct JarvisSettings {
     pub ears: EarsSettings,
     /// Computer use: the panic stop's hotkey, the step budget.
     pub computer: ComputerSettings,
+    /// Skip permissions (off unless the user turns it on).
+    pub safety: SafetySettings,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -109,6 +111,9 @@ mod tests {
         // Computer use's defaults: the panic hotkey and a 40-step budget.
         assert_eq!(back.computer.panic_hotkey, "Ctrl+Alt+Esc");
         assert_eq!(back.computer.budget(), 40);
+        // Skip permissions is off on a fresh install.
+        assert!(!back.safety.skip_permissions);
+        assert!(!JarvisSettings::default().safety.skip_permissions);
     }
 
     #[test]
