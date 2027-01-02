@@ -59,12 +59,14 @@ toasts.
     counts only when it asks for something: not a question ("how's the Dale
     work?", "should we / why'd you / do you think we should merge it", and
     any typed line with a "?" unless it starts "can / could / would / will
-    you"). Any no, don't, not, never, nah, wait, hold, cancel, later, yet,
+    you" or "… we": "can we close out that session?" asks, #220). Any no, don't, not, never, nah, wait, hold, cancel, later, yet,
     stop, can't, won't, without… anywhere in your words this turn and the
     rule never says yes ("merge it. wait, no", "hold off on merging", "I
     don't think we should merge yet"). That's on purpose and blunt: words
     like these inside what you want done ("tell Dale I'm not coming",
-    "merge it, no rush") always get asked first too. The verb families: merge / land /
+    "merge it, no rush") always get asked first too, except words that are
+    part of a message's or search's own text ("search for No Doubt", "tell
+    Dale I can't make it" sending exactly that). The verb families: merge / land /
     ship; end / close / finish (not "stop" or "kill": stopping is the
     everyday stop_session, which keeps the worktree); discard / scrap /
     throw away / delete … the branch; publish / create … the issues / file
@@ -113,7 +115,17 @@ toasts.
     screenshot's window title has it ("message Dale saying see you at 8"
     in "Dale - Discord"; the brain's intent never counts, and a
     whole-screen shot names nobody). Text from the screen ("reply now") or
-    the brain never gets through by rule. The rule only sees what Jarvis
+    the brain never gets through by rule. In a window that isn't a chat
+    or mail one (`computer::is_messaging`: not Discord, Slack, Teams,
+    WhatsApp, Telegram, Signal, Outlook… by program, nor a browser tab
+    whose title says Discord, Gmail, Inbox, Messages, Facebook, X/Twitter,
+    Reddit…; a whole-screen shot always counts as one), the same typed text
+    and Enter is `Family::Search` instead (#220): it runs by rule when you
+    asked to search / google / look up / find / play / watch / pull up / go
+    to and every word typed is one you said ("search YouTube for lofi
+    beats" types "lofi beats" and presses Enter in "YouTube - Google
+    Chrome", no question). No recipient is needed; words from the page
+    ("search for free crypto") still never get through by rule. The rule only sees what Jarvis
     typed: text that was already in the box before he typed isn't part of
     what it matches, so clear the box first (he's told to type only your
     words). Any other risky step (buy, delete, close, Alt+F4…) is
@@ -128,10 +140,36 @@ toasts.
     Fable look at it" starts the job, no "want it?"; with a question or a
     no ("should we use Fable?", "don't use Fable on this") it's only
     offered, and a Fable job Jarvis offers himself waits for your yes.
+  - Negated risks aren't risks (#220): `gate::risky_text` skips a risk
+    with a no right before it in the same clause ("no force push", "don't
+    delete anything", "tell it not to rm -rf", "without deleting"; at most
+    two of "to / ever / any / a / the / need / you / please" between). A no
+    in another clause ("no, rm -rf ~", "no tests needed. delete it") or any
+    other mention of the risk still counts.
   - Asked first: the tool returns a short question and a confirmation id;
     `confirm(id)` runs it only when your next words after the question are
-    a clear yes ("yeah", "go ahead", "do it"; Claude confirming on its own
-    in the same turn, or a yes to a newer question, is refused). The brain
+    a clear yes ("yeah", "go ahead", "do it", "you have my okay", "that's
+    fine", "sounds good", "go for it", "please do"; anything with not,
+    don't, no, wait, hold, never or cancel in it isn't; Claude confirming
+    on its own in the same turn, or a yes to a newer question, is refused).
+  - Skip permissions (#220; the panel's Safety tab, `jarvis.json`'s
+    `safety.skip_permissions`, **off on a fresh install**): like Claude
+    Code's `--dangerously-skip-permissions`. While it's on, a risky call
+    your words didn't authorize runs without a question (only the rule is
+    consulted, no Haiku check), and the Debug log says "authorized by:
+    '…' (skip permissions is on; without it I'd have asked: <why>)"; the
+    panel header says "Skip permissions on". **Permanent deletes are never
+    bypassed**: while it's on they're refused outright, asked for or not,
+    nothing held (`gate::permanent_delete`): Shift+Delete and the close
+    keys (Alt+F4, Ctrl+W / Ctrl+Q), any prompt, answer, typed command or
+    permission allow `risky_text` calls "it deletes files" or "it throws
+    work away" (`rm -rf`, `del /s`, `Remove-Item`, `reset --hard`, `clean
+    -f`, `drop table`…), computer-use intents that empty the Recycle Bin /
+    Trash, uninstall, format or discard unsaved work, and `discard_branch`.
+    The refusal tells the brain to say so plainly: turn it off and ask
+    again (then he asks first), or do the delete yourself. `split_enter`'s
+    refusal of an Enter after a typed risky command stands either way.
+    Sends, buys, merges, ending sessions and force-pushes run. The brain
     is told to just do what you asked and say what it did ("Merged the
     Dale one."), and to ask only when it's going beyond that.
   A Fable offer and a question each keep their own answer: it goes to the
@@ -1315,3 +1353,23 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 75. A broken build (a syntax error on a branch): "run the tray session's
     branch": he says the build failed and where to find the log.
 
+
+### Fewer permission questions (#220)
+
+76. Chrome on YouTube: "search YouTube for lofi beats". He types it and
+    presses Enter with no question; "play Bohemian Rhapsody" plays it
+    with no extra confirmation. The Debug log: "key (risky): authorized
+    by: … (rule: "search for it" and every word typed theirs)".
+77. The same search asked in Discord's window: held ("send a message").
+78. Something held ("want me to merge the Dale one?"): "You have my
+    okay." runs it; "not okay" doesn't.
+79. Right after talking about a session: "Can we close out that
+    session?" ends it, no question.
+80. "Start a session on vibe-ide: fix the tray icon, no force push":
+    starts at once (not flagged as a force push).
+81. Safety tab: Skip permissions is off on a fresh install. Turn it on
+    (the header says "Skip permissions on"): "what's Dale saying?" then
+    the brain replies to Dale on its own: sent, logged "skip permissions
+    is on; without it I'd have asked". "Shift+Delete that file" or "empty
+    the recycle bin": refused, and he says permanent deletes are
+    off-limits with it on. Turn it off again.
