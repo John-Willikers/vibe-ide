@@ -42,6 +42,8 @@ const ID_ENROLL: usize = 19;
 const ID_MUTE: usize = 20;
 /// The push-to-talk hotkey's id (`RegisterHotKey`).
 const HOTKEY_ID: i32 = 1;
+/// The computer-use panic stop's hotkey id.
+const PANIC_ID: i32 = 2;
 const ID_EDIT: usize = 100;
 const IDOK_: usize = 1;
 const IDCANCEL_: usize = 2;
@@ -62,6 +64,7 @@ enum UiMsg {
         detail: String,
     },
     Hotkey(String),
+    PanicHotkey(String),
     Ears {
         state: EarsState,
         muted_until_ms: u64,
@@ -141,6 +144,11 @@ impl Ui for TrayUi {
     /// (Re)register the push-to-talk hotkey.
     fn hotkey(&self, spec: &str) {
         self.push(UiMsg::Hotkey(spec.into()));
+    }
+
+    /// (Re)register the computer-use panic stop's hotkey.
+    fn panic_hotkey(&self, spec: &str) {
+        self.push(UiMsg::PanicHotkey(spec.into()));
     }
 }
 
@@ -393,6 +401,10 @@ unsafe extern "system" fn tray_proc(
             send(Command::Listen);
             0
         }
+        WM_HOTKEY if wparam as i32 == PANIC_ID => {
+            send(Command::PanicStop);
+            0
+        }
         WM_DESTROY => {
             with_state(|s| {
                 let nid = base_nid(s.hwnd);
@@ -458,6 +470,9 @@ fn drain() {
             UiMsg::Hotkey(spec) => {
                 with_state(|s| register_hotkey(s, &spec));
             }
+            UiMsg::PanicHotkey(spec) => {
+                with_state(|s| register_panic_hotkey(s, &spec));
+            }
             UiMsg::Quit => {
                 let hwnd = with_state(|s| s.hwnd);
                 if let Some(hwnd) = hwnd {
@@ -503,6 +518,35 @@ fn register_hotkey(s: &mut State, spec: &str) {
             }
         }
         Err(e) => log::warn!("tray: hotkey {spec}: {e}"),
+    }
+}
+
+/// Register `spec` as the computer-use panic stop (Ctrl+Alt+Esc by
+/// default): a system-wide hotkey, so it works whatever is in front.
+fn register_panic_hotkey(s: &mut State, spec: &str) {
+    unsafe { UnregisterHotKey(s.hwnd, PANIC_ID) };
+    if spec.trim().is_empty() {
+        return;
+    }
+    match crate::ears::hotkey::parse(spec) {
+        Ok(h) => {
+            if unsafe { RegisterHotKey(s.hwnd, PANIC_ID, h.modifiers(), h.vk) } == 0 {
+                let e = std::io::Error::last_os_error();
+                log::warn!("tray: couldn't register the panic hotkey {spec}: {e}");
+                balloon(
+                    s,
+                    "Jarvis",
+                    &format!(
+                        "Couldn't take the panic-stop hotkey {spec} (another app may have it). \
+                         \"Stop\" or \"hold up\" still stops me; pick another key in jarvis.json \
+                         (computer.panic_hotkey)."
+                    ),
+                );
+            } else {
+                log::info!("tray: panic-stop hotkey {spec}");
+            }
+        }
+        Err(e) => log::warn!("tray: panic hotkey {spec}: {e}"),
     }
 }
 

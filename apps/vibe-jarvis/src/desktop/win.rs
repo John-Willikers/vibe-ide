@@ -80,7 +80,7 @@ fn wide_to_string(buf: &[u16]) -> String {
 }
 
 /// A window's title.
-unsafe fn title(hwnd: HWND) -> String {
+pub(crate) unsafe fn title(hwnd: HWND) -> String {
     // SAFETY: plain Win32 calls on a window handle; the buffer is sized.
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -94,7 +94,7 @@ unsafe fn title(hwnd: HWND) -> String {
 }
 
 /// A window's class name.
-unsafe fn class(hwnd: HWND) -> String {
+pub(crate) unsafe fn class(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     // SAFETY: the buffer's length is passed.
     let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
@@ -102,7 +102,7 @@ unsafe fn class(hwnd: HWND) -> String {
 }
 
 /// Process `pid`'s executable ("" when Windows won't say).
-fn exe_path(pid: u32) -> String {
+pub(crate) fn exe_path(pid: u32) -> String {
     // SAFETY: the handle is checked and closed; the buffer's length is
     // passed and updated by the call.
     unsafe {
