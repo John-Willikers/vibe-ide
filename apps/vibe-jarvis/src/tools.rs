@@ -1,7 +1,6 @@
 //! The tool registry (what `vibe-jarvis mcp` lists to Claude) and the
-//! tools themselves, run in the app against the host pool. Read-only in
-//! this piece; #210 adds the write tools (and their confirmation gate)
-//! to the same registry.
+//! read-only tools, run in the app against the host pool. The write tools
+//! are in [`crate::actions`].
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -117,6 +116,11 @@ pub fn registry() -> Vec<ToolSpec> {
     ];
     // Finding work by what it is about, transcripts, sub-agents (#209).
     tools.extend(crate::work::specs());
+    // Plan mode and the dispatcher (their read-only tools and write tools).
+    tools.extend(crate::plan::specs());
+    tools.extend(crate::dispatch::specs());
+    // The write tools, after the read-only ones.
+    tools.extend(crate::actions::specs());
     tools
 }
 
@@ -125,12 +129,13 @@ pub fn names() -> Vec<String> {
     registry().iter().map(|t| t.name.to_string()).collect()
 }
 
-/// The tools a background job gets: all but `escalate` (a job doesn't
-/// hand itself on).
+/// The tools a background job gets: the read-only ones but `escalate` (a
+/// job never acts, nor hands itself on).
 pub fn job_registry() -> Vec<ToolSpec> {
     registry()
         .into_iter()
-        .filter(|t| t.name != crate::escalate::ESCALATE)
+        // Read-only, and no escalating from a job: a job never acts.
+        .filter(|t| t.read_only && t.name != crate::escalate::ESCALATE)
         .collect()
 }
 
@@ -382,7 +387,7 @@ async fn session_status(
 
 /// The sessions `q` names, over every connected host: an id (or its
 /// start), else a title or branch (exact, then containing).
-pub(crate) fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
+pub fn find_sessions(pool: &HostPool, q: &str) -> Vec<(Arc<Slot>, SessionInfo)> {
     let q = q.trim().to_lowercase();
     let mut all = Vec::new();
     for slot in pool.hosts() {
@@ -558,10 +563,26 @@ async fn host_load(pool: &Arc<HostPool>, host: Option<&str>) -> Result<String, S
             return Err(format!("Which host? Connected: {}.", names.join(", ")));
         }
     };
+    let Some(s) = sample(&slot, LOAD_WAIT).await? else {
+        return Err(format!(
+            "{} sent no load sample within {}s.",
+            slot.label(),
+            LOAD_WAIT.as_secs()
+        ));
+    };
+    Ok(load_text(&slot.label(), &s))
+}
+
+/// One fresh system sample of `slot` (it's asked to watch for a moment),
+/// or `None` when none came within `wait`.
+pub async fn sample(
+    slot: &Slot,
+    wait: Duration,
+) -> Result<Option<vibe_proto::SystemStats>, String> {
     let mut stats = slot.stats();
     stats.borrow_and_update();
     slot.request(ClientMsg::WatchSystem { on: true }).await?;
-    let got = tokio::time::timeout(LOAD_WAIT, async {
+    let got = tokio::time::timeout(wait, async {
         loop {
             if stats.changed().await.is_err() {
                 return None;
@@ -573,17 +594,10 @@ async fn host_load(pool: &Arc<HostPool>, host: Option<&str>) -> Result<String, S
     })
     .await;
     let _ = slot.request(ClientMsg::WatchSystem { on: false }).await;
-    let Ok(Some(s)) = got else {
-        return Err(format!(
-            "{} sent no load sample within {}s.",
-            slot.label(),
-            LOAD_WAIT.as_secs()
-        ));
-    };
-    Ok(load_text(&slot.label(), &s))
+    Ok(got.ok().flatten())
 }
 
-fn pct(bp: u32) -> String {
+pub fn pct(bp: u32) -> String {
     format!("{:.0}%", f64::from(bp) / 100.0)
 }
 
@@ -649,10 +663,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_registry_is_read_only_and_well_formed() {
+    fn the_registry_is_well_formed() {
         let tools = registry();
+        let read_only: Vec<String> = tools
+            .iter()
+            .filter(|t| t.read_only)
+            .map(|t| t.name.to_string())
+            .collect();
         assert_eq!(
-            names(),
+            read_only,
             [
                 LIST_HOSTS,
                 LIST_PROJECTS,
@@ -664,14 +683,22 @@ mod tests {
                 crate::transcripts::SEARCH_TRANSCRIPTS,
                 crate::agents::LIST_AGENTS,
                 crate::agents::READ_AGENT,
+                crate::plan::LIST_PLANS,
+                crate::plan::READ_PLAN,
+                crate::dispatch::LIST_ISSUES,
             ]
         );
-        // Jobs get every tool but escalate.
-        let mut no_escalate = names();
+        // Jobs get every read-only tool but escalate (no write tools).
+        let mut no_escalate = read_only.clone();
         no_escalate.retain(|n| n != crate::escalate::ESCALATE);
         assert_eq!(job_names(), no_escalate);
         for t in &tools {
-            assert!(t.read_only, "{}", t.name);
+            assert_eq!(
+                t.read_only,
+                !crate::actions::is_action(t.name),
+                "{}",
+                t.name
+            );
             let l = t.listing();
             assert_eq!(l["inputSchema"]["type"], "object");
             assert!(!t.description.is_empty());

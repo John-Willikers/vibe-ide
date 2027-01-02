@@ -24,6 +24,12 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
                      more = "More about ABOUT: ..." (drilling into ABOUT)
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
+  WORDS || answer it like Sonnet after he spoke up about a prompt: the
+                     session in the context's "You last spoke up" line gets
+                     answer_prompt with WORDS
+  WORDS || ANY       the user said WORDS; do ANY of the above
+                     (a job whose request has "AFTER: tool A {json} ;; tool B
+                     {json}": its result turn calls those tools)
   anything else      answer "You asked: <question>"
 
 Started with `--output-format json` it is the gist-card writer instead
@@ -182,6 +188,11 @@ def call_tool(n, i, name, args):
 
 def turn(n, line):
     ctx, q = question_of(line)
+    # "WORDS || SCRIPT": the user's words (what the app's gate hears) and
+    # what to do (the script below).
+    words = q
+    if " || " in q:
+        words, q = (x.strip() for x in q.split(" || ", 1))
     out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
     if q == "crash always":
         sys.exit(3)
@@ -217,6 +228,16 @@ def turn(n, line):
         say(f"msg_{n}_end", f"{name} said{' (error)' if is_error else ''}: {text}")
         result()
         return
+    if q == "answer it":
+        m = re.search(r"You last spoke up[^\n]*\(session id (\w+) on host key", ctx)
+        if not m:
+            say(f"msg_{n}", "Answer what, boss?")
+            result()
+            return
+        text, is_error = call_tool(n, 0, "answer_prompt", {"session": m.group(1), "answer": words})
+        say(f"msg_{n}_end", f"answer_prompt said{' (error)' if is_error else ''}: {text}")
+        result()
+        return
     if q.startswith("find "):
         # find_work, then pick like Sonnet is told to: answer about one
         # clear match, ask between close ones, offer transcripts for none.
@@ -247,7 +268,16 @@ def turn(n, line):
         return
     if q.startswith("<job-result"):
         body = q.split("Result:\n", 1)[-1].split("\n</job-result>", 1)[0]
-        say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0])
+        # "AFTER: tool A {json} ;; tool B {json}" in the job's request: the
+        # brain calls those while reading the result (a job-result turn).
+        extra = ""
+        req_line = next((l for l in q.split("\n") if l.startswith("Request: ")), "")
+        if "AFTER: " in req_line:
+            for k, call in enumerate(req_line.split("AFTER: ", 1)[1].split(" ;; ")):
+                name, _, raw = call.strip()[5:].strip().partition(" ")
+                text, is_error = call_tool(n, k, name, json.loads(raw) if raw.strip() else {})
+                extra += f"\n{name} said{' (error)' if is_error else ''}: {text}"
+        say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0] + extra)
         result()
         return
     say(f"msg_{n}", "You asked: " + q)

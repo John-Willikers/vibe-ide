@@ -98,6 +98,13 @@ impl Workspace {
         }
     }
 
+    /// A new session with defaults and `prompt` as its first message (in
+    /// the chat view then): `--new-session`, Jarvis.
+    pub fn start_session(&mut self, prompt: Option<String>, cx: &mut Context<Self>) {
+        let chat = prompt.as_ref().map(|_| true);
+        self.create_session(None, None, prompt, chat, None, cx);
+    }
+
     /// Console or Chat for the selected session (`None`: the other one).
     pub fn switch_view(&mut self, to: Option<ViewMode>, cx: &mut Context<Self>) {
         self.toggle_selected_view(to, cx);

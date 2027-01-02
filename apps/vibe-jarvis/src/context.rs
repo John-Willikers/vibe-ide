@@ -45,6 +45,7 @@ pub fn render(hosts: &[std::sync::Arc<Slot>], held: &[HeldItem], now: &str) -> S
     let mut sessions = Vec::new();
     let mut agents = Vec::new();
     let mut events = Vec::new();
+    let mut prompts = Vec::new();
     for slot in hosts {
         let label = slot.label();
         let s = slot.lock();
@@ -97,12 +98,28 @@ pub fn render(hosts: &[std::sync::Arc<Slot>], held: &[HeldItem], now: &str) -> S
                 if a.background { " (background)" } else { "" }
             ));
         }
+        for p in s.permissions.values() {
+            let name = s
+                .sessions
+                .get(&p.session_id)
+                .map_or_else(|| short_id(&p.session_id).to_string(), session_name);
+            prompts.push(format!(
+                "- [{label}] \"{name}\" (id {}) asks to use {}: {}",
+                short_id(&p.session_id),
+                p.tool_name,
+                crate::hub::clip(p.summary.trim(), 160)
+            ));
+        }
         for e in &s.events {
             events.push((
                 e.at_ms,
                 format!("- [{label}] {} {}", clock(e.at_ms), e.line()),
             ));
         }
+    }
+    // Which host each project is on ("open vibe-ide": the server).
+    if let Some(line) = crate::projects::context_line(hosts) {
+        out.push_str(&line);
     }
     if !sessions.is_empty() {
         out.push_str("Running sessions:\n");
@@ -116,6 +133,13 @@ pub fn render(hosts: &[std::sync::Arc<Slot>], held: &[HeldItem], now: &str) -> S
         }
     } else if !hosts.is_empty() {
         out.push_str("Running sessions: none\n");
+    }
+    if !prompts.is_empty() {
+        out.push_str("Permission prompts waiting (answer_prompt answers them):\n");
+        for line in prompts {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     if !agents.is_empty() {
         out.push_str("Sub-agents running:\n");
@@ -143,6 +167,18 @@ pub fn render(hosts: &[std::sync::Arc<Slot>], held: &[HeldItem], now: &str) -> S
     }
     out.push_str("</context>");
     out
+}
+
+/// `context` with `section` (lines, each ending in a newline) added at
+/// its end, inside the `<context>` block.
+pub fn with_section(context: String, section: &str) -> String {
+    if section.is_empty() {
+        return context;
+    }
+    match context.strip_suffix("</context>") {
+        Some(head) => format!("{head}{section}</context>"),
+        None => format!("{context}\n{section}"),
+    }
 }
 
 /// The first 8 characters of a session id (what the tools accept).

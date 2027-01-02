@@ -50,7 +50,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    app::run(rt.handle().clone(), target, vibed);
+    app::run(rt.handle().clone(), target, args.open_request(), vibed);
     // Connections' blocking work must not keep the process alive.
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
     ExitCode::SUCCESS
