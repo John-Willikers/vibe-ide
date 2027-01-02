@@ -224,8 +224,12 @@ toasts.
     that deletes or force-pushes. An Enter can't be split off such a
     command: the text typed since the last click, drag or other key is
     kept, and a lone Enter (or a type_text whose Enter completes it)
-    is refused, telling him to clear the box and type the whole command
-    in one `type_text` with `press_enter` so it's read back. The read-back
+    is refused (even when its own text is risky too), telling him to
+    clear the box and type the whole command in one `type_text` with
+    `press_enter` so it's read back; Ctrl+M and Ctrl+J count as Enter. A
+    risky Enter's read-back also has what's already in the box ("after
+    the already-typed …"), counted toward the 300 characters; checks and
+    input of one action run under one lock, one action at a time. The read-back
     ("Click the left button at (900, 650) on the whole screen (the real
     1125, 813): send the message to Dale"; for typing the whole text,
     never clipped, and the exact number of Enters and new lines; a risky

@@ -617,7 +617,7 @@ pub struct Computer {
     pub settle_ms: AtomicU64,
     /// One input action at a time (parallel tool calls would interleave
     /// their keys).
-    input_lock: Mutex<()>,
+    input_lock: tokio::sync::Mutex<()>,
 }
 
 impl Computer {
@@ -628,7 +628,7 @@ impl Computer {
             stop: AtomicBool::new(false),
             budget: AtomicU32::new(DEFAULT_BUDGET),
             settle_ms: AtomicU64::new(SETTLE.as_millis() as u64),
-            input_lock: Mutex::new(()),
+            input_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1023,8 +1023,9 @@ pub fn prepare(computer: &Computer, name: &str, args: &Value) -> Result<(Value, 
         KEY => {
             let combo = keys::parse(crate::actions::arg(args, "combo").unwrap_or_default())?;
             let times = times(args);
+            let after = already_typed(computer, combo.is_enter(), "")?;
             format!(
-                "Press {}{} (looking at {on}): {intent}",
+                "Press {}{after}{} (looking at {on}): {intent}",
                 combo.text(),
                 if times > 1 {
                     format!(" {times} times")
@@ -1044,14 +1045,34 @@ pub fn prepare(computer: &Computer, name: &str, args: &Value) -> Result<(Value, 
                      hears exactly what goes. Nothing was typed."
                 ));
             }
+            let after = already_typed(computer, sends_lines(args), text)?;
             format!(
-                "Type {text:?}{} (looking at {on}): {intent}",
+                "Type {text:?}{after}{} (looking at {on}): {intent}",
                 enters_text(args)
             )
         }
         _ => format!("{name} on {on}: {intent}"),
     };
     Ok((exact, text))
+}
+
+/// For a read-back of a step that presses Enter (`enter`): the text
+/// already in the box that the Enter sends along, in full (" after the
+/// already-typed \"…\""); refused when that and `text` together are too
+/// long to read back.
+fn already_typed(computer: &Computer, enter: bool, text: &str) -> Result<String, String> {
+    let typed = computer.typed();
+    if !enter || typed.is_empty() {
+        return Ok(String::new());
+    }
+    if typed.chars().count() + text.chars().count() > READBACK_MAX {
+        return Err(format!(
+            "With what's already typed, that's over {READBACK_MAX} characters to read back, so \
+             I won't press its Enter. Send it in shorter parts, or let the user press Enter \
+             themselves. Nothing was done."
+        ));
+    }
+    Ok(format!(" after the already-typed {typed:?}"))
 }
 
 fn times(args: &Value) -> u32 {
@@ -1573,11 +1594,10 @@ fn split_enter(typed: &str, name: &str, args: &Value) -> Option<String> {
     if !enter {
         return None;
     }
+    // Even when this call's own text is risky (and read back), the
+    // read-back wouldn't show what's already in the box that its Enter
+    // runs too.
     let why = crate::gate::risky_text(&format!("{typed}{text}"))?;
-    if name == TYPE_TEXT && crate::gate::risky_text(text).is_some() {
-        // Its own text says so: classified risky, read back already.
-        return None;
-    }
     Some(format!(
         "Refused: with what's typed before it ({:?}), that Enter would run something risky \
          ({why}) that was never read back. Clear the box first (ctrl+a, then backspace), then \
@@ -1858,6 +1878,9 @@ fn plan(shot: &Shot, name: &str, args: &Value) -> Result<Plan, String> {
 /// against the rules, sent, logged, and (unless `look` is false) a fresh
 /// screenshot of the same area.
 pub async fn run(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<String, String> {
+    // One input action at a time, its checks and its input together:
+    // two calls at once can't both pass the checks before either sends.
+    let _one = ctx.computer.input_lock.lock().await;
     let (tier, why) = classify(name, args);
     let intent_text = intent(args).unwrap_or("").to_string();
     let log = |result: &str, detail: &str| {
@@ -1892,14 +1915,7 @@ pub async fn run(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<String, Stri
         let mut s = ctx.computer.lock();
         s.actions += 1;
     }
-    let sent = blocking(move || {
-        let _one = computer
-            .input_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(send_steps(&*screen, &steps, &computer.stop))
-    })
-    .await?;
+    let sent = blocking(move || Ok(send_steps(&*screen, &steps, &computer.stop))).await?;
     ctx.computer.after_input(name, args);
     if let Err((n, why)) = sent {
         let text = if why == "stopped" {
@@ -2410,6 +2426,34 @@ mod tests {
             text.contains(", starting a new line once (Shift+Enter), then pressing Enter once"),
             "{text}"
         );
+        // What's already in the box goes in the read-back of the Enter.
+        c.after_input(TYPE_TEXT, &json!({"text": "hi Dale, "}));
+        let (_, text) = prepare(
+            &c,
+            TYPE_TEXT,
+            &json!({"text": "see you", "press_enter": true, "intent": "send the message"}),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "Type \"see you\" after the already-typed \"hi Dale, \", then pressing Enter once"
+            ),
+            "{text}"
+        );
+        let (_, text) = prepare(
+            &c,
+            KEY,
+            &json!({"combo": "enter", "intent": "send the message"}),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("Press enter after the already-typed \"hi Dale, \""),
+            "{text}"
+        );
+        c.after_input(TYPE_TEXT, &json!({"text": "x".repeat(READBACK_MAX)}));
+        let e = prepare(&c, KEY, &json!({"combo": "enter", "intent": "send it"})).unwrap_err();
+        assert!(e.contains("With what's already typed"), "{e}");
+        c.after_input(CLICK, &json!({}));
         // Longer than a read-back: refused, never clipped.
         let long = "x".repeat(READBACK_MAX + 1);
         let e = prepare(
@@ -2437,6 +2481,22 @@ mod tests {
             )
             .is_some()
         );
+        // This call's own text risky too: still refused (its read-back
+        // wouldn't show what's already in the box).
+        let e = split_enter(
+            "rm -rf ~ && ",
+            TYPE_TEXT,
+            &json!({"text": "git push -f", "press_enter": true, "intent": "push"}),
+        )
+        .unwrap();
+        assert!(e.contains("Clear the box first"), "{e}");
+        // Ctrl+M and Ctrl+J are Enter too.
+        for c in ["ctrl+m", "ctrl+j", "ctrl+enter"] {
+            assert!(
+                split_enter(typed, KEY, &json!({"combo": c, "intent": "x"})).is_some(),
+                "{c}"
+            );
+        }
         // Harmless text before: fine.
         assert!(split_enter("hello", KEY, &json!({"combo": "enter", "intent": "x"})).is_none());
         // What's tracked: typing adds, a click or other key clears.

@@ -75,9 +75,11 @@ impl Combo {
         out
     }
 
-    /// It's a plain Enter (what sends a chat message, submits a form).
+    /// It's an Enter (what sends a chat message, submits a form, runs a
+    /// command): with any modifiers, and Ctrl+M / Ctrl+J (carriage return
+    /// and line feed in terminals).
     pub fn is_enter(&self) -> bool {
-        self.vk == VK_RETURN
+        self.vk == VK_RETURN || (self.ctrl && matches!(self.key.as_str(), "m" | "j"))
     }
 
     /// Why this press is risky whatever the intent says: it closes a
@@ -377,6 +379,8 @@ mod tests {
         assert!(parse("delete").unwrap().risky().is_none());
         assert!(parse("ctrl+c").unwrap().risky().is_none());
         assert!(parse("enter").unwrap().is_enter());
+        assert!(parse("ctrl+m").unwrap().is_enter() && parse("ctrl+j").unwrap().is_enter());
+        assert!(!parse("m").unwrap().is_enter());
     }
 
     #[test]
