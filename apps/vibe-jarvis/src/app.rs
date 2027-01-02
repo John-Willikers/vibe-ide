@@ -134,7 +134,7 @@ pub struct Jarvis {
     pub background: Arc<crate::background::Background>,
     /// The user's turn being said as it's written (words added to it
     /// re-arm it).
-    stream: std::sync::Mutex<Option<Arc<crate::reply::Streamed>>>,
+    stream: std::sync::Mutex<Vec<Arc<crate::reply::Streamed>>>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -235,7 +235,7 @@ impl Jarvis {
             announcer,
             presence: crate::presence::Presence::new(),
             background,
-            stream: std::sync::Mutex::new(None),
+            stream: std::sync::Mutex::new(Vec::new()),
             recheck: tokio::sync::Notify::new(),
         });
         {
@@ -594,12 +594,16 @@ impl Jarvis {
                 self.ears.as_ref().map(|e| Arc::clone(&e.control)),
             )
         });
-        *self.lock_stream() = streamed.clone();
+        if let Some(s) = &streamed {
+            self.lock_stream().push(Arc::clone(s));
+        }
         let answer = match &streamed {
             Some(s) => self.brain.ask_user_streaming(text, style, s.sink()).await,
             None => self.brain.ask_user(text, style).await,
         };
-        *self.lock_stream() = None;
+        if let Some(s) = &streamed {
+            self.lock_stream().retain(|x| !Arc::ptr_eq(x, s));
+        }
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
@@ -675,6 +679,22 @@ impl Jarvis {
         }
     }
 
+    /// A spoken line while a turn of the user's runs: into that turn
+    /// (the panel and the gate get it only then), its ack, and the turn
+    /// back. `None`: it didn't go in (no such turn, it's ending, or the
+    /// words may answer something the app weighs itself: a yes to an
+    /// offer, an override phrase); ask it as usual then.
+    pub fn try_add(&self, text: &str, heard: std::time::Instant) -> Option<Turn> {
+        if self.jobs.pending().is_some() || crate::escalate::override_of(text).is_some() {
+            return None;
+        }
+        let taken = self.brain.inject_with(text, || {
+            self.hub.user_spoke(text);
+            self.gate.heard(text);
+        });
+        taken.then(|| self.added(text, heard))
+    }
+
     /// The words went into the running turn: the ack ("Got it, adding
     /// that."), and what's written from now on is said even if he was
     /// stopped to hear them.
@@ -684,7 +704,7 @@ impl Jarvis {
             "added to the running turn",
             crate::hub::clip(text, 200).as_str(),
         );
-        if let Some(s) = self.lock_stream().as_ref() {
+        for s in self.lock_stream().iter() {
             s.rearm();
         }
         self.hub.time_line(heard, false);
@@ -710,7 +730,7 @@ impl Jarvis {
         })
     }
 
-    fn lock_stream(&self) -> std::sync::MutexGuard<'_, Option<Arc<crate::reply::Streamed>>> {
+    fn lock_stream(&self) -> std::sync::MutexGuard<'_, Vec<Arc<crate::reply::Streamed>>> {
         self.stream.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -772,6 +792,14 @@ impl Jarvis {
         let me = Arc::clone(self);
         let (n, a) = (name.to_string(), args.clone());
         let mut call = tokio::spawn(async move { me.tool(&n, &a).await });
+        // A call on the way to a read-back (a risky action, held for "do
+        // it") never goes on in the background: its read-back must reach
+        // the user in this turn, the one the gate counts it shown after.
+        if crate::actions::may_hold(&self.pool, name, args) {
+            return call
+                .await
+                .unwrap_or_else(|e| (format!("the call fell over: {e}"), true));
+        }
         let done = match tokio::time::timeout(self.cfg.background_after, &mut call).await {
             Ok(done) => done,
             Err(_) => {

@@ -40,6 +40,8 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   holdwait SECS TOOL {json}
                      call TOOL (a risky one: held), take more messages for
                      SECS, and on a "do it" among them call confirm at once
+  fail after more    wait for a message sent mid-turn, then a result with
+                     is_error
   crash after more   wait for a message sent mid-turn, then exit (the first
                      time: the retry then answers "Back on my feet: <q>")
   anything else      answer "You asked: <question>"
@@ -362,6 +364,11 @@ def turn(n, line):
             sys.exit(3)
         say(f"msg_{n}", "Back on my feet, boss.")
         result()
+        return
+    if q == "fail after more":
+        # A failure once more words came in.
+        take_more(5)
+        result(is_error=True, text="Overloaded: try again later")
         return
     if q == "fail":
         result(is_error=True, text="Invalid API key · Please run /login")

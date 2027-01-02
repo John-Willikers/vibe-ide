@@ -216,12 +216,16 @@ toasts.
     before. A stop (Stop talking, a barge-in) cuts the message being said
     and says nothing more unless the user's words then go into the turn
     (the barge-in was them talking): what's written from then on is said.
-    A dismissed conversation gets nothing more said.
+    A dismissed conversation gets nothing more said. A spoken part left
+    unclosed stops being said at a blank line or after 1200 characters.
   - Reply first, work in the background: a reply that needs tools opens
     with one spoken sentence of what he's doing ("Checking the server,
     one sec."), before the first call. A tool call running longer than
     8 s (`Config::background_after`: the planner thinking, starting work
-    on issues) stops holding the turn (`src/background.rs`): Claude gets
+    on issues) stops holding the turn (`src/background.rs`), unless it
+    may end in a read-back (a risky write tool, `actions::may_hold`: its
+    read-back has to be said in this turn, the one the gate counts it
+    shown after; `confirm` may still go on in the background): Claude gets
     "STILL WORKING" and tells you he's on it, the brain is free for your
     next line, and the brain's context lists what runs in the background.
     When the call ends its result goes back to the brain as a
@@ -230,8 +234,11 @@ toasts.
     quiet, else through the announcer (`Kind::TaskDone`: held on "not
     right now", pushed when you're away).
   - More words mid-turn: while a turn of yours runs, your next line
-    (typed, or said: the ears don't wait on their turn lock then) goes
-    through `gate.heard()` and straight into the running `claude`'s stdin
+    (typed, or said: the ears try this first, and only a line that
+    didn't go in waits on their turn lock and is dropped if the
+    conversation closed meanwhile) goes through `gate.heard()` (under the
+    lock the turn's end takes, so it's heard once) and straight into the
+    running `claude`'s stdin
     as an `<added>` user message, with its ack. The brain runs with
     `--replay-user-messages` and ends the turn once `claude` took every
     message and answered: words sent during a tool call are folded into
@@ -240,7 +247,9 @@ toasts.
     added as the result lands is taken under the same lock, so none is
     lost or left for the next question. A job result's turn takes no
     words (they wait, as a turn of their own). A crash mid-turn asks the
-    question again with the added words. The gate counts a read-back as
+    question again with the added words; a turn that fails closes to
+    more words at once and its message says the added ones weren't
+    answered either. The gate counts a read-back as
     out only once the turn that held it ended (`Gate::turn_over`, run
     with the brain still held), so a "do it" added while that turn runs
     confirms nothing: it takes a "do it" after the read-back.

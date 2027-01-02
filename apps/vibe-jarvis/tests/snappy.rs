@@ -665,6 +665,27 @@ async fn a_job_result_turn_takes_no_added_words_and_cant_confirm() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_turn_says_the_added_words_werent_answered_and_takes_no_more() {
+    let r = rig_with(0, 20, false).await;
+    let j = Arc::clone(&r.jarvis);
+    let asked = tokio::spawn(async move { j.ask("fail after more").await });
+    wait_for("the turn running", || r.jarvis.brain.in_user_turn()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (text, _) = r.jarvis.ask("and the PC too").await;
+    assert_eq!(text, vibe_jarvis::app::ADDED);
+    let (text, err) = asked.await.unwrap();
+    assert!(err, "{text}");
+    assert!(
+        text.contains("That goes for what you added too: \"and the PC too\"."),
+        "{text}"
+    );
+    // Closed: the next line is a question of its own.
+    assert!(!r.jarvis.brain.inject("more"));
+    let (text, _) = r.jarvis.ask("hello there").await;
+    assert_eq!(text, "You asked: hello there");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_mid_turn_with_added_words_restarts_and_answers_them() {
     let r = rig_with(0, 20, false).await;
     let j = Arc::clone(&r.jarvis);
@@ -774,4 +795,86 @@ async fn real_claude_streams_and_takes_added_words() {
         .await;
     eprintln!("3. {text}");
     assert!(text.to_lowercase().contains("pelican"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_risky_call_never_goes_on_in_the_background_so_its_read_back_is_heard_first() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_echo_agent(&tmp.path().join("srv"));
+    let _daemon = Daemon::start(&state).await;
+    let mut cfg = app_config(tmp.path(), vec![local_host("box", "server", &state)]);
+    // Every call is "slow": anything that can go on in the background does.
+    cfg.background_after = Duration::ZERO;
+    let (jarvis, _ui) = start_app(cfg).await;
+    all_up(&jarvis).await;
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    slot.request(vibe_proto::ClientMsg::CreateProject {
+        name: "vibe-ide".into(),
+    })
+    .await
+    .unwrap();
+    // A read-only call goes on in the background...
+    let (text, _) = jarvis.ask("what hosts || tool list_hosts {}").await;
+    assert!(text.starts_with("list_hosts said: STILL WORKING"), "{text}");
+    wait_for("its report", || jarvis.background.running().is_empty()).await;
+    // ...an everyday action too (no read-back in it).
+    let (text, _) = jarvis
+        .ask(r#"start one || tool start_session {"project": "vibe-ide", "prompt": "fix it"}"#)
+        .await;
+    assert!(
+        text.starts_with("start_session said: STILL WORKING"),
+        "{text}"
+    );
+    wait_for("the session", || !slot.lock().sessions.is_empty()).await;
+    wait_for("its report", || jarvis.background.running().is_empty()).await;
+    let sid = slot.lock().sessions.keys().next().cloned().unwrap();
+    let wt = slot.lock().sessions[&sid].worktree_path.clone();
+    std::fs::write(Path::new(&wt).join("tray.txt"), "fixed\n").unwrap();
+
+    // A merge (risky) waits for its read-back, in this turn; the user's
+    // "do it" while that turn runs confirms nothing.
+    let j = Arc::clone(&jarvis);
+    let q = format!(
+        r#"merge it || holdwait 2 merge {{"session": "{}"}}"#,
+        &sid[..8]
+    );
+    let asked = tokio::spawn(async move { j.ask(&q).await });
+    wait_for("the merge held", || !jarvis.gate.pending().is_empty()).await;
+    let _ = jarvis.ask("do it").await;
+    let (text, _) = asked.await.unwrap();
+    assert!(
+        text.starts_with("confirm said (error): Refused: the user hasn't answered the read-back"),
+        "{text}"
+    );
+    assert!(jarvis.background.running().is_empty());
+    let log: Vec<String> = jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .map(|d| d.text)
+        .collect();
+    assert!(
+        !log.iter()
+            .any(|l| l.starts_with("merge goes on in the background")),
+        "{log:#?}"
+    );
+    // "Do it" after the read-back: merged.
+    let id = jarvis.gate.pending()[0].id.clone();
+    let (text, _) = jarvis
+        .ask(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .await;
+    // (confirm holds nothing: it may go on in the background, and the
+    // merge's outcome comes back later.)
+    assert!(text.starts_with("confirm said: STILL WORKING"), "{text}");
+    wait_for("the merge reported", || {
+        jarvis
+            .hub
+            .panel()
+            .conversation
+            .iter()
+            .any(|c| c.who == Who::Jarvis && c.text.contains("Here's the gist, boss: Merged"))
+    })
+    .await;
 }

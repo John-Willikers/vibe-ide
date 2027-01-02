@@ -40,6 +40,13 @@ struct State {
     said: Vec<String>,
     /// The newest message a piece came from.
     last_message: u32,
+    /// Which pieces were said: (message, its piece number). A retry after
+    /// a crash writes them again from message 1: said once.
+    keys: std::collections::HashSet<(u32, u32)>,
+    /// This attempt's pieces so far, per message.
+    pieces: std::collections::HashMap<u32, u32>,
+    /// The newest message of this attempt.
+    attempt_message: u32,
 }
 
 impl Streamed {
@@ -89,13 +96,20 @@ impl Streamed {
 
     fn part(&self, text: &str, message: u32) {
         let mut s = self.lock();
+        // Back to an earlier message: the brain asks again (a crash).
+        if message < s.attempt_message {
+            s.pieces.clear();
+        }
+        s.attempt_message = message;
+        let n = s.pieces.entry(message).or_insert(0);
+        *n += 1;
+        let key = (message, *n);
+        if !s.keys.insert(key) {
+            return;
+        }
         s.last_message = s.last_message.max(message);
         self.check(&mut s, message);
         if s.quiet || s.paused || message <= s.cut_upto {
-            return;
-        }
-        // A retry after a crash writes it again: said once.
-        if s.said.iter().any(|t| t == text) {
             return;
         }
         s.said.push(text.to_string());
@@ -158,8 +172,12 @@ mod tests {
         sink("More of the old one.", 2);
         sink("And the PC is fine too.", 3);
         assert_eq!(s.said(), "On it, checking now. And the PC is fine too.");
-        // Said once, even when written again (a retry).
+        // The same sentence in a later message is said again.
         sink("And the PC is fine too.", 4);
-        assert_eq!(ui.toasts.lock().unwrap().len(), 2);
+        assert_eq!(ui.toasts.lock().unwrap().len(), 3);
+        // A retry after a crash (from message 1 again): not said twice.
+        sink("On it, checking now.", 1);
+        sink("Something new.", 1);
+        assert_eq!(ui.toasts.lock().unwrap().len(), 3);
     }
 }

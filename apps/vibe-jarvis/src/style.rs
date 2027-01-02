@@ -159,7 +159,13 @@ pub fn split_reply(text: &str) -> Split {
 pub struct SpokenStream {
     buf: String,
     inside: bool,
+    /// Bytes given from the current message.
+    given: usize,
 }
+
+/// Most of a message's spoken part said as it comes: past it (Sonnet
+/// left `</spoken>` out, say) the rest is the panel's.
+pub const MAX_STREAMED: usize = 1200;
 
 /// The end marker's forms ([`crate::ears::conversation::END`]).
 const END_FORMS: [&str; 2] = ["<end/>", "<end />"];
@@ -187,9 +193,17 @@ impl SpokenStream {
                 self.buf.drain(..self.buf.len() - keep);
                 break;
             }
-            if let Some(i) = self.buf.find(CLOSE) {
+            // The close tag, or a blank line (the spoken part is one
+            // paragraph: past one, `</spoken>` was left out).
+            let close = match (self.buf.find(CLOSE), self.buf.find("\n\n")) {
+                (Some(c), Some(b)) if b < c => Some((b, 2)),
+                (Some(c), _) => Some((c, CLOSE.len())),
+                (None, Some(b)) => Some((b, 2)),
+                (None, None) => None,
+            };
+            if let Some((i, n)) = close {
                 out.push(clean(&self.buf[..i]));
-                self.buf.drain(..i + CLOSE.len());
+                self.buf.drain(..i + n);
                 self.inside = false;
                 continue;
             }
@@ -202,7 +216,21 @@ impl SpokenStream {
             }
             break;
         }
-        joined(out)
+        self.capped(joined(out))
+    }
+
+    /// `text`, unless the message gave [`MAX_STREAMED`] already: then
+    /// nothing more of it is given (cut at a sentence).
+    fn capped(&mut self, text: Option<String>) -> Option<String> {
+        let text = text?;
+        if self.given + text.len() > MAX_STREAMED {
+            self.inside = false;
+            self.buf.clear();
+            self.given = MAX_STREAMED;
+            return None;
+        }
+        self.given += text.len() + 1;
+        Some(text)
     }
 
     /// The current message ended (a tool call, or the reply): what was
@@ -215,7 +243,9 @@ impl SpokenStream {
         };
         self.buf.clear();
         self.inside = false;
-        joined(vec![rest])
+        let rest = self.capped(joined(vec![rest]));
+        self.given = 0;
+        rest
     }
 }
 
@@ -307,6 +337,37 @@ mod tests {
         let mut out: Vec<Option<String>> = pieces.iter().map(|p| s.push(p)).collect();
         out.push(s.next_message());
         out
+    }
+
+    #[test]
+    fn an_unclosed_spoken_part_stops_at_a_blank_line_or_the_cap() {
+        let out = stream(&[
+            "<spoken>Server's fine. The PC",
+            " is busy.\n\nFull: details. More.",
+        ]);
+        assert_eq!(
+            out,
+            [
+                Some("Server's fine.".to_string()),
+                Some("The PC is busy.".to_string()),
+                None,
+            ]
+        );
+        let long = "This is a sentence of some length. ".repeat(60);
+        let mut s = SpokenStream::new();
+        let said = s.push(&format!("<spoken>{long}")).unwrap_or_default();
+        let rest = s.push(&long);
+        assert!(
+            said.len() <= MAX_STREAMED && rest.is_none(),
+            "{}",
+            said.len()
+        );
+        // The next message starts afresh.
+        assert_eq!(s.next_message(), None);
+        assert_eq!(
+            s.push("<spoken>Hi there.</spoken>"),
+            Some("Hi there.".into())
+        );
     }
 
     #[test]

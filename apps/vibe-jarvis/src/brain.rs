@@ -45,7 +45,7 @@ Every reply has two parts:
 1. What you say out loud, between <spoken> and </spoken>. It opens the reply: start every reply \
 with <spoken>, before anything else. A voice reads it to the user while you are still writing, \
 sentence by sentence, so the first sentence is heard at once: make it the answer (or what \
-you're doing), never a warm-up. Write it for the ear, the way you'd say it across a desk: the answer first, then short \
+you're doing), never a warm-up. It is one paragraph (no blank lines in it). Write it for the ear, the way you'd say it across a desk: the answer first, then short \
 sentences with one idea each, contractions (it's, you've, there's, I'll), everyday words. No \
 lists, no markdown, no code, no parentheses, no abbreviations (say \"for example\", not \
 \"e.g.\"), no symbols or emoji. Leave out the plumbing: no file names, paths, commands, branch \
@@ -378,6 +378,8 @@ pub struct Brain {
     /// Called when a user's turn ends, before the next turn can start
     /// ([`crate::gate::Gate::turn_over`]).
     turn_over: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// [`refuse_injection`](Brain::refuse_injection).
+    no_injection: std::sync::atomic::AtomicBool,
 }
 
 /// Calls [`Brain::turn_over`]'s callback when a user's turn ends,
@@ -436,6 +438,7 @@ impl Brain {
             inject: Mutex::new(None),
             replays: std::sync::atomic::AtomicBool::new(false),
             turn_over: Mutex::new(None),
+            no_injection: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -455,12 +458,44 @@ impl Brain {
     /// this `claude` doesn't echo what it takes): ask them as a question
     /// of their own then. The gate must have heard them first.
     pub fn inject(&self, words: &str) -> bool {
-        if !self.in_user_turn() || !self.replays.load(Ordering::SeqCst) {
+        self.inject_with(words, || {})
+    }
+
+    /// [`inject`](Self::inject), calling `taken` first when (and only
+    /// when) the words go in, under the lock the turn's end takes: the
+    /// gate hears them once, and before the turn can end.
+    pub fn inject_with(&self, words: &str, taken: impl FnOnce()) -> bool {
+        if !self.in_user_turn()
+            || !self.replays.load(Ordering::SeqCst)
+            || self.no_injection.load(Ordering::SeqCst)
+        {
             return false;
         }
-        self.lock_inject()
-            .as_ref()
-            .is_some_and(|tx| tx.send(words.to_string()).is_ok())
+        let tx = self.lock_inject();
+        let Some(tx) = tx.as_ref().filter(|tx| !tx.is_closed()) else {
+            return false;
+        };
+        taken();
+        tx.send(words.to_string()).is_ok()
+    }
+
+    /// The turn failed: no more words go in; the ones added (they were
+    /// acked, and won't be answered now).
+    fn close_injection(&self, more: Option<&mut Injection>) -> Vec<String> {
+        *self.lock_inject() = None;
+        let Some(m) = more else {
+            return Vec::new();
+        };
+        while let Ok(w) = m.rx.try_recv() {
+            m.added.push(w);
+        }
+        m.added.clone()
+    }
+
+    /// Tests: refuse words mid-turn (as when the turn is just ending).
+    #[doc(hidden)]
+    pub fn refuse_injection(&self, refuse: bool) {
+        self.no_injection.store(refuse, Ordering::SeqCst);
     }
 
     pub fn config(&self) -> &BrainConfig {
@@ -623,14 +658,17 @@ impl Brain {
                     return Ok(reply);
                 }
                 Err(TurnError::Failed(why)) => {
+                    let lost = self.close_injection(more.as_mut());
                     // The process is fine; Claude said no (limits, login).
                     let gave_up = self.failed(&why);
                     if !gave_up {
                         self.set_state(BrainState::Ready, &format!("last error: {why}"));
                     }
-                    return Err(self
-                        .gave_up_message(false)
-                        .unwrap_or_else(|| failed_text(&why)));
+                    return Err(with_lost(
+                        self.gave_up_message(false)
+                            .unwrap_or_else(|| failed_text(&why)),
+                        &lost,
+                    ));
                 }
                 Err(e) => {
                     let why = match &e {
@@ -643,12 +681,15 @@ impl Brain {
                     *slot = None;
                     let gave_up = self.failed(&why);
                     if gave_up {
-                        return Err(self.gave_up_message(false).unwrap_or(why));
+                        let lost = self.close_injection(more.as_mut());
+                        return Err(with_lost(self.gave_up_message(false).unwrap_or(why), &lost));
                     }
                     if retried || matches!(e, TurnError::TimedOut) {
+                        let lost = self.close_injection(more.as_mut());
                         self.set_state(BrainState::Restarting, &why);
-                        return Err(format!(
-                            "My brain stalled on that one, boss ({why}). Ask me again?"
+                        return Err(with_lost(
+                            format!("My brain stalled on that one, boss ({why}). Ask me again?"),
+                            &lost,
                         ));
                     }
                     self.hub.notice("My brain crashed, boss. Restarting it…");
@@ -1042,6 +1083,19 @@ async fn next_added(more: &mut Option<&mut Injection>) -> Option<String> {
 /// explains it).
 pub fn added_message(words: &str) -> String {
     format!("<added>\n{}\n</added>", words.trim())
+}
+
+/// A failure's message, saying what the user added that won't be
+/// answered (they heard an ack for it).
+fn with_lost(msg: String, lost: &[String]) -> String {
+    if lost.is_empty() {
+        return msg;
+    }
+    let lost: Vec<String> = lost.iter().map(|w| format!("\"{}\"", w.trim())).collect();
+    format!(
+        "{msg} (That goes for what you added too: {}.)",
+        lost.join(", ")
+    )
 }
 
 /// `question` with the words added to it (asked again after a crash).

@@ -442,7 +442,13 @@ fn finish(s: &Shared, pb: &mut dyn Playback, stop: &AtomicBool) -> Result<(), St
     if more_waiting(s) {
         return Ok(());
     }
-    pb.drain_or(stop, &|| more_waiting(s))
+    pb.drain_or(stop, &|| more_waiting(s))?;
+    if stop.load(Ordering::SeqCst) {
+        // Stopped: what's queued in the output (the utterances made while
+        // this one played) goes too.
+        pb.clear();
+    }
+    Ok(())
 }
 
 /// Play a phrase made ahead.
@@ -639,10 +645,13 @@ pub(crate) mod tests {
         pub opened: Mutex<Vec<String>>,
         pub fail_open: Mutex<Option<String>>,
         pub drain_ms: u64,
+        /// How many times what was queued was dropped.
+        pub cleared: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     struct FakePlayback {
         played: Arc<Mutex<Vec<f32>>>,
+        cleared: Arc<std::sync::atomic::AtomicUsize>,
         drain_ms: u64,
     }
 
@@ -658,7 +667,9 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        fn clear(&mut self) {}
+        fn clear(&mut self) {
+            self.cleared.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl AudioOut for FakeOut {
@@ -672,6 +683,7 @@ pub(crate) mod tests {
             }
             Ok(Box::new(FakePlayback {
                 played: Arc::clone(&self.played),
+                cleared: Arc::clone(&self.cleared),
                 drain_ms: self.drain_ms,
             }))
         }
@@ -797,6 +809,8 @@ pub(crate) mod tests {
         wait("stopped", || !r.speaker.is_speaking());
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(r.local.stopped.load(Ordering::SeqCst));
+        // What was queued in the output was dropped, not played out.
+        assert!(r.out.cleared.load(Ordering::SeqCst) >= 1);
         // Nothing more made, spoken or toasted after the stop.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(r.local.said.lock().unwrap().len(), 3);

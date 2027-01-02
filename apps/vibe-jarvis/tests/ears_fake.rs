@@ -684,7 +684,7 @@ async fn the_tv_talking_doesnt_keep_it_open() {
 }
 
 #[tokio::test]
-async fn a_line_in_flight_when_dismissed_isnt_answered() {
+async fn a_line_while_he_works_goes_into_the_turn_and_a_dismiss_still_closes() {
     // Since #205 F18 a line said while a turn of the user's runs isn't
     // held back: it goes into that turn (answered with it). A dismiss
     // meanwhile closes the conversation, and the answer doesn't open it
@@ -964,4 +964,34 @@ async fn a_line_that_barged_in_goes_into_the_running_turn_and_its_answer_is_said
         "{log:#?}"
     );
     assert!(in_conv(&r));
+}
+
+/// A line while a turn of the user's runs that can't go into it (the
+/// turn is just ending): it waits for its turn like before, and is
+/// dropped when the conversation is closed meanwhile.
+#[tokio::test]
+async fn a_line_that_cant_go_into_the_turn_waits_and_is_dropped_after_a_dismiss() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.jarvis.brain.refuse_injection(true);
+    // A slow brain turn (4 s) holds the next line back...
+    say(&r, &e, "Slow count the sessions").await;
+    say(&r, &e, "And the tests").await;
+    r.wait_log("heard: \"And the tests\"").await;
+    // ...and meanwhile the user dismisses him.
+    say(&r, &e, "Fuck off").await;
+    r.wait_log("conversation closed: dismissed").await;
+    r.wait_said(Who::Jarvis, "You asked: Slow count the sessions")
+        .await;
+    r.wait_log("ignored: the conversation closed | And the tests")
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !r.conv().iter().any(|(_, t)| t.contains("And the tests")),
+        "{:#?}",
+        r.conv()
+    );
+    assert!(!in_conv(&r));
 }

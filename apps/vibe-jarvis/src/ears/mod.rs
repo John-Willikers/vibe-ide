@@ -591,14 +591,18 @@ impl Jarvis {
             }
             addressee::Verdict::ToMe => {}
         }
-        // One brain turn at a time; a conversation line waiting for its
-        // turn is dropped if the conversation closed meanwhile. But while
-        // a turn of the user's runs, their words go straight into it.
-        let _turn = if self.brain.in_user_turn() {
-            None
-        } else {
-            Some(ears.turn_lock.lock().await)
-        };
+        // While a turn of the user's runs, their words go straight into
+        // it.
+        if !(u.trigger == Trigger::Conversation && !ears.control.in_conversation())
+            && let Some(_turn) = self.try_add(&text, heard)
+        {
+            log("accepted (into the running turn)", &text);
+            self.open_conversation(u);
+            return true;
+        }
+        // Else one brain turn at a time; a conversation line waiting for
+        // its turn is dropped if the conversation closed meanwhile.
+        let _turn = ears.turn_lock.lock().await;
         if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
             log("ignored: the conversation closed", &text);
             return false;
