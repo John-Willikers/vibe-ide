@@ -412,7 +412,11 @@ async fn out_of_credit_he_keeps_talking_in_kokoro_and_the_debug_log_says_why() {
         ),
         "{ev:?}"
     );
-    wait_for("spoken by Kokoro", || local.said.lock().unwrap().len() == 1).await;
+    // Piece by piece (a sentence or two at a time).
+    wait_for("spoken by Kokoro", || {
+        !local.said.lock().unwrap().is_empty()
+    })
+    .await;
     wait_for("the reason in the debug log", || {
         jarvis.hub.panel().debug.iter().any(|d| {
             d.kind == DebugKind::Voice

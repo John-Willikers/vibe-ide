@@ -8,7 +8,10 @@
 //! more engine registered by id.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use super::text::{Chunk, PARAGRAPH_PAUSE_MS};
 
 pub use vibe_client::jarvis::LOCAL_TTS_ENGINE as LOCAL_ENGINE;
 
@@ -185,11 +188,49 @@ pub fn speak(
     opts: &SpeakOptions,
     sink: PcmSink<'_>,
 ) -> Result<Spoken, TtsError> {
+    let chunk = Chunk {
+        text: text.to_string(),
+        pause_ms: 0,
+    };
+    speak_chunks(
+        registry,
+        engine_id,
+        std::slice::from_ref(&chunk),
+        opts,
+        &AtomicBool::new(false),
+        sink,
+    )
+}
+
+/// [`speak`] for text cut into pieces ([`super::text::chunks`]): the local
+/// engine makes them one at a time, each followed by its pause, so the
+/// first plays while the next is being made (the sink only queues). A
+/// cloud engine gets them all at once (it streams on its own and keeps
+/// the tune across sentences); when it fails before any audio, the local
+/// engine speaks them piece by piece. `stop` is checked between pieces.
+pub fn speak_chunks(
+    registry: &Registry,
+    engine_id: &str,
+    chunks: &[Chunk],
+    opts: &SpeakOptions,
+    stop: &AtomicBool,
+    sink: PcmSink<'_>,
+) -> Result<Spoken, TtsError> {
     let mut why = None;
     if engine_id != LOCAL_ENGINE {
         match registry.get(engine_id) {
             None => why = Some(format!("no engine \"{engine_id}\"")),
             Some(engine) => {
+                let mut text = String::new();
+                for c in chunks {
+                    text.push_str(&c.text);
+                    text.push_str(if c.pause_ms >= PARAGRAPH_PAUSE_MS {
+                        "\n\n"
+                    } else {
+                        " "
+                    });
+                }
+                let text = text.trim_end();
                 let mut any = false;
                 let result = engine.synthesize(text, opts, &mut |pcm, rate| {
                     any |= !pcm.is_empty();
@@ -222,7 +263,22 @@ pub fn speak(
     } else {
         opts.clone()
     };
-    local.synthesize(text, &local_opts, sink)?;
+    let mut rate = 0;
+    for c in chunks {
+        if stop.load(Ordering::SeqCst) {
+            return Err(TtsError::Stopped);
+        }
+        local.synthesize(&c.text, &local_opts, &mut |pcm, r| {
+            rate = r;
+            sink(pcm, r)
+        })?;
+        if c.pause_ms > 0 && rate > 0 {
+            let silence = vec![0.0; (rate as u64 * c.pause_ms as u64 / 1000) as usize];
+            if !sink(&silence, rate) {
+                return Err(TtsError::Stopped);
+            }
+        }
+    }
     Ok(Spoken {
         engine: LOCAL_ENGINE.to_string(),
         fell_back: why,
@@ -393,6 +449,58 @@ pub(crate) mod tests {
             Err(TtsError::Unavailable("model missing".into()))
         );
         assert!(Registry::new().local().is_none());
+    }
+
+    fn chunk(text: &str, pause_ms: u32) -> Chunk {
+        Chunk {
+            text: text.into(),
+            pause_ms,
+        }
+    }
+
+    #[test]
+    fn pieces_are_spoken_one_by_one_with_their_pauses() {
+        let local = FakeEngine::new(LOCAL_ENGINE);
+        let cloud = FakeEngine::new("cloud");
+        let r = registry(&local, &cloud);
+        let chunks = [
+            chunk("one two", 100),
+            chunk("three", PARAGRAPH_PAUSE_MS),
+            chunk("four", 0),
+        ];
+        let mut got: Vec<usize> = Vec::new();
+        let no = AtomicBool::new(false);
+        let s = speak_chunks(&r, LOCAL_ENGINE, &chunks, &opts(""), &no, &mut |pcm, _| {
+            got.push(pcm.len());
+            true
+        })
+        .unwrap();
+        assert_eq!(s.engine, LOCAL_ENGINE);
+        // Words (their lengths), then 100 ms and 550 ms of silence at 24 kHz.
+        assert_eq!(got, [3, 3, 2_400, 5, 13_200, 4]);
+        let said: Vec<String> = local
+            .said
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.0.clone())
+            .collect();
+        assert_eq!(said, ["one two", "three", "four"]);
+        // The cloud gets it all at once, paragraphs kept.
+        speak_chunks(&r, "cloud", &chunks, &opts(""), &no, &mut |_, _| true).unwrap();
+        assert_eq!(cloud.said.lock().unwrap()[0].0, "one two three\n\nfour");
+        // Failing, it falls back to the local engine piece by piece.
+        *cloud.fail.lock().unwrap() = Some(TtsError::Failed("401".into()));
+        let s = speak_chunks(&r, "cloud", &chunks, &opts("v1"), &no, &mut |_, _| true).unwrap();
+        assert_eq!(s.engine, LOCAL_ENGINE);
+        assert_eq!(local.said.lock().unwrap().len(), 6);
+        // Stopped between pieces: nothing more is made.
+        let stop = AtomicBool::new(true);
+        let e = speak_chunks(&r, LOCAL_ENGINE, &chunks, &opts(""), &stop, &mut |_, _| {
+            true
+        });
+        assert_eq!(e, Err(TtsError::Stopped));
+        assert_eq!(local.said.lock().unwrap().len(), 6);
     }
 
     #[test]
