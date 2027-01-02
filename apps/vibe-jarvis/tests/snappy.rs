@@ -341,3 +341,100 @@ async fn the_first_sentence_is_said_while_sonnet_still_writes() {
     eprintln!("end of speech → first sound: {answer:?}");
     assert!(answer < whole / 2, "{answer:?}");
 }
+
+/// A planner that thinks for two seconds before it answers.
+const SLOW_PLANNER: &str = r#"#!/bin/sh
+case " $* " in
+  *" -p "*) ;;
+  *) exec cat ;;
+esac
+n=0
+while IFS= read -r line; do
+  case "$line" in *'"control_request"'*)
+    echo '{"type":"control_response","response":{"subtype":"success"}}'; continue ;;
+  esac
+  sleep 2
+  n=$((n+1)); id="msg_$n"
+  echo '{"type":"system","subtype":"init","model":"fake-model","session_id":"s"}'
+  echo '{"type":"assistant","message":{"id":"'$id'","model":"fake-model","content":[{"type":"text","text":"Three states: idle, busy, down."}]},"parent_tool_use_id":null}'
+  echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"Three states: idle, busy, down.","usage":{"input_tokens":1,"output_tokens":1}}'
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_tool_work_goes_on_in_the_background_and_he_reports_back() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_agent_script(&tmp.path().join("srv"), SLOW_PLANNER);
+    let _daemon = Daemon::start(&state).await;
+    let mut cfg = app_config(tmp.path(), vec![local_host("box", "server-1", &state)]);
+    cfg.background_after = Duration::from_millis(500);
+    let (jarvis, _ui) = start_app(cfg).await;
+    all_up(&jarvis).await;
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    slot.request(vibe_proto::ClientMsg::CreateProject {
+        name: "demo-app".into(),
+    })
+    .await
+    .unwrap();
+
+    // "Let's plan out the tray icon": the planner takes two seconds, the
+    // turn doesn't wait for it.
+    let started = Instant::now();
+    let (text, err) = jarvis
+        .ask(
+            r#"let's plan out the tray icon || tool start_plan {"project": "demo-app", "prompt": "plan out the tray icon states"}"#,
+        )
+        .await;
+    let took = started.elapsed();
+    assert!(!err, "{text}");
+    assert!(text.starts_with("start_plan said: STILL WORKING"), "{text}");
+    assert!(took < Duration::from_millis(1800), "{took:?}");
+    assert_eq!(jarvis.background.running().len(), 1);
+    // The brain is free meanwhile: another question is answered at once,
+    // and the context says what's still going.
+    let (text, _) = jarvis.ask("context").await;
+    assert!(
+        text.contains("Working in the background") && text.contains("t1 start_plan"),
+        "{text}"
+    );
+    // Then he comes back with what the planner said, on his own.
+    wait_for("the report back", || {
+        jarvis.hub.panel().conversation.iter().any(|c| {
+            c.who == Who::Jarvis
+                && c.text
+                    .starts_with("Here's the gist, boss: Started a Plan thread")
+        })
+    })
+    .await;
+    let report = jarvis
+        .hub
+        .panel()
+        .conversation
+        .into_iter()
+        .rev()
+        .find(|c| c.who == Who::Jarvis)
+        .unwrap();
+    assert!(
+        report.text.contains("Three states: idle, busy, down."),
+        "{}",
+        report.text
+    );
+    let log: Vec<String> = jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .map(|d| d.text)
+        .collect();
+    for want in [
+        "start_plan goes on in the background (t1)",
+        "background start_plan (t1) done",
+        "reporting back on start_plan: when it's a good time",
+    ] {
+        assert!(log.iter().any(|l| l == want), "{want}: {log:#?}");
+    }
+    assert!(jarvis.background.running().is_empty());
+    // The plan is current: follow-ups go to it.
+    assert!(jarvis.plans.current().is_some());
+}

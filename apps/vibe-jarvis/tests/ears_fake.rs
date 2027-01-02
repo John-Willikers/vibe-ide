@@ -886,3 +886,50 @@ async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
         "{log:#?}"
     );
 }
+
+/// Background work done (#205 F18): said at once while the user is in
+/// the conversation and quiet, and the conversation stays open; once
+/// it's closed, it waits for a good time (the announcer).
+#[tokio::test]
+async fn background_results_are_said_at_once_in_a_quiet_conversation() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait_log("conversation opened").await;
+    r.wait_idle().await;
+    // Quiet for a moment.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    r.jarvis.report_back(
+        "plan_say",
+        "The planner says: three states.",
+        "The planner's back: three states.",
+    );
+    r.wait_said(Who::Jarvis, "The planner says: three states.")
+        .await;
+    let brain_log = |needle: &str| {
+        r.jarvis
+            .hub
+            .panel()
+            .debug
+            .iter()
+            .any(|d| d.text.contains(needle))
+    };
+    assert!(brain_log(
+        "reporting back on plan_say: now (in the conversation, quiet)"
+    ));
+    assert!(in_conv(&r));
+
+    // Closed: it goes to the announcer, said when it's a good time.
+    say(&r, &e, "thanks jarvis").await;
+    r.wait_log("conversation closed").await;
+    r.jarvis.report_back(
+        "start_issue_work",
+        "Started two sessions.",
+        "Two are going.",
+    );
+    r.wait_said(Who::Jarvis, "Started two sessions.").await;
+    assert!(brain_log(
+        "reporting back on start_issue_work: when it's a good time"
+    ));
+}

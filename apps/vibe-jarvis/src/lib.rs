@@ -45,6 +45,7 @@ pub mod agents;
 pub mod announce;
 pub mod app;
 pub mod autostart;
+pub mod background;
 pub mod brain;
 pub mod claude_check;
 pub mod context;

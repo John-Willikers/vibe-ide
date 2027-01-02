@@ -49,7 +49,14 @@ pub struct Config {
     /// Say a quick ack ("On it.") the moment a line is taken
     /// ([`crate::ack`]).
     pub acks: bool,
+    /// A tool call running longer than this carries on in the background
+    /// and reports back later ([`crate::background`]).
+    pub background_after: std::time::Duration,
 }
+
+/// How long a tool call may hold the brain's turn before it goes on in
+/// the background.
+pub const BACKGROUND_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
 pub const CLAUDE_ENV: &str = "VIBE_JARVIS_CLAUDE";
@@ -96,6 +103,7 @@ impl Config {
             ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
             announce: crate::announce::AnnounceConfig::default(),
             acks: true,
+            background_after: BACKGROUND_AFTER,
         }
     }
 }
@@ -122,6 +130,8 @@ pub struct Jarvis {
     pub announcer: Arc<crate::announce::Announcer>,
     /// Is the user there (the hosts' notifications hubs)?
     pub presence: crate::presence::Presence,
+    /// Tool calls carrying on in the background.
+    pub background: Arc<crate::background::Background>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -167,7 +177,9 @@ impl Jarvis {
             hub.set_speak_up(Arc::new(move |item| a.push(item)));
         }
         let plans = Arc::new(crate::plan::PlanDesk::default());
+        let background = Arc::new(crate::background::Background::default());
         let context: crate::brain::ContextFn = {
+            let background = Arc::clone(&background);
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
             let announcer = Arc::clone(&announcer);
@@ -183,7 +195,9 @@ impl Jarvis {
                 // What he just brought up: "yeah, allow it" answers it.
                 let text = crate::context::with_section(text, &announcer.context_section());
                 // The Plan thread follow-ups go to.
-                crate::context::with_section(text, &plans.context_section())
+                let text = crate::context::with_section(text, &plans.context_section());
+                // What he left running in the background.
+                crate::context::with_section(text, &background.context_section())
             })
         };
         let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
@@ -217,6 +231,7 @@ impl Jarvis {
             ears: cfg_ears,
             announcer,
             presence: crate::presence::Presence::new(),
+            background,
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
@@ -668,6 +683,117 @@ impl Jarvis {
         } else {
             lines.join(" ")
         }
+    }
+
+    /// A tool call from `vibe-jarvis mcp` (Claude's): [`tool`](Self::tool),
+    /// but one running longer than [`Config::background_after`] goes on in
+    /// the background: Claude is told [`crate::background::still_working`]
+    /// and the result comes back to the brain later, and from him to the
+    /// user ([`report_back`](Self::report_back)).
+    pub async fn tool_call(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> (String, bool) {
+        let me = Arc::clone(self);
+        let (n, a) = (name.to_string(), args.clone());
+        let mut call = tokio::spawn(async move { me.tool(&n, &a).await });
+        let done = match tokio::time::timeout(self.cfg.background_after, &mut call).await {
+            Ok(done) => done,
+            Err(_) => {
+                let id = self.background.start(name);
+                self.hub.debug(
+                    DebugKind::Brain,
+                    &format!("{name} goes on in the background ({id})"),
+                    &format!("over {} s", self.cfg.background_after.as_secs_f32()),
+                );
+                let me = Arc::clone(self);
+                let (tool, args, bg) = (name.to_string(), args.clone(), id.clone());
+                tokio::spawn(async move {
+                    let done = call
+                        .await
+                        .unwrap_or_else(|e| (format!("the call fell over: {e}"), true));
+                    me.background_done(&bg, &tool, &args, done).await;
+                });
+                return (crate::background::still_working(&id, name), false);
+            }
+        };
+        done.unwrap_or_else(|e| (format!("the call fell over: {e}"), true))
+    }
+
+    /// Call `id` that went on in the background ended: its result to the
+    /// brain (not the user's turn), and what he makes of it to the user.
+    async fn background_done(
+        &self,
+        id: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        (text, is_error): (String, bool),
+    ) {
+        self.hub.debug(
+            DebugKind::Brain,
+            &format!(
+                "background {tool} ({id}) done{}",
+                if is_error { " (error)" } else { "" }
+            ),
+            &text,
+        );
+        let prompt = crate::background::result_prompt(id, tool, &args.to_string(), &text, is_error);
+        self.background.done(id);
+        let reply = self
+            .brain
+            .ask_styled(&prompt, crate::style::Style::Brief)
+            .await;
+        match reply {
+            Ok(r) if !r.text.trim().is_empty() => self.report_back(tool, &r.text, &r.spoken),
+            Ok(_) | Err(_) => {
+                let text = format!(
+                    "That's back, boss: {}",
+                    crate::ui::lead(&crate::hub::clip(&text, 400))
+                );
+                self.report_back(tool, &text, crate::ui::lead(&text));
+            }
+        }
+    }
+
+    /// He has something back for the user (background work done): said
+    /// now when they're in the conversation and quiet, else when it's a
+    /// good time (the announcer: not over their talk, held on "not right
+    /// now", pushed to the phone when away).
+    pub fn report_back(&self, tool: &str, full: &str, spoken: &str) {
+        let now = self.ears.as_ref().is_some_and(|e| {
+            e.control.in_conversation()
+                && !e
+                    .control
+                    .voice_active(std::time::Duration::from_millis(1500))
+        }) && !self.hub.is_speaking();
+        self.hub.debug(
+            DebugKind::Brain,
+            &format!(
+                "reporting back on {tool}: {}",
+                if now {
+                    "now (in the conversation, quiet)"
+                } else {
+                    "when it's a good time"
+                }
+            ),
+            spoken,
+        );
+        if now {
+            self.hub.jarvis_answered(full, spoken);
+            self.follow_up();
+            return;
+        }
+        let mut item = crate::announce::Item::new(
+            crate::announce::Kind::TaskDone,
+            "",
+            tool,
+            &crate::background::what(tool),
+            vibe_client::jarvis::now_ms(),
+        );
+        item.said = spoken.to_string();
+        item.full = full.to_string();
+        self.hub.speak_up(item);
     }
 
     /// A tool call from `vibe-jarvis mcp` (Claude's): run it, with the
