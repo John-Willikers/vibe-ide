@@ -10476,6 +10476,7 @@ dependencies = [
  "vibe-client",
  "vibe-core",
  "vibe-ipc",
+ "vibe-launch",
  "vibe-proto",
  "vibe-transport",
  "vibe-voice",

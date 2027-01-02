@@ -119,6 +119,8 @@ pub fn registry() -> Vec<ToolSpec> {
     // Plan mode and the dispatcher (their read-only tools and write tools).
     tools.extend(crate::plan::specs());
     tools.extend(crate::dispatch::specs());
+    // A project's run targets (list_run_targets, run_target, stop_run).
+    tools.extend(crate::runs::specs());
     // Window control on the Windows PC (list_windows, window).
     tools.extend(crate::desktop::specs());
     // Computer use on the Windows PC (screenshot, click, type, keys...).
@@ -696,6 +698,7 @@ mod tests {
                 crate::plan::LIST_PLANS,
                 crate::plan::READ_PLAN,
                 crate::dispatch::LIST_ISSUES,
+                crate::runs::LIST_RUN_TARGETS,
                 crate::desktop::LIST_WINDOWS,
                 crate::computer::SCREENSHOT,
             ]

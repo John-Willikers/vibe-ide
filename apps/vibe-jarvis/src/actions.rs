@@ -162,6 +162,7 @@ pub fn is_action(name: &str) -> bool {
         || crate::computer::is_input(name)
         || crate::plan::is_plan_action(name)
         || crate::dispatch::is_dispatch_action(name)
+        || crate::runs::is_run_action(name)
 }
 
 /// Whether calling `name` with `args` may end in a confirm question held
@@ -429,6 +430,8 @@ pub struct Hands<'a> {
     pub haiku: &'a crate::authorize::Haiku,
     /// Computer use on the PC ([`crate::computer`]).
     pub computer: &'a Arc<crate::computer::Computer>,
+    /// The programs run targets launched on the PC ([`crate::runs`]).
+    pub runner: &'a Arc<crate::runs::Runner>,
 }
 
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
@@ -738,7 +741,8 @@ pub fn action_of(
 
 /// [`run`] (or, `confirmed`, [`run_confirmed`]), `open_gui` (which needs
 /// the GUIs watching and the GUI to start), `window` ([`crate::desktop`]), the Plan tools
-/// ([`crate::plan`]) and the dispatcher's ([`crate::dispatch`]).
+/// ([`crate::plan`]), the dispatcher's ([`crate::dispatch`]) and the run
+/// tools ([`crate::runs`]).
 pub async fn run_with(
     hands: &Hands<'_>,
     name: &str,
@@ -762,6 +766,13 @@ pub async fn run_with(
             crate::plan::run(pool, hands.plans, name, args).await
         } else if crate::dispatch::is_dispatch_action(name) {
             crate::dispatch::run(pool, name, args).await
+        } else if crate::runs::is_run_action(name) {
+            let ctx = crate::runs::Ctx {
+                pool,
+                runner: hands.runner,
+                hub: hands.hub,
+            };
+            crate::runs::run(&ctx, name, args).await
         } else if confirmed {
             run_confirmed(pool, name, args).await
         } else {

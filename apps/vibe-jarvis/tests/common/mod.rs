@@ -117,6 +117,16 @@ impl Daemon {
     /// [`start`](Self::start) with `path` as the agents' (and gh's)
     /// `PATH` (a fake `gh` first on it).
     pub async fn start_with_path(state: &Path, path: Option<std::ffi::OsString>) -> Self {
+        Self::start_with_runs(state, path, None).await
+    }
+
+    /// [`start_with_path`](Self::start_with_path) that can run targets:
+    /// `launcher` is the `vibed` executable its runs are launched with.
+    pub async fn start_with_runs(
+        state: &Path,
+        path: Option<std::ffi::OsString>,
+        launcher: Option<PathBuf>,
+    ) -> Self {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         // A restart can briefly find the old lock held: a sibling test
         // forking a child shares the lock's file description for a moment.
@@ -136,7 +146,8 @@ impl Daemon {
         let scratch = state.join("claude-scratch");
         let server = server
             .with_claude_config(None)
-            .with_transcript_root(Some(scratch));
+            .with_transcript_root(Some(scratch))
+            .with_run_launcher(launcher);
         let task = tokio::spawn(async move {
             server
                 .run(async {
@@ -275,6 +286,7 @@ pub fn app_config(
         // No real screen either (tests/computer.rs sets a fake one).
         screen: Arc::new(vibe_jarvis::computer::Unsupported),
         computer: Default::default(),
+        runs_dir: tmp.join("launches"),
     }
 }
 

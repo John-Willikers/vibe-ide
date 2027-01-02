@@ -11,7 +11,7 @@
 //! - Unix: the process leads its own process group, which is killed.
 
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -69,6 +69,41 @@ pub fn console_command_line(title: &str, program: &Path, args: &[String], cwd: &
         quoted(title),
         quoted(&cwd.to_string_lossy()),
     )
+}
+
+/// Where a client run's artifacts are saved: `<base>/runs/<run id>/`.
+pub fn artifact_dir(base: &Path, run_id: &str) -> PathBuf {
+    let safe: String = run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join("runs").join(safe)
+}
+
+/// `name` (from the daemon) as a plain file name: no directories, drive
+/// letters or odd characters.
+pub fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    match clean.trim_start_matches('.') {
+        "" => "artifact".into(),
+        _ => clean,
+    }
 }
 
 impl Process {

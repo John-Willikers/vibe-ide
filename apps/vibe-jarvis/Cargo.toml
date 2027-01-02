@@ -39,6 +39,9 @@ vibe-client.workspace = true
 # `find_command`: how sessions and Setup find `claude`.
 vibe-core.workspace = true
 vibe-ipc.workspace = true
+# Launching a run target's program on this PC (the GUI's Run view does the
+# same): a Job Object, its output captured.
+vibe-launch.workspace = true
 vibe-proto.workspace = true
 vibe-transport.workspace = true
 # Kokoro (sherpa-onnx offline TTS) and the ears (keyword spotting, speaker

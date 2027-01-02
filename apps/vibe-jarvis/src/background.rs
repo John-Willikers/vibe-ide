@@ -90,6 +90,7 @@ pub fn what(tool: &str) -> String {
     match tool {
         crate::plan::START_PLAN | crate::plan::PLAN_SAY => "the planner's answer".into(),
         crate::dispatch::START_ISSUE_WORK => "starting the issue work".into(),
+        crate::runs::RUN_TARGET => "the build and launch".into(),
         other => format!("the {} call", other.replace('_', " ")),
     }
 }
