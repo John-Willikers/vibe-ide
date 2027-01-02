@@ -693,8 +693,8 @@ pub fn action_of(
                 per_child: arg(exact, "mode") == Some("per_child"),
             },
         ),
-        // Computer use sending a message: the text that goes (all of it,
-        // what's typed and not sent yet) and who it goes to.
+        // Computer use sending a message or a search: the text that goes
+        // (all of it, what's typed and not sent yet) and who it goes to.
         n if crate::computer::is_input(n)
             && crate::computer::classify_with(
                 n,
@@ -717,8 +717,15 @@ pub fn action_of(
                 Some(crate::computer::Area::Window { title, .. }) => title,
                 _ => String::new(),
             };
+            // Not a chat or mail window (a browser on Google, YouTube): a
+            // search the user asked for, its words all theirs.
+            let family = if crate::computer::is_messaging(&hands.computer.shot_exe(), &title) {
+                Family::Send
+            } else {
+                Family::Search
+            };
             (
-                Family::Send,
+                family,
                 Target::Message {
                     text,
                     to: crate::authorize::names_of(&[&title]),

@@ -993,6 +993,73 @@ pub const SHIFT_ENTER_IS_NEWLINE: [&str; 6] = [
     "telegram.exe",
 ];
 
+/// Programs (file names) where an Enter may send a message or mail.
+const MESSAGING_APPS: [&str; 16] = [
+    "discord.exe",
+    "slack.exe",
+    "ms-teams.exe",
+    "teams.exe",
+    "whatsapp.exe",
+    "telegram.exe",
+    "signal.exe",
+    "skype.exe",
+    "zoom.exe",
+    "messenger.exe",
+    "outlook.exe",
+    "olk.exe",
+    "hxoutlook.exe",
+    "thunderbird.exe",
+    "element.exe",
+    "mailspring.exe",
+];
+
+/// Words in a window's title that make it a chat, mail or social page
+/// (a browser tab on Discord, Gmail, X...).
+const MESSAGING_TITLES: [&str; 24] = [
+    "discord",
+    "slack",
+    "teams",
+    "whatsapp",
+    "telegram",
+    "signal",
+    "skype",
+    "messenger",
+    "messages",
+    "chat",
+    "gmail",
+    "outlook",
+    "mail",
+    "inbox",
+    "twitter",
+    "facebook",
+    "instagram",
+    "reddit",
+    "linkedin",
+    "bluesky",
+    "mastodon",
+    "tiktok",
+    "twitch",
+    "sms",
+];
+
+/// The window the screenshot was of (`exe`, [`exe_name`], and `title`) is
+/// where an Enter may send a message to people: a chat or mail app, or a
+/// browser on one. There, typed text and an Enter weigh as a message
+/// ([`crate::authorize::Family::Send`]: its words and who gets it from the
+/// user's words); anywhere else (a browser on Google or YouTube, a music
+/// app, Explorer) as a search ([`crate::authorize::Family::Search`]). No
+/// window (the whole screen, a monitor) counts as one.
+pub fn is_messaging(exe: &str, title: &str) -> bool {
+    if title.trim().is_empty() {
+        return true;
+    }
+    let exe = exe.to_ascii_lowercase();
+    MESSAGING_APPS.contains(&exe.as_str())
+        || crate::actions::words(title)
+            .iter()
+            .any(|w| MESSAGING_TITLES.contains(&w.as_str()))
+}
+
 /// `exe` (a program's file name, [`exe_name`]) is one of
 /// [`SHIFT_ENTER_IS_NEWLINE`]'s apps. An unknown program (empty) isn't.
 pub fn is_newline_chat(exe: &str) -> bool {
@@ -2173,6 +2240,34 @@ async fn check(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<(Shot, Plan), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_and_mail_windows_are_messaging_browsers_on_search_are_not() {
+        for (exe, title) in [
+            ("discord.exe", "Dale - Discord"),
+            ("slack.exe", "general - Acme"),
+            ("outlook.exe", "Inbox - me@example.com"),
+            (
+                "chrome.exe",
+                "Inbox (3) - me@gmail.com - Gmail - Google Chrome",
+            ),
+            ("msedge.exe", "#general | Discord - Microsoft Edge"),
+            ("firefox.exe", "Messages | Facebook - Mozilla Firefox"),
+            // No window (the whole screen): anything may be in front.
+            ("", ""),
+        ] {
+            assert!(is_messaging(exe, title), "{exe} {title}");
+        }
+        for (exe, title) in [
+            ("chrome.exe", "YouTube - Google Chrome"),
+            ("chrome.exe", "lofi beats - Google Search - Google Chrome"),
+            ("msedge.exe", "New tab - Microsoft Edge"),
+            ("spotify.exe", "Spotify Premium"),
+            ("explorer.exe", "Downloads"),
+        ] {
+            assert!(!is_messaging(exe, title), "{exe} {title}");
+        }
+    }
 
     #[test]
     fn what_may_send_is_risky_whatever_the_intent_says() {
