@@ -15,6 +15,7 @@ use super::conversation::Close;
 use super::engines::{Engines, Phrase, Stt, VoiceCheck, Wake};
 use super::enroll::Voiceprint;
 use super::ring::{Ring, samples};
+use super::stt::{SttConfig, SttPlan};
 use super::vad::{FRAME, Vad};
 
 /// Makes the microphone for an input device name ("" for the default).
@@ -35,6 +36,19 @@ const LONG_GONE_RETRY: Duration = Duration::from_secs(10);
 const BARGE_FACTOR: f32 = 0.8;
 /// Audio checked for a barge-in's voice.
 const BARGE_SECS: f32 = 1.5;
+/// Talk over him is checked this many times (after one, two, three
+/// [`ListenerConfig::barge_voiced`] of it) before it's taken for
+/// someone else's.
+const BARGE_TRIES: u8 = 3;
+/// A barge phrase ("hold up") heard this soon in a line that cut in over
+/// him is logged as one (and a wake phrase makes the line a call).
+const BARGE_PHRASE_WITHIN: f32 = 3.0;
+/// A barge-in's voice check hears at least this much (s).
+const BARGE_CLIP: f32 = 1.0;
+/// A run of talk: voiced frames with gaps shorter than this (frames).
+const RUN_GAP: usize = 15;
+/// A line heard without the wake word starts at most this far back (s).
+const MAX_LOOKBACK: f32 = 4.0;
 
 /// Timings.
 #[derive(Debug, Clone)]
@@ -49,8 +63,24 @@ pub struct ListenerConfig {
     pub stall_after: Duration,
     /// Exact zeros for this long: muted or taken (real ones hiss).
     pub blocked_after: Duration,
-    /// An utterance ends after this much silence.
+    /// A line heard locally ends after this much silence (natural pauses
+    /// mid-sentence run 0.6 to 1.2 s).
     pub end_silence: Duration,
+    /// A line heard in the cloud ends once the service ended the turn and
+    /// this much more passed without talk...
+    pub cloud_gap: Duration,
+    /// ...and there was at least this much silence.
+    pub cloud_min_silence: Duration,
+    /// A cloud line ends after this much silence whatever the service
+    /// says.
+    pub cloud_max_silence: Duration,
+    /// While he talks, this much of the user's voice stops him (and is
+    /// the start of their line).
+    pub barge_voiced: Duration,
+    /// He starts talking while the user is in a line: under this much
+    /// silence the user is still talking (he stops, the line goes on);
+    /// over it the line ends there.
+    pub user_pause: Duration,
     /// Audio before the wake word's hit kept with the utterance (the wake
     /// phrase itself: the hit comes as it ends).
     pub pre_roll: Duration,
@@ -72,7 +102,12 @@ impl Default for ListenerConfig {
             mic_retry: Duration::from_secs(2),
             stall_after: Duration::from_secs(3),
             blocked_after: Duration::from_secs(10),
-            end_silence: Duration::from_secs(1),
+            end_silence: Duration::from_millis(1400),
+            cloud_gap: Duration::from_millis(250),
+            cloud_min_silence: Duration::from_millis(500),
+            cloud_max_silence: Duration::from_millis(2500),
+            barge_voiced: Duration::from_millis(400),
+            user_pause: Duration::from_millis(700),
             pre_roll: Duration::from_millis(1500),
             no_speech: Duration::from_secs(5),
             max_utterance: Duration::from_secs(20),
@@ -96,9 +131,16 @@ pub enum EarsEvent {
     /// The listener closed the conversation (idle, the microphone went,
     /// enrolling): [`Control::conversation`] is already false.
     ConversationClosed(Close),
-    /// Barge-in: the user said `phrase` while he talked (their voice, by
-    /// `voice`): stop talking. A wake phrase is followed by an utterance.
-    Barge { phrase: Phrase, voice: VoiceScore },
+    /// Barge-in: the user cut in while he talked (their voice, by
+    /// `voice`): stop talking. `phrase`: the phrase spotted ("hold up":
+    /// listen for what's next; a wake phrase is followed by an utterance);
+    /// `None`: plain talk, whose line is being heard.
+    Barge {
+        phrase: Option<Phrase>,
+        voice: VoiceScore,
+    },
+    /// What transcribes lines now changed ([`SttPlan::label`]).
+    Stt(String),
     /// Enrolling: this much of the speech needed was heard (0 to 1).
     EnrollProgress(f32),
     /// Enrollment is over: the voiceprint, or why there is none.
@@ -135,6 +177,14 @@ pub struct Utterance {
     /// Heard in a conversation in the user's voice: a turn is in progress
     /// ([`Control::turns`]); the async side ends it ([`Control::end_turn`]).
     pub turn: bool,
+    /// What transcribed it ("cloud: ElevenLabs Scribe v3 Live", "local").
+    pub stt: String,
+    /// From the end of the speech to the text (s).
+    pub latency: f32,
+    /// It cut in over him (plain talk that passed the barge-in voice
+    /// check): the voice is held to the barge-in threshold (a short clip
+    /// scores lower).
+    pub barged: bool,
 }
 
 /// The voice check's outcome.
@@ -174,10 +224,19 @@ struct Capture {
     /// The deadline it was heard under (a follow-up window's, a
     /// conversation's quiet spell): kept when the line isn't the user's.
     prev_until: Option<u64>,
-    /// He was talking when it started (a barge-in, the hotkey): its
-    /// second of silence counts from when he stops. Otherwise his starting
-    /// to talk ends it (never his own voice in a line).
+    /// He was talking when it started (a barge-in, the hotkey), or he
+    /// started while the user talked (and stopped): its silence counts
+    /// from when he stops.
     over_him: bool,
+    /// Streamed to a cloud model (else local).
+    cloud: bool,
+    /// Where the cloud service ended the turn (ring position), if it did
+    /// and nobody talked since.
+    ended_at: Option<u64>,
+    /// Plain talk over him started it (a barge-in).
+    barged: bool,
+    /// The cloud service's end of turn ended it.
+    by_service: bool,
 }
 
 /// Learning the user's voice.
@@ -263,6 +322,8 @@ pub struct Control {
     /// `f32` bits of [`vibe_client::jarvis::EarsSettings::voice_threshold`]
     /// (barge-in checks the voice here, on a short clip).
     pub voice_threshold: AtomicU32,
+    /// What transcribes lines (resolved at each line's start).
+    pub stt: Mutex<SttConfig>,
 }
 
 impl Control {
@@ -295,7 +356,7 @@ impl Control {
 
     /// Barge-in's voice threshold: a bit under the usual one (a "hold up"
     /// is short, its score noisier).
-    fn barge_threshold(&self) -> f32 {
+    pub fn barge_threshold(&self) -> f32 {
         self.voice_threshold() * BARGE_FACTOR
     }
 
@@ -378,6 +439,14 @@ impl Control {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub fn set_stt(&self, cfg: SttConfig) {
+        *self.stt.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    pub fn stt_config(&self) -> SttConfig {
+        self.stt.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 struct Mic {
@@ -411,6 +480,13 @@ pub struct Listener {
     vad: Vad,
     /// The newest frames' voice activity, oldest first.
     voiced: std::collections::VecDeque<bool>,
+    /// Where the newest of them ends (ring position).
+    voiced_end: u64,
+    /// Talk over him being checked: where its run started, and how many
+    /// checks it had ([`BARGE_TRIES`]: settled, not again).
+    barge_run: Option<(u64, u8)>,
+    /// What transcribed the last line ([`SttPlan::label`]).
+    stt_label: String,
     /// Unvoiced frames in a row.
     quiet_frames: usize,
     mode: Mode,
@@ -443,6 +519,9 @@ impl Listener {
             state: EarsState::Starting,
             vad: Vad::default(),
             voiced: std::collections::VecDeque::with_capacity(VOICED_KEPT),
+            voiced_end: 0,
+            barge_run: None,
+            stt_label: String::new(),
             quiet_frames: 0,
             mode: Mode::Sleeping,
             in_conv: false,
@@ -595,6 +674,7 @@ impl Listener {
                 self.voiced.pop_front();
             }
             self.voiced.push_back(v);
+            self.voiced_end = end;
             if v {
                 self.control.heard_voice();
             }
@@ -665,40 +745,18 @@ impl Listener {
                     self.capture(Trigger::Hotkey, start, false, false);
                 } else if let Some(p) = spotted {
                     self.spotted(p);
+                } else if (self.speaking)() {
+                    self.speech_barge();
                 } else if let Some(open_for) = self.listen_request() {
                     self.open_window(open_for);
                 }
             }
             Mode::Open { .. } => {}
-            Mode::Capture(c) => {
-                c.stt.push(chunk);
-                if let Some(&(_, end)) = frames.iter().rev().find(|(v, _)| *v) {
-                    c.speech = true;
-                    c.last_voiced = end;
-                }
-                let now = self.ring.end();
-                let speaking = (self.speaking)();
-                if speaking && !c.over_him {
-                    // He started talking over the line: it ends here (his
-                    // voice is never part of one).
-                    self.debug("he started talking: the line ends there", "");
-                    self.finish();
+            Mode::Capture(_) => {
+                let Mode::Capture(c) = std::mem::replace(&mut self.mode, Mode::Sleeping) else {
                     return;
-                }
-                // A barge-in: its second of silence starts when he stops.
-                if c.speech && speaking {
-                    c.last_voiced = now;
-                }
-                let len = now.saturating_sub(c.start);
-                let silent = now.saturating_sub(c.last_voiced);
-                let done = if c.speech {
-                    silent >= samples(self.cfg.end_silence.as_secs_f32()) as u64
-                } else {
-                    len >= samples(self.cfg.no_speech.as_secs_f32()) as u64
                 };
-                if done || len >= samples(self.cfg.max_utterance.as_secs_f32()) as u64 {
-                    self.finish();
-                }
+                self.captured(c, chunk, &frames, spotted);
             }
             Mode::Enrolling(e) => {
                 e.audio.extend_from_slice(chunk);
@@ -753,8 +811,9 @@ impl Listener {
     }
 
     /// Listening without the wake word (a follow-up window, a
-    /// conversation): the user's talk is heard, his own never is (only a
-    /// barge-in phrase cuts in while he talks).
+    /// conversation): the user's talk is heard; while he talks only the
+    /// user's voice cuts in (a barge-in phrase, or plain talk that passes
+    /// the voice check).
     fn open(
         &mut self,
         mut until: Option<u64>,
@@ -805,6 +864,7 @@ impl Listener {
             return;
         }
         if speaking {
+            self.speech_barge();
             return;
         }
         // Before any new talk: someone else's talk (the TV) doesn't hold
@@ -815,8 +875,14 @@ impl Listener {
             return;
         }
         if let Some(&(_, end)) = frames.iter().find(|(v, _)| *v) {
-            // The user talks: hear it from a moment before it started.
-            let start = end.saturating_sub(FRAME as u64 + samples(0.3) as u64);
+            // The user talks: hear it from a moment before it started (the
+            // start of this run of talk: it may have begun as he stopped).
+            let first = end.saturating_sub(FRAME as u64);
+            let onset = self
+                .run_start()
+                .map_or(first, |r| r.min(first))
+                .max(now.saturating_sub(samples(MAX_LOOKBACK) as u64));
+            let start = onset.saturating_sub(samples(ONSET_LEAD) as u64);
             if window {
                 self.emit(EarsEvent::FollowUp(false));
                 self.debug("follow-up: hearing an answer", "");
@@ -961,7 +1027,12 @@ impl Listener {
             &format!("barge-in: \"{}\" ({})", phrase.text(), voice.label()),
             "",
         );
-        self.emit(EarsEvent::Barge { phrase, voice });
+        // The same talk isn't checked again as plain talk.
+        self.barge_run = self.run_start().map(|o| (o, BARGE_TRIES));
+        self.emit(EarsEvent::Barge {
+            phrase: Some(phrase),
+            voice,
+        });
         if phrase.wakes() && !self.control.muted() {
             let start = self.ring.back(self.cfg.pre_roll.as_secs_f32());
             self.capture(Trigger::Wake(phrase), start, true, false);
@@ -970,12 +1041,15 @@ impl Listener {
 
     /// Start hearing an utterance from `start` (ring position).
     fn capture(&mut self, trigger: Trigger, start: u64, speech: bool, speech_before: bool) {
-        let mut stt = match self.engines.stt() {
-            Ok(s) => s,
-            Err(e) => {
-                self.debug("can't transcribe", &e);
-                return;
-            }
+        let (mut stt, cloud) = match self.stt_plan(trigger) {
+            SttPlan::Cloud { opts, .. } => (self.engines.cloud_stt(&opts), true),
+            SttPlan::Local(_) => match self.engines.stt() {
+                Ok(s) => (s, false),
+                Err(e) => {
+                    self.debug("can't transcribe", &e);
+                    return;
+                }
+            },
         };
         stt.push(&self.ring.since(start));
         self.set_state(EarsState::Hearing, "");
@@ -992,17 +1066,298 @@ impl Listener {
             speech_before,
             prev_until,
             over_him: (self.speaking)(),
+            cloud,
+            ended_at: None,
+            barged: false,
+            by_service: false,
         });
+    }
+
+    /// What transcribes a line `trigger` started. A cloud one only for a
+    /// line the user started (the wake word, the hotkey) or one heard in
+    /// a conversation / follow-up, which needs a voiceprint: never audio
+    /// from before a wake.
+    fn stt_plan(&mut self, trigger: Trigger) -> SttPlan {
+        let mut plan = super::stt::resolve(&self.control.stt_config());
+        if matches!(plan, SttPlan::Cloud { .. })
+            && matches!(trigger, Trigger::Conversation | Trigger::FollowUp)
+            && self.control.voiceprint().is_none()
+        {
+            plan = SttPlan::Local("no voiceprint: lines without the wake word stay here".into());
+        }
+        let label = plan.label();
+        if label != self.stt_label {
+            self.stt_label = label.clone();
+            self.emit(EarsEvent::Stt(label));
+        }
+        plan
+    }
+
+    /// The cloud can't hear this line (no connection, a refused key, a
+    /// dropped session): the local transcriber hears it from its start.
+    fn fall_back(&mut self, c: &mut Capture, why: &str) {
+        c.cloud = false;
+        c.ended_at = None;
+        self.debug(
+            "the cloud speech to text failed: this line is heard locally",
+            why,
+        );
+        match self.engines.stt() {
+            Ok(mut local) => {
+                local.push(&self.ring.since(c.start));
+                c.stt = local;
+            }
+            Err(e) => self.debug("can't transcribe", &e),
+        }
+    }
+
+    /// A chunk heard while hearing a line.
+    fn captured(
+        &mut self,
+        mut c: Capture,
+        chunk: &[f32],
+        frames: &[(bool, u64)],
+        spotted: Option<Phrase>,
+    ) {
+        let now = self.ring.end();
+        // A barge-in phrase in a line that cut in over him: a wake phrase
+        // makes the line a call; "hold up" / "Jarvis, stop" is all it
+        // says (he stops and listens for what's next, as when the phrase
+        // comes first): the line isn't transcribed.
+        if let Some(p) = spotted
+            && c.barged
+            && now.saturating_sub(c.start) < samples(BARGE_PHRASE_WITHIN) as u64
+        {
+            self.debug(
+                &format!("barge-in: \"{}\" (in the line cutting in)", p.text()),
+                "",
+            );
+            if p.wakes() {
+                c.trigger = Trigger::Wake(p);
+            } else {
+                self.emit(EarsEvent::Barge {
+                    phrase: Some(p),
+                    voice: VoiceScore::NotEnrolled,
+                });
+                self.set_state(EarsState::Listening, "");
+                self.mode = match c.prev_until {
+                    _ if !self.in_conv => Mode::Sleeping,
+                    until => Mode::Open {
+                        until,
+                        open_for: self.control.conversation_idle(),
+                    },
+                };
+                return;
+            }
+        }
+        c.stt.push(chunk);
+        if c.cloud
+            && let Some(why) = c.stt.failed()
+        {
+            self.fall_back(&mut c, &why);
+        }
+        if let Some(&(_, end)) = frames.iter().rev().find(|(v, _)| *v) {
+            c.speech = true;
+            c.last_voiced = end;
+            c.ended_at = None;
+        }
+        let speaking = (self.speaking)();
+        if speaking && !c.over_him {
+            let silent = now.saturating_sub(c.last_voiced);
+            if !c.speech || silent >= samples_of(self.cfg.user_pause) as u64 {
+                // The line was over (the user is quiet): it ends here,
+                // his voice never in it.
+                self.debug("he started talking: the line ends there", "");
+                self.finish(c);
+                return;
+            }
+            // The user is still talking: he stops, the line goes on (only
+            // the user's voice stops him; another's line just ends).
+            let voice = self.voice_score(&self.barge_clip(c.start));
+            let users = match (&voice, c.trigger) {
+                (_, Trigger::Hotkey) | (VoiceScore::NotEnrolled, _) => true,
+                (VoiceScore::Score(v), _) => *v >= self.control.barge_threshold(),
+                (VoiceScore::Failed(_), _) => false,
+            };
+            if !users {
+                self.debug(
+                    "he started talking: the line ends there",
+                    &format!("not the user's ({})", voice.label()),
+                );
+                self.finish(c);
+                return;
+            }
+            self.debug(
+                &format!(
+                    "he started talking while you were: he stops, your line goes on ({})",
+                    voice.label()
+                ),
+                "",
+            );
+            self.emit(EarsEvent::Barge {
+                phrase: None,
+                voice,
+            });
+            c.over_him = true;
+        }
+        // Over him: the silence starts when he stops.
+        if c.speech && speaking {
+            c.last_voiced = now;
+        }
+        let len = now.saturating_sub(c.start);
+        let silent = now.saturating_sub(c.last_voiced);
+        let done = if !c.speech {
+            len >= samples_of(self.cfg.no_speech) as u64
+        } else if c.cloud {
+            // The service's own end of turn, a short gap after it (the
+            // user may go on), else a long silence.
+            if c.stt.turn_ended() {
+                c.ended_at.get_or_insert(now);
+            } else {
+                c.ended_at = None;
+            }
+            let gap = c
+                .ended_at
+                .is_some_and(|t| now.saturating_sub(t) >= samples_of(self.cfg.cloud_gap) as u64);
+            c.by_service = gap && silent >= samples_of(self.cfg.cloud_min_silence) as u64;
+            c.by_service || silent >= samples_of(self.cfg.cloud_max_silence) as u64
+        } else {
+            silent >= samples_of(self.cfg.end_silence) as u64
+        };
+        if done || len >= samples_of(self.cfg.max_utterance) as u64 {
+            self.finish(c);
+        } else {
+            self.mode = Mode::Capture(c);
+        }
+    }
+
+    /// While he talks: plain talk in the user's voice cuts in (headphones:
+    /// his own voice isn't on the microphone). After
+    /// [`ListenerConfig::barge_voiced`] of a run of talk its voice is
+    /// checked (again after twice and three times that, a short clip's
+    /// score being noisy), against the barge-in threshold; the user's stops
+    /// him and their line is heard from the run's start. Only with a
+    /// voiceprint, never while muted.
+    fn speech_barge(&mut self) {
+        if self.control.muted() || self.control.voiceprint().is_none() {
+            return;
+        }
+        let Some(onset) = self.run_start() else {
+            return;
+        };
+        let tries = match self.barge_run {
+            Some((o, t)) if o == onset => t,
+            _ => 0,
+        };
+        self.barge_run = Some((onset, tries));
+        if tries >= BARGE_TRIES {
+            return;
+        }
+        let need = (samples_of(self.cfg.barge_voiced) / FRAME).max(1) * usize::from(tries + 1);
+        if self.run_voiced(onset) < need {
+            return;
+        }
+        let clip = self.barge_clip(onset);
+        let voice = self.voice_score(&clip);
+        let threshold = self.control.barge_threshold();
+        let last = tries + 1 == BARGE_TRIES;
+        match &voice {
+            VoiceScore::Score(v) if *v >= threshold => {}
+            VoiceScore::Score(v) => {
+                self.barge_run = Some((onset, tries + 1));
+                if last {
+                    self.debug(
+                        &format!(
+                            "barge-in ignored: talk in another voice while he talked ({v:.2} < \
+                             {threshold:.2})"
+                        ),
+                        "",
+                    );
+                }
+                return;
+            }
+            VoiceScore::Failed(why) => {
+                self.barge_run = Some((onset, tries + 1));
+                if last {
+                    self.debug(
+                        &format!("barge-in ignored: couldn't check the voice ({why})"),
+                        "",
+                    );
+                }
+                return;
+            }
+            VoiceScore::NotEnrolled => return,
+        }
+        self.barge_run = Some((onset, BARGE_TRIES));
+        let secs = (self.run_voiced(onset) * FRAME) as f32 / vibe_voice::SAMPLE_RATE as f32;
+        self.debug(
+            &format!(
+                "barge-in: you talked over him ({}, after {secs:.1} s of talk)",
+                voice.label()
+            ),
+            "",
+        );
+        self.emit(EarsEvent::Barge {
+            phrase: None,
+            voice,
+        });
+        let trigger = if self.in_conv {
+            Trigger::Conversation
+        } else {
+            Trigger::FollowUp
+        };
+        let start = onset.saturating_sub(samples(ONSET_LEAD) as u64);
+        self.capture(trigger, start, true, false);
+        if let Mode::Capture(c) = &mut self.mode {
+            c.barged = true;
+        }
+    }
+
+    /// Where the current run of talk started (a frame's start): back from
+    /// the newest voiced frame over gaps under [`RUN_GAP`] frames. `None`:
+    /// nobody is talking (the newest frames are quiet).
+    fn run_start(&self) -> Option<u64> {
+        let n = self.voiced.len();
+        let last = self.voiced.iter().rposition(|v| *v)?;
+        if n - 1 - last >= RUN_GAP {
+            return None;
+        }
+        let mut start = last;
+        let mut gap = 0;
+        for i in (0..last).rev() {
+            if self.voiced[i] {
+                start = i;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap >= RUN_GAP {
+                    break;
+                }
+            }
+        }
+        Some(self.voiced_end.saturating_sub(((n - start) * FRAME) as u64))
+    }
+
+    /// The audio a barge-in's voice is checked on: from `from` (where the
+    /// talk started), at least the last [`BARGE_CLIP`] (the speaker model
+    /// needs half a second; the quiet around the talk is trimmed).
+    fn barge_clip(&self, from: u64) -> Vec<f32> {
+        self.ring.since(from.min(self.ring.back(BARGE_CLIP)))
+    }
+
+    /// Voiced frames from ring position `from` on.
+    fn run_voiced(&self, from: u64) -> usize {
+        let n = self.voiced.len();
+        let back = (self.voiced_end.saturating_sub(from) as usize / FRAME).min(n);
+        self.voiced.iter().skip(n - back).filter(|v| **v).count()
     }
 
     /// The utterance is over: report it, back to sleep (in a
     /// conversation: listening on; a line in the user's voice is a turn,
     /// the quiet spell set again when it's over; anyone else's keeps the
     /// deadline it came under).
-    fn finish(&mut self) {
-        let Mode::Capture(mut c) = std::mem::replace(&mut self.mode, Mode::Sleeping) else {
-            return;
-        };
+    fn finish(&mut self, mut c: Capture) {
+        self.mode = Mode::Sleeping;
         self.set_state(EarsState::Listening, "");
         self.control.listen_now.store(false, Ordering::SeqCst);
         let open_for = self.control.conversation_idle();
@@ -1023,14 +1378,40 @@ impl Listener {
             );
             return;
         }
-        let heard = c.stt.finish();
+        // From the end of the speech to the text.
+        let t = Instant::now();
+        let quiet =
+            self.ring.end().saturating_sub(c.last_voiced) as f32 / vibe_voice::SAMPLE_RATE as f32;
+        let mut heard = c.stt.finish();
+        if c.cloud
+            && let Some(why) = c.stt.failed()
+        {
+            self.fall_back(&mut c, &why);
+            heard = c.stt.finish();
+        }
+        let latency = quiet + t.elapsed().as_secs_f32();
+        let stt = if c.cloud {
+            let how = if c.by_service {
+                "its end of turn"
+            } else {
+                "no end of turn from it"
+            };
+            format!("{} ({how})", c.stt.label())
+        } else {
+            c.stt.label()
+        };
         let audio = self.ring.since(c.start);
         let secs = audio.len() as f32 / vibe_voice::SAMPLE_RATE as f32;
         let voice = self.voice_score(&audio);
+        let threshold = if c.barged {
+            self.control.barge_threshold()
+        } else {
+            self.control.voice_threshold()
+        };
         let turn = self.in_conv
             && match (&voice, c.trigger) {
                 (_, Trigger::Hotkey) => true,
-                (VoiceScore::Score(v), _) => *v >= self.control.voice_threshold(),
+                (VoiceScore::Score(v), _) => *v >= threshold,
                 _ => false,
             };
         if self.in_conv {
@@ -1050,6 +1431,9 @@ impl Listener {
             secs,
             voice,
             turn,
+            stt,
+            latency,
+            barged: c.barged,
         }));
     }
 }

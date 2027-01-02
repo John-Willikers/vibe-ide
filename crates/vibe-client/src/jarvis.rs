@@ -266,6 +266,9 @@ pub struct EarsView {
     /// everything the user says without the wake word, until it ends
     /// (dismissed, the brain is done, or quiet for a while).
     pub conversation: bool,
+    /// What transcribes his lines now, and why ("cloud: ElevenLabs Scribe
+    /// v3 Live (the dictation settings)", "local: the dictation is local").
+    pub stt: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +317,70 @@ pub struct EarsSettings {
     /// A conversation closes after this long without a word from the
     /// user once he's done talking.
     pub conversation_idle_secs: u32,
+    /// What turns his lines into text (after the wake word only: the wake
+    /// word spotter and the voice check are always local).
+    pub stt: SttChoice,
+    /// [`SttChoice::Cloud`]'s service and key.
+    pub cloud_stt: CloudSttSettings,
+}
+
+/// What transcribes the user's lines to Jarvis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttChoice {
+    /// Whatever the GUI's live dictation uses: its cloud engine and key
+    /// when it dictates in the cloud, else local.
+    #[default]
+    Dictation,
+    /// A cloud streaming model of its own ([`CloudSttSettings`]).
+    Cloud,
+    /// The local streaming Zipformer (offline).
+    Local,
+}
+
+impl SttChoice {
+    pub const ALL: [SttChoice; 3] = [Self::Dictation, Self::Cloud, Self::Local];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dictation => "Same as dictation",
+            Self::Cloud => "Cloud (own key)",
+            Self::Local => "Local (offline)",
+        }
+    }
+}
+
+/// A cloud speech-to-text service for Jarvis alone, like the GUI's cloud
+/// dictation settings: the key is a variable naming it (checked first),
+/// or the key itself (plain text), then `VIBE_STT_API_KEY` (and
+/// `OPENROUTER_API_KEY` for OpenRouter).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSttSettings {
+    /// The model (`elevenlabs/scribe-v3-live`, AssemblyAI's...); empty for
+    /// the default (Scribe v3 Live on OpenRouter).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// The `wss://` endpoint; empty for the model's own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+    /// Name of an environment variable holding the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// The key itself (stored in plain text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for CloudSttSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudSttSettings")
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// The push-to-talk hotkey's default.
@@ -329,6 +396,8 @@ impl Default for EarsSettings {
             min_confidence: 0.45,
             follow_up_secs: 8,
             conversation_idle_secs: 20,
+            stt: SttChoice::default(),
+            cloud_stt: CloudSttSettings::default(),
         }
     }
 }
@@ -879,6 +948,16 @@ mod tests {
         assert_eq!(e.hotkey, "F9");
         assert_eq!(e.follow_up_secs, 8);
         assert_eq!(e.conversation_idle_secs, 20);
+        assert_eq!(e.stt, SttChoice::Dictation);
+        let e: EarsSettings = serde_json::from_str(
+            r#"{"stt":"cloud","cloud_stt":{"model":"assemblyai/x","api_key":"sk-1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(e.stt, SttChoice::Cloud);
+        assert_eq!(e.cloud_stt.api_key.as_deref(), Some("sk-1"));
+        assert!(!format!("{e:?}").contains("sk-1"));
+        let back: EarsSettings = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
     }
 
     #[tokio::test]
