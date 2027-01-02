@@ -189,6 +189,69 @@ toasts.
   or no network: Kokoro speaks that utterance instead, silently, and the
   Debug log says "ElevenLabs (cloud) failed; Kokoro (local) spoke
   instead" with the reason; the next utterance tries ElevenLabs again.
+- Snappy replies (#205 F18): he answers at once, keeps talking to you
+  while he works, and takes more words mid-turn.
+  - The ack (`src/ack.rs`): the moment a line is taken (typed, or said
+    and past the voice and "talking to me?" checks and the gate's
+    `heard`), a short ready-made phrase picked by a cheap local rule from
+    the line's kind: a status question "Lemme look." / "One sec.", an
+    action ("start / stop / merge / work on…") "On it." / "You got it.",
+    planning "Alright, let's think it through.", words added mid-turn
+    "Got it, adding that."; nothing for a "do it", a yes / no reply, a
+    dismissal or a line it can't place, nor while someone is talking
+    that instant. No phrase twice in a row, "boss" at most one ack in
+    five. No ack either while the brain's answers start sounding within
+    700 ms (measured, smoothed). The phrases' audio is made at start and
+    on every voice change, on the speaker's own thread while it has
+    nothing to say, and played from that cache (no TTS wait); the
+    answer queues behind it with no gap (a run of utterances no longer
+    drains between them). Toasts get no ack.
+  - Speaking as Sonnet writes: the brain's `claude` runs with
+    `--include-partial-messages`; the reply opens with `<spoken>` (the
+    system prompt says so) and its sentences are said as the text
+    deltas complete them (`style::SpokenStream`: held back at a possible
+    tag, not cut after "Dr." or "J.", `<end/>` taken off; `reply.rs`
+    says them). The panel still gets the full text at the end, with what
+    was said. Without a `<spoken>` part the lead is said at the end, as
+    before. A stop (Stop talking, a barge-in) cuts the message being said
+    and says nothing more unless the user's words then go into the turn
+    (the barge-in was them talking): what's written from then on is said.
+    A dismissed conversation gets nothing more said.
+  - Reply first, work in the background: a reply that needs tools opens
+    with one spoken sentence of what he's doing ("Checking the server,
+    one sec."), before the first call. A tool call running longer than
+    8 s (`Config::background_after`: the planner thinking, starting work
+    on issues) stops holding the turn (`src/background.rs`): Claude gets
+    "STILL WORKING" and tells you he's on it, the brain is free for your
+    next line, and the brain's context lists what runs in the background.
+    When the call ends its result goes back to the brain as a
+    `<job-result>` (not your turn: the write tools refuse) and he speaks
+    up with what came of it: at once while you're in the conversation and
+    quiet, else through the announcer (`Kind::TaskDone`: held on "not
+    right now", pushed when you're away).
+  - More words mid-turn: while a turn of yours runs, your next line
+    (typed, or said: the ears don't wait on their turn lock then) goes
+    through `gate.heard()` and straight into the running `claude`'s stdin
+    as an `<added>` user message, with its ack. The brain runs with
+    `--replay-user-messages` and ends the turn once `claude` took every
+    message and answered: words sent during a tool call are folded into
+    that answer; words sent while it writes get a turn of their own right
+    after, in the same reply (Claude Code 2.1.280 does both). A line
+    added as the result lands is taken under the same lock, so none is
+    lost or left for the next question. A job result's turn takes no
+    words (they wait, as a turn of their own). A crash mid-turn asks the
+    question again with the added words. The gate counts a read-back as
+    out only once the turn that held it ended (`Gate::turn_over`, run
+    with the brain still held), so a "do it" added while that turn runs
+    confirms nothing: it takes a "do it" after the read-back.
+  - Timing: every line's "end of speech → first sound" (from the end of
+    the speech, the speech to text's delay taken off; typed: when it was
+    sent) goes to the Debug log ("end of speech → first sound: 240 ms
+    (the ack)", "… 1223 ms (the answer)"), tagged so a sound is counted
+    for the line it answers. Measured with the real `claude` (Sonnet) on
+    the server, no hosts, a 20 ms fake voice: the ack 0.2 ms, the first
+    sentence of the answer 1.2 s, the whole reply 2.0 s; words added
+    while it wrote were answered in the same reply.
 - The ears (#208): `src/ears/`. An always-on microphone (cpal, the one
   picked in the Ears tab; the user wears headphones, so no echo
   cancellation) drained into a 30 s ring buffer on its own thread
@@ -463,6 +526,21 @@ toasts.
   `tests/dispatch.rs`: two daemons with the project, seeded issue caches:
   the list, one issue on the host with fewer sessions, an epic, a batch
   held until "do it".
+- Snappy replies: `tests/snappy.rs` (fake claude, a fake voice that
+  plays in real time, each test prints its times): the ack from audio
+  made ahead within 150 ms, none on "do it" / yes / no / "that's all"
+  or once answers come quick; the first sentence said while the fake
+  still writes the rest; a slow planner goes on in the background and
+  he reports back while the brain answers other things; words added
+  during tool work folded into the answer, and while it writes answered
+  right after in the same turn, nothing left over; a "do it" added while
+  the turn that held the read-back runs is refused, a later one works; a
+  job result's turn takes no words and can't confirm; a crash with added
+  words restarts and answers them. `tests/ears_fake.rs`: a spoken line
+  while he works goes into the turn, a line that barged in too (and the
+  answer to it is said), background results said at once in a quiet
+  conversation, else by the announcer. The real `claude`: `cargo test -p
+  vibe-jarvis --test snappy -- --ignored real_claude --nocapture`.
 - `cargo test -p vibe-gui --no-default-features --lib cli`: `--project` and
   friends, parsing back what Jarvis builds.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
@@ -708,6 +786,23 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     for `cargo test`; he says it's waiting on you; "yeah, allow it": it
     runs. One asking for `rm -rf target`: "yeah, allow it" gets a
     read-back, and only "do it" allows it.
+
+### Snappy replies
+
+- "Hey Jarvis, how's the server doing?": "Lemme look." comes right
+  away, then his answer starts before he's done writing it (the Debug
+  log's "end of speech → first sound" lines: the ack well under half a
+  second, the answer's first words a second or two).
+- "Yeah" / "do it" / "that's all": no ack.
+- "Let's plan out X on vibe-ide": he says he's asked the planner and
+  is free; ask something else meanwhile; when the planner answers he
+  tells you (at once while you're still talking to him, else in the
+  next gap).
+- While he's checking something: "oh, and the PC too": "Got it, adding
+  that.", and his answer covers both. Talk over him while he says it:
+  he stops, takes your words, and answers them.
+- "Merge the Dale one", then "do it" while he's still reading it back:
+  refused; "do it" after he's done: merged.
 
 ### Plan mode by voice
 

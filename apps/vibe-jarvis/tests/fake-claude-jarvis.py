@@ -32,7 +32,23 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   WORDS || ANY       the user said WORDS; do ANY of the above
                      (a job whose request has "AFTER: tool A {json} ;; tool B
                      {json}": its result turn calls those tools)
+  stream TEXT        Sonnet writing: "<spoken>TEXT</spoken>\n\nFull: TEXT" as text
+                     deltas a word at a time, 0.15 s apart
+  work SECS TEXT     reply first ("On it, checking now."), a tool call for
+                     SECS taking more user messages sent meanwhile (folded
+                     in), then "Done with TEXT. You added: A; B."
+  holdwait SECS TOOL {json}
+                     call TOOL (a risky one: held), take more messages for
+                     SECS, and on a "do it" among them call confirm at once
+  crash after more   wait for a message sent mid-turn, then exit (the first
+                     time: the retry then answers "Back on my feet: <q>")
   anything else      answer "You asked: <question>"
+
+A message that is only <added>WORDS</added> (the brain's words added
+mid-turn) is the question WORDS. With --replay-user-messages each user
+message taken is echoed back (as Claude Code does); --fake-delay=MS makes
+every answer wait MS first. Messages sent while a turn runs (outside a
+work / holdwait window) are answered after it, as turns of their own.
 
 Started with `--output-format json` it is the gist-card writer instead
 (see gist_writer() below): one prompt on stdin, one card out (it logs

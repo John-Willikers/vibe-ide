@@ -688,3 +688,90 @@ async fn a_crash_mid_turn_with_added_words_restarts_and_answers_them() {
     let (text, _) = r.jarvis.ask("hello there").await;
     assert_eq!(text, "You asked: hello there");
 }
+
+/// The real `claude` (Sonnet on this machine's login): the reply spoken
+/// as it's written, the ack, and words added mid-turn. Prints the times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs the real claude (your login, a little usage): run with --ignored"]
+async fn real_claude_streams_and_takes_added_words() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = app_config(tmp.path(), vec![]);
+    cfg.acks = true;
+    cfg.brain.claude = std::env::var_os("VIBE_JARVIS_CLAUDE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "claude".into());
+    cfg.brain.extra_args.clear();
+    cfg.brain.turn_timeout = Duration::from_secs(120);
+    let tts = SlowTts::new(20);
+    cfg.voice = Some(voice(tmp.path(), Arc::clone(&tts)));
+    let jarvis = Jarvis::start(cfg, Arc::new(RecordingUi::default()))
+        .await
+        .unwrap();
+    let r = Rig {
+        _tmp: tmp,
+        jarvis,
+        tts,
+    };
+    r.acks_made().await;
+    wait_for("the brain up", || {
+        r.jarvis.hub.status().brain.state == vibe_client::jarvis::BrainState::Ready
+    })
+    .await;
+
+    // 1. A status question: the ack, then the first sentence as it's
+    // written.
+    let t = Instant::now();
+    let (text, err) = r.jarvis.ask("How are my hosts doing?").await;
+    let whole = t.elapsed();
+    assert!(!err, "{text}");
+    wait_for("its sound", || !r.answer_latencies().is_empty()).await;
+    eprintln!(
+        "1. ack {:?}, first sound of the answer {:?}, whole reply {whole:?}\n   said: {:?}\n   full: {text}",
+        r.ack_latencies().first(),
+        r.answer_latencies()[0],
+        r.tts.said()
+    );
+
+    // 2. Tool work, and more words while it runs.
+    let n = r.tts.said().len();
+    let j = Arc::clone(&r.jarvis);
+    let t = Instant::now();
+    let asked = tokio::spawn(async move {
+        j.ask("List my projects on every host, then tell me how many there are.")
+            .await
+    });
+    wait_for("him starting", || r.tts.said().len() > n).await;
+    let first = t.elapsed();
+    let (ack, _) = r
+        .jarvis
+        .ask("Oh, and also tell me what day of the week it is.")
+        .await;
+    let (text, err) = asked.await.unwrap();
+    let whole = t.elapsed();
+    assert!(!err, "{text}");
+    let log: Vec<String> = r
+        .jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .map(|d| format!("{} | {}", d.text, d.detail))
+        .collect();
+    eprintln!(
+        "2. first sentence {first:?}, the added words' ack {ack:?}, whole {whole:?}\n   said: {:?}\n   full: {text}",
+        &r.tts.said()[n..]
+    );
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("more words, into the running turn")),
+        "{log:#?}"
+    );
+    // 3. Nothing left over: the next turn answers the next question.
+    let (text, _) = r
+        .jarvis
+        .ask("Reply with just the word pelican, nothing else.")
+        .await;
+    eprintln!("3. {text}");
+    assert!(text.to_lowercase().contains("pelican"), "{text}");
+}
