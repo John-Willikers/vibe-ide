@@ -132,6 +132,9 @@ pub struct Utterance {
     pub secs: f32,
     /// How much it sounds like the user's voiceprint.
     pub voice: VoiceScore,
+    /// Heard in a conversation in the user's voice: a turn is in progress
+    /// ([`Control::turns`]); the async side ends it ([`Control::end_turn`]).
+    pub turn: bool,
 }
 
 /// The voice check's outcome.
@@ -168,6 +171,13 @@ struct Capture {
     /// The end of the last voiced frame.
     last_voiced: u64,
     speech_before: bool,
+    /// The deadline it was heard under (a follow-up window's, a
+    /// conversation's quiet spell): kept when the line isn't the user's.
+    prev_until: Option<u64>,
+    /// He was talking when it started (a barge-in, the hotkey): its
+    /// second of silence counts from when he stops. Otherwise his starting
+    /// to talk ends it (never his own voice in a line).
+    over_him: bool,
 }
 
 /// Learning the user's voice.
@@ -244,6 +254,9 @@ pub struct Control {
     /// How long a conversation stays open without a word from the user
     /// (ms; 0: [`DEFAULT_IDLE`]).
     pub conversation_idle_ms: AtomicU64,
+    /// Conversation turns in progress: lines in the user's voice being
+    /// acted on (the quiet spell doesn't run out meanwhile).
+    pub turns: AtomicU32,
     /// Unix milliseconds of the last voiced 20 ms frame (anyone talking,
     /// wake word or not); 0: none yet. See [`Control::voice_active`].
     pub last_voice_ms: AtomicU64,
@@ -283,7 +296,7 @@ impl Control {
     /// Barge-in's voice threshold: a bit under the usual one (a "hold up"
     /// is short, its score noisier).
     fn barge_threshold(&self) -> f32 {
-        f32::from_bits(self.voice_threshold.load(Ordering::SeqCst)) * BARGE_FACTOR
+        self.voice_threshold() * BARGE_FACTOR
     }
 
     /// Listen for an answer for `open_for` once he's done talking.
@@ -316,6 +329,24 @@ impl Control {
             self.cancel_follow_up();
         }
         was
+    }
+
+    /// A turn is over ([`Utterance::turn`]).
+    pub fn end_turn(&self) {
+        let mut n = self.turns.load(Ordering::SeqCst);
+        while n > 0 {
+            match self
+                .turns
+                .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => n = now,
+            }
+        }
+    }
+
+    fn voice_threshold(&self) -> f32 {
+        f32::from_bits(self.voice_threshold.load(Ordering::SeqCst))
     }
 
     pub fn set_conversation_idle(&self, idle: Duration) {
@@ -643,9 +674,16 @@ impl Listener {
                     c.last_voiced = end;
                 }
                 let now = self.ring.end();
-                // While he talks the utterance doesn't end: its second of
-                // silence starts when he stops.
-                if c.speech && (self.speaking)() {
+                let speaking = (self.speaking)();
+                if speaking && !c.over_him {
+                    // He started talking over the line: it ends here (his
+                    // voice is never part of one).
+                    self.debug("he started talking: the line ends there", "");
+                    self.finish();
+                    return;
+                }
+                // A barge-in: its second of silence starts when he stops.
+                if c.speech && speaking {
                     c.last_voiced = now;
                 }
                 let len = now.saturating_sub(c.start);
@@ -766,6 +804,13 @@ impl Listener {
         if speaking {
             return;
         }
+        // Before any new talk: someone else's talk (the TV) doesn't hold
+        // the conversation open. Not while a line of the user's is acted on.
+        let turns = self.control.turns.load(Ordering::SeqCst);
+        if until.is_some_and(|u| now >= u) && (window || turns == 0) {
+            self.expired(window, open_for);
+            return;
+        }
         if let Some(&(_, end)) = frames.iter().find(|(v, _)| *v) {
             // The user talks: hear it from a moment before it started.
             let start = end.saturating_sub(FRAME as u64 + samples(0.3) as u64);
@@ -777,23 +822,24 @@ impl Listener {
                 self.debug("conversation: hearing you", "");
                 self.capture(Trigger::Conversation, start, true, false);
             }
-            return;
         }
-        if until.is_some_and(|u| now >= u) {
-            self.mode = Mode::Sleeping;
-            if window {
-                self.emit(EarsEvent::FollowUp(false));
-                self.debug("follow-up: nobody answered, back to sleep", "");
-            } else {
-                self.debug(
-                    &format!(
-                        "conversation: {} s without a word, closing",
-                        open_for.as_secs()
-                    ),
-                    "",
-                );
-                self.end_conversation(Close::Idle);
-            }
+    }
+
+    /// The window or the conversation's quiet spell ran out.
+    fn expired(&mut self, window: bool, open_for: Duration) {
+        self.mode = Mode::Sleeping;
+        if window {
+            self.emit(EarsEvent::FollowUp(false));
+            self.debug("follow-up: nobody answered, back to sleep", "");
+        } else {
+            self.debug(
+                &format!(
+                    "conversation: {} s without a word from you, closing",
+                    open_for.as_secs()
+                ),
+                "",
+            );
+            self.end_conversation(Close::Idle);
         }
     }
 
@@ -930,6 +976,10 @@ impl Listener {
         };
         stt.push(&self.ring.since(start));
         self.set_state(EarsState::Hearing, "");
+        let prev_until = match self.mode {
+            Mode::Open { until, .. } => until,
+            _ => None,
+        };
         self.mode = Mode::Capture(Capture {
             trigger,
             start,
@@ -937,22 +987,25 @@ impl Listener {
             speech,
             last_voiced: self.ring.end(),
             speech_before,
+            prev_until,
+            over_him: (self.speaking)(),
         });
     }
 
     /// The utterance is over: report it, back to sleep (in a
-    /// conversation: listening on, the deadline set when the turn is over).
+    /// conversation: listening on; a line in the user's voice is a turn,
+    /// the quiet spell set again when it's over; anyone else's keeps the
+    /// deadline it came under).
     fn finish(&mut self) {
         let Mode::Capture(mut c) = std::mem::replace(&mut self.mode, Mode::Sleeping) else {
             return;
         };
         self.set_state(EarsState::Listening, "");
         self.control.listen_now.store(false, Ordering::SeqCst);
+        let open_for = self.control.conversation_idle();
         if self.in_conv {
-            let open_for = self.control.conversation_idle();
             self.mode = Mode::Open {
-                until: (!c.speech)
-                    .then(|| self.ring.end() + samples(open_for.as_secs_f32()) as u64),
+                until: Some(self.ring.end() + samples(open_for.as_secs_f32()) as u64),
                 open_for,
             };
         }
@@ -971,6 +1024,21 @@ impl Listener {
         let audio = self.ring.since(c.start);
         let secs = audio.len() as f32 / vibe_voice::SAMPLE_RATE as f32;
         let voice = self.voice_score(&audio);
+        let turn = self.in_conv
+            && match (&voice, c.trigger) {
+                (_, Trigger::Hotkey) => true,
+                (VoiceScore::Score(v), _) => *v >= self.control.voice_threshold(),
+                _ => false,
+            };
+        if self.in_conv {
+            if turn {
+                self.control.turns.fetch_add(1, Ordering::SeqCst);
+            }
+            self.mode = Mode::Open {
+                until: if turn { None } else { c.prev_until },
+                open_for,
+            };
+        }
         self.emit(EarsEvent::Heard(Utterance {
             trigger: c.trigger,
             text: heard.text,
@@ -978,6 +1046,7 @@ impl Listener {
             speech_before: c.speech_before,
             secs,
             voice,
+            turn,
         }));
     }
 }

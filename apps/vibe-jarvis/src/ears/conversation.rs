@@ -47,10 +47,12 @@ impl Close {
 /// be last, but a model may put it in the spoken part), and whether it
 /// was there.
 pub fn take_end(text: &str) -> (String, bool) {
-    if !text.contains(END) {
+    // `<end/>`, or `<end />` as a model may write it.
+    const FORMS: [&str; 2] = [END, "<end />"];
+    if !FORMS.iter().any(|f| text.contains(f)) {
         return (text.to_string(), false);
     }
-    let cleaned = text.replace(END, "");
+    let cleaned = FORMS.iter().fold(text.to_string(), |t, f| t.replace(f, ""));
     // The marker on a line of its own leaves a blank line behind.
     let cleaned = cleaned.trim_end().to_string();
     (cleaned, true)
@@ -70,6 +72,7 @@ mod tests {
             take_end("<spoken>Done, boss.<end/></spoken>"),
             ("<spoken>Done, boss.</spoken>".into(), true)
         );
+        assert_eq!(take_end("All set.\n<end />"), ("All set.".into(), true));
         assert_eq!(take_end("Still here."), ("Still here.".into(), false));
     }
 }

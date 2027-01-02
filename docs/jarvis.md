@@ -137,12 +137,20 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   answer ends in a question or a Fable / retry yes is pending, logging
   "the brain would end the conversation, but …"); after
   `conversation_idle_secs` (20 by default, in `jarvis.json`'s `ears`)
-  without a word from the user once he's done talking; and on mute, the
-  ears turned off, enrollment or a lost microphone. He never captures
-  while he talks (headphones, no echo cancellation): only the barge-in
-  phrases cut in, and "hold up" / "Jarvis, stop" stop him but keep the
-  conversation open; a line that started before he did doesn't end until
-  a second after he stops. The hotkey opens one even while muted. The
+  without a word from the user once he's done talking (only the user's
+  voice counts: other voices, the TV, don't hold it open; the spell
+  doesn't run out while a line of the user's is being answered); and on
+  mute, the ears turned off, enrollment or a lost microphone. A
+  conversation line heard just before it closed is dropped ("ignored: the
+  conversation closed"); the brain gets one line at a time. He never
+  captures while he talks (headphones, no echo cancellation): only the
+  barge-in phrases cut in, and "hold up" / "Jarvis, stop" stop him but
+  keep the conversation open (a barge-in's second of silence counts from
+  when he stops); a line he starts talking over ends right there, his
+  voice never in it. No conversation while muted (the hotkey is one-shot
+  then), nor before enrollment: without a voiceprint every line needs the
+  wake word, and replies without it are "ignored: no voiceprint,
+  conversation lines need one". The
   tray tooltip says "in a conversation", the Ears tab "listening
   (conversation…)". Outside a conversation, after he speaks up on his own
   he listens `follow_up_secs` (8) for a reply without the wake word; a

@@ -91,6 +91,8 @@ pub struct Ears {
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// Bumped by every off / on: a stale listener's events are dropped.
     generation: std::sync::atomic::AtomicU64,
+    /// One brain turn from the ears at a time.
+    turn_lock: tokio::sync::Mutex<()>,
 }
 
 impl Ears {
@@ -116,6 +118,7 @@ impl Ears {
             thread: Mutex::new(None),
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             generation: std::sync::atomic::AtomicU64::new(0),
+            turn_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -346,32 +349,43 @@ impl Jarvis {
         let Some(ears) = self.ears.clone() else {
             return;
         };
-        self.act(&ears, &u).await;
-        // In a conversation every turn ends listening on (the quiet spell
-        // counted once he's done talking), whatever came of the line.
-        if ears.control.in_conversation() {
+        let users = self.users_line(&ears, &u);
+        if users {
+            self.act(&ears, &u).await;
+        }
+        // In a conversation a line of the user's ends listening on (the
+        // quiet spell counted again once he's done talking); anyone else's
+        // leaves the spell running.
+        if users && ears.control.in_conversation() {
             self.follow_up();
+        }
+        if u.turn {
+            ears.control.end_turn();
         }
     }
 
-    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) {
+    /// The line is the user's, to act on: their voice (the hotkey is their
+    /// own hand), and a conversation line while it's still open. Else
+    /// logged "ignored: ...".
+    fn users_line(&self, ears: &Ears, u: &Utterance) -> bool {
         let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
         log(&format!("heard: \"{}\"", u.text), &describe(u));
-        let in_conv = u.trigger == Trigger::Conversation || ears.control.in_conversation();
-        // A call: the wake word or the hotkey (it opens a conversation).
-        let call = matches!(u.trigger, Trigger::Wake(_) | Trigger::Hotkey);
+        // Heard just before a dismiss, a mute or the brain's end.
+        if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
+            log("ignored: the conversation closed", &u.text);
+            return false;
+        }
         // Only the user: other voices (someone in the room, the TV) are
-        // dropped. The hotkey is the user's own hand: no check.
-        let settings = ears.settings();
-        let threshold = settings.voice_threshold;
+        // dropped.
+        let threshold = ears.settings().voice_threshold;
         match (u.trigger, &u.voice) {
-            (Trigger::Hotkey, _) => {}
+            (Trigger::Hotkey, _) => true,
             (_, VoiceScore::Score(v)) if *v < threshold => {
                 log(
                     &format!("ignored: another voice ({v:.2} < {threshold:.2})"),
                     &u.text,
                 );
-                return;
+                false
             }
             // Enrolled but unchecked: never taken for the user.
             (_, VoiceScore::Failed(why)) => {
@@ -379,14 +393,38 @@ impl Jarvis {
                     &format!("ignored: couldn't check the voice ({why})"),
                     &u.text,
                 );
-                return;
+                false
             }
-            (_, VoiceScore::Score(v)) => log(&format!("accepted: the user's voice ({v:.2})"), ""),
-            (_, VoiceScore::NotEnrolled) => log(
-                "accepted: no voiceprint to check against yet",
-                "teach me the user's voice (the tray's \"Teach Jarvis my voice\")",
-            ),
+            (_, VoiceScore::Score(v)) => {
+                log(&format!("accepted: the user's voice ({v:.2})"), "");
+                true
+            }
+            // Without the wake word, anyone's voice would do: only with a
+            // voiceprint.
+            (Trigger::Conversation | Trigger::FollowUp, VoiceScore::NotEnrolled) => {
+                log(
+                    "ignored: no voiceprint, conversation lines need one",
+                    &u.text,
+                );
+                false
+            }
+            (_, VoiceScore::NotEnrolled) => {
+                log(
+                    "accepted: no voiceprint to check against yet",
+                    "teach me the user's voice (the tray's \"Teach Jarvis my voice\")",
+                );
+                true
+            }
         }
+    }
+
+    /// A line of the user's: what to do about it.
+    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) {
+        let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
+        let in_conv = u.trigger == Trigger::Conversation || ears.control.in_conversation();
+        // A call: the wake word or the hotkey (it opens a conversation).
+        let call = matches!(u.trigger, Trigger::Wake(_) | Trigger::Hotkey);
+        let settings = ears.settings();
         // "Later Jarvis", "thanks Jarvis": the end of the conversation.
         if in_conv && phrases::sign_off(&u.text) {
             self.obey(phrases::Command::Dismiss, &u.text);
@@ -508,6 +546,13 @@ impl Jarvis {
             }
             addressee::Verdict::ToMe => {}
         }
+        // One brain turn at a time; a conversation line waiting for its
+        // turn is dropped if the conversation closed meanwhile.
+        let _turn = ears.turn_lock.lock().await;
+        if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
+            log("ignored: the conversation closed", &text);
+            return;
+        }
         log("accepted", &text);
         self.open_conversation(u);
         let turn = self.converse(&text).await;
@@ -578,6 +623,19 @@ impl Jarvis {
         let Some(ears) = &self.ears else {
             return;
         };
+        // Only a call or a reply opens one; never while muted, nor without
+        // a voiceprint (its lines couldn't be checked): one-shot then.
+        if u.trigger == Trigger::Conversation || ears.control.muted() {
+            return;
+        }
+        if ears.control.voiceprint().is_none() {
+            self.hub.debug(
+                DebugKind::Ears,
+                "no conversation: teach me your voice first",
+                "without a voiceprint every line needs the wake word",
+            );
+            return;
+        }
         if ears.control.open_conversation() {
             ears.control.cancel_follow_up();
             self.hub

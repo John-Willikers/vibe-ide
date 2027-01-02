@@ -25,6 +25,7 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
   end TEXT           answer TEXT and end the conversation (<end/>)
+  slow TEXT          wait 4 s, then answer "You asked: <question>"
   anything else      answer "You asked: <question>"
 
 Started with `--output-format json` it is the gist-card writer instead
@@ -249,6 +250,13 @@ def turn(n, line):
     if q.startswith("<job-result"):
         body = q.split("Result:\n", 1)[-1].split("\n</job-result>", 1)[0]
         say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0])
+        result()
+        return
+    if q.lower().startswith("slow "):
+        # A brain turn that takes a while.
+        import time
+        time.sleep(4)
+        say(f"msg_{n}", "You asked: " + q)
         result()
         return
     if q.lower().startswith("end "):
